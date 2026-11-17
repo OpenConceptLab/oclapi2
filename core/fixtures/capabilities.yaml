@@ -33,3 +33,8 @@
   fields:
     name: clone.resources_per_call
     description: Most concepts + mappings one $clone call may create
+- model: "capabilities.capability"
+  pk: 8
+  fields:
+    name: orgs.banner_file_size_kb
+    description: Largest org banner image a user may upload, in KB

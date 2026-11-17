@@ -21,7 +21,9 @@ from core.common.throttling import ThrottleUtil
 from core.common.utils import parse_updated_since_param, get_truthy_values
 from core.common.views import BaseAPIView, BaseLogoView
 from core.map_projects.views import MapProjectListView
-from core.orgs.constants import NO_MEMBERS, CANNOT_REMOVE_ONLY_MEMBER, CANNOT_REMOVE_LAST_ADMIN, INVALID_ROLE
+from core.orgs.banner_limits import check_banner_size
+from core.orgs.constants import NO_MEMBERS, CANNOT_REMOVE_ONLY_MEMBER, CANNOT_REMOVE_LAST_ADMIN, INVALID_ROLE, \
+    BANNER_INVALID
 from core.orgs.documents import OrganizationDocument
 from core.orgs.models import Organization
 from core.orgs.serializers import OrganizationDetailSerializer, OrganizationListSerializer, \
@@ -131,6 +133,27 @@ class OrganizationLogoView(OrganizationBaseView, BaseLogoView):
         org.logo_path = None
         org.updated_by = request.user
         org.save()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class OrganizationBannerView(OrganizationBaseView):
+    serializer_class = OrganizationOverviewSerializer
+
+    def post(self, request, *args, **kwargs):  # pylint: disable=unused-argument
+        org = self.get_object()
+        data = request.data.get('base64')
+        error = Organization.validate_banner_data(data)
+        if error:
+            return Response({'base64': [error]}, status=status.HTTP_400_BAD_REQUEST)
+        check_banner_size(request.user, Organization.banner_data_size(data), owner=org)
+        if not org.upload_base64_banner(data, request.data.get('name'), request.user):
+            return Response({'base64': [BANNER_INVALID]}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(self.get_serializer_class()(org).data, status=status.HTTP_200_OK)
+
+    def delete(self, request, *args, **kwargs):  # pylint: disable=unused-argument
+        org = self.get_object()
+        org.remove_banner(request.user)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 

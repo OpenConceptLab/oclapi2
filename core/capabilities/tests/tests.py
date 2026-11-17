@@ -13,7 +13,7 @@ from django.test.utils import CaptureQueriesContext
 from core.capabilities.checks import check_capability_policy
 from core.capabilities.constants import (
     AI_ASSISTANT_CALLS_CAPABILITY_ID, AI_ASSISTANT_CHANGE_COMMENTS_CAPABILITY_ID,
-    CLONE_RESOURCES_PER_CALL_CAPABILITY_ID, IMPORTS_FILE_SIZE_CAPABILITY_ID,
+    CLONE_RESOURCES_PER_CALL_CAPABILITY_ID, IMPORTS_FILE_SIZE_CAPABILITY_ID, ORG_BANNER_FILE_SIZE_CAPABILITY_ID,
     MAPPER_MATCH_OPERATIONS_CAPABILITY_ID, MAPPER_PROJECTS_CAPABILITY_ID,
 )
 from core.capabilities.exceptions import CapabilityExceeded, UsageRefused
@@ -484,6 +484,8 @@ class LaunchGuardrailConfigTest(OCLAPITestCase):
         self.assertEqual(Capability.objects.get(id=IMPORTS_FILE_SIZE_CAPABILITY_ID).name, 'imports.file_size_kb')
         self.assertEqual(
             Capability.objects.get(id=CLONE_RESOURCES_PER_CALL_CAPABILITY_ID).name, 'clone.resources_per_call')
+        self.assertEqual(
+            Capability.objects.get(id=ORG_BANNER_FILE_SIZE_CAPABILITY_ID).name, 'orgs.banner_file_size_kb')
 
     def test_permissions_registered(self):
         for codename in ('bulk_import_advanced', 'bulk_import_priority', 'list_unpaginated'):
@@ -513,6 +515,7 @@ class AuthoringCapabilityDefaultTest(OCLAPITestCase):
         user = UserProfileFactory()
         self.assertEqual(user.get_capability_limit(IMPORTS_FILE_SIZE_CAPABILITY_ID), 500)
         self.assertEqual(user.get_capability_limit(CLONE_RESOURCES_PER_CALL_CAPABILITY_ID), 100)
+        self.assertEqual(user.get_capability_limit(ORG_BANNER_FILE_SIZE_CAPABILITY_ID), 2048)
         self.assertIsNone(user.get_capability_limit(MAPPER_PROJECTS_CAPABILITY_ID))  # Mapper keeps "no row = blocked"
 
     def test_grandfathered_gets_higher_authoring_values_and_preview_mapper_values(self):
@@ -533,8 +536,11 @@ class AuthoringCapabilityDefaultTest(OCLAPITestCase):
     def test_missing_preview_row_falls_back_to_built_in_default(self):
         GroupCapability.objects.filter(
             group__name=PREVIEW_GROUP,
-            capability_id__in=[IMPORTS_FILE_SIZE_CAPABILITY_ID, CLONE_RESOURCES_PER_CALL_CAPABILITY_ID]).delete()
+            capability_id__in=[
+                IMPORTS_FILE_SIZE_CAPABILITY_ID, CLONE_RESOURCES_PER_CALL_CAPABILITY_ID,
+                ORG_BANNER_FILE_SIZE_CAPABILITY_ID]).delete()
         user = UserProfileFactory()
+        self.assertEqual(user.get_capability_limit(ORG_BANNER_FILE_SIZE_CAPABILITY_ID), 2048)
         self.assertEqual(user.get_capability_limit(IMPORTS_FILE_SIZE_CAPABILITY_ID), 500)
         self.assertEqual(user.get_capability_limit(CLONE_RESOURCES_PER_CALL_CAPABILITY_ID), 100)
 
