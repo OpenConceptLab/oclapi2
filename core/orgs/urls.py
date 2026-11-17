@@ -11,6 +11,7 @@ urlpatterns = [
     path(
         '<str:org>/client-configs/', views.OrganizationClientConfigsView.as_view(), name='organization-client-configs'),
     path('<str:org>/logo/', views.OrganizationLogoView.as_view(), name='organization-logo'),
+    path('<str:org>/banner/', views.OrganizationBannerView.as_view(), name='organization-banner'),
     path('<str:org>/extras/', views.OrganizationExtrasView.as_view(), name='organization-extras'),
     path('<str:org>/members/', UserListView.as_view(), name='organization-members'),
     path('<str:org>/users/', UserListView.as_view(), name='organization-users'),

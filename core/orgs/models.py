@@ -1,3 +1,6 @@
+import os
+import re
+
 from django.contrib.contenttypes.fields import GenericRelation
 from django.core.validators import RegexValidator
 from django.db import models, transaction
@@ -8,7 +11,8 @@ from core.common.checksums import ChecksumModel
 from core.common.constants import NAMESPACE_REGEX, ACCESS_TYPE_VIEW, ROLE_ADMIN_ID, ROLE_ID_BY_NAME, ROLE_MEMBER_ID
 from core.common.mixins import SourceContainerMixin
 from core.common.models import BaseResourceModel, Role
-from core.orgs.constants import ORG_OBJECT_TYPE
+from core.common.utils import get_export_service
+from core.orgs.constants import ORG_OBJECT_TYPE, BANNER_EXTENSIONS, BANNER_INVALID
 from core.users.models import Follow
 
 
@@ -60,6 +64,70 @@ class Organization(BaseResourceModel, SourceContainerMixin, ChecksumModel):
 
     def calculate_uri(self):
         return f"/orgs/{self.mnemonic}/"
+
+    @staticmethod
+    def validate_banner_data(data):
+        header, _, encoded = (data or '').partition(';base64,')
+        if not encoded or header.replace('data:', '', 1) not in BANNER_EXTENSIONS:
+            return BANNER_INVALID
+        return None
+
+    @staticmethod
+    def banner_data_size(data):
+        return len(data.partition(';base64,')[2]) * 3 // 4
+
+    @property
+    def banner_folder(self):
+        return f'orgs/{self.mnemonic}/banner/'
+
+    def banner_key(self, data, name):
+        extension = BANNER_EXTENSIONS[data.partition(';base64,')[0].replace('data:', '', 1)]
+        stem = re.sub(r'[^A-Za-z0-9._-]+', '-', os.path.splitext(os.path.basename(name or ''))[0]).strip('.-_')[:100]
+        return f'{self.banner_folder}{stem or "banner"}.{extension}'
+
+    def upload_base64_banner(self, data, name=None, updated_by=None):
+        service = get_export_service()
+        path = service.upload_base64(data, self.banner_key(data, name), False, True)
+        if not path:
+            return False
+        previous = self.set_banner_image(service.public_url_for(path), updated_by)
+        self.delete_banner_file(previous, keep=path)
+        return True
+
+    def remove_banner(self, updated_by=None):
+        self.delete_banner_file(self.set_banner_image(None, updated_by))
+
+    def delete_banner_file(self, url, keep=None):
+        if not url:
+            return
+        service = get_export_service()
+        base = service.public_url_for('')
+        key = url[len(base):] if url.startswith(base) else None
+        if key and key.startswith(self.banner_folder) and key != keep:
+            service.delete_objects(key)
+
+    def set_banner_image(self, image, updated_by=None):
+        with transaction.atomic():
+            org = Organization.objects.select_for_update().get(id=self.id)
+            overview = dict(org.overview or {})
+            background = dict(overview.get('background') or {})
+            previous = background.get('image')
+            if image:
+                background['image'] = image
+            else:
+                background.pop('image', None)
+            if background:
+                overview['background'] = background
+            else:
+                overview.pop('background', None)
+            org.overview = overview
+            if updated_by:
+                org.updated_by = updated_by
+            org.save()
+        self.overview = org.overview
+        self.updated_by = org.updated_by
+        self.updated_at = org.updated_at
+        return previous
 
     @staticmethod
     def get_search_document():
