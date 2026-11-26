@@ -163,11 +163,6 @@ SAME_STANDARD_CHECKSUM_ERROR = 'No changes detected. Standard checksum is same a
 INDEX_BATCH_SIZE = 500
 # Redis priority of an import's bulk indexing on the indexing queue: its workers take every message without one first
 BULK_INDEXING_PRIORITY = 9
-# Rescore boosts of a repository search, each above any text score so they order the matches in tiers: an exact id
-# match, then verified repositories, then the rest
-VERIFIED_REPO_RESCORE_BOOST = 10_000
-EXACT_ID_REPO_RESCORE_BOOST = 100_000
-REPO_RESCORE_WINDOW_SIZE = 1000
 
 VERIFICATION_FIELDS = {'verified_at', 'process', 'hash'}
 VERIFICATION_VERIFIED_AT_REGEX = r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?' \
