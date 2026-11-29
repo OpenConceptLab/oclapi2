@@ -1,8 +1,19 @@
+import math
+import time
+from contextlib import contextmanager
+
+from django.db import connection, transaction, OperationalError
 from django.utils.functional import cached_property
+from psycopg2 import errorcodes
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE
 from core.common.utils import is_canonical_uri
+from core.side_effects import refusing_side_effects, refuse
 from core.toggles.models import Toggle
+
+
+class EvaluationTooCostly(Exception):
+    """A request-time evaluation ran out of time: its deadline passed, or the database cancelled a statement"""
 
 
 class ExpansionEvaluation:
@@ -14,11 +25,57 @@ class ExpansionEvaluation:
     their own.
 
     resolution: the ReferenceResolution stored repositories resolve under; None for the default rules.
+
+    at_request_time() opens it for one request.
     """
+    is_request_time = False
+    deadline = None  # time.monotonic() by which a request-time evaluation ends
 
     def __init__(self, fhir_rules=None, resolution=None):
         self._fhir_rules = fhir_rules
         self.resolution = resolution
+
+    @contextmanager
+    def at_request_time(self, seconds):
+        """
+        Open for one request: in a transaction rolled back when it closes, so nothing it writes is kept, with side
+        effects refused (core.side_effects: tasks, cache and search index writes; an on_commit hook is refused here,
+        as the rollback drops it) and one deadline, `seconds` from now, for all it runs. Each statement may take only
+        the time left (SET LOCAL statement_timeout, which the rollback undoes), and loops check it (check_deadline).
+        Running out raises EvaluationTooCostly, once rolled back. Expansions evaluated under it are built at once,
+        unindexed, with no write-back, health marks or tasks.
+        """
+        self.deadline = time.monotonic() + seconds
+        try:
+            with transaction.atomic(), refusing_side_effects(), connection.execute_wrapper(self.within_deadline):
+                pending_hooks = len(connection.run_on_commit)
+                self.is_request_time = True
+                try:
+                    yield self
+                    if len(connection.run_on_commit) > pending_hooks:
+                        refuse('on_commit hook', str(connection.run_on_commit[pending_hooks:]))
+                finally:
+                    self.is_request_time = False
+                    transaction.set_rollback(True)
+        except OperationalError as ex:
+            if getattr(ex.__cause__, 'pgcode', None) != errorcodes.QUERY_CANCELED:
+                raise
+            raise EvaluationTooCostly() from ex
+        finally:
+            self.deadline = None
+
+    def within_deadline(self, execute, sql, params, many, context):
+        """An execute wrapper: the statement may take only the time left"""
+        left = math.ceil((self.deadline - time.monotonic()) * 1000)
+        if left <= 0:
+            raise EvaluationTooCostly()
+        with context['connection'].connection.cursor() as cursor:  # the driver's own cursor, past the wrappers
+            cursor.execute('SET LOCAL statement_timeout = %s', [left])
+        return execute(sql, params, many, context)
+
+    def check_deadline(self):
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise EvaluationTooCostly()
 
     @cached_property
     def fhir_rules(self):

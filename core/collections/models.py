@@ -2224,7 +2224,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             self, references, index=True, is_adding_all=False, attempt_reevaluate=True, force_reevaluate=False,
             evaluation=None):
         """`evaluation`, an ExpansionEvaluation, is what its references and parameters resolve under while it
-        evaluates them. Without one, each resolves under its own default, as before"""
+        evaluates them. Without one, each resolves under its own default, as before. One open at request time
+        indexes nothing and writes nothing back to the references or to health"""
+        is_request_time = bool(evaluation and evaluation.is_request_time)
+        index = index and not is_request_time
         include_refs, exclude_refs = self.to_ref_list_separated(references)
         explicit_valueset_versions = []
         explicit_system_versions = []
@@ -2269,7 +2272,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         # one built with lock or latest keeps evaluating as it was built, whatever the toggle is now
         use_any_lock = CollectionReference.is_expansion_locked_repo_version_on() or bool(self.built_with)
         lock_filters = {} if use_any_lock else {'released': True, 'retired': False}
-        should_write_back = use_any_lock and self.is_default
+        should_write_back = use_any_lock and self.is_default and not is_request_time
         valueset_locks = None
         valueset_locked_refs = []
         evaluated_refs = []
@@ -2327,6 +2330,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             nonlocal unresolved_repo_versions
             evaluated_entry_keys.update(self.get_unresolved_entry_keys_of(ref, should_reevaluate))
             if evaluation is not None:
+                evaluation.check_deadline()
                 ref.set_evaluation(evaluation)
                 evaluated_refs.append(ref)
             if valueset_locks is not None:
@@ -2482,8 +2486,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         if self.unresolved_repo_versions != stored_unresolved_repo_versions:
             # only this field: a whole-row save from a copy loaded during a build would restore is_processing
             self.save(update_fields=['unresolved_repo_versions', 'updated_at'])
-            # health counts these entries, and an add that accepted no reference doesn't mark it otherwise
-            Expansion.mark_health_not_current([self.id])
+            if not is_request_time:
+                # health counts these entries, and an add that accepted no reference doesn't mark it otherwise
+                Expansion.mark_health_not_current([self.id])
         self.dedupe_resources()
         if force_reevaluate and is_adding_all:
             # rebuilt without the deleted locks, so it no longer stands on them; cleared only once that's done
@@ -2612,7 +2617,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def seed_children(self, index=True, force_reevaluate=False, evaluation=None):
         version = self.collection_version
-        if force_reevaluate:
+        is_request_time = bool(evaluation and evaluation.is_request_time)
+        index = index and not is_request_time
+        if force_reevaluate and not is_request_time:
             # whatever the toggle, so a row stored current before isn't left so; the build computes it once it ends
             Expansion.mark_health_not_current([self.id])
         # one built with lock or latest is rebuilt as it was built, whatever the toggle or default expansion is now:
@@ -2634,7 +2641,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         )
         if swap_head:
             # the version's references follow its default expansion
-            version.replace_head_resources(self, references=self.is_default)
+            version.replace_head_resources(self, references=self.is_default and not is_request_time)
             if index:
                 concept_ids = set(self.concepts.values_list('id', flat=True))
                 mapping_ids = set(self.mappings.values_list('id', flat=True))
@@ -2775,6 +2782,21 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             seed_children_to_expansion.apply_async(
                 (expansion.id, index), queue=task.queue, task_id=task.id, persist_args=True)
 
+        return expansion
+
+    @classmethod
+    def build_at_request_time(cls, collection_version, evaluation, parameters=None):
+        """A new expansion of the collection version, built now under the evaluation, which must be open at request
+        time (ExpansionEvaluation.at_request_time): unindexed, with no write-back, health marks or tasks, and gone
+        once the evaluation closes"""
+        if not evaluation.is_request_time:
+            raise ValueError('An expansion is built at request time only under an evaluation open at request time')
+        expansion = cls(
+            collection_version=collection_version, parameters=parameters or {}, mnemonic=generate_temp_version(),
+            created_by=collection_version.updated_by, updated_by=collection_version.updated_by)
+        expansion.clean()
+        expansion.save()
+        expansion.seed_children(index=False, evaluation=evaluation)
         return expansion
 
     def get_mappings_for_concept(self, concept, include_indirect=False):

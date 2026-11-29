@@ -15,6 +15,7 @@ from pydash import get
 from core.celery import app
 from core.common.constants import SUPER_ADMIN_USER_ID
 from core.common.utils import get_bulk_import_celery_once_lock_key
+from core.side_effects import refuse
 
 
 class Task(models.Model):
@@ -412,6 +413,8 @@ class AsyncTask(CeleryTask):  # pylint: disable=abstract-method
 
     def apply_async(self, args=None, kwargs=None, task_id=None, producer=None,  # pylint: disable=too-many-arguments
                     link=None, link_error=None, shadow=None, **options):
+        if refuse('task', self.name):
+            return None
         persist_args = options.pop('persist_args', False) if options else False
         should_persist = get(kwargs, 'permanent', None) is not False
         if task_id and self.name and should_persist:
@@ -421,6 +424,8 @@ class AsyncTask(CeleryTask):  # pylint: disable=abstract-method
 
 class QueueOnceCustomTask(QueueOnce, AsyncTask):  # pylint: disable=abstract-method
     def apply_async(self, args=None, kwargs=None, **options):
+        if refuse('task', self.name):  # before its once lock is taken
+            return None
         task_id = options.get('once', {}).get('task_id', self.once.get('task_id', False))
         try:
             response = super().apply_async(args, kwargs, **options)
