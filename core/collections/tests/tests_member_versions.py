@@ -694,8 +694,9 @@ class EquivalenceTest(MemberVersionsTestMixin, OCLTestCase):
                          {key: value for key, value in off.items() if key != 'concepts'})
 
 
-class ReviewCasesTest(MemberVersionsTestMixin, OCLTestCase):
-    """Cases the review loop raised"""
+class EdgeCasesTest(MemberVersionsTestMixin, OCLTestCase):
+    """Adds one request at a time, exclusions in other versions, an import's own parameters, HEAD as a version, other
+    sources' concepts, and releases the caller isn't shown"""
 
     def test_references_added_one_request_at_a_time(self):
         """Each add sees one version, but the expansion recorded the other: kept apart"""
@@ -944,8 +945,9 @@ class TransitionsTest(MemberVersionsTestMixin, OCLTestCase):
         self.assertEqual(found['total'], 4)
 
 
-class FinalCheckTest(MemberVersionsTestMixin, OCLTestCase):
-    """Cases the review loop's final check raised"""
+class LateDecisionsTest(MemberVersionsTestMixin, OCLTestCase):
+    """The rules met after a build started, expressions deleted without them, an import's exclusion of a value set and
+    a code, and a rebuild from the references given"""
 
     def test_a_build_that_reads_saved_results_and_then_meets_a_second_version(self):
         """An auto-generated expansion that recorded 1.0.0 (its code isn't there) is given a code from 2.0.0 with the
