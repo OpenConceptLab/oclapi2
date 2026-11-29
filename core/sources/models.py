@@ -1306,7 +1306,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             concepts = Concept.objects.filter(id__in=result['concepts'].order_by(
                 'versioned_object_id', 'id').distinct('versioned_object_id').values('id'))
             mappings = result['mappings']
-            stopped = result['truncated']
+            stopped = result.get('truncated', False)  # the walk's early returns don't say
         if resource_budget is not None:
             concepts_count = concepts.count()
             requested = concepts_count + mappings.count()

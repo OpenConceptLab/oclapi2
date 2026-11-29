@@ -3108,14 +3108,18 @@ class ConceptTest(OCLTestCase):
                 'child_concepts', source, {'sources': source}).values_list('uri', flat=True)),
             [child_concept.uri])
 
-    def test_version_parents_are_read_from_every_row_of_the_concept_the_version_holds(self):
+    def test_version_views_read_the_parents_of_the_first_row_the_version_holds_as_before(self):
+        """The version views' parents are unchanged: a later, deleted row of the concept in the release, the only one
+        linking to the parent, isn't read."""
         _, release, rows = release_with_a_link_to_an_older_row()
-        second_child_row = ConceptFactory(
-            parent=rows['child'].parent, mnemonic='child', version='v2.dup',
-            versioned_object=rows['child'].versioned_object, is_latest_version=False, sources=[release])
         rows['child'].parent_concepts.clear()
-        second_child_row.parent_concepts.add(rows['parent'])
+        ConceptFactory(
+            parent=rows['child'].parent, mnemonic='child', version='v2.deleted', is_active=False,
+            versioned_object=rows['child'].versioned_object, is_latest_version=False, sources=[release]
+        ).parent_concepts.add(rows['parent'])
 
+        self.assertEqual(list(rows['child'].get_version_hierarchy_queryset('parent_concepts', release)), [])
+        rows['child'].parent_concepts.add(rows['parent'])
         self.assertEqual(
             list(rows['child'].get_version_hierarchy_queryset('parent_concepts', release)), [rows['parent']])
 
@@ -3178,6 +3182,19 @@ class ConceptTest(OCLTestCase):
         result = rows['parent'].cascade(repo_version=collection)
 
         self.assertEqual(list(result['concepts'].values_list('id', flat=True)), [rows['parent'].id])
+
+    def test_cascade_up_in_a_collection_reads_a_root_from_another_expansion(self):
+        """A root the route found in another expansion of the version: its own links, to parents in the expansion
+        walked."""
+        source = OrganizationSourceFactory()
+        parent, child = ConceptFactory(parent=source), ConceptFactory(parent=source)
+        child.parent_concepts.add(parent)
+        collection = self.collection_holding([parent])
+        ExpansionFactory(collection_version=collection).concepts.add(child)
+
+        self.assertEqual(
+            sorted(child.cascade(repo_version=collection, reverse=True)['concepts'].values_list('id', flat=True)),
+            sorted([child.id, parent.id]))
 
     def test_cascade_in_a_collection_leaves_out_a_deleted_member(self):
         source = OrganizationSourceFactory()

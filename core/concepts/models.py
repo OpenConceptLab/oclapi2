@@ -1571,16 +1571,25 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         """
         The concepts one step up ('parent_concepts') or down ('child_concepts') from this one in a repo version,
         matched by concept: a link names one row of a concept, and the step answers with the version's rows of it,
-        whichever row the link names. Parents: those the version's rows of this concept link to. Children: the
-        version's rows that link to any row of this concept. `members`: the version's concepts (by default a source
-        version's). With as_at_head (a collection's expansion, which can hold HEAD rows), each member's links are
-        those get_hierarchy_ids reads for it: a latest version also has its HEAD's, and a HEAD its latest version's.
-        Each set of rows is a union, not an OR, so each part is read through its index.
+        whichever row the link names. Children: the version's rows that link to any row of this concept. Parents:
+        those the version's rows of this concept link to; in the version views (no `members`, a source version's
+        concepts), those its first row links to. `members`: the concepts the cascade walks. With as_at_head (a
+        collection's expansion, which can hold HEAD rows), each member's links are those get_hierarchy_ids reads for
+        it: a latest version also has its HEAD's, and a HEAD its latest version's; a reverse cascade also reads this
+        concept's own row, which can come from another expansion. Each set of rows is a union, not an OR, so each part
+        is read through its index.
         """
-        members = repo_version.concepts.all() if members is None else members
+        if members is None:
+            members = repo_version.concepts.all()
+            if relation == 'parent_concepts':
+                member = members.filter(versioned_object_id=self.versioned_object_id).first()
+                if not member:
+                    return Concept.objects.none()
+                return members.filter(versioned_object_id__in=member.parent_concepts.values('versioned_object_id'))
         if relation == 'parent_concepts':
             own_rows = members.filter(versioned_object_id=self.versioned_object_id)
-            linking_rows = self.get_hierarchy_rows(own_rows) if as_at_head else own_rows.values('id')
+            linking_rows = self.get_hierarchy_rows(
+                own_rows, Concept.objects.filter(id=self.id)) if as_at_head else own_rows.values('id')
             return members.filter(versioned_object_id__in=HierarchicalConcepts.objects.filter(
                 child_id__in=linking_rows).values('parent__versioned_object_id'))
         links = HierarchicalConcepts.objects.filter(parent__versioned_object_id=self.versioned_object_id)
@@ -1603,13 +1612,15 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         ).order_by('-created_at').values('id')[:1]
 
     @classmethod
-    def get_hierarchy_rows(cls, rows):
+    def get_hierarchy_rows(cls, *row_sets):
         """The ids of the rows whose links are these rows' own, as get_hierarchy_ids reads one row's."""
-        return rows.values('id').union(
-            rows.filter(is_latest_version=True).values('versioned_object_id'),
-            rows.filter(id=F('versioned_object_id')).annotate(
-                latest_id=Subquery(cls.newest_latest_version_id('versioned_object_id'))).values('latest_id'),
-            all=True)
+        parts = []
+        for rows in row_sets:
+            parts += [
+                rows.values('id'), rows.filter(is_latest_version=True).values('versioned_object_id'),
+                rows.filter(id=F('versioned_object_id')).annotate(
+                    latest_id=Subquery(cls.newest_latest_version_id('versioned_object_id'))).values('latest_id')]
+        return parts[0].union(*parts[1:], all=True)
 
     def child_concept_queryset(self):
         return self.get_hierarchy_related_queryset('child_concepts')
