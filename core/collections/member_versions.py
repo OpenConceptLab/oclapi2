@@ -1,0 +1,510 @@
+"""
+The source version that selected each concept member of an expansion, as FHIR's rules need it
+(ExpansionEvaluation.fhir_rules): two versions of one code system kept apart. Without those rules an expansion's members
+are concept versions, a build keeps the newest version of each concept, and an exclusion removes every version of each
+concept it selects; nothing here reads or writes ConceptMembership.
+
+Expansion.add_references asks whether a build follows those rules only once it meets something they could change: a
+reference or exclusion evaluated in a second version of one source, a reference with value sets, versionsMatch, or an
+expansion that already keeps versions apart. Until then, an exclusion removes the same either way. Under them
+(Expansion.versions_apart):
+
+- Each concept member records the version of its own source that selected it (ConceptMembership): the version its
+  reference was evaluated in, or, for a concept of another source that a cascade reached, that source's HEAD. A concept
+  version two releases share is a member of each one it was included from. The expansion's concepts are those that
+  have a membership; its mappings are kept as they always were.
+- One member per concept per source version: the newest concept version that version selected.
+- Exclusions, as the HL7 Terminology Ecosystem IG's overload cases have them. One that names codes or filters in a
+  version it states removes them from that version only. Any other (a whole version, or one that states no version)
+  removes what it holds from every version of its source: at a member's version when it can be evaluated there (it
+  states no version, or a wildcard that names it, and force-system-version doesn't fix its version), else as it holds
+  them in its own version. A member at HEAD has no version to keep apart. A reference to a concept version removes that
+  concept version (REF-12). An exclusion with value sets and no system removes, in each version, the members every
+  value set it names holds there.
+- versionsMatch (an expansion parameter, the value set's own): false keeps every exclusion to its own version; true
+  removes in every version, and keeps each concept once, in the newest version that has it (by its source's declared
+  version algorithm, else the most recently created; HEAD newest).
+- A value set that a reference with a system names (an intersection) holds a candidate concept in a version when its
+  own members include that concept in that version; or when one of its includes of that source that can be evaluated
+  in that version selects it there and its exclusions leave it; and, when none of its includes of that source can be
+  evaluated in that version, when it has that concept at all. A reference with value sets and no system takes the
+  first one's members, each in its version, that the others hold there.
+- A value set whose expansion was built without these rules holds each member in the versions it recorded for its
+  source that contain that concept version.
+"""
+from functools import reduce
+from operator import or_
+
+from django.db.models import Q, F
+from django.utils.functional import cached_property
+
+from core.common.constants import HEAD
+from core.common.utils import decode_string, is_canonical_uri, split_canonical, to_parent_uri
+from core.common.versions import is_wildcard, matches, order_key
+
+VERSIONS_MATCH = 'versionsMatch'
+MEMBERSHIP_BATCH_SIZE = 5000
+
+
+def versions_match(parameters):
+    """An expansion's versionsMatch: 'true', 'false', or None when it gives neither"""
+    from core.collections.models import ExpansionParameters
+    value = (ExpansionParameters.normalize_keys(parameters) if isinstance(parameters, dict) else {}).get(VERSIONS_MATCH)
+    value = str(value).strip().lower() if value is not None else None
+    return value if value in ('true', 'false') else None
+
+
+def stated_version(reference):
+    """The version a reference names for its source (perhaps a wildcard), or None, read as names_repo_version reads
+    it: its version field, a version after '|', or a relative URL's fifth segment"""
+    if reference.version:
+        return decode_string(reference.version)
+    url, version = split_canonical(reference.system or '')
+    if version:
+        return decode_string(version)
+    if url and not is_canonical_uri(url):
+        path = to_parent_uri(url.split('?')[0]).strip('/').split('/')
+        if len(path) > 4 and path[4] not in ('', HEAD):
+            return decode_string(path[4])
+    return None
+
+
+def can_be_at(reference, version, forced=False):
+    """Whether a reference can be evaluated in `version` of its source: it states no version (and force-system-version
+    doesn't fix it), or states that version, or a wildcard that names it. Never a reference to a concept version"""
+    if reference.resource_version:
+        return False
+    stated = stated_version(reference)
+    if not stated:
+        return not forced
+    return matches(stated, version.version) if is_wildcard(stated) else stated == version.version
+
+
+def is_scoped(reference, versions_match_value):
+    """Whether an exclusion keeps to its own version: versionsMatch false, or it names codes or filters in a version
+    it states and versionsMatch isn't true"""
+    if versions_match_value == 'false':
+        return True
+    return versions_match_value != 'true' and bool(stated_version(reference)) and bool(
+        reference.code or reference.filter or reference.cascade)
+
+
+def repository_q(version, prefix=''):
+    """The source versions of the source `version` is a version of"""
+    return Q(**{
+        f'{prefix}organization_id': version.organization_id, f'{prefix}user_id': version.user_id,
+        f'{prefix}mnemonic': version.mnemonic})
+
+
+def concepts_q(querysets, field='versioned_object_id'):
+    """Whether a concept is one of those the querysets select, by concept (its versioned object)"""
+    return reduce(or_, (Q(**{f'{field}__in': queryset.values('versioned_object_id')}) for queryset in querysets),
+                  Q(pk__in=[]))
+
+
+def newest_first(versions):
+    """Versions of one source, newest first: by its declared version algorithm, else the most recently created; HEAD,
+    the working copy, first"""
+    heads = [version for version in versions if version.version == HEAD]
+    releases = [version for version in versions if version.version != HEAD]
+    algorithm = releases[0].declared_version_algorithm if releases else None
+    if algorithm:
+        key = order_key([version.version for version in releases], algorithm)
+        releases.sort(key=lambda version: (key(version.version), version.created_at, version.id), reverse=True)
+    else:
+        releases.sort(key=lambda version: (version.created_at, version.id), reverse=True)
+    return heads + releases
+
+
+def rank_versions(versions):
+    """{version id: its place, newest first (0)} among the versions given of its own source (newest_first)"""
+    by_source = {}
+    for version in versions:
+        by_source.setdefault((version.organization_id, version.user_id, version.mnemonic), []).append(version)
+    return {version.id: index for of_source in by_source.values()
+            for index, version in enumerate(newest_first(of_source))}
+
+
+def legacy_memberships(expansion):
+    """(concept id, source version id) for each concept member of an expansion that doesn't keep versions apart: in the
+    versions it recorded for the concept's source that contain that concept version, else at its source's HEAD"""
+    from core.concepts.models import Concept
+    members = dict(expansion.concepts.values_list('id', 'parent_id'))
+    if not members:
+        return set()
+    recorded = set(expansion.explicit_source_versions.values_list('id', flat=True)) | set(
+        expansion.evaluated_source_versions.values_list('id', flat=True))
+    pairs = set(Concept.sources.through.objects.filter(
+        source_id__in=recorded, concept_id__in=expansion.concepts.values('id')).values_list(
+        'concept_id', 'source_id')) if recorded else set()
+    held = {concept_id for concept_id, _ in pairs}
+    return pairs | {(concept_id, parent_id) for concept_id, parent_id in members.items() if concept_id not in held}
+
+
+class MemberVersions:
+    """
+    One build's memberships (Expansion.add_references): undecided until the build meets something they could change,
+    when it asks the build's evaluation, once, whether it follows FHIR's rules. Then on (memberships recorded and kept
+    apart, as the module says) or off (as OCL has always built). While undecided, what each include added is kept in
+    memory, so turning on later records it too.
+    """
+
+    def __init__(self, expansion, evaluation, references, version_rules=None, from_scratch=False):  # pylint: disable=too-many-arguments
+        self.expansion, self.evaluation, self.version_rules = expansion, evaluation, version_rules
+        self.from_scratch = from_scratch
+        self.on = None
+        self.versions_match = versions_match(expansion.parameters)
+        self.met = {}  # source: the ids of the versions references were evaluated in
+        self.captured = []  # (version, ids of the concepts it added) for each include while undecided
+        self.heads = {}  # source: its HEAD's id
+        self.imports = {}  # value set version id: its ImportedValueSet
+        if expansion.versions_apart or evaluation.knows_fhir_rules or self.versions_match or any(
+                reference.valueset for reference in references):
+            self.decide()
+
+    @property
+    def memberships(self):
+        from core.collections.models import ConceptMembership
+        return ConceptMembership.objects.filter(expansion_id=self.expansion.id)
+
+    def decide(self):
+        if self.on is not None:
+            return
+        self.on = bool(self.evaluation.fhir_rules)
+        expansion = self.expansion
+        if self.on:
+            if not expansion.versions_apart:
+                if not self.from_scratch:  # what it held before this build, in the versions it recorded
+                    added = {concept_id for _, ids in self.captured for concept_id in ids}
+                    self.write_pairs(pair for pair in legacy_memberships(expansion) if pair[0] not in added)
+                self.set_versions_apart(True)
+            captured, self.captured = self.captured, []
+            still = set(expansion.concepts.filter(
+                id__in={concept_id for _, ids in captured for concept_id in ids}).values_list('id', flat=True))
+            for version, ids in captured:
+                self.write(version, ids & still)
+        else:
+            self.captured = []
+            if expansion.versions_apart:  # built under the rules before: no longer
+                self.memberships.delete()
+                self.set_versions_apart(None)
+
+    def set_versions_apart(self, value):
+        from core.collections.models import Expansion
+        self.expansion.versions_apart = value
+        Expansion.objects.filter(id=self.expansion.id).update(versions_apart=value)
+
+    def meet(self, versions):
+        """The versions a reference is evaluated in: a second version of one source decides"""
+        if self.on is not None:
+            return
+        for version in versions:
+            met = self.met.setdefault(self.head_id(version), set())
+            met.add(version.id)
+            if len(met) > 1:
+                self.decide()
+                return
+
+    def head_id(self, version):
+        """The id of the HEAD of the source `version` is a version of"""
+        from core.sources.models import Source
+        if version.version == HEAD:
+            return version.id
+        key = (version.organization_id, version.user_id, version.mnemonic)
+        if key not in self.heads:
+            self.heads[key] = Source.objects.filter(repository_q(version), version=HEAD).values_list(
+                'id', flat=True).first()
+        return self.heads[key]
+
+    def forced(self, reference):
+        rules = self.version_rules
+        return bool(rules and rules.force and rules.applies_to(reference) and rules.repository_of(
+            reference) in rules.force)
+
+    # --- recording ---
+    def capture(self, versions, concepts_updated):
+        """What an include evaluated in `versions` added while undecided (concepts_updated: the queryset it added, or
+        False), for decide()"""
+        if self.on is None and versions and concepts_updated is not False:
+            self.captured.append((versions[0], {concept.pk for concept in concepts_updated}))
+
+    def record(self, version, concept_ids):
+        """Concepts `version` selected that the build included: written when on, captured while undecided"""
+        if self.on:
+            self.write(version, concept_ids)
+        elif self.on is None and concept_ids:
+            self.captured.append((version, set(concept_ids)))
+
+    def record_found(self, results, included, batch):
+        """What code references a CodeReferenceBatch evaluated found in each version, of the concepts `included`,
+        recorded once a version"""
+        by_version = {}
+        for reference, versions, _ in results:
+            for version, concept_id in batch.found_by_version(reference, versions):
+                if concept_id in included:
+                    by_version.setdefault(version, set()).add(concept_id)
+        for version, concept_ids in by_version.items():
+            self.record(version, concept_ids)
+
+    def write(self, version, concept_ids):
+        """Memberships in `version` of these concepts; a concept of another source at that source's HEAD"""
+        from core.concepts.models import Concept
+        if not concept_ids:
+            return
+        head_id = self.head_id(version)
+        self.write_pairs(
+            (concept_id, version.id if parent_id == head_id else parent_id)
+            for concept_id, parent_id in Concept.objects.filter(id__in=concept_ids).values_list('id', 'parent_id'))
+
+    def write_pairs(self, pairs):
+        from core.collections.models import ConceptMembership
+        ConceptMembership.objects.bulk_create([
+            ConceptMembership(expansion_id=self.expansion.id, concept_id=concept_id, source_version_id=version_id)
+            for concept_id, version_id in pairs], ignore_conflicts=True, batch_size=MEMBERSHIP_BATCH_SIZE)
+
+    # --- includes and exclusions ---
+    def include(self, selection, apply_parameters):
+        """Each (version, concepts) a reference selected, with the expansion's parameters applied, added and recorded
+        in that version: the concepts it added (a queryset), or False when it selected nothing"""
+        from core.concepts.models import Concept
+        included, found = set(), False
+        for version, concepts in selection:
+            if not concepts.exists():
+                continue
+            found = True
+            ids = set(apply_parameters(concepts, True).values_list('id', flat=True))
+            if ids:
+                self.expansion.concepts.add(*ids)
+                self.write(version, ids)
+                included |= ids
+        return Concept.objects.filter(id__in=included) if found else False
+
+    def exclude(self, reference, selection):
+        """
+        Takes away what an exclusion removes (the module says what): (version, concepts) for each version it was
+        evaluated in. The concepts no longer members (a queryset), or False when it selected nothing
+        """
+        from core.concepts.models import Concept
+        selection = [(version, concepts) for version, concepts in selection if concepts.exists()]
+        if not selection:
+            return False
+        if reference.resource_version:  # those concept versions, in every version
+            doomed = reduce(or_, (Q(concept_id__in=concepts.values('id')) for _, concepts in selection))
+        elif not reference.system:
+            doomed = reduce(or_, (Q(source_version_id=version.id, concept_id__in=concepts.values('id'))
+                                  for version, concepts in selection))
+        else:
+            doomed = self.removed_by(reference, selection)
+        memberships = self.memberships
+        doomed = memberships.filter(doomed)
+        concept_ids = set(doomed.values_list('concept_id', flat=True))
+        doomed.delete()
+        gone = concept_ids - set(memberships.filter(concept_id__in=concept_ids).values_list('concept_id', flat=True))
+        if gone:
+            self.expansion.concepts.remove(*gone)
+        return Concept.objects.filter(id__in=gone)
+
+    def removed_by(self, reference, selection):
+        """The memberships an exclusion with a system removes (a Q), in each version of its source they're in"""
+        from core.sources.models import Source
+        own = {version.id: concepts for version, concepts in selection}
+        scoped, forced = is_scoped(reference, self.versions_match), self.forced(reference)
+        doomed = Q(pk__in=[])
+        for version in Source.objects.filter(
+                repository_q(selection[0][0]), id__in=self.memberships.values('source_version_id')):
+            if version.version == HEAD:
+                held = list(own.values())
+            elif version.id in own:
+                held = [own[version.id]]
+            elif scoped:
+                continue
+            elif can_be_at(reference, version, forced):
+                held = [reference.get_concepts(version)[0]]
+            else:
+                held = list(own.values())
+            doomed |= Q(source_version_id=version.id) & concepts_q(held, 'concept__versioned_object_id')
+        return doomed
+
+    def exclude_found(self, results, batch):
+        """Code references a CodeReferenceBatch evaluated, each taken away as an exclusion: the ids of the concepts no
+        longer members"""
+        from core.concepts.models import Concept
+        excluded = set()
+        for reference, versions, _ in results:
+            removed = self.exclude(reference, [
+                (version, Concept.objects.filter(id=concept_id))
+                for version, concept_id in batch.found_by_version(reference, versions)])
+            if removed is not False:
+                excluded |= set(removed.values_list('id', flat=True))
+        return excluded
+
+    def dedupe(self):
+        """One membership per concept per version, the newest concept version; with versionsMatch true, each concept
+        once, in its newest version. The expansion's concepts are then those that have one"""
+        from core.sources.models import Source
+        memberships = self.memberships
+        newest = memberships.order_by(
+            'source_version_id', 'concept__versioned_object_id', '-concept_id').distinct(
+            'source_version_id', 'concept__versioned_object_id').values('id')
+        memberships.exclude(id__in=newest).delete()
+        if self.versions_match == 'true':
+            rows = list(memberships.values_list('id', 'concept__versioned_object_id', 'source_version_id'))
+            rank = rank_versions(Source.objects.filter(id__in={row[2] for row in rows}))
+            kept = {}
+            for membership_id, concept, version_id in rows:
+                if concept not in kept or rank[version_id] < rank[kept[concept][1]]:
+                    kept[concept] = (membership_id, version_id)
+            memberships.exclude(id__in=[membership_id for membership_id, _ in kept.values()]).delete()
+        self.expansion.concepts.set(list(memberships.values_list('concept_id', flat=True).distinct()))
+
+    # --- value sets ---
+    def imported(self, reference):
+        """The value sets a reference names, as an intersection reads them, those it can apply"""
+        found = []
+        for version in reference.resolve_valueset_versions:
+            expansion = reference.valueset_expansions.get(version.id)
+            if expansion:
+                if version.id not in self.imports:
+                    self.imports[version.id] = ImportedValueSet(self, version, expansion)
+                found.append(self.imports[version.id])
+        return found
+
+    def import_versions(self, reference):
+        """The source versions a reference with value sets and no system is evaluated in: those the first value set
+        has members in"""
+        imported = self.imported(reference)
+        return imported[0].versions if imported and not reference.unapplied_valuesets else []
+
+    def split_saved(self, reference, versions, concepts):
+        """(version, concepts) for a reference's saved results, as a build that doesn't re-evaluate reads them: in each
+        version it resolves to that holds them, or, with value sets and no system, in each version its first value set
+        has them in"""
+        if len(versions) == 1:
+            return [(versions[0], concepts)]
+        if versions:
+            return [(version, concepts.filter(sources__id=version.id)) for version in versions]
+        imported = self.imported(reference)
+        return [(version, concepts.filter(id__in=imported[0].members_at(version).values('id')))
+                for version in imported[0].versions] if imported else []
+
+    def candidates(self, reference, system_version, member_version):
+        """
+        The concepts a reference with value sets starts from (CollectionReference.get_resource_queryset_from_system_and_
+        valueset): with a system, those of `system_version` that every value set holds there; with none, the first
+        value set's members in `member_version` that the others hold there. None when a value set can't be applied
+        """
+        if reference.unapplied_valuesets:
+            return None
+        imported = self.imported(reference)
+        if system_version is not None:
+            version, queryset = system_version, reference.get_system_queryset('concepts', system_version)
+            if queryset is None:
+                return None
+        else:
+            if not imported:
+                return None
+            version, queryset = member_version, imported[0].members_at(member_version)
+            imported = imported[1:]
+        for value_set in imported:
+            queryset = value_set.held_at(version, queryset)
+        return queryset
+
+
+class ImportedValueSet:
+    """A value set version a reference names, with its default expansion, as an intersection under FHIR's rules reads
+    it (the module says how)"""
+
+    def __init__(self, member_versions, collection_version, expansion):
+        self.member_versions, self.collection_version, self.expansion = member_versions, collection_version, expansion
+        self.versions_match = versions_match(expansion.parameters)
+        self.keeps_versions_apart = bool(expansion.versions_apart)
+
+    @cached_property
+    def recorded_ids(self):
+        return set(self.expansion.explicit_source_versions.values_list('id', flat=True)) | set(
+            self.expansion.evaluated_source_versions.values_list('id', flat=True))
+
+    @cached_property
+    def versions(self):
+        """The source versions it has members in"""
+        from core.collections.models import ConceptMembership
+        from core.sources.models import Source
+        if self.keeps_versions_apart:
+            return list(Source.objects.filter(id__in=ConceptMembership.objects.filter(
+                expansion_id=self.expansion.id).values('source_version_id')).order_by('id'))
+        members = self.expansion.concepts
+        return list(Source.objects.filter(
+            Q(id__in=self.recorded_ids, concepts__in=members.values('id')) |
+            Q(id__in=members.exclude(sources__id__in=self.recorded_ids).values('parent_id'))).distinct().order_by('id'))
+
+    def members_at(self, version):
+        """Its concept members in `version` (legacy_memberships' versions for an expansion built without the rules)"""
+        from core.collections.models import ConceptMembership
+        from core.concepts.models import Concept
+        if self.keeps_versions_apart:
+            return Concept.objects.filter(id__in=ConceptMembership.objects.filter(
+                expansion_id=self.expansion.id, source_version_id=version.id).values('concept_id'))
+        members = self.expansion.concepts
+        found = Q(id__in=members.filter(sources__id=version.id).values('id')) if version.id in self.recorded_ids \
+            else Q(pk__in=[])
+        if version.version == HEAD:
+            found |= Q(id__in=members.filter(parent_id=version.id).exclude(
+                sources__id__in=self.recorded_ids).values('id'))
+        return Concept.objects.filter(found)
+
+    @cached_property
+    def references(self):
+        """(include references, exclusions) to a code system, each with the source its system resolves to (the id of
+        its HEAD), resolved under the build's evaluation, once for each system written alike"""
+        resolved, includes, exclusions = {}, [], []
+        for reference in self.collection_version.references.exclude(system__isnull=True).exclude(system=''):
+            if reference.is_mapping:
+                continue
+            reference.set_evaluation(self.member_versions.evaluation)
+            key = (reference.system, reference.version, reference.resolution_namespace)
+            if key not in resolved:
+                version = reference.resolve_expression_system_version
+                resolved[key] = self.member_versions.head_id(version) if version else None
+            if resolved[key]:
+                (includes if reference.include else exclusions).append((reference, resolved[key]))
+        return includes, exclusions
+
+    def held_at(self, version, candidates):
+        """The candidates (concepts in `version`) it holds there"""
+        head_id = self.member_versions.head_id(version)
+        includes = [reference for reference, source in self.references[0] if source == head_id]
+        able = [reference for reference in includes if can_be_at(reference, version)]
+        if not able:  # none can be at that version: all of them count
+            return candidates.filter(versioned_object_id__in=self.expansion.concepts.values('versioned_object_id'))
+        held = [self.members_at(version)]
+        codes = {}  # creator id: (a reference of theirs, the codes of their plain code references), read in one query
+        for reference in able:
+            if stated_version(reference) == version.version:
+                continue  # its members in that version are its own
+            if reference.is_plain_code_reference:
+                codes.setdefault(reference.created_by_id, (reference, set()))[1].add(decode_string(reference.code))
+            else:
+                held.append(self.leaving(reference.get_concepts(version)[0], version, head_id))
+        for reference, creator_codes in codes.values():
+            if version.can_view_all_content(reference.created_by):
+                concepts = version.concepts.filter(mnemonic__in=creator_codes)
+                if version.is_head:
+                    concepts = concepts.filter(id=F('versioned_object_id'))
+                held.append(self.leaving(concepts, version, head_id))
+        return candidates.filter(concepts_q(held))
+
+    def leaving(self, concepts, version, head_id):
+        """The concepts its exclusions of that source leave in `version`"""
+        for exclusion in [reference for reference, source in self.references[1] if source == head_id]:
+            own = exclusion.resolve_system_version
+            if not own:
+                continue
+            if own.id == version.id or (
+                    not is_scoped(exclusion, self.versions_match) and can_be_at(exclusion, version)):
+                removed = exclusion.get_concepts(version)[0]
+            elif is_scoped(exclusion, self.versions_match):
+                continue
+            else:
+                removed = exclusion.get_concepts(own)[0]
+            concepts = concepts.exclude(versioned_object_id__in=removed.values('versioned_object_id'))
+        return concepts

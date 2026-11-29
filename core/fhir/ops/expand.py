@@ -21,7 +21,9 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
   designations with includeDesignations, and the version: a live release the caller is shown that holds the member's
   row, the expansion's explicit pin first, then its evaluated pin, then the newest. A versioned-object row carries
   the concept's newest content, so it uses the newest holding release of another, not deleted, version, whatever the
-  expansion pins. None without one, never HEAD or an unreleased version (as $validate-code answers).
+  expansion pins. None without one, never HEAD or an unreleased version (as $validate-code answers). An expansion that
+  keeps two versions of one code system apart (core.collections.member_versions) has a member for each version that
+  selected a concept: each reported in that version when it's a live release the caller is shown, else as above.
 - Inputs: activeOnly leaves retired concepts out; filter keeps the concepts whose code (as FHIR spells it) or one of
   whose names has a word starting with each of the filter's words, ignoring case; offset and count page the members in a
   fixed order (count at most FHIR_EXPAND_MAX_COUNT, which is also the default); count=0 answers the total alone. total
@@ -48,7 +50,7 @@ from django.db.models.lookups import Regex
 
 from core.collections.constants import UNRESOLVED_RESOURCE_VERSION_TYPE, REFERENCE_VALUESET_NOT_EXPANDED, \
     UNRESOLVED_FILTER_TYPE
-from core.collections.models import Expansion
+from core.collections.models import Expansion, ConceptMembership
 from core.collections.utils import is_mapping
 from core.common.constants import HEAD
 from core.common.serializers import IdentifierSerializer
@@ -228,7 +230,7 @@ def stored_expansion(value_set, user=None):
     """The value set version's default stored expansion, when it is one that can be served; else the 422 why not."""
     name = f'{value_set.canonical_url or value_set.uri}|{value_set.version}'
     expansion = Expansion.objects.filter(uri=value_set.expansion_uri).only(
-        'id', 'uri', 'created_at', 'is_processing', 'unresolved_repo_versions').first() if \
+        'id', 'uri', 'created_at', 'is_processing', 'unresolved_repo_versions', 'versions_apart').first() if \
         value_set.expansion_uri else None
     if expansion is None:
         raise outcomes.InvalidError(
@@ -364,19 +366,42 @@ class Expander:
                 output_field=JSONField())).values_list('id', 'release'))
         return found
 
+    def entries(self, members):
+        """An expansion that keeps versions apart: its (concept id, source version id) memberships of `members`, in a
+        fixed order; None for any other"""
+        if not self.expansion.versions_apart:
+            return None
+        return ConceptMembership.objects.filter(
+            expansion_id=self.expansion.id, concept_id__in=members.values('id')).order_by(
+            'concept_id', 'source_version_id').values_list('concept_id', 'source_version_id')
+
+    def shown(self, entries):
+        """{source version id: release} for the versions of these memberships that are live releases the caller is
+        shown"""
+        return dict(self.live_releases().filter(id__in={version_id for _, version_id in entries}).annotate(
+            release=JSONObject(version='version', url='canonical_url')).values_list('id', 'release'))
+
     def used(self):
         """Each code system and release of all members, including those held only in other versions: system|version."""
         members = self.members()
         rows = list(members.annotate(release=self.release()).values_list(
             'id', 'versioned_object_id', 'parent_id', 'release', 'parent__canonical_url', 'parent__uri').order_by())
         releases = self.releases(members, (row[:4] for row in rows))
-        used = {code_system(url, uri, releases[member]) for member, _, _, _, url, uri in rows}
+        entries = self.entries(members)
+        if entries is None:
+            used = {code_system(url, uri, releases[member]) for member, _, _, _, url, uri in rows}
+        else:
+            entries = list(entries)
+            shown, parents = self.shown(entries), {row[0]: row[4:] for row in rows}
+            used = {code_system(*parents[member], shown.get(version_id) or releases[member])
+                    for member, version_id in entries}
         return sorted(f'{system}|{version}' if version else system for system, version in used)
 
-    def page(self, ids):
+    def page(self, ids, entries=None):
         """
         The members `ids` names (the page offset and count chose), in a fixed order, with what each is shown with.
-        Releases, concepts and names are read for the page's members alone, however deep the offset.
+        Releases, concepts and names are read for the page's members alone, however deep the offset. `entries`: for an
+        expansion that keeps versions apart, the page's (concept id, source version id) memberships, one member each.
         """
         page = Concept.objects.filter(id__in=ids)
         concepts = page.annotate(release=self.release()).select_related('parent').only(
@@ -384,29 +409,43 @@ class Expander:
             'parent__default_locale', 'parent__supported_locales').prefetch_related('names').order_by('id')
         releases = self.releases(page, (
             (concept.id, concept.versioned_object_id, concept.parent_id, concept.release) for concept in concepts))
-        members = []
-        for concept in concepts:
+        shown = self.shown(entries) if entries is not None else {}
+
+        def member(concept, release):
             parent = concept.parent
-            system, version = code_system(parent.canonical_url, parent.uri, releases[concept.id])
-            members.append({
+            system, version = code_system(parent.canonical_url, parent.uri, release)
+            return {
                 'system': system, 'version': version, 'code': fhir_code(concept.mnemonic),
                 'display': display_of(concept, self.inputs.language), 'inactive': concept.retired or None,
                 'designations': designations(concept) if self.inputs.designations else None,
-            })
-        return members
+            }
+        if entries is None:
+            return [member(concept, releases[concept.id]) for concept in concepts]
+        by_id = {concept.id: concept for concept in concepts}
+        return [member(by_id[concept_id], shown.get(version_id) or releases[concept_id])
+                for concept_id, version_id in entries]
 
     def answer(self):
         matching = self.matching()
-        if self.inputs.filter:
+        offset = self.inputs.offset or 0
+        entries = self.entries(matching)
+        if entries is not None:  # a member for each version that selected a concept
+            total = entries.count()
+        elif self.inputs.filter:
             ids = list(matching.order_by('id').values_list('id', flat=True))
             total = len(ids)
         else:
             total = matching.count()
             ids = matching.order_by('id').values('id')
-        offset = self.inputs.offset or 0
+        used = self.used()
+        if not self.inputs.count:
+            contains = []
+        elif entries is not None:
+            page = list(entries[offset:offset + self.inputs.count])
+            contains = self.page({concept_id for concept_id, _ in page}, page) if page else []
+        else:
+            contains = self.page(ids[offset:offset + self.inputs.count])
         return {
             'value_set': self.value_set, 'identifier': self.expansion.uri, 'timestamp': self.expansion.created_at,
-            'total': total, 'offset': offset, 'parameters': self.inputs.echo,
-            'used': self.used(),
-            'contains': self.page(ids[offset:offset + self.inputs.count]) if self.inputs.count else [],
+            'total': total, 'offset': offset, 'parameters': self.inputs.echo, 'used': used, 'contains': contains,
         }
