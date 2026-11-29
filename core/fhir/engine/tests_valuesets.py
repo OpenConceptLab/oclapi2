@@ -57,9 +57,9 @@ class IncludeTest(unittest.TestCase):
     def test_a_whole_code_system(self):
         compose = compose_of(value_set('all', {'include': [{'system': SIMPLE}]}))
         self.assertEqual(walked(compose), ['code1', 'code2', 'code2a', 'code2aI', 'code2aII', 'code2b', 'code3'])
-        self.assertTrue(held(compose, 'code2aI'))
-        self.assertFalse(held(compose, 'nope'))
-        self.assertFalse(held(compose, 'code1', 'http://example.org/other'))
+        self.assertIs(held(compose, 'code2aI'), True)
+        self.assertIs(held(compose, 'nope'), False)
+        self.assertIs(held(compose, 'code1', 'http://example.org/other'), False)
         source = compose.includes[0]
         self.assertEqual((source.kind, source.hierarchical, source.path),
                          ('system', True, 'ValueSet.compose.include[0]'))
@@ -77,7 +77,7 @@ class IncludeTest(unittest.TestCase):
         self.assertEqual(next(compose.walk()).vs_concept, {'code': 'code3', 'display': 'Mine'})
         found = compose.matches(SIMPLE, 'code3')
         self.assertEqual((found.result, found.members[0].vs_concept['display']), (True, 'Mine'))
-        self.assertFalse(held(compose, 'code2'))
+        self.assertIs(held(compose, 'code2'), False)
         self.assertEqual(compose.includes[0].kind, 'concept')
 
     def test_filters_all_apply(self):
@@ -85,8 +85,8 @@ class IncludeTest(unittest.TestCase):
             {'property': 'concept', 'op': 'is-a', 'value': 'code2'},
             {'property': 'prop', 'op': '=', 'value': 'old'}]}]}))
         self.assertEqual(walked(compose), ['code2aI', 'code2b'])
-        self.assertTrue(held(compose, 'code2b'))
-        self.assertFalse(held(compose, 'code2a'))
+        self.assertIs(held(compose, 'code2b'), True)
+        self.assertIs(held(compose, 'code2a'), False)
         self.assertEqual((compose.includes[0].kind, compose.includes[0].hierarchical), ('filter', True))
 
     def test_includes_add_up_each_code_once(self):
@@ -99,7 +99,7 @@ class IncludeTest(unittest.TestCase):
     def test_inactive_codes_left_out_when_the_compose_says_so(self):
         compose = compose_of(value_set('active', {'inactive': False, 'include': [{'system': SIMPLE}]}))
         self.assertNotIn('code2', walked(compose))
-        self.assertFalse(held(compose, 'code2'))
+        self.assertIs(held(compose, 'code2'), False)
 
 
 class ExcludeTest(unittest.TestCase):
@@ -160,7 +160,7 @@ class VersionsTest(unittest.TestCase):
                                                   'include': [{'system': VERSION, 'version': '1.2.0'}],
                                                   'exclude': [{'system': VERSION, 'version': '1.0.0'}]}))
         self.assertEqual(walked(compose), ['code1', 'code2'])
-        self.assertTrue(held(compose, 'code1', VERSION))
+        self.assertIs(held(compose, 'code1', VERSION), True)
 
     def test_versions_match_true_merges_the_versions(self):
         """overload-all-merged: each code once, in the newest version that has it."""
@@ -186,7 +186,7 @@ class VersionsTest(unittest.TestCase):
         both = value_set('both', {'include': [{'system': VERSION, 'version': '1.0.0'},
                                               {'system': VERSION, 'version': '1.2.0'}]})
         compose = compose_of(both, items=parameters, base=False)
-        self.assertFalse(held(compose, 'code3', VERSION, '1.0.0'))
+        self.assertIs(held(compose, 'code3', VERSION, '1.0.0'), False)
         self.assertEqual([member.version for member in compose.matches(VERSION, 'code3').members], ['1.2.0'])
         self.assertEqual([member.version for member in compose.matches(VERSION, 'code1', '1.0.0').members],
                          ['1.0.0'])
@@ -222,11 +222,20 @@ class VersionsTest(unittest.TestCase):
         self.assertEqual(walked(compose), [])
         self.assertEqual([item.reason for item in compose.unknown], ['unknown-version'])
 
+    def test_a_fragment_leaves_membership_open_unless_an_enumeration_settles_it(self):
+        fragment = dict(ig_fixtures.simple(), content='fragment', url='http://example.org/fragment')
+        whole = compose_of(value_set('f', {'include': [{'system': 'http://example.org/fragment'}]}), fragment)
+        self.assertIsNone(held(whole, 'codeX', 'http://example.org/fragment'))
+        listed = compose_of(value_set('fe', {'include': [{'system': 'http://example.org/fragment', 'concept': [
+            {'code': 'code1'}, {'code': 'codeY'}]}]}), fragment)
+        self.assertIs(held(listed, 'codeX', 'http://example.org/fragment'), False)
+        self.assertIsNone(held(listed, 'codeY', 'http://example.org/fragment'))  # listed, and the fragment can't say
+
     def test_an_unknown_code_system(self):
         compose = compose_of(value_set('unknown', {'include': [{'system': 'http://example.org/unknown'},
                                                                {'system': SIMPLE}]}))
         self.assertIsNone(held(compose, 'x', 'http://example.org/unknown'))
-        self.assertTrue(held(compose, 'code1'))
+        self.assertIs(held(compose, 'code1'), True)
         self.assertEqual(compose.used_code_systems, [f'{SIMPLE}|0.1.0'])
 
 
@@ -235,8 +244,8 @@ class ImportTest(unittest.TestCase):
         some = value_set('some', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code1'}, {'code': 'code3'}]}]})
         compose = compose_of(value_set('outer', {'include': [{'valueSet': [VS + 'some']}]}), some)
         self.assertEqual(walked(compose), ['code1', 'code3'])
-        self.assertTrue(held(compose, 'code3'))
-        self.assertFalse(held(compose, 'code2'))
+        self.assertIs(held(compose, 'code3'), True)
+        self.assertIs(held(compose, 'code2'), False)
         self.assertEqual(compose.includes[0].kind, 'import')
         self.assertEqual(compose.used_value_sets, [VS + 'some|5.0.0'])
         self.assertEqual([info.url for info in compose.value_sets], [VS + 'outer', VS + 'some'])
@@ -256,13 +265,20 @@ class ImportTest(unittest.TestCase):
         compose = compose_of(value_set('both', {'include': [{'system': SIMPLE, 'filter': [
             {'property': 'prop', 'op': '=', 'value': 'old'}], 'valueSet': [VS + 'some']}]}), some)
         self.assertEqual(walked(compose), ['code1', 'code3'])
-        self.assertFalse(held(compose, 'code2b'))
+        self.assertIs(held(compose, 'code2b'), False)
 
     def test_a_contained_value_set_by_id(self):
         inner = value_set('inner', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code2'}]}]}, id='vs1')
         compose = compose_of(value_set('outer', {'include': [{'valueSet': ['#vs1']}]}, contained=[inner]))
         self.assertEqual(walked(compose), ['code2'])
         self.assertEqual(compose.used_value_sets, [])  # a contained value set is part of the one containing it
+
+    def test_a_missing_import_deeper_down_is_reported_at_the_top(self):
+        middle = value_set('middle', {'include': [{'valueSet': [VS + 'missing']}]})
+        compose = compose_of(value_set('outer', {'include': [{'valueSet': [VS + 'middle']}]}), middle)
+        self.assertIsNone(held(compose, 'code1'))
+        self.assertEqual([issue.message_id for issue in compose.issues], ['Unable_to_resolve_value_Set_'])
+        self.assertEqual(compose.missing_imports, [(VS + 'missing', None, False)])
 
     def test_a_missing_import_is_reported_and_leaves_membership_open(self):
         compose = compose_of(value_set('outer', {'include': [{'valueSet': [VS + 'missing']}]}))
@@ -315,8 +331,8 @@ class ImportTest(unittest.TestCase):
         compose.context.value_set = lambda url, version=None: StoredRepository(None, url)
         compose.context.value_set_provider = lambda stored: StoredValueSet()
         rebuilt = ValueSetCompose(compose.context, compose.resource)
-        self.assertTrue(held(rebuilt, 'stored1', 'http://example.org/s'))
-        self.assertFalse(held(rebuilt, 'other', 'http://example.org/s'))
+        self.assertIs(held(rebuilt, 'stored1', 'http://example.org/s'), True)
+        self.assertIs(held(rebuilt, 'other', 'http://example.org/s'), False)
         self.assertEqual([(member.system, member.code, member.vs_concept['code']) for member in rebuilt.walk()],
                          [('http://example.org/s', 'stored1', 'stored1')])
         self.assertEqual(rebuilt.systems_for_code('stored1'), ['http://example.org/s'])
@@ -347,14 +363,14 @@ class MembershipOfTest(unittest.TestCase):
         context = compose_of(value_set('all', {'include': [{'system': SIMPLE}]})).context
         found = membership_of(context, TxResource(value_set('all', {'include': [{'system': SIMPLE}]})))
         self.assertIsInstance(found, ValueSetCompose)
-        self.assertTrue(found.matches(SIMPLE, 'code2').result)
+        self.assertIs(found.matches(SIMPLE, 'code2').result, True)
 
     def test_a_stored_value_set_through_its_provider(self):
         context = compose_of(value_set('all', {'include': [{'system': SIMPLE}]})).context
         context.value_set_provider = lambda stored: self.Stored()
         found = membership_of(context, StoredRepository(None, VS + 'stored'))
-        self.assertTrue(found.matches(SIMPLE, 'code1').result)
-        self.assertFalse(found.matches(SIMPLE, 'code2').result)
+        self.assertIs(found.matches(SIMPLE, 'code1').result, True)
+        self.assertIs(found.matches(SIMPLE, 'code2').result, False)
         self.assertEqual(found.systems_for_code('code1'), [SIMPLE])
         self.assertEqual((found.url, found.version, found.includes, found.excludes, list(found.issues),
                           found.unknown, found.missing_imports, found.closed),

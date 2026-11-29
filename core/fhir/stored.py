@@ -39,6 +39,7 @@ from core.fhir.parameters import Coding, FhirParameters
 from core.fhir.properties import declarations, definition_of, property_values, recorded_value, standard_meaning
 from core.fhir.search import STATED_CONTENT
 from core.sources.models import Source
+from core.users.models import UserProfile
 
 CHUNK = 500  # the concepts one query of a walk reads
 # a FHIR hierarchy filter as a cascade reference: (cascade levels, whether the code itself is selected)
@@ -114,6 +115,8 @@ def include_concepts(version, include, provider, resolver):  # pylint: disable=t
     """
     from core.collections.models import CollectionReference  # pylint: disable=import-outside-toplevel
     user = getattr(resolver, 'user', None)
+    if not isinstance(user, UserProfile):  # an anonymous caller is no one: a reference by no one sees what's public
+        user = None
     system, pinned = drop_version(version.uri), version.version
 
     def evaluated(**more):

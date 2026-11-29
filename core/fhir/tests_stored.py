@@ -215,6 +215,14 @@ class StoredIncludeTest(HierarchyCorpusMixin, OCLTestCase):
                     self.selected({'system': SIMPLE, 'filter': [allowed, {'property': prop, 'op': op, 'value': value}]})
                 self.assertEqual(raised.exception.index, 1)
 
+    def test_an_anonymous_caller_sees_public_content(self):
+        """A reference with no creator sees what's public, as OCL's view rule has it; an anonymous user is no one."""
+        from django.contrib.auth.models import AnonymousUser  # pylint: disable=import-outside-toplevel
+        provider = StoredCodeSystemProvider(self.v1, FhirResolver({}, AnonymousUser()), SIMPLE)
+        concepts = include_concepts(self.v1, {'system': SIMPLE, 'concept': [{'code': 'code1'}]}, provider,
+                                    FhirResolver({}, AnonymousUser()))
+        self.assertEqual([provider.code(item) for item in concepts], ['code1'])
+
     def test_each_code_once(self):
         duplicate = ConceptFactory(parent=self.simple, mnemonic='code2a', version='v1.dup3', is_latest_version=False,
                                    versioned_object=self.v1_rows['code2a'].versioned_object, sources=[self.v1])

@@ -180,8 +180,10 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
         if provider is None:
             return [], [source.resolution]
         concept = provider.locate(code)
-        if concept is None:
-            return [], [source.resolution] if provider.content_mode() == 'fragment' else []
+        if concept is None:  # a fragment can't say a code isn't in it, but an enumeration that doesn't list it can
+            listed = not self.concepts or (code.casefold() if not provider.is_case_sensitive() else code) in \
+                source.enumerated
+            return [], [source.resolution] if provider.content_mode() == 'fragment' and listed else []
         chosen, entry = source.selects(concept)
         return [source.member(concept, entry)] if chosen else [], []
 
@@ -308,8 +310,8 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
         self.url, self.version = value_set.url, value_set.version
         self.key = self.key_of(value_set)
         self.chain = (*chain, self.key)
-        self.issues = Issues()
-        self.missing_imports = []  # (url, version, whether default-valueset-version named it), for $expand's message
+        self.own_issues = Issues()
+        self.own_missing = []  # (url, version, whether default-valueset-version named it), for $expand's message
         compose = self.data.get('compose') if isinstance(self.data.get('compose'), dict) else {}
         self.inactive_left_out = compose.get('inactive') is False
         self.versions_match = next((str(value).lower() for name, value in value_set_parameters(value_set)
@@ -343,9 +345,9 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
                 target = StoredImport(self.context, provider) if provider else None
         if target is None:
             named = f'{url}|{pinned}' if pinned else reference
-            self.issues.add(messages.issue('error', 'not-found', 'not-found', 'Unable_to_resolve_value_Set_',
-                                           value_set=named))
-            self.missing_imports.append(split(named, None) + (bool(pinned),))
+            self.own_issues.add(messages.issue('error', 'not-found', 'not-found', 'Unable_to_resolve_value_Set_',
+                                               value_set=named))
+            self.own_missing.append(split(named, None) + (bool(pinned),))
             return None
         if pinned:
             entry = ('default-valueset-version', f'{url}|{pinned}')
@@ -438,6 +440,23 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
         return [system for system in unique(systems) if self.matches(system, code).result]
 
     # --- what it used ---
+    @property
+    def issues(self):
+        """What it reports (a missing import), with what the value sets it imports report, however deep."""
+        found = Issues(self.own_issues)
+        for imported in self.imported:
+            for issue in imported.issues:
+                found.add(issue)
+        return found
+
+    @property
+    def missing_imports(self):
+        """The imports that couldn't be found, its own and its imports', however deep."""
+        found = list(self.own_missing)
+        for imported in self.imported:
+            found += [item for item in imported.missing_imports if item not in found]
+        return found
+
     @property
     def closed(self):
         return all(source.closed for source in self.includes)
