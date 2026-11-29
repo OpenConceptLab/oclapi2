@@ -131,3 +131,21 @@ def version_code_system(version='1.0.0'):
             'status': 'active', 'content': 'complete', 'caseSensitive': True,
             'concept': [{'code': 'code1', 'display': f'Display 1 ({tag})'},
                         {'code': 'code2', 'display': f'Display 2 ({tag})'}]}
+
+
+@fresh
+def display_languages(variant='en'):
+    """display/codesystem-{en,ende,ende-N,none}.json: English displays; German designations for both codes (ende),
+    for code2 only (ende-N); or displays in no stated language (none)."""
+    def concept(code, german=None):
+        found = {'code': code, 'display': f'Code{code[-1]}'}
+        if german:
+            found['designation'] = [{'language': 'de', 'value': german}]
+        return found
+    resource = {'resourceType': 'CodeSystem', 'url': f'{TEST}/CodeSystem/lang-{variant}', 'version': '1.0.0',
+                'status': 'active', 'content': 'complete', 'caseSensitive': True,
+                'concept': [concept('code1', 'Anzeige1' if variant == 'ende' else None),
+                            concept('code2', 'Anzeige21' if variant in ('ende', 'ende-N') else None)]}
+    if variant != 'none':
+        resource['language'] = 'en'
+    return resource

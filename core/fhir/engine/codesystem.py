@@ -20,6 +20,7 @@ system (core.fhir.engine.api.CodeSystemProvider).
 import re2
 
 from core.fhir.engine import api
+from core.fhir.engine.designations import Designations
 
 STANDARD = api.CONCEPT_PROPERTIES + '#'
 STANDARDS_STATUS = 'http://hl7.org/fhir/StructureDefinition/structuredefinition-standards-status'
@@ -229,15 +230,9 @@ class InMemoryCodeSystem(api.CodeSystemProvider):  # pylint: disable=too-many-pu
     def display(self, concept, languages=None):
         """Its display, or with languages the best designation for them (None when none fits and any other language
         won't do)."""
-        display = concept.data.get('display')
         if languages is None:
-            return display
-        usable = [item for item in self.designations(concept)
-                  if item.status not in INACTIVE and (item.is_display or item.use in (None, api.DISPLAY_USE))]
-        tag = languages.best([item.language for item in usable])
-        if tag:
-            return next(item.value for item in usable if item.language == tag)
-        return display if languages.wildcard or not languages else None
+            return concept.data.get('display')
+        return Designations(self, concept).display_for(languages)
 
     def definition(self, concept):
         return concept.data.get('definition')
