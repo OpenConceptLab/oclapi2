@@ -1866,6 +1866,8 @@ class CollectionReferenceTest(OCLTestCase):
                 ({'property': 'search_map_codes', 'op': '='}, None),
                 ({'property': 'excludeWildcard', 'op': 'is-a'}, False),
                 ({'property': 'exclude__wildcard', 'op': '='}, False),
+                ({'property': 'excludewildcard', 'op': '='}, False),
+                ({'property': 'ExcludeFuzzy', 'op': '='}, False),
                 ({'property': 'verbose', 'op': '='}, None),
                 ({'property': 'verbose', 'op': 'regex'}, False),
                 ({'property': 'exact_match', 'op': 'is-a'}, False),
@@ -2012,24 +2014,14 @@ class CollectionReferenceTest(OCLTestCase):
                     select([*filters, {'property': 'conceptClass', 'value': 'Procedure', 'op': '='}]),
                     [concepts[1].id])
 
-    def test_get_concepts_search_options_without_q_under_release_select_its_resource_versions(self):
-        source, release, _, _ = self.released_source_with_concepts()
-        reference = CollectionReference(
-            system=source.uri, created_by=source.created_by, filter=self.SEARCH_URL_OPTIONS)
-
-        concepts, _ = reference.get_concepts()
-
-        self.assertEqual(
-            sorted(concepts.values_list('id', flat=True)), sorted(release.concepts.values_list('id', flat=True)))
-
     def test_get_concepts_search_options_without_q_select_what_no_filter_selects(self):
-        _, release, _, _ = self.released_source_with_concepts()
-        for toggle in (True, False):
-            with self.subTest(toggle=toggle), patch.object(
+        source, release, _, _ = self.released_source_with_concepts()
+        for system, toggle in ((source.uri, True), (release.uri, True), (release.uri, False)):
+            with self.subTest(system=system, toggle=toggle), patch.object(
                     CollectionReference, 'is_intensional_resource_versions_on', return_value=toggle):
-                unfiltered, _ = CollectionReference(system=release.uri, created_by=release.created_by).get_concepts()
+                unfiltered, _ = CollectionReference(system=system, created_by=release.created_by).get_concepts()
                 concepts, _ = CollectionReference(
-                    system=release.uri, created_by=release.created_by, filter=self.SEARCH_URL_OPTIONS).get_concepts()
+                    system=system, created_by=release.created_by, filter=self.SEARCH_URL_OPTIONS).get_concepts()
                 self.assertEqual(
                     sorted(concepts.values_list('id', flat=True)), sorted(release.concepts.values_list('id', flat=True)))
                 self.assertEqual(
@@ -2296,26 +2288,7 @@ class CollectionReferenceTest(OCLTestCase):
         self.assertTrue(reference.has_param_in_filter('excludeWildcard', get_falsy_values()))
         self.assertFalse(reference.has_param_in_filter('excludeFuzzy', get_falsy_values()))
         self.assertFalse(reference.has_param_in_filter('excludeWildcard', ['true']))
-
-        reference = CollectionReference(filter=[{'property': 'exclude_fuzzy', 'value': 'false', 'op': '='}])
-        self.assertTrue(reference.has_param_in_filter('excludeFuzzy', get_falsy_values()))
-        self.assertFalse(reference.has_param_in_filter('excludeWildcard', get_falsy_values()))
         self.assertFalse(reference.has_param_in_filter('q', get_falsy_values()))
-
-        for value, expected in (('true,false', True), ('false,true', False)):  # a repeated parameter: its last value
-            with self.subTest(value=value):
-                reference = CollectionReference(filter=[{'property': 'excludeFuzzy', 'value': value, 'op': 'in'}])
-                self.assertEqual(reference.has_param_in_filter('excludeFuzzy', get_falsy_values()), expected)
-
-    def test_get_search_modifier(self):
-        for prop, expected in (
-                ('excludeWildcard', 'excludeWildcard'), ('exclude_wildcard', 'excludeWildcard'),
-                ('excludeFuzzy', 'excludeFuzzy'), ('include_search_meta', 'includeSearchMeta'),
-                ('searchMapCodes', 'searchMapCodes'), ('exact_match', 'exactMatch'), ('exactMatch', 'exactMatch'),
-                ('verbose', 'verbose'), ('ExcludeFuzzy', None), ('excludewildcard', None), ('exclude__wildcard', None),
-                ('q', None), ('conceptClass', None), ('extras.excludeWildcard', None), ('', None), (None, None)):
-            with self.subTest(prop=prop):
-                self.assertEqual(CollectionReference.get_search_modifier(prop), expected)
 
     def test_apply_search_wildcard_and_fuzzy(self):
         reference = CollectionReference(

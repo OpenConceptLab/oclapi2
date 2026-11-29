@@ -1178,9 +1178,11 @@ class CollectionReference(models.Model):
         """Whether the filter sets the search option `param`, in either spelling, to one of `expected_values`: its last
         value, as the search API reads a repeated parameter"""
         modifier = self.get_search_modifier(param)
+        if not modifier:
+            return False
         values = [
             value for filter_def in self.filter or []  # pylint:disable=not-an-iterable
-            if modifier and self.get_search_modifier(filter_def.get('property')) == modifier
+            if self.get_search_modifier(filter_def.get('property')) == modifier
             for value in self.get_filter_values(filter_def)]
         return bool(values) and values[-1] in expected_values
 
