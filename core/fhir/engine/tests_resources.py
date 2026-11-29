@@ -1,0 +1,239 @@
+"""
+Tests for reading the terminology resources a request carries (core.fhir.engine.resources): what's carried
+(tx-resource, an inline valueSet or codeSystem), malformed input named at its element, the limits, R4's cross-version
+extensions read as R5, and finding a resource by canonical and version.
+"""
+import copy
+import unittest
+
+from core.fhir.engine.resources import (
+    EXT_COMPOSE_PROPERTY, EXT_FILTER_OP, EXT_VERSION_ALGORITHM, RequestResources, ResourceError, TooManyResources,
+    TxResource, carried, check_limits, check_resource, concept_count, is_absolute_url, r5_shaped)
+from core.fhir.parameters import FhirParameters
+
+SIMPLE = 'http://hl7.org/fhir/test/CodeSystem/simple'
+VERSION = 'http://hl7.org/fhir/test/CodeSystem/version'
+
+
+def code_system(url=SIMPLE, version='0.1.0', concepts=None, **more):
+    return {'resourceType': 'CodeSystem', 'url': url, 'version': version, 'status': 'active', 'content': 'complete',
+            'concept': concepts if concepts is not None else [{'code': 'code1', 'display': 'Display 1'}], **more}
+
+
+def value_set(url='http://hl7.org/fhir/test/ValueSet/simple-all', **more):
+    return {'resourceType': 'ValueSet', 'url': url, 'status': 'active',
+            'compose': {'include': [{'system': SIMPLE}]}, **more}
+
+
+class CarriedTest(unittest.TestCase):
+    def test_what_a_request_carries_at_the_top(self):
+        first, second, inline = code_system(), code_system(VERSION), value_set()
+        parameters = FhirParameters([('tx-resource', first), ('url', 'x'), ('valueSet', inline),
+                                     ('tx-resource', second)])
+        self.assertEqual(carried(parameters), [first, inline, second])
+
+
+class CheckResourceTest(unittest.TestCase):
+    def assert_names(self, resource, expression, where='tx-resource'):
+        with self.assertRaises(ResourceError) as raised:
+            check_resource(resource, where)
+        self.assertEqual(raised.exception.expression, expression)
+        return str(raised.exception)
+
+    def test_well_formed_resources(self):
+        for resource in (code_system(), value_set(), {'resourceType': 'ConceptMap', 'url': 'http://x', 'group': [
+                {'source': SIMPLE, 'element': [
+                    {'code': 'code1', 'target': [{'code': 'a', 'relationship': 'equivalent'}]}]}]},
+                {'resourceType': 'NamingSystem', 'name': 'other types are carried as they are'}):
+            with self.subTest(resource['resourceType']):
+                check_resource(resource, 'tx-resource')
+
+    def test_not_a_resource(self):
+        message = self.assert_names('http://x', 'tx-resource')
+        self.assertIn('tx-resource', message)
+        self.assert_names({'url': SIMPLE}, 'tx-resource')
+
+    def test_a_code_system_named_at_the_element(self):
+        message = self.assert_names(code_system(concepts=[{'code': 'a'}, {'code': 7}]), 'CodeSystem.concept[1].code')
+        self.assertIn(SIMPLE, message)
+        self.assert_names(code_system(concepts='x'), 'CodeSystem.concept')
+        self.assert_names(code_system(concepts=[{'code': 'a', 'concept': [{'display': 'no code'}]}]),
+                          'CodeSystem.concept[0].concept[0].code')
+        self.assert_names(code_system(url=5), 'CodeSystem.url')
+        self.assert_names(code_system(caseSensitive='yes'), 'CodeSystem.caseSensitive')
+        self.assert_names(code_system(concepts=[{'code': 'a', 'designation': [{'language': 'de'}]}]),
+                          'CodeSystem.concept[0].designation[0].value')
+        self.assert_names(code_system(concepts=[{'code': 'a', 'property': [{'code': 'p'}]}]),
+                          'CodeSystem.concept[0].property[0]')
+        self.assert_names(code_system(property=[{'type': 'code'}]), 'CodeSystem.property[0].code')
+
+    def test_a_value_set_named_at_the_element(self):
+        self.assert_names(value_set(compose={'include': {'system': SIMPLE}}), 'ValueSet.compose.include')
+        self.assert_names(value_set(compose={'include': [{'system': SIMPLE, 'concept': [{'display': 'x'}]}]}),
+                          'ValueSet.compose.include[0].concept[0].code')
+        self.assert_names(value_set(compose={'include': [{'system': SIMPLE}], 'exclude': [{'valueSet': [3]}]}),
+                          'ValueSet.compose.exclude[0].valueSet[0]')
+        self.assert_names(value_set(compose={'include': [{'system': SIMPLE, 'filter': [{'op': 'is-a'}]}]}),
+                          'ValueSet.compose.include[0].filter[0].property')
+
+    def test_a_filter_without_a_value_is_read(self):
+        """The IG reports a filter with no value when it's used (UNABLE_TO_HANDLE_SYSTEM_FILTER_WITH_NO_VALUE)."""
+        check_resource(value_set(compose={'include': [{'system': SIMPLE, 'filter': [
+            {'property': 'concept', 'op': 'is-a'}]}]}), 'tx-resource')
+
+    def test_a_concept_map_named_at_the_element(self):
+        self.assert_names({'resourceType': 'ConceptMap', 'group': [{'element': [{'target': [{'code': 5}]}]}]},
+                          'ConceptMap.group[0].element[0].target[0].code')
+
+    def test_contained_resources_are_checked_too(self):
+        resource = value_set(contained=[value_set(url=7)])
+        self.assert_names(resource, 'ValueSet.contained[0].url')
+
+    def test_nesting_too_deep(self):
+        concept = {'code': 'leaf'}
+        for depth in range(200):
+            concept = {'code': f'c{depth}', 'concept': [concept]}
+        self.assert_names(code_system(concepts=[concept]), 'CodeSystem.concept' + '[0].concept' * 99)
+
+
+class LimitsTest(unittest.TestCase):
+    def test_concepts_count_however_deep(self):
+        concepts = [{'code': 'a', 'concept': [{'code': 'b'}, {'code': 'c', 'concept': [{'code': 'd'}]}]}, {'code': 'e'}]
+        self.assertEqual(concept_count(concepts, 100), 5)
+        self.assertEqual(concept_count(None, 100), 0)
+        with self.assertRaises(ResourceError):
+            concept_count('x', 100)
+
+    def test_too_many_resources_or_concepts(self):
+        check_limits([code_system(), value_set()], 2, 10)
+        with self.assertRaises(TooManyResources):
+            check_limits([code_system(), value_set(), value_set()], 2, 10)
+        with self.assertRaises(TooManyResources):
+            check_limits([code_system(concepts=[{'code': str(n)} for n in range(11)])], 2, 10)
+        with self.assertRaises(TooManyResources):  # contained code systems count
+            check_limits([value_set(contained=[code_system(concepts=[{'code': str(n)} for n in range(11)])])], 2, 10)
+
+
+class R5ShapedTest(unittest.TestCase):
+    def test_r4_cross_version_extensions_read_as_r5(self):
+        r4 = value_set(extension=[{'url': EXT_VERSION_ALGORITHM, 'valueString': 'semver'}], compose={
+            'extension': [{'url': EXT_COMPOSE_PROPERTY, 'valueCode': 'prop'}],
+            'include': [{'system': SIMPLE, 'filter': [
+                {'property': 'concept', 'value': 'code2', '_op': {'extension': [
+                    {'url': EXT_FILTER_OP, 'valueCode': 'child-of'}]}}],
+                'concept': [{'code': 'code1', 'designation': [{'value': 'x', 'extension': [{
+                    'url': 'http://hl7.org/fhir/5.0/StructureDefinition/'
+                           'extension-ValueSet.compose.include.concept.designation.additionalUse',
+                    'valueCoding': {'system': 'http://example.org', 'code': 'u'}}]}]}]}]})
+        before = copy.deepcopy(r4)
+        read = r5_shaped(r4)
+        self.assertEqual(r4, before)
+        self.assertEqual(read['versionAlgorithmString'], 'semver')
+        self.assertNotIn('extension', read)
+        self.assertEqual(read['compose']['property'], ['prop'])
+        self.assertNotIn('extension', read['compose'])
+        self.assertEqual(read['compose']['include'][0]['filter'][0], {'property': 'concept', 'value': 'code2',
+                                                                      'op': 'child-of'})
+        self.assertEqual(read['compose']['include'][0]['concept'][0]['designation'][0],
+                         {'value': 'x', 'additionalUse': [{'system': 'http://example.org', 'code': 'u'}]})
+
+    def test_the_code_system_spelling_and_a_coding(self):
+        r4 = code_system(extension=[{
+            'url': 'http://hl7.org/fhir/5.0/StructureDefinition/extension-CodeSystem.versionAlgorithm',
+            'valueCoding': {'system': 'http://hl7.org/fhir/version-algorithm', 'code': 'semver'}}])
+        self.assertEqual(r5_shaped(r4)['versionAlgorithmCoding']['code'], 'semver')
+
+    def test_r5_is_unchanged(self):
+        r5 = value_set(versionAlgorithmString='semver')
+        self.assertEqual(r5_shaped(r5), r5)
+
+
+class TxResourceTest(unittest.TestCase):
+    def test_its_identity(self):
+        resource = TxResource(code_system(versionAlgorithmString='semver', id='simple'))
+        self.assertEqual((resource.resource_type, resource.url, resource.version, resource.id, resource.canonical,
+                          resource.version_algorithm, resource.is_supplement),
+                         ('CodeSystem', SIMPLE, '0.1.0', 'simple', f'{SIMPLE}|0.1.0', 'semver', False))
+        self.assertEqual(resource.get('status'), 'active')
+        self.assertEqual(resource.data['content'], 'complete')
+        supplement = TxResource(code_system(url='http://x/supp', content='supplement', supplements=SIMPLE))
+        self.assertEqual((supplement.is_supplement, supplement.supplements), (True, SIMPLE))
+
+    def test_contained_by_id_within_its_container_only(self):
+        inner = value_set(url='http://x/inner', id='vs1')
+        outer = TxResource(value_set(contained=[inner, value_set(url='http://x/other', id='vs2')]))
+        found = outer.contained('#vs1')
+        self.assertEqual((found.url, found.container), ('http://x/inner', outer))
+        self.assertEqual(found.contained('#vs2').url, 'http://x/other')  # a sibling, through the container
+        self.assertIsNone(outer.contained('#nope'))
+        self.assertIsNone(outer.contained('vs1'))
+
+
+class RequestResourcesTest(unittest.TestCase):
+    def resources(self, *items):
+        return RequestResources.from_parameters(FhirParameters(list(items)), 100, 10000)
+
+    def test_from_a_request(self):
+        found = self.resources(('tx-resource', code_system()), ('valueSet', value_set()),
+                               ('codeSystem', code_system(VERSION, '1.0.0')))
+        self.assertEqual([resource.url for resource in found], [SIMPLE, 'http://hl7.org/fhir/test/ValueSet/simple-all',
+                                                                VERSION])
+        self.assertEqual(found.inline_value_set.url, 'http://hl7.org/fhir/test/ValueSet/simple-all')
+        self.assertEqual(found.inline_code_system.url, VERSION)
+        self.assertEqual([resource.url for resource in found.all('CodeSystem')], [SIMPLE, VERSION])
+
+    def test_malformed_input_names_where_it_was_carried(self):
+        with self.assertRaises(ResourceError) as raised:
+            self.resources(('tx-resource', code_system()), ('tx-resource', code_system(concepts=[{'code': 1}])))
+        self.assertIn('tx-resource[1]', str(raised.exception))
+        self.assertEqual(raised.exception.expression, 'CodeSystem.concept[0].code')
+        with self.assertRaises(ResourceError) as raised:
+            self.resources(('valueSet', 'http://x'))
+        self.assertEqual(raised.exception.expression, 'valueSet')
+
+    def test_over_the_limits(self):
+        with self.assertRaises(TooManyResources):
+            RequestResources.from_parameters(FhirParameters([('tx-resource', code_system())] * 3), 2, 10000)
+
+    def test_r4_is_read_as_r5(self):
+        found = self.resources(('tx-resource', value_set(
+            extension=[{'url': EXT_VERSION_ALGORITHM, 'valueString': 'semver'}])))
+        self.assertEqual(found.all()[0].version_algorithm, 'semver')
+
+    def test_find_by_canonical_and_version(self):
+        found = self.resources(('tx-resource', code_system(VERSION, '1.0.0', versionAlgorithmString='semver')),
+                               ('tx-resource', code_system(VERSION, '1.2.0', versionAlgorithmString='semver')),
+                               ('tx-resource', code_system()))
+        self.assertEqual(found.find('CodeSystem', VERSION).version, '1.2.0')
+        self.assertEqual(found.find('CodeSystem', VERSION, '1.0.0').version, '1.0.0')
+        self.assertEqual(found.find('CodeSystem', f'{VERSION}|1.0.0').version, '1.0.0')
+        self.assertEqual(found.find('CodeSystem', VERSION, '1.x.x').version, '1.2.0')
+        self.assertIsNone(found.find('CodeSystem', VERSION, '1'))
+        self.assertIsNone(found.find('ValueSet', VERSION))
+        self.assertIsNone(found.find('CodeSystem', 'http://unknown'))
+        self.assertEqual(found.versions('CodeSystem', VERSION), ['1.0.0', '1.2.0'])
+
+    def test_a_resource_carried_twice_is_found_once(self):
+        found = self.resources(('tx-resource', code_system()), ('tx-resource', code_system()))
+        self.assertEqual(found.versions('CodeSystem', SIMPLE), ['0.1.0'])
+
+    def test_contained_resources_are_not_found_at_the_top(self):
+        found = self.resources(('tx-resource', value_set(contained=[value_set(url='http://x/inner', id='i')])))
+        self.assertIsNone(found.find('ValueSet', 'http://x/inner'))
+
+    def test_made_from_resources(self):
+        found = RequestResources([TxResource(code_system())])
+        self.assertEqual(found.find('CodeSystem', SIMPLE).version, '0.1.0')
+        self.assertIsNone(found.inline_value_set)
+
+
+class AbsoluteUrlTest(unittest.TestCase):
+    def test_absolute_urls(self):
+        for url, expected in ((SIMPLE, True), ('urn:oid:1.2.3', True), ('urn:ietf:bcp:47', True), ('Location1', False),
+                              ('/orgs/CIEL/sources/CIEL/', False), ('#vs1', False), ('', False), (None, False)):
+            with self.subTest(url):
+                self.assertEqual(is_absolute_url(url), expected)
+
+
+if __name__ == '__main__':
+    unittest.main()
