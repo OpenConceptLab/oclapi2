@@ -170,6 +170,13 @@ class VersionsTest(unittest.TestCase):
                          [('1.2.0', 'code1'), ('1.2.0', 'code2')])
         self.assertEqual([member.version for member in compose.matches(VERSION, 'code1').members], ['1.2.0'])
 
+    def test_versions_match_true_streams(self):
+        """The first member comes before the rest are read, so a paged expansion stays within the build limit."""
+        compose = compose_of(value_set('merged', {'extension': [versions_match('true')], 'include': [
+            {'system': VERSION, 'version': '1.0.0'}, {'system': VERSION, 'version': '1.2.0'}]}), build_limit=1)
+        first = next(compose.walk())
+        self.assertEqual((first.version, first.code), ('1.2.0', 'code1'))
+
     def test_a_coding_s_version_counts_where_an_include_can_be_at_it(self):
         """overload validate-bad-v1code4: code3 is only in 1.2.0, so a 1.0.0 coding isn't a member, though the
         1.2.0 include holds the code; with no include that can be at its version, the others' members count."""
@@ -353,6 +360,7 @@ class MembershipOfTest(unittest.TestCase):
                           found.unknown, found.missing_imports, found.closed),
                          (VS + 'stored', 'v1', [], [], [], [], [], True))
         self.assertEqual([info.url for info in found.value_sets], [VS + 'stored'])
+        self.assertEqual((found.resource, found.imported, found.data), (None, [], {}))  # nothing carried to read
 
     def test_a_stored_value_set_without_a_provider(self):
         context = compose_of(value_set('all', {'include': [{'system': SIMPLE}]})).context

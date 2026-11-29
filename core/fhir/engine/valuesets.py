@@ -22,6 +22,7 @@ A value set's compose, resolved for one request: what $validate-code asks one co
 """
 import copy
 from collections import namedtuple
+from functools import cmp_to_key
 
 from core.fhir.engine import api, messages, versions
 from core.fhir.engine.context import StoredRepository, split
@@ -263,6 +264,7 @@ class StoredImport:  # pylint: disable=too-many-instance-attributes
         self.url, self.version = provider.url(), provider.version()
         self.includes, self.excludes, self.unknown, self.missing_imports = [], [], [], []
         self.used_code_systems, self.used_value_sets, self.issues = [], [], Issues()
+        self.resource, self.data, self.imported = None, {}, []  # no definition carried: nothing more to read
         status = provider.status() or {}
         self.value_sets = [ValueSetInfo(provider.url(), provider.version(), status.get('status'),
                                         status.get('experimental'), status.get('standards_status'))]
@@ -393,9 +395,21 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
     def removed(self, member):
         return any(source.removes(member) for source in self.excludes)
 
-    def each_member(self):
+    def newest_first(self):
+        """The includes with each code system's newest version first (compose order otherwise), so that with
+        versionsMatch true a code's first member is in the newest version that has it."""
+        systems = list(dict.fromkeys(source.system for source in self.includes))
+        return sorted(self.includes, key=cmp_to_key(lambda left, right: (
+            systems.index(left.system) - systems.index(right.system)) or (
+            -versions.compare(left.version or '', right.version or '') if left.system and left.version and
+            right.version else 0)))
+
+    def walk(self):
+        """Every member, each code of each version once (each code once, in its newest version, with versionsMatch
+        true), as it's read: bounded by the build limit and the deadline."""
+        merging = self.versions_match == 'true'
         seen, count = set(), 0
-        for source in self.includes:
+        for source in self.newest_first() if merging else self.includes:
             for member in source.members():
                 count += 1
                 if count > self.context.build_limit:
@@ -403,17 +417,10 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
                                          value_set=self.url or '', limit=self.context.expansion_limit)
                 if count % CHECK_EVERY == 0:
                     self.context.check_time()
-                key = (member.system, member.version, member.code)
+                key = (member.system, member.code) if merging else (member.system, member.version, member.code)
                 if key not in seen and not self.removed(member):
                     seen.add(key)
                     yield member
-
-    def walk(self):
-        """Every member, each code of each version once (each code once with versionsMatch true), in order: bounded
-        by the build limit and the deadline."""
-        if self.versions_match == 'true':
-            return iter(self.merged(list(self.each_member())))
-        return self.each_member()
 
     def systems_for_code(self, code):
         """The code systems in which the value set holds the code (to infer a coding's system). One it includes that
