@@ -29,7 +29,7 @@ from core.collections.constants import (
     EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS,
     VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
-from core.collections.imports import ValueSetImports, version_parameters
+from core.collections.imports import ValueSetImports, version_parameters, PROPAGATED_TYPES
 from core.collections.version_rules import DEFAULT_VALUESET_VERSION, VersionRules, canonical_key, held_apart, \
     repository_key, repository_of
 from core.collections.member_versions import MemberVersions, VERSIONS_MATCH
@@ -1617,6 +1617,11 @@ class CollectionReference(models.Model):
         return [version for _, version in self.resolved_valuesets if version.id]
 
     @cached_property
+    def valueset_parameter_misses(self):
+        """{value set: the default-valueset-version entry that gave it a version that doesn't exist}"""
+        return {}
+
+    @cached_property
     def viewable_valueset_version_ids(self):
         return {
             version.id for version in self.resolve_valueset_versions if version.can_view_all_content(self.created_by)}
@@ -1670,6 +1675,8 @@ class CollectionReference(models.Model):
             alone = repository_key(version) if version.id else None  # what the URL names here without a version
             given = self._value_set_versions.find(alone, canonical_key(url, alone))
             if given:  # the version given, or none when it doesn't exist: never the lock
+                if not given.version:
+                    self.valueset_parameter_misses[valueset] = given.entry
                 return given.version or Collection()
         if version.id and self.collection_id and not is_explicit:
             locked_versions = self.collection.locked_collection_versions if self._valueset_locks is None else \
@@ -1692,7 +1699,7 @@ class CollectionReference(models.Model):
 
     VALUESET_RESOLUTION_CACHE = (
         'resolved_valuesets', 'resolve_valueset_versions', 'resolve_valueset_versions_with_unresolved',
-        'viewable_valueset_version_ids', 'valueset_expansions', 'unapplied_valuesets')
+        'viewable_valueset_version_ids', 'valueset_expansions', 'unapplied_valuesets', 'valueset_parameter_misses')
 
     def clear_resolution_cache(self):
         for attr in ('resolution_namespace', 'resolve_system_version', 'resolve_expression_system_version',
@@ -1715,6 +1722,8 @@ class CollectionReference(models.Model):
                 entry = {'url': valueset, 'namespace': self.resolution_namespace, 'type': 'reference.valueset'}
                 if unapplied[valueset] in (REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_VALUESET_LOOP):
                     entry['reason'] = unapplied[valueset]  # it exists: not answered as one not found
+                if valueset in self.valueset_parameter_misses:  # as a reference.system entry names its parameter
+                    entry['parameter'] = self.valueset_parameter_misses[valueset]
                 unresolved.append(entry)
         return explicit, evaluated, unresolved
 
@@ -2530,14 +2539,17 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         # and the versions it was evaluated in
         selection = []
         evaluated_in = []
-        imports = None  # how its value set references read their imports under FHIR's rules: made when one asks
+        # how its value set references read their imports under FHIR's rules, made when one asks: one that reuses
+        # saved results checks only for loops
+        imports = None
 
         def get_imports(ref):
             nonlocal imports
-            if not ref.valueset or not should_reevaluate:
+            if not ref.valueset:
                 return None
             if imports is None:
-                imports = ValueSetImports(build_evaluation, self.collection_version, self.parameters) if \
+                imports = ValueSetImports(
+                    build_evaluation, self.collection_version, self.parameters, evaluates=should_reevaluate) if \
                     build_evaluation.fhir_rules else False
             return imports or None
 
@@ -3069,7 +3081,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         if is_reevaluating:
             keys.update(
                 (entry_type, 'via', valueset) for valueset in reference.valueset or []
-                for entry_type in ('reference.system', VERSION_CHECK_FAILED_TYPE))
+                for entry_type in PROPAGATED_TYPES)
         keys.add((UNRESOLVED_FILTER_TYPE, reference.expression, reference.include))
         if reference.system:
             keys.add(('reference.system', reference.system, reference.version or None))
@@ -3303,7 +3315,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         entries = []
         recorded = None
         for entry in self.unresolved_repo_versions or []:
-            if entry.get('reason') and entry.get('type') == 'reference.valueset':
+            if entry.get('via'):  # met evaluating a value set again: what it is only to a reader who can view it
+                if recorded is None:
+                    recorded = self.get_recorded_collection_versions()
+                versions = self.get_valueset_entry_versions(entry['via'], entry.get('via_namespace'), recorded)
+                if not versions or not all(_version.has_view_access(user) for _version in versions):
+                    entry = {'type': entry.get('type'), 'via': entry['via']}
+            elif entry.get('reason') and entry.get('type') == 'reference.valueset':
                 if recorded is None:
                     recorded = self.get_recorded_collection_versions()
                 versions = self.get_valueset_entry_versions(entry.get('url'), entry.get('namespace'), recorded)

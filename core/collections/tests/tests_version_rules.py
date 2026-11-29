@@ -416,7 +416,9 @@ class DefaultValueSetVersionTest(VersionRulesTestMixin, OCLTestCase):
     def test_one_that_does_not_exist_is_not_found_and_never_falls_back(self):
         """The IG's indirect-expand-zero-pinned-wrong"""
         self.assertEqual(self.expand(ON, **{'default-valueset-version': f'{VALUE_SET}|3.0.0'}), set())
-        self.assertEqual(self.unresolved(), [{'url': VALUE_SET, 'namespace': None, 'type': 'reference.valueset'}])
+        self.assertEqual(self.unresolved(), [{
+            'url': VALUE_SET, 'namespace': None, 'type': 'reference.valueset',
+            'parameter': f'{VALUE_SET}|3.0.0'}])
 
     def test_it_applies_to_the_value_set_whatever_url_the_reference_names_it_by(self):
         self.collection.references.update(valueset=[self.value_set.uri])
