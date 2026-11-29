@@ -15,8 +15,10 @@ from core.collections.health import ExpansionHealth
 from core.collections.models import CollectionReference, ExpansionParameters
 from core.collections.serializers import ExpansionParametersValidationMixin
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
-from core.collections.version_rules import VersionRule, repository_key
+from core.collections.version_rules import Rules, VersionRule, canonical_key, held_apart, repository_key
+from core.common.models import ReferenceResolution
 from core.common.tests import OCLTestCase
+from core.common.utils import is_canonical_uri
 from core.concepts.tests.factories import ConceptFactory
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.models import Source
@@ -445,7 +447,8 @@ class DefaultValueSetVersionTest(VersionRulesTestMixin, OCLTestCase):
         reference.set_valueset_locks([self.value_set_versions['1.0.0']])
         self.assertEqual(reference.resolve_valueset_version(VALUE_SET), self.value_set_versions['1.0.0'])
         given = VersionRule(f'{VALUE_SET}|2.0.0', '2.0.0', self.value_set_versions['2.0.0'])
-        reference.set_valueset_locks([self.value_set_versions['1.0.0']], {repository_key(self.value_set): given})
+        reference.set_valueset_locks(
+            [self.value_set_versions['1.0.0']], Rules({repository_key(self.value_set): given}))
         self.assertEqual(reference.resolve_valueset_version(VALUE_SET), self.value_set_versions['2.0.0'])
 
     def test_without_the_rules_it_is_not_applied(self):
@@ -464,3 +467,168 @@ class DefaultValueSetVersionTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(ExpansionParameters.get_unsupported_keys(parameters), [])
         self.assertEqual(ExpansionParametersValidationMixin.validate_parameters(parameters), parameters)
         self.assertEqual(ExpansionParameters.get_unsupported_keys({'nope': 1}), ['nope'])
+
+
+class ReleasesOnly(ReferenceResolution):
+    """FHIR's default version: the latest release, never HEAD"""
+
+    def version(self, repository, version):
+        if not version and repository.is_head:
+            return repository.get_latest_released_version(exclude_head=True)
+        return super().version(repository, version)
+
+
+class HoldersEvaluation(ExpansionEvaluation):
+    """FHIR's resolution of a canonical URL (core.fhir.resolve), as a request-time evaluation resolves: with no version
+    named, the latest release, never HEAD; with one named (decision 9), when the repository the resolver picks holds no
+    version so named, the lowest-id other repository with the canonical URL that does"""
+
+    def __init__(self):
+        super().__init__(fhir_rules=True, resolution=ReleasesOnly())
+
+    def resolve(self, klass, url, namespace=None, version=None):
+        found, entry = super().resolve(klass, url, namespace, version)
+        if found.id or not version or not is_canonical_uri(url):
+            return found, entry
+        held = klass.objects.filter(
+            canonical_url=url, version=version, is_active=True, released=True).order_by('id').first()
+        return (held, entry) if held else (found, entry)
+
+
+class HoldersTest(VersionRulesTestMixin, OCLTestCase):
+    """
+    Two repositories with the code system's canonical URL: the first (the resolver's pick) has 1.0.0 and 1.2.0, the
+    second only 2.0.0, holding code4. A version parameter naming 2.0.0 applies to a reference to the canonical URL,
+    whichever of the two the reference resolves to.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.other = OrganizationSourceFactory(canonical_url=CODE_SYSTEM)
+        code4 = ConceptFactory(parent=self.other, mnemonic='code4')
+        self.v200 = OrganizationSourceFactory(
+            mnemonic=self.other.mnemonic, organization=self.other.organization, version='2.0.0', released=True,
+            canonical_url=CODE_SYSTEM)
+        code4.get_latest_version().sources.add(self.v200)
+        self.holders = HoldersEvaluation()
+        self.entry = f'{CODE_SYSTEM}|2.0.0'
+
+    def test_system_version_applies_to_a_reference_to_the_canonical_url(self):
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(self.expand(self.holders, **{'system-version': self.entry}), {'code4'})
+        self.assertEqual(self.evaluated(), {'2.0.0'})
+        self.assertEqual(self.unresolved(), [])
+
+    def test_force_applies_to_a_reference_to_the_canonical_url_naming_another_version(self):
+        for fields in ({'system': CODE_SYSTEM, 'version': '1.0.0'}, {'system': f'{CODE_SYSTEM}|1.0.0'}):
+            with self.subTest(fields=fields):
+                self.collection.references.all().delete()
+                self.reference(**fields)
+                self.expansion.parameters = {}
+                self.assertEqual(self.expand(self.holders, **{'force-system-version': self.entry}), {'code4'})
+                self.assertEqual(self.unresolved(), [])
+
+    def test_check_supplies_the_version_and_checks_the_version_used(self):
+        reference = self.reference(system=CODE_SYSTEM)
+        self.assertEqual(self.expand(self.holders, **{'check-system-version': self.entry}), {'code4'})
+        self.assertEqual(self.unresolved(), [])
+
+        CollectionReference.objects.filter(id=reference.id).update(version='1.0.0')
+        self.assertEqual(self.expand(self.holders), {'code1', 'code2'})
+        self.assertEqual(
+            [(entry['version'], entry['check']) for entry in self.unresolved(VERSION_CHECK_FAILED_TYPE)],
+            [('1.0.0', '2.0.0')])
+
+    def test_the_first_entry_that_applies_counts(self):
+        self.reference(system=CODE_SYSTEM)
+        entries = f'{self.entry},{self.source.uri}|1.0.0'
+        self.assertEqual(self.expand(self.holders, **{'system-version': entries}), {'code4'})
+        entries = f'{self.source.uri}|1.0.0,{self.entry}'
+        self.assertEqual(self.expand(self.holders, **{'system-version': entries}), {'code1', 'code2'})
+
+    def test_a_reference_by_ocl_path_names_its_repository_itself(self):
+        self.reference(system=self.source.uri)
+        self.assertEqual(self.expand(self.holders, **{'system-version': self.entry}), {'code1', 'code2', 'code3'})
+        self.assertEqual(self.evaluated(), {'1.2.0'})
+
+    def test_a_reference_written_with_a_namespace(self):
+        self.reference(system=CODE_SYSTEM, namespace=self.source.organization.uri)
+        self.assertEqual(self.expand(self.holders, **{'system-version': self.entry}), {'code4'})
+
+    def test_a_reference_to_the_url_in_another_owner_s_namespace(self):
+        """There the URL names the other repository: a parameter for the one it names in the expansion's namespace
+        doesn't apply"""
+        self.reference(system=CODE_SYSTEM, namespace=self.other.organization.uri)
+        unrelated = {'check-system-version': 'http://example.org/CodeSystem/unrelated|1'}  # so the rules apply
+        for name in ('system-version', 'force-system-version'):
+            with self.subTest(name=name):
+                self.expansion.parameters = {}
+                self.assertEqual(
+                    self.expand(self.holders, **{name: f'{CODE_SYSTEM}|1.0.0'}, **unrelated), {'code4'})
+
+    def test_a_canonical_url_with_a_query_is_another(self):
+        self.assertNotEqual(canonical_key(f'{CODE_SYSTEM}?edition=local', None), canonical_key(CODE_SYSTEM, None))
+
+    def test_held_apart(self):
+        self.assertTrue(held_apart(self.entry, self.v200, None, self.holders))
+        self.assertFalse(held_apart(f'{CODE_SYSTEM}|1.0.0', self.v100, None, self.holders))
+        self.assertFalse(held_apart(f'{self.other.uri}|2.0.0', self.v200, None, self.holders))  # an OCL path
+        with self.assertNumQueries(0):  # the shared resolver serves versions from the repository it picks: not asked
+            self.assertFalse(held_apart(self.entry, self.v200, None, ON))
+
+    def test_without_the_fallback_the_entry_names_no_version(self):
+        """The default resolution serves a canonical URL's versions from the resolver's pick only, as before"""
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(self.expand(ON, **{'system-version': self.entry}), set())
+        self.assertEqual(self.unresolved('reference.system')[0]['parameter'], self.entry)
+        self.assertEqual(self.expand(OFF), {'code1', 'code2', 'code3'})
+
+    def test_an_entry_naming_no_version_keeps_its_place_where_the_url_alone_names_none(self):
+        """A first repository with nothing released: the URL alone names no version, yet the first entry counts"""
+        url = 'http://example.org/CodeSystem/held'
+        OrganizationSourceFactory(canonical_url=url)
+        second = OrganizationSourceFactory(canonical_url=url)
+        held = ConceptFactory(parent=second, mnemonic='held')
+        release = OrganizationSourceFactory(
+            mnemonic=second.mnemonic, organization=second.organization, version='2.0.0', released=True,
+            canonical_url=url)
+        held.get_latest_version().sources.add(release)
+        self.reference(system=url, version='2.0.0')
+        self.assertEqual(self.expand(self.holders), {'held'})
+        self.assertEqual(self.expand(self.holders, **{'force-system-version': f'{url}|9.0.0,{url}|2.0.0'}), set())
+        self.assertEqual(self.unresolved('reference.system')[0]['parameter'], f'{url}|9.0.0')
+
+    def test_default_valueset_version_applies_to_a_value_set_named_by_its_canonical_url(self):
+        def value_set_release(value_set, version, code):
+            release = OrganizationCollectionFactory(
+                mnemonic=value_set.mnemonic, organization=value_set.organization, version=version, released=True,
+                canonical_url=VALUE_SET)
+            expansion = ExpansionFactory(collection_version=release, mnemonic='e1')
+            expansion.concepts.add(self.concepts[code].get_latest_version())
+            release.expansion_uri = expansion.uri
+            release.save()
+
+        first, second = (OrganizationCollectionFactory(canonical_url=VALUE_SET) for _ in range(2))
+        value_set_release(first, '1.0.0', 'code1')
+        value_set_release(second, '2.0.0', 'code2')
+        self.reference(system=self.source.uri, valueset=[VALUE_SET])
+        self.assertEqual(self.expand(self.holders), {'code1'})
+        self.assertEqual(self.expand(self.holders, **{'default-valueset-version': f'{VALUE_SET}|2.0.0'}), {'code2'})
+        self.assertEqual(
+            set(self.expansion.evaluated_collection_versions.values_list('mnemonic', 'version')),
+            {(second.mnemonic, '2.0.0')})
+
+    def test_default_valueset_version_where_the_url_alone_names_no_value_set_version(self):
+        """A first value set with nothing released: the URL alone names no version, the parameter still does"""
+        OrganizationCollectionFactory(canonical_url=VALUE_SET)
+        second = OrganizationCollectionFactory(canonical_url=VALUE_SET)
+        release = OrganizationCollectionFactory(
+            mnemonic=second.mnemonic, organization=second.organization, version='2.0.0', released=True,
+            canonical_url=VALUE_SET)
+        expansion = ExpansionFactory(collection_version=release, mnemonic='e1')
+        expansion.concepts.add(self.concepts['code2'].get_latest_version())
+        release.expansion_uri = expansion.uri
+        release.save()
+        self.reference(system=self.source.uri, valueset=[VALUE_SET])
+        self.assertEqual(self.expand(self.holders), set())
+        self.assertEqual(self.expand(self.holders, **{'default-valueset-version': f'{VALUE_SET}|2.0.0'}), {'code2'})

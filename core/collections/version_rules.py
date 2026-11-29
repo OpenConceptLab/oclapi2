@@ -13,8 +13,10 @@ and not applied, and system-version applies as it always has.
   One that doesn't exist leaves the value set not found: it never falls back.
 
 Each is a comma-separated list of url|version; with the rules, a version may be a wildcard. Each applies by the
-repository its entry names, whatever URL or version a reference writes it with; the first entry for a repository
-counts.
+repository its entry names, whatever URL or version a reference writes it with. One that names a canonical URL also
+applies to every reference to that canonical URL that names the same repository by it (in its own namespace, without a
+version), whichever repository with the URL the reference or the entry resolves to (canonical_key). The first entry
+that applies counts.
 """
 from django.utils.functional import cached_property
 
@@ -38,6 +40,20 @@ def repository_key(version):
     return type(version).__name__, version.organization_id, version.user_id, version.mnemonic
 
 
+def canonical_key(url, alone):
+    """
+    What identifies the code system or value set a canonical URL names, whichever repository with it holds the version
+    asked for: FHIR's resolution serves a version named with a canonical URL from another repository with it when the
+    one the resolver picks holds none so named (core.fhir.resolve, decision 9), while a reference that names no
+    version resolves to the one the resolver picks. The URL as written, without a |version, and `alone`, the
+    repository the URL names without a version where it's read (repository_of; None when none): with OCL's URL
+    registries one canonical URL may name another repository in another owner's namespace. None for an OCL path,
+    which names its repository itself.
+    """
+    url = (url or '').split('|')[0]
+    return ('canonical', url, alone) if is_canonical_uri(url) else None
+
+
 def repository_of(klass, url, namespace, evaluation):
     """The key of the repository `url` names, whatever version it names (url|version, or in an OCL path); None when
     there's none"""
@@ -48,12 +64,33 @@ def repository_of(klass, url, namespace, evaluation):
     return repository_key(found) if found.id else None
 
 
-class VersionRule:
-    """One parameter entry: the version it names (`spec`, decoded as the resolver reads it; perhaps a wildcard) and
-    the repo version that resolves to (None when none does)"""
+def held_apart(entry, version, namespace, evaluation):
+    """Whether a system-version entry naming a canonical URL resolved to another repository than its URL alone names
+    (canonical_key). Only an evaluation with its own resolve() can; the shared resolver isn't asked"""
+    from core.collections.evaluation import ExpansionEvaluation
+    from core.sources.models import Source
+    if type(evaluation).resolve is ExpansionEvaluation.resolve:
+        return False
+    url, _ = split_canonical(entry)
+    return is_canonical_uri(url) and repository_of(Source, url, namespace, evaluation) != repository_key(version)
 
-    def __init__(self, entry, spec, version):
-        self.entry, self.spec, self.version = entry, spec, version
+
+class VersionRule:
+    """One parameter entry: the version it names (`spec`, decoded as the resolver reads it; perhaps a wildcard), the
+    repo version that resolves to (None when none does) and its place among its parameter's entries"""
+
+    def __init__(self, entry, spec, version, index=0):
+        self.entry, self.spec, self.version, self.index = entry, spec, version, index
+
+
+class Rules(dict):
+    """One parameter's rules, {key: VersionRule}: by the repository each entry names (repository_key) and, for one
+    naming a canonical URL, by that too (canonical_key)"""
+
+    def find(self, *keys):
+        """The rule of the first entry that names any of the keys given, None when none does"""
+        found = [self[key] for key in keys if key and key in self]
+        return min(found, key=lambda rule: rule.index) if found else None
 
 
 class VersionRules:
@@ -99,21 +136,28 @@ class VersionRules:
         from core.collections.models import Collection
         from core.sources.models import Source
         klass = Collection if name == DEFAULT_VALUESET_VERSION else Source
-        rules = {}
-        for entry in self.parameters[name]:
+        rules = Rules()
+        for index, entry in enumerate(self.parameters[name]):
             url, spec = split_canonical(entry)  # a canonical URL or an OCL path, |version
             version, _ = self.evaluation.resolve(klass, url, self.namespace, spec)
-            repository = repository_key(version) if version.id else \
-                repository_of(klass, url, self.namespace, self.evaluation)
-            if repository and repository not in rules:
-                spec = decode_string(spec) if spec else (version.version if version.id else None)
-                rules[repository] = VersionRule(entry, spec, version if version.id else None)
+            alone = repository_of(klass, url, self.namespace, self.evaluation) if (
+                is_canonical_uri(url) or not version.id) else None
+            repository = repository_key(version) if version.id else alone
+            spec = decode_string(spec) if spec else (version.version if version.id else None)
+            rule = VersionRule(entry, spec, version if version.id else None, index)
+            for key in filter(None, (repository, canonical_key(url, alone))):
+                rules.setdefault(key, rule)
         return rules
 
-    def repository_of(self, reference):
+    def keys_of(self, reference):
+        """What a reference's code system is named by in the rules: its repository, and its canonical URL if it names
+        one"""
+        from core.sources.models import Source
         key = (reference.system, reference.version, reference.resolution_namespace)
         if key not in self.repositories:
-            self.repositories[key] = reference.system_repository
+            alone = repository_of(Source, reference.system, reference.resolution_namespace, reference.evaluation) if \
+                is_canonical_uri(split_canonical(reference.system)[0]) else None
+            self.repositories[key] = (reference.system_repository, canonical_key(reference.system, alone))
         return self.repositories[key]
 
     @staticmethod
@@ -129,16 +173,15 @@ class VersionRules:
         """
         if not self.applies_to(reference) or not (self.force or self.system_version or self.check):
             return None
-        repository = self.repository_of(reference)
-        if repository in self.force:
-            return self.force[repository]
-        if not reference.is_versionless_expression:
-            return None
-        return self.system_version.get(repository) or self.check.get(repository)
+        keys = self.keys_of(reference)
+        forced = self.force.find(*keys)
+        if forced or not reference.is_versionless_expression:
+            return forced
+        return self.system_version.find(*keys) or self.check.find(*keys)
 
     def failed_checks(self, reference, versions):
         """A failed check entry for each of the versions a reference used that its check-system-version doesn't name"""
-        rule = self.check.get(self.repository_of(reference)) if self.check and self.applies_to(reference) else None
+        rule = self.check.find(*self.keys_of(reference)) if self.check and self.applies_to(reference) else None
         if not rule:
             return []
         return [
