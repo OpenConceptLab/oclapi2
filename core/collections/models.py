@@ -1192,8 +1192,8 @@ class CollectionReference(models.Model):
         """What a `q` value matches, with the filter's search options applied as the search API applies them: exact
         matches, or wildcard matches too when excludeWildcard is false, or fuzzy matches too when excludeFuzzy is
         false (a reference matches exactly unless its filter says otherwise); searchMapCodes false leaves out map
-        codes. The text is read as the search API reads its own: trimmed, quotes dropped"""
-        val = str(val).strip().replace('"', '').replace("'", '')
+        codes. Wildcard and fuzzy matches read the text as the search API reads its own: trimmed, quotes dropped"""
+        text = str(val).strip().replace('"', '').replace("'", '')
         include_wildcard = self.has_param_in_filter(EXCLUDE_WILDCARD_SEARCH_PARAM, FALSEY)
         include_fuzzy = self.has_param_in_filter(EXCLUDE_FUZZY_SEARCH_PARAM, FALSEY)
         exclude_search_map_codes = self.has_param_in_filter(SEARCH_MAP_CODES_PARAM, FALSEY)
@@ -1208,10 +1208,10 @@ class CollectionReference(models.Model):
         )]
         if include_wildcard:
             criteria.append(CustomESSearch.get_wildcard_match_criterion(
-                CustomESSearch.get_search_string(val), clean_fields(document.get_wildcard_search_attrs())))
+                CustomESSearch.get_search_string(text), clean_fields(document.get_wildcard_search_attrs())))
         if include_fuzzy:
             criteria.append(CustomESSearch.get_fuzzy_match_criterion(
-                CustomESSearch.get_search_string(val, decode=False), document.get_fuzzy_search_attrs(), 10000, 2))
+                CustomESSearch.get_search_string(text, decode=False), document.get_fuzzy_search_attrs(), 10000, 2))
         criterion = None
         for _criterion in compact(criteria):
             criterion = _criterion if criterion is None else criterion | _criterion

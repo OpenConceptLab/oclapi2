@@ -2076,7 +2076,6 @@ class CollectionReferenceTest(OCLTestCase):
             with self.subTest(prop=prop):  # or-ed with the exact matches, as the search API does
                 self.assertEqual(select('12345', option(prop, 'false')), sorted([named.id, coded.id]))
                 self.assertEqual(select(' "12345" ', option(prop, 'false')), sorted([named.id, coded.id]))
-        self.assertEqual(select(' "12345" '), [named.id])  # the text as the search API reads it: quotes dropped
         self.assertEqual(select('"Headacke"', option('excludeFuzzy', 'false')), [headache.id])
         for prop in ('excludeFuzzy', 'exclude_fuzzy'):
             with self.subTest(prop=prop):
@@ -2114,6 +2113,19 @@ class CollectionReferenceTest(OCLTestCase):
         for prop in ('searchMapCodes', 'search_map_codes'):
             with self.subTest(prop=prop):
                 self.assertEqual(select({'property': prop, 'value': 'false', 'op': '='}), [])
+
+    def test_get_concepts_q_alone_matches_its_text_as_it_is(self):
+        source = OrganizationSourceFactory()
+        concept = ConceptFactory(parent=source, mnemonic='c1', names=1, names__name='Alpha')
+        target = ConceptFactory(parent=OrganizationSourceFactory(), mnemonic="AB'12")
+        MappingFactory(
+            from_concept=concept, to_concept=target, to_concept_code=target.mnemonic, parent=source, map_type='SAME-AS')
+        ConceptDocument().update([concept])
+
+        reference = CollectionReference(
+            system=source.uri, created_by=source.created_by, filter=[{'property': 'q', 'value': "AB'12", 'op': '='}])
+
+        self.assertEqual(list(reference.get_concepts()[0].values_list('id', flat=True)), [concept.id])
 
     @staticmethod
     def released_source_with_concepts():
