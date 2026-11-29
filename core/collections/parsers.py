@@ -324,25 +324,40 @@ class CollectionReferenceExpressionStringParser(CollectionReferenceAbstractParse
         if '?' in self.expression:
             from core.collections.models import CollectionReference
             from core.collections.evaluation import ExpansionEvaluation
-            from core.collections.filters import PROPERTY_OPS, CODE_OPS
-            # under FHIR's rules, property:op=value names an op other than = and in (CollectionReference
-            # .filter_to_querystring)
-            named_ops = {*PROPERTY_OPS, *CODE_OPS} - set(CollectionReference.ALLOWED_FILTER_OPS) if \
-                ExpansionEvaluation().fhir_rules else set()
             self.filter = []
             querystring = self.expression.split('?')[1]
+            if ExpansionEvaluation().fhir_rules:
+                self.set_filter_with_ops(querystring)
+                return
             params = parse.parse_qs(querystring)
             for key, value in params.items():
                 is_single = len(value) <= 1 if isinstance(value, list) else True
-                prop, _, operator = key.rpartition(':')
-                if prop and operator in named_ops:
-                    self.filter.append({'op': operator, 'property': prop, 'value': ','.join(value)})
-                    continue
                 self.filter.append({
                     'op': CollectionReference.OPERATOR_EQUAL if is_single else CollectionReference.OPERATOR_IN,
                     'property': key,
                     'value': ','.join(value)
                 })
+
+    def set_filter_with_ops(self, querystring):
+        """Under FHIR's rules: property:op=value is one clause with that op (eq for =; CollectionReference
+        .filter_to_querystring), each time it appears; property=value as before, a property's values together, = for
+        one and in for more"""
+        from core.collections.models import CollectionReference
+        from core.collections.filters import PROPERTY_OPS, CODE_OPS
+        tokens = {
+            op: op for op in {*PROPERTY_OPS, *CODE_OPS} if op != CollectionReference.OPERATOR_EQUAL}
+        tokens[CollectionReference.EXPRESSION_EQUAL_TOKEN] = CollectionReference.OPERATOR_EQUAL
+        values = {}
+        for key, value in parse.parse_qsl(querystring):
+            prop, _, token = key.rpartition(':')
+            if prop and token in tokens:
+                self.filter.append({'op': tokens[token], 'property': prop, 'value': value})
+            elif key in values:
+                values[key]['op'] = CollectionReference.OPERATOR_IN
+                values[key]['value'] += ',' + value
+            else:
+                values[key] = {'op': CollectionReference.OPERATOR_EQUAL, 'property': key, 'value': value}
+                self.filter.append(values[key])
 
     def set_version(self):
         self.version = get(self.kwargs, 'version')

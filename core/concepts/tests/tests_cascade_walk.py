@@ -137,14 +137,22 @@ class CascadeWalkTest(OCLTestCase):
         with CaptureQueriesContext(connection) as context:
             result = root.cascade(repo_version=source, max_results=5, max_results_strict=True)
 
+        def reads_of_children(queries):
+            return [query['sql'] for query in queries if 'concepts_hierarchicalconcepts' in query['sql']]
+
         self.assertEqual(result['concepts'].count(), 5)
-        self.assertTrue(any('LIMIT 4' in query['sql'] for query in context.captured_queries))
+        self.assertTrue(reads_of_children(context.captured_queries))
+        for sql in reads_of_children(context.captured_queries):  # never every child first
+            self.assertIn('LIMIT 4', sql)
 
         root = Concept.objects.get(id=root.id)
         with CaptureQueriesContext(connection) as context:
             root.cascade_as_hierarchy(repo_version=source, max_results=5, max_results_strict=True)
-        self.assertEqual(len(root.cascaded_entries['concepts']), 4)
-        self.assertTrue(any('LIMIT 5' in query['sql'] for query in context.captured_queries))
+            entries = list(root.cascaded_entries['concepts'])
+        self.assertEqual(len(entries), 4)
+        self.assertTrue(reads_of_children(context.captured_queries))
+        for sql in reads_of_children(context.captured_queries):
+            self.assertIn('LIMIT 5', sql)
 
     def test_a_deep_chain_is_walked_without_a_frame_per_level(self):
         source = OrganizationSourceFactory()

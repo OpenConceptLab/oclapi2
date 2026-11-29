@@ -1,9 +1,10 @@
+from django.db.models import F
 from django.test import override_settings, tag
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE
 from core.collections.dry_runs import ExpansionDryRun
 from core.collections.evaluation import ExpansionEvaluation, EvaluationTooCostly
-from core.collections.filters import compile_regex, FilterRegexError, value_texts, display_expression
+from core.collections.filters import compile_regex, FilterRegexError, value_texts, display_expression, HIERARCHY_OPS
 from core.collections.models import CollectionReference, Collection
 from core.collections.parsers import CollectionReferenceExpressionStringParser
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
@@ -148,15 +149,75 @@ class DatabaseFilterTest(OCLTestCase):
             sorted(reference.get_concepts()[0].values_list('id', flat=True)),
             sorted(self.concepts[code].get_latest_version().id for code in ('B2', 'c3')))
 
-    def test_a_hierarchy_past_the_limit_is_too_costly_unless_evaluated_in_the_background(self):
-        reference = self.reference([('concept', 'is-a', 'A1')], self.source)
-        with override_settings(REFERENCE_HIERARCHY_FILTER_LIMIT=4):
-            self.assertEqual(len(reference.get_concepts()[0]), 4)
-        with override_settings(REFERENCE_HIERARCHY_FILTER_LIMIT=3):
-            with self.assertRaisesMessage(EvaluationTooCostly, "'concept is-a A1' selects more than 3 concepts"):
-                reference.get_concepts()
-            reference._async = True  # pylint: disable=protected-access
-            self.assertEqual(len(reference.get_concepts()[0]), 4)
+    def test_a_hierarchy_past_the_limit_is_too_costly_at_request_time(self):
+        def members(limit):
+            with override_settings(REFERENCE_HIERARCHY_FILTER_LIMIT=limit), ExpansionEvaluation(
+                    fhir_rules=True).at_request_time(seconds=30) as evaluation:
+                reference = self.reference([('concept', 'is-a', 'A1')], self.source)
+                reference.set_evaluation(evaluation)
+                return len(reference.get_concepts()[0])
+
+        self.assertEqual(members(4), 4)
+        with self.assertRaisesMessage(EvaluationTooCostly, "'concept is-a A1' selects more than 3 concepts"):
+            members(3)
+        with override_settings(REFERENCE_HIERARCHY_FILTER_LIMIT=3):  # not at request time: whole
+            self.assertEqual(len(self.reference([('concept', 'is-a', 'A1')], self.source).get_concepts()[0]), 4)
+
+    def test_a_rebuild_walks_a_hierarchy_whole_whatever_the_limit(self):
+        set_fhir_rules(True)
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        collection.expansion_uri = expansion.uri
+        collection.save()
+        CollectionReference.objects.create(
+            collection=collection, system=self.source.uri, version='HEAD', created_by=collection.created_by,
+            expression=f'{self.source.uri}HEAD/concepts/?concept:is-a=A1',
+            filter=[{'property': 'concept', 'op': 'is-a', 'value': 'A1'}])
+        with override_settings(REFERENCE_HIERARCHY_FILTER_LIMIT=1):
+            expansion.seed_children(index=False, force_reevaluate=True)
+        self.assertEqual(sorted(expansion.concepts.values_list('mnemonic', flat=True)), ['A1', 'B2', 'D4', 'c3'])
+
+    def test_a_property_the_source_declares(self):
+        """Read as Concept.properties reads it: its extras value, unwrapped, else, for a class, the concept's own"""
+        source = OrganizationSourceFactory(properties=[{'code': 'units', 'type': 'string'}, {'code': 'CLASS'}])
+        with_units = ConceptFactory(parent=source, mnemonic='mg', concept_class='Drug', extras={
+            'units': {'value': 'mg', 'display': 'Milligrams'}, 'CLASS': 'Chem'})
+        ConceptFactory(parent=source, mnemonic='g', concept_class='Drug', extras={'units': 'g'})
+        ConceptFactory(parent=source, mnemonic='none', concept_class='Chem', extras={})
+
+        self.assertEqual(self.codes(('units', '=', 'mg'), source=source), ['mg'])
+        self.assertEqual(self.codes(('extras.units', '=', 'mg'), source=source), ['mg'])
+        self.assertEqual(self.codes(('units', 'not-in', 'g'), source=source), ['mg', 'none'])
+        self.assertEqual(self.codes(('units', 'exists', 'false'), source=source), ['none'])
+        self.assertEqual(self.codes(('units', 'regex', 'm.'), source=source), ['mg'])
+        self.assertEqual(self.codes(('CLASS', '=', 'Chem'), source=source), ['mg', 'none'])
+        self.assertEqual(self.codes(('CLASS', 'not-in', 'Chem'), source=source), ['g'])
+        self.assertEqual(self.codes(('CLASS', 'regex', 'D.*'), source=source), ['g'])
+        self.assertEqual(self.codes(('CLASS', 'exists', 'true'), source=source), ['g', 'mg', 'none'])
+        self.assertEqual(self.codes(('kind', '=', 'x'), source=source), [])  # not declared
+        self.assertEqual({prop['code']: prop for prop in with_units.properties}['units']['valueString'], 'mg')
+
+    def test_extras_values_are_matched_by_their_text(self):
+        source = OrganizationSourceFactory()
+        ConceptFactory(parent=source, mnemonic='two', extras={'scale': 2, 'tags': [], 'big': '1e309'})
+        ConceptFactory(parent=source, mnemonic='half', extras={'scale': 2.5, 'tags': ['x']})
+        self.assertEqual(self.codes(('extras.scale', '=', '2'), source=source), ['two'])
+        self.assertEqual(self.codes(('extras.scale', '=', '2e0'), source=source), [])
+        self.assertEqual(self.codes(('extras.scale', '=', '2.0'), source=source), [])
+        self.assertEqual(self.codes(('extras.scale', 'in', '2.5,3'), source=source), ['half'])
+        self.assertEqual(self.codes(('extras.big', '=', '1e309'), source=source), ['two'])
+        self.assertEqual(self.codes(('extras.tags', 'exists', 'true'), source=source), ['half'])  # [] is no value
+        self.assertEqual(self.codes(('extras.tags', 'exists', 'false'), source=source), ['two'])
+
+    def test_descendent_leaf_through_a_cycle_back_to_the_root(self):
+        source = OrganizationSourceFactory()
+        top, child = ConceptFactory(parent=source, mnemonic='top'), ConceptFactory(parent=source, mnemonic='child')
+        leaf = ConceptFactory(parent=source, mnemonic='leaf')
+        child.parent_concepts.add(top)
+        top.parent_concepts.add(child)
+        leaf.parent_concepts.add(child)
+        self.assertEqual(self.codes(('concept', 'descendent-leaf', 'top'), source=source), ['leaf'])
+        self.assertEqual(self.codes(('concept', 'descendent-of', 'top'), source=source), ['child', 'leaf'])
 
     def test_a_hierarchy_in_a_release_with_a_link_to_an_older_row(self):
         """LOINC 2.81's shape: child's row links to an older row of parent, one the release doesn't hold"""
@@ -206,6 +267,15 @@ class DatabaseFilterTest(OCLTestCase):
             self.codes(('concept', '=', 'A1'), ('exactMatch', '=', 'on'), ('exclude_wildcard', '=', 'true'),
                        ('page', '=', '2'), ('verbose', '=', 'true')), ['A1'])
 
+    def test_switched_off_every_new_op_is_refused_as_before(self):
+        for op, value in (('not-in', 'x'), ('exists', 'true'), ('regex', 'x.*'), *(
+                (hierarchy_op, 'A1') for hierarchy_op in HIERARCHY_OPS)):
+            reference = self.reference([('concept_class', op, value)], self.source, fhir_rules=False)
+            self.assertEqual(reference.get_filter_errors(), [
+                f"Filter op '{op}' is not supported for property 'concept_class'. Use one of: =, in."])
+            self.assertEqual(reference.unapplied_filters, [{'property': 'concept_class', 'op': op}])
+            self.assertEqual(reference.get_concepts()[0].count(), 0)
+
     def test_switched_off_nothing_changes(self):
         reference = self.reference(
             [('concept', 'is-a', 'A1'), ('concept_class', 'not-in', 'x'), ('extras.CLASS', 'regex', 'x')],
@@ -238,6 +308,12 @@ class DatabaseFilterTest(OCLTestCase):
         self.assertEqual(codes(self.insensitive, 'b2'), ['B2'])
         self.assertEqual(codes(self.insensitive, 'b2', fhir_rules=False), [])
         self.assertEqual(codes(self.source, 'b2'), [])
+        concept_version = self.insensitive.concepts.get(mnemonic='B2', id=F('versioned_object_id')).get_latest_version()
+        reference = CollectionReference(
+            system=self.insensitive.uri, version='HEAD', code='b2', resource_version=concept_version.version,
+            created_by=self.insensitive.created_by)
+        reference.set_evaluation(ExpansionEvaluation(fhir_rules=True))
+        self.assertEqual(reference.get_concepts()[0].count(), 0)  # a concept version's code is exact
 
     def test_an_expansion_s_code_references_ignore_case_in_a_source_that_isn_t_case_sensitive(self):
         collection = OrganizationCollectionFactory()
@@ -285,6 +361,27 @@ class FilterExpressionTest(OCLTestCase):
             {'op': 'not-in', 'property': 'concept_class', 'value': 'A,B'},
             {'op': 'regex', 'property': 'code', 'value': 'A&B'},
             {'op': '=', 'property': 'q', 'value': 'x'}])
+
+    def test_clauses_on_one_property_round_trip_under_fhir_rules(self):
+        source = OrganizationSourceFactory()
+        set_fhir_rules(True)
+        for clauses in (
+                [('concept', 'is-a', 'A'), ('concept', 'is-a', 'B')],
+                [('concept_class', '=', 'A'), ('concept_class', '=', 'B')],
+                [('concept_class', '=', 'A, B'), ('concept_class', 'in', 'C,D')],
+                [('concept_class', 'in', 'A,B'), ('datatype', '=', 'x'), ('q', '=', 'y')],
+        ):
+            filters = [{'property': prop, 'op': op, 'value': value} for prop, op, value in clauses]
+            expression = CollectionReference(system=source.uri, version='HEAD', filter=filters).build_expression()
+            parser = CollectionReferenceExpressionStringParser(expression)
+            parser.parse()
+            self.assertEqual(parser.filter, filters, expression)
+        self.assertNotEqual(
+            CollectionReference(system=source.uri, version='HEAD', filter=[
+                {'property': 'p', 'op': '=', 'value': 'A'}, {'property': 'p', 'op': '=', 'value': 'B'}]
+            ).build_expression(),
+            CollectionReference(system=source.uri, version='HEAD', filter=[
+                {'property': 'p', 'op': 'in', 'value': 'A,B'}]).build_expression())
 
     def test_two_references_differing_only_in_their_op_are_two_expressions_under_fhir_rules(self):
         source, _ = source_with_concepts()

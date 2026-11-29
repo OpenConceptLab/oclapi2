@@ -5,12 +5,15 @@ fields stay on the index.
 
 - Properties: a concept's code (`concept` or `code`), its `display` (Concept.display_name), OCL's keyword fields
   (DATABASE_FIELDS, matched as the search index matches them: case ignored on the lowercased ones, exact on the
-  others) and `extras.<key>`, exact: a value's text, a boolean as true or false, a number as written, each item of a
-  list, a Coding (an object with a code) by its code.
+  others), `extras.<key>`, and a property its source declares (Source.properties), read as Concept.properties reads
+  it: its extras value, else, for a class or datatype property, the concept's own. Exact: a value's text, a boolean
+  as true or false, a number as JSON writes it, each item of a list, a Coding (an object with a code) by its code, and
+  an object with a value by its value.
 - Ops: = and in (any of the values), not-in (none of them: a concept without the property is kept), exists (true or
   false), regex (the whole value, on RE2, which runs in linear time; a pattern RE2 can't compile is refused). On a
   concept, also its hierarchy (HIERARCHY_OPS), walked with $cascade: hierarchy only, through retired concepts,
-  complete or too costly.
+  complete or too costly: at request time, a walk past REFERENCE_HIERARCHY_FILTER_LIMIT concepts raises
+  EvaluationTooCostly.
 - Codes are matched ignoring case when the source says it isn't case-sensitive.
 """
 import json
@@ -18,9 +21,11 @@ import re
 
 import re2
 from django.conf import settings
-from django.db.models import Q, Exists, OuterRef, Subquery, Case, When, Value, IntegerField, F, Func, BooleanField
+from django.db.models import Q, Exists, OuterRef, Subquery, Case, When, Value, IntegerField, F, Func, BooleanField, \
+    JSONField
+from django.db.models.fields.json import KeyTransform
 from django.db.models.functions import Lower
-from django.db.models.lookups import In
+from django.db.models.lookups import In, Exact
 
 from core.collections.evaluation import EvaluationTooCostly
 from core.common.constants import ALL
@@ -49,6 +54,8 @@ DATABASE_FIELDS = {
     'name_types': ((ConceptName, 'type'), False),
     'description_types': ((ConceptDescription, 'type'), False),
 }
+# a declared property with no extras value of its own reads the concept's, as Concept.properties does
+DECLARED_FALLBACK_FIELDS = {'class': 'concept_class', 'conceptclass': 'concept_class', 'datatype': 'datatype'}
 JSON_NUMBER = re.compile(r'-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?')
 PAGE_SIZE = 5000
 
@@ -79,30 +86,53 @@ def listed(value):
     return [item.strip() for item in str(value).split(',') if item.strip()]
 
 
+def declared_properties(version):
+    """The codes of the properties a repo version's source declares (its own, else its HEAD's)"""
+    if version is None:
+        return set()
+    properties = getattr(version, 'properties', None)
+    if not properties and not version.is_head:
+        properties = getattr(getattr(version, 'head', None), 'properties', None)
+    return {prop['code'] for prop in properties or [] if isinstance(prop, dict) and prop.get('code')}
+
+
 def value_texts(value):
-    """A value's texts as a filter compares them: a string as it is, a boolean as true or false, a number as written,
-    each item of a list, a Coding (an object with a code) by its code"""
+    """A value's texts as a filter compares them: a string as it is, a boolean as true or false, a number as JSON
+    writes it, each item of a list, an object with a value by its value, a Coding (an object with a code) by its code"""
     if isinstance(value, list):
         return [text for item in value for text in value_texts(item)]
     if isinstance(value, dict):
+        if 'value' in value:
+            return value_texts(value['value'])
         return value_texts(value['code']) if isinstance(value.get('code'), str) else []
-    if isinstance(value, bool):
-        return ['true' if value else 'false']
     if value is None:
         return []
-    if isinstance(value, float) and value.is_integer():
-        return [str(int(value))]
-    return [str(value)]
+    if isinstance(value, bool):
+        text = 'true' if value else 'false'
+    else:
+        text = str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
+    return [text]
+
+
+def is_property(prop, version):
+    """A property filters compare values of: the display, an OCL keyword field, extras.<key>, or one the version's
+    source declares"""
+    return prop == DISPLAY or prop in DATABASE_FIELDS or (
+        prop.startswith(EXTRAS_PREFIX) and len(prop) > len(EXTRAS_PREFIX)) or prop in declared_properties(version)
 
 
 def json_candidates(text):
-    """The JSON values whose text (value_texts) is `text`, a list's items aside"""
-    candidates = [text, {'code': text}]
+    """The JSON values an extras value contains when one of its texts (value_texts) is `text`: as itself, an item of a
+    list, or under an object's value"""
+    scalars = [text]
     if text in BOOLEAN_TEXTS:
-        candidates.append(text == 'true')
+        scalars.append(text == 'true')
     if JSON_NUMBER.fullmatch(text):
-        candidates.append(json.loads(text))
-    return candidates
+        number = json.loads(text)
+        if value_texts(number) == [text]:  # only a number written as JSON writes it: 2, not 2e0 or 2.0
+            scalars.append(number)
+    values = [*scalars, {'code': text}]
+    return [form for value in values for form in (value, [value], {'value': value}, {'value': [value]})]
 
 
 def codes_ignore_case(version):
@@ -152,6 +182,12 @@ class DatabaseFilter:
     def __init__(self, prop, op, value, reference, version):  # pylint: disable=too-many-arguments
         self.prop, self.op, self.value = prop, op, value
         self.reference, self.version = reference, version
+        # extras.<key>, or a property the source declares: the extras key it's read from, and a field to fall back on
+        self.extras_key = self.fallback_field = None
+        if prop.startswith(EXTRAS_PREFIX):
+            self.extras_key = prop[len(EXTRAS_PREFIX):]
+        elif prop not in CODE_PROPERTIES and prop != DISPLAY and prop not in DATABASE_FIELDS:
+            self.extras_key, self.fallback_field = prop, DECLARED_FALLBACK_FIELDS.get(prop.lower())
 
     @property
     def values(self):
@@ -184,15 +220,35 @@ class DatabaseFilter:
 
     def apply_match(self, queryset):
         """=, in, not-in or exists on any other property"""
+        if self.extras_key is not None:
+            return queryset.filter(self.extras_criterion())
         if self.op == OP_EXISTS:
             criterion = self.exists_criterion()
             return queryset.filter(criterion) if self.value == 'true' else queryset.exclude(criterion)
         criterion = self.match_criterion()
-        if self.op != OP_NOT_IN:
-            return queryset.filter(criterion)
-        if self.prop.startswith(EXTRAS_PREFIX):  # a concept with no extras at all has none of the values
-            return queryset.filter(Q(extras__isnull=True) | ~criterion)
-        return queryset.exclude(criterion)
+        return queryset.exclude(criterion) if self.op == OP_NOT_IN else queryset.filter(criterion)
+
+    def extras_criterion(self):
+        """A Q for the concepts an op on an extras value selects, written so a concept with no extras at all, or none
+        under the key, has no value (rather than an unknown one): not-in and exists false keep it. A declared class or
+        datatype property with no extras value has the concept's own"""
+        key = self.extras_key
+        has_key, no_key = Q(extras__has_key=key), Q(extras__isnull=True) | ~Q(extras__has_key=key)
+        own_value = ~Q(**{self.fallback_field: ''}) if self.fallback_field else None
+        if self.op == OP_EXISTS:  # under the key, a value that isn't null, empty or an empty list
+            value = ~Q(extras__contains={key: None}) & ~Q(extras__contains={key: ''}) & ~Q(
+                Exact(KeyTransform(key, 'extras'), Value([], output_field=JSONField())))
+            if self.value == 'true':
+                return (has_key & value) | (no_key & own_value) if own_value is not None else has_key & value
+            return (has_key & ~value) | (no_key & ~own_value if own_value is not None else no_key)
+        matched = Q(pk__in=[])
+        for text in self.values:
+            for candidate in json_candidates(text):
+                matched |= Q(extras__contains={key: candidate})
+        own = Q(**{f'{self.fallback_field}__in': self.values}) if self.fallback_field else None
+        if self.op == OP_NOT_IN:
+            return (has_key & ~matched) | (no_key & ~own if own is not None else no_key)
+        return (has_key & matched) | (no_key & own) if own is not None else matched
 
     def match_criterion(self):
         """A Q for the concepts with any of the values"""
@@ -200,13 +256,6 @@ class DatabaseFilter:
         if self.prop in CODE_PROPERTIES:
             return Q(In(Lower('mnemonic'), [code.lower() for code in values])) if self.ignores_case else Q(
                 mnemonic__in=values)
-        if self.prop.startswith(EXTRAS_PREFIX):
-            key = self.prop[len(EXTRAS_PREFIX):]
-            criterion = Q(pk__in=[])
-            for text in values:
-                for candidate in json_candidates(text):
-                    criterion |= Q(extras__contains={key: candidate}) | Q(extras__contains={key: [candidate]})
-            return criterion
         field, ignore_case = DATABASE_FIELDS[self.prop]
         if self.prop == 'retired':
             wanted = {text == 'true' for text in values if text in BOOLEAN_TEXTS}
@@ -218,9 +267,6 @@ class DatabaseFilter:
         return Q(In(Lower(field), [text.lower() for text in values])) if ignore_case else Q(**{f'{field}__in': values})
 
     def exists_criterion(self):
-        if self.prop.startswith(EXTRAS_PREFIX):
-            key = self.prop[len(EXTRAS_PREFIX):]
-            return Q(extras__has_key=key) & ~Q(extras__contains={key: None}) & ~Q(extras__contains={key: ''})
         field, _ = DATABASE_FIELDS[self.prop]
         if self.prop == 'retired':
             return Q(retired__isnull=False)
@@ -238,14 +284,21 @@ class DatabaseFilter:
         if self.prop == DISPLAY:
             rows = self.paged(queryset.annotate(display=display_expression()), 'display')
             return ((concept_id, [display]) for concept_id, display in rows if display is not None)
-        if self.prop.startswith(EXTRAS_PREFIX):
-            key = self.prop[len(EXTRAS_PREFIX):]
-            rows = self.paged(queryset.filter(extras__has_key=key), 'extras')
-            return ((concept_id, value_texts(extras.get(key))) for concept_id, extras in rows)
+        if self.extras_key is not None:
+            return self.extras_texts(queryset)
         field, _ = DATABASE_FIELDS[self.prop]
         if isinstance(field, tuple):
             return self.related_texts(queryset, *field)
         return ((concept_id, value_texts(value)) for concept_id, value in self.paged(queryset, field))
+
+    def extras_texts(self, queryset):
+        key, fallback = self.extras_key, self.fallback_field
+        if not fallback:
+            rows = self.paged(queryset.filter(extras__has_key=key), 'extras')
+            return ((concept_id, value_texts(extras.get(key))) for concept_id, extras in rows)
+        return (
+            (concept_id, value_texts(extras[key]) if key in (extras or {}) else value_texts(own))
+            for concept_id, extras, own in self.paged(queryset, 'extras', fallback))
 
     def related_texts(self, queryset, model, column):
         for rows in self.pages(queryset.values_list('id', 'id')):
@@ -256,8 +309,8 @@ class DatabaseFilter:
                 texts.setdefault(concept_id, []).append(text)
             yield from texts.items()
 
-    def paged(self, queryset, field):
-        for rows in self.pages(queryset.values_list('id', field)):
+    def paged(self, queryset, *fields):
+        for rows in self.pages(queryset.values_list('id', *fields)):
             yield from rows
 
     def pages(self, rows):
@@ -280,13 +333,13 @@ class DatabaseFilter:
         if root is None:
             return queryset if self.op == 'is-not-a' else queryset.none()
         walked = self.walk(root)
-        if self.op in ('descendent-of', 'child-of', 'descendent-leaf'):
-            walked.discard(root.id)
-        if self.op == 'descendent-leaf' and walked:  # every child of a descendant is a descendant too
+        if self.op == 'descendent-leaf':  # a descendant's children are walked too, or are the root, in a cycle
             walked -= set(Concept.get_level_hierarchy_queryset(
                 list(Concept.objects.filter(id__in=walked)), 'parent_concepts', self.version,
                 {'expansion_set': self.version.expansion} if self.version.is_collection else {'sources': self.version}
             ).values_list('id', flat=True))
+        if self.op in ('descendent-of', 'child-of', 'descendent-leaf'):
+            walked.discard(root.id)
         # matched by concept: the reference's own rows of them (a transform reads HEAD's latest versions)
         concepts = set(Concept.objects.filter(id__in=walked).values_list('versioned_object_id', flat=True))
         if self.op == 'is-not-a':
@@ -310,9 +363,9 @@ class DatabaseFilter:
         return concepts.filter(mnemonic__iexact=self.value).order_by('-id').first()
 
     def walk(self, root):
-        """The ids of the concepts the walk from the root reaches, the root's own included. Evaluated in the
-        background, a walk has no limit; otherwise one past REFERENCE_HIERARCHY_FILTER_LIMIT concepts is too costly"""
-        limit = None if getattr(self.reference, '_async', False) else settings.REFERENCE_HIERARCHY_FILTER_LIMIT
+        """The ids of the concepts the walk from the root reaches, the root's own included. At request time, one past
+        REFERENCE_HIERARCHY_FILTER_LIMIT concepts is too costly; otherwise (a build or an add) a walk is whole"""
+        limit = settings.REFERENCE_HIERARCHY_FILTER_LIMIT if self.reference.evaluation.is_request_time else None
         result = root.cascade(
             repo_version=self.version, source_mappings=False, source_to_concepts=True, cascade_mappings=False,
             cascade_hierarchy=True, include_retired=True, reverse=self.op == 'generalizes',

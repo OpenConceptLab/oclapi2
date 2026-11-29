@@ -224,14 +224,13 @@ class CodeReferenceBatch:
             In(Lower('mnemonic'), {code.lower() for code in codes}) if ignore_case else Q(mnemonic__in=codes))
         if version.is_head:
             concepts = concepts.filter(id=F('versioned_object_id'))
-        newest = {}  # code: its newest concept
+        newest, newest_folded = {}, {}  # code, and code in lower case: its newest concept
         for code, concept_id in concepts.values_list('mnemonic', 'id'):
             newest[code] = max(concept_id, newest.get(code, concept_id))
+            newest_folded[code.lower()] = max(concept_id, newest_folded.get(code.lower(), concept_id))
         for code in codes:
             if code in newest:
                 self.found[(version.id, code)] = newest[code]
-            elif ignore_case:  # a code with no exact match: the newest concept whose code differs only in case
-                folded = [concept_id for found, concept_id in newest.items() if found.lower() == code.lower()]
-                if folded:
-                    self.found[(version.id, code)] = max(folded)
+            elif ignore_case and code.lower() in newest_folded:  # no exact match: one differing only in case
+                self.found[(version.id, code)] = newest_folded[code.lower()]
         self.searched[version.id] |= codes

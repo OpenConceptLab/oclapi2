@@ -1,5 +1,6 @@
 import json
 import logging
+from collections import Counter
 import time
 from contextlib import nullcontext
 
@@ -1226,10 +1227,12 @@ class CollectionReference(models.Model):
 
     def filter_by_code(self, concept_queryset, system_version):
         """Its concepts with its code. Under FHIR's rules, in a source that says it isn't case-sensitive, a code with
-        no exact match matches ignoring case"""
+        no exact match matches ignoring case; a concept version's code never does, as the versions holding it are
+        found by its exact code"""
         code = decode_string(self.code)
         matched = concept_queryset.filter(mnemonic=code)
-        if self.evaluation.fhir_rules and database_filters.codes_ignore_case(system_version) and not matched.exists():
+        if self.evaluation.fhir_rules and not self.resource_version and database_filters.codes_ignore_case(
+                system_version) and not matched.exists():
             return concept_queryset.filter(mnemonic__iexact=code)
         return matched
 
@@ -1263,8 +1266,7 @@ class CollectionReference(models.Model):
             return prop, None
         if prop in database_filters.CODE_PROPERTIES:
             allowed = database_filters.CODE_OPS
-        elif prop == database_filters.DISPLAY or prop in database_filters.DATABASE_FIELDS or (
-                prop and prop.startswith('extras.') and len(prop) > len('extras.')):
+        elif prop and database_filters.is_property(prop, self.resolve_system_version):
             allowed = database_filters.PROPERTY_OPS
         else:
             return prop, f"Filter property '{prop}' is not supported."
@@ -1751,6 +1753,8 @@ class CollectionReference(models.Model):
         if self.expression is None:
             self.expression = self.build_expression()
 
+    EXPRESSION_EQUAL_TOKEN = 'eq'  # an = clause written as property:eq=value (filter_to_querystring)
+
     # only what splits or changes a value as the parser reads it; spaces stay, so earlier expressions still match
     FILTER_VALUE_ESCAPES = (('%', '%25'), ('&', '%26'), ('=', '%3D'), ('#', '%23'), ('+', '%2B'), ('?', '%3F'))
 
@@ -1767,12 +1771,16 @@ class CollectionReference(models.Model):
         filters = compact(self.filter)
         if filters:
             queries = []
+            clauses = Counter(filter_def.get('property') for filter_def in filters)
             for filter_def in filters:  # pylint: disable=not-an-iterable
                 operator = filter_def.get('op')
-                if operator not in self.ALLOWED_FILTER_OPS and self.evaluation.fhir_rules:
-                    # any other op as property:op, so p=v and p not-in v are two expressions, as the parser reads them
+                if self.evaluation.fhir_rules and (
+                        operator not in self.ALLOWED_FILTER_OPS or clauses[filter_def.get('property')] > 1):
+                    # as property:op, one clause each, so p=v and p not-in v are two expressions, and two clauses on
+                    # one property aren't one (the parser reads p=v&p=w as one in); = as eq
+                    token = self.EXPRESSION_EQUAL_TOKEN if operator == self.OPERATOR_EQUAL else operator
                     queries.append(
-                        f'{filter_def["property"]}:{operator}={self.quote_filter_value(filter_def.get("value"))}')
+                        f'{filter_def["property"]}:{token}={self.quote_filter_value(filter_def.get("value"))}')
                     continue
                 if operator == self.OPERATOR_IN:  # repeated, as the parser reads an in back
                     queries += [
