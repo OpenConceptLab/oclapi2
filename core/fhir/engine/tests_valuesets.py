@@ -31,10 +31,10 @@ def value_set(name, compose, **more):
             **more}
 
 
-def compose_of(resource, *carried, items=(), build_limit=10000):
-    parameters = FhirParameters([*(('tx-resource', item) for item in (
-        ig_fixtures.simple(), ig_fixtures.version_code_system('1.0.0'), ig_fixtures.version_code_system('1.2.0'),
-        *carried)), *items])
+def compose_of(resource, *carried, items=(), build_limit=10000, base=True):
+    usual = (ig_fixtures.simple(), ig_fixtures.version_code_system('1.0.0'),
+             ig_fixtures.version_code_system('1.2.0')) if base else ()
+    parameters = FhirParameters([*(('tx-resource', item) for item in (*usual, *carried)), *items])
     context = TxContext(RequestResources.from_parameters(parameters, 100, 10000), TxParameters(parameters),
                         StoredContent(NoStored()), 10000, 1000, build_limit)
     return ValueSetCompose(context, TxResource(resource))
@@ -159,6 +159,27 @@ class VersionsTest(unittest.TestCase):
                          [('1.2.0', 'code1'), ('1.2.0', 'code2')])
         self.assertEqual([member.version for member in compose.matches(VERSION, 'code1').members], ['1.2.0'])
 
+    def test_a_coding_s_version_counts_where_an_include_can_be_at_it(self):
+        """overload validate-bad-v1code4: code3 is only in 1.2.0, so a 1.0.0 coding isn't a member, though the
+        1.2.0 include holds the code; with no include that can be at its version, the others' members count."""
+        newer = ig_fixtures.version_code_system('1.2.0')
+        newer['concept'].append({'code': 'code3', 'display': 'Display 3 (1.2)'})
+        parameters = [('tx-resource', ig_fixtures.version_code_system('1.0.0')), ('tx-resource', newer)]
+        both = value_set('both', {'include': [{'system': VERSION, 'version': '1.0.0'},
+                                              {'system': VERSION, 'version': '1.2.0'}]})
+        compose = compose_of(both, items=parameters, base=False)
+        self.assertFalse(held(compose, 'code3', VERSION, '1.0.0'))
+        self.assertEqual([member.version for member in compose.matches(VERSION, 'code3').members], ['1.2.0'])
+        self.assertEqual([member.version for member in compose.matches(VERSION, 'code1', '1.0.0').members],
+                         ['1.0.0'])
+        pinned = compose_of(value_set('pinned', {'include': [{'system': VERSION, 'version': '1.2.0'}]}),
+                            items=parameters, base=False)
+        self.assertEqual([member.version for member in pinned.matches(VERSION, 'code1', '1.0.0').members],
+                         ['1.2.0'])
+        open_version = compose_of(value_set('n', {'include': [{'system': VERSION}]}), items=parameters, base=False)
+        self.assertEqual([member.version for member in open_version.matches(VERSION, 'code1', '1.0.0').members],
+                         ['1.0.0'])
+
     def test_a_wildcard_include_at_the_coding_s_version(self):
         """version-w: an include of 1.x.x holds a 1.0.0 coding at 1.0.0, not at the newest it names."""
         compose = compose_of(value_set('w', {'include': [{'system': VERSION, 'version': '1.x.x'}]}))
@@ -232,7 +253,10 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(walked(compose), ['code1'])
         self.assertIn(('default-valueset-version', VS + 'some|5.0.0'), compose.version_rules_used)
         wrong = compose_of(outer, some, items=[('default-valueset-version', VS + 'some|3.0.0')])
-        self.assertEqual(wrong.issues.items[0].message_id, 'VS_EXP_IMPORT_UNK_PINNED')
+        issue, = wrong.issues
+        self.assertEqual(issue.message_id, 'Unable_to_resolve_value_Set_')  # $validate-code's, as the IG has it
+        self.assertIn(VS + 'some|3.0.0', issue.message)
+        self.assertEqual(wrong.missing_imports, [(VS + 'some', '3.0.0', True)])  # for $expand's own message
 
     def test_a_value_set_imported_by_two_routes_is_not_circular(self):
         third = value_set('third', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code1'}]}]})

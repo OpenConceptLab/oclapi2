@@ -130,9 +130,16 @@ class CodeSystemTest(unittest.TestCase):
         self.assertEqual(self.resolved(('force-system-version', f'{VERSION}|1.0.x')).version, '1.0.0')
 
     def test_check_system_version_is_reported_not_raised(self):
-        found = self.resolved(('check-system-version', f'{VERSION}|1.0.x'))
+        found = self.resolved(('check-system-version', f'{VERSION}|1.0.x'), version='1.2.0')
         self.assertEqual((found.version, found.check), ('1.2.0', ('1.0.x', '1.2.0')))
         self.assertIsNone(self.resolved(('check-system-version', f'{VERSION}|1.0.x'), version='1.0.0').check)
+
+    def test_check_system_version_picks_where_nothing_else_does(self):
+        """The IG's vnn-vsnn-check cases: with no version stated or defaulted, the check names the version."""
+        found = self.resolved(('check-system-version', f'{VERSION}|1.0.x'))
+        self.assertEqual((found.version, found.how, found.check), ('1.0.0', 'check', None))
+        found = self.resolved(('check-system-version', f'{VERSION}|1.0.x'), ('system-version', f'{VERSION}|1.2.0'))
+        self.assertEqual((found.version, found.how, found.check), ('1.2.0', 'default', ('1.0.x', '1.2.0')))
 
     def test_the_rules_can_be_left_out(self):
         found = self.resolved(('force-system-version', f'{VERSION}|1.0.0'),

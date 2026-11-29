@@ -102,7 +102,7 @@ FRAGMENTS = [
     ('VALUESET_VERSION_CHECK', {'system': VERSION, 'version': '1.2.0', 'check': '1.0.x'}, ['1.2.0', VERSION, '1.0.x']),
     ('VS_EXP_IMPORT_UNK_PINNED', {'value_set': 'http://hl7.org/fhir/test/ValueSet/vs-version', 'version': '3.0.0'},
      ['3.0.0']),
-    ('no_code', {}, ['no code']),
+    ('Coding_has_no_code', {}, ['no code']),
 ]
 
 # Messages the IG's expected responses give word for word: (key, values, the text)
@@ -172,7 +172,18 @@ class MessagesTest(unittest.TestCase):
         self.assertIn('retired', made.message)
 
     def test_a_message_the_ig_gives_no_id_carries_none(self):
-        self.assertIsNone(issue('warning', 'invalid', 'invalid-data', 'no_code', expression='Coding').message_id)
+        self.assertIsNone(issue('error', 'invalid', 'invalid-data', 'no_code_to_validate').message_id)
+        self.assertEqual(issue('warning', 'invalid', 'invalid-data', 'Coding_has_no_code').message_id,
+                         'Coding_has_no_code')
+
+    def test_unknown_codes_sort_after_not_in_the_value_set(self):
+        """The runner sorts issues by their text where severity, code and expression tie: the IG's expected files put
+        None_of_the_provided_codes_are_in_the_value_set_one before an unknown code."""
+        not_in = text('None_of_the_provided_codes_are_in_the_value_set_one', system=SIMPLE, code='code1x',
+                      value_set='http://hl7.org/fhir/test/ValueSet/simple-all|5.0.0')
+        for key in ('Unknown_Code_in', 'Unknown_Code_in_Version'):
+            with self.subTest(key):
+                self.assertLess(not_in, text(key, code='code1x', system=SIMPLE, version='0.1.0'))
 
 
 if __name__ == '__main__':

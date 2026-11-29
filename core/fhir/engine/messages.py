@@ -40,8 +40,10 @@ MESSAGES = {
                                        "unknown. The versions known are {known}",
         UNKNOWN_CODESYSTEM_VERSION_NONE="Version '{version}' of the code system '{system}' is unknown: no version of "
                                         "that code system is known",
-        Unknown_Code_in="The code '{code}' is not in the code system '{system}'",
-        Unknown_Code_in_Version="The code '{code}' is not in the code system '{system}' version '{version}'",
+        # each begins "Unknown code", so it sorts after None_of_the_provided_codes_are_in_the_value_set_one where the
+        # IG's expected files put it (the runner orders issues that otherwise tie by their text)
+        Unknown_Code_in="Unknown code '{code}': it is not in the code system '{system}'",
+        Unknown_Code_in_Version="Unknown code '{code}': it is not in the code system '{system}' version '{version}'",
         UNKNOWN_CODE_IN_FRAGMENT="The code '{code}' was not found in the code system '{system}' version '{version}', "
                                  "but that code system is a fragment, so the code may still be valid",
         CODE_CASE_DIFFERENCE="The code '{code}' differs from the code '{correct}' only in case, which is accepted: "
@@ -91,7 +93,7 @@ MESSAGES = {
                                                       "validated",
         Terminology_TX_System_Relative="A coding's system must be an absolute URI, not a local reference",
         Terminology_TX_System_ValueSet2="The system '{system}' is a value set, not a code system",
-        no_code="The coding has no code",
+        Coding_has_no_code="The coding has no code",
         no_code_to_validate="Unable to find code to validate (looked for coding | codeableConcept | code+system | "
                             "code+inferSystem in parameters",
     ),

@@ -72,14 +72,26 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
         fold = provider is not None and not provider.is_case_sensitive()
         self.enumerated = {(item['code'].casefold() if fold else item['code']): item for item in self.concepts}
 
+    def can_be(self, version):
+        """Whether this include can be at a coding's own version: it is that version; or its wildcard, or (stating
+        none, and not forced) the versions known, include it."""
+        resolution = self.resolution
+        if resolution is None or not version:
+            return False
+        if version == resolution.version:
+            return True
+        if resolution.how == 'forced':
+            return False
+        if self.version_stated:
+            return versions.is_wildcard(self.version_stated) and versions.matches(self.version_stated, version)
+        return version in resolution.known_versions
+
     def at_version(self, version):
         """
-        This source at a coding's own version, when the version is one its wildcard names (the IG's version-w cases:
-        an include of 1.x.x holds a 1.0.0 coding at 1.0.0); itself otherwise.
+        This source at a coding's own version when it can be at it (the IG's version-w cases: an include of 1.x.x holds
+        a 1.0.0 coding at 1.0.0); itself otherwise.
         """
-        resolution = self.resolution
-        if not version or resolution is None or resolution.how != 'wildcard' or version == resolution.version or \
-                not versions.matches(self.version_stated, version):
+        if not self.can_be(version) or version == self.resolution.version:
             return self
         if version not in self.alternates:
             alternate = copy.copy(self)
@@ -250,6 +262,7 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
         self.key = self.key_of(value_set)
         self.chain = (*chain, self.key)
         self.issues = Issues()
+        self.missing_imports = []  # (url, version, whether default-valueset-version named it), for $expand's message
         compose = self.data.get('compose') if isinstance(self.data.get('compose'), dict) else {}
         self.inactive_left_out = compose.get('inactive') is False
         self.versions_match = next((str(value).lower() for name, value in value_set_parameters(value_set)
@@ -282,12 +295,10 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
                 provider = self.context.value_set_provider(target)
                 target = StoredImport(self.context, provider) if provider else None
         if target is None:
-            if pinned:
-                self.issues.add(messages.issue('error', 'not-found', 'not-found', 'VS_EXP_IMPORT_UNK_PINNED',
-                                               value_set=url, version=pinned))
-            else:
-                self.issues.add(messages.issue('error', 'not-found', 'not-found', 'Unable_to_resolve_value_Set_',
-                                               value_set=reference))
+            named = f'{url}|{pinned}' if pinned else reference
+            self.issues.add(messages.issue('error', 'not-found', 'not-found', 'Unable_to_resolve_value_Set_',
+                                           value_set=named))
+            self.missing_imports.append(split(named, None) + (bool(pinned),))
             return None
         if pinned:
             entry = ('default-valueset-version', f'{url}|{pinned}')
@@ -303,9 +314,17 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
 
     # --- what it holds ---
     def matches(self, system, code, version=None):
-        """Membership of one code (a Membership)."""
+        """
+        Membership of one code (a Membership). With a coding's own version, the includes of its code system that can
+        be at that version are read at it, and only they count (the IG's overload cases: a 1.0.0 coding of a code only
+        2.0.0 has isn't a member); when none can, every include counts.
+        """
         members, unknown, still_open = [], [], False
-        for source in self.includes:
+        includes = self.includes
+        if version and any(source.system == system and source.can_be(version) for source in includes):
+            includes = [source for source in includes
+                        if source.system != system or source.can_be(version)]
+        for source in includes:
             found, kept_open, imported_open = source.holds(system, code, version)
             members += found
             unknown += kept_open

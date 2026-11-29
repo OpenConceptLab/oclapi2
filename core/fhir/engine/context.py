@@ -7,8 +7,9 @@ resolving a canonical for it.
   stored content (StoredContent: core.fhir.resolve.FhirResolver, and the stored provider core.fhir.stored installs).
 - A code system's version, by the HL7 Terminology Ecosystem IG's version rules: force-system-version overrides
   anything; else the version stated (a wildcard picks the newest it names); else system-version's default; else the
-  newest (by the code system's versionAlgorithm). check-system-version that disagrees with the version chosen is
-  reported on the resolution (CodeSystemResolution.check) for the operation to report where it applies, not raised.
+  check-system-version's version, when nothing else names one; else the newest (by the code system's
+  versionAlgorithm). check-system-version that disagrees with the version chosen is reported on the resolution
+  (CodeSystemResolution.check) for the operation to report where it applies, not raised.
   The rules that changed or checked a version are listed (rules_used), for $expand to echo.
 - A code system that can't be used says why (unknown, an unknown version with the versions known, a supplement,
   content not-present or example) and CodeSystemResolution.issue() words it. A stored one the engine has no provider
@@ -97,7 +98,7 @@ class CodeSystemResolution:  # pylint: disable=too-many-instance-attributes
     What a code system canonical (and version) resolved to: `provider`, or why there is none (`reason`: unknown-system,
     unknown-version, supplement, not-present; or `stored`, a StoredRepository the stored path answers for). `stated`
     is the version asked for, `spec` the one the rules used, `version` the one chosen and `how` (stated, wildcard,
-    default, forced, newest); `check` is (wanted, chosen) when check-system-version disagrees.
+    default, forced, check, newest); `check` is (wanted, chosen) when check-system-version disagrees.
     """
 
     def __init__(self, system, stated=None, **found):
@@ -212,6 +213,8 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
             return stated, 'wildcard' if versions.is_wildcard(stated) else 'stated'
         if rules and url in given.default:
             return given.default[url], 'default'
+        if rules and url in given.check:  # with nothing else to go on, the version the check asks for
+            return given.check[url], 'check'
         return None, 'newest'
 
     def note_rules(self, url, how, rules):
