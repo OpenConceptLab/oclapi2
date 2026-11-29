@@ -25,7 +25,7 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
   keeps two versions of one code system apart (core.collections.member_versions) has a member for each live release
   the caller is shown that selected a concept, reported in it; none for a concept only other releases selected; and
   one, reported as above, for a concept no release selected (HEAD did, or its version was deleted) and that has no
-  member in such a release.
+  member in such a release (its newest version, whatever activeOnly and filter then keep).
 - Inputs: activeOnly leaves retired concepts out; filter keeps the concepts whose code (as FHIR spells it) or one of
   whose names has a word starting with each of the filter's words, ignoring case; offset and count page the members in a
   fixed order (count at most FHIR_EXPAND_MAX_COUNT, which is also the default); count=0 answers the total alone. total
@@ -378,13 +378,19 @@ class Expander:
         if not self.expansion.versions_apart:
             return None
         memberships = ConceptMembership.objects.filter(expansion_id=self.expansion.id)
-        selected = memberships.filter(
-            concept_id__in=members.values('id'), source_version_id__in=self.live_releases().values('id'))
-        unselected = members.exclude(id__in=memberships.exclude(source_version__version=HEAD).values(
-            'concept_id')).exclude(versioned_object_id__in=selected.values('concept__versioned_object_id'))
-        return selected.values_list('concept_id', 'source_version_id').union(
-            unselected.annotate(source_version_id=Value(None, output_field=BigIntegerField())).values_list(
-                'id', 'source_version_id'), all=True).order_by('concept_id', 'source_version_id')
+        # whether a concept has a member in a shown release is decided over all members, before activeOnly and filter
+        shown = memberships.filter(
+            concept_id__in=self.members().values('id'), source_version_id__in=self.live_releases().values('id'))
+        unselected = ~Q(id__in=memberships.exclude(source_version__version=HEAD).values('concept_id')) & ~Q(
+            versioned_object_id__in=shown.values('concept__versioned_object_id'))
+        newer = Concept.objects.filter(
+            unselected, expansion_set=self.expansion.id, versioned_object_id=OuterRef('versioned_object_id'),
+            id__gt=OuterRef('id'))
+        return shown.filter(concept_id__in=members.values('id')).values_list(
+            'concept_id', 'source_version_id').union(
+            members.filter(unselected).exclude(Exists(newer)).annotate(  # one a concept, its newest version
+                source_version_id=Value(None, output_field=BigIntegerField())).values_list('id', 'source_version_id'),
+            all=True).order_by('concept_id', 'source_version_id')
 
     def shown(self, entries):
         """{source version id: release} for the releases of these entries"""

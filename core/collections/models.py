@@ -2254,7 +2254,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
         process(self.concepts, 'concept', concept_ids)
         process(self.mappings, 'mapping', mapping_ids)
-        if self.versions_apart and concept_ids:  # their memberships go with them; a re-add records them again
+        if self.versions_apart and concept_ids and ExpansionEvaluation().fhir_rules:
+            # their memberships go with them, and the re-add records them again. Without the rules the re-add rebuilds
+            # it as OCL builds, and nothing touches its memberships
             ConceptMembership.objects.filter(expansion_id=self.id, concept_id__in=set(concept_ids)).delete()
 
         if bool(concept_ids or mapping_ids):
@@ -2276,7 +2278,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if concept_ids:
                 concepts_filters = {'id__in': concept_ids}
                 self.concepts.clear()
-                if self.versions_apart:
+                if self.versions_apart and ExpansionEvaluation().fhir_rules:
                     ConceptMembership.objects.filter(expansion_id=self.id).delete()
             if mapping_ids:
                 mappings_filters = {'id__in': mapping_ids}
@@ -2287,7 +2289,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if concept_expressions:
                 concepts_filters = {'uri__in': concept_expressions}
                 self.concepts.set(self.concepts.exclude(**concepts_filters))
-                if self.versions_apart:
+                if self.versions_apart and ExpansionEvaluation().fhir_rules:
                     ConceptMembership.objects.filter(
                         expansion_id=self.id, concept__uri__in=concept_expressions).delete()
             if mapping_expressions:
@@ -2352,10 +2354,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def add_references(  # pylint: disable=too-many-locals,too-many-statements,too-many-branches,too-many-arguments
             self, references, index=True, is_adding_all=False, attempt_reevaluate=True, force_reevaluate=False,
-            evaluation=None):
+            evaluation=None, keep_locks=False):
         """`evaluation`, an ExpansionEvaluation, is what its references and parameters resolve under while it
         evaluates them. Without one, each resolves under its own default, as before. One open at request time
-        indexes nothing and writes nothing back to the references or to health"""
+        indexes nothing and writes nothing back to the references or to health. `keep_locks`: rebuilt from scratch,
+        it keeps the versions it evaluated, as an add would"""
         is_request_time = bool(evaluation and evaluation.is_request_time)
         index = index and not is_request_time
         include_refs, exclude_refs = self.to_ref_list_separated(references)
@@ -2391,8 +2394,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             self.mappings.clear()
             self.explicit_collection_versions.clear()
             self.explicit_source_versions.clear()
-            self.evaluated_collection_versions.clear()
-            self.evaluated_source_versions.clear()
+            if not keep_locks:
+                self.evaluated_collection_versions.clear()
+                self.evaluated_source_versions.clear()
             self.unresolved_repo_versions = []
 
         # attempt_reevaluate is False for delete reference(s)
@@ -2433,9 +2437,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         # under FHIR's rules, the source version that selected each concept member (core.collections.member_versions)
         kept = MemberVersions(
             self, build_evaluation, [*include_refs, *exclude_refs], from_scratch=force_reevaluate and is_adding_all)
-        if kept.on and not should_reevaluate and any(ref.valueset for ref in [*include_refs, *exclude_refs]):
-            # what was saved for a reference with value sets held them by concept version: evaluated again, with the
-            # expansion's parameters
+        if kept.on and not should_reevaluate:
+            # saved results don't say which version selected what (and one with value sets held them by concept
+            # version): evaluated again, with the expansion's parameters
             should_reevaluate = True
         system_versions = ExpansionParameters.get_system_version(self.parameters)
         if should_reevaluate and system_versions:
@@ -2617,8 +2621,6 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             else:
                 _concepts = ref.concepts.filter()
                 _mappings = ref.mappings.filter()
-                if kept.on and not ref.is_mapping:
-                    selection.extend(kept.split_saved(ref_system_versions, _concepts))
                 # as a re-evaluation would mark it, so an auto-generated expansion reports it alike. If this expansion
                 # never evaluated the version the reference names, holding nothing can mean only that
                 if resolve_by_resource_version and ref.is_resource_versioned and \
@@ -2727,9 +2729,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             self.__dedupe_mappings()
         else:
             self.dedupe_resources()
-        if kept.rebuild_without_rules:
-            # it kept versions apart, and an add without the rules would leave what only they selected: rebuilt
-            self.seed_children(index=index, force_reevaluate=True, evaluation=evaluation)
+        if kept.rebuild:
+            # the rules changed for it: an add would keep what the other rules made. Rebuilt, with its version locks
+            self.seed_children(index=index, force_reevaluate=True, evaluation=evaluation, keep_locks=True)
             return
         if force_reevaluate and is_adding_all:
             # rebuilt without the deleted locks, so it no longer stands on them; cleared only once that's done
@@ -2935,7 +2937,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if len(batch) < cls.REPLACE_HEAD_ROWS_BATCH_SIZE:
                 break
 
-    def seed_children(self, index=True, force_reevaluate=False, evaluation=None):
+    def seed_children(self, index=True, force_reevaluate=False, evaluation=None, keep_locks=False):
         version = self.collection_version
         is_request_time = bool(evaluation and evaluation.is_request_time)
         index = index and not is_request_time
@@ -2957,7 +2959,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             index=index and not swap_head,
             is_adding_all=True,
             force_reevaluate=force_reevaluate,
-            evaluation=evaluation
+            evaluation=evaluation,
+            keep_locks=keep_locks
         )
         if swap_head:
             # the version's references follow its default expansion

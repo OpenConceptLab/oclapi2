@@ -34,6 +34,9 @@ expansion that already keeps versions apart. Until then, an exclusion removes th
   held them by concept version.
 - Readers (health, comparison, FHIR's $expand) take a member with no membership left (its source version was
   deleted) as one whose version isn't known.
+- An add to an expansion built under other rules (the switch turned on or off since) rebuilds it, keeping the versions
+  it locked: an add alone would keep what the other rules made. A build without the rules never touches the memberships
+  of one built under them: it clears versions_apart, and the next build under the rules clears them.
 """
 from functools import reduce
 from operator import or_
@@ -75,11 +78,11 @@ def stated_version(reference):
 def can_be_at(reference, version, forced=False):
     """Whether a reference can be evaluated in `version` of its source: it states no version (and force-system-version
     doesn't fix it), or states that version, or a wildcard that names it. Never a reference to a concept version"""
-    if reference.resource_version:
+    if reference.resource_version or forced:
         return False
     stated = stated_version(reference)
     if not stated:
-        return not forced
+        return True
     return matches(stated, version.version) if is_wildcard(stated) else stated == version.version
 
 
@@ -161,8 +164,8 @@ class MemberVersions:
         self.expansion, self.evaluation, self.from_scratch = expansion, evaluation, from_scratch
         self.version_rules = None  # the build's VersionRules, once it has them
         self.on = None
-        # an add without the rules to an expansion that kept versions apart: Expansion.add_references rebuilds it
-        self.rebuild_without_rules = False
+        # an add under rules other than those it was built under: Expansion.add_references rebuilds it
+        self.rebuild = False
         self.replaying = set()  # the value set versions whose includes are being evaluated again (ImportedValueSet)
         self.versions_match = versions_match(expansion.parameters)
         self.met = None  # source: the ids of the versions references were evaluated in, and those it recorded
@@ -187,9 +190,8 @@ class MemberVersions:
             if self.from_scratch or not expansion.versions_apart:  # none kept from before, or left from before
                 self.memberships.delete()
             if not expansion.versions_apart:
-                if not self.from_scratch:  # what it held before this build, in the versions it recorded
-                    added = {concept_id for _, ids in self.captured for concept_id in ids}
-                    self.write_pairs(pair for pair in legacy_memberships(expansion) if pair[0] not in added)
+                # what it held was kept by concept version, so an add can't tell which version selected it: rebuilt
+                self.rebuild = not self.from_scratch and expansion.concepts.exists()
                 self.set_versions_apart(True)
             captured, self.captured = self.captured, []
             still = set(expansion.concepts.filter(
@@ -200,7 +202,7 @@ class MemberVersions:
             self.captured = []
             if expansion.versions_apart:  # built under the rules before: no longer, and its memberships are left
                 self.set_versions_apart(None)  # unread (a build under the rules clears them)
-                self.rebuild_without_rules = not self.from_scratch
+                self.rebuild = not self.from_scratch
 
     def set_versions_apart(self, value):
         from core.collections.models import Expansion
@@ -310,8 +312,11 @@ class MemberVersions:
             selection = [(version, concepts) for version, concepts in selection if concepts.exists()]
         if not selection:
             return False
-        if reference.resource_version:  # those concept versions, in every version
-            doomed = reduce(or_, (Q(concept_id__in=concepts.values('id')) for _, concepts in selection))
+        if reference.resource_version:  # those concept versions, in every version (but its own, versionsMatch false)
+            doomed = reduce(or_, (
+                Q(concept_id__in=concepts.values('id'), **(
+                    {'source_version_id': version.id} if self.versions_match == 'false' else {}))
+                for version, concepts in selection))
         elif not reference.system:  # by concept in each version, as any exclusion
             doomed = reduce(or_, (Q(source_version_id=version.id) & concepts_q([concepts], 'concept__versioned_object_id')
                                   for version, concepts in selection))
@@ -402,15 +407,6 @@ class MemberVersions:
         imported = self.imported(reference)
         return imported[0].versions if imported and not reference.unapplied_valuesets else []
 
-    @staticmethod
-    def split_saved(versions, concepts):
-        """(version, concepts) for a reference's saved results, as a build that doesn't re-evaluate reads them: in each
-        version it resolves to that holds them. (One with value sets is always evaluated: what was saved for it held
-        them by concept version.)"""
-        if len(versions) == 1:
-            return [(versions[0], concepts)]
-        return [(version, concepts.filter(sources__id=version.id)) for version in versions]
-
     def candidates(self, reference, system_version, member_version):
         """
         The concepts a reference with value sets starts from (CollectionReference.get_resource_queryset_from_system_and_
@@ -478,25 +474,38 @@ class ImportedValueSet:
 
     @cached_property
     def references(self):
-        """(include references, exclusions) to a code system, each with the source its system resolves to (the id of
-        its HEAD), resolved under the build's evaluation, once for each system written alike"""
-        from core.collections.models import Expansion
-        resolved, includes, exclusions = {}, [], []
+        """
+        (include references, exclusions) to a code system, each with the source its system resolves to (the id of its
+        HEAD); and its exclusions of value sets alone. Read as its expansion evaluated them: under the build's
+        evaluation, its value set locks and its default-valueset-version; each system written alike resolved once
+        """
+        from core.collections.models import CollectionReference, Expansion
+        resolved, includes, exclusions, value_set_exclusions = {}, [], [], []
         # the namespace its own references resolve in, read once, as Expansion.add_references reads it
         namespace = Expansion.get_system_version_namespace(self.collection_version.parent_url)
-        for reference in self.collection_version.references.exclude(system__isnull=True).exclude(system=''):
+        expansion = self.expansion
+        locks = list(expansion.evaluated_collection_versions.filter(is_active=True).order_by('-id')) if (
+            expansion.built_with or CollectionReference.is_expansion_locked_repo_version_on()) else None
+        value_set_versions = self.rules.value_set_versions if self.rules else None
+        for reference in self.collection_version.references.all():
             if reference.is_mapping:
                 continue
             reference.set_evaluation(self.member_versions.evaluation)
             if not reference.namespace:
                 reference.__dict__['resolution_namespace'] = namespace
+            if locks is not None or value_set_versions:
+                reference.set_valueset_locks(locks, value_set_versions)
+            if not reference.system:
+                if not reference.include and reference.valueset:
+                    value_set_exclusions.append(reference)
+                continue
             key = (reference.system, reference.version, reference.resolution_namespace)
             if key not in resolved:
                 version = reference.resolve_expression_system_version
                 resolved[key] = self.member_versions.head_id(version) if version else None
             if resolved[key]:
                 (includes if reference.include else exclusions).append((reference, resolved[key]))
-        return includes, exclusions
+        return includes, exclusions, value_set_exclusions
 
     @cached_property
     def rules(self):
@@ -578,4 +587,11 @@ class ImportedValueSet:
             else:
                 removed = self.evaluated(exclusion, own)
             concepts = concepts.exclude(versioned_object_id__in=removed.values('versioned_object_id'))
+        for exclusion in self.references[2]:  # of value sets alone: what each of them holds in `version`
+            imported = self.member_versions.imported(exclusion)
+            if imported and not exclusion.unapplied_valuesets:
+                removed = concepts
+                for value_set in imported:
+                    removed = value_set.held_at(version, removed)
+                concepts = concepts.exclude(id__in=removed.values('id'))
         return concepts
