@@ -127,7 +127,7 @@ class ExpansionEvaluation:
     def within_deadline(self, execute, sql, params, many, context):
         """An execute wrapper: the statement may take only the time left. Not a savepoint's rollback or release, nor
         a statement in a failed transaction, which takes nothing else until rolled back: they run as they are"""
-        if sql.startswith(('ROLLBACK TO SAVEPOINT', 'RELEASE SAVEPOINT')) or \
+        if (isinstance(sql, str) and sql.startswith(('ROLLBACK TO SAVEPOINT', 'RELEASE SAVEPOINT'))) or \
                 context['connection'].connection.info.transaction_status == TRANSACTION_STATUS_INERROR:
             return execute(sql, params, many, context)
         left = math.ceil((self.deadline - time.monotonic()) * 1000)

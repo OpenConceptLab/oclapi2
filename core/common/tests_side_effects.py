@@ -152,7 +152,7 @@ class SearchGuardTest(SimpleTestCase):
         for method, target in (
                 ('GET', '/concepts/_doc/1'), ('HEAD', '/concepts'), ('POST', '/concepts/_search?size=10'),
                 ('POST', '/concepts/_count'), ('POST', '/_msearch'), ('POST', '/_mget'), ('POST', '/_search/scroll'),
-                ('DELETE', '/_search/scroll'), ('POST', '/concepts/_explain/1'), ('POST', '/concepts/_field_caps')):
+                ('DELETE', '/_search/scroll'), ('POST', '/_all/_search'), ('POST', '/_all/_count')):
             self.assertTrue(is_search_read(method, target), (method, target))
 
     def test_writes(self):
@@ -162,8 +162,8 @@ class SearchGuardTest(SimpleTestCase):
                 ('POST', '/concepts/_delete_by_query'), ('DELETE', '/concepts/_doc/1'), ('POST', '/concepts/_refresh'),
                 ('PUT', '/concepts'), ('DELETE', '/concepts'), ('POST', '/concepts/_search_not_really'),
                 # a document whose id looks like a read's endpoint
-                ('POST', '/concepts/_update/_count'), ('POST', '/concepts/_doc/_search'), ('PUT', '/concepts/_doc/_mget'),
-                ('DELETE', '/concepts/_doc/_search')):
+                ('POST', '/concepts/_update/_count'), ('POST', '/concepts/_doc/_search'),
+                ('PUT', '/concepts/_doc/_mget'), ('DELETE', '/concepts/_doc/_search')):
             self.assertFalse(is_search_read(method, target), (method, target))
 
     def test_the_client_refuses_writes_only(self):
@@ -200,6 +200,13 @@ class SearchGuardTest(SimpleTestCase):
         self.assertLessEqual(count.kwargs['request_timeout'], 5)
         self.assertEqual(outside.args[1], '/concepts/_search')
         self.assertEqual(outside.kwargs, {'body': {}, 'request_timeout': 300})
+
+    def test_a_search_of_every_index_is_a_search_too(self):
+        transport = RefusingTransport([NodeConfig('http', 'localhost', 9200)])
+        with patch.object(Transport, 'perform_request', return_value=Mock(body={'timed_out': False})) as send, \
+                refusing_side_effects(lambda: time.monotonic() + 5):
+            transport.perform_request('POST', '/_all/_search', body={})
+        self.assertRegex(send.call_args.args[1], r'^/_all/_search\?timeout=\d+ms$')
 
     def test_a_read_with_no_time_left_or_that_timed_out_raises(self):
         transport = RefusingTransport([NodeConfig('http', 'localhost', 9200)])
