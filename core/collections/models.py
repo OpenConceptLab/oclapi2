@@ -1,8 +1,7 @@
-import copy
 import json
 import logging
 import time
-from contextlib import nullcontext, contextmanager
+from contextlib import nullcontext
 
 from celery_once import AlreadyQueued
 from dirtyfields import DirtyFieldsMixin
@@ -2053,58 +2052,54 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     @classmethod
     def compare(cls, version1, version2, verbosity=0):
-        with cls.compared_apart(version1, version2):
-            return super().compare(version1, version2, verbosity)
+        return cls.with_concept_versions(super().compare(version1, version2, verbosity), version1, version2)
 
     @classmethod
     def changelog(cls, version1, version2, verbosity=0):
-        with cls.compared_apart(version1, version2):
-            return super().changelog(version1, version2, verbosity)
-
-    @staticmethod
-    @contextmanager
-    def compared_apart(*expansions):
-        """While two expansions are compared: by version on both sides, when either keeps versions apart"""
-        apart = any(expansion.versions_apart for expansion in expansions)
-        for expansion in expansions:
-            expansion.compare_apart = apart
-        try:
-            yield
-        finally:
-            for expansion in expansions:
-                expansion.__dict__.pop('compare_apart', None)
+        return cls.with_concept_versions(super().changelog(version1, version2, verbosity), version1, version2)
 
     @classmethod
     def get_checksum_map(cls, version, resource):
-        """
-        As VersionCompareMixin's, by code. Compared by version (compared_apart: one of two expansions keeps versions
-        apart, core.collections.member_versions), a concept is there once for each version it's a member in, as
-        code|version, so a comparison tells a version gained or lost. A version is named only when it's public or the
-        collection's owner's; a concept in no version so named (or none known) is there by its code
-        """
-        if resource != 'concepts' or not getattr(version, 'compare_apart', version.versions_apart):
+        """As VersionCompareMixin's, one entry a concept, by code. An expansion that keeps two versions of one source
+        apart (core.collections.member_versions) can hold two versions of a concept: the newest is compared, and its
+        versions are compared apart (with_concept_versions)"""
+        if resource != 'concepts' or not version.versions_apart:
             return super().get_checksum_map(version, resource)
+        return ChecksumDiff.build_map(version.concepts.order_by('versioned_object_id', '-id').distinct(
+            'versioned_object_id').only('mnemonic', 'checksums', 'retired'))
+
+    def get_concept_versions(self):
+        """{(the URL of a concept, the id of a source version it's a member in, or None when that isn't known)}: its
+        memberships, or, built without FHIR's rules, the versions it recorded that contain each member"""
         from core.collections.member_versions import legacy_memberships
-        from core.sources.models import Source
-        pairs = set(ConceptMembership.objects.filter(expansion_id=version.id).values_list(
-            'concept_id', 'source_version_id')) if version.versions_apart else legacy_memberships(version)
+        members = dict(self.concepts.values_list('id', 'versioned_object__uri'))
+        pairs = set(ConceptMembership.objects.filter(
+            expansion_id=self.id, concept_id__in=list(members)).values_list('concept_id', 'source_version_id')) \
+            if self.versions_apart else legacy_memberships(self)
         held = {concept_id for concept_id, _ in pairs}
-        pairs |= {(concept_id, None) for concept_id in version.concepts.values_list('id', flat=True)
-                  if concept_id not in held}  # its version deleted: not known
-        owner = version.collection_version
+        return {(members[concept_id], version_id) for concept_id, version_id in pairs} | {
+            (uri, None) for concept_id, uri in members.items() if concept_id not in held}
+
+    @staticmethod
+    def with_concept_versions(result, version1, version2):
+        """
+        A comparison of two expansions, one of which keeps versions apart, also lists in concept_versions the
+        (concept, version) memberships each has that the other hasn't: each as its concept's URL and the version, which
+        is named only when it's a public release
+        """
+        if not (version1.versions_apart or version2.versions_apart):
+            return result
+        from core.sources.models import Source
+        before, after = version1.get_concept_versions(), version2.get_concept_versions()
         labels = dict(Source.objects.filter(
-            Source.get_viewable_versions_criteria(None) | (
-                models.Q(organization_id=owner.organization_id) if owner.organization_id else
-                models.Q(user_id=owner.user_id)),
-            id__in={version_id for _, version_id in pairs if version_id}).values_list('id', 'version'))
-        concepts = Concept.objects.only('mnemonic', 'checksums', 'retired').in_bulk({pair[0] for pair in pairs})
-        resources = []
-        for concept_id, version_id in pairs:
-            concept = copy.copy(concepts[concept_id])
-            label = labels.get(version_id)
-            concept.compare_key = f'{concept.mnemonic}|{label}' if label else concept.mnemonic
-            resources.append(concept)
-        return ChecksumDiff.build_map(resources, identity='compare_key')
+            Source.get_viewable_versions_criteria(None),
+            id__in={version_id for _, version_id in before | after if version_id}).values_list('id', 'version'))
+
+        def entries(pairs):
+            return [{'concept': uri, 'version': version} for uri, version in sorted(
+                {(uri, labels.get(version_id)) for uri, version_id in pairs}, key=lambda entry: (entry[0], entry[1] or ''))]
+        result['concept_versions'] = {'removed': entries(before - after), 'added': entries(after - before)}
+        return result
 
     def get_member_counts(self):
         """Its summary: how many of its concepts and of its mappings are active (not retired), and retired."""
@@ -2394,8 +2389,6 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             previous_mapping_ids = set(self.mappings.values_list('id', flat=True))
             self.concepts.clear()
             self.mappings.clear()
-            if self.versions_apart:
-                ConceptMembership.objects.filter(expansion_id=self.id).delete()
             self.explicit_collection_versions.clear()
             self.explicit_source_versions.clear()
             self.evaluated_collection_versions.clear()
@@ -2437,6 +2430,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         unresolved_system_versions = []
         # one evaluation for the build's own questions, so OCL's toggle is read once at most
         build_evaluation = evaluation or ExpansionEvaluation()
+        # under FHIR's rules, the source version that selected each concept member (core.collections.member_versions)
+        kept = MemberVersions(
+            self, build_evaluation, [*include_refs, *exclude_refs], from_scratch=force_reevaluate and is_adding_all)
+        if kept.on and not should_reevaluate and any(ref.valueset for ref in [*include_refs, *exclude_refs]):
+            # what was saved for a reference with value sets held them by concept version: evaluated again, with the
+            # expansion's parameters
+            should_reevaluate = True
         system_versions = ExpansionParameters.get_system_version(self.parameters)
         if should_reevaluate and system_versions:
             namespace = owner_namespace
@@ -2461,10 +2461,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         value_set_versions = version_rules.value_set_versions if version_rules else None
         if not version_rules:  # under the rules, one counts only where it decides a reference's version
             unresolved_repo_versions += unresolved_system_versions
-        # under FHIR's rules, the source version that selected each concept member (core.collections.member_versions)
-        kept = MemberVersions(
-            self, build_evaluation, [*include_refs, *exclude_refs], version_rules,
-            from_scratch=force_reevaluate and is_adding_all)
+        kept.version_rules = version_rules
         # while kept is on: (version, concepts) for each version the last reference get_ref_results took selected in;
         # and the versions it was evaluated in
         selection = []
@@ -2578,7 +2575,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if defers(ref):
                 code_batch.add(ref, ref_system_versions)  # evaluated with the run of them it's in
                 _concepts = None
-            elif should_reevaluate or (kept.on and ref.valueset):  # what was saved for one held by concept version
+            elif should_reevaluate:
                 # with no system, a reference evaluates against the value sets it names
                 is_valueset_only = not ref.system and bool(ref.valueset) and (
                     use_any_lock or build_evaluation.fhir_rules)
@@ -2730,6 +2727,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             self.__dedupe_mappings()
         else:
             self.dedupe_resources()
+        if kept.rebuild_without_rules:
+            # it kept versions apart, and an add without the rules would leave what only they selected: rebuilt
+            self.seed_children(index=index, force_reevaluate=True, evaluation=evaluation)
+            return
         if force_reevaluate and is_adding_all:
             # rebuilt without the deleted locks, so it no longer stands on them; cleared only once that's done
             self.deleted_locked_repo_versions = []

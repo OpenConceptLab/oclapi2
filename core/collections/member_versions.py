@@ -157,10 +157,13 @@ class MemberVersions:
     memory, so turning on later records it too.
     """
 
-    def __init__(self, expansion, evaluation, references, version_rules=None, from_scratch=False):  # pylint: disable=too-many-arguments
-        self.expansion, self.evaluation, self.version_rules = expansion, evaluation, version_rules
-        self.from_scratch = from_scratch
+    def __init__(self, expansion, evaluation, references, from_scratch=False):
+        self.expansion, self.evaluation, self.from_scratch = expansion, evaluation, from_scratch
+        self.version_rules = None  # the build's VersionRules, once it has them
         self.on = None
+        # an add without the rules to an expansion that kept versions apart: Expansion.add_references rebuilds it
+        self.rebuild_without_rules = False
+        self.replaying = set()  # the value set versions whose includes are being evaluated again (ImportedValueSet)
         self.versions_match = versions_match(expansion.parameters)
         self.met = None  # source: the ids of the versions references were evaluated in, and those it recorded
         self.captured = []  # (version, ids of the concepts it added) for each include while undecided
@@ -181,6 +184,8 @@ class MemberVersions:
         self.on = bool(self.evaluation.fhir_rules)
         expansion = self.expansion
         if self.on:
+            if self.from_scratch or not expansion.versions_apart:  # none kept from before, or left from before
+                self.memberships.delete()
             if not expansion.versions_apart:
                 if not self.from_scratch:  # what it held before this build, in the versions it recorded
                     added = {concept_id for _, ids in self.captured for concept_id in ids}
@@ -193,9 +198,9 @@ class MemberVersions:
                 self.write(version, ids & still)
         else:
             self.captured = []
-            if expansion.versions_apart:  # built under the rules before: no longer
-                self.memberships.delete()
-                self.set_versions_apart(None)
+            if expansion.versions_apart:  # built under the rules before: no longer, and its memberships are left
+                self.set_versions_apart(None)  # unread (a build under the rules clears them)
+                self.rebuild_without_rules = not self.from_scratch
 
     def set_versions_apart(self, value):
         from core.collections.models import Expansion
@@ -307,8 +312,8 @@ class MemberVersions:
             return False
         if reference.resource_version:  # those concept versions, in every version
             doomed = reduce(or_, (Q(concept_id__in=concepts.values('id')) for _, concepts in selection))
-        elif not reference.system:
-            doomed = reduce(or_, (Q(source_version_id=version.id, concept_id__in=concepts.values('id'))
+        elif not reference.system:  # by concept in each version, as any exclusion
+            doomed = reduce(or_, (Q(source_version_id=version.id) & concepts_q([concepts], 'concept__versioned_object_id')
                                   for version, concepts in selection))
         else:
             doomed = self.removed_by(reference, selection)
@@ -362,6 +367,9 @@ class MemberVersions:
         once, in its newest version. The expansion's concepts are then those that have one"""
         from core.sources.models import Source
         memberships = self.memberships
+        # a member with no membership (its version was deleted) stays, its version not known
+        unknown = list(self.expansion.concepts.exclude(id__in=memberships.values('concept_id')).values_list(
+            'id', flat=True)) if not self.from_scratch else []
         newest = memberships.order_by(
             'source_version_id', 'concept__versioned_object_id', '-concept_id').distinct(
             'source_version_id', 'concept__versioned_object_id').values('id')
@@ -374,7 +382,7 @@ class MemberVersions:
                 if concept not in kept or rank[version_id] < rank[kept[concept][1]]:
                     kept[concept] = (membership_id, version_id)
             memberships.exclude(id__in=[membership_id for membership_id, _ in kept.values()]).delete()
-        self.expansion.concepts.set(list(memberships.values_list('concept_id', flat=True).distinct()))
+        self.expansion.concepts.set(list(memberships.values_list('concept_id', flat=True).distinct()) + unknown)
 
     # --- value sets ---
     def imported(self, reference):
@@ -490,22 +498,54 @@ class ImportedValueSet:
                 (includes if reference.include else exclusions).append((reference, resolved[key]))
         return includes, exclusions
 
+    @cached_property
+    def rules(self):
+        """Its expansion's own version parameters under FHIR's rules (core.collections.version_rules), or None"""
+        from core.collections.version_rules import VersionRules
+        return VersionRules.of(self.expansion, self.member_versions.evaluation)
+
+    def forced(self, reference):
+        """The VersionRule its own force-system-version fixes a reference's version by, or None"""
+        rules = self.rules
+        if not rules or not rules.force or not rules.applies_to(reference):
+            return None
+        return rules.force.get(rules.repository_of(reference))
+
+    def can_be(self, reference, version):
+        """Whether one of its references can be evaluated in `version`: as can_be_at, or, when its own
+        force-system-version fixes the reference's version, only in that version"""
+        rule = self.forced(reference)
+        if rule is not None:
+            return bool(rule.version) and rule.version.id == version.id
+        return can_be_at(reference, version)
+
     def held_at(self, version, candidates):
-        """The candidates (concepts in `version`) it holds there"""
+        """The candidates (concepts in `version`) it holds there. One that leads back to a value set being evaluated
+        again holds there only its own members in that version"""
+        replaying = self.member_versions.replaying
+        if self.collection_version.id in replaying:
+            return candidates.filter(concepts_q([self.members_at(version)]))
+        replaying.add(self.collection_version.id)
+        try:
+            return self.held_at_version(version, candidates)
+        finally:
+            replaying.discard(self.collection_version.id)
+
+    def held_at_version(self, version, candidates):
         head_id = self.member_versions.head_id(version)
         includes = [reference for reference, source in self.references[0] if source == head_id]
-        able = [reference for reference in includes if can_be_at(reference, version)]
+        able = [reference for reference in includes if self.can_be(reference, version)]
         if not able:  # none can be at that version: all of them count
             return candidates.filter(versioned_object_id__in=self.expansion.concepts.values('versioned_object_id'))
         held = [self.members_at(version)]
         codes = {}  # creator id: (a reference of theirs, the codes of their plain code references), read in one query
         for reference in able:
-            if stated_version(reference) == version.version:
+            if stated_version(reference) == version.version or self.forced(reference):
                 continue  # its members in that version are its own
             if reference.is_plain_code_reference:
                 codes.setdefault(reference.created_by_id, (reference, set()))[1].add(decode_string(reference.code))
             else:
-                held.append(self.leaving(reference.get_concepts(version)[0], version, head_id))
+                held.append(self.leaving(self.evaluated(reference, version), version, head_id))
         for reference, creator_codes in codes.values():
             if version.can_view_all_content(reference.created_by):
                 concepts = version.concepts.filter(mnemonic__in=creator_codes)
@@ -514,19 +554,28 @@ class ImportedValueSet:
                 held.append(self.leaving(concepts, version, head_id))
         return candidates.filter(concepts_q(held))
 
+    def evaluated(self, reference, version):
+        """What one of its references selects in `version`, its own value sets read as this module reads them"""
+        reference._member_versions = self.member_versions  # pylint: disable=protected-access
+        try:
+            return reference.get_concepts(version)[0]
+        finally:
+            reference._member_versions = None  # pylint: disable=protected-access
+
     def leaving(self, concepts, version, head_id):
         """The concepts its expansion's parameters and its exclusions of that source leave in `version`"""
         concepts = self.expansion.apply_parameters(concepts, True)
         for exclusion in [reference for reference, source in self.references[1] if source == head_id]:
-            own = exclusion.resolve_system_version
+            rule = self.forced(exclusion)
+            own = rule.version if rule is not None else exclusion.resolve_system_version
             if not own:
                 continue
             if own.id == version.id or (
-                    not is_scoped(exclusion, self.versions_match) and can_be_at(exclusion, version)):
-                removed = exclusion.get_concepts(version)[0]
+                    not is_scoped(exclusion, self.versions_match) and self.can_be(exclusion, version)):
+                removed = self.evaluated(exclusion, version)
             elif is_scoped(exclusion, self.versions_match):
                 continue
             else:
-                removed = exclusion.get_concepts(own)[0]
+                removed = self.evaluated(exclusion, own)
             concepts = concepts.exclude(versioned_object_id__in=removed.values('versioned_object_id'))
         return concepts

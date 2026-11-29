@@ -24,7 +24,8 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
   expansion pins. None without one, never HEAD or an unreleased version (as $validate-code answers). An expansion that
   keeps two versions of one code system apart (core.collections.member_versions) has a member for each live release
   the caller is shown that selected a concept, reported in it; none for a concept only other releases selected; and
-  one, reported as above, for a concept no release selected (HEAD did, or its version was deleted).
+  one, reported as above, for a concept no release selected (HEAD did, or its version was deleted) and that has no
+  member in such a release.
 - Inputs: activeOnly leaves retired concepts out; filter keeps the concepts whose code (as FHIR spells it) or one of
   whose names has a word starting with each of the filter's words, ignoring case; offset and count page the members in a
   fixed order (count at most FHIR_EXPAND_MAX_COUNT, which is also the default); count=0 answers the total alone. total
@@ -377,16 +378,18 @@ class Expander:
         if not self.expansion.versions_apart:
             return None
         memberships = ConceptMembership.objects.filter(expansion_id=self.expansion.id)
-        return memberships.filter(
-            concept_id__in=members.values('id'), source_version_id__in=self.live_releases().values('id')).values_list(
-            'concept_id', 'source_version_id').union(
-            members.exclude(id__in=memberships.exclude(source_version__version=HEAD).values('concept_id')).annotate(
-                source_version_id=Value(None, output_field=BigIntegerField())).values_list('id', 'source_version_id'),
-            all=True).order_by('concept_id', 'source_version_id')
+        selected = memberships.filter(
+            concept_id__in=members.values('id'), source_version_id__in=self.live_releases().values('id'))
+        unselected = members.exclude(id__in=memberships.exclude(source_version__version=HEAD).values(
+            'concept_id')).exclude(versioned_object_id__in=selected.values('concept__versioned_object_id'))
+        return selected.values_list('concept_id', 'source_version_id').union(
+            unselected.annotate(source_version_id=Value(None, output_field=BigIntegerField())).values_list(
+                'id', 'source_version_id'), all=True).order_by('concept_id', 'source_version_id')
 
     def shown(self, entries):
         """{source version id: release} for the releases of these entries"""
-        return dict(self.live_releases().filter(id__in={version_id for _, version_id in entries if version_id}).annotate(
+        version_ids = {version_id for _, version_id in entries if version_id}
+        return dict(self.live_releases().filter(id__in=version_ids).annotate(
             release=JSONObject(version='version', url='canonical_url')).values_list('id', 'release'))
 
     def used(self):
