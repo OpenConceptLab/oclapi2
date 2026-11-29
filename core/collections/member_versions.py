@@ -549,12 +549,20 @@ class ImportedValueSet:
             key = (
                 reference.system, reference.version, reference.resolution_namespace, bool(reference.resource_version))
             if key not in resolved:
-                rule = self.forced(reference)
-                version = rule.version if rule is not None else reference.resolve_expression_system_version
-                resolved[key] = self.member_versions.head_id(version) if version else None
-            if resolved[key]:
-                (includes if reference.include else exclusions).append((reference, resolved[key]))
+                resolved[key] = self.sources_of(reference)
+            for head_id in resolved[key][:1] if reference.include else resolved[key]:
+                (includes if reference.include else exclusions).append((reference, head_id))
         return includes, exclusions, value_set_exclusions
+
+    def sources_of(self, reference):
+        """
+        The HEADs of the sources one of its references is read as of, the first for an include: the one its own
+        force-system-version sends it to, then the one its system resolves to. An exclusion is read as of both, since
+        from its own it takes away what it selects in the forced version, as its expansion's build did.
+        """
+        rule = self.forced(reference)
+        versions = (rule.version if rule is not None else None, reference.resolve_expression_system_version)
+        return list(dict.fromkeys(self.member_versions.head_id(version) for version in versions if version))
 
     @cached_property
     def rules(self):
@@ -624,9 +632,10 @@ class ImportedValueSet:
         as_written = members.exclude(mnemonic__contains='%')  # spelled as FHIR spells them
         spelled = {fhir_spelling(code) for code in members.filter(mnemonic__contains='%').values_list(
             'mnemonic', flat=True)}
-        encoded = {  # the codes of the version's source OCL stores percent-encoded, any row of it, as FHIR spells them
-            concept_id: fhir_spelling(code) for concept_id, code in Concept.objects.filter(
-                parent_id=self.member_versions.head_id(version), mnemonic__contains='%').values_list('id', 'mnemonic')}
+        encoded = {}  # the version's codes OCL stores percent-encoded, as FHIR spells them: its rows and their HEADs
+        for concept_id, head_row_id, code in version.concepts.filter(mnemonic__contains='%').values_list(
+                'id', 'versioned_object_id', 'mnemonic'):
+            encoded[concept_id] = encoded[head_row_id] = fhir_spelling(code)
         found = spelled | set(as_written.filter(mnemonic__in=holdable(encoded.values())).values_list(
             'mnemonic', flat=True))
         return (~Q(mnemonic__contains='%') & (Q(mnemonic__in=as_written.values('mnemonic')) | Q(

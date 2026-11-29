@@ -317,6 +317,15 @@ class CopyFirst(ExpansionEvaluation):
         return super().resolve(klass, url, namespace, version)
 
 
+class Holders(HoldersEvaluation):
+    """HoldersEvaluation's fallback to another repository with a canonical URL, with OCL's default version otherwise
+    (HEAD when nothing is released), so a value set these tests don't release is found"""
+
+    def __init__(self):
+        super().__init__()
+        self.resolution = None
+
+
 class CopiesTest(MemberVersionsTestMixin, OCLTestCase):
     """
     A copy of the code system: another source with its canonical URL and a 1.0.0 of its own (code1, code3, code5 and
@@ -401,6 +410,29 @@ class CopiesTest(MemberVersionsTestMixin, OCLTestCase):
             **{'force-system-version': f'{CODE_SYSTEM}|3.0.0'})
         imported = ImportedValueSet(MemberVersions(self.expansion, holders, []), value_set, value_set.expansion)
         self.assertEqual([head_id for _, head_id in imported.references[0]], [self.copy.id])
+
+    def test_a_candidate_row_whose_parent_is_the_release(self):
+        row = ConceptFactory(parent=self.copy_v1, mnemonic='A%2BB')
+        row.sources.add(self.copy_v1)
+        ConceptFactory(parent=self.source, mnemonic='A+B').get_latest_version().sources.add(self.v1)
+        value_set = self.value_set({'version': '1.0.0'}, url='http://example.org/ValueSet/release-row')
+        imported = ImportedValueSet(MemberVersions(self.expansion, ON, []), value_set, value_set.expansion)
+        self.assertEqual(list(imported.held_at(self.copy_v1, Concept.objects.filter(id=row.id))), [row])
+
+    def test_an_import_s_exclusion_its_force_sends_to_the_copy(self):
+        """Its exclusion of the code system is forced to the copy's 3.0.0, which links the stored code1: replayed at
+        the stored 1.0.0, it still takes code1 away"""
+        copy_v3 = OrganizationSourceFactory(
+            mnemonic=self.copy.mnemonic, organization=self.copy.organization, version='3.0.0', released=True,
+            canonical_url=CODE_SYSTEM)
+        self.rows['code1'].sources.add(copy_v3)
+        holders = Holders()
+        self.value_set(
+            {'system': self.source.uri}, {'include': False}, url='http://example.org/ValueSet/forced-out',
+            evaluation=holders, **{'force-system-version': f'{CODE_SYSTEM}|3.0.0'})
+        self.collection.references.all().delete()
+        self.reference(system=self.source.uri, version='1.0.0', valueset=['http://example.org/ValueSet/forced-out'])
+        self.assertEqual(self.members(holders), {('code2', '1.0.0'), ('code3', '1.0.0'), ('A%26B', '1.0.0')})
 
     def test_a_version_s_codes_are_read_once_a_build(self):
         self.collection.references.all().delete()
