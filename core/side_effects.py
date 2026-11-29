@@ -1,8 +1,10 @@
 """
 The guard a request-time evaluation (core.collections.evaluation) holds while it's open: whatever it writes to the
-database is rolled back, so anything it would send elsewhere is refused. Tasks and cache writes raise in tests and
-are skipped in production, with an error logged; a search index write raises in both, as nothing can stand in for its
-answer. The settings use RefusingTransport for the search client, so this module imports nothing from the apps.
+database is rolled back, so anything it would send elsewhere is refused. Tasks, cache writes, on_commit hooks and bulk
+indexing raise in tests and are skipped in production, with an error logged; a single search index request raises in
+both, as nothing can stand in for its answer. The guard is the calling thread's, so what sends from worker threads
+(bulk indexing) checks it before they start. The settings use RefusingTransport for the search client, so this module
+imports nothing from the apps.
 """
 import logging
 from contextlib import contextmanager
@@ -18,6 +20,10 @@ _refusing = ContextVar('refusing_side_effects', default=False)
 
 class SideEffectRefused(Exception):
     pass
+
+
+def is_refusing():
+    return _refusing.get()
 
 
 @contextmanager

@@ -6,6 +6,7 @@ from pydash import get
 from core.collections.models import Collection, Expansion
 from core.concepts.models import Concept
 from core.mappings.models import Mapping
+from core.side_effects import is_refusing
 from core.sources.models import Source
 
 
@@ -33,7 +34,10 @@ def propagate_parent_attributes(sender, instance=None, created=False, **kwargs):
 @receiver(m2m_changed, sender=Expansion.concepts.through)
 @receiver(m2m_changed, sender=Expansion.mappings.through)
 def mark_expansion_member_removal(sender, instance, action, reverse, pk_set, **kwargs):  # pylint: disable=unused-argument
-    """A member taken out of an expansion moves its collection version's last_child_update"""
+    """A member taken out of an expansion moves its collection version's last_child_update. Not at request time, which
+    keeps nothing and would hold the collection's row until it rolls back"""
+    if is_refusing():
+        return
     if reverse:  # instance is the concept or mapping, pk_set its expansions
         if action == 'pre_clear':
             expansions = instance.expansion_set.all()

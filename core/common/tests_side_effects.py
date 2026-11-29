@@ -1,4 +1,4 @@
-from django.core.cache import cache
+from django.core.cache import cache, caches
 from django.core.cache.backends.locmem import LocMemCache
 from django.test import SimpleTestCase, override_settings
 from django_redis.cache import RedisCache as DjangoRedisCache
@@ -7,7 +7,9 @@ from mock import patch
 
 import core.settings
 from core.common.cache import RedisCache, RefusingWrites
-from core.common.tasks import delete_s3_objects, delete_organization
+from core.common.models import BatchIndexRun
+from core.common.tasks import delete_s3_objects, delete_organization, handle_save, handle_m2m_changed
+from core.concepts.documents import ConceptDocument
 from core.side_effects import SideEffectRefused, refusing_side_effects, refuse, is_search_read, \
     RefusingTransport
 
@@ -58,6 +60,36 @@ class TaskGuardTest(SimpleTestCase):
         send.assert_called_once()
 
 
+class BulkIndexGuardTest(SimpleTestCase):
+    """Writes sent from worker threads, which don't see the guard, are refused before they're dispatched"""
+
+    def test_a_bulk_index_is_refused_before_its_threads_start(self):
+        with patch('core.common.models.parallel_bulk') as parallel, \
+                patch('core.common.models.streaming_bulk') as stream, refusing_side_effects():
+            for parallel_run in (True, False):
+                with self.assertRaises(SideEffectRefused):
+                    BatchIndexRun.bulk(ConceptDocument, iter([]), parallel=parallel_run)
+        parallel.assert_not_called()
+        stream.assert_not_called()
+
+    @override_settings(TEST_MODE=False)
+    def test_a_bulk_index_is_skipped_in_production(self):
+        with patch('core.common.models.parallel_bulk') as parallel, refusing_side_effects(), \
+                self.assertLogs('core.side_effects', 'ERROR'):
+            BatchIndexRun.bulk(ConceptDocument, iter([]), parallel=True)
+        parallel.assert_not_called()
+
+    def test_a_save_or_delete_is_not_indexed(self):
+        with patch('core.common.tasks.registry') as registry, refusing_side_effects():
+            for task, args in ((handle_save, ('concepts', 'concept', 1)),
+                               (handle_m2m_changed, ('concepts', 'concept', 1, 'pre_clear'))):
+                with patch('django.apps.apps.get_model') as get_model, self.assertRaises(SideEffectRefused):
+                    get_model.return_value.objects.filter.return_value.first.return_value = object()
+                    task(*args)
+        registry.update.assert_not_called()
+        registry.delete_related.assert_not_called()
+
+
 class RefusingLocMemCache(RefusingWrites, LocMemCache):
     """The test cache a request-time evaluation's tests use, as the test runner's own doesn't keep anything"""
 
@@ -66,6 +98,11 @@ REFUSING_LOCMEM = {'default': {'BACKEND': 'core.common.tests_side_effects.Refusi
 
 
 class CacheGuardTest(SimpleTestCase):
+    def test_the_test_runners_own_cache_refuses_writes_too(self):
+        self.assertIsInstance(caches['default'], RefusingWrites)
+        with refusing_side_effects(), self.assertRaises(SideEffectRefused):
+            cache.set('side-effects-test', 1)
+
     def test_the_deployed_cache_refuses_writes(self):
         self.assertEqual(core.settings.CACHES['default']['BACKEND'], 'core.common.cache.RedisCache')
         self.assertTrue(issubclass(RedisCache, RefusingWrites))

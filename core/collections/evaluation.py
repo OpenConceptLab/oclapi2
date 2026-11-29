@@ -2,7 +2,7 @@ import math
 import time
 from contextlib import contextmanager
 
-from django.db import connection, transaction, OperationalError
+from django.db import connection, connections, transaction, OperationalError, DEFAULT_DB_ALIAS
 from django.db.models import F
 from django.utils.functional import cached_property
 from psycopg2 import errorcodes
@@ -44,6 +44,22 @@ def link_sequence_usage():
         return {table: last_value / max_value for table, last_value, max_value in cursor.fetchall()}
 
 
+@contextmanager
+def refusing_on_commit():
+    """This thread's database connection refuses on_commit hooks (core.side_effects.refuse) while it's open"""
+    wrapper = connections[DEFAULT_DB_ALIAS]
+    register = wrapper.on_commit
+
+    def refusing(func, robust=False):
+        if not refuse('on_commit hook', func):
+            register(func, robust)
+    wrapper.on_commit = refusing
+    try:
+        yield
+    finally:
+        del wrapper.on_commit  # the class's own again
+
+
 class ExpansionEvaluation:
     """
     How one expansion is evaluated. A caller that passes none gets this default, which evaluates as OCL always has.
@@ -67,25 +83,25 @@ class ExpansionEvaluation:
     def at_request_time(self, seconds):
         """
         Open for one request: in a transaction rolled back when it closes, so nothing it writes is kept, with side
-        effects refused (core.side_effects: tasks, cache and search index writes; an on_commit hook is refused here,
-        as the rollback drops it) and one deadline, `seconds` from now, for all it runs. Each statement may take only
-        the time left (SET LOCAL statement_timeout, which the rollback undoes), and loops check it (check_deadline).
-        Running out raises EvaluationTooCostly, once rolled back. Expansions evaluated under it are built at once,
-        unindexed, with no write-back, health marks or tasks. It doesn't open (EvaluationUnavailable) once a link
-        table's sequence reaches LINK_SEQUENCE_LIMIT.
+        effects refused (core.side_effects: tasks, cache and search index writes, and on_commit hooks, which the
+        rollback would drop anyway) and one deadline, `seconds` from now, for all of it. Each statement may take only
+        the time left (SET LOCAL statement_timeout, which the rollback undoes), loops check it (check_deadline), and
+        so does closing. Running out raises EvaluationTooCostly, once rolled back. Expansions evaluated under it are
+        built at once, unindexed, with no write-back, health marks or tasks. It doesn't open (EvaluationUnavailable)
+        once a link table's sequence reaches LINK_SEQUENCE_LIMIT.
         """
-        near_limit = sorted(table for table, used in link_sequence_usage().items() if used >= LINK_SEQUENCE_LIMIT)
-        if near_limit:
-            raise EvaluationUnavailable(f"Link sequences near their 32-bit limit: {', '.join(near_limit)}")
         self.deadline = time.monotonic() + seconds
         try:
-            with transaction.atomic(), refusing_side_effects(), connection.execute_wrapper(self.within_deadline):
-                pending_hooks = len(connection.run_on_commit)
+            near_limit = sorted(table for table, used in link_sequence_usage().items() if used >= LINK_SEQUENCE_LIMIT)
+            if near_limit:
+                raise EvaluationUnavailable(f"Link sequences near their 32-bit limit: {', '.join(near_limit)}")
+            self.check_deadline()
+            with transaction.atomic(), refusing_side_effects(), connection.execute_wrapper(self.within_deadline), \
+                    refusing_on_commit():
                 self.is_request_time = True
                 try:
                     yield self
-                    if len(connection.run_on_commit) > pending_hooks:
-                        refuse('on_commit hook', str(connection.run_on_commit[pending_hooks:]))
+                    self.check_deadline()
                 finally:
                     self.is_request_time = False
                     transaction.set_rollback(True)
@@ -127,11 +143,11 @@ class ExpansionEvaluation:
     @staticmethod
     def split_version(url, version=None):
         """
-        A canonical url|version as (url, version), a version given apart winning, as the resolver reads them. An OCL
-        path stays as written, as its version may be in the path, and so does what the resolver refuses (two |).
+        A url|version as (url, version), a version given apart winning, as the resolver reads them. As written: what
+        the resolver refuses (two |), and an OCL path with a ':' in its version, which the resolver reads as canonical.
         """
         head, separator, tail = (url or '').partition('|')
-        if not separator or '|' in tail or not is_canonical_uri(head):
+        if not separator or '|' in tail or (':' in tail and not is_canonical_uri(head)):
             return url, version
         return head, version or tail or None
 
@@ -149,6 +165,12 @@ class CodeReferenceBatch:
 
     def add(self, reference, system_versions):
         self.references.append((reference, system_versions))
+
+    def take(self):
+        """evaluate() for those added so far, which it then forgets"""
+        results = self.evaluate() if self.references else []
+        self.references = []
+        return results
 
     def evaluate(self):
         """[(reference, its source versions, the ids of the concepts it finds)], in the order added"""
