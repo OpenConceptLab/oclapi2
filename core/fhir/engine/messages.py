@@ -45,6 +45,8 @@ MESSAGES = {
                                  "but that code system is a fragment, so the code may still be valid",
         CODE_CASE_DIFFERENCE="The code '{code}' differs from the code '{correct}' only in case, which is accepted: "
                              "the code system '{system}' version '{version}' is case-insensitive",
+        code_system_not_present="The code system '{system}' version '{version}' cannot be used to expand or "
+                                "validate: its content is {content}",
         CODESYSTEM_CS_NO_SUPPLEMENT="'{canonical}' is a code system supplement, not a code system: codes are not "
                                     "validated against a supplement",
         VALUESET_SUPPLEMENT_MISSING="Required supplement not found: {supplement}",
@@ -111,6 +113,10 @@ MESSAGES = {
         Unable_to_resolve_system__value_set_has_multiple_matches="The code system of the code '{code}' cannot be "
                                                                  "inferred: the value set '{value_set}' has it in "
                                                                  "more than one code system ({systems})",
+    ),
+    # --- the request ---
+    **define(
+        too_slow="The operation took too long to process and was stopped.",
     ),
     # --- versions ---
     **define(
