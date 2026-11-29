@@ -509,3 +509,81 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
             ('code1', '2.0.0'), ('code2', '1.0.0'), ('code3', '1.0.0'), ('code4', '2.0.0')])
         self.assertEqual([parameter['valueUri'] for parameter in found['parameter']
                           if parameter['name'] == 'used-codesystem'], [f'{CODE_SYSTEM}|1.0.0', f'{CODE_SYSTEM}|2.0.0'])
+
+
+class EquivalenceTest(MemberVersionsTestMixin, OCLTestCase):
+    """
+    Each case built three ways: without the rules, with the toggle left to decide (it's off), and with the rules on.
+    The first two must be identical in everything a build makes, and, where no concept is selected in two versions of
+    its source, so must the third: the rules change only what two versions of one concept make.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.collection.expansion_uri = self.expansion.uri  # its references then hold their results
+        self.collection.save()
+        self.expansion.built_with = VERSION_EXPANSION_LATEST
+        self.expansion.save()
+
+    def snapshot(self, evaluation, **parameters):
+        self.expansion.parameters = parameters
+        self.expansion.save()
+        references = list(self.collection.references.order_by('id'))
+        self.expansion.add_references(
+            references, index=False, is_adding_all=True, force_reevaluate=True, evaluation=evaluation)
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        return {
+            'concepts': sorted(expansion.concepts.values_list('id', flat=True)),
+            'mappings': sorted(expansion.mappings.values_list('id', flat=True)),
+            **{relation: sorted(getattr(expansion, relation).values_list('id', flat=True))
+               for relation in Expansion.REPO_VERSION_RELATIONS},
+            'unresolved': expansion.unresolved_repo_versions,
+            'reasons': [reference.unresolved_reason for reference in references],
+            'written_back': sorted(CollectionReference.concepts.through.objects.filter(
+                reference__collection=self.collection).values_list('reference_id', 'concept_id')),
+            'resolved': sorted(self.collection.references.filter(last_resolved_at=None).values_list('id', flat=True)),
+        }
+
+    def assert_equivalent(self, same_with_rules=True, **parameters):
+        off = self.snapshot(OFF, **parameters)
+        self.assertEqual(self.snapshot(None, **parameters), off)
+        on = self.snapshot(ON, **parameters)
+        if same_with_rules:
+            self.assertEqual(on, off)
+        else:
+            self.assertNotEqual(on['concepts'], off['concepts'])
+        return off, on
+
+    def test_one_version_with_codes_and_an_exclusion(self):
+        self.reference(version='2.0.0')
+        self.reference(code='code1')
+        self.reference(code='nothing')
+        self.reference(version='2.0.0', code='code4', include=False)
+        self.assert_equivalent()
+
+    def test_head_and_concept_versions(self):
+        self.reference(version='HEAD', code='code3')
+        self.reference(code='code2', resource_version=self.rows['code2'].version)
+        self.reference(version='2.0.0', code='code1')
+        self.assert_equivalent()
+
+    def test_parameters(self):
+        Concept.objects.filter(id=self.rows['code4'].id).update(retired=True)
+        self.reference()
+        self.reference(code='code3', version='1.0.0', include=False)
+        self.assert_equivalent(activeOnly=True)
+        self.assert_equivalent(**{'system-version': f'{CODE_SYSTEM}|1.0.0'})
+
+    def test_unresolved_references(self):
+        self.reference(version='9.9.9')
+        self.reference(system='http://example.org/CodeSystem/unknown')
+        self.reference(version='2.0.0', code='code4')
+        self.assert_equivalent()
+
+    def test_two_versions_differ_only_with_the_rules(self):
+        self.reference(version='1.0.0')
+        self.reference(version='2.0.0')
+        off, on = self.assert_equivalent(same_with_rules=False)
+        self.assertEqual(set(on['concepts']) - set(off['concepts']), {self.rows['code2'].id})
+        self.assertEqual({key: value for key, value in on.items() if key != 'concepts'},
+                         {key: value for key, value in off.items() if key != 'concepts'})
