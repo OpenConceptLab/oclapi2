@@ -1378,7 +1378,7 @@ class CollectionReference(models.Model):
                 return version
         return None
 
-    @cached_property
+    @property
     def system_repository_url(self):
         """The URL of the repository its system names, whatever version it asks for (None when there's none): what an
         expansion's force- and check-system-version apply by"""
@@ -1615,7 +1615,7 @@ class CollectionReference(models.Model):
 
     def clear_resolution_cache(self):
         for attr in ('resolution_namespace', 'resolve_system_version', 'resolve_expression_system_version',
-                     'system_repository_url', *self.VALUESET_RESOLUTION_CACHE):
+                     *self.VALUESET_RESOLUTION_CACHE):
             self.__dict__.pop(attr, None)
 
     @cached_property

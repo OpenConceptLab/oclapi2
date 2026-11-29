@@ -63,32 +63,20 @@ KEYS = {  # each algorithm's sort key, None for a version it doesn't fit
 }
 
 
-def key_of(version, algorithm):
-    """The sort key of a version by an algorithm, or None when it doesn't fit or the algorithm is unknown."""
-    key = KEYS.get(algorithm)
-    return key(version) if key else None
-
-
 def sign(left, right):
     return (left > right) - (left < right)
 
 
 def compare(left, right, algorithm=None):
     """-1, 0 or 1 as `left` is older than, as new as, or newer than `right`."""
-    if algorithm:
-        keys = key_of(left, algorithm), key_of(right, algorithm)
-        if None not in keys:
-            return sign(*keys)
-    keys = semver_key(left), semver_key(right)
-    if None not in keys:
-        return sign(*keys)
-    return sign(natural_key(left), natural_key(right))
+    key = order_key([left, right], algorithm)
+    return sign(key(left), key(right))
 
 
 def order_key(versions, algorithm=None):
     """
-    The one sort key that orders these versions, oldest first, as compare() orders two: the algorithm's when every one
-    fits it, else semver's when every one is semver, else natural.
+    The one sort key that orders these versions, oldest first: the algorithm's when every one fits it, else semver's
+    when every one is semver, else natural.
     """
     for key in (KEYS.get(algorithm), semver_key):
         if key and all(key(version) is not None for version in versions):

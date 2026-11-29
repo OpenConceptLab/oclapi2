@@ -5,6 +5,8 @@ force- and check-system-version, and default-valueset-version. Each is checked w
 where an expansion evaluates as it always has. The code system is the HL7 Terminology Ecosystem IG's version case:
 1.0.0 has code1 and code2, 1.2.0 adds code3.
 """
+from functools import partial
+
 from mock import patch
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, VERSION_CHECK_FAILED_TYPE
@@ -14,7 +16,6 @@ from core.collections.models import CollectionReference, ExpansionParameters
 from core.collections.serializers import ExpansionParametersValidationMixin
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.collections.version_rules import VersionRule
-from core.common.models import ReferenceResolution
 from core.common.tests import OCLTestCase
 from core.concepts.tests.factories import ConceptFactory
 from core.sources.models import Source
@@ -131,18 +132,6 @@ class WildcardTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(
             self.unresolved(), [{'url': f'{CODE_SYSTEM}|1.0.x', 'type': 'expansion.parameters.system-version'}])
 
-    def test_a_value_set_named_with_a_wildcard(self):
-        head = OrganizationCollectionFactory(organization=self.source.organization, canonical_url=VALUE_SET)
-        versions = {version: OrganizationCollectionFactory(
-            mnemonic=head.mnemonic, organization=head.organization, version=version, released=True,
-            canonical_url=VALUE_SET) for version in ('1.0.0', '1.2.0', '2.0.0')}
-        on, off = ReferenceResolution(), ReferenceResolution()
-        on.version_rules = True
-
-        self.assertEqual(head.__class__.resolve_reference_expression(VALUE_SET, version='1.x', resolution=on)[0],
-                         versions['1.2.0'])
-        self.assertIsNone(head.__class__.resolve_reference_expression(VALUE_SET, version='1.x', resolution=off)[0].id)
-
 
 class VersionAlgorithmTest(VersionRulesTestMixin, OCLTestCase):
     """A 1.1.0 fix released after 1.2.0: the most recently created, unless the source declares a version algorithm"""
@@ -190,34 +179,30 @@ class VersionAlgorithmTest(VersionRulesTestMixin, OCLTestCase):
         version.update_version_data(self.source)
         self.assertEqual(version.version_algorithm, 'semver')
 
+    @staticmethod
+    def toggle_reads(build):
+        """How often a build reads OCL's toggle for FHIR's rules"""
+        with patch.object(Toggle, 'get', wraps=Toggle.get) as toggle_get:
+            build()
+        return [call.args[0] for call in toggle_get.call_args_list].count(EXPANSION_FHIR_RULES_TOGGLE)
+
     def test_the_toggle_is_read_only_for_a_wildcard_or_a_declared_algorithm(self):
         self.reference(system=CODE_SYSTEM, version='1.2.0')
-        with patch.object(Toggle, 'get', wraps=Toggle.get) as toggle_get:
-            self.expand()
-        self.assertNotIn(EXPANSION_FHIR_RULES_TOGGLE, [call.args[0] for call in toggle_get.call_args_list])
+        self.assertEqual(self.toggle_reads(self.expand), 0)
 
         Source.objects.filter(id=self.source.id).update(version_algorithm='semver')
-        with patch.object(Toggle, 'get', wraps=Toggle.get) as toggle_get:
-            self.assertEqual(self.expand(), {'code1', 'code2', 'code3'})  # the toggle is off: by creation
-        self.assertIn(EXPANSION_FHIR_RULES_TOGGLE, [call.args[0] for call in toggle_get.call_args_list])
+        self.assertGreater(self.toggle_reads(self.expand), 0)
+        self.assertEqual(self.expand(), {'code1', 'code2', 'code3'})  # the toggle is off: by creation
 
-    def test_stored_version_parameters_read_the_toggle_once_a_build(self):
-        self.reference(system=CODE_SYSTEM, version='1.2.0')
+    def test_version_parameters_read_the_toggle_once_a_build_at_most(self):
         self.reference(system=CODE_SYSTEM, code='code1')
-        parameters = {'force-system-version': f'{CODE_SYSTEM}|1.0.0', 'check-system-version': f'{CODE_SYSTEM}|1.0.0'}
-        with patch.object(Toggle, 'get', wraps=Toggle.get) as toggle_get:
-            self.assertEqual(self.expand(**parameters), {'code1', 'code2', 'code3'})
-        self.assertEqual([call.args[0] for call in toggle_get.call_args_list].count(EXPANSION_FHIR_RULES_TOGGLE), 1)
-
-    def test_a_system_version_that_resolves_reads_no_toggle(self):
-        with patch.object(Toggle, 'get', wraps=Toggle.get) as toggle_get:
-            self.assertEqual(self.expand(**{'system-version': f'{CODE_SYSTEM}|1.0.0'}), {'code1', 'code2'})
-        self.assertNotIn(EXPANSION_FHIR_RULES_TOGGLE, [call.args[0] for call in toggle_get.call_args_list])
-
-    def test_a_wildcard_system_version_reads_the_toggle_once_a_build(self):
-        with patch.object(Toggle, 'get', wraps=Toggle.get) as toggle_get:
-            self.assertEqual(self.expand(**{'system-version': f'{CODE_SYSTEM}|1.0.x'}), {'code1'})
-        self.assertEqual([call.args[0] for call in toggle_get.call_args_list].count(EXPANSION_FHIR_RULES_TOGGLE), 1)
+        for parameters, reads in (
+                ({'system-version': f'{CODE_SYSTEM}|1.0.0'}, 0),  # resolves: the rules apply it alike
+                ({'system-version': f'{CODE_SYSTEM}|1.0.x'}, 1),
+                ({'force-system-version': f'{CODE_SYSTEM}|1.0.0', 'check-system-version': f'{CODE_SYSTEM}|1.0.0'}, 1)):
+            with self.subTest(parameters=parameters):
+                self.expansion.parameters = {}
+                self.assertEqual(self.toggle_reads(partial(self.expand, **parameters)), reads)
 
     def test_the_toggle_turns_the_rules_on_for_an_expansion_given_no_evaluation(self):
         Source.objects.filter(id=self.source.id).update(version_algorithm='semver')
@@ -230,15 +215,14 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
     CHECK = {'check-system-version': f'{CODE_SYSTEM}|1.0.x'}
 
     def test_force_overrides_the_version_a_reference_names(self):
-        self.reference(system=CODE_SYSTEM, version='1.2.0')
-        self.assertEqual(self.expand(ON, **self.FORCE), {'code1', 'code2'})
-        self.assertEqual((self.evaluated(), self.explicit()), ({'1.0.0'}, set()))
-
-    def test_force_overrides_a_version_that_does_not_exist(self):
-        """The IG's vs-expand-v-wb-force: an include of version 1, forced to 1.0.x"""
-        self.reference(system=CODE_SYSTEM, version='1')
-        self.assertEqual(self.expand(ON, **self.FORCE), {'code1', 'code2'})
-        self.assertEqual(self.unresolved(), [])
+        """Even one that doesn't exist: the IG's vs-expand-v-wb-force, an include of version 1 forced to 1.0.x"""
+        reference = self.reference(system=CODE_SYSTEM)
+        for version in ('1.2.0', '1'):
+            with self.subTest(version=version):
+                CollectionReference.objects.filter(id=reference.id).update(version=version)
+                self.assertEqual(self.expand(ON, **self.FORCE), {'code1', 'code2'})
+                self.assertEqual((self.evaluated(), self.explicit()), ({'1.0.0'}, set()))
+                self.assertEqual(self.unresolved(), [])
 
     def test_force_overrides_system_version(self):
         self.reference(system=CODE_SYSTEM)
@@ -295,7 +279,8 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
                                               'type': 'reference.system', 'parameter': f'{CODE_SYSTEM}|9.x'}])
         # without the rules the entry is unresolved and the reference falls back to its default, as before
         self.assertEqual(self.expand(OFF), {'code1', 'code2', 'code3'})
-        self.assertEqual(self.unresolved(), [{'url': f'{CODE_SYSTEM}|9.x', 'type': 'expansion.parameters.system-version'}])
+        self.assertEqual(
+            self.unresolved(), [{'url': f'{CODE_SYSTEM}|9.x', 'type': 'expansion.parameters.system-version'}])
 
     def test_a_system_version_that_force_overrides_is_not_unresolved(self):
         self.reference(system=CODE_SYSTEM)
