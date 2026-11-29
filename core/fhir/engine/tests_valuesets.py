@@ -284,6 +284,15 @@ class VersionsTest(unittest.TestCase):
                                                              'valueSet': [VS + 'listing']}]}), fragment, listing)
         self.assertIs(held(compose, 'codeB', 'http://example.org/fragment'), False)
         self.assertIs(held(compose, 'code1', 'http://example.org/fragment'), True)
+        self.assertTrue(compose.closed)  # the import's enumeration bounds what the fragment can add
+
+    def test_many_open_imports_report_each_unknown_once(self):
+        unknown = value_set('unknown', {'include': [{'system': 'http://example.org/unknown'}]})
+        compose = compose_of(value_set('many', {'include': [{'system': 'http://example.org/unknown',
+                                                             'valueSet': [VS + 'unknown'] * 200}]}), unknown)
+        found = compose.matches('http://example.org/unknown', 'x')
+        self.assertIsNone(found.result)
+        self.assertEqual(len(found.unknown), 1)
 
     def test_an_intersection_with_a_missing_import_settled_by_the_other(self):
         """An exclude of (missing ∩ a value set of code2 only) can't remove code1, whichever import comes first."""

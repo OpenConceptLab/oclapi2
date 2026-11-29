@@ -146,6 +146,15 @@ class CodeSystemTest(unittest.TestCase):
                               ('check-system-version', f'{VERSION}|1.0.x'), rules_apply=False, version='1.2.0')
         self.assertEqual((found.version, found.how, found.check), ('1.2.0', 'stated', None))
 
+    def test_the_versions_a_wildcard_names_order_by_their_own_algorithm(self):
+        """Another release declaring a different algorithm doesn't decide among 2.9 and 2.10."""
+        def release(version, algorithm):
+            resource = ig_fixtures.version_code_system('1.0.0')
+            resource.pop('versionAlgorithmCoding')
+            return dict(resource, version=version, versionAlgorithmString=algorithm)
+        ctx = context(*carried(release('1.0', 'alpha'), release('2.9', 'natural'), release('2.10', 'natural')))
+        self.assertEqual(ctx.code_system(VERSION, '2.x').version, '2.10')
+
     def test_the_rules_used(self):
         ctx = context(*TWO_VERSIONS, ('system-version', f'{VERSION}|1.0.0'), ('system-version', f'{SIMPLE}|0.1.0'))
         ctx.code_system(VERSION)

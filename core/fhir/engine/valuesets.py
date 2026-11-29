@@ -151,8 +151,9 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
     @property
     def closed(self):
         """Whether its members can all be listed: not when a filter's set is open, nor when it takes more of a
-        fragment code system than the codes it lists (the fragment can have others)."""
-        fragment = self.provider is not None and self.provider.content_mode() == 'fragment' and not self.concepts
+        fragment code system than the codes it lists or an imported value set bounds (the fragment can have others)."""
+        bounded = self.concepts or any(item is not None and item.closed for item in self.imports)
+        fragment = self.provider is not None and self.provider.content_mode() == 'fragment' and not bounded
         return not fragment and all(concept_set.closed for concept_set in self.concept_sets) and \
             all(item.closed for item in self.imports if item is not None)
 
@@ -206,17 +207,19 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
                 settled = unknown and any(item is not None and item.matches(system, code, version).result is False
                                           for item in self.imports)
                 return [], [] if settled else unknown, False
-        still_open, unknown = False, []
+        still_open, unknown = False, {}
         for imported in self.imports:  # an intersection: any import that doesn't hold the code settles it
+            self.compose.context.check_time()
             found = imported.matches(system, code, version) if imported is not None else None
             if found is not None and found.result is False:
                 return [], [], False
             if found is None or found.result is None:
-                still_open, unknown = True, unknown + list(found.unknown if found else [])
+                still_open = True
+                unknown.update((id(item), item) for item in (found.unknown if found else []))
             elif members is None:  # an imported member keeps its own include (a stored import's has none)
                 members = [item if item.source else item._replace(source=self) for item in found.members]
         if still_open:
-            return [], unknown, True
+            return [], list(unknown.values()), True
         return [member for member in members or [] if not self.compose.left_out(member)], [], False
 
     def removes(self, member):

@@ -262,7 +262,9 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
         if not matching:
             return CodeSystemResolution(url, stated, spec=spec, how=how, reason='unknown-version',
                                         known_versions=known)
-        newest = versions.newest([resource.version for resource in matching], self.version_algorithm(url))
+        algorithm = next((resource.version_algorithm for resource in matching if resource.version_algorithm),
+                         None) or self.version_algorithm(url)  # the versions named order by their own first
+        newest = versions.newest([resource.version for resource in matching], algorithm)
         resource = next((item for item in matching if item.version == newest), matching[0])
         result = CodeSystemResolution(url, stated, spec=spec, how=how, version=resource.version, known_versions=known,
                                       resource=resource, check=self.disagreement(url, resource.version, rules))
