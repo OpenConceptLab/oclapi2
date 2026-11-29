@@ -291,6 +291,63 @@ class ValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
         self.assertEqual(self.members(ON), ALL - {('code2', '1.0.0')})
 
 
+class MoreValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
+    def test_an_import_that_lists_a_code_without_a_version(self):
+        """Its code3 isn't in its default (2.0.0), so it has no members; but it can be at 1.0.0, which has code3"""
+        self.value_set({'code': 'code3'}, {'code': 'code1'})
+        self.reference(version='1.0.0', valueset=[VALUE_SET])
+        self.assertEqual(self.members(ON), {('code1', '1.0.0'), ('code3', '1.0.0')})
+
+    def test_value_sets_without_a_system_built_without_the_rules(self):
+        self.value_set({'version': '1.0.0'}, evaluation=OFF)
+        self.reference(system=None, valueset=[VALUE_SET])
+        self.assertEqual(self.members(ON), {('code1', '1.0.0'), ('code2', '1.0.0'), ('code3', '1.0.0')})
+
+    def test_an_import_built_without_the_rules_holding_a_concept_no_recorded_version_has(self):
+        """Its member that no version it recorded contains is held at its source's HEAD"""
+        collection = self.value_set({'version': '1.0.0'}, evaluation=OFF)
+        collection.expansion.concepts.add(self.rows['code4'])
+        self.reference(system=None, valueset=[VALUE_SET])
+        self.assertIn(('code4', 'HEAD'), self.members(ON))
+
+
+class SavedResultsTest(MemberVersionsTestMixin, OCLTestCase):
+    def test_an_auto_expansion_reads_saved_results_in_their_versions(self):
+        """An auto-generated expansion isn't re-evaluated: its references' saved results, in the versions they name"""
+        self.expansion.mnemonic = self.expansion.auto_generated_mnemonic
+        self.expansion.save()
+        self.reference(version='1.0.0').concepts.set([self.rows['code1'], self.rows['code2']])
+        self.reference(version='2.0.0').concepts.set([self.rows['code1'], self.code2_v2])
+        self.expansion.add_references(self.collection.references.all(), index=False, evaluation=ON)
+        self.assertEqual(set(ConceptMembership.objects.filter(expansion_id=self.expansion.id).values_list(
+            'concept__mnemonic', 'source_version__version')), {
+            ('code1', '1.0.0'), ('code1', '2.0.0'), ('code2', '1.0.0'), ('code2', '2.0.0')})
+
+    def test_head_rows_become_their_latest_versions(self):
+        """As a new collection version's expansion swaps HEAD rows, its memberships follow"""
+        self.reference(version='HEAD')
+        self.reference(version='1.0.0')
+        self.build(ON)
+        self.assertIn(self.heads['code1'].id, set(ConceptMembership.objects.filter(
+            expansion_id=self.expansion.id).values_list('concept_id', flat=True)))
+        Expansion.replace_head_memberships(self.expansion)
+        self.assertEqual(set(ConceptMembership.objects.filter(expansion_id=self.expansion.id).values_list(
+            'concept_id', 'source_version__version')), {
+            (self.rows['code1'].id, 'HEAD'), (self.code2_v2.id, 'HEAD'), (self.rows['code3'].id, 'HEAD'),
+            (self.rows['code4'].id, 'HEAD'), (self.rows['code1'].id, '1.0.0'), (self.rows['code2'].id, '1.0.0'),
+            (self.rows['code3'].id, '1.0.0')})
+
+    def test_deleted_expressions_take_their_memberships(self):
+        self.reference(version='1.0.0')
+        self.reference(version='2.0.0')
+        self.build(ON)
+        self.expansion.delete_expressions([self.rows['code3'].uri])
+        self.assertNotIn('code3', set(ConceptMembership.objects.filter(
+            expansion_id=self.expansion.id).values_list('concept__mnemonic', flat=True)))
+        self.expansion.delete_expressions('*')
+        self.assertFalse(ConceptMembership.objects.filter(expansion_id=self.expansion.id).exists())
+
+
 class WildcardImportTest(MemberVersionsTestMixin, OCLTestCase):
     def test_an_import_whose_wildcard_can_be_at_the_version(self):
         """Its wildcard include expands alone at 1.2.0, but names 1.0.0 too, so it holds the outer 1.0.0 candidates"""
@@ -478,14 +535,40 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
         self.build(ON, expansion)
 
         self.assertEqual(set(Expansion.get_checksum_map(self.expansion, 'concepts')['active']), {
-            'code1', 'code1|1.0.0', 'code2', 'code2|1.0.0', 'code3', 'code4'})
-        self.assertEqual(set(Expansion.get_checksum_map(expansion, 'concepts')['active']), {'code1', 'code2', 'code4'})
-        result = Expansion.compare(self.expansion, expansion)
+            'code1|1.0.0', 'code1|2.0.0', 'code2|1.0.0', 'code2|2.0.0', 'code3|1.0.0', 'code4|2.0.0'})
+        self.assertEqual(set(Expansion.get_checksum_map(expansion, 'concepts')['active']), {
+            'code1|2.0.0', 'code2|2.0.0', 'code4|2.0.0'})
+        result = Expansion.compare(self.expansion, expansion, verbosity=2)
         self.assertEqual((result['meta']['version1']['concepts'], result['meta']['version2']['concepts']), (6, 3))
 
-        self.build(OFF)  # without the rules, by code as before
+        # the same concept version, only its version changed: told apart
+        CollectionReference.objects.filter(collection=newer).update(version='1.0.0')
+        self.build(ON, expansion)
+        CollectionReference.objects.filter(collection=self.collection, version='1.0.0').delete()
+        self.build(ON)
+        result = Expansion.compare(self.expansion, expansion, verbosity=2)
+        self.assertEqual((result['meta']['version1']['concepts'], result['meta']['version2']['concepts']), (3, 3))
+        self.assertNotEqual(set(Expansion.get_checksum_map(self.expansion, 'concepts')['active']),
+                            set(Expansion.get_checksum_map(expansion, 'concepts')['active']))
+
+        # one side built without the rules: compared by the versions it recorded
+        self.build(OFF)
+        with Expansion.compared_apart(self.expansion, expansion):
+            self.assertEqual(set(Expansion.get_checksum_map(self.expansion, 'concepts')['active']), {
+                'code1|2.0.0', 'code2|2.0.0', 'code4|2.0.0'})
         self.assertEqual(set(Expansion.get_checksum_map(self.expansion, 'concepts')['active']), {
-            'code1', 'code2', 'code3', 'code4'})
+            'code1', 'code2', 'code4'})
+
+    def test_a_comparison_names_only_versions_that_are_public_or_the_owners(self):
+        other = OrganizationSourceFactory(public_access='None')
+        concept = ConceptFactory(parent=other, mnemonic='private').get_latest_version()
+        hidden = OrganizationSourceFactory(
+            mnemonic=other.mnemonic, organization=other.organization, version='secret-1', public_access='None')
+        concept.sources.add(hidden)
+        self.build(ON)
+        ConceptMembership.objects.create(expansion_id=self.expansion.id, concept=concept, source_version=hidden)
+        self.expansion.concepts.add(concept)
+        self.assertIn('private', set(Expansion.get_checksum_map(self.expansion, 'concepts')['active']))
 
     def test_fhir_expand_lists_each_version(self):
         self.collection.canonical_url = VALUE_SET
@@ -587,3 +670,89 @@ class EquivalenceTest(MemberVersionsTestMixin, OCLTestCase):
         self.assertEqual(set(on['concepts']) - set(off['concepts']), {self.rows['code2'].id})
         self.assertEqual({key: value for key, value in on.items() if key != 'concepts'},
                          {key: value for key, value in off.items() if key != 'concepts'})
+
+
+class ReviewCasesTest(MemberVersionsTestMixin, OCLTestCase):
+    """Cases the review loop raised"""
+
+    def test_references_added_one_request_at_a_time(self):
+        """Each add sees one version, but the expansion recorded the other: kept apart"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.expansion.add_references([self.reference(version='1.0.0')], index=False)
+        self.expansion.add_references([self.reference(version='2.0.0')], index=False)
+        self.assertEqual(set(ConceptMembership.objects.filter(expansion_id=self.expansion.id).values_list(
+            'concept__mnemonic', 'source_version__version')), ALL)
+
+    def test_an_exclusion_its_own_version_has_nothing_for(self):
+        """code3, listed with no version, isn't in its default (2.0.0), but it can be at 1.0.0, which has it"""
+        self.reference(version='1.0.0')
+        self.reference(version='2.0.0')
+        self.reference(code='code3', include=False)
+        self.assertEqual(self.members(ON), ALL - {('code3', '1.0.0')})
+
+    def test_an_import_s_parameters_apply_at_another_version(self):
+        Concept.objects.filter(id=self.rows['code3'].id).update(retired=True)
+        self.value_set({}, activeOnly=True)
+        self.reference(version='1.0.0', valueset=[VALUE_SET])
+        self.assertEqual(self.members(ON), {('code1', '1.0.0'), ('code2', '1.0.0')})
+
+    def test_an_exclusion_of_a_release_and_head(self):
+        """HEAD is a version too: versionsMatch false keeps an exclusion of 1.0.0 to 1.0.0"""
+        self.reference(version='HEAD')
+        self.reference(version='1.0.0', include=False)
+        self.assertEqual(self.members(ON, **{VERSIONS_MATCH: 'false'}), {
+            ('code1', 'HEAD'), ('code2', 'HEAD'), ('code3', 'HEAD'), ('code4', 'HEAD')})
+        self.assertEqual(self.members(ON, **{VERSIONS_MATCH: None}), {('code4', 'HEAD')})
+
+    def test_an_exclusion_that_reaches_another_source(self):
+        """A concept of another source a cascade reached goes when the exclusion's own selection holds it"""
+        other = OrganizationSourceFactory(organization=self.source.organization)
+        reached = ConceptFactory(parent=other).get_latest_version()
+        self.reference(version='1.0.0', code='code1', cascade='sourcetoconcepts')
+        self.reference(version='2.0.0')
+        self.reference(version='1.0.0', code='code1', cascade='sourcetoconcepts', include=False)
+
+        def cascade(_reference, concepts, mappings, *_):
+            return Concept.objects.filter(id__in=[*concepts.values_list('id', flat=True), reached.id]), mappings
+        with patch('core.collections.models.CollectionReference._apply_cascade', cascade):
+            self.assertEqual(self.members(ON), {('code2', '2.0.0'), ('code4', '2.0.0'), ('code1', '2.0.0')})
+
+    def test_fhir_expand_leaves_out_what_only_hidden_releases_selected(self):
+        version = OrganizationCollectionFactory(
+            organization=self.source.organization, mnemonic=self.collection.mnemonic, version='v1', released=True,
+            canonical_url=VALUE_SET)
+        self.collection.canonical_url = VALUE_SET
+        self.collection.save()
+        expansion = ExpansionFactory(collection_version=version, mnemonic='autoexpand-v1')
+        version.expansion_uri = expansion.uri
+        version.save()
+        self.reference(collection=version, version='1.0.0')
+        self.reference(collection=version, version='2.0.0')
+        self.build(ON, expansion)
+        self.v1.retired = True
+        self.v1.save()
+
+        found = APIClient().get('/fhir/ValueSet/$expand/', {'url': VALUE_SET}).data['expansion']
+
+        self.assertEqual(found['total'], 3)
+        self.assertEqual(sorted((member['code'], member['version']) for member in found['contains']), [
+            ('code1', '2.0.0'), ('code2', '2.0.0'), ('code4', '2.0.0')])
+
+    def test_a_deleted_release_leaves_its_members_without_a_version(self):
+        self.reference(version='1.0.0')
+        self.reference(version='2.0.0')
+        self.build(ON)
+        self.v1.__class__.objects.filter(id=self.v1.id).delete()
+        self.assertIn(self.rows['code3'].id, self.concepts())
+        self.assertIn('code3', set(Expansion.get_checksum_map(self.expansion, 'concepts')['active']))
+
+    def test_saved_results_of_a_reference_with_value_sets_are_evaluated_again(self):
+        """An auto-generated expansion reads saved results, but what was saved for one with value sets held them by
+        concept version: it's evaluated again"""
+        self.value_set({'version': '1.0.0', 'code': 'code2'})
+        self.expansion.mnemonic = self.expansion.auto_generated_mnemonic
+        self.expansion.save()
+        self.reference(version='2.0.0', valueset=[VALUE_SET]).concepts.set([])
+        self.expansion.add_references(self.collection.references.all(), index=False, evaluation=ON)
+        self.assertEqual(set(ConceptMembership.objects.filter(expansion_id=self.expansion.id).values_list(
+            'concept__mnemonic', 'source_version__version')), {('code2', '2.0.0')})

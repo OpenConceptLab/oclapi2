@@ -2,7 +2,7 @@ import copy
 import json
 import logging
 import time
-from contextlib import nullcontext
+from contextlib import nullcontext, contextmanager
 
 from celery_once import AlreadyQueued
 from dirtyfields import DirtyFieldsMixin
@@ -31,7 +31,7 @@ from core.collections.constants import (
     VERSION_CHECK_FAILED_TYPE)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
 from core.collections.version_rules import DEFAULT_VALUESET_VERSION, VersionRules, repository_key, repository_of
-from core.collections.member_versions import MemberVersions, VERSIONS_MATCH, rank_versions
+from core.collections.member_versions import MemberVersions, VERSIONS_MATCH
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
 from core.collections.parsers import CollectionReferenceParser
 from core.collections.translators import CollectionReferenceTranslator
@@ -2052,30 +2052,57 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         return self.mappings.filter()
 
     @classmethod
+    def compare(cls, version1, version2, verbosity=0):
+        with cls.compared_apart(version1, version2):
+            return super().compare(version1, version2, verbosity)
+
+    @classmethod
+    def changelog(cls, version1, version2, verbosity=0):
+        with cls.compared_apart(version1, version2):
+            return super().changelog(version1, version2, verbosity)
+
+    @staticmethod
+    @contextmanager
+    def compared_apart(*expansions):
+        """While two expansions are compared: by version on both sides, when either keeps versions apart"""
+        apart = any(expansion.versions_apart for expansion in expansions)
+        for expansion in expansions:
+            expansion.compare_apart = apart
+        try:
+            yield
+        finally:
+            for expansion in expansions:
+                expansion.__dict__.pop('compare_apart', None)
+
+    @classmethod
     def get_checksum_map(cls, version, resource):
         """
-        As VersionCompareMixin's, by code. An expansion that keeps two versions of one source apart
-        (core.collections.member_versions) has a concept once for each version it's a member in: in the newest of them
-        by its code, in each older one by code|version, so a comparison tells a version it lost or gained apart from
-        a change to the concept
+        As VersionCompareMixin's, by code. Compared by version (compared_apart: one of two expansions keeps versions
+        apart, core.collections.member_versions), a concept is there once for each version it's a member in, as
+        code|version, so a comparison tells a version gained or lost. A version is named only when it's public or the
+        collection's owner's; a concept in no version so named (or none known) is there by its code
         """
-        if resource != 'concepts' or not version.versions_apart:
+        if resource != 'concepts' or not getattr(version, 'compare_apart', version.versions_apart):
             return super().get_checksum_map(version, resource)
+        from core.collections.member_versions import legacy_memberships
         from core.sources.models import Source
-        rows = list(ConceptMembership.objects.filter(expansion_id=version.id).values_list(
-            'concept_id', 'concept__versioned_object_id', 'source_version_id'))
-        sources = {source.id: source for source in Source.objects.filter(id__in={row[2] for row in rows})}
-        rank = rank_versions(sources.values())
-        newest = {}
-        for _, versioned_object_id, source_id in rows:
-            if versioned_object_id not in newest or rank[source_id] < rank[newest[versioned_object_id]]:
-                newest[versioned_object_id] = source_id
-        concepts = Concept.objects.only('mnemonic', 'checksums', 'retired').in_bulk({row[0] for row in rows})
+        pairs = set(ConceptMembership.objects.filter(expansion_id=version.id).values_list(
+            'concept_id', 'source_version_id')) if version.versions_apart else legacy_memberships(version)
+        held = {concept_id for concept_id, _ in pairs}
+        pairs |= {(concept_id, None) for concept_id in version.concepts.values_list('id', flat=True)
+                  if concept_id not in held}  # its version deleted: not known
+        owner = version.collection_version
+        labels = dict(Source.objects.filter(
+            Source.get_viewable_versions_criteria(None) | (
+                models.Q(organization_id=owner.organization_id) if owner.organization_id else
+                models.Q(user_id=owner.user_id)),
+            id__in={version_id for _, version_id in pairs if version_id}).values_list('id', 'version'))
+        concepts = Concept.objects.only('mnemonic', 'checksums', 'retired').in_bulk({pair[0] for pair in pairs})
         resources = []
-        for concept_id, versioned_object_id, source_id in rows:
+        for concept_id, version_id in pairs:
             concept = copy.copy(concepts[concept_id])
-            concept.compare_key = concept.mnemonic if source_id == newest[versioned_object_id] else \
-                f'{concept.mnemonic}|{sources[source_id].version}'
+            label = labels.get(version_id)
+            concept.compare_key = f'{concept.mnemonic}|{label}' if label else concept.mnemonic
             resources.append(concept)
         return ChecksumDiff.build_map(resources, identity='compare_key')
 
@@ -2551,7 +2578,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if defers(ref):
                 code_batch.add(ref, ref_system_versions)  # evaluated with the run of them it's in
                 _concepts = None
-            elif should_reevaluate:
+            elif should_reevaluate or (kept.on and ref.valueset):  # what was saved for one held by concept version
                 # with no system, a reference evaluates against the value sets it names
                 is_valueset_only = not ref.system and bool(ref.valueset) and (
                     use_any_lock or build_evaluation.fhir_rules)
@@ -2594,7 +2621,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 _concepts = ref.concepts.filter()
                 _mappings = ref.mappings.filter()
                 if kept.on and not ref.is_mapping:
-                    selection.extend(kept.split_saved(ref, ref_system_versions, _concepts))
+                    selection.extend(kept.split_saved(ref_system_versions, _concepts))
                 # as a re-evaluation would mark it, so an auto-generated expansion reports it alike. If this expansion
                 # never evaluated the version the reference names, holding nothing can mean only that
                 if resolve_by_resource_version and ref.is_resource_versioned and \

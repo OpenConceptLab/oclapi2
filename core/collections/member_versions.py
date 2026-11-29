@@ -18,9 +18,9 @@ expansion that already keeps versions apart. Until then, an exclusion removes th
   version it states removes them from that version only. Any other (a whole version, or one that states no version)
   removes what it holds from every version of its source: at a member's version when it can be evaluated there (it
   states no version, or a wildcard that names it, and force-system-version doesn't fix its version), else as it holds
-  them in its own version. A member at HEAD has no version to keep apart. A reference to a concept version removes that
-  concept version (REF-12). An exclusion with value sets and no system removes, in each version, the members every
-  value set it names holds there.
+  them in its own version. A concept of another source that a cascade reached goes when the exclusion's own selection
+  holds it, as before. A reference to a concept version removes that concept version (REF-12). An exclusion with
+  value sets and no system removes, in each version, the members every value set it names holds there.
 - versionsMatch (an expansion parameter, the value set's own): false keeps every exclusion to its own version; true
   removes in every version, and keeps each concept once, in the newest version that has it (by its source's declared
   version algorithm, else the most recently created; HEAD newest).
@@ -30,7 +30,10 @@ expansion that already keeps versions apart. Until then, an exclusion removes th
   evaluated in that version, when it has that concept at all. A reference with value sets and no system takes the
   first one's members, each in its version, that the others hold there.
 - A value set whose expansion was built without these rules holds each member in the versions it recorded for its
-  source that contain that concept version.
+  source that contain that concept version. A reference with value sets is always evaluated: what was saved for it
+  held them by concept version.
+- Readers (health, comparison, FHIR's $expand) take a member with no membership left (its source version was
+  deleted) as one whose version isn't known.
 """
 from functools import reduce
 from operator import or_
@@ -89,6 +92,11 @@ def is_scoped(reference, versions_match_value):
         reference.code or reference.filter or reference.cascade)
 
 
+def source_key(version):
+    """What identifies the source a source version is a version of: its owner and code"""
+    return version.organization_id, version.user_id, version.mnemonic
+
+
 def repository_q(version, prefix=''):
     """The source versions of the source `version` is a version of"""
     return Q(**{
@@ -120,7 +128,7 @@ def rank_versions(versions):
     """{version id: its place, newest first (0)} among the versions given of its own source (newest_first)"""
     by_source = {}
     for version in versions:
-        by_source.setdefault((version.organization_id, version.user_id, version.mnemonic), []).append(version)
+        by_source.setdefault(source_key(version), []).append(version)
     return {version.id: index for of_source in by_source.values()
             for index, version in enumerate(newest_first(of_source))}
 
@@ -154,7 +162,7 @@ class MemberVersions:
         self.from_scratch = from_scratch
         self.on = None
         self.versions_match = versions_match(expansion.parameters)
-        self.met = {}  # source: the ids of the versions references were evaluated in
+        self.met = None  # source: the ids of the versions references were evaluated in, and those it recorded
         self.captured = []  # (version, ids of the concepts it added) for each include while undecided
         self.heads = {}  # source: its HEAD's id
         self.imports = {}  # value set version id: its ImportedValueSet
@@ -195,11 +203,18 @@ class MemberVersions:
         Expansion.objects.filter(id=self.expansion.id).update(versions_apart=value)
 
     def meet(self, versions):
-        """The versions a reference is evaluated in: a second version of one source decides"""
-        if self.on is not None:
+        """The versions a reference is evaluated in: a second version of one source decides, counting those a build
+        that adds to the expansion finds it recorded before"""
+        if self.on is not None or not versions:
             return
-        for version in versions:  # by the source's owner and code: no query
-            met = self.met.setdefault((version.organization_id, version.user_id, version.mnemonic), set())
+        if self.met is None:
+            self.met = {}
+            if not self.from_scratch:
+                for relation in ('explicit_source_versions', 'evaluated_source_versions'):
+                    for version in getattr(self.expansion, relation).all():
+                        self.met.setdefault(source_key(version), set()).add(version.id)
+        for version in versions:
+            met = self.met.setdefault(source_key(version), set())
             met.add(version.id)
             if len(met) > 1:
                 self.decide()
@@ -210,7 +225,7 @@ class MemberVersions:
         from core.sources.models import Source
         if version.version == HEAD:
             return version.id
-        key = (version.organization_id, version.user_id, version.mnemonic)
+        key = source_key(version)
         if key not in self.heads:
             self.heads[key] = Source.objects.filter(repository_q(version), version=HEAD).values_list(
                 'id', flat=True).first()
@@ -285,7 +300,9 @@ class MemberVersions:
         evaluated in. The concepts no longer members (a queryset), or False when it selected nothing
         """
         from core.concepts.models import Concept
-        selection = [(version, concepts) for version, concepts in selection if concepts.exists()]
+        if not (reference.system and not reference.resource_version):
+            # what it selected decides; one with a system can still hold concepts at another version
+            selection = [(version, concepts) for version, concepts in selection if concepts.exists()]
         if not selection:
             return False
         if reference.resource_version:  # those concept versions, in every version
@@ -305,16 +322,17 @@ class MemberVersions:
         return Concept.objects.filter(id__in=gone)
 
     def removed_by(self, reference, selection):
-        """The memberships an exclusion with a system removes (a Q), in each version of its source they're in"""
+        """The memberships an exclusion with a system removes (a Q): in each version of its source they're in; and
+        those of concepts of other sources (a cascade reaches them) that its own selection holds"""
         from core.sources.models import Source
         own = {version.id: concepts for version, concepts in selection}
         scoped, forced = is_scoped(reference, self.versions_match), self.forced(reference)
-        doomed = Q(pk__in=[])
+        source = selection[0][0]
+        doomed = ~repository_q(source, 'source_version__') & concepts_q(
+            list(own.values()), 'concept__versioned_object_id')
         for version in Source.objects.filter(
-                repository_q(selection[0][0]), id__in=self.memberships.values('source_version_id')):
-            if version.version == HEAD:
-                held = list(own.values())
-            elif version.id in own:
+                repository_q(source), id__in=self.memberships.values('source_version_id')):
+            if version.id in own:
                 held = [own[version.id]]
             elif scoped:
                 continue
@@ -331,9 +349,10 @@ class MemberVersions:
         from core.concepts.models import Concept
         excluded = set()
         for reference, versions, _ in results:
+            found = dict(batch.found_by_version(reference, versions))
             removed = self.exclude(reference, [
-                (version, Concept.objects.filter(id=concept_id))
-                for version, concept_id in batch.found_by_version(reference, versions)])
+                (version, Concept.objects.filter(id=found[version]) if version in found else Concept.objects.none())
+                for version in versions])
             if removed is not False:
                 excluded |= set(removed.values_list('id', flat=True))
         return excluded
@@ -375,17 +394,14 @@ class MemberVersions:
         imported = self.imported(reference)
         return imported[0].versions if imported and not reference.unapplied_valuesets else []
 
-    def split_saved(self, reference, versions, concepts):
+    @staticmethod
+    def split_saved(versions, concepts):
         """(version, concepts) for a reference's saved results, as a build that doesn't re-evaluate reads them: in each
-        version it resolves to that holds them, or, with value sets and no system, in each version its first value set
-        has them in"""
+        version it resolves to that holds them. (One with value sets is always evaluated: what was saved for it held
+        them by concept version.)"""
         if len(versions) == 1:
             return [(versions[0], concepts)]
-        if versions:
-            return [(version, concepts.filter(sources__id=version.id)) for version in versions]
-        imported = self.imported(reference)
-        return [(version, concepts.filter(id__in=imported[0].members_at(version).values('id')))
-                for version in imported[0].versions] if imported else []
+        return [(version, concepts.filter(sources__id=version.id)) for version in versions]
 
     def candidates(self, reference, system_version, member_version):
         """
@@ -499,7 +515,8 @@ class ImportedValueSet:
         return candidates.filter(concepts_q(held))
 
     def leaving(self, concepts, version, head_id):
-        """The concepts its exclusions of that source leave in `version`"""
+        """The concepts its expansion's parameters and its exclusions of that source leave in `version`"""
+        concepts = self.expansion.apply_parameters(concepts, True)
         for exclusion in [reference for reference, source in self.references[1] if source == head_id]:
             own = exclusion.resolve_system_version
             if not own:

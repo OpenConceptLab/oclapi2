@@ -22,8 +22,9 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
   row, the expansion's explicit pin first, then its evaluated pin, then the newest. A versioned-object row carries
   the concept's newest content, so it uses the newest holding release of another, not deleted, version, whatever the
   expansion pins. None without one, never HEAD or an unreleased version (as $validate-code answers). An expansion that
-  keeps two versions of one code system apart (core.collections.member_versions) has a member for each version that
-  selected a concept: each reported in that version when it's a live release the caller is shown, else as above.
+  keeps two versions of one code system apart (core.collections.member_versions) has a member for each live release
+  the caller is shown that selected a concept, reported in it; none for a concept only other releases selected; and
+  one, reported as above, for a concept no release selected (HEAD did, or its version was deleted).
 - Inputs: activeOnly leaves retired concepts out; filter keeps the concepts whose code (as FHIR spells it) or one of
   whose names has a word starting with each of the filter's words, ignoring case; offset and count page the members in a
   fixed order (count at most FHIR_EXPAND_MAX_COUNT, which is also the default); count=0 answers the total alone. total
@@ -43,8 +44,8 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
 import re
 
 from django.conf import settings
-from django.db.models import BooleanField, Case, Exists, ExpressionWrapper, F, Func, IntegerField, JSONField, \
-    OuterRef, Q, Subquery, Value, When
+from django.db.models import BigIntegerField, BooleanField, Case, Exists, ExpressionWrapper, F, Func, IntegerField, \
+    JSONField, OuterRef, Q, Subquery, Value, When
 from django.db.models.functions import Coalesce, JSONObject
 from django.db.models.lookups import Regex
 
@@ -367,18 +368,25 @@ class Expander:
         return found
 
     def entries(self, members):
-        """An expansion that keeps versions apart: its (concept id, source version id) memberships of `members`, in a
-        fixed order; None for any other"""
+        """
+        An expansion that keeps versions apart: one entry for each of `members` and each live release the caller is
+        shown that selected it; none for a member only releases the caller isn't shown selected; and one for a member
+        no release selected (HEAD did, or its version was deleted), reported as any other member is. (concept id,
+        source version id or None) in a fixed order. None for any other expansion
+        """
         if not self.expansion.versions_apart:
             return None
-        return ConceptMembership.objects.filter(
-            expansion_id=self.expansion.id, concept_id__in=members.values('id')).order_by(
-            'concept_id', 'source_version_id').values_list('concept_id', 'source_version_id')
+        memberships = ConceptMembership.objects.filter(expansion_id=self.expansion.id)
+        return memberships.filter(
+            concept_id__in=members.values('id'), source_version_id__in=self.live_releases().values('id')).values_list(
+            'concept_id', 'source_version_id').union(
+            members.exclude(id__in=memberships.exclude(source_version__version=HEAD).values('concept_id')).annotate(
+                source_version_id=Value(None, output_field=BigIntegerField())).values_list('id', 'source_version_id'),
+            all=True).order_by('concept_id', 'source_version_id')
 
     def shown(self, entries):
-        """{source version id: release} for the versions of these memberships that are live releases the caller is
-        shown"""
-        return dict(self.live_releases().filter(id__in={version_id for _, version_id in entries}).annotate(
+        """{source version id: release} for the releases of these entries"""
+        return dict(self.live_releases().filter(id__in={version_id for _, version_id in entries if version_id}).annotate(
             release=JSONObject(version='version', url='canonical_url')).values_list('id', 'release'))
 
     def used(self):
@@ -393,7 +401,7 @@ class Expander:
         else:
             entries = list(entries)
             shown, parents = self.shown(entries), {row[0]: row[4:] for row in rows}
-            used = {code_system(*parents[member], shown.get(version_id) or releases[member])
+            used = {code_system(*parents[member], shown[version_id] if version_id else releases[member])
                     for member, version_id in entries}
         return sorted(f'{system}|{version}' if version else system for system, version in used)
 
@@ -401,7 +409,7 @@ class Expander:
         """
         The members `ids` names (the page offset and count chose), in a fixed order, with what each is shown with.
         Releases, concepts and names are read for the page's members alone, however deep the offset. `entries`: for an
-        expansion that keeps versions apart, the page's (concept id, source version id) memberships, one member each.
+        expansion that keeps versions apart, the page's entries (Expander.entries), one member each.
         """
         page = Concept.objects.filter(id__in=ids)
         concepts = page.annotate(release=self.release()).select_related('parent').only(
@@ -422,7 +430,7 @@ class Expander:
         if entries is None:
             return [member(concept, releases[concept.id]) for concept in concepts]
         by_id = {concept.id: concept for concept in concepts}
-        return [member(by_id[concept_id], shown.get(version_id) or releases[concept_id])
+        return [member(by_id[concept_id], shown[version_id] if version_id else releases[concept_id])
                 for concept_id, version_id in entries]
 
     def answer(self):
