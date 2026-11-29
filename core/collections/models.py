@@ -1192,7 +1192,8 @@ class CollectionReference(models.Model):
         """What a `q` value matches, with the filter's search options applied as the search API applies them: exact
         matches, or wildcard matches too when excludeWildcard is false, or fuzzy matches too when excludeFuzzy is
         false (a reference matches exactly unless its filter says otherwise); searchMapCodes false leaves out map
-        codes"""
+        codes. The text is read as the search API reads its own: trimmed, quotes dropped"""
+        val = str(val).strip().replace('"', '').replace("'", '')
         include_wildcard = self.has_param_in_filter(EXCLUDE_WILDCARD_SEARCH_PARAM, FALSEY)
         include_fuzzy = self.has_param_in_filter(EXCLUDE_FUZZY_SEARCH_PARAM, FALSEY)
         exclude_search_map_codes = self.has_param_in_filter(SEARCH_MAP_CODES_PARAM, FALSEY)
@@ -1206,8 +1207,8 @@ class CollectionReference(models.Model):
             val, document.get_match_phrase_attrs(), clean_fields(document.get_exact_match_attrs())
         )]
         if include_wildcard:
-            criteria.append(
-                CustomESSearch.get_wildcard_match_criterion(val, clean_fields(document.get_wildcard_search_attrs())))
+            criteria.append(CustomESSearch.get_wildcard_match_criterion(
+                CustomESSearch.get_search_string(val), clean_fields(document.get_wildcard_search_attrs())))
         if include_fuzzy:
             criteria.append(CustomESSearch.get_fuzzy_match_criterion(
                 CustomESSearch.get_search_string(val, decode=False), document.get_fuzzy_search_attrs(), 10000, 2))
@@ -1309,18 +1310,19 @@ class CollectionReference(models.Model):
                     is_searched = True
             if has_unapplied:
                 return resource_klass.objects.none()  # an entry it can't apply never leaves the others to widen it
-            if not is_searched:  # search options alone: all it has, as the search with no `q` lists, indexed or not
-                resource_versions = queryset
-            else:
-                for ids in id_batches(queryset, 500):
-                    # iterating on queryset because ES has max_clause limit default to 1024
-                    pks += es_to_pks(es_id_in(search, ids).params(request_timeout=ES_REQUEST_TIMEOUT_ASYNC), len(ids))
-                if not pks:
-                    return resource_klass.objects.none()
+            if not is_searched:
+                return queryset  # search options alone: all it has, as with no filter, indexed or not
+            for ids in id_batches(queryset, 500):
+                # iterating on queryset because ES has max_clause limit default to 1024
+                pks += es_to_pks(es_id_in(search, ids).params(request_timeout=ES_REQUEST_TIMEOUT_ASYNC), len(ids))
+            if pks:
                 resource_versions = resource_klass.objects.filter(id__in=set(pks))
-            if self.version or self.valueset or self.is_static_transform or self.is_intensional_resource_versions_on():
-                return resource_versions
-            return resource_klass.objects.filter(id__in=resource_versions.values_list('versioned_object_id', flat=True))
+                if self.version or self.valueset or self.is_static_transform or \
+                        self.is_intensional_resource_versions_on():
+                    return resource_versions
+                return resource_klass.objects.filter(
+                    id__in=resource_versions.values_list('versioned_object_id', flat=True))
+            return resource_klass.objects.none()
 
         return queryset
 

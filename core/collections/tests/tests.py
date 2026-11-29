@@ -2022,6 +2022,19 @@ class CollectionReferenceTest(OCLTestCase):
         self.assertEqual(
             sorted(concepts.values_list('id', flat=True)), sorted(release.concepts.values_list('id', flat=True)))
 
+    def test_get_concepts_search_options_without_q_select_what_no_filter_selects(self):
+        _, release, _, _ = self.released_source_with_concepts()
+        for toggle in (True, False):
+            with self.subTest(toggle=toggle), patch.object(
+                    CollectionReference, 'is_intensional_resource_versions_on', return_value=toggle):
+                unfiltered, _ = CollectionReference(system=release.uri, created_by=release.created_by).get_concepts()
+                concepts, _ = CollectionReference(
+                    system=release.uri, created_by=release.created_by, filter=self.SEARCH_URL_OPTIONS).get_concepts()
+                self.assertEqual(
+                    sorted(concepts.values_list('id', flat=True)), sorted(release.concepts.values_list('id', flat=True)))
+                self.assertEqual(
+                    sorted(concepts.values_list('id', flat=True)), sorted(unfiltered.values_list('id', flat=True)))
+
     def test_get_mappings_search_options_without_q_select_the_whole_version(self):
         source = OrganizationSourceFactory()
         concept1 = ConceptFactory(parent=source)
@@ -2062,6 +2075,9 @@ class CollectionReferenceTest(OCLTestCase):
         for prop in ('excludeWildcard', 'exclude_wildcard'):
             with self.subTest(prop=prop):  # or-ed with the exact matches, as the search API does
                 self.assertEqual(select('12345', option(prop, 'false')), sorted([named.id, coded.id]))
+                self.assertEqual(select(' "12345" ', option(prop, 'false')), sorted([named.id, coded.id]))
+        self.assertEqual(select(' "12345" '), [named.id])  # the text as the search API reads it: quotes dropped
+        self.assertEqual(select('"Headacke"', option('excludeFuzzy', 'false')), [headache.id])
         for prop in ('excludeFuzzy', 'exclude_fuzzy'):
             with self.subTest(prop=prop):
                 self.assertEqual(select('Headacke', option(prop, 'false')), [headache.id])
