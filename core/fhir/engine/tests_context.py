@@ -210,6 +210,15 @@ class CodeSystemTest(unittest.TestCase):
         self.assertEqual(context(table={('CodeSystem', STORED): ['v2', 'v1']}).code_system(STORED, 'v9').reason,
                          'unknown-version')
 
+    def test_an_exact_stored_version_the_resolver_serves_but_does_not_list(self):
+        """HEAD isn't among the versions served (TerminologyCapabilities lists releases), but FHIR's resolution
+        serves it when it's named."""
+        listed_without_head = patch.object(StoredContent, 'code_system_versions', lambda stored, url: ['v2', 'v1'])
+        with listed_without_head:
+            found = context(table={('CodeSystem', STORED): ['v2', 'v1', 'HEAD']}).code_system(STORED, 'HEAD')
+        self.assertEqual((found.version, found.how, found.reason, found.provider.version()),
+                         ('HEAD', 'stated', None, 'HEAD'))
+
     def test_a_stored_code_system_without_a_provider_goes_back_to_the_stored_path(self):
         url = STORED + '/declined'
         found = context(table={('CodeSystem', url): ['v1']}).code_system(url)
@@ -306,6 +315,11 @@ class SupplementsTest(unittest.TestCase):
         ctx = context(*carried(self.supplement(is_global=True)))
         self.assertEqual(self.refused(ctx, systems=[SIMPLE]).tx_issue_type, 'not-supported')
         ctx.refuse_supplements(systems=[VERSION])
+
+    def test_a_global_supplement_of_another_version_is_not_used(self):
+        ctx = context(*carried(self.supplement(is_global=True)))
+        ctx.refuse_supplements(systems=[f'{SIMPLE}|9.9.9'])
+        self.refused(ctx, systems=[f'{SIMPLE}|0.1.0'])
 
     def test_a_carried_supplement_nobody_names_is_not_used(self):
         context(*carried(self.supplement())).refuse_supplements(systems=[SIMPLE])

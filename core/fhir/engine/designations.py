@@ -76,6 +76,7 @@ class Designations:
     def __init__(self, provider, concept, value_set_concept=None, value_set_language=None):
         self.provider, self.concept = provider, concept
         self.all = list(provider.designations(concept))
+        self.value_set_language = value_set_language
         own = value_set_concept or {}
         self.value_set_display = own.get('display') or None
         if self.value_set_display:
@@ -104,7 +105,11 @@ class Designations:
             [item for item in usable if not item.language]
         if found:
             return next((item.value for item in found if item.is_display), found[0].value)
-        return self.default_display() if languages.wildcard else None
+        if not languages.wildcard:
+            return None
+        default = next((item for item in self.all if item.is_display), None)
+        language = self.value_set_language if self.value_set_display else getattr(default, 'language', None)
+        return self.default_display() if not language or languages.takes(language) else None
 
     def check_display(self, text, languages):
         """Whether `text` is a valid display for the languages asked (a DisplayCheck)."""
@@ -118,8 +123,9 @@ class Designations:
                 return DisplayCheck('lang-none-ok' if same else 'lang-none-wrong',
                                     unique(item.value for item in active), asked.codes())
             named = asked.codes()
-        else:
-            pool, named = active, None
+        else:  # every language counts, but one ruled out (q=0)
+            pool = [item for item in active if languages is None or not item.language or languages.takes(item.language)]
+            named = None
         valid = unique(item.value for item in pool)
         named = named if named is not None else unique(item.language for item in pool)
         if any(text.casefold() == item.value.casefold() for item in pool):

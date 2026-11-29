@@ -21,7 +21,7 @@ from core.fhir.resolve import FhirResolver
 from core.fhir.stored import (
     IncludeNotSupported, StoredCodeSystemProvider, StoredValueSet, include_concepts, release_of,
     stored_code_system_provider)
-from core.fhir.tests_ops_hierarchy import HierarchyCorpusMixin, OTHER, PROPERTIES, SIMPLE
+from core.fhir.tests_ops_hierarchy import HierarchyCorpusMixin, OTHER, PROPERTIES, SIMPLE, release
 from core.collections.tests.factories import ExpansionFactory
 from core.fhir.tests_search import collection, source
 
@@ -222,6 +222,35 @@ class StoredIncludeTest(HierarchyCorpusMixin, OCLTestCase):
         concepts = include_concepts(self.v1, {'system': SIMPLE, 'concept': [{'code': 'code1'}]}, provider,
                                     FhirResolver({}, AnonymousUser()))
         self.assertEqual([provider.code(item) for item in concepts], ['code1'])
+
+    def test_a_code_stored_percent_encoded(self):
+        """A FHIR code OCL stores with a reserved character percent-encoded is found as the provider finds it."""
+        encoded = ConceptFactory(parent=self.simple, mnemonic='abc%2Bxyz', version='v1.enc', is_latest_version=False,
+                                 sources=[self.v1])
+        encoded.versioned_object = encoded
+        encoded.save()
+        self.assertEqual(self.codes_of(concept=['abc+xyz']), ['abc+xyz'])
+        self.assertEqual(self.codes_of({'property': 'code', 'op': 'in', 'value': 'abc+xyz,code1'}),
+                         ['abc+xyz', 'code1'])
+
+    def test_a_release_whose_label_has_build_metadata(self):
+        """The release FHIR's resolution picked is the one read, whatever its label."""
+        build = source(self.hl7, 'simple', '2.0+build', released=True, canonical_url=SIMPLE)
+        heads = [Concept.objects.get(id=self.v1_rows[code].versioned_object_id) for code in ('code1', 'code2')]
+        release(build, heads, {})
+        self.assertEqual(self.codes_of(version=build), ['code1', 'code2'])
+        self.assertEqual(self.codes_of({'property': 'concept', 'op': 'is-a', 'value': 'code1'}, version=build),
+                         ['code1'])
+
+    def test_a_hierarchy_too_large_to_walk_is_too_costly(self):
+        """A cascade cut at its limit is never taken as the whole subtree."""
+        provider = StoredCodeSystemProvider(self.v1, FhirResolver({}, None), SIMPLE)
+        is_a_root = {'system': SIMPLE, 'filter': [{'property': 'concept', 'op': 'is-a', 'value': 'root'}]}
+        with self.assertRaises(Issue) as raised:
+            include_concepts(self.v1, is_a_root, provider, FhirResolver({}, None), limit=3)
+        self.assertEqual((raised.exception.tx_issue_type, raised.exception.status), ('too-costly', 422))
+        self.assertEqual(len(list(include_concepts(self.v1, is_a_root, provider, FhirResolver({}, None), limit=100))),
+                         9)
 
     def test_each_code_once(self):
         duplicate = ConceptFactory(parent=self.simple, mnemonic='code2a', version='v1.dup3', is_latest_version=False,

@@ -77,7 +77,8 @@ def designations_r5(concepts):
     for concept in concepts if isinstance(concepts, list) else []:
         if not isinstance(concept, dict):
             continue
-        for designation in concept.get('designation') or []:
+        designations = concept.get('designation')
+        for designation in designations if isinstance(designations, list) else []:
             if isinstance(designation, dict) and 'additionalUse' not in designation:
                 uses = take_extensions(designation, ADDITIONAL_USE_EXTENSIONS)
                 if uses:

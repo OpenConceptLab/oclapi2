@@ -85,6 +85,12 @@ class CheckDisplayTest(unittest.TestCase):
         self.assertEqual(found.all[-2:], [Designation(False, 'active', 'de', None, 'Mein Code', [], False),
                                           Designation(False, 'active', 'fr', None, 'Mon code', [], False)])
 
+    def test_a_language_ruled_out_is_never_valid_nor_chosen(self):
+        found = designations(ig_fixtures.display_languages('en'))
+        rejecting = Languages.parse('de;q=1,en;q=0,*;q=0.1')
+        self.assertIsNone(found.display_for(rejecting))
+        self.assertEqual(found.check_display('Code1', rejecting).kind, 'wrong')
+
     def test_the_wildcard_makes_every_language_count(self):
         self.assertEqual(check('ende', 'Code1', 'de,*').kind, 'ok')
 

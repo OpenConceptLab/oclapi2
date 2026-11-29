@@ -178,7 +178,7 @@ class CapabilityStatementTest(OCLTestCase):
         self.assertEqual(statement['format'], ['application/fhir+json', 'application/fhir+xml'])
         self.assertIn('date', statement)
 
-    def test_the_features_say_codesystems_passed_are_not_used_and_claim_no_test_cases_version(self):
+    def test_the_features_say_codesystems_passed_are_used_and_claim_no_test_cases_version(self):
         def features(statement):
             return [{item['url']: next(value for key, value in item.items() if key != 'url')
                      for item in extension['extension']} for extension in statement['extension']]
@@ -186,7 +186,7 @@ class CapabilityStatementTest(OCLTestCase):
         for fhir_base in BASES:
             statement = self.statement(fhir_base)
             self.assertEqual({extension['url'] for extension in statement['extension']}, {FEATURE})
-            self.assertEqual(features(statement), [{'definition': CODE_SYSTEM_AS_PARAMETER, 'value': False}])
+            self.assertEqual(features(statement), [{'definition': CODE_SYSTEM_AS_PARAMETER, 'value': True}])
         with patch.object(fhir_capabilities, 'TEST_CASES_VERSION', '1.11.0'), \
                 patch.object(fhir_capabilities, 'CODE_SYSTEM_AS_PARAMETER', True):
             statement = self.statement()
@@ -851,16 +851,15 @@ class RecordingParameters:
 class ExpansionParametersTest(SimpleTestCase):
     def test_the_inputs_listed_are_those_expand_reads_or_satisfies(self):
         """expansion.parameter is expand's contract: every input its Inputs reads, but those it refuses or takes only
-        when false. Six of the IG's twelve need the request-scoped engine (OpenConceptLab/ocl_online#452)."""
+        when false, and those the request-scoped engine reads for a request that carries terminology resources; with
+        them, all twelve of the IG's."""
         parameters = RecordingParameters()
         expand.Inputs(parameters)
-        self.assertEqual(parameters.asked - set(expand.NOT_SUPPORTED) - set(expand.ONLY_FALSE),
-                         set(expand.PARAMETERS) - set(expand.SELECTORS))
+        stored = parameters.asked - set(expand.NOT_SUPPORTED) - set(expand.ONLY_FALSE)
+        self.assertEqual(stored | set(expand.ENGINE_READ), set(expand.PARAMETERS) - set(expand.SELECTORS))
         self.assertEqual(list(expand.PARAMETERS), sorted(expand.PARAMETERS))
         self.assertTrue({'url', 'valueSetVersion'} <= set(expand.PARAMETERS))  # read by value_set_version
-        self.assertEqual(sorted(set(IG_EXPANSION_PARAMETERS) - set(expand.PARAMETERS)), [
-            'check-system-version', 'force-system-version', 'includeDefinition', 'property', 'system-version',
-            'tx-resource'])
+        self.assertEqual(sorted(set(IG_EXPANSION_PARAMETERS) - set(expand.PARAMETERS)), [])
 
 
 class TerminologyCapabilitiesWithoutRegistryTest(TerminologyCapabilitiesCases, OCLTestCase):

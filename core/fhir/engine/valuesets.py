@@ -130,7 +130,8 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
         """What OCL's references select for this include of a stored code system; a filter they can't express is
         refused, never evaluated by the engine's rules."""
         try:
-            return self.compose.context.stored.include_concepts(self.resolution.row, self.data, self.provider)
+            return self.compose.context.stored.include_concepts(self.resolution.row, self.data, self.provider,
+                                                                self.compose.context.build_limit)
         except api.FilterNotSupported as error:
             index = getattr(error, 'index', 0)
             raise messages.issue('error', 'not-supported', 'not-supported', 'filter_not_supported',
@@ -192,8 +193,10 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
         members = None
         if self.system:
             members, unknown = self.system_holds(system, code, version)
-            if not members:
-                return [], unknown, False
+            if not members:  # an import that doesn't hold the code settles what a fragment leaves open
+                settled = unknown and any(item is not None and item.matches(system, code, version).result is False
+                                          for item in self.imports)
+                return [], [] if settled else unknown, False
         for imported in self.imports:
             if imported is None:
                 return [], [], True
@@ -202,7 +205,7 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
                 return [], list(found.unknown), found.result is None
             if members is None:  # an imported member keeps its own include (a stored import's has none)
                 members = [item if item.source else item._replace(source=self) for item in found.members]
-        return members or [], [], False
+        return [member for member in members or [] if not self.compose.left_out(member)], [], False
 
     def removes(self, member):
         """
@@ -249,8 +252,9 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
             return
         first, *others = self.imports
         for found in first.walk():
-            if all(item is not None and item.matches(found.system, found.code, found.version).result
-                   for item in others):
+            if not self.compose.left_out(found) and all(
+                    item is not None and item.matches(found.system, found.code, found.version).result
+                    for item in others):
                 yield found if found.source else found._replace(source=self)
 
 
@@ -273,7 +277,8 @@ class StoredImport:  # pylint: disable=too-many-instance-attributes
         self.canonical = f'{provider.url()}|{provider.version()}' if provider.version() else provider.url()
 
     def matches(self, system, code, version=None):
-        found = [Member(system, version, code, provider, concept, None, None)
+        found = [Member(system, provider.version() if callable(getattr(provider, 'version', None)) else version, code,
+                        provider, concept, None, None)
                  for provider, concept in self.provider.members(system, code, version)]
         return Membership(bool(found), found, False, [])
 
@@ -331,7 +336,9 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
 
     # --- imports ---
     def import_of(self, reference):
-        """The value set an include or exclude imports (a ValueSetCompose or StoredImport), or None, reported."""
+        """The value set an include or exclude imports (a ValueSetCompose or StoredImport), or None, reported. One
+        reached by several routes is prepared once for the request."""
+        self.context.check_time()
         pinned = None
         if isinstance(reference, str) and reference.startswith('#'):
             target = self.resource.contained(reference)
@@ -354,10 +361,13 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
             if entry not in self.context.rules_used:
                 self.context.rules_used.append(entry)
         if not isinstance(target, StoredImport):
-            if self.key_of(target) in self.chain:
+            key = self.key_of(target)
+            if key in self.chain:
                 raise messages.issue('error', 'processing', 'vs-invalid', 'VALUESET_CIRCULAR_REFERENCE',
                                      value_set=reference)
-            target = ValueSetCompose(self.context, target, self.chain)
+            if key not in self.context.composes:
+                self.context.composes[key] = ValueSetCompose(self.context, target, self.chain)
+            target = self.context.composes[key]
         self.imported.append(target)
         return target
 
@@ -381,7 +391,19 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
         if not members:
             return Membership(None if unknown or still_open else False, [], False, unknown)
         remaining = self.merged([member for member in members if not self.removed(member)])
+        unresolved = [source.resolution for source in self.excludes
+                      if source.system == system and source.resolution is not None and source.provider is None]
+        if remaining and unresolved:  # an exclusion that can't be read could remove it
+            return Membership(None, remaining, False, unknown + unresolved)
         return Membership(bool(remaining), remaining, not remaining, unknown)
+
+    def left_out(self, member):
+        """Whether compose.inactive false leaves a member out (one found through an import too)."""
+        if not self.inactive_left_out:
+            return False
+        if member.provider is not None and member.concept is not None:
+            return member.provider.is_inactive(member.concept)
+        return bool((member.vs_concept or {}).get('inactive'))
 
     def merged(self, members):
         """With versionsMatch true, each code of a code system once, in the newest version that has it."""
@@ -410,8 +432,16 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
         """Every member, each code of each version once (each code once, in its newest version, with versionsMatch
         true), as it's read: bounded by the build limit and the deadline."""
         merging = self.versions_match == 'true'
+        if merging and any(source.kind == 'import' for source in self.includes):
+            # an import's versions aren't known until it's read: merge what's read (within the build limit)
+            return iter(self.merged(list(self.members_of(self.includes, False))))
+        return self.members_of(self.newest_first() if merging else self.includes, merging)
+
+    def members_of(self, includes, merging):
+        """The includes' members, each once (each code once when merging), bounded by the build limit and the
+        deadline."""
         seen, count = set(), 0
-        for source in self.newest_first() if merging else self.includes:
+        for source in includes:
             for member in source.members():
                 count += 1
                 if count > self.context.build_limit:
@@ -463,7 +493,7 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
 
     @property
     def unknown(self):
-        found = [source.resolution for source in self.includes
+        found = [source.resolution for source in [*self.includes, *self.excludes]
                  if source.resolution is not None and source.provider is None]
         for imported in self.imported:
             found += [item for item in imported.unknown if item not in found]

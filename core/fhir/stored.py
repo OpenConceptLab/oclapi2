@@ -27,11 +27,11 @@ from django.db.models import Exists, OuterRef
 from core.collections.constants import SOURCE_TO_CONCEPTS
 from core.common.constants import ALL
 from core.common.fhir_helpers import bcp47
-from core.common.utils import drop_version
+from core.common.utils import drop_version, encode_string
 from core.concepts.models import Concept
 from core.fhir import hierarchy
 from core.fhir.engine import api, messages
-from core.fhir.engine.context import StoredContent
+from core.fhir.engine.context import BUILD_LIMIT_FACTOR, StoredContent
 from core.fhir.engine.designations import DesignationUse
 from core.fhir.engine.resources import is_absolute_url
 from core.fhir.ops.concepts import code_q, display_of, fhir_code, locate_concept, system_of
@@ -104,14 +104,16 @@ def reference_field(provider, prop, op, value):
         else None
 
 
-def include_concepts(version, include, provider, resolver):  # pylint: disable=too-many-locals
+def include_concepts(version, include, provider, resolver, limit=None):  # pylint: disable=too-many-locals
     """
     The concepts an include (or exclude) of a stored code system selects, as the FHIR ValueSet write path turns a
     compose into collection references (core.value_sets.serializers) and OCL evaluates them
     (CollectionReference.get_concepts), unsaved, pinned to the source version FHIR's resolution picked: the whole
     version; its listed codes, and concept or code = and in; is-a, descendent-of and child-of by cascade, OCL's own
     hierarchy walk; a property = or in on a field OCL's reference filters match. Codes and filters all apply. Anything
-    else is an IncludeNotSupported, which the engine refuses.
+    else is an IncludeNotSupported, which the engine refuses. A code is matched as the provider finds it (the form
+    OCL stores it in). A cascade that reaches `limit` concepts (by default the engine's build limit) may have stopped
+    early, so it's too costly, never taken as the whole subtree.
     """
     from core.collections.models import CollectionReference  # pylint: disable=import-outside-toplevel
     user = getattr(resolver, 'user', None)
@@ -119,14 +121,34 @@ def include_concepts(version, include, provider, resolver):  # pylint: disable=t
         user = None
     system, pinned = drop_version(version.uri), version.version
 
-    def evaluated(**more):
-        return CollectionReference(
-            system=system, version=pinned, reference_type='concepts', created_by=user, **more).get_concepts()[0]
+    limit = limit or settings.FHIR_TX_EXPANSION_LIMIT * BUILD_LIMIT_FACTOR
+
+    def evaluated(**more):  # the release FHIR's resolution picked, whatever its label
+        return CollectionReference(system=system, version=pinned, reference_type='concepts', created_by=user,
+                                   **more).get_concepts(system_version=version)[0]
+
+    def stored_code(code):
+        """A FHIR code as a reference names it: the mnemonic the provider finds, encoded so the reference reads
+        it back exactly; None for a code the version doesn't have."""
+        concept = provider.locate(code)
+        return encode_string(concept.mnemonic, safe='') if concept is not None else None
 
     def codes_of(codes):
         found = set()
-        for code in codes:
+        for code in filter(None, map(stored_code, codes)):
             found.update(evaluated(code=code).values_list('versioned_object_id', flat=True))
+        return found
+
+    def subtree(value, levels):
+        code = stored_code(value)
+        if code is None:
+            return Concept.objects.none()
+        cascade = {'method': SOURCE_TO_CONCEPTS, 'cascade_hierarchy': True, 'cascade_mappings': False,
+                   'cascade_levels': levels, 'include_retired': True, 'max_results': limit}
+        found = evaluated(code=code, cascade=cascade)
+        if found.count() >= limit:
+            raise messages.issue('error', 'too-costly', 'too-costly', 'hierarchy_too_costly', code=value,
+                                 system=provider.system(), limit=f'{limit:,}')
         return found
 
     selections = []
@@ -140,9 +162,7 @@ def include_concepts(version, include, provider, resolver):  # pylint: disable=t
                                                                     if code.strip()]))
         elif prop == 'concept' and op in HIERARCHY:
             levels, itself = HIERARCHY[op]
-            cascade = {'method': SOURCE_TO_CONCEPTS, 'cascade_hierarchy': True, 'cascade_mappings': False,
-                       'cascade_levels': levels, 'include_retired': True}
-            found = evaluated(code=value, cascade=cascade).values('versioned_object_id')
+            found = subtree(value, levels).values('versioned_object_id')
             root = codes_of([value]) if not itself else set()
             selections.append(found.exclude(versioned_object_id__in=root) if root else found)
         elif op in ('=', 'in') and (field := reference_field(provider, prop, op, value)):

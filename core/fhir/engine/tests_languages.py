@@ -68,6 +68,13 @@ class MatchingTest(unittest.TestCase):
         """A wildcard says a display in another language is acceptable, not which: that's the caller's default."""
         self.assertIsNone(Languages.parse('de,*').best(['es']))
 
+    def test_a_language_ruled_out_stays_out_whatever_the_wildcard(self):
+        languages = Languages.parse('de;q=1,en;q=0,*;q=0.1')
+        self.assertEqual((languages.codes(), languages.wildcard), (['de'], True))
+        self.assertFalse(languages.takes('en'))
+        self.assertFalse(languages.takes('en-GB'))
+        self.assertTrue(languages.takes('fr'))
+
     def test_whether_a_tag_is_asked_for(self):
         languages = Languages.parse('de,*;q=0')
         self.assertTrue(languages.takes('de-CH'))

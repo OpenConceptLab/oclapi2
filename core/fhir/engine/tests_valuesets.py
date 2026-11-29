@@ -170,6 +170,15 @@ class VersionsTest(unittest.TestCase):
                          [('1.2.0', 'code1'), ('1.2.0', 'code2')])
         self.assertEqual([member.version for member in compose.matches(VERSION, 'code1').members], ['1.2.0'])
 
+    def test_versions_match_true_merges_imported_versions_too(self):
+        older = value_set('older', {'include': [{'system': VERSION, 'version': '1.0.0'}]})
+        newer = value_set('newer', {'include': [{'system': VERSION, 'version': '1.2.0'}]})
+        compose = compose_of(value_set('merged-imports', {'extension': [versions_match('true')], 'include': [
+            {'valueSet': [VS + 'older']}, {'valueSet': [VS + 'newer']}]}), older, newer)
+        self.assertEqual(sorted((member.code, member.version) for member in compose.walk()),
+                         [('code1', '1.2.0'), ('code2', '1.2.0')])
+        self.assertEqual([member.version for member in compose.matches(VERSION, 'code1').members], ['1.2.0'])
+
     def test_versions_match_true_streams(self):
         """The first member comes before the rest are read, so a paged expansion stays within the build limit."""
         compose = compose_of(value_set('merged', {'extension': [versions_match('true')], 'include': [
@@ -231,6 +240,25 @@ class VersionsTest(unittest.TestCase):
         self.assertIs(held(listed, 'codeX', 'http://example.org/fragment'), False)
         self.assertIsNone(held(listed, 'codeY', 'http://example.org/fragment'))  # listed, and the fragment can't say
 
+    def test_an_exclusion_that_cannot_be_resolved_leaves_membership_open(self):
+        compose = compose_of(value_set('ex-unknown', {'include': [{'system': SIMPLE}],
+                                                      'exclude': [{'system': SIMPLE, 'version': '9.9.9'}]}))
+        found = compose.matches(SIMPLE, 'code1')
+        self.assertIsNone(found.result)
+        self.assertEqual([item.reason for item in found.unknown], ['unknown-version'])
+        self.assertEqual([item.reason for item in compose.unknown], ['unknown-version'])
+        self.assertIs(held(compose, 'code1', VERSION), False)  # another code system: the exclusion can't touch it
+
+    def test_a_fragment_and_an_import_intersect(self):
+        """An import that doesn't hold a code settles what the fragment leaves open."""
+        fragment = dict(ig_fixtures.simple(), content='fragment', url='http://example.org/fragment')
+        listing = value_set('listing', {'include': [{'system': 'http://example.org/fragment', 'concept': [
+            {'code': 'code1'}]}]})
+        compose = compose_of(value_set('both', {'include': [{'system': 'http://example.org/fragment',
+                                                             'valueSet': [VS + 'listing']}]}), fragment, listing)
+        self.assertIs(held(compose, 'codeB', 'http://example.org/fragment'), False)
+        self.assertIs(held(compose, 'code1', 'http://example.org/fragment'), True)
+
     def test_an_unknown_code_system(self):
         compose = compose_of(value_set('unknown', {'include': [{'system': 'http://example.org/unknown'},
                                                                {'system': SIMPLE}]}))
@@ -259,6 +287,31 @@ class ImportTest(unittest.TestCase):
                          ('1.0.0', 'system', '1.0.0'))
         walked_member = next(compose.walk())
         self.assertEqual((walked_member.source.kind, walked_member.source.version), ('system', '1.0.0'))
+
+    def test_inactive_codes_left_out_of_an_import(self):
+        child = value_set('child', {'include': [{'system': SIMPLE}]})
+        compose = compose_of(value_set('parent', {'inactive': False, 'include': [{'valueSet': [VS + 'child']}]}),
+                             child)
+        self.assertNotIn('code2', walked(compose))
+        self.assertIs(held(compose, 'code2'), False)
+        self.assertIs(held(compose, 'code2a'), True)
+
+    def test_an_import_reached_by_two_routes_is_prepared_once(self):
+        third = value_set('third', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code1'}]}]})
+        left = value_set('left', {'include': [{'valueSet': [VS + 'third']}]})
+        right = value_set('right', {'include': [{'valueSet': [VS + 'third']}]})
+        compose = compose_of(value_set('top', {'include': [{'valueSet': [VS + 'left']},
+                                                           {'valueSet': [VS + 'right']}]}), third, left, right)
+        self.assertIs(compose.imported[0].imported[0], compose.imported[1].imported[0])
+
+    def test_preparing_imports_keeps_to_the_deadline(self):
+        some = value_set('some', {'include': [{'system': SIMPLE}]})
+        compose = compose_of(value_set('top', {'include': [{'system': SIMPLE}]}), some)
+        compose.context.deadline = 0
+        with self.assertRaises(Issue) as raised:
+            ValueSetCompose(compose.context,
+                            TxResource(value_set('outer', {'include': [{'valueSet': [VS + 'some']}]})))
+        self.assertEqual(raised.exception.tx_issue_type, 'too-costly')
 
     def test_a_system_and_a_value_set_intersect(self):
         some = value_set('some', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code1'}, {'code': 'code3'}]}]})
@@ -350,8 +403,12 @@ class MembershipOfTest(unittest.TestCase):
         def version(self):
             return 'v1'
 
+        class Provider:  # pylint: disable=too-few-public-methods
+            def version(self):
+                return '0.1.0'
+
         def members(self, system, code, version=None):
-            return [('provider', code)] if (system, code) == (SIMPLE, 'code1') else []
+            return [(self.Provider(), code)] if (system, code) == (SIMPLE, 'code1') else []
 
         def systems_for_code(self, code):
             return [SIMPLE] if code == 'code1' else []
@@ -370,6 +427,7 @@ class MembershipOfTest(unittest.TestCase):
         context.value_set_provider = lambda stored: self.Stored()
         found = membership_of(context, StoredRepository(None, VS + 'stored'))
         self.assertIs(found.matches(SIMPLE, 'code1').result, True)
+        self.assertEqual(found.matches(SIMPLE, 'code1').members[0].version, '0.1.0')  # the provider's own version
         self.assertIs(found.matches(SIMPLE, 'code2').result, False)
         self.assertEqual(found.systems_for_code('code1'), [SIMPLE])
         self.assertEqual((found.url, found.version, found.includes, found.excludes, list(found.issues),

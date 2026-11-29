@@ -4,6 +4,7 @@ Display languages: the languages a request asks displays in, as the HL7 Terminol
 
 - A displayLanguage parameter, the valueset-expansion-parameter extension and the Accept-Language header take the
   same form (RFC 9110 Accept-Language): language ranges, each with an optional weight (q=0 to 1), * for any language.
+  A language with q=0 is ruled out, even where the wildcard would take any other.
   core.fhir.engine.params picks which one applies.
 - The wildcard says whether a display in some other language will do when none is in a language asked for. With no
   * given its default is the caller's: on for $expand, off for validation (languages.md); `*;q=0` turns it off.
@@ -63,8 +64,8 @@ class Language(namedtuple('Language', 'code q')):
 class Languages:
     """The languages a request asks displays in, by weight, and whether any other will do."""
 
-    def __init__(self, languages, wildcard, text=None):
-        self.languages, self.wildcard, self.text = list(languages), wildcard, text
+    def __init__(self, languages, wildcard, text=None, rejected=()):
+        self.languages, self.wildcard, self.text, self.rejected = list(languages), wildcard, text, list(rejected)
 
     @classmethod
     def parse(cls, text, wildcard=False):
@@ -80,7 +81,8 @@ class Languages:
         if stars:
             wildcard = stars[0].q > 0
         ordered = sorted((item for item in ranges if not item.is_wildcard and item.q > 0), key=lambda item: -item.q)
-        return cls(ordered, wildcard, text)
+        rejected = [item for item in ranges if not item.is_wildcard and item.q == 0]
+        return cls(ordered, wildcard, text, rejected)
 
     def __bool__(self):
         return bool(self.languages)
@@ -98,5 +100,8 @@ class Languages:
         return None
 
     def takes(self, tag):
-        """Whether a display in this tag is acceptable: a language asked for takes it, or the wildcard is on."""
-        return self.wildcard or any(language.matches(tag) for language in self.languages)
+        """Whether a display in this tag is acceptable: a language asked for takes it, or the wildcard is on and no
+        language ruled out (q=0) does."""
+        if any(language.matches(tag) for language in self.languages):
+            return True
+        return self.wildcard and not any(language.matches(tag) for language in self.rejected)

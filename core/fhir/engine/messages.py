@@ -111,6 +111,8 @@ MESSAGES = {
                              "supported",
         filter_invalid="The filter '{property} {op} {value}' on the code system '{system}' cannot be applied: "
                        "{error}",
+        hierarchy_too_costly="The concepts under '{code}' in the code system '{system}' are more than {limit}, too "
+                             "many to walk",
         VALUESET_TOO_COSTLY="The value set '{value_set}' has more than {limit} codes, too many to expand",
         None_of_the_provided_codes_are_in_the_value_set_one="The code '{system}#{code}' is not in the value set "
                                                             "'{value_set}'",

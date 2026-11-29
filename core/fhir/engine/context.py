@@ -65,7 +65,7 @@ class StoredContent:
       stored path;
     - code_system_versions(stored, url): the versions of a stored code system, newest first (read as a method);
     - value_set_provider(stored_repository, context): an api.ValueSetProvider for a stored value set;
-    - include_concept_set(repository_version, include, provider, resolver): the api.ConceptSet an include (or
+    - include_concept_set(repository_version, include, provider, resolver, limit): the api.ConceptSet an include (or
       exclude) of a stored code system selects, as OCL's own collection references evaluate it; an
       api.FilterNotSupported (with the filter's `index`) for one they can't express.
     """
@@ -92,10 +92,11 @@ class StoredContent:
         hook = type(self).code_system_provider
         return hook(row, self.resolver, url) if hook else None
 
-    def include_concepts(self, row, include, provider):
-        """What an include of a stored code system selects (include_concept_set), or None with no hook."""
+    def include_concepts(self, row, include, provider, limit=None):
+        """What an include of a stored code system selects (include_concept_set), within `limit` concepts walked, or
+        None with no hook."""
         hook = type(self).include_concept_set
-        return hook(row, include, provider, self.resolver) if hook else None
+        return hook(row, include, provider, self.resolver, limit) if hook else None
 
     def code_system(self, url, version=None):
         """The provider of a stored code system version, or None."""
@@ -163,10 +164,11 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
         self.deadline = deadline if deadline is not None else time.monotonic() + time_limit_ms / 1000
         self.builtins = builtin_resources()
         self.rules_used, self.providers = [], {}
+        self.composes = {}  # value set composes prepared for this request, by key (valuesets.ValueSetCompose.key_of)
 
     def refuse_supplements(self, value_set=None, systems=()):
         """Refuse a supplement this request would use: named (by useSupplement, or `value_set`'s valueset-supplement
-        extension), or a carried global one of a code system in `systems`."""
+        extension), or a carried global one of a code system in `systems` (canonicals, with |version where known)."""
         named = list(self.params.use_supplements)
         data = getattr(value_set, 'data', None) or {}
         named += [item.get('valueCanonical') for item in data.get('extension') or []
@@ -181,11 +183,13 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
                                      supplement=canonical)
             raise messages.issue('error', 'not-supported', 'not-supported', 'supplement_not_supported',
                                  supplement=canonical, system=found.supplements)
-        wanted = set(systems)
+        in_play = [split(system, None) for system in systems]
         for resource in supplements:
             is_global = any(isinstance(item, dict) and item.get('url') == GLOBAL_SUPPLEMENT and
                             item.get('valueBoolean') is True for item in resource.get('extension') or [])
-            if is_global and split(resource.supplements, None)[0] in wanted:
+            target, version = split(resource.supplements, None)
+            if is_global and any(url == target and (not version or not used or versions.matches(version, used))
+                                 for url, used in in_play):  # a version it doesn't supplement doesn't use it
                 raise messages.issue('error', 'not-supported', 'not-supported', 'supplement_not_supported',
                                      supplement=resource.canonical, system=resource.supplements)
 
@@ -266,6 +270,8 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
 
     def stored_code_system(self, url, stated, spec, how, known, rules):  # pylint: disable=too-many-arguments
         chosen = versions.pick(spec, known) if spec else None
+        if spec and chosen is None and not versions.is_wildcard(spec):
+            chosen = spec  # an exact version FHIR's resolution may serve though it isn't listed (HEAD)
         row = self.stored.resolve('CodeSystem', url, chosen) if chosen or not spec else None
         if row is None:
             return CodeSystemResolution(url, stated, spec=spec, how=how, reason='unknown-version',

@@ -196,6 +196,18 @@ class RequestResourcesTest(unittest.TestCase):
             self.resources(('valueSet', 'http://x'))
         self.assertEqual(raised.exception.expression, 'valueSet')
 
+    def test_malformed_input_is_named_before_it_is_read_as_r5(self):
+        for concepts, expression in (([{'code': 'a', 'designation': 5}], 'CodeSystem.concept[0].designation'),
+                                     ([{'code': 'a', 'designation': [7]}], 'CodeSystem.concept[0].designation[0]')):
+            with self.subTest(expression):
+                with self.assertRaises(ResourceError) as raised:
+                    self.resources(('tx-resource', code_system(concepts=concepts)))
+                self.assertEqual(raised.exception.expression, expression)
+        with self.assertRaises(ResourceError) as raised:
+            self.resources(('tx-resource', value_set(compose={'include': [{'system': SIMPLE, 'concept': [
+                {'code': 'a', 'designation': 'x'}]}]})))
+        self.assertEqual(raised.exception.expression, 'ValueSet.compose.include[0].concept[0].designation')
+
     def test_over_the_limits(self):
         with self.assertRaises(TooManyResources):
             RequestResources.from_parameters(FhirParameters([('tx-resource', code_system())] * 3), 2, 10000)
