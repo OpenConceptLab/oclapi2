@@ -13,15 +13,15 @@ its hierarchy. core.fhir.adapters.r4 writes the answer as R4 Parameters.
 - The codes: the version's concepts, retired ones included; in a code system that says it isn't case-sensitive, in
   upper or lower case too (locate_concept).
 - The outcome: equivalent for the same code; subsumes when A is B's ancestor, subsumed-by when B is A's, else
-  not-subsumed (siblings, cousins, two parents of one code). The ancestors are a walk up the hierarchy by the step a
-  version's children and parents take (core.fhir.hierarchy, which says why it isn't $cascade's), so subsumption is
-  transitive and follows every parent. The hierarchy is read whatever its hierarchyMeaning: ICD-10, ICD-11 and ATC
-  say grouped-by, and clients expect their chapters and blocks to subsume their codes. When neither walk finds
-  the answer and one was cut at FHIR_SUBSUMES_HIERARCHY_LIMIT, it's too costly (422), never a guess.
+  not-subsumed (siblings, cousins, two parents of one code). The ancestors are a walk up the hierarchy by the API's
+  $cascade step (core.fhir.hierarchy), so subsumption is transitive and follows every parent. The hierarchy is read
+  whatever its hierarchyMeaning: ICD-10, ICD-11 and ATC say grouped-by, and clients expect their chapters and
+  blocks to subsume their codes. When neither walk finds the answer and one was cut at FHIR_SUBSUMES_HIERARCHY_LIMIT,
+  it's too costly (422), never a guess.
 - Errors, as the IG's tests have them: no code is a 400; no system at the type level a 400 (SUBSUMPTION_NO_SYSTEM,
   invalid-data); two code systems or versions a 400; a code system that doesn't resolve a 422 not-found; a code it
   doesn't hold a 404 code-invalid (invalid-code) naming the code and the code system, at the input it came in.
-- Cost: resolution, the two concepts, and two walks up the hierarchy, each a few queries a level; all within
+- Cost: resolution, the two concepts, and two walks up the hierarchy, each a query a concept; all within
   FHIR_SEARCH_TIMEOUT_MS, past which it's too costly.
 """
 from rest_framework import status

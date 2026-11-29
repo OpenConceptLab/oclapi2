@@ -21,6 +21,7 @@ from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, ConceptDescriptionFactory
+from core.fhir.hierarchy import ancestors
 from core.fhir.properties import CONCEPT_PROPERTIES
 from core.fhir.tests_ops_lookup import OpsCorpusMixin
 from core.fhir.tests_search import source
@@ -253,6 +254,13 @@ class LookupPropertyTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual((statuses['code1'], statuses['code2'], statuses['retired']), (
             [{'code': 'status', 'valueCode': 'deprecated'}], [], [{'code': 'status', 'valueCode': 'retired'}]))
 
+    def test_the_probe_reads_at_most_one_more_than_the_limit(self):
+        """However wide the step, it's read with a limit, not fetched whole and cut after."""
+        with override_settings(FHIR_LOOKUP_RELATED_LIMIT=1), CaptureQueriesContext(connection) as context:
+            response = self.get('$lookup', system=SIMPLE, code='code2', property='child')
+        self.assertEqual(response.status_code, 422)
+        self.assertTrue(any('LIMIT 2' in query['sql'] for query in context.captured_queries))
+
     def test_a_fixed_number_of_queries_whatever_the_number_of_children(self):
         def queries(code):
             with CaptureQueriesContext(connection) as context:
@@ -354,8 +362,8 @@ class SubsumesTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual(response.data['parameter'], [{'name': 'outcome', 'valueCode': 'subsumes'}])
 
     def test_a_link_to_an_older_row_of_a_parent_is_the_parent_s_row_in_the_release(self):
-        """A child that still links to the row of its parent an older release holds (LOINC 2.81's shape): the version
-        views' step finds the release's own row of that parent, where $cascade's exact-row step would lose it."""
+        """A child that still links to the row of its parent an older release holds (LOINC 2.81's shape): $cascade's
+        step finds the release's own row of that parent."""
         self.v2_rows['code2b'].parent_concepts.set([self.v1_rows['code2']])
         self.assertEqual(self.outcome('code2', 'code2b'), 'subsumes')
         self.assertEqual(self.outcome('root', 'multi'), 'subsumes')
@@ -410,6 +418,55 @@ class SubsumesTest(HierarchyCorpusMixin, OCLTestCase):
             # the parent is found before the cut, in either direction
             self.assertEqual(self.outcome('code2a', 'code2aI'), 'subsumes')
             self.assertEqual(self.outcome('code2aI', 'code2a'), 'subsumed-by')
+
+    def test_the_walk_up_shares_one_budget_across_its_levels(self):
+        """One query a level, each reading at most what's left of the limit, plus one to show a cut; found ancestors
+        are kept."""
+        rows = self.v2_rows
+        with override_settings(FHIR_SUBSUMES_HIERARCHY_LIMIT=3), CaptureQueriesContext(connection) as context:
+            found, cut = ancestors(rows['code2aI'], self.v2)
+        limits = [int(query['sql'].rsplit('LIMIT ', 1)[1]) for query in context.captured_queries
+                  if 'DISTINCT ON' in query['sql']]
+        self.assertEqual(limits, [3, 2, 1])
+        self.assertTrue(cut)
+        self.assertEqual(found, {rows[code].versioned_object_id for code in ('code2aI', 'code2a', 'code2')})
+
+        with CaptureQueriesContext(connection) as context:  # multi's two parents are one level: one query
+            found, cut = ancestors(rows['multi'], self.v2)
+        self.assertEqual(len([query for query in context.captured_queries if 'DISTINCT ON' in query['sql']]), 4)
+        self.assertEqual((len(found), cut), (5, False))
+
+    def test_the_walk_up_at_head_is_a_query_a_level(self):
+        """At HEAD each concept's latest version is read with its level, not a query a concept."""
+        heads = {concept.mnemonic: concept for concept in Concept.objects.filter(
+            parent=self.simple, id=F('versioned_object_id'))}
+        for child, parents in LINKS.items():
+            if child != 'code2':
+                heads[child].parent_concepts.add(*(heads[parent] for parent in parents))
+        heads['code2'].get_latest_version().parent_concepts.add(heads['root'])  # on its latest version only
+        with CaptureQueriesContext(connection) as context:
+            found, cut = ancestors(heads['multi'], self.simple)
+        self.assertEqual(found, {heads[code].id for code in ('multi', 'code2a', 'code2b', 'code2', 'root')})
+        self.assertFalse(cut)
+        self.assertEqual(len(context.captured_queries), 5)  # the first concept's latest version, then 4 levels
+
+    def test_the_last_place_goes_to_the_first_concept_across_a_level(self):
+        """multi's parents code2a and code2b lead to code2 and code1: with room for one of them, it's the first by
+        concept across the level (code1), whichever branch leads to it."""
+        self.v2_rows['code2b'].parent_concepts.add(self.v2_rows['code1'])
+        with override_settings(FHIR_SUBSUMES_HIERARCHY_LIMIT=4):
+            self.assertEqual(self.outcome('code1', 'multi'), 'subsumes')
+            response = self.get('$subsumes', system=SIMPLE, codeA='code2', codeB='multi')
+            self.assert_outcome(response, 422, 'too-costly', 'too-costly')
+
+    def test_rows_of_one_parent_don_t_fill_a_probe(self):
+        """A release holding four rows of one parent: each parent is read once, so the other isn't crowded out."""
+        for index in range(3):
+            ConceptFactory(parent=self.simple, mnemonic='code2a', version=f'v2.dup{index}', is_latest_version=False,
+                           versioned_object=self.v2_rows['code2a'].versioned_object, sources=[self.v2])
+        with override_settings(FHIR_SUBSUMES_HIERARCHY_LIMIT=3):
+            self.assertEqual(self.outcome('code2b', 'multi'), 'subsumes')
+            self.assertEqual(self.outcome('code2a', 'multi'), 'subsumes')
 
     def test_a_code_system_that_says_it_is_not_case_sensitive(self):
         self.assertEqual(self.get('$subsumes', system=SIMPLE, codeA='CODE2', codeB='code2').status_code, 404)
