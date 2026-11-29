@@ -259,7 +259,8 @@ class ValueSetAndConceptMapTest(unittest.TestCase):
     def test_a_stored_value_set_s_provider(self):
         stored = StoredRepository(Row('ValueSet', 'http://example.org/stored-vs', 'v1'), 'http://example.org/stored-vs')
         ctx = context()
-        self.assertIsNone(ctx.value_set_provider(stored))
+        with patch.object(StoredContent, 'value_set_provider', None):  # whether or not core.fhir.stored installed one
+            self.assertIsNone(ctx.value_set_provider(stored))
         with patch.object(StoredContent, 'value_set_provider', lambda repository, ctx: ('provider', repository)):
             self.assertEqual(ctx.value_set_provider(stored), ('provider', stored))
 
