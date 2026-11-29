@@ -55,19 +55,18 @@ def refuse(kind, detail):
     return True
 
 
-SEARCH_READ_ENDPOINTS = (
-    '_search', '_count', '_msearch', '_mget', '_search/scroll', '_field_caps', '_validate/query', '_termvectors',
-    '_mtermvectors', '_search/template', '_msearch/template', '_analyze', '_explain')
+# the reads OCL sends; any other request is taken for a write
+SEARCH_READ_ENDPOINTS = ('_search', '_count', '_msearch', '_mget', '_search/scroll')
 
 
 def search_endpoint(target):
-    """A search index request's endpoint: its first segment starting with _ (an index's name can't), with a scroll,
-    template or query segment after it; '' for none"""
+    """A search index request's endpoint: its first segment starting with _ (an index's name can't), with a scroll
+    segment after it; '' for none"""
     segments = target.split('?')[0].strip('/').split('/')
     for index, segment in enumerate(segments):
         if segment.startswith('_'):
             following = segments[index + 1] if index + 1 < len(segments) else ''
-            return f'{segment}/{following}' if following in ('scroll', 'template', 'query') else segment
+            return f'{segment}/{following}' if following == 'scroll' else segment
     return ''
 
 

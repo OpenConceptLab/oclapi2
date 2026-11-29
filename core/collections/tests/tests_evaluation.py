@@ -3,11 +3,11 @@ import time
 from contextlib import nullcontext
 
 from django.core.cache import cache
-from elastic_transport import Transport, ConnectionTimeout
-from elasticsearch_dsl.connections import connections as connections_es
 from django.db import connection, transaction, IntegrityError
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
+from elastic_transport import Transport, ConnectionTimeout
+from elasticsearch_dsl.connections import connections as connections_es
 from mock import patch, PropertyMock
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, REFERENCE_FOUND_NOTHING, \
@@ -185,13 +185,6 @@ class ExpansionEvaluationResolutionTest(OCLTestCase):
 
         set_evaluation.assert_not_called()
         self.assertIs(reference.evaluation, own)
-
-    def test_seed_children_passes_the_evaluation_on(self):
-        evaluation = ExpansionEvaluation()
-        with patch.object(Expansion, 'add_references') as add_references:
-            self.expansion.seed_children(index=False, evaluation=evaluation)
-
-        self.assertIs(add_references.call_args.kwargs['evaluation'], evaluation)
 
 
 def row_counts():

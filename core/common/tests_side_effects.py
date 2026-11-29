@@ -152,7 +152,7 @@ class SearchGuardTest(SimpleTestCase):
         for method, target in (
                 ('GET', '/concepts/_doc/1'), ('HEAD', '/concepts'), ('POST', '/concepts/_search?size=10'),
                 ('POST', '/concepts/_count'), ('POST', '/_msearch'), ('POST', '/_mget'), ('POST', '/_search/scroll'),
-                ('DELETE', '/_search/scroll'), ('POST', '/concepts/_explain/1'), ('POST', '/concepts/_field_caps')):
+                ('DELETE', '/_search/scroll')):
             self.assertTrue(is_search_read(method, target), (method, target))
 
     def test_writes(self):
@@ -162,8 +162,8 @@ class SearchGuardTest(SimpleTestCase):
                 ('POST', '/concepts/_delete_by_query'), ('DELETE', '/concepts/_doc/1'), ('POST', '/concepts/_refresh'),
                 ('PUT', '/concepts'), ('DELETE', '/concepts'), ('POST', '/concepts/_search_not_really'),
                 # a document whose id looks like a read's endpoint
-                ('POST', '/concepts/_update/_count'), ('POST', '/concepts/_doc/_search'), ('PUT', '/concepts/_doc/_mget'),
-                ('DELETE', '/concepts/_doc/_search')):
+                ('POST', '/concepts/_update/_count'), ('POST', '/concepts/_doc/_search'),
+                ('PUT', '/concepts/_doc/_mget'), ('DELETE', '/concepts/_doc/_search')):
             self.assertFalse(is_search_read(method, target), (method, target))
 
     def test_the_client_refuses_writes_only(self):
