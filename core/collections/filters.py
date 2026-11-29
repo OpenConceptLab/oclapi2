@@ -231,8 +231,8 @@ class DatabaseFilter:
         """
         key = self.extras_key
         has_key = queryset.filter(extras__has_key=key)
-        if self.op == OP_EXISTS:
-            meets, candidates = bool, has_key
+        if self.op == OP_EXISTS:  # a text that isn't empty
+            meets, candidates = any, has_key
         else:
             wanted = set(self.values)
             meets = wanted.intersection

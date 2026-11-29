@@ -223,6 +223,14 @@ class DatabaseFilterTest(OCLTestCase):
         self.assertEqual(reference.unapplied_filters, [])  # reported as applied: it applies in the release
         self.assertEqual(reference.get_concepts()[0].count(), 0)  # but HEAD, which doesn't declare it, matches none
 
+    def test_q_is_a_search_even_where_it_s_declared(self):
+        source = OrganizationSourceFactory(properties=[{'code': 'q'}])
+        ConceptFactory(parent=source, mnemonic='one', extras={'q': 'abc'})
+        reference = self.reference([('q', 'regex', 'a.*')], source)
+        self.assertEqual(reference.get_filter_errors(), [
+            "Filter op 'regex' is not supported for property 'q'. Use one of: =, in."])
+        self.assertEqual(self.codes(('extras.q', 'regex', 'a.*'), source=source), ['one'])
+
     def test_a_declared_property_named_as_a_search_parameter_is_a_filter(self):
         source = OrganizationSourceFactory(properties=[{'code': 'page'}])
         ConceptFactory(parent=source, mnemonic='two', extras={'page': '2'})
@@ -275,7 +283,8 @@ class DatabaseFilterTest(OCLTestCase):
         ConceptFactory(parent=source, mnemonic='half', extras={'scale': 2.5, 'tags': ['x']})
         ConceptFactory(parent=source, mnemonic='wrapped', extras={'tags': {'value': []}, 'scale': {'value': None}})
         ConceptFactory(parent=source, mnemonic='both', extras={'tags': [None], 'parent': {'code': 'P', 'value': 'Q'},
-                                                                'long': '9' * 4301})
+                                                                'long': '9' * 4301, 'blank': ''})
+        ConceptFactory(parent=source, mnemonic='blank', extras={'blank': {'value': ''}, 'scale': 'x'})
         self.assertEqual(self.codes(('extras.scale', '=', '2'), source=source), ['two'])
         self.assertEqual(self.codes(('extras.scale', '=', '2e0'), source=source), [])
         self.assertEqual(self.codes(('extras.scale', '=', '2.0'), source=source), [])
@@ -284,10 +293,14 @@ class DatabaseFilterTest(OCLTestCase):
         self.assertEqual(self.codes(('extras.digit', '=', '12٣'), source=source), ['two'])
         self.assertEqual(self.codes(('extras.tags', 'exists', 'true'), source=source), ['half'])  # [] is no value
         self.assertEqual(self.codes(('extras.scale', 'exists', 'false'), source=source), ['both', 'wrapped'])
-        self.assertEqual(self.codes(('extras.tags', 'exists', 'false'), source=source), ['both', 'two', 'wrapped'])
+        self.assertEqual(
+            self.codes(('extras.tags', 'exists', 'false'), source=source), ['blank', 'both', 'two', 'wrapped'])
         for op, value, expected in (('=', 'Q', ['both']), ('=', 'P', []), ('regex', 'Q', ['both']), ('regex', 'P', [])):
             self.assertEqual(self.codes(('extras.parent', op, value), source=source), expected)  # its value, not code
         self.assertEqual(self.codes(('extras.long', '=', '9' * 4301), source=source), ['both'])
+        self.assertEqual(self.codes(('extras.blank', 'exists', 'true'), source=source), [])  # '' is no value
+        self.assertEqual(self.codes(('extras.blank', 'exists', 'false'), source=source), [
+            'blank', 'both', 'half', 'two', 'wrapped'])
 
     def test_descendent_leaf_through_a_cycle_back_to_the_root(self):
         source = OrganizationSourceFactory()
@@ -416,6 +429,10 @@ class DatabaseFilterTest(OCLTestCase):
             [mapping_reference, *references], source)  # a mapping first changes nothing for the concepts
         for reference in references:
             self.assertIn(release, holders[reference.resource_version_key])
+        for fhir_rules, expected in ((True, True), (False, False)):  # the expansion's own rules, when it says
+            holders = CollectionReference.get_repo_versions_holding_resource_versions(
+                references, source, fhir_rules=fhir_rules)
+            self.assertEqual(release in holders.get(references[0].resource_version_key, []), expected)
         references[0].set_evaluation(ExpansionEvaluation(fhir_rules=False))
         self.assertEqual(list(references[0].get_repo_versions_with_resource_version(source)), [])
 
@@ -475,7 +492,7 @@ class FilterExpressionTest(OCLTestCase):
                 [('concept_class', '=', 'A, B'), ('concept_class', 'in', 'C,D')],
                 [('concept_class', 'in', 'A,B'), ('datatype', '=', 'x'), ('q', '=', 'y')],
                 [('extras.label:regex', '=', 'x')], [('extras.label', 'regex', 'x')],
-                [('extras.label:eq', 'in', 'x,y')],
+                [('extras.label:eq', 'in', 'x,y')], [('extras.R&D', 'in', 'A,B'), ('extras.a=b', '=', 'c')],
         ):
             filters = [{'property': prop, 'op': op, 'value': value} for prop, op, value in clauses]
             expression = CollectionReference(system=source.uri, version='HEAD', filter=filters).build_expression()
@@ -502,6 +519,12 @@ class FilterExpressionTest(OCLTestCase):
             version='HEAD', filter=[{'property': 'concept_class', 'op': 'in', 'value': 'A, B'},
                                     {'property': 'page', 'op': '=', 'value': '2'}]).build_expression(),
             f'{source.uri}HEAD/concepts/?concept_class=A&concept_class=B&page=2')  # its own, kept as written
+        self.assertEqual(CollectionReference(
+            expression=f'{source.uri}HEAD/concepts/?extras.R%26D=A&extras.R%26D=B', system=source.uri, version='HEAD',
+            filter=[{'property': 'extras.R&D', 'op': 'in', 'value': 'B,A'}]).build_expression(),
+            f'{source.uri}HEAD/concepts/?extras.R%26D=A&extras.R%26D=B')  # a list's values in any order
+        self.assertEqual(CollectionReference(
+            expression=copied, system=source.uri, version='HEAD', filter=['invalid']).build_expression(), copied)
 
     def test_two_references_differing_only_in_their_op_are_two_expressions_under_fhir_rules(self):
         source, _ = source_with_concepts()
