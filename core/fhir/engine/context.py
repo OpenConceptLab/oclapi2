@@ -199,6 +199,15 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
             raise messages.issue('error', 'too-costly', 'too-costly', 'too_slow')
 
     # --- code systems ---
+    def version_algorithm(self, url):
+        """The versionAlgorithm a code system's carried (or built-in) versions declare: the first that declares one, so
+        every version is ordered the same way."""
+        for resources in (self.resources, self.builtins):
+            for resource in resources.all('CodeSystem'):
+                if resource.url == url and resource.version_algorithm:
+                    return resource.version_algorithm
+        return None
+
     def code_system_source(self, url):
         """Where a code system canonical resolves: ('carried' or 'builtin', its resources), ('stored', its versions),
         or (None, [])."""
@@ -253,7 +262,7 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
         if not matching:
             return CodeSystemResolution(url, stated, spec=spec, how=how, reason='unknown-version',
                                         known_versions=known)
-        newest = versions.newest([resource.version for resource in matching], matching[0].version_algorithm)
+        newest = versions.newest([resource.version for resource in matching], self.version_algorithm(url))
         resource = next((item for item in matching if item.version == newest), matching[0])
         result = CodeSystemResolution(url, stated, spec=spec, how=how, version=resource.version, known_versions=known,
                                       resource=resource, check=self.disagreement(url, resource.version, rules))

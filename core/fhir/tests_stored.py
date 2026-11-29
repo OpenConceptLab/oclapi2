@@ -254,6 +254,15 @@ class StoredIncludeTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual((raised.exception.tx_issue_type, raised.exception.message_id), ('too-costly', None))
         self.assertIn('inactive', raised.exception.message)
 
+    def test_a_property_filter_keeps_to_the_request_s_time(self):
+        """OCL's filter step runs batch by batch, the request's deadline checked before each."""
+        provider = StoredCodeSystemProvider(self.v1, FhirResolver({}, None), SIMPLE)
+        provider.deadline = 0
+        with self.assertRaises(Issue) as raised:
+            include_concepts(self.v1, {'system': SIMPLE, 'filter': [
+                {'property': 'inactive', 'op': '=', 'value': 'true'}]}, provider, FhirResolver({}, None))
+        self.assertEqual(raised.exception.tx_issue_type, 'too-costly')
+
     def test_a_hierarchy_too_large_to_walk_is_too_costly(self):
         """A cascade cut at its limit is never taken as the whole subtree."""
         provider = StoredCodeSystemProvider(self.v1, FhirResolver({}, None), SIMPLE)
@@ -558,6 +567,14 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
         Expansion.objects.get(uri=self.two_v1.expansion_uri).concepts.add(row)
         stored = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
         self.assertEqual(stored.systems_for_code('moved'), ['http://example.org/fhir/CodeSystem/then'])
+
+    def test_a_code_s_system_is_inferred_from_an_expansion_that_cannot_be_served(self):
+        """An expansion that names an unresolved reference can't be expanded, but its members are still members."""
+        Expansion.objects.filter(uri=self.two_v1.expansion_uri).update(
+            unresolved_repo_versions=[{'url': 'http://example.org/fhir/CodeSystem/gone', 'version': '1'}])
+        stored = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
+        self.assertEqual(stored.systems_for_code('code2a'), [SIMPLE])
+        self.assertEqual(len(stored.members(SIMPLE, 'code2a')), 1)
 
     def test_a_stored_expansion_past_the_limit_is_too_costly(self):
         context = self.context()

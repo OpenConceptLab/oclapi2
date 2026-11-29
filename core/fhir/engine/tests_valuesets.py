@@ -192,6 +192,19 @@ class VersionsTest(unittest.TestCase):
         self.assertEqual({member.version for member in compose.walk()}, {'9'})
         self.assertEqual([member.version for member in compose.matches(VERSION, 'code1').members], ['9'])
 
+    def test_versions_match_one_algorithm_whichever_order(self):
+        """The algorithm one release declares applies to the code system: 9 is newer than 10 by alpha."""
+        def release(version, algorithm=None):
+            resource = ig_fixtures.version_code_system('1.0.0')
+            resource.pop('versionAlgorithmCoding')
+            return dict(resource, version=version, **({'versionAlgorithmString': algorithm} if algorithm else {}))
+        for order in (['9', '10'], ['10', '9']):
+            with self.subTest(order):
+                compose = compose_of(value_set('alpha1', {'extension': [versions_match('true')], 'include': [
+                    {'system': VERSION, 'version': version} for version in order]}),
+                    items=[('tx-resource', release('9', 'alpha')), ('tx-resource', release('10'))], base=False)
+                self.assertEqual({member.version for member in compose.walk()}, {'9'})
+
     def test_versions_match_true_streams(self):
         """The first member comes before the rest are read, so a paged expansion stays within the build limit."""
         compose = compose_of(value_set('merged', {'extension': [versions_match('true')], 'include': [
@@ -272,6 +285,16 @@ class VersionsTest(unittest.TestCase):
         self.assertIs(held(compose, 'codeB', 'http://example.org/fragment'), False)
         self.assertIs(held(compose, 'code1', 'http://example.org/fragment'), True)
 
+    def test_an_intersection_with_a_missing_import_settled_by_the_other(self):
+        """An exclude of (missing ∩ a value set of code2 only) can't remove code1, whichever import comes first."""
+        only2 = value_set('only2', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code2'}]}]})
+        for imports in ([VS + 'missing', VS + 'only2'], [VS + 'only2', VS + 'missing']):
+            with self.subTest(imports):
+                compose = compose_of(value_set('ex-both', {'include': [{'system': SIMPLE}],
+                                                           'exclude': [{'valueSet': imports}]}), only2)
+                self.assertIs(held(compose, 'code1'), True)
+                self.assertIsNone(held(compose, 'code2'))
+
     def test_an_exclusion_of_a_missing_import_leaves_membership_open(self):
         compose = compose_of(value_set('ex-missing', {'include': [{'system': SIMPLE}],
                                                       'exclude': [{'valueSet': [VS + 'missing']}]}))
@@ -288,6 +311,17 @@ class VersionsTest(unittest.TestCase):
             {'system': SIMPLE, 'version': '9.9.9', 'concept': [{'code': 'code3'}]}]}))
         self.assertIs(held(listed, 'code1'), False)
         self.assertIsNone(held(listed, 'code3'))
+
+    def test_a_fragment_s_expansion_is_unclosed_unless_enumerated(self):
+        fragment = dict(ig_fixtures.simple(), content='fragment', url='http://example.org/fragment')
+        whole = compose_of(value_set('fw', {'include': [{'system': 'http://example.org/fragment'}]}), fragment)
+        self.assertFalse(whole.closed)
+        filtered = compose_of(value_set('ff', {'include': [{'system': 'http://example.org/fragment', 'filter': [
+            {'property': 'concept', 'op': 'is-a', 'value': 'code2'}]}]}), fragment)
+        self.assertFalse(filtered.closed)
+        listed = compose_of(value_set('fl', {'include': [{'system': 'http://example.org/fragment', 'concept': [
+            {'code': 'code1'}]}]}), fragment)
+        self.assertTrue(listed.closed)
 
     def test_an_unknown_code_system(self):
         compose = compose_of(value_set('unknown', {'include': [{'system': 'http://example.org/unknown'},
@@ -344,8 +378,8 @@ class ImportTest(unittest.TestCase):
             below = [VS + name for name in names]
         compose = compose_of(value_set('top', {'include': [{'valueSet': [url]} for url in below]}), *carried)
         with patch.object(ConceptSource, 'system_holds', autospec=True, side_effect=ConceptSource.system_holds) as spy:
-            self.assertIs(held(compose, 'code1'), True)
-        self.assertEqual(spy.call_count, 1)
+            found = compose.matches(SIMPLE, 'code1')
+        self.assertEqual((found.result, len(found.members), spy.call_count), (True, 1, 1))
 
     def test_preparing_imports_keeps_to_the_deadline(self):
         some = value_set('some', {'include': [{'system': SIMPLE}]})

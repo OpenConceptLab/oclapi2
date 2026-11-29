@@ -28,6 +28,7 @@ from core.collections.constants import SOURCE_TO_CONCEPTS
 from core.common.constants import ALL
 from core.common.fhir_helpers import bcp47
 from core.common.utils import drop_version, encode_string
+from core.collections.models import Expansion
 from core.concepts.models import Concept
 from core.fhir import hierarchy
 from core.fhir.engine import api, messages
@@ -42,6 +43,7 @@ from core.sources.models import Source
 from core.users.models import UserProfile
 
 CHUNK = 500  # the concepts one query of a walk reads
+SEARCH_BATCH = 500  # the concepts one search of a reference's filter step reads, as OCL batches them
 # a FHIR hierarchy filter as a cascade reference: (cascade levels, whether the code itself is selected)
 HIERARCHY = {'is-a': (ALL, True), 'descendent-of': (ALL, False), 'child-of': (1, False)}
 # the OCL fields behind the properties OCL itself declares (core.fhir.properties), for a reference's filter
@@ -164,8 +166,14 @@ def include_concepts(version, include, provider, resolver, limit=None):  # pylin
                                  count=f'{count:,}', system=provider.system(), limit=f'{bound:,}')
         reference = CollectionReference(system=system, version=pinned, reference_type='concepts', created_by=user,
                                         filter=searched)
-        found = reference._apply_filters(queryset, Concept)  # pylint: disable=protected-access
-        return provider.members().filter(versioned_object_id__in=found.values('versioned_object_id'))
+        ids, kept = list(queryset.order_by('id').values_list('id', flat=True)), set()
+        for start in range(0, len(ids), SEARCH_BATCH):  # one search a batch, within the request's time
+            if time.monotonic() > provider.deadline:
+                raise messages.issue('error', 'too-costly', 'too-costly', 'too_slow')
+            batch = Concept.objects.filter(id__in=ids[start:start + SEARCH_BATCH])
+            kept.update(reference._apply_filters(batch, Concept).values_list(  # pylint: disable=protected-access
+                'versioned_object_id', flat=True))
+        return provider.members().filter(versioned_object_id__in=kept)
 
     selections, searched, named = [], [], []
     listed = [item.get('code') for item in include.get('concept') or [] if item.get('code')]
@@ -418,15 +426,20 @@ class StoredValueSet(api.ValueSetProvider):
             Exists(self.resolver.viewable_rows(Source).filter(id=OuterRef('parent_id'))),
             expansion_set__uri=self.collection_version.expansion_uri, is_active=True)
 
-    def expander(self, active_only=False, language=None, designations=False):
-        """Stored $expand's reading of this value set (core.fhir.ops.expand.Expander), with the inputs given."""
+    def expander(self, active_only=False, language=None, designations=False, served=True):
+        """
+        Stored $expand's reading of this value set (core.fhir.ops.expand.Expander), with the inputs given. `served`:
+        only an expansion that can be served (else stored $expand's 422); otherwise its stored members as they are,
+        as membership reads them.
+        """
         from core.fhir.ops.expand import Expander, Inputs, stored_expansion  # pylint: disable=import-outside-toplevel
         version = self.collection_version
         expander = Expander.__new__(Expander)
         expander.inputs, expander.value_set, expander.resolver = Inputs(FhirParameters()), version, self.resolver
         expander.inputs.active_only, expander.inputs.filter = active_only, None
         expander.inputs.language, expander.inputs.designations = language, designations
-        expander.expansion = stored_expansion(version, self.resolver.user)
+        expander.expansion = stored_expansion(version, self.resolver.user) if served else \
+            Expansion.objects.filter(uri=version.expansion_uri).first()
         return expander
 
     def systems_for_code(self, code):
@@ -434,7 +447,9 @@ class StoredValueSet(api.ValueSetProvider):
         each member is reported in)."""
         if not self.collection_version.expansion_uri:
             return []
-        expander = self.expander()
+        expander = self.expander(served=False)
+        if expander.expansion is None:
+            return []
         ids = list(expander.members().filter(code_q('mnemonic', code)).order_by('id').values_list('id', flat=True))
         return list(dict.fromkeys(member['system'] for member in expander.page(ids)))
 

@@ -162,10 +162,11 @@ SCHEMAS = {
         'compose': fields({'inactive': BOOLEAN, 'lockedDate': STRING, 'property': items(STRING),
                            'extension': EXTENSIONS, **{
             role: items(fields({
-                'system': STRING, 'version': STRING, 'valueSet': items(STRING),
+                'system': STRING, 'version': STRING, 'valueSet': items(STRING), 'modifierExtension': EXTENSIONS,
                 'concept': items(fields({'code': CODE, 'display': STRING, 'designation': items(DESIGNATION)},
                                         required=('code',))),
-                'filter': items(fields({'property': CODE, 'op': STRING, 'value': STRING}, required=('property',))),
+                'filter': items(fields({'property': CODE, 'op': STRING, 'value': STRING,
+                                        'modifierExtension': EXTENSIONS}, required=('property',))),
             })) for role in ('include', 'exclude')}})}),
     'ConceptMap': fields({
         **CANONICAL, 'group': items(fields({
@@ -232,13 +233,31 @@ class Checker:
                     self.value(value[name], inner, f'{path}.{name}', depth)
 
 
-def check_resource(resource, where):
-    """A carried resource, checked: a ResourceError names what's wrong (`where` says where it was carried)."""
+def label_of(resource, where):
+    url = resource.get('url')
+    return f"{resource['resourceType']} {url if isinstance(url, str) else ''} carried in {where}".replace('  ', ' ')
+
+
+def check_shape(resource, where):
+    """That a carried value is a resource, and its concepts aren't nested past MAX_DEPTH (checked without recursion,
+    before anything reads it recursively): a ResourceError naming the first place that's wrong."""
     if not isinstance(resource, dict) or not isinstance(resource.get('resourceType'), str):
         raise ResourceError(f'{where} must be a FHIR resource.', expression=re.sub(r'\[\d+\]$', '', where))
-    url = resource.get('url')
-    label = f"{resource['resourceType']} {url if isinstance(url, str) else ''} carried in {where}".replace('  ', ' ')
-    Checker(label).resource(resource, resource['resourceType'])
+    pending = [(resource.get('concept'), f"{resource['resourceType']}.concept", 1)]
+    while pending:
+        concepts, path, depth = pending.pop()
+        if depth > MAX_DEPTH:
+            raise ResourceError(f'The {label_of(resource, where)} is not valid: {path} must be nested at most '
+                                f'{MAX_DEPTH} levels deep.', expression=path)
+        for index, concept in enumerate(concepts if isinstance(concepts, list) else []):
+            if isinstance(concept, dict) and concept.get('concept') is not None:
+                pending.append((concept['concept'], f'{path}[{index}].concept', depth + 1))
+
+
+def check_resource(resource, where):
+    """A carried resource, checked: a ResourceError names what's wrong (`where` says where it was carried)."""
+    check_shape(resource, where)
+    Checker(label_of(resource, where)).resource(resource, resource['resourceType'])
 
 
 # --- limits ---
@@ -358,8 +377,12 @@ class RequestResources:
         for name, value in given:
             where = f'{name}[{index}]' if name == 'tx-resource' else name
             index += name == 'tx-resource'
-            value = r5_shaped(value)
-            check_resource(value, where)
+            check_shape(value, where)
+            try:
+                value = r5_shaped(value)
+                check_resource(value, where)
+            except RecursionError as error:  # nested deeper than anything can read, past the concepts checked above
+                raise ResourceError(f'{where} is nested too deeply to read.', expression=where.split('[')[0]) from error
             shaped.append(value)
             resource = TxResource(value)
             found.append(resource)

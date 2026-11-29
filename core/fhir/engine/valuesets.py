@@ -150,7 +150,10 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
 
     @property
     def closed(self):
-        return all(concept_set.closed for concept_set in self.concept_sets) and \
+        """Whether its members can all be listed: not when a filter's set is open, nor when it takes more of a
+        fragment code system than the codes it lists (the fragment can have others)."""
+        fragment = self.provider is not None and self.provider.content_mode() == 'fragment' and not self.concepts
+        return not fragment and all(concept_set.closed for concept_set in self.concept_sets) and \
             all(item.closed for item in self.imports if item is not None)
 
     def entry_for(self, concept):
@@ -203,14 +206,17 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
                 settled = unknown and any(item is not None and item.matches(system, code, version).result is False
                                           for item in self.imports)
                 return [], [] if settled else unknown, False
-        for imported in self.imports:
-            if imported is None:
-                return [], [], True
-            found = imported.matches(system, code, version)
-            if not found.result:
-                return [], list(found.unknown), found.result is None
-            if members is None:  # an imported member keeps its own include (a stored import's has none)
+        still_open, unknown = False, []
+        for imported in self.imports:  # an intersection: any import that doesn't hold the code settles it
+            found = imported.matches(system, code, version) if imported is not None else None
+            if found is not None and found.result is False:
+                return [], [], False
+            if found is None or found.result is None:
+                still_open, unknown = True, unknown + list(found.unknown if found else [])
+            elif members is None:  # an imported member keeps its own include (a stored import's has none)
                 members = [item if item.source else item._replace(source=self) for item in found.members]
+        if still_open:
+            return [], unknown, True
         return [member for member in members or [] if not self.compose.left_out(member)], [], False
 
     def removes(self, member):
@@ -399,12 +405,15 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
         return self.includes
 
     def membership(self, system, code, version):
-        members, unknown, still_open = [], [], False
+        members, unknown, still_open = {}, {}, False
         for source in self.includes_for(system, version):
             found, kept_open, imported_open = source.holds(system, code, version)
-            members += found
-            unknown += kept_open
+            # the same member (or unknown) reached by several routes counts once
+            members.update(((item.system, item.version, item.code, id(item.provider), id(item.source)), item)
+                           for item in found)
+            unknown.update((id(item), item) for item in kept_open)
             still_open = still_open or imported_open
+        members, unknown = list(members.values()), list(unknown.values())
         if not members:
             return Membership(None if unknown or still_open else False, [], False, unknown)
         states = [(member, self.removed(member)) for member in members]
@@ -431,7 +440,7 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
         kept = {}
         for member in members:
             key = (member.system, member.code)
-            algorithm = member.provider.version_algorithm() if member.provider is not None else None
+            algorithm = self.context.version_algorithm(member.system)
             if key not in kept or versions.compare(member.version or '', kept[key].version or '', algorithm) > 0:
                 kept[key] = member
         return list(kept.values())
@@ -449,8 +458,7 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
         def newer(left, right):  # by the code system's own version algorithm
             if not (left.system and left.version and right.version):
                 return 0
-            algorithm = left.provider.version_algorithm() if left.provider is not None else None
-            return -versions.compare(left.version, right.version, algorithm)
+            return -versions.compare(left.version, right.version, self.context.version_algorithm(left.system))
         return sorted(self.includes, key=cmp_to_key(lambda left, right: (
             systems.index(left.system) - systems.index(right.system)) or newer(left, right)))
 

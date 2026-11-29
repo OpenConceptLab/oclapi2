@@ -216,6 +216,21 @@ class RequestResourcesTest(unittest.TestCase):
             self.resources(('tx-resource', value_set(compose={'extension': 'x', 'include': [{'system': SIMPLE}]})))
         self.assertEqual(raised.exception.expression, 'ValueSet.compose.extension')
 
+    def test_nesting_far_past_the_limit_is_named(self):
+        """Deeper than Python's own recursion would read: named at the first list too deep, before any copy."""
+        concept = {'code': 'leaf'}
+        for depth in range(3000):
+            concept = {'code': f'c{depth}', 'concept': [concept]}
+        with self.assertRaises(ResourceError) as raised:
+            self.resources(('tx-resource', code_system(concepts=[concept])))
+        self.assertEqual(raised.exception.expression, 'CodeSystem.concept' + '[0].concept' * 99)
+
+    def test_a_modifier_extension_that_is_not_an_extension(self):
+        with self.assertRaises(ResourceError) as raised:
+            self.resources(('tx-resource', value_set(compose={'include': [{'system': SIMPLE, 'filter': [
+                {'property': 'concept', 'op': 'is-a', 'value': 'a', 'modifierExtension': ['x']}]}]})))
+        self.assertEqual(raised.exception.expression, 'ValueSet.compose.include[0].filter[0].modifierExtension[0]')
+
     def test_over_the_limits(self):
         with self.assertRaises(TooManyResources):
             RequestResources.from_parameters(FhirParameters([('tx-resource', code_system())] * 3), 2, 10000)
