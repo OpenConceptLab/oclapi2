@@ -2104,6 +2104,19 @@ class SourceTest(OCLTestCase):
 
         self.assertEqual(sorted(concept.display_name for concept in added_concepts), ['child', 'parent', 'top'])
 
+    def test_clone_with_cascade_clones_a_concept_once_when_a_release_holds_two_rows_of_it(self):
+        _, release, rows = release_with_a_link_to_an_older_row()
+        ConceptFactory(
+            parent=rows['top'].parent, mnemonic='top', version='v2.dup', versioned_object=rows['top'].versioned_object,
+            is_latest_version=False, sources=[release])
+        target = OrganizationSourceFactory(mnemonic='target')
+
+        added_concepts, _ = target.clone_with_cascade(
+            concept_to_clone=rows['parent'], user=target.created_by, repo_version=release, cascade_mappings=False,
+            reverse=True)
+
+        self.assertEqual(sorted(concept.display_name for concept in added_concepts), ['parent', 'top'])
+
     def test_clone_with_cascade_refuses_over_resource_budget(self):
         parent = self._source_with_wide_concept()
         source2 = OrganizationSourceFactory(mnemonic='source2')

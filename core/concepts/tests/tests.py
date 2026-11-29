@@ -3132,13 +3132,7 @@ class ConceptTest(OCLTestCase):
         expansion) and in a version."""
         _, _, rows = release_with_a_link_to_an_older_row()
         for version in (HEAD, 'v1'):
-            collection = OrganizationCollectionFactory(version=version)
-            expansion = ExpansionFactory(collection_version=collection)
-            collection.expansion_uri = expansion.uri
-            collection.save()
-            expansion.concepts.add(*rows.values())
-
-            self.assert_cascade_reaches_every_row(collection, rows)
+            self.assert_cascade_reaches_every_row(self.collection_holding(rows.values(), version), rows)
 
     def test_cascade_in_a_collection_holding_head_rows_reads_their_latest_versions_links(self):
         """
@@ -3151,13 +3145,60 @@ class ConceptTest(OCLTestCase):
         heads['parent'].get_latest_version().parent_concepts.add(heads['top'].get_latest_version())
         heads['child'].get_latest_version().parent_concepts.add(heads['parent'].get_latest_version())
         for version in (HEAD, 'v1'):
-            collection = OrganizationCollectionFactory(version=version)
-            expansion = ExpansionFactory(collection_version=collection)
-            collection.expansion_uri = expansion.uri
-            collection.save()
-            expansion.concepts.add(*heads.values())
+            self.assert_cascade_reaches_every_row(self.collection_holding(heads.values(), version), heads)
 
-            self.assert_cascade_reaches_every_row(collection, heads)
+    @staticmethod
+    def collection_holding(rows, version=HEAD):
+        collection = OrganizationCollectionFactory(version=version)
+        expansion = ExpansionFactory(collection_version=collection)
+        collection.expansion_uri = expansion.uri
+        collection.save()
+        expansion.concepts.add(*rows)
+        return collection
+
+    def test_cascade_in_a_collection_reads_its_default_expansion_only(self):
+        _, _, rows = release_with_a_link_to_an_older_row()
+        collection = self.collection_holding([rows['top'], rows['parent']])
+        ExpansionFactory(collection_version=collection).concepts.add(rows['child'])  # another expansion
+
+        result = rows['parent'].cascade(repo_version=collection)
+
+        self.assertEqual(list(result['concepts'].values_list('id', flat=True)), [rows['parent'].id])
+
+    def test_cascade_in_a_collection_leaves_out_a_deleted_member(self):
+        source = OrganizationSourceFactory()
+        parent, child = ConceptFactory(parent=source), ConceptFactory(parent=source)
+        child.get_latest_version().parent_concepts.add(parent.get_latest_version())
+        collection = self.collection_holding([parent, child])
+
+        self.assertEqual(parent.cascade(repo_version=collection)['concepts'].count(), 2)
+
+        Concept.objects.filter(id=child.id).update(is_active=False)  # dropped from HEAD by an import
+
+        self.assertEqual(list(parent.cascade(repo_version=collection)['concepts']), [parent])
+
+    def test_cascade_in_a_collection_reads_a_head_member_s_newest_active_latest_version(self):
+        """A HEAD member has its newest active latest version's links, as get_hierarchy_ids reads it, not those of an
+        older row still flagged latest (as some imported concepts have)."""
+        source = OrganizationSourceFactory()
+        old_parent, new_parent, child = (ConceptFactory(parent=source) for _ in range(3))
+        older_latest = child.get_latest_version()
+        newer_latest = ConceptFactory(
+            parent=source, mnemonic=child.mnemonic, version='newer', versioned_object=child, is_latest_version=True)
+        Concept.objects.filter(id=older_latest.id).update(created_at=newer_latest.created_at - timedelta(days=1))
+        older_latest.parent_concepts.add(old_parent)
+        newer_latest.parent_concepts.add(new_parent)
+        collection = self.collection_holding([old_parent, new_parent, child])
+
+        parents = child.cascade(repo_version=collection, reverse=True)['concepts']
+        self.assertEqual(sorted(parents.values_list('id', flat=True)), sorted([child.id, new_parent.id]))
+        for parent, expected in ((new_parent, 2), (old_parent, 1)):
+            self.assertEqual(parent.cascade(repo_version=collection)['concepts'].count(), expected)
+
+        Concept.objects.filter(id=newer_latest.id).update(is_active=False)  # then the older one is the newest active
+
+        self.assertEqual(list(new_parent.cascade(repo_version=collection)['concepts']), [new_parent])
+        self.assertEqual(old_parent.cascade(repo_version=collection)['concepts'].count(), 2)
 
     def assert_cascade_reaches_every_row(self, repo_version, rows):
         every_row = {row.id for row in rows.values()}

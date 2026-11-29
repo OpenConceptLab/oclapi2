@@ -1301,7 +1301,9 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 max_results=None if resource_budget is None else resource_budget + 1,
                 max_results_strict=resource_budget is not None,
             )
-            concepts = result['concepts']
+            # one row of each concept: a version can hold two rows of one, and each is cloned from its HEAD
+            concepts = Concept.objects.filter(id__in=result['concepts'].order_by(
+                'versioned_object_id', 'id').distinct('versioned_object_id').values('id'))
             mappings = result['mappings']
         if resource_budget is not None:
             concepts_count = concepts.count()
