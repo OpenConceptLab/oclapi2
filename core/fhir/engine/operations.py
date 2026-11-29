@@ -117,14 +117,14 @@ def global_supplement(resource):
 def takes_codeable_concept(parameters, resource_type):
     """
     Whether the engine answers a CodeableConcept of several codings on stored content, which the stored path refuses:
-    when a stored value set checker (ValueSet) or stored code-system provider (CodeSystem) is installed, so that the
-    several-coding rules stay the engine's (core.fhir.engine.validate.ValueSetChecker.check_codeable_concept).
+    when the stored value set provider (ValueSet) or stored code-system provider (CodeSystem) is installed, so that
+    the several-coding rules stay the engine's (core.fhir.engine.validate).
     """
     concept = parameters.get('codeableConcept')
     codings = concept.get('coding') if isinstance(concept, dict) else None
     if not isinstance(codings, list) or len(codings) < 2:
         return False
-    hook = StoredContent.value_set_checker if resource_type == 'ValueSet' else StoredContent.code_system_provider
+    hook = StoredContent.value_set_provider if resource_type == 'ValueSet' else StoredContent.code_system_provider
     return hook is not None
 
 

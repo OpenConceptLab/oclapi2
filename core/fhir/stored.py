@@ -1,8 +1,9 @@
 """
 A code system version OCL stores, as the request-scoped engine reads one (core.fhir.engine.api.CodeSystemProvider), so
 an engine operation can use stored content: a tx-resource ValueSet that includes CIEL, or a CodeableConcept of several
-codings validated against a stored code system. install() puts it in the engine (StoredContent.code_system_provider and
-StoredContent.code_system_versions).
+codings validated against a stored code system; and a value set OCL stores, as a carried value set imports it
+(StoredValueSet). install() puts them in the engine (StoredContent.code_system_provider, code_system_versions and
+value_set_provider).
 
 It answers what the stored operations (core.fhir.ops) answer for the same content:
 - The code system: its canonical (else its repository's, else the url it was named by), version, name, title, status
@@ -35,14 +36,13 @@ from core.common.fhir_helpers import bcp47
 from core.concepts.models import Concept, HierarchicalConcepts
 from core.fhir import hierarchy
 from core.fhir.constants import SUBSUMPTION_TOO_COSTLY
-from core.fhir.engine import api
+from core.fhir.engine import api, messages
 from core.fhir.engine.api import FilterError
 from core.fhir.engine.codesystem import RegexError, compile_regex
 from core.fhir.engine.context import StoredContent
 from core.fhir.engine.designations import DesignationUse
 from core.fhir.engine.outcome import Issue
-from core.fhir.engine.resources import TxResource
-from core.fhir.engine.validate import ValueSetChecker, is_absolute_url, language, list_displays_from_code_system
+from core.fhir.engine.resources import is_absolute_url
 from core.fhir.ops.concepts import code_q, display_of, fhir_code, locate_concept, stored_codes, system_of
 from core.fhir.parameters import Coding, FhirParameters
 from core.fhir.properties import (
@@ -183,8 +183,7 @@ class StoredCodeSystemProvider(api.CodeSystemProvider):  # pylint: disable=too-m
         """
         for concept in concepts:
             if time.monotonic() > self.deadline:
-                raise Issue('error', 'too-costly', None, None,
-                            'The operation took too long to process and was stopped.', 'too-costly').outcome(422)
+                raise messages.issue('error', 'too-costly', 'too-costly', 'too_slow')
             yield concept
 
     def once(self, concepts):
@@ -346,7 +345,7 @@ class StoredCodeSystemProvider(api.CodeSystemProvider):  # pylint: disable=too-m
         if ancestor.versioned_object_id in found:
             return True
         if cut:
-            raise Issue('error', 'too-costly', None, None, SUBSUMPTION_TOO_COSTLY, 'too-costly').outcome(422)
+            raise Issue('error', 'too-costly', 'too-costly', SUBSUMPTION_TOO_COSTLY)
         return False
 
     def iterate_all(self):
@@ -447,36 +446,32 @@ def value_set_status(version):
     return 'retired' if version.retired else 'active' if version.released else 'draft'
 
 
-class StoredValueSetChecker(ValueSetChecker):
+class StoredValueSet(api.ValueSetProvider):
     """
-    A value set OCL stores (a collection version) as the engine checks one: membership is its default stored
-    expansion, one code at a time, as ValueSet $validate-code reads it (core.fhir.ops.validate_code.member), and what
-    the engine's checker says of a member comes from the stored code system provider. Everything else, a CodeableConcept
-    of several codings among it, is the engine's checker's. A collection with no stored expansion has no members.
+    A value set OCL stores (a collection version) as the engine reads one (core.fhir.engine.api.ValueSetProvider): its
+    default stored expansion, one code at a time as ValueSet $validate-code reads it
+    (core.fhir.ops.validate_code.member), each member through the stored code system provider of the release it's
+    reported in; or walked, as stored $expand lists it. A collection with no stored expansion has no members. Nothing
+    is computed or saved.
     """
 
-    def __init__(self, stored, context, params):
-        version = stored.repository_version
-        self.collection_version, self.resolver = version, context.stored.resolver
-        super().__init__(context, TxResource({
-            'resourceType': 'ValueSet', 'url': system_of(version, stored.url) or version.uri,
-            'version': version.version, 'status': value_set_status(version)}), params)
+    def __init__(self, stored, context):
+        self.stored, self.context = stored, context
+        self.collection_version, self.resolver = stored.repository_version, context.stored.resolver
 
-    def prepare(self, chain=()):
-        """Nothing: a stored value set imports nothing the engine has to prepare."""
+    def url(self):
+        version = self.collection_version
+        return system_of(version, self.stored.url) or version.uri
 
-    def systems_for_code(self, code, scratch):
-        """The code systems of the members with this code (to infer a coding's system)."""
-        from core.fhir.ops.expand import code_system  # pylint: disable=import-outside-toplevel
-        systems = []
-        for canonical_url, uri in self.members().filter(code_q('mnemonic', code)).values_list(
-                'parent__canonical_url', 'parent__uri').distinct():
-            system = code_system(canonical_url, uri)[0]
-            if system not in systems:
-                systems.append(system)
-        return systems
+    def version(self):
+        return self.collection_version.version or None
 
-    def members(self):
+    def status(self):
+        version = self.collection_version
+        return {'status': value_set_status(version), 'standards_status': None,
+                'experimental': bool(version.experimental)}
+
+    def stored_members(self):
         """Its stored expansion's concepts of code systems the caller is shown, not deleted."""
         if not self.collection_version.expansion_uri:
             return Concept.objects.none()
@@ -484,35 +479,52 @@ class StoredValueSetChecker(ValueSetChecker):
             Exists(self.resolver.viewable_rows(Source).filter(id=OuterRef('parent_id'))),
             expansion_set__uri=self.collection_version.expansion_uri, is_active=True)
 
-    def check(  # pylint: disable=too-many-arguments,too-many-locals
-            self, path, system, version, code, displays, unknown_systems, ver, inactive, normal_form, vstatus, cause,
-            op, vcc, content_mode, implied_system, msgs, def_lang, display=None):
-        """Whether the code is a member: a coding without a system is the engine's to infer first."""
-        if not system:
-            result = super().check(path, system, version, code, displays, unknown_systems, ver, inactive,
-                                   normal_form, vstatus, cause, op, vcc, content_mode, implied_system, msgs, def_lang,
-                                   display)
-            if not implied_system.value:
-                return result
-            system = implied_system.value
-        return self.check_in_expansion(path, system, version, code, displays, unknown_systems, ver, inactive, vstatus,
-                                       op, content_mode, msgs, def_lang)
+    def systems_for_code(self, code):
+        """The code systems of its members with this code."""
+        from core.fhir.ops.expand import code_system  # pylint: disable=import-outside-toplevel
+        systems = []
+        for canonical_url, uri in self.stored_members().filter(code_q('mnemonic', code)).values_list(
+                'parent__canonical_url', 'parent__uri').distinct():
+            system = code_system(canonical_url, uri)[0]
+            if system not in systems:
+                systems.append(system)
+        return systems
 
-    def check_in_expansion(  # pylint: disable=too-many-arguments,too-many-locals
-            self, path, system, version, code, displays, unknown_systems, ver, inactive, vstatus, op, content_mode,
-            msgs, def_lang):
+    def members(self, system, code, version=None):
+        """The member with this code in this code system, through the provider of the release it's reported in."""
         from core.fhir.ops.validate_code import member  # pylint: disable=import-outside-toplevel
         found = member(self.collection_version, Coding(system, code, version, None, None), self.resolver)
         if not found:
-            return False
+            return []
         concept, release = found
         provider = StoredCodeSystemProvider(release_of(concept, release), self.resolver, system)
-        concept = provider.own(concept)
-        def_lang.value = language(provider.default_language())
-        ver.value, content_mode.value = release, provider.content_mode()
-        self.note_inactive(inactive, vstatus, provider, concept, path, code)
-        list_displays_from_code_system(displays, provider, concept)
-        return True
+        return [(provider, provider.own(concept))]
+
+    def expansion(self, params, limit):
+        """
+        Its stored expansion as an R5-shaped ValueSet: its members as stored $expand lists them (core.fhir.ops.expand:
+        the caller's, in their order, each with its system, version, code, display and inactive), with the activeOnly,
+        display language and includeDesignations the engine passes, as stored $expand applies them (the engine
+        filters an import's codes by text itself), at most `limit`, too costly past it. One with no stored expansion
+        is the stored $expand's 422.
+        """
+        from core.fhir.ops.expand import Expander, Inputs, stored_expansion  # pylint: disable=import-outside-toplevel
+        version = self.collection_version
+        expander = Expander.__new__(Expander)
+        expander.inputs, expander.value_set, expander.resolver = Inputs(FhirParameters()), version, self.resolver
+        expander.inputs.active_only, expander.inputs.filter = bool(params.active_only), None
+        languages = params.working_languages()
+        expander.inputs.language = next((str(language.code) for language in getattr(languages, 'languages', [])
+                                         if language.code and language.code != '*'), None)
+        expander.inputs.designations = bool(params.include_designations)
+        expander.expansion = stored_expansion(version, self.resolver.user)
+        ids = list(expander.matching().order_by('id').values_list('id', flat=True)[:limit + 1])
+        if len(ids) > limit:
+            raise messages.issue('error', 'too-costly', 'too-costly', 'VALUESET_TOO_COSTLY', value_set=version.uri,
+                                 limit=f'{limit:,}')
+        contains = [expansion_entry(member) for member in expander.page(ids)]
+        return {'resourceType': 'ValueSet', 'url': self.url(), 'version': version.version,
+                'status': value_set_status(version), 'expansion': {'contains': contains}}
 
 
 def expansion_entry(member):
@@ -521,33 +533,6 @@ def expansion_entry(member):
     designations = [{key: value for key, value in item.items() if value is not None}
                     for item in member.get('designations') or []]
     return {**entry, **({'designation': designations} if designations else {})}
-
-
-def stored_value_set_expansion(stored, context, params, limit):  # pylint: disable=unused-argument
-    """
-    The stored expansion of a value set an engine value set imports, as an R5-shaped ValueSet: its members as stored
-    $expand lists them (core.fhir.ops.expand: the caller's, in their order, each with its system, version, code,
-    display and inactive), with the activeOnly, filter, display language and includeDesignations the engine passes,
-    as stored $expand applies them (the engine filters an import's codes itself), at most `limit`,
-    too costly past it. One with no stored expansion is the stored $expand's 422; nothing is computed or saved.
-    """
-    from core.fhir.ops.expand import Expander, Inputs, stored_expansion  # pylint: disable=import-outside-toplevel
-    version, resolver = stored.repository_version, context.stored.resolver
-    expander = Expander.__new__(Expander)
-    expander.inputs, expander.value_set, expander.resolver = Inputs(FhirParameters()), version, resolver
-    expander.inputs.active_only, expander.inputs.filter = bool(params.active_only), params.filter or None
-    languages = params.working_languages()
-    expander.inputs.language = next((str(language.code) for language in getattr(languages, 'languages', [])
-                                     if language.code and language.code != '*'), None)
-    expander.inputs.designations = bool(params.include_designations)
-    expander.expansion = stored_expansion(version, resolver.user)
-    ids = list(expander.matching().order_by('id').values_list('id', flat=True)[:limit + 1])
-    if len(ids) > limit:
-        raise Issue('error', 'too-costly', None, None, f'The value set {version.uri} has more than {limit:,} codes, '
-                    'too many to include', 'too-costly').outcome(422)
-    contains = [expansion_entry(member) for member in expander.page(ids)]
-    return {'resourceType': 'ValueSet', 'url': system_of(version, stored.url) or version.uri,
-            'version': version.version, 'status': value_set_status(version), 'expansion': {'contains': contains}}
 
 
 def stored_code_system_provider(version, resolver, url):
@@ -565,8 +550,7 @@ def install():
     """The engine reads stored code systems and value sets through this module."""
     StoredContent.code_system_provider = stored_code_system_provider
     StoredContent.code_system_versions = code_system_versions
-    StoredContent.value_set_checker = StoredValueSetChecker
-    StoredContent.value_set_expansion = stored_value_set_expansion
+    StoredContent.value_set_provider = StoredValueSet
 
 
 install()

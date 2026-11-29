@@ -15,12 +15,13 @@ from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
 from core.fhir.engine import api
 from core.fhir.engine.api import FilterError
-from core.fhir.engine.context import StoredContent
+from core.fhir.engine.context import StoredContent, StoredRepository, TxContext
+from core.fhir.engine.params import TxParameters
+from core.fhir.engine.resources import RequestResources
+from core.fhir.parameters import FhirParameters
 from core.fhir.engine.outcome import Issue
 from core.fhir.resolve import FhirResolver
-from core.fhir.stored import (
-    StoredCodeSystemProvider, StoredValueSetChecker, release_of, stored_code_system_provider,
-    stored_value_set_expansion)
+from core.fhir.stored import StoredCodeSystemProvider, StoredValueSet, release_of, stored_code_system_provider
 from core.fhir.tests_ops_hierarchy import HierarchyCorpusMixin, OTHER, PROPERTIES, SIMPLE
 from core.collections.tests.factories import ExpansionFactory
 from core.fhir.tests_search import collection, source
@@ -40,12 +41,11 @@ class StoredProviderTest(HierarchyCorpusMixin, OCLTestCase):
 
     def test_it_is_installed(self):
         self.assertIs(StoredContent.code_system_provider, stored_code_system_provider)
-        self.assertIs(StoredContent.value_set_checker, StoredValueSetChecker)
-        self.assertIs(StoredContent.value_set_expansion, stored_value_set_expansion)
+        self.assertIs(StoredContent.value_set_provider, StoredValueSet)
         stored = StoredContent(FhirResolver({}, None))
         self.assertEqual(stored.code_system(SIMPLE, 'v1').version(), 'v1')
-        self.assertEqual(stored.code_system_versions(SIMPLE), ['v2', 'v1'])
-        self.assertEqual(stored.code_system_versions('http://example.org/none'), [])
+        self.assertEqual(stored.versions_of(SIMPLE), ['v2', 'v1'])
+        self.assertEqual(stored.versions_of('http://example.org/none'), [])
 
     def test_the_code_system(self):
         provider = self.provider()
@@ -203,11 +203,11 @@ class StoredProviderTest(HierarchyCorpusMixin, OCLTestCase):
         source(self.moh, 'copy', 'v9', released=True, canonical_url=SIMPLE)
         self.assertTrue(copy.is_head)
         stored = StoredContent(FhirResolver({}, None))
-        self.assertEqual(stored.code_system_versions(SIMPLE), ['v2', 'v1', 'v9'])
-        self.assertEqual(stored.code_system_versions(f'{SIMPLE}?client=demo'),  # as the resolver serves it
-                         stored.code_system_versions(SIMPLE))
+        self.assertEqual(stored.versions_of(SIMPLE), ['v2', 'v1', 'v9'])
+        self.assertEqual(stored.versions_of(f'{SIMPLE}?client=demo'),  # as the resolver serves it
+                         stored.versions_of(SIMPLE))
         # the repository's canonical, not its release's historical one
-        self.assertEqual(stored.code_system_versions('http://example.org/now'), ['v1'])
+        self.assertEqual(stored.versions_of('http://example.org/now'), ['v1'])
 
         provider = self.provider()
         self.v1.properties = PROPERTIES + [{'code': 'lifecycle', 'type': 'code',
@@ -475,16 +475,21 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
             'name': 'codeableConcept', 'valueCodeableConcept': {'coding': [{'system': SIMPLE, 'code': 'code2a'}]}}])
         self.assertNotIn('codeableConcept', [item['name'] for item in single.data['parameter']])
 
-    def test_the_checker(self):
-        from core.fhir.engine.context import StoredRepository  # pylint: disable=import-outside-toplevel
-        from core.fhir.engine.operations import context_for  # pylint: disable=import-outside-toplevel
-        from core.fhir.parameters import FhirParameters  # pylint: disable=import-outside-toplevel
-        context = context_for(FhirParameters(), FhirResolver({}, None))
-        checker = StoredValueSetChecker(StoredRepository(self.two_v1, STORED_VS), context, context.params)
-        self.assertEqual(checker.vs, {'resourceType': 'ValueSet', 'url': STORED_VS, 'version': 'v1',
-                                      'status': 'active'})
-        self.assertEqual(checker.systems_for_code('code2', None), [SIMPLE])
-        self.assertEqual(checker.systems_for_code('code1', None), [])
+    @staticmethod
+    def context():
+        return TxContext(RequestResources(), TxParameters(FhirParameters()), StoredContent(FhirResolver({}, None)),
+                         600000, 1000, 10000)
+
+    def test_the_stored_value_set(self):
+        stored = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
+        self.assertEqual((stored.url(), stored.version(), stored.status()),
+                         (STORED_VS, 'v1', {'status': 'active', 'standards_status': None, 'experimental': False}))
+        self.assertEqual(stored.systems_for_code('code2'), [SIMPLE])
+        self.assertEqual(stored.systems_for_code('code1'), [])
+        (provider, concept), = stored.members(SIMPLE, 'code2a')
+        self.assertEqual((provider.code(concept), provider.version(), provider.display(concept)),
+                         ('code2a', 'v2', 'Display code2a'))
+        self.assertEqual(stored.members(SIMPLE, 'code1'), [])
 
     def test_its_stored_expansion_in_an_engine_expansion(self):
         response = self.post('$expand', [{'name': 'url', 'valueUri': IMPORTING},
@@ -529,13 +534,10 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertIn('Affichage 2a', [item['value'] for item in code2a.get('designation', [])])
 
     def test_a_stored_expansion_past_the_limit_is_too_costly(self):
-        from core.fhir.engine.context import StoredRepository  # pylint: disable=import-outside-toplevel
-        from core.fhir.engine.operations import context_for  # pylint: disable=import-outside-toplevel
-        from core.fhir.parameters import FhirParameters  # pylint: disable=import-outside-toplevel
-        context = context_for(FhirParameters(), FhirResolver({}, None))
-        stored = StoredRepository(self.two_v1, STORED_VS)
-        expansion = stored_value_set_expansion(stored, context, context.params, 3)['expansion']
+        context = self.context()
+        stored = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), context)
+        expansion = stored.expansion(context.params, 3)['expansion']
         self.assertEqual(len(expansion['contains']), 3)
         with self.assertRaises(Issue) as raised:
-            stored_value_set_expansion(stored, context, context.params, 2)
+            stored.expansion(context.params, 2)
         self.assertEqual((raised.exception.tx_issue_type, raised.exception.status), ('too-costly', 422))
