@@ -590,7 +590,8 @@ FLOWER_PORT = os.environ.get('FLOWER_PORT', 5555)
 FHIR_SUBDOMAIN = os.environ.get('FHIR_SUBDOMAIN', None)
 # FHIR's limits: a search page's entries, at most and by default; the database time a search or operation may take,
 # past which it's too costly; what a CodeSystem, ValueSet or ConceptMap read lists (concepts, references, mappings);
-# an $expand page's members, at most and by default; the matches a $translate lists
+# an $expand page's members, at most and by default; the matches a $translate lists; the parents and the children a
+# $lookup lists; the concepts a $subsumes walks up the hierarchy from a code, past which it's too costly
 FHIR_SEARCH_MAX_COUNT = int(os.environ.get('FHIR_SEARCH_MAX_COUNT', 100))
 FHIR_SEARCH_TIMEOUT_MS = int(os.environ.get('FHIR_SEARCH_TIMEOUT_MS', 5000))
 FHIR_CODE_SYSTEM_CONCEPT_LIMIT = int(os.environ.get('FHIR_CODE_SYSTEM_CONCEPT_LIMIT', 1000))
@@ -598,6 +599,8 @@ FHIR_VALUE_SET_REFERENCE_LIMIT = int(os.environ.get('FHIR_VALUE_SET_REFERENCE_LI
 FHIR_CONCEPT_MAP_MAPPING_LIMIT = int(os.environ.get('FHIR_CONCEPT_MAP_MAPPING_LIMIT', 1000))
 FHIR_EXPAND_MAX_COUNT = int(os.environ.get('FHIR_EXPAND_MAX_COUNT', 1000))
 FHIR_TRANSLATE_MATCH_LIMIT = int(os.environ.get('FHIR_TRANSLATE_MATCH_LIMIT', 1000))
+FHIR_LOOKUP_RELATED_LIMIT = int(os.environ.get('FHIR_LOOKUP_RELATED_LIMIT', 1000))
+FHIR_SUBSUMES_HIERARCHY_LIMIT = int(os.environ.get('FHIR_SUBSUMES_HIERARCHY_LIMIT', 1000))
 # A request taking this long or longer writes a `slow_request` line to the API log (SlowRequestLogMiddleware); 0 turns
 # it off
 SLOW_REQUEST_LOG_MS = int(os.environ.get('SLOW_REQUEST_LOG_MS', 2000))

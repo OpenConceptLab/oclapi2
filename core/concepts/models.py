@@ -1066,29 +1066,28 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
 
         return self.latest_source_version or self.get_source_version_before_creation() or self.parent
 
-    def __get_properties_from_extras_and_definitions(self, definitions, summary=False, return_all=True):
+    def get_property_value(self, code, missing=None):
+        """
+        The concept's value of a property its source defines: its extra of that code (a dict's 'value'), else for a
+        concept class or datatype property its own concept class or datatype; `missing` when it has neither.
+        """
         extras = self.extras or {}
+        if has(extras, code):
+            extra = get(extras, code)
+            return extra['value'] if isinstance(extra, dict) and 'value' in extra else extra
+        if code.lower() in {"concept_class", "class", "conceptclass", "datatype"}:
+            return self.datatype if code.lower() == "datatype" else self.concept_class
+        return missing
+
+    def __get_properties_from_extras_and_definitions(self, definitions, summary=False, return_all=True):
         result = []
         summary_codes = summary or []
         NOT_EXISTING_VALUE = '____FAlse____'
 
-        def resolve_extra(prop):
-            code = prop["code"]
-            return get(extras, code) if has(extras, code) else NOT_EXISTING_VALUE
-
-        def resolve_value(prop, extra):
-            code = prop["code"]
-            if extra == NOT_EXISTING_VALUE and code.lower() in {"concept_class", "class", "conceptclass", "datatype"}:
-                return self.datatype if code.lower() == "datatype" else self.concept_class
-            if isinstance(extra, dict) and 'value' in extra:
-                return extra['value']
-            return extra
-
         def build_property(prop):
             if not prop:
                 return False
-            extra = resolve_extra(prop)
-            value = resolve_value(prop, extra)
+            value = self.get_property_value(prop["code"], NOT_EXISTING_VALUE)
             if value == NOT_EXISTING_VALUE:
                 return False
             value_key = f"value{(prop.get('type') or '').title()}"

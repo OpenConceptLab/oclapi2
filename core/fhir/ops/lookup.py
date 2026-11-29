@@ -7,19 +7,37 @@ version the request names. core.fhir.adapters.r4 writes the answer as R4 Paramet
   at an owner base, private ones to those who may view them. CodeSystem/{id}/$lookup names it as a read does. One the
   caller isn't shown answers exactly as one that doesn't exist.
 - The code: that version's concept, retired ones too, which are flagged inactive (core.fhir.ops.concepts).
-- The answer: name, version (the one resolved), display, code, system, abstract (OCL has no abstract concepts), each
-  of the concept's names as a designation, and the inactive property. `displayLanguage` picks the display among the
-  concept's names in that language; a concept without names is displayed by its code.
+- The answer: name, version (the one resolved), display, code (as asked), system, and what `property` asks for. With
+  none asked for, as ever: abstract (OCL has no abstract concepts), each of the concept's names as a designation (its
+  language, and its OCL name type as use), and the inactive property. With `property`, those named among abstract,
+  definition, designation and the properties its code system declares (core.fhir.properties: its own, conceptclass,
+  datatype, inactive and status), and parent and child, the hierarchy as a version's views read it
+  (core.fhir.hierarchy), each with its display; `*` asks for all of them, and lang.X for the designations in
+  language X. A name it doesn't know is ignored, as the IG's tests have it. `definition` is the concept's
+  definition, in the display language, else its code system's, else the default locale, else any.
+  `displayLanguage` picks the display among the concept's names in that language; a concept without names is
+  displayed by its code.
 - Errors, as FHIRsmith answers them: no code, or no system at the type level, is a 400; a code system that doesn't
   resolve is a 422 not-found, a code it doesn't hold a 404 (tx-issue-type invalid-code).
-- Cost: a fixed number of queries whatever the size of the code system: resolution, the concept, its names.
+- Cost: a fixed number of queries whatever the size of the code system: resolution, the concept, its names, and as
+  asked for, its descriptions, and its parents and children (a probe and two queries each; more than
+  FHIR_LOOKUP_RELATED_LIMIT of either is too costly, a 422), the properties within FHIR_SEARCH_TIMEOUT_MS.
 """
 from rest_framework import status
 
+from core.common.fhir_helpers import language_key
+
 from core.fhir import outcomes
+from core.fhir.constants import LOOKUP_TOO_COSTLY
+from core.fhir.hierarchy import related
 from core.fhir.ops.concepts import (
     coded_input, find_concept, display_of, designations, fhir_code, instance_version, mismatch, system_of)
+from core.fhir.properties import definition_of, property_values
 from core.fhir.resolve import UnresolvedError
+from core.fhir.search import within_search_timeout
+
+ALL_PROPERTIES = '*'
+LANGUAGE_PREFIX = 'lang.'  # lang.X asks for the designations in language X
 
 
 def code_system_version(coding, resolver, instance_id=None):
@@ -27,6 +45,15 @@ def code_system_version(coding, resolver, instance_id=None):
     if instance_id:
         return instance_version('CodeSystem', instance_id, coding.version, resolver)
     return resolver.resolve('CodeSystem', coding.system, coding.version)
+
+
+def designations_asked(concept, wanted):
+    """Its designations: all of them with designation or * (or no property asked for), else those in the languages
+    lang.X asks for (either spelling, any case)."""
+    if wanted is None or {'designation', ALL_PROPERTIES} & wanted:
+        return designations(concept)
+    languages = {language_key(name[len(LANGUAGE_PREFIX):]) for name in wanted if name.startswith(LANGUAGE_PREFIX)}
+    return [item for item in designations(concept) if language_key(item['language']) in languages]
 
 
 def lookup(parameters, resolver, instance_id=None):
@@ -49,9 +76,24 @@ def lookup(parameters, resolver, instance_id=None):
     if not concept:
         raise outcomes.NotFoundError(
             f"Unable to find code '{code}' in {system} version {version.version}", tx_issue_type='invalid-code')
+    wanted = set(parameters.texts('property')) or None
+    language = parameters.text('displayLanguage')
+
+    def asked(name):
+        return wanted is None or bool({name, ALL_PROPERTIES} & wanted)
+
+    if wanted is None:
+        properties = [{'code': 'inactive', 'valueBoolean': bool(concept.retired)}]
+    else:  # within the database time an operation may take, as the hierarchy is read
+        properties = within_search_timeout(lambda: property_values(
+            concept, version, None if ALL_PROPERTIES in wanted else wanted, related), LOOKUP_TOO_COSTLY)
     return {
         'name': version.name, 'version': version.version,
-        'display': display_of(concept, parameters.text('displayLanguage')) or fhir_code(concept.mnemonic),
-        'code': fhir_code(concept.mnemonic), 'system': system, 'abstract': False, 'inactive': bool(concept.retired),
-        'designations': designations(concept),
+        'display': display_of(concept, language) or fhir_code(concept.mnemonic),
+        'code': fhir_code(concept.mnemonic), 'system': system,
+        'abstract': False if asked('abstract') else None,
+        'definition': definition_of(concept, language, version.default_locale) if wanted and asked(
+            'definition') else None,
+        'designations': designations_asked(concept, wanted),
+        'properties': properties,
     }

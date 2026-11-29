@@ -16,6 +16,8 @@ from core.common.serializers import ReadSerializerMixin, StatusField, Identifier
 from core.concepts.models import Concept, ConceptName
 from core.concepts.serializers import ConceptDetailSerializer
 from core.fhir import search as fhir_search
+from core.fhir.properties import (
+    R4_FILTER_OPERATORS, code_system_filters, declarations, definition_of, property_values, standard_meaning)
 from core.fhir.serializers import CanonicalUrlField, FhirRepositorySerializerMixin, TitleField
 from core.sources.constants import CONTENT_TYPE_SUPPLEMENT
 from core.sources.models import Source
@@ -46,27 +48,39 @@ class CodeSystemConceptDesignationSerializer(serializers.ModelSerializer):
         fields = ('language', 'value', 'use')
 
 
+def written_value(item):
+    """A concept property's value as text: a string or code, or a Coding's code."""
+    return item.get('valueString') or item.get('valueCode') or get(item, 'valueCoding.code')
+
+
+def inactive_codes(declared):
+    """The codes a written concept's inactive value comes under: inactive, and any the written CodeSystem's property
+    declarations give the standard inactive meaning (a read gives the value under the code system's own code)."""
+    return {'inactive'} | {item['code'] for item in (declared if isinstance(declared, list) else [])
+                           if isinstance(item, dict) and isinstance(item.get('code'), str)
+                           and isinstance(item.get('uri') or '', str) and standard_meaning(item) == 'inactive'}
+
+
 class CodeSystemConceptPropertySerializer(serializers.Field):
     def to_internal_value(self, data):
+        """inactive (under any code the written CodeSystem declares for it: the context's inactive_codes), and the
+        concept class and datatype as a read gives them: as a string, or a code or Coding when the code system
+        declares them so (core.fhir.properties)."""
         ret = {}
+        inactive = self.context.get('inactive_codes') or {'inactive'}
         for item in data:
-            if item.get('code') == 'inactive':
+            if item.get('code') in inactive:
                 ret['retired'] = item.get('valueBoolean', False)
             elif item.get('code') == 'conceptclass':
-                ret['concept_class'] = item.get('valueString', 'Misc')
+                ret['concept_class'] = written_value(item) or 'Misc'
             elif item.get('code') == 'datatype':
-                ret['datatype'] = item.get('valueString', 'N/A')
+                ret['datatype'] = written_value(item) or 'N/A'
 
         return ret
 
     def to_representation(self, value):
-        """ Populate properties defined for source """
-        properties = [{'code': 'conceptclass', 'valueString': value.concept_class},
-                      {'code': 'datatype', 'valueString': value.datatype}]
-        if value.retired:
-            properties.append({'code': 'inactive', 'valueBoolean': value.retired})
-
-        return properties
+        """The concept's values of the properties its code system version declares (core.fhir.properties)."""
+        return property_values(value, self.context['version'])
 
 
 class CodeSystemConceptDisplaySerializer(serializers.Field):
@@ -84,9 +98,7 @@ class CodeSystemConceptDefinitionSerializer(serializers.Field):
 
     def to_representation(self, value):
         """The first description in the default locale, from the descriptions a read prefetches."""
-        descriptions = [description.name for description in value.descriptions.all()
-                        if description.locale == settings.DEFAULT_LOCALE and not description.retired]
-        return descriptions[0] if descriptions else None
+        return definition_of(value)
 
 
 class CodeSystemConceptSerializer(ReadSerializerMixin, serializers.Serializer):
@@ -177,13 +189,15 @@ def listed_concepts(context, source):
 class CodeSystemConceptField(serializers.Field):
     """A CodeSystem's concepts, as a supplement's (CodeSystemSupplementConceptSerializer) or any other code system's."""
     @staticmethod
-    def concepts_serializer(supplement, language, **kwargs):
+    def concepts_serializer(supplement, language, version=None, inactive=None, **kwargs):
         serializer = CodeSystemSupplementConceptSerializer if supplement else CodeSystemConceptSerializer
-        return serializer(many=True, context={'language': language}, **kwargs)
+        return serializer(many=True, context={'language': language, 'version': version, 'inactive_codes': inactive},
+                          **kwargs)
 
     def to_internal_value(self, data):
         """As the code system written says: CodeSystemDetailSerializer.to_internal_value puts that in the context."""
-        concepts = self.concepts_serializer(self.context['supplement'], self.context['language'], data=data)
+        concepts = self.concepts_serializer(self.context['supplement'], self.context['language'], data=data,
+                                            inactive=self.context.get('inactive_codes'))
         concepts.is_valid(raise_exception=True)
         return {'concepts': concepts.validated_data}
 
@@ -196,7 +210,43 @@ class CodeSystemConceptField(serializers.Field):
         self.subsetted = concepts is None and value.is_supplement
         if not concepts:
             return []
-        return self.concepts_serializer(value.is_supplement, value.default_locale, instance=concepts).data
+        return self.concepts_serializer(value.is_supplement, value.default_locale, value, instance=concepts).data
+
+
+def kept_filters(stored, written):
+    """
+    The filters a write of `written` (R4's) leaves: each written one with the operators R4 can't show that its stored
+    filter of that code has, then the stored filters R4 can't show at all.
+    """
+    stored = [item for item in stored or [] if isinstance(item, dict)]
+    by_code = {item.get('code'): item for item in stored}
+    kept = []
+    for item in written:
+        if not isinstance(item, dict):
+            kept.append(item)
+            continue
+        operators = list(item.get('operator') or [])
+        unshown = [operator for operator in get(by_code.get(item.get('code')), 'operator') or []
+                   if operator not in R4_FILTER_OPERATORS and operator not in operators]
+        kept.append({**item, 'operator': operators + unshown} if unshown else item)
+    written_codes = {get(item, 'code') for item in written}
+    return kept + [item for item in stored if item.get('code') not in written_codes and not code_system_filters([item])]
+
+
+class CodeSystemFilterField(serializers.Field):
+    """
+    CodeSystem.filter: the source's filters, which OCL stores in FHIR's shape (core.fhir.properties), in R4. A
+    CodeSystem written with filter keeps what R4 can't show of the filters it updates: the operators R4 has no code for
+    (child-of, descendent-leaf), and the filters with only those.
+    """
+    def to_internal_value(self, data):
+        if not isinstance(data, list):
+            raise serializers.ValidationError('filter must be a list.')
+        instance = get(self.parent, 'instance')  # an update writes HEAD, whichever version the URL names
+        return kept_filters(get(instance, 'filters' if not instance or instance.is_head else 'head.filters'), data)
+
+    def to_representation(self, value):
+        return code_system_filters(value)
 
 
 class CodeSystemExtensionField(serializers.Field):
@@ -256,6 +306,7 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
     supplements = CharField(required=False)
     extension = CodeSystemExtensionField(source='*', required=False)
     property = SerializerMethodField()
+    filter = CodeSystemFilterField(source='filters', required=False)
     meta = SerializerMethodField()
     concept = CodeSystemConceptField(source='*', required=False)
     identifier = IdentifierSerializer(many=True, required=False)
@@ -273,7 +324,7 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
                   'supplements', 'property', 'meta',
                   'version', 'identifier', 'contact', 'jurisdiction', 'name', 'description', 'publisher', 'purpose',
                   'copyright', 'revisionDate', 'experimental', 'caseSensitive', 'compositional', 'versionNeeded',
-                  'collectionReference', 'hierarchyMeaning', 'concept', 'text', 'filters')
+                  'collectionReference', 'hierarchyMeaning', 'filter', 'concept', 'text')
 
     @staticmethod
     def get_resource_type(_):
@@ -281,12 +332,14 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
 
     def to_internal_value(self, data):
         """
-        Its concepts are written as the code system says (CodeSystemConceptField): whether it's a supplement, and its
-        language. An update that doesn't say keeps the stored ones.
+        Its concepts are written as the code system says (CodeSystemConceptField): whether it's a supplement, its
+        language, and the codes it declares the standard inactive property under. An update that doesn't say keeps the
+        stored ones.
         """
         self.context.update(
             supplement=get(data, 'content', get(self.instance, 'content_type')) == CONTENT_TYPE_SUPPLEMENT,
-            language=get(data, 'language') or get(self.instance, 'default_locale') or settings.DEFAULT_LOCALE)
+            language=get(data, 'language') or get(self.instance, 'default_locale') or settings.DEFAULT_LOCALE,
+            inactive_codes=inactive_codes(get(data, 'property')))
         return super().to_internal_value(data)
 
     def get_total_count(self, obj):
@@ -311,37 +364,8 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
 
     @staticmethod
     def get_property(obj):
-        properties = [
-            {
-                'code': 'conceptclass',
-                'uri': settings.API_BASE_URL + '/orgs/OCL/sources/Classes/concepts',
-                'description': 'Standard list of concept classes.',
-                'type': 'string'
-            },
-            {
-                'code': 'datatype',
-                'uri': settings.API_BASE_URL + '/orgs/OCL/sources/Datatypes/concepts',
-                'description': 'Standard list of concept datatypes.',
-                'type': 'string'
-            },
-            {
-                'code': 'inactive',
-                'uri': 'http://hl7.org/fhir/concept-properties',
-                'description': 'True if the concept is not considered active.',
-                'type': 'Coding'
-            }
-        ]
-        if obj.is_supplement:  # its concepts have no concept class or datatype (CodeSystemSupplementConceptSerializer)
-            properties = [prop for prop in properties if prop['code'] == 'inactive']
-        new_properties = [*(obj.properties or [])]
-        defined_property_codes = {prop['code'] for prop in new_properties}
-        for prop in properties:
-            if prop['code'] not in defined_property_codes:
-                new_properties.append(prop)
-        return CodeSystemPropertySerializer(
-            new_properties,
-            many=True
-        ).data
+        """The source version's own property declarations, then OCL's (core.fhir.properties)."""
+        return CodeSystemPropertySerializer(declarations(obj), many=True).data
 
     @staticmethod
     def get_meta(obj):
