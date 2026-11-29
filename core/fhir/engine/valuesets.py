@@ -152,10 +152,12 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
     def closed(self):
         """Whether its members can all be listed: not when a filter's set is open, nor when it takes more of a
         fragment code system than the codes it lists or an imported value set bounds (the fragment can have others)."""
-        imported = [item.closed for item in self.imports if item is not None]  # each import's, read once
-        bounded = bool(self.concepts) or any(imported)
+        for item in self.imports:  # each import's closure once, and none past the first open one
+            if item is not None and not item.closed:
+                return False
+        bounded = bool(self.concepts) or any(item is not None for item in self.imports)
         fragment = self.provider is not None and self.provider.content_mode() == 'fragment' and not bounded
-        return not fragment and all(concept_set.closed for concept_set in self.concept_sets) and all(imported)
+        return not fragment and all(concept_set.closed for concept_set in self.concept_sets)
 
     def entry_for(self, concept):
         code = self.provider.code(concept)

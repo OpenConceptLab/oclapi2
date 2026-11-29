@@ -293,7 +293,7 @@ class VersionsTest(unittest.TestCase):
         self.assertEqual((members, len(kept_open), still_open), ([], 1, True))
         compose.context.deadline = 0  # the deadline is checked between imports, cached ones too
         with self.assertRaises(Issue):
-            compose.includes[0].holds('http://example.org/unknown', 'y')
+            compose.includes[0].holds('http://example.org/unknown', 'x')
 
     def test_closure_of_a_long_chain_of_imports_is_worked_out_once_each(self):
         carried, below = [value_set('c0', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code1'}]}]})], 'c0'
@@ -309,6 +309,31 @@ class VersionsTest(unittest.TestCase):
         with patch.object(ConceptSource, 'closed', property(counted)):
             self.assertTrue(compose.closed)
         self.assertLessEqual(len(reads), 13)  # each include once, not twice per level
+
+    def test_closure_of_a_value_set_two_branches_import_is_worked_out_once(self):
+        shared = value_set('shared', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code1'}]}]})
+        left = value_set('left', {'include': [{'valueSet': [VS + 'shared']}]})
+        right = value_set('right', {'include': [{'valueSet': [VS + 'shared']}]})
+        compose = compose_of(value_set('top', {'include': [{'valueSet': [VS + 'left']},
+                                                           {'valueSet': [VS + 'right']}]}), shared, left, right)
+        bottom = compose.imported[0].imported[0].includes[0]
+        reads, original = [], ConceptSource.closed
+
+        def counted(source):
+            reads.append(source)
+            return original.fget(source)
+        with patch.object(ConceptSource, 'closed', property(counted)):
+            self.assertTrue(compose.closed)
+        self.assertEqual(sum(1 for source in reads if source is bottom), 1)
+
+    def test_closure_stops_at_the_first_open_import(self):
+        fragment = dict(ig_fixtures.simple(), content='fragment', url='http://example.org/fragment')
+        whole = value_set('whole', {'include': [{'system': 'http://example.org/fragment'}]})
+        other = value_set('other', {'include': [{'system': SIMPLE}]})
+        compose = compose_of(value_set('both', {'include': [{'system': 'http://example.org/fragment', 'concept': [
+            {'code': 'code1'}], 'valueSet': [VS + 'whole', VS + 'other']}]}), fragment, whole, other)
+        compose.context.composes[VS + 'other|5.0.0'].context = None  # reading it would fail
+        self.assertFalse(compose.closed)
 
     def test_an_intersection_with_a_missing_import_settled_by_the_other(self):
         """An exclude of (missing ∩ a value set of code2 only) can't remove code1, whichever import comes first."""
