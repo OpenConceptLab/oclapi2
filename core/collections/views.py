@@ -1396,6 +1396,10 @@ class CollectionVersionConceptCascadeView(ConceptCascadeView, CollectionVersionC
     def get_object(self, queryset=None):
         return CollectionVersionConceptRetrieveView.get_object(self, queryset)
 
+    def get_cascade_expansion(self):
+        """The expansion the URL names (404 when the version has none of that name); else None, its default one."""
+        return self.get_expansion() if 'expansion' in self.kwargs else None
+
 
 class CollectionVersionConceptMappingsView(CollectionVersionConceptRetrieveView, ListWithHeadersMixin):
     is_page_size_capped = True
