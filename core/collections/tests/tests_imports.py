@@ -466,6 +466,44 @@ class ReadAsItIsTest(ImportsTestMixin, OCLTestCase):
                     'reason': 'valueset_not_expanded'}])
 
 
+class VersionsApartTest(ImportsTestMixin, OCLTestCase):
+    """Imports read by version (core.collections.member_versions) under the expansion's version parameters"""
+
+    def test_an_imports_references_evaluated_at_another_version_read_their_imports_under_the_parameters(self):
+        """D includes the code system, C imports D, B intersects the code system with C, all stored from 1.2.0. The
+        outer intersects 1.2.0 with B under system-version 1.0.0: code3, only in 1.2.0, could come only from stored
+        expansions the parameters change"""
+        urls = {name: f'http://example.org/ValueSet/{name}' for name in ('b', 'c', 'd')}
+        every = ['code1', 'code2', 'code3']
+        inner = self.value_set(urls['d'], [{'system': CODE_SYSTEM}], every, evaluated=[self.v120])
+        middle = self.value_set(urls['c'], [{'valueset': [urls['d']]}], every, collections=[inner])
+        self.value_set(
+            urls['b'], [{'system': CODE_SYSTEM, 'valueset': [urls['c']]}], every, evaluated=[self.v120],
+            collections=[middle])
+        self.import_reference(urls['b'], system=CODE_SYSTEM, version='1.2.0')
+        self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.0.0'}), {'code1', 'code2'})
+
+    def test_one_version_read_two_ways_is_read_as_each_reference_needs(self):
+        """B, whose own force-system-version is 1.0.0, intersects another code system with C; the outer then imports C
+        directly under system-version 1.2.0. Reading C for B first doesn't decide what the direct import reads"""
+        other = OrganizationSourceFactory(organization=self.organization, canonical_url=OTHER_SYSTEM)
+        concept = ConceptFactory(parent=other, mnemonic='other1')
+        release = OrganizationSourceFactory(
+            mnemonic=other.mnemonic, organization=self.organization, version='v1', released=True,
+            canonical_url=OTHER_SYSTEM)
+        concept.get_latest_version().sources.add(release)
+        urls = {name: f'http://example.org/ValueSet/{name}' for name in ('b', 'c')}
+        imported = self.value_set(urls['c'], [{'system': CODE_SYSTEM}], ['code1', 'code2'], evaluated=[self.v100])
+        importer = self.value_set(
+            urls['b'], [{'system': OTHER_SYSTEM, 'valueset': [urls['c']]}], collections=[imported])
+        expansion = importer.expansion
+        expansion.parameters = {'force-system-version': f'{CODE_SYSTEM}|1.0.0'}
+        expansion.save()
+        self.import_reference(urls['b'], system=OTHER_SYSTEM, version='v1')
+        self.import_reference(urls['c'])
+        self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2', 'code3'})
+
+
 class LoopTest(ImportsTestMixin, OCLTestCase):
     """Value sets each with a stored default expansion holding code1"""
 

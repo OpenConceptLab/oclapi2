@@ -136,16 +136,17 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
     default expansion as it is. `root`: the one this answers for, as the imports of one of its imports.
     """
 
-    def __init__(self, evaluation, collection_version, parameters, evaluates=True, root=None):  # pylint: disable=too-many-arguments
+    def __init__(  # pylint: disable=too-many-arguments
+            self, evaluation, collection_version, parameters, evaluates=True, root=None, chain=None):
         self.evaluation, self.collection_version, self.evaluates = evaluation, collection_version, evaluates
         self.parameters = version_parameters(parameters)
         self.root = root or self
         # the versions being evaluated, outermost first: an import leading back to one loops
-        self.chain = (*evaluation.import_chain, collection_version.id)
+        self.chain = tuple(chain) if chain else (*evaluation.import_chain, collection_version.id)
         self.read = {}  # version id: what its importers read (its default expansion, or one evaluated here), or None
         # those of them built under these parameters by this evaluation: what the parameters caused there counts here
         self.reporting_ids = set()
-        self._children, self._looping, self._imports = {}, {}, None
+        self._children, self._inner, self._looping, self._imports = {}, {}, {}, None
         if root is None:  # shared by all it answers for
             self._defaults, self._namespaces, self._contexts = {}, {}, {}
             self.originals = {}  # an entry as rewritten for another namespace: the entry it was given as
@@ -230,6 +231,15 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
                 contexts[key] = ValueSetImports(self.evaluation, version, parameters, evaluates=False, root=self.root)
             self._children[version.id] = contexts[key]
         return self._children[version.id]
+
+    def inner(self, version):
+        """The imports of an imported version as its own evaluation here reads them, evaluating what can't be read as
+        it is: for its references evaluated again at another version (core.collections.member_versions)"""
+        if version.id not in self._inner:
+            self._inner[version.id] = ValueSetImports(
+                self.evaluation, version, self.parameters_for(version), root=self.root,
+                chain=(*self.chain, version.id))
+        return self._inner[version.id]
 
     # --- loops ---
     def imports(self):

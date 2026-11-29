@@ -1686,6 +1686,11 @@ class CollectionReference(models.Model):
             ), version)
         return version
 
+    @property
+    def value_set_imports(self):
+        """How it reads the value sets it imports while an expansion evaluates it under FHIR's rules, else None"""
+        return self._imports
+
     def set_valueset_locks(self, locked_versions, value_set_versions=None, imports=None):
         """Value set versions locked by the expansion this reference is evaluated for (None: those of the
         collection's default expansion), the versions it gives value sets (version_rules.Rules), and how it reads the

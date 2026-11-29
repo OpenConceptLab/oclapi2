@@ -438,12 +438,15 @@ class MemberVersions:
     def imported(self, reference):
         """The value sets a reference names, as an intersection reads them, those it can apply"""
         found = []
+        imports = reference.value_set_imports  # under the expansion's version parameters (core.collections.imports)
         for version in reference.resolve_valueset_versions:
             expansion = reference.valueset_expansions.get(version.id)
             if expansion:
-                if version.id not in self.imports:
-                    self.imports[version.id] = ImportedValueSet(self, version, expansion)
-                found.append(self.imports[version.id])
+                # by what it read, and how: one version can be read as built, or evaluated again under other parameters
+                key = (version.id, id(expansion), id(imports))
+                if key not in self.imports:
+                    self.imports[key] = ImportedValueSet(self, version, expansion, imports)
+                found.append(self.imports[key])
         return found
 
     def import_versions(self, reference):
@@ -479,8 +482,10 @@ class ImportedValueSet:
     """A value set version a reference names, with its default expansion, as an intersection under FHIR's rules reads
     it (the module says how)"""
 
-    def __init__(self, member_versions, collection_version, expansion):
+    def __init__(self, member_versions, collection_version, expansion, imports=None):
         self.member_versions, self.collection_version, self.expansion = member_versions, collection_version, expansion
+        # how its own references read their imports, as its evaluation under the expansion's version parameters would
+        self.imports = imports.inner(collection_version) if imports else None
         self.versions_match = versions_match(expansion.parameters)
         self.keeps_versions_apart = bool(expansion.versions_apart)
         self.by_code = {}  # version id: held_by_code's Q
@@ -547,8 +552,8 @@ class ImportedValueSet:
             reference.set_evaluation(self.member_versions.evaluation)
             if not reference.namespace:
                 reference.__dict__['resolution_namespace'] = namespace
-            if locks is not None or value_set_versions:
-                reference.set_valueset_locks(locks, value_set_versions)
+            if locks is not None or value_set_versions or self.imports:
+                reference.set_valueset_locks(locks, value_set_versions, self.imports)
             if not reference.system:
                 if not reference.include and reference.valueset:
                     value_set_exclusions.append(reference)
