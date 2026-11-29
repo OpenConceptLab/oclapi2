@@ -5,7 +5,7 @@ from contextlib import nullcontext
 from django.core.cache import cache
 from elastic_transport import Transport, ConnectionTimeout
 from elasticsearch_dsl.connections import connections as connections_es
-from django.db import connection, transaction
+from django.db import connection, transaction, IntegrityError
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from mock import patch, PropertyMock
@@ -14,7 +14,7 @@ from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, REFERENCE_FO
     REFERENCE_EXCLUDED_BY_PARAMETERS
 from core.collections.evaluation import ExpansionEvaluation, EvaluationTooCostly, EvaluationUnavailable, \
     LINK_SEQUENCE_TABLES, link_sequence_usage
-from core.collections.models import CollectionReference, Expansion, Collection
+from core.collections.models import CollectionReference, Expansion, Collection, ExpansionTextFilterParameter
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tasks import delete_s3_objects
@@ -23,7 +23,7 @@ from core.common.tests_side_effects import REFUSING_LOCMEM
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
 from core.mappings.tests.factories import MappingFactory
-from core.side_effects import SideEffectRefused
+from core.side_effects import SideEffectRefused, current_deadline
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.toggles.models import Toggle
@@ -326,6 +326,21 @@ class RequestTimeEvaluationTest(OCLTestCase):
             with ExpansionEvaluation().at_request_time(seconds=0.3):
                 raise AssertionError('never opened')
 
+    def test_a_nested_evaluation_ends_by_the_outer_ones_deadline(self):
+        with self.assertRaises(EvaluationTooCostly), ExpansionEvaluation().at_request_time(seconds=0.3) as outer:
+            with ExpansionEvaluation().at_request_time(seconds=30) as inner:
+                self.assertLessEqual(inner.deadline, outer.deadline)
+                self.assertEqual(current_deadline(), inner.deadline)
+                with connection.cursor() as cursor:
+                    cursor.execute('SELECT pg_sleep(3)')
+
+    def test_an_error_caught_in_a_savepoint_leaves_the_evaluation_usable(self):
+        name = Toggle.objects.values_list('name', flat=True).first()
+        with ExpansionEvaluation().at_request_time(seconds=30):
+            with self.assertRaises(IntegrityError), transaction.atomic():
+                Toggle.objects.create(name=name)
+            self.assertTrue(Expansion.objects.filter(id=self.expansion.id).exists())
+
     def test_a_nested_evaluation_leaves_the_outer_one_refusing(self):
         pending = len(connection.run_on_commit)
         with ExpansionEvaluation().at_request_time(seconds=30):
@@ -547,6 +562,15 @@ class CodeReferenceBatchTest(OCLTestCase):
         # exclude-system naming the collection itself: a concept its first reference added excludes it for the next
         snapshot = self.assert_same_either_way({'exclude-system': 'http://example.org/vs/batch'})
         self.assertIn(REFERENCE_EXCLUDED_BY_PARAMETERS, dict(snapshot['reasons']).values())
+
+    def test_the_same_expansion_with_a_text_filter_and_a_parameter_that_reads_members(self):
+        def text_filter(parameter, queryset, is_concept_queryset):  # pylint: disable=unused-argument
+            # as the search index answers it: the ids it matched, read then, as a new query
+            return Concept.objects.filter(id__in=set(queryset.exclude(mnemonic='r').values_list('id', flat=True)))
+
+        with patch.object(ExpansionTextFilterParameter, 'apply', autospec=True, side_effect=text_filter):
+            snapshot = self.assert_same_either_way({'exclude-system': 'http://example.org/vs/batch', 'filter': 'x'})
+        self.assertTrue(snapshot['indexed'][0][0])
 
     @override_settings(TEST_MODE=False)
     def test_an_indexed_build_queues_what_its_code_exclusions_removed(self):

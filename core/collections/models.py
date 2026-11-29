@@ -2584,14 +2584,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         to_index = set()
         for run in [[result] for result in results] if reads_members else [results]:
             found = set().union(*(concept_ids for _, _, concept_ids in run))
-            included = set(self.apply_parameters(Concept.objects.filter(id__in=found), True).values_list(
-                'id', flat=True)) if found else set()
+            queryset = self.apply_parameters(Concept.objects.filter(id__in=found), True) if found else None
+            included = set(queryset.values_list('id', flat=True)) if found else set()
             if included:
                 self.concepts.add(*included)
             if index and reads_members and found:
-                # as one at a time, re-read once added: such a parameter can now exclude what it just let in
-                included_now = self.apply_parameters(Concept.objects.filter(id__in=found), True)
-                to_index |= set(included_now.values_list('id', flat=True))
+                # as one at a time, its query re-read once added: such a parameter can now exclude what it let in
+                to_index |= set(queryset.values_list('id', flat=True))
             else:
                 to_index |= included
             for reference, _, concept_ids in run:

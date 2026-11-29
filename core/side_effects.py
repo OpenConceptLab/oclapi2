@@ -57,18 +57,34 @@ def refuse(kind, detail):
 
 SEARCH_READ_ENDPOINTS = (
     '_search', '_count', '_msearch', '_mget', '_search/scroll', '_field_caps', '_validate/query', '_termvectors',
-    '_mtermvectors', '_search/template', '_msearch/template', '_analyze')
+    '_mtermvectors', '_search/template', '_msearch/template', '_analyze', '_explain')
+
+
+def search_endpoint(target):
+    """A search index request's endpoint: its first segment starting with _ (an index's name can't), with a scroll,
+    template or query segment after it; '' for none"""
+    segments = target.split('?')[0].strip('/').split('/')
+    for index, segment in enumerate(segments):
+        if segment.startswith('_'):
+            following = segments[index + 1] if index + 1 < len(segments) else ''
+            return f'{segment}/{following}' if following in ('scroll', 'template', 'query') else segment
+    return ''
 
 
 def is_search_read(method, target):
     """Whether a search index request only reads"""
-    path = target.split('?')[0].rstrip('/')
     if method in ('GET', 'HEAD'):
         return True
+    endpoint = search_endpoint(target)
     if method == 'DELETE':
-        return path.endswith('/_search/scroll')  # frees a scroll the reads opened
-    return method == 'POST' and (
-        any(path.endswith(f'/{endpoint}') for endpoint in SEARCH_READ_ENDPOINTS) or '/_explain/' in path)
+        return endpoint == '_search/scroll'  # frees a scroll the reads opened
+    return method == 'POST' and endpoint in SEARCH_READ_ENDPOINTS
+
+
+def current_deadline():
+    """The deadline (time.monotonic()) of the guard open here, if any"""
+    deadline = _refusing.get()
+    return deadline() if deadline else None
 
 
 class RefusingTransport(Transport):
@@ -89,7 +105,7 @@ class RefusingTransport(Transport):
         kwargs.update(
             request_timeout=left if timeout in (None, DEFAULT) else min(timeout, left), max_retries=0,
             retry_on_timeout=False)
-        is_search = target.split('?')[0].rstrip('/').endswith('/_search')
+        is_search = search_endpoint(target) == '_search'
         if is_search:  # the index stops too, rather than answering after the client has gone
             target += f"{'&' if '?' in target else '?'}timeout={math.ceil(left * 1000)}ms"
         response = super().perform_request(method, target, **kwargs)

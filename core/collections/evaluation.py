@@ -7,10 +7,11 @@ from django.db.models import F
 from django.utils.functional import cached_property
 from elastic_transport import ConnectionTimeout
 from psycopg2 import errorcodes
+from psycopg2.extensions import TRANSACTION_STATUS_INERROR
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE
 from core.common.utils import is_canonical_uri, decode_string
-from core.side_effects import refusing_side_effects, refuse, DeadlineExceeded
+from core.side_effects import refusing_side_effects, refuse, DeadlineExceeded, current_deadline
 from core.toggles.models import Toggle
 
 
@@ -95,7 +96,8 @@ class ExpansionEvaluation:
         built at once, unindexed, with no write-back, health marks or tasks. It doesn't open (EvaluationUnavailable)
         once a link table's sequence reaches LINK_SEQUENCE_LIMIT.
         """
-        self.deadline = time.monotonic() + seconds
+        outer = current_deadline()  # one this opens within: its own can't end later
+        self.deadline = time.monotonic() + seconds if outer is None else min(time.monotonic() + seconds, outer)
         try:
             with transaction.atomic(), refusing_side_effects(lambda: self.deadline), \
                     connection.execute_wrapper(self.within_deadline), refusing_on_commit():
@@ -121,7 +123,11 @@ class ExpansionEvaluation:
             self.deadline = None
 
     def within_deadline(self, execute, sql, params, many, context):
-        """An execute wrapper: the statement may take only the time left"""
+        """An execute wrapper: the statement may take only the time left. Not a savepoint's rollback or release, nor
+        a statement in a failed transaction, which takes nothing else until rolled back: they run as they are"""
+        if sql.startswith(('ROLLBACK TO SAVEPOINT', 'RELEASE SAVEPOINT')) or \
+                context['connection'].connection.info.transaction_status == TRANSACTION_STATUS_INERROR:
+            return execute(sql, params, many, context)
         left = math.ceil((self.deadline - time.monotonic()) * 1000)
         if left <= 0:
             raise EvaluationTooCostly()

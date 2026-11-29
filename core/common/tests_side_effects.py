@@ -160,7 +160,10 @@ class SearchGuardTest(SimpleTestCase):
                 ('PUT', '/concepts/_doc/1'), ('POST', '/concepts/_doc'), ('POST', '/_bulk'),
                 ('POST', '/concepts/_update/1'), ('POST', '/concepts/_update_by_query'),
                 ('POST', '/concepts/_delete_by_query'), ('DELETE', '/concepts/_doc/1'), ('POST', '/concepts/_refresh'),
-                ('PUT', '/concepts'), ('DELETE', '/concepts'), ('POST', '/concepts/_search_not_really')):
+                ('PUT', '/concepts'), ('DELETE', '/concepts'), ('POST', '/concepts/_search_not_really'),
+                # a document whose id looks like a read's endpoint
+                ('POST', '/concepts/_update/_count'), ('POST', '/concepts/_doc/_search'), ('PUT', '/concepts/_doc/_mget'),
+                ('DELETE', '/concepts/_doc/_search')):
             self.assertFalse(is_search_read(method, target), (method, target))
 
     def test_the_client_refuses_writes_only(self):
