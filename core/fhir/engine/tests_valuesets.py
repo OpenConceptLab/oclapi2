@@ -12,7 +12,7 @@ from core.fhir.engine.context import StoredContent, StoredRepository, TxContext
 from core.fhir.engine.outcome import Issue
 from core.fhir.engine.params import TxParameters
 from core.fhir.engine.resources import RequestResources, TxResource
-from core.fhir.engine.valuesets import ValueSetCompose
+from core.fhir.engine.valuesets import ValueSetCompose, membership_of
 from core.fhir.parameters import FhirParameters
 from core.fhir.resolve import UnresolvedError
 
@@ -234,6 +234,16 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(compose.used_value_sets, [VS + 'some|5.0.0'])
         self.assertEqual([info.url for info in compose.value_sets], [VS + 'outer', VS + 'some'])
 
+    def test_an_imported_member_keeps_its_own_include(self):
+        """So validate can check a coding's version against the version the imported value set pins."""
+        inner = value_set('inner', {'include': [{'system': VERSION, 'version': '1.0.0'}]})
+        compose = compose_of(value_set('outer', {'include': [{'valueSet': [VS + 'inner']}]}), inner)
+        member, = compose.matches(VERSION, 'code1', '1.2.0').members
+        self.assertEqual((member.version, member.source.kind, member.source.resolution.version),
+                         ('1.0.0', 'system', '1.0.0'))
+        walked_member = next(compose.walk())
+        self.assertEqual((walked_member.source.kind, walked_member.source.version), ('system', '1.0.0'))
+
     def test_a_system_and_a_value_set_intersect(self):
         some = value_set('some', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code1'}, {'code': 'code3'}]}]})
         compose = compose_of(value_set('both', {'include': [{'system': SIMPLE, 'filter': [
@@ -304,6 +314,50 @@ class ImportTest(unittest.TestCase):
                          [('http://example.org/s', 'stored1', 'stored1')])
         self.assertEqual(rebuilt.systems_for_code('stored1'), ['http://example.org/s'])
         self.assertEqual(rebuilt.used_value_sets, [VS + 'stored|v1'])
+
+
+class MembershipOfTest(unittest.TestCase):
+    """What $validate-code checks codes against: a carried value set's compose, or a stored one's stored expansion
+    (a CodeableConcept of several codings on a value set OCL stores is answered, not handed back)."""
+
+    class Stored(api.ValueSetProvider):
+        def url(self):
+            return VS + 'stored'
+
+        def version(self):
+            return 'v1'
+
+        def members(self, system, code, version=None):
+            return [('provider', code)] if (system, code) == (SIMPLE, 'code1') else []
+
+        def systems_for_code(self, code):
+            return [SIMPLE] if code == 'code1' else []
+
+        def expansion(self, params, limit):
+            return {'expansion': {'contains': [{'system': SIMPLE, 'code': 'code1'}]}}
+
+    def test_a_carried_value_set(self):
+        context = compose_of(value_set('all', {'include': [{'system': SIMPLE}]})).context
+        found = membership_of(context, TxResource(value_set('all', {'include': [{'system': SIMPLE}]})))
+        self.assertIsInstance(found, ValueSetCompose)
+        self.assertTrue(found.matches(SIMPLE, 'code2').result)
+
+    def test_a_stored_value_set_through_its_provider(self):
+        context = compose_of(value_set('all', {'include': [{'system': SIMPLE}]})).context
+        context.value_set_provider = lambda stored: self.Stored()
+        found = membership_of(context, StoredRepository(None, VS + 'stored'))
+        self.assertTrue(found.matches(SIMPLE, 'code1').result)
+        self.assertFalse(found.matches(SIMPLE, 'code2').result)
+        self.assertEqual(found.systems_for_code('code1'), [SIMPLE])
+        self.assertEqual((found.url, found.version, found.includes, found.excludes, list(found.issues),
+                          found.unknown, found.missing_imports, found.closed),
+                         (VS + 'stored', 'v1', [], [], [], [], [], True))
+        self.assertEqual([info.url for info in found.value_sets], [VS + 'stored'])
+
+    def test_a_stored_value_set_without_a_provider(self):
+        context = compose_of(value_set('all', {'include': [{'system': SIMPLE}]})).context
+        context.value_set_provider = lambda stored: None
+        self.assertIsNone(membership_of(context, StoredRepository(None, VS + 'stored')))
 
 
 class ErrorsTest(unittest.TestCase):

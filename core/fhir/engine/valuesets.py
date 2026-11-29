@@ -179,8 +179,8 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
             found = imported.matches(system, code, version)
             if not found.result:
                 return [], list(found.unknown), found.result is None
-            if members is None:
-                members = [item._replace(source=self) for item in found.members]
+            if members is None:  # an imported member keeps its own include (a stored import's has none)
+                members = [item if item.source else item._replace(source=self) for item in found.members]
         return members or [], [], False
 
     def removes(self, member):
@@ -230,15 +230,21 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
         for found in first.walk():
             if all(item is not None and item.matches(found.system, found.code, found.version).result
                    for item in others):
-                yield found._replace(source=self)
+                yield found if found.source else found._replace(source=self)
 
 
-class StoredImport:
-    """A stored value set (an api.ValueSetProvider) that a carried one imports."""
-    closed, issues, unknown, used_code_systems, used_value_sets = True, Issues(), [], [], []
+class StoredImport:  # pylint: disable=too-many-instance-attributes
+    """
+    A value set OCL stores, through its api.ValueSetProvider (its stored expansion): imported by a carried one, or
+    checked against itself (membership_of). It answers what a ValueSetCompose answers.
+    """
+    closed, inactive_left_out, versions_match = True, False, None
 
     def __init__(self, context, provider):
         self.context, self.provider = context, provider
+        self.url, self.version = provider.url(), provider.version()
+        self.includes, self.excludes, self.unknown, self.missing_imports = [], [], [], []
+        self.used_code_systems, self.used_value_sets, self.issues = [], [], Issues()
         status = provider.status() or {}
         self.value_sets = [ValueSetInfo(provider.url(), provider.version(), status.get('status'),
                                         status.get('experimental'), status.get('standards_status'))]
@@ -256,6 +262,22 @@ class StoredImport:
 
     def systems_for_code(self, code):
         return list(self.provider.systems_for_code(code))
+
+    @property
+    def version_rules_used(self):
+        return list(self.context.rules_used)
+
+
+def membership_of(context, target):
+    """
+    What codes are checked against: a carried (or built-in) value set's compose, or one OCL stores through its
+    stored expansion (OCL's own); None for a stored one with no provider. A CodeableConcept of several codings on a
+    stored value set is answered this way rather than handed back to the stored path, which refuses it.
+    """
+    if isinstance(target, StoredRepository):
+        provider = context.value_set_provider(target)
+        return StoredImport(context, provider) if provider else None
+    return ValueSetCompose(context, target)
 
 
 class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
