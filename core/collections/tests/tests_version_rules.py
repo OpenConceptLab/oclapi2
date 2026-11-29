@@ -13,6 +13,7 @@ from core.collections.health import ExpansionHealth
 from core.collections.models import CollectionReference, ExpansionParameters
 from core.collections.serializers import ExpansionParametersValidationMixin
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
+from core.collections.version_rules import VersionRule
 from core.common.models import ReferenceResolution
 from core.common.tests import OCLTestCase
 from core.concepts.tests.factories import ConceptFactory
@@ -200,6 +201,14 @@ class VersionAlgorithmTest(VersionRulesTestMixin, OCLTestCase):
             self.assertEqual(self.expand(), {'code1', 'code2', 'code3'})  # the toggle is off: by creation
         self.assertIn(EXPANSION_FHIR_RULES_TOGGLE, [call.args[0] for call in toggle_get.call_args_list])
 
+    def test_stored_version_parameters_read_the_toggle_once_a_build(self):
+        self.reference(system=CODE_SYSTEM, version='1.2.0')
+        self.reference(system=CODE_SYSTEM, code='code1')
+        parameters = {'force-system-version': f'{CODE_SYSTEM}|1.0.0', 'check-system-version': f'{CODE_SYSTEM}|1.0.0'}
+        with patch.object(Toggle, 'get', wraps=Toggle.get) as toggle_get:
+            self.assertEqual(self.expand(**parameters), {'code1', 'code2', 'code3'})
+        self.assertEqual([call.args[0] for call in toggle_get.call_args_list].count(EXPANSION_FHIR_RULES_TOGGLE), 1)
+
     def test_the_toggle_turns_the_rules_on_for_an_expansion_given_no_evaluation(self):
         Source.objects.filter(id=self.source.id).update(version_algorithm='semver')
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
@@ -268,6 +277,22 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
             self.expand(ON, **self.CHECK, **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2', 'code3'})
         self.assertEqual([entry['version'] for entry in self.unresolved(VERSION_CHECK_FAILED_TYPE)], ['1.2.0'])
 
+    def test_a_system_version_naming_no_version_leaves_the_reference_unresolved(self):
+        """Under the rules system-version decides before the check and the default, and never falls back"""
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(self.expand(ON, **self.CHECK, **{'system-version': f'{CODE_SYSTEM}|9.x'}), set())
+        self.assertIn({'url': CODE_SYSTEM, 'namespace': None, 'version': None, 'type': 'reference.system',
+                       'parameter': f'{CODE_SYSTEM}|9.x'}, self.unresolved())
+        self.assertIn({'url': f'{CODE_SYSTEM}|9.x', 'type': 'expansion.parameters.system-version'}, self.unresolved())
+        # without the rules the reference falls back to its default, as before
+        self.assertEqual(self.expand(OFF), {'code1', 'code2', 'code3'})
+
+    def test_a_check_reads_its_version_as_the_resolver_does(self):
+        self.release('1.3.0+build', 'code1')
+        self.reference(system=CODE_SYSTEM, version='1.3.0%2Bbuild')  # the resolver decodes a version: + is a space
+        self.assertEqual(self.expand(ON, **{'check-system-version': f'{CODE_SYSTEM}|1.3.0%2Bbuild'}), {'code1'})
+        self.assertEqual(self.unresolved(), [])
+
     def test_a_failed_check_is_its_own_health_reason(self):
         reference = self.reference(system=CODE_SYSTEM, version='1.2.0')
         self.expand(ON, **self.CHECK)
@@ -319,6 +344,18 @@ class DefaultValueSetVersionTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(self.expand(ON, **{'default-valueset-version': f'{VALUE_SET}|3.0.0'}), set())
         self.assertEqual(self.unresolved(), [{'url': VALUE_SET, 'namespace': None, 'type': 'reference.valueset'}])
 
+    def test_it_applies_to_the_value_set_whatever_url_the_reference_names_it_by(self):
+        self.collection.references.update(valueset=[self.value_set.uri])
+        self.assertEqual(self.expand(ON), {'code2'})
+        self.assertEqual(self.expand(ON, **{'default-valueset-version': f'{VALUE_SET}|1.0.0'}), {'code1'})
+
+    def test_an_import_alone_is_evaluated_under_the_rules_whatever_the_lock_toggle(self):
+        """An include with only a value set: OCL evaluates it only with the lock toggle on, FHIR's rules always"""
+        set_toggle('EXPANSION_LOCKED_REPO_VERSION_TOGGLE', False)
+        self.collection.references.update(system=None, expression=VALUE_SET)
+        self.assertEqual(self.expand(ON, **{'default-valueset-version': f'{VALUE_SET}|1.0.0'}), {'code1'})
+        self.assertEqual(self.expand(OFF), set())
+
     def test_a_value_set_named_with_a_wildcard(self):
         self.collection.references.update(valueset=[f'{VALUE_SET}|1.x'])
         self.assertEqual(self.expand(ON), {'code1'})
@@ -335,7 +372,8 @@ class DefaultValueSetVersionTest(VersionRulesTestMixin, OCLTestCase):
         reference.set_evaluation(ON)
         reference.set_valueset_locks([self.value_set_versions['1.0.0']])
         self.assertEqual(reference.resolve_valueset_version(VALUE_SET), self.value_set_versions['1.0.0'])
-        reference.set_valueset_locks([self.value_set_versions['1.0.0']], {VALUE_SET: '2.0.0'})
+        given = VersionRule(f'{VALUE_SET}|2.0.0', '2.0.0', self.value_set_versions['2.0.0'])
+        reference.set_valueset_locks([self.value_set_versions['1.0.0']], {self.value_set.uri: given})
         self.assertEqual(reference.resolve_valueset_version(VALUE_SET), self.value_set_versions['2.0.0'])
 
     def test_without_the_rules_it_is_not_applied(self):

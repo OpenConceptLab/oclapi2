@@ -11,7 +11,6 @@ Version strings: which versions a version names, and which of several versions i
   semver, else natural.
 """
 import re
-from functools import cmp_to_key
 
 WILDCARDS = frozenset(('x', 'X', '*'))
 SEMVER = re.compile(r'^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)'
@@ -86,12 +85,21 @@ def compare(left, right, algorithm=None):
     return sign(natural_key(left), natural_key(right))
 
 
+def order_key(versions, algorithm=None):
+    """
+    The one sort key that orders these versions, oldest first, as compare() orders two: the algorithm's when every one
+    fits it, else semver's when every one is semver, else natural.
+    """
+    for key in (KEYS.get(algorithm), semver_key):
+        if key and all(key(version) is not None for version in versions):
+            return key
+    return natural_key
+
+
 def newest(versions, algorithm=None):
-    """The newest of the versions (None left out), or None. Of two as new as each other, the first."""
+    """The newest of the versions (None left out) by their order_key, or None; of two as new, the first."""
     known = [version for version in versions if version is not None]
-    if not known:
-        return None
-    return max(known, key=cmp_to_key(lambda left, right: compare(left, right, algorithm)))
+    return max(known, key=order_key(known, algorithm)) if known else None
 
 
 def pick(spec, versions, algorithm=None):

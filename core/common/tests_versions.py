@@ -88,6 +88,13 @@ class NewestAndPickTest(SimpleTestCase):
         self.assertEqual(newest(['1.0.0+b', '1.0.0+a'], 'semver'), '1.0.0+b')
         self.assertEqual(newest(['1.0.0+a', '1.0.0+b'], 'semver'), '1.0.0+a')
 
+    def test_one_order_whatever_order_the_versions_come_in(self):
+        """A label that isn't semver among semver versions: natural for them all, never a cycle"""
+        labels = ['1.0.0', '1.0.0-rc.1', '1.0.0-final_rc']
+        found = {newest(labels[start:] + labels[:start], 'semver') for start in range(len(labels))}
+        self.assertEqual(found, {'1.0.0-rc.1'})
+        self.assertEqual(newest(['1.0.0', '1.0.0-rc.1'], 'semver'), '1.0.0')
+
     def test_pick_the_newest_that_matches(self):
         known = ['1.0.0', '1.2.0', '2.4.0']
         self.assertEqual(pick('1.x.x', known), '1.2.0')
