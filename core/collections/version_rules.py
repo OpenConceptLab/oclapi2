@@ -1,0 +1,130 @@
+"""
+An expansion's version parameters, as they apply when its evaluation follows FHIR's rules (ExpansionEvaluation.
+fhir_rules). Without those rules they're stored and not applied, as before.
+
+- A code system's version, by the HL7 Terminology Ecosystem IG's order: force-system-version, else the version the
+  reference names, else system-version, else check-system-version, else OCL's default (the expansion's lock, else the
+  latest release, else HEAD). force-system-version overrides even a version the reference names.
+- check-system-version also checks the version used: one it doesn't name is recorded as a failed check
+  (VERSION_CHECK_FAILED_TYPE), and the reference keeps its members.
+- default-valueset-version is the version of a value set a reference names by its canonical URL without one, ahead of
+  the value set lock. One that doesn't exist leaves the value set not found: it never falls back.
+
+Each is a comma-separated list of url|version, as system-version is; with the rules, a version may be a wildcard.
+force- and check-system-version apply by the repository each names, whatever URL or version a reference writes it
+with; the first entry for a repository counts.
+"""
+from django.utils.functional import cached_property
+
+from core.collections.constants import VERSION_CHECK_FAILED_TYPE
+from core.collections.evaluation import ExpansionEvaluation
+from core.common.utils import drop_version, is_canonical_uri
+from core.common.versions import matches
+
+FORCE_SYSTEM_VERSION = 'force-system-version'
+CHECK_SYSTEM_VERSION = 'check-system-version'
+DEFAULT_VALUESET_VERSION = 'default-valueset-version'
+PARAMETERS = (FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION)
+
+
+def entries_of(value):
+    return [entry.strip() for entry in (value or '').split(',') if entry.strip()] if isinstance(value, str) else []
+
+
+def repository_url_of(url, namespace, evaluation):
+    """The URL of the code system repository `url` names, whatever version it names; None when there's none"""
+    from core.sources.models import Source
+    url, _ = ExpansionEvaluation.split_version(url)
+    if not is_canonical_uri(url):
+        url = drop_version(url if url.endswith('/') else url + '/')
+    repository, _ = evaluation.resolve(Source, url, namespace)
+    return drop_version(repository.uri) if repository.id else None
+
+
+class SystemVersionRule:
+    """One force- or check-system-version entry: the version it names (`spec`, perhaps a wildcard) and the repo
+    version that resolves to (None when none does)"""
+
+    def __init__(self, entry, spec, version):
+        self.entry, self.spec, self.version = entry, spec, version
+
+
+class VersionRules:
+    """
+    The version parameters an expansion applies: force and check, {repository url: SystemVersionRule}, and
+    value_set_versions, {value set canonical URL: version}.
+    """
+
+    def __init__(self, evaluation, namespace, parameters):
+        self.evaluation, self.namespace, self.parameters = evaluation, namespace, parameters
+
+    @classmethod
+    def of(cls, expansion, evaluation=None):
+        """
+        The rules an expansion's parameters give under the evaluation (the default one when it's None), or None when
+        it gives none or the evaluation doesn't follow FHIR's rules, which is asked only when it gives one.
+        """
+        from core.collections.models import ExpansionParameters
+        parameters = ExpansionParameters.normalize_keys(expansion.parameters or {})
+        given = {name: entries_of(parameters.get(name)) for name in PARAMETERS}
+        if not any(given.values()):
+            return None
+        evaluation = evaluation or ExpansionEvaluation()
+        if not evaluation.fhir_rules:
+            return None
+        return cls(evaluation, expansion.get_system_version_namespace(expansion.collection_version.parent_url), given)
+
+    @cached_property
+    def force(self):
+        return self.system_rules(self.parameters[FORCE_SYSTEM_VERSION])
+
+    @cached_property
+    def check(self):
+        return self.system_rules(self.parameters[CHECK_SYSTEM_VERSION])
+
+    @cached_property
+    def value_set_versions(self):
+        versions = {}
+        for entry in self.parameters[DEFAULT_VALUESET_VERSION]:
+            url, version = ExpansionEvaluation.split_version(entry)
+            if version and is_canonical_uri(url):
+                versions.setdefault(url, version)
+        return versions
+
+    def system_rules(self, entries):
+        from core.sources.models import Source
+        rules = {}
+        for entry in entries:
+            url, spec = ExpansionEvaluation.split_version(entry)
+            version, _ = self.evaluation.resolve(Source, url, self.namespace, spec)
+            repository_url = drop_version(version.uri) if version.id else \
+                repository_url_of(url, self.namespace, self.evaluation)
+            if repository_url and repository_url not in rules:
+                rules[repository_url] = SystemVersionRule(
+                    entry, spec or (version.version if version.id else None), version if version.id else None)
+        return rules
+
+    def forced(self, reference):
+        """The force-system-version rule for the code system a reference names, if any"""
+        return self.rule_for(self.force, reference)
+
+    def checked(self, reference):
+        """The check-system-version rule for the code system a reference names, if any"""
+        return self.rule_for(self.check, reference)
+
+    @staticmethod
+    def rule_for(rules, reference):
+        return rules.get(reference.system_repository_url) if rules and reference.system else None
+
+    def failed_checks(self, reference, versions):
+        """A failed check entry for each of the versions a reference used that its check-system-version doesn't name"""
+        rule = self.checked(reference)
+        if not rule:
+            return []
+        return [
+            {
+                'url': reference.expression, 'namespace': reference.resolution_namespace, 'system': reference.system,
+                'version': version.version, 'check': rule.spec, 'type': VERSION_CHECK_FAILED_TYPE
+            }
+            for version in versions if not matches(rule.spec, version.version)
+        ]

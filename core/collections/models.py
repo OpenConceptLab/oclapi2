@@ -26,8 +26,9 @@ from core.collections.constants import (
     VERSION_EXPANSION_LATEST, REFERENCE_FOUND_NOTHING, REFERENCE_VERSION_NOT_HELD, REFERENCE_EXCLUDED_BY_PARAMETERS,
     REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_NOT_SAVED_VALUESET_NOT_FOUND_FMT,
     REFERENCE_NOT_SAVED_VALUESET_NOT_EXPANDED_FMT, REFERENCE_FILTER_NOT_APPLIED, UNRESOLVED_FILTER_TYPE,
-    EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS)
+    EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS, VERSION_CHECK_FAILED_TYPE)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
+from core.collections.version_rules import DEFAULT_VALUESET_VERSION, VersionRules, repository_url_of
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
 from core.collections.parsers import CollectionReferenceParser
 from core.collections.translators import CollectionReferenceTranslator
@@ -799,6 +800,7 @@ class CollectionReference(models.Model):
     _concepts = None
     _mappings = None
     _valueset_locks = None
+    _value_set_versions = None
     _evaluation = None
     # set when an expansion evaluates it as an include: why it added nothing, if so
     unresolved_reason = None
@@ -1375,6 +1377,15 @@ class CollectionReference(models.Model):
                 return version
         return None
 
+    @cached_property
+    def system_repository_url(self):
+        """The URL of the repository its system names, whatever version it asks for (None when there's none): what an
+        expansion's force- and check-system-version apply by"""
+        version = self.resolve_expression_system_version
+        if version:
+            return drop_version(version.uri)
+        return repository_url_of(self.system, self.resolution_namespace, self.evaluation) if self.system else None
+
     @property
     def evaluation(self):
         """The ExpansionEvaluation it's evaluated under: the one an expansion set, else the default"""
@@ -1568,11 +1579,17 @@ class CollectionReference(models.Model):
         return bool(version) or is_versioned_uri(url if url.endswith('/') else url + '/')
 
     def resolve_valueset_version(self, valueset):
-        """A value set named without a version resolves to its locked version, if any: the locks of the expansion
-        being built when set_valueset_locks gave them, else those of the collection's default expansion"""
+        """A value set named without a version resolves to the version the expansion being built gives it for its
+        canonical URL (default-valueset-version, when set_valueset_locks gave them), else to its locked version, if
+        any: the locks of that expansion when set_valueset_locks gave them, else those of the collection's default
+        expansion"""
         url, named_version = ExpansionEvaluation.split_version(valueset)
+        is_explicit = self.is_explicit_valueset(valueset)
+        if not is_explicit and self._value_set_versions:
+            named_version = self._value_set_versions.get(url)
+            is_explicit = bool(named_version)  # the version given is the one used, or none: never a lock
         version, _ = self.evaluation.resolve(Collection, url, self.resolution_namespace, named_version)
-        if version.id and self.collection_id and not self.is_explicit_valueset(valueset):
+        if version.id and self.collection_id and not is_explicit:
             locked_versions = self.collection.locked_collection_versions if self._valueset_locks is None else \
                 self._valueset_locks
             return next((
@@ -1580,9 +1597,11 @@ class CollectionReference(models.Model):
             ), version)
         return version
 
-    def set_valueset_locks(self, locked_versions):
-        """Value set versions locked by the expansion this reference is evaluated for"""
+    def set_valueset_locks(self, locked_versions, value_set_versions=None):
+        """Value set versions locked by the expansion this reference is evaluated for (None: those of the
+        collection's default expansion), and the versions it gives value sets by canonical URL"""
         self._valueset_locks = locked_versions
+        self._value_set_versions = value_set_versions
         for attr in self.VALUESET_RESOLUTION_CACHE:
             self.__dict__.pop(attr, None)
 
@@ -1592,7 +1611,7 @@ class CollectionReference(models.Model):
 
     def clear_resolution_cache(self):
         for attr in ('resolution_namespace', 'resolve_system_version', 'resolve_expression_system_version',
-                     *self.VALUESET_RESOLUTION_CACHE):
+                     'system_repository_url', *self.VALUESET_RESOLUTION_CACHE):
             self.__dict__.pop(attr, None)
 
     @cached_property
@@ -2304,6 +2323,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         # the namespace its own references and system-version resolve in, read once: a toggle read per reference
         owner_namespace = self.get_system_version_namespace(self.collection_version.parent_url)
         include_system_versions = []
+        # force-, check-system-version and default-valueset-version, applied only under FHIR's rules
+        version_rules = VersionRules.of(self, evaluation) if should_reevaluate else None
+        value_set_versions = version_rules.value_set_versions if version_rules else None
         system_versions = ExpansionParameters.get_system_version(self.parameters)
         if should_reevaluate and system_versions:
             namespace = owner_namespace
@@ -2345,8 +2367,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 evaluated_refs.append(ref)
             if not ref.namespace and ref.collection_id == self.collection_version_id:
                 ref.__dict__.setdefault('resolution_namespace', owner_namespace)
-            if valueset_locks is not None:
-                ref.set_valueset_locks(valueset_locks)
+            if valueset_locks is not None or value_set_versions:
+                ref.set_valueset_locks(valueset_locks, value_set_versions)
                 valueset_locked_refs.append(ref)
             _explicit_valueset_versions, _evaluated_valueset_versions, _unresolved_valueset_versions = (
                 ref.resolve_valueset_versions_with_unresolved)
@@ -2355,10 +2377,25 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             unresolved_repo_versions += _unresolved_valueset_versions
             ref_system_versions = []
             should_use_ref_system_version = True
-            for _system_version in include_system_versions:
-                if ref.can_compute_against_system_version(_system_version):
-                    ref_system_versions.append(_system_version)
-                    should_use_ref_system_version = False
+            # force-system-version, then the version the reference names, system-version, check-system-version, and
+            # the default; a rule naming no version that exists leaves the reference unresolved
+            forced = version_rules.forced(ref) if version_rules else None
+            checked = version_rules.checked(ref) if version_rules and ref.is_versionless_expression else None
+            if not forced:
+                for _system_version in include_system_versions:
+                    if ref.can_compute_against_system_version(_system_version):
+                        ref_system_versions.append(_system_version)
+                        should_use_ref_system_version = False
+            rule = forced or (checked if should_use_ref_system_version else None)
+            if rule:
+                should_use_ref_system_version = False
+                if rule.version:
+                    ref_system_versions.append(rule.version)
+                else:
+                    unresolved_repo_versions.append({
+                        'url': ref.system, 'namespace': ref.resolution_namespace, 'version': ref.version,
+                        'type': 'reference.system', 'parameter': rule.entry
+                    })
 
             if should_use_ref_system_version:
                 _system_version = get_ref_system_version(ref)
@@ -2389,6 +2426,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     )
             if ref_system_versions:
                 ref_system_versions = list(set(ref_system_versions))
+            if version_rules:
+                unresolved_repo_versions += version_rules.failed_checks(ref, ref_system_versions)
 
             _concepts = Concept.objects.none()
             _mappings = Mapping.objects.none()
@@ -2438,7 +2477,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                         not (_mappings if ref.is_mapping else _concepts).exists():
                     ref.unresolved_reason = REFERENCE_VERSION_NOT_HELD
 
-            if ref.is_versionless_expression:
+            # a forced version is the expansion's choice, not the reference's
+            if ref.is_versionless_expression or forced:
                 evaluated_system_versions += ref_system_versions
             else:
                 explicit_system_versions += ref_system_versions
@@ -2745,6 +2785,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """The unresolved entry keys a reference's evaluation decides, whether it resolves them or not"""
         keys = {('reference.valueset', valueset) for valueset in reference.valueset or []}
         keys.add((UNRESOLVED_FILTER_TYPE, reference.expression, reference.include))
+        keys.add((VERSION_CHECK_FAILED_TYPE, reference.expression))
         if reference.system:
             keys.add(('reference.system', reference.system, reference.version or None))
         if is_reevaluating:
@@ -3398,6 +3439,8 @@ class ExpansionParameters:
     DATE = 'date'
     # the keys an expansion stores by default; any other key is rejected on create
     SUPPORTED = tuple(default_expansion_parameters())
+    # keys only FHIR's rules apply (core.collections.version_rules), so accepted only under them
+    FHIR_RULES_ONLY = (DEFAULT_VALUESET_VERSION,)
 
     def __init__(self, parameters, is_concept_queryset=True):
         self.parameters = parameters or {}
@@ -3428,9 +3471,14 @@ class ExpansionParameters:
 
     @classmethod
     def get_unsupported_keys(cls, parameters):
+        """The keys no expansion stores; one only FHIR's rules apply unless the default evaluation follows them, which
+        is asked only when such a key is given"""
         if not isinstance(parameters, dict):
             return []
-        return [key for key in parameters if key not in cls.SUPPORTED]
+        unsupported = [key for key in parameters if key not in cls.SUPPORTED]
+        if set(unsupported) & set(cls.FHIR_RULES_ONLY) and ExpansionEvaluation().fhir_rules:
+            unsupported = [key for key in unsupported if key not in cls.FHIR_RULES_ONLY]
+        return unsupported
 
     @classmethod
     def get_system_version(cls, parameters):

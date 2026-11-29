@@ -1,14 +1,17 @@
 """
-Tests for the version rules an expansion evaluation follows under FHIR's rules (ReferenceResolution.version_rules):
-wildcards in references and system-version, and a source's declared version algorithm. Each is checked with the rules
-on, and with them off, where an expansion evaluates as it always has. The code system is the HL7 Terminology Ecosystem IG's version case:
+Tests for the version rules an expansion evaluation follows under FHIR's rules (core.collections.version_rules,
+ReferenceResolution.version_rules): wildcards in references and system-version, a source's declared version algorithm,
+force- and check-system-version, and default-valueset-version. Each is checked with the rules on, and with them off,
+where an expansion evaluates as it always has. The code system is the HL7 Terminology Ecosystem IG's version case:
 1.0.0 has code1 and code2, 1.2.0 adds code3.
 """
 from mock import patch
 
-from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE
+from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, VERSION_CHECK_FAILED_TYPE
 from core.collections.evaluation import ExpansionEvaluation
-from core.collections.models import CollectionReference
+from core.collections.health import ExpansionHealth
+from core.collections.models import CollectionReference, ExpansionParameters
+from core.collections.serializers import ExpansionParametersValidationMixin
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.common.models import ReferenceResolution
 from core.common.tests import OCLTestCase
@@ -202,3 +205,152 @@ class VersionAlgorithmTest(VersionRulesTestMixin, OCLTestCase):
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
         self.assertEqual(self.expand(), {'code1', 'code2', 'code3'})
 
+
+class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
+    FORCE = {'force-system-version': f'{CODE_SYSTEM}|1.0.x'}
+    CHECK = {'check-system-version': f'{CODE_SYSTEM}|1.0.x'}
+
+    def test_force_overrides_the_version_a_reference_names(self):
+        self.reference(system=CODE_SYSTEM, version='1.2.0')
+        self.assertEqual(self.expand(ON, **self.FORCE), {'code1', 'code2'})
+        self.assertEqual((self.evaluated(), self.explicit()), ({'1.0.0'}, set()))
+
+    def test_force_overrides_a_version_that_does_not_exist(self):
+        """The IG's vs-expand-v-wb-force: an include of version 1, forced to 1.0.x"""
+        self.reference(system=CODE_SYSTEM, version='1')
+        self.assertEqual(self.expand(ON, **self.FORCE), {'code1', 'code2'})
+        self.assertEqual(self.unresolved(), [])
+
+    def test_force_overrides_system_version(self):
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(
+            self.expand(ON, **self.FORCE, **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2'})
+
+    def test_force_naming_no_version_leaves_the_reference_unresolved(self):
+        self.reference(system=CODE_SYSTEM, version='1.2.0')
+        self.assertEqual(self.expand(ON, **{'force-system-version': f'{CODE_SYSTEM}|9.x'}), set())
+        self.assertEqual(self.unresolved(), [{
+            'url': CODE_SYSTEM, 'namespace': None, 'version': '1.2.0', 'type': 'reference.system',
+            'parameter': f'{CODE_SYSTEM}|9.x'}])
+
+    def test_force_applies_by_repository_whatever_url_the_reference_uses(self):
+        self.reference(system=self.source.uri, version='1.2.0')
+        self.assertEqual(self.expand(ON, **self.FORCE), {'code1', 'code2'})
+
+    def test_force_reaches_exclusions(self):
+        self.reference(system=CODE_SYSTEM, version='1.2.0')
+        self.reference(include=False, system=CODE_SYSTEM, version='1.2.0', code='code3')
+        self.reference(include=False, system=CODE_SYSTEM, version='1.2.0', code='code2')
+        self.assertEqual(self.expand(ON, **self.FORCE), {'code1'})
+
+    def test_check_supplies_the_version_when_nothing_else_names_one(self):
+        """The IG's vs-expand-v-n-check: no version, a check for 1.0.x: 1.0.0"""
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(self.expand(ON, **self.CHECK), {'code1', 'code2'})
+        self.assertEqual(self.evaluated(), {'1.0.0'})
+        self.assertEqual(self.unresolved(), [])
+
+    def test_a_version_the_check_does_not_name_is_a_failed_check(self):
+        """The IG's vs-expand-v2-check: an include of 1.2.0 with a check for 1.0.x"""
+        reference = self.reference(system=CODE_SYSTEM, version='1.2.0')
+        self.assertEqual(self.expand(ON, **self.CHECK), {'code1', 'code2', 'code3'})
+        self.assertEqual(self.unresolved(), [{
+            'url': reference.expression, 'namespace': None, 'system': CODE_SYSTEM, 'version': '1.2.0',
+            'check': '1.0.x', 'type': VERSION_CHECK_FAILED_TYPE}])
+
+        self.collection.references.update(version='1.0.0')
+        self.expand(ON)
+        self.assertEqual(self.unresolved(), [])  # re-evaluated: it passes now
+
+    def test_system_version_comes_before_the_check(self):
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(
+            self.expand(ON, **self.CHECK, **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2', 'code3'})
+        self.assertEqual([entry['version'] for entry in self.unresolved(VERSION_CHECK_FAILED_TYPE)], ['1.2.0'])
+
+    def test_a_failed_check_is_its_own_health_reason(self):
+        reference = self.reference(system=CODE_SYSTEM, version='1.2.0')
+        self.expand(ON, **self.CHECK)
+        reasons = {reason['code']: reason['count'] for reason in ExpansionHealth(self.expansion).compute()['reasons']}
+        self.assertEqual(reasons['version_check_failed'], 1)
+        self.assertNotIn('unresolved_references', reasons)
+        self.assertEqual(self.unresolved()[0]['url'], reference.expression)
+
+    def test_without_the_rules_both_are_stored_and_not_applied(self):
+        self.reference(system=CODE_SYSTEM, version='1.2.0')
+        self.reference(system=CODE_SYSTEM, code='code3', include=False)
+        for evaluation in (OFF, None):
+            with self.subTest(evaluation=evaluation):
+                self.assertEqual(self.expand(evaluation, **self.FORCE, **self.CHECK), {'code1', 'code2'})
+                self.assertEqual(self.unresolved(), [])
+                self.assertEqual(self.explicit(), {'1.2.0'})
+
+
+class DefaultValueSetVersionTest(VersionRulesTestMixin, OCLTestCase):
+    """Two releases of a value set: 1.0.0 holds code1, 2.0.0 (the latest) code2"""
+
+    def setUp(self):
+        super().setUp()
+        self.value_set = OrganizationCollectionFactory(organization=self.source.organization, canonical_url=VALUE_SET)
+        self.value_set_versions = {
+            version: self.value_set_release(version, code)
+            for version, code in (('1.0.0', 'code1'), ('2.0.0', 'code2'))}
+        self.reference(system=self.source.uri, valueset=[VALUE_SET])
+
+    def value_set_release(self, version, code):
+        release = OrganizationCollectionFactory(
+            mnemonic=self.value_set.mnemonic, organization=self.value_set.organization, version=version,
+            released=True, canonical_url=VALUE_SET)
+        expansion = ExpansionFactory(collection_version=release, mnemonic='e1')
+        expansion.concepts.add(self.concepts[code].get_latest_version())
+        release.expansion_uri = expansion.uri
+        release.save()
+        return release
+
+    def test_the_version_given_for_a_value_set_named_without_one(self):
+        """The IG's indirect-expand-zero-pinned"""
+        self.assertEqual(self.expand(ON), {'code2'})
+        self.assertEqual(self.expand(ON, **{'default-valueset-version': f'{VALUE_SET}|1.0.0'}), {'code1'})
+        self.assertEqual(
+            set(self.expansion.evaluated_collection_versions.values_list('version', flat=True)), {'1.0.0'})
+
+    def test_one_that_does_not_exist_is_not_found_and_never_falls_back(self):
+        """The IG's indirect-expand-zero-pinned-wrong"""
+        self.assertEqual(self.expand(ON, **{'default-valueset-version': f'{VALUE_SET}|3.0.0'}), set())
+        self.assertEqual(self.unresolved(), [{'url': VALUE_SET, 'namespace': None, 'type': 'reference.valueset'}])
+
+    def test_a_value_set_named_with_a_wildcard(self):
+        self.collection.references.update(valueset=[f'{VALUE_SET}|1.x'])
+        self.assertEqual(self.expand(ON), {'code1'})
+        self.assertEqual(
+            set(self.expansion.explicit_collection_versions.values_list('version', flat=True)), {'1.0.0'})
+        self.assertEqual(self.expand(OFF), set())
+
+    def test_a_version_the_reference_names_wins(self):
+        self.collection.references.update(valueset=[f'{VALUE_SET}|2.0.0'])
+        self.assertEqual(self.expand(ON, **{'default-valueset-version': f'{VALUE_SET}|1.0.0'}), {'code2'})
+
+    def test_it_comes_before_the_value_set_lock(self):
+        reference = self.collection.references.first()
+        reference.set_evaluation(ON)
+        reference.set_valueset_locks([self.value_set_versions['1.0.0']])
+        self.assertEqual(reference.resolve_valueset_version(VALUE_SET), self.value_set_versions['1.0.0'])
+        reference.set_valueset_locks([self.value_set_versions['1.0.0']], {VALUE_SET: '2.0.0'})
+        self.assertEqual(reference.resolve_valueset_version(VALUE_SET), self.value_set_versions['2.0.0'])
+
+    def test_without_the_rules_it_is_not_applied(self):
+        for evaluation in (OFF, None):
+            with self.subTest(evaluation=evaluation):
+                self.assertEqual(
+                    self.expand(evaluation, **{'default-valueset-version': f'{VALUE_SET}|1.0.0'}), {'code2'})
+
+    def test_the_api_accepts_it_only_under_the_rules(self):
+        parameters = {'default-valueset-version': f'{VALUE_SET}|1.0.0'}
+        self.assertEqual(ExpansionParameters.get_unsupported_keys(parameters), ['default-valueset-version'])
+        with self.assertRaises(Exception):
+            ExpansionParametersValidationMixin.validate_parameters(parameters)
+
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.assertEqual(ExpansionParameters.get_unsupported_keys(parameters), [])
+        self.assertEqual(ExpansionParametersValidationMixin.validate_parameters(parameters), parameters)
+        self.assertEqual(ExpansionParameters.get_unsupported_keys({'nope': 1}), ['nope'])
