@@ -1479,8 +1479,8 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         is_collection = repo_version.is_collection
         if repo_version.is_head and not is_collection:
             return self.get_hierarchy_related_queryset(relation).filter(**filters)
-        return self.get_version_hierarchy_queryset(
-            relation, repo_version, Concept.objects.filter(**filters), as_at_head=is_collection)
+        return self.get_version_hierarchy_queryset(  # deleted rows are no part of a version's hierarchy here
+            relation, repo_version, Concept.objects.filter(**filters, is_active=True), as_at_head=is_collection)
 
     def get_hierarchy_ids(self):
         """This concept's rows whose hierarchy links count as its own: itself, its HEAD and its latest version."""
@@ -1712,9 +1712,10 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
             map_types=None, exclude_map_types=None, return_map_types=ALL, equivalency_map_types=None,
             cascade_mappings=True, cascade_hierarchy=True, cascade_levels=ALL,
             include_retired=False, reverse=False, omit_if_exists_in=None,
-            include_self=True, max_results=1000, max_results_strict=False,
+            include_self=True, max_results=1000, max_results_strict=False, expansion=None,
     ):
         """
+        In a collection version, `expansion` is the expansion it walks; by default the version's default one.
         `max_results` is checked between levels, so one wide level can return far more. With
         `max_results_strict` the walk stops as soon as the running total reaches `max_results`, even mid-level,
         and the result is trimmed to `max_results` ($clone uses it to know it is over its budget).
@@ -1797,7 +1798,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                                 mappings_criteria=mappings_criteria, cascade_mappings=cascade_mappings,
                                 cascade_hierarchy=cascade_hierarchy,
                                 include_retired=include_retired, reverse=reverse, is_collection=is_collection,
-                                return_map_types_criteria=return_map_types_criteria
+                                return_map_types_criteria=return_map_types_criteria, expansion=expansion
                             )
                             cascaded.append(concept.versioned_object_id)
                             concept_ids.update(
@@ -1821,9 +1822,10 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
             map_types=None, exclude_map_types=None, return_map_types=ALL, equivalency_map_types=None,
             cascade_mappings=True, cascade_hierarchy=True, cascade_levels=ALL,
             include_retired=False, reverse=False, omit_if_exists_in=None,
-            include_self=True, max_results=1000, max_results_strict=False
+            include_self=True, max_results=1000, max_results_strict=False, expansion=None
     ):
         """
+        In a collection version, `expansion` is the expansion it walks; by default the version's default one.
         With `max_results_strict` the walk stops once `max_results` entries are collected, trimming the last
         concept's entries to fit; concepts left unvisited keep `terminal=None`.
         """
@@ -1892,7 +1894,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                         cascade_hierarchy=cascade_hierarchy,
                         include_retired=include_retired, include_self=False,
                         reverse=reverse, is_collection=is_collection,
-                        return_map_types_criteria=return_map_types_criteria
+                        return_map_types_criteria=return_map_types_criteria, expansion=expansion
                     )
                     concept_ids = list(
                         cascaded_entries['concepts'].union(
@@ -1927,9 +1929,9 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
 
         return self
 
-    def get_cascaded_resources(self, **kwargs):
+    def get_cascaded_resources(self, expansion=None, **kwargs):
         if kwargs.pop('is_collection', None):
-            return self.get_cascaded_resources_for_collection_version(**kwargs)
+            return self.get_cascaded_resources_for_collection_version(expansion=expansion, **kwargs)
         return self.get_cascaded_resources_for_source_version(**kwargs)
 
     def get_cascaded_resources_for_source_version(self, **kwargs):
@@ -2033,7 +2035,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
     def cascaded_resources_forward_for_collection_version(  # pylint: disable=too-many-arguments,too-many-locals
             self, repo_version, source_mappings=True, source_to_concepts=True, mappings_criteria=None,
             cascade_mappings=True, cascade_hierarchy=True, include_retired=False,
-            include_self=True, return_map_types_criteria=None
+            include_self=True, return_map_types_criteria=None, expansion=None
     ):
         from core.mappings.models import Mapping
         mappings = Mapping.objects.none()
@@ -2043,7 +2045,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         return_map_types_criteria = return_map_types_criteria if return_map_types_criteria is False else (
                 return_map_types_criteria or Q()
         )
-        expansion = repo_version.expansion
+        expansion = expansion or repo_version.expansion
         if not expansion:
             return result
         if cascade_mappings and (source_mappings or source_to_concepts):
@@ -2056,8 +2058,8 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                 result['mappings'] = mappings.filter(return_map_types_criteria).order_by('map_type', 'sort_weight')
         if source_to_concepts:
             if cascade_hierarchy:
-                hierarchy_queryset = self.get_hierarchy_queryset(  # the expansion's concepts, not deleted ones
-                    'child_concepts', repo_version, {'expansion_set': expansion, 'is_active': True})
+                hierarchy_queryset = self.get_hierarchy_queryset(
+                    'child_concepts', repo_version, {'expansion_set': expansion})
                 if not include_retired:
                     hierarchy_queryset = hierarchy_queryset.filter(retired=False)
                 result['hierarchy_concepts'] = result['hierarchy_concepts'].union(hierarchy_queryset)
@@ -2074,7 +2076,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
     def cascaded_resources_reverse_for_collection_version(  # pylint: disable=too-many-arguments,too-many-locals
             self, repo_version, source_mappings=True, source_to_concepts=True, mappings_criteria=None,
             cascade_mappings=True, cascade_hierarchy=True, include_retired=False,
-            include_self=True, return_map_types_criteria=None
+            include_self=True, return_map_types_criteria=None, expansion=None
     ):
         from core.mappings.models import Mapping
         mappings = Mapping.objects.none()
@@ -2084,7 +2086,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         return_map_types_criteria = return_map_types_criteria if return_map_types_criteria is False else (
                 return_map_types_criteria or Q()
         )
-        expansion = repo_version.expansion
+        expansion = expansion or repo_version.expansion
 
         if not expansion:
             return result
@@ -2099,8 +2101,8 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                 result['mappings'] = mappings.filter(return_map_types_criteria).order_by('map_type', 'sort_weight')
         if source_to_concepts:
             if cascade_hierarchy:
-                hierarchy_queryset = self.get_hierarchy_queryset(  # the expansion's concepts, not deleted ones
-                    'parent_concepts', repo_version, {'expansion_set': expansion, 'is_active': True})
+                hierarchy_queryset = self.get_hierarchy_queryset(
+                    'parent_concepts', repo_version, {'expansion_set': expansion})
                 if not include_retired:
                     hierarchy_queryset = hierarchy_queryset.filter(retired=False)
                 result['hierarchy_concepts'] = result['hierarchy_concepts'].union(hierarchy_queryset)

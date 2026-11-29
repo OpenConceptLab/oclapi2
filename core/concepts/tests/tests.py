@@ -3147,6 +3147,20 @@ class ConceptTest(OCLTestCase):
         for version in (HEAD, 'v1'):
             self.assert_cascade_reaches_every_row(self.collection_holding(heads.values(), version), heads)
 
+    def test_cascade_in_a_release_leaves_out_a_deleted_row(self):
+        """The links of a deleted row a release holds are no part of its hierarchy, nor is the row."""
+        _, release, rows = release_with_a_link_to_an_older_row()
+        deleted_row = ConceptFactory(
+            parent=rows['child'].parent, mnemonic='child', version='v2.deleted', is_active=False,
+            versioned_object=rows['child'].versioned_object, is_latest_version=False, sources=[release])
+        rows['child'].parent_concepts.clear()
+        deleted_row.parent_concepts.add(rows['parent'])
+
+        self.assertEqual(list(rows['child'].cascade(repo_version=release, reverse=True)['concepts']), [rows['child']])
+        self.assertEqual(
+            sorted(rows['parent'].cascade(repo_version=release)['concepts'].values_list('id', flat=True)),
+            [rows['parent'].id])
+
     @staticmethod
     def collection_holding(rows, version=HEAD):
         collection = OrganizationCollectionFactory(version=version)

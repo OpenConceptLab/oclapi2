@@ -2117,6 +2117,22 @@ class SourceTest(OCLTestCase):
 
         self.assertEqual(sorted(concept.display_name for concept in added_concepts), ['parent', 'top'])
 
+    def test_clone_with_cascade_refuses_a_walk_its_budget_stopped_even_with_rows_of_one_concept(self):
+        """A release holding two rows of a parent: the walk stops at the budget on rows, before the grandparent, so
+        the clone is refused rather than cloned in part."""
+        _, release, rows = release_with_a_link_to_an_older_row()
+        parent = rows['parent']
+        ConceptFactory(parent=parent.parent, mnemonic='parent', version='v2.dup',
+                       versioned_object=parent.versioned_object, is_latest_version=False, sources=[release])
+        target = OrganizationSourceFactory(mnemonic='target')
+
+        with self.assertRaises(CloneLimitExceeded):
+            target.clone_with_cascade(
+                concept_to_clone=rows['child'], user=target.created_by, resource_budget=2, repo_version=release,
+                cascade_mappings=False, reverse=True)
+
+        self.assertFalse(target.concepts_set.exists())
+
     def test_clone_with_cascade_refuses_over_resource_budget(self):
         parent = self._source_with_wide_concept()
         source2 = OrganizationSourceFactory(mnemonic='source2')

@@ -2364,6 +2364,38 @@ class ConceptMappingsViewTest(OCLAPITestCase):
 
 
 class ConceptCascadeViewTest(OCLAPITestCase):
+    def test_a_collection_version_s_named_expansion_is_the_one_walked(self):
+        """Under a named expansion, $cascade walks that expansion, its hierarchy and its mappings; the version's own
+        route walks its default expansion."""
+        source = OrganizationSourceFactory()
+        parent, child, target = (ConceptFactory(parent=source) for _ in range(3))
+        child.parent_concepts.add(parent)
+        mapping = MappingFactory(from_concept=parent, to_concept=target, parent=source, map_type='Q-AND-A')
+        collection = OrganizationCollectionFactory(version='v1')
+        default = ExpansionFactory(collection_version=collection, mnemonic='default')
+        collection.expansion_uri = default.uri
+        collection.save()
+        default.concepts.add(target)
+        named = ExpansionFactory(collection_version=collection, mnemonic='named')
+        named.concepts.add(parent, child, target)
+        named.mappings.add(mapping)
+
+        def urls(path, query=''):
+            response = self.client.get(
+                f'{collection.uri}{path}concepts/{parent.mnemonic}/$cascade/?method=sourceToConcepts{query}')
+            self.assertEqual(response.status_code, 200, response.data)
+            return sorted(entry['url'] for entry in response.data['entry'])
+
+        self.assertEqual(urls('expansions/named/'), sorted([parent.uri, child.uri, target.uri, mapping.uri]))
+        self.assertEqual(urls(''), [parent.uri])  # the default expansion holds neither the child nor the mapping
+        self.assertEqual(self.client.get(
+            f'{collection.uri}expansions/unknown/concepts/{parent.mnemonic}/$cascade/').status_code, 404)
+        response = self.client.get(
+            f'{collection.uri}expansions/named/concepts/{parent.mnemonic}/$cascade/?method=sourceToConcepts'
+            '&view=hierarchy')
+        self.assertEqual(sorted(entry['url'] for entry in response.data['entry']['entries']),
+                         sorted([child.uri, target.uri, mapping.uri]))
+
     def test_a_release_whose_child_links_to_an_older_row_of_its_parent(self):
         """$cascade over a release in LOINC 2.81's shape: child's row links to a row of parent the release doesn't hold.
         Each concept's release row is reached, down and up, flat and as a hierarchy."""

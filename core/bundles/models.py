@@ -12,10 +12,11 @@ TRUTHY = get_truthy_values()
 
 class Bundle:
     def __init__(  # pylint: disable=too-many-arguments
-            self, root, repo_version, params=None, verbose=False, requested_url=None, user=None):
+            self, root, repo_version, params=None, verbose=False, requested_url=None, user=None, expansion=None):
         params = params or {}
         self.user = user
         self.repo_version = repo_version
+        self.expansion = expansion  # in a collection version, the expansion to walk; None for its default one
         self.params = params
         self.verbose = verbose
         self.listing = params.get('listing', '') in TRUTHY
@@ -160,7 +161,7 @@ class Bundle:
             return_map_types=self.return_map_types,
             omit_if_exists_in=self.omit_if_exists_in,
             equivalency_map_types=self.equivalency_map_types,
-            include_self=self.include_self, max_results_strict=True
+            include_self=self.include_self, max_results_strict=True, expansion=self.expansion
         )
         self.truncated = bool(get(result, 'truncated'))
         self.concepts = get(result, 'concepts')
@@ -183,7 +184,7 @@ class Bundle:
             reverse=self.reverse,
             return_map_types=self.return_map_types,
             omit_if_exists_in=self.omit_if_exists_in,
-            equivalency_map_types=self.equivalency_map_types, max_results_strict=True
+            equivalency_map_types=self.equivalency_map_types, max_results_strict=True, expansion=self.expansion
         )
 
         self.truncated = self.root.cascade_truncated
