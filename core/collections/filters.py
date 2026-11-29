@@ -14,7 +14,8 @@ fields stay on the index.
   concept, also its hierarchy (HIERARCHY_OPS), walked with $cascade: hierarchy only, through retired concepts,
   complete or too costly: at request time, a walk past REFERENCE_HIERARCHY_FILTER_LIMIT concepts raises
   EvaluationTooCostly.
-- Codes are matched ignoring case when the source says it isn't case-sensitive.
+- Codes are matched ignoring case when the source says it isn't case-sensitive. A regex on codes matches a code as FHIR
+  spells it: OCL stores one with reserved characters percent-encoded (ICD-11's ND53.Y&XK70 as ND53.Y%26XK70).
 """
 import json
 import re
@@ -27,6 +28,7 @@ from django.db.models.lookups import In
 
 from core.collections.evaluation import EvaluationTooCostly
 from core.common.constants import ALL
+from core.common.utils import decode_string
 from core.concepts.models import Concept, ConceptName, ConceptDescription
 
 OP_EQUAL = '='
@@ -74,6 +76,12 @@ def compile_regex(pattern):
     except re2.error as error:
         detail = error.args[0] if error.args else error
         raise FilterRegexError(detail.decode() if isinstance(detail, bytes) else str(detail)) from error
+
+
+def fhir_spelling(code):
+    """A stored code as FHIR spells it, decoded as core.fhir.ops.concepts.fhir_code decodes it (percent-encoding only:
+    a + stays a +)"""
+    return decode_string(code, plus=False)
 
 
 def listed(value):
@@ -286,7 +294,7 @@ class DatabaseFilter:
         if self.extras_key is not None:
             return self.extras_texts(queryset)
         if self.prop in CODE_PROPERTIES:
-            return ((concept_id, [code]) for concept_id, code in self.paged(queryset, 'mnemonic'))
+            return ((concept_id, [fhir_spelling(code)]) for concept_id, code in self.paged(queryset, 'mnemonic'))
         if self.prop == DISPLAY:
             rows = self.paged(queryset.annotate(display=display_expression()), 'display')
             return ((concept_id, [display]) for concept_id, display in rows if display is not None)

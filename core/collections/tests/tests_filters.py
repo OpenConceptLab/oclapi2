@@ -6,7 +6,8 @@ from django.test import override_settings, tag
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE
 from core.collections.dry_runs import ExpansionDryRun
 from core.collections.evaluation import ExpansionEvaluation, EvaluationTooCostly
-from core.collections.filters import compile_regex, FilterRegexError, value_texts, display_expression, HIERARCHY_OPS
+from core.collections.filters import compile_regex, FilterRegexError, value_texts, display_expression, HIERARCHY_OPS, \
+    fhir_spelling
 from core.collections.models import CollectionReference, Collection
 from core.collections.parsers import CollectionReferenceExpressionStringParser
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
@@ -15,6 +16,7 @@ from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, ConceptDescriptionFactory, \
     release_with_a_link_to_an_older_row
+from core.fhir.ops.concepts import fhir_code
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.toggles.models import Toggle
 from core.users.tests.factories import UserProfileFactory
@@ -89,6 +91,18 @@ class DatabaseFilterTest(OCLTestCase):
         self.assertEqual(self.codes(('concept', '=', 'a1')), [])
         self.assertEqual(self.codes(('concept', '=', 'a1'), source=self.insensitive), ['A1'])
         self.assertEqual(self.codes(('concept', 'not-in', 'a1,C3'), source=self.insensitive), ['B2', 'D4', 'E5'])
+
+    def test_a_code_regex_matches_the_code_as_fhir_spells_it(self):
+        """OCL stores a code with reserved characters percent-encoded; a pattern is written for the code as FHIR
+        spells it, as FHIR's operations answer with it"""
+        stored = ('ND53.Y%26XK70', '1%2B1', 'a+b', 'B2')
+        source = OrganizationSourceFactory()
+        for code in stored:
+            ConceptFactory(parent=source, mnemonic=code)
+        self.assertEqual(self.codes(('code', 'regex', 'ND53\\.Y&XK70'), source=source), ['ND53.Y%26XK70'])
+        self.assertEqual(self.codes(('concept', 'regex', '1\\+1|a\\+b'), source=source), ['1%2B1', 'a+b'])
+        self.assertEqual(self.codes(('code', 'regex', '.*%.*'), source=source), [])
+        self.assertEqual([fhir_spelling(code) for code in stored], [fhir_code(code) for code in stored])
 
     def test_keyword_fields_as_the_index_matches_them(self):
         self.assertEqual(self.codes(('concept_class', '=', 'DIAGNOSIS')), ['A1', 'c3'])  # case ignored
