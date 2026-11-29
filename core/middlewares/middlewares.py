@@ -193,11 +193,11 @@ class RequireAuthenticationMiddleware(BaseMiddleware):
         '/toggles',
         '/locales',
         '/events',
-        # the global FHIR base's CapabilityStatement, which a FHIR client reads before it signs in; the rest of the
-        # FHIR API needs a token like any other path (OpenConceptLab/ocl_online#795)
-        '/fhir',
-        '/fhir/metadata',
     }
+    # the global FHIR base's CapabilityStatement, which a FHIR client reads before it signs in, matched as routed (and
+    # /fhir, which Django redirects to /fhir/); the rest of the FHIR API needs a token like any other path
+    # (OpenConceptLab/ocl_online#795)
+    fhir_capability_paths = {'/fhir', '/fhir/', '/fhir/metadata', '/fhir/metadata/'}
     forbidden_response = {
         'detail': 'Authentication required. Anonymous API access is disabled.',
         'upgrade_url': 'https://openconceptlab.org/pricing',
@@ -227,7 +227,7 @@ class RequireAuthenticationMiddleware(BaseMiddleware):
 
     def is_request_allowed(self, request):
         """Return whether the current request can bypass authentication enforcement."""
-        if request.method == 'OPTIONS' or request.META.get('HTTP_USER_AGENT', '').startswith('ELB-HealthChecker'):
+        if request.method == 'OPTIONS':
             return True
 
         return self.is_exempt_path(request.path) or self.has_approved_client_header(request) or \
@@ -270,7 +270,7 @@ class RequireAuthenticationMiddleware(BaseMiddleware):
     def is_exempt_path(cls, path):
         """Return whether a request path must remain accessible to anonymous users."""
         normalized_path = path.rstrip('/') or '/'
-        if normalized_path in cls.exempt_exact_paths:
+        if normalized_path in cls.exempt_exact_paths or path in cls.fhir_capability_paths:
             return True
 
         if any(path.startswith(prefix) for prefix in cls.exempt_path_prefixes):

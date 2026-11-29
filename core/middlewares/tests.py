@@ -212,12 +212,12 @@ class RequireAuthenticationMiddlewareTest(SimpleTestCase):
 
         self.assertEqual(response.status_code, 200)
 
-    def test_allows_elb_health_checker_request(self):
-        """Infrastructure health checks should bypass the gate."""
-        response = self.middleware(
-            self.make_request('/orgs/OCL/', HTTP_USER_AGENT='ELB-HealthChecker/2.0')
-        )
+    def test_a_health_checker_user_agent_is_no_bypass(self):
+        """Anyone can send the load balancer's User-Agent; its health checks call /version/, which is exempt."""
+        response = self.middleware(self.make_request('/orgs/OCL/', HTTP_USER_AGENT='ELB-HealthChecker/2.0'))
+        self.assertEqual(response.status_code, 403)
 
+        response = self.middleware(self.make_request('/version/', HTTP_USER_AGENT='ELB-HealthChecker/2.0'))
         self.assertEqual(response.status_code, 200)
 
     def test_allows_exempt_exact_paths(self):

@@ -314,7 +314,8 @@ class RequireAuthenticationOnFhirPathsTest(SimpleTestCase):
     def test_anonymous_access_to_the_global_base_is_a_403_outcome(self):
         for path in ('/fhir/CodeSystem/$lookup?system=x&code=1', '/fhir/CodeSystem/', '/fhir/CodeSystem/6885',
                      '/fhir/ValueSet/$expand?url=x', '/fhir/ConceptMap/$translate', '/fhir/$versions',
-                     '/fhir/metadata/../CodeSystem/', '/fhir/metadata/CodeSystem/', '/fhir/metadataX'):
+                     '/fhir/metadata/../CodeSystem/', '/fhir/metadata/CodeSystem/', '/fhir/metadataX',
+                     '/fhir/metadata//', '/fhir//'):
             with self.subTest(path=path):
                 response = self.answer(path)
                 self.assertEqual(response.status_code, 403)
@@ -349,13 +350,15 @@ class RequireAuthenticationOnFhirPathsTest(SimpleTestCase):
         self.assertIn('detail', json.loads(response.content))
 
 
-@override_settings(FHIR_SUBDOMAIN=None, **ANONYMOUS_ACCESS_OFF)
+@override_settings(FHIR_SUBDOMAIN='fhir', **ANONYMOUS_ACCESS_OFF)
 class TokensAtTheGlobalBaseTest(OCLTestCase):
     """
-    With anonymous access off, the whole middleware stack lets an OCL API token or a sign-in bearer token through to the
-    global base, GET and POST, and answers no token or a bad one with a 403 outcome (OpenConceptLab/ocl_online#795).
+    On the FHIR host with anonymous access off, the whole middleware stack lets an OCL API token or a sign-in bearer
+    token through to the global base, GET and POST, and answers no token or a bad one with a 403 outcome
+    (OpenConceptLab/ocl_online#795).
     """
     system = 'https://CIELterminology.org'
+    host = 'fhir.example.org'
 
     @classmethod
     def setUpTestData(cls):
@@ -367,24 +370,33 @@ class TokensAtTheGlobalBaseTest(OCLTestCase):
         release = source(org, 'CIEL', 'v1', released=True, canonical_url=cls.system)
         ConceptFactory(parent=head, mnemonic='117053', sources=[release])
 
+    def setUp(self):
+        super().setUp()
+        self.client = APIClient(HTTP_HOST=self.host)
+
     def lookup(self, **headers):
-        return APIClient().get('/fhir/CodeSystem/$lookup', {'system': self.system, 'code': '117053'}, **headers)
+        return self.client.get('/fhir/CodeSystem/$lookup', {'system': self.system, 'code': '117053'}, **headers)
+
+    def post_lookup(self, **headers):
+        return self.client.post(
+            '/fhir/CodeSystem/$lookup', json.dumps({'resourceType': 'Parameters', 'parameter': [
+                {'name': 'system', 'valueUri': self.system}, {'name': 'code', 'valueCode': '117053'}]}),
+            content_type='application/fhir+json', **headers)
 
     def assert_answered_for_the_user(self, response):
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(json.loads(response.content)['resourceType'], 'Parameters')
         self.assertEqual(response[REQUEST_USER_HEADER], 'fhir-caller')
 
+    def assert_refused(self, response):
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(outcome_issue(response), 'error|login|invalid-data')
+
     def test_an_api_token_is_answered(self):
-        self.assert_answered_for_the_user(self.lookup(HTTP_AUTHORIZATION=f'Token {self.user.get_token()}'))
+        token = f'Token {self.user.get_token()}'
 
-    def test_an_api_token_post_is_answered(self):
-        response = APIClient().post(
-            '/fhir/CodeSystem/$lookup', json.dumps({'resourceType': 'Parameters', 'parameter': [
-                {'name': 'system', 'valueUri': self.system}, {'name': 'code', 'valueCode': '117053'}]}),
-            content_type='application/fhir+json', HTTP_AUTHORIZATION=f'Token {self.user.get_token()}')
-
-        self.assert_answered_for_the_user(response)
+        self.assert_answered_for_the_user(self.lookup(HTTP_AUTHORIZATION=token))
+        self.assert_answered_for_the_user(self.post_lookup(HTTP_AUTHORIZATION=token))
 
     def test_a_sign_in_bearer_token_is_answered(self):
         """A Keycloak access token, checked by the sign-in service's authentication class."""
@@ -400,20 +412,24 @@ class TokensAtTheGlobalBaseTest(OCLTestCase):
             authentication_class=SignInAuthentication, token_type='Bearer', authentication_backend_class=ModelBackend)
         with self.settings(TEST_MODE=False), patch('core.services.auth.core.AuthService.get', return_value=sign_in):
             self.assert_answered_for_the_user(self.lookup(HTTP_AUTHORIZATION='Bearer valid-sign-in-token'))
-            refused = self.lookup(HTTP_AUTHORIZATION='Bearer expired-sign-in-token')
+            self.assert_answered_for_the_user(self.post_lookup(HTTP_AUTHORIZATION='Bearer valid-sign-in-token'))
+            self.assert_refused(self.lookup(HTTP_AUTHORIZATION='Bearer expired-sign-in-token'))
 
-        self.assertEqual(refused.status_code, 403)
-        self.assertEqual(outcome_issue(refused), 'error|login|invalid-data')
+    def test_a_token_with_a_signed_in_session_is_answered(self):
+        """A token still works for a caller that also sends a signed-in session cookie."""
+        self.client.force_login(self.user)
+
+        with self.settings(TEST_MODE=False):
+            self.assert_answered_for_the_user(self.lookup(HTTP_AUTHORIZATION=f'Token {self.user.get_token()}'))
 
     def test_no_token_or_a_bad_one_is_a_403_outcome(self):
         for headers in ({}, {'HTTP_AUTHORIZATION': 'Token not-a-token'}):
             with self.subTest(headers=headers):
-                response = self.lookup(**headers)
-                self.assertEqual(response.status_code, 403)
-                self.assertEqual(outcome_issue(response), 'error|login|invalid-data')
+                self.assert_refused(self.lookup(**headers))
+                self.assert_refused(self.post_lookup(**headers))
 
     def test_the_capability_statement_needs_no_token(self):
-        response = APIClient().get('/fhir/metadata')
+        response = self.client.get('/fhir/metadata')
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(json.loads(response.content)['resourceType'], 'CapabilityStatement')
