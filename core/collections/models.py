@@ -2327,11 +2327,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         # the namespace its own references and system-version resolve in, read once: a toggle read per reference
         owner_namespace = self.get_system_version_namespace(self.collection_version.parent_url)
         include_system_versions = []
+        unresolved_system_versions = []
         # one evaluation for the build's own questions, so OCL's toggle is read once at most
         build_evaluation = evaluation or ExpansionEvaluation()
-        # the version parameters as FHIR's rules apply them (None without those rules, or without such parameters)
-        version_rules = VersionRules.of(self, build_evaluation) if should_reevaluate else None
-        value_set_versions = version_rules.value_set_versions if version_rules else None
         system_versions = ExpansionParameters.get_system_version(self.parameters)
         if should_reevaluate and system_versions:
             namespace = owner_namespace
@@ -2342,7 +2340,14 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 if version.id:
                     include_system_versions.append(version)
                 else:
-                    unresolved_repo_versions.append({'url': _system, 'type': self.SYSTEM_VERSION_UNRESOLVED_TYPE})
+                    unresolved_system_versions.append({'url': _system, 'type': self.SYSTEM_VERSION_UNRESOLVED_TYPE})
+        # the version parameters as FHIR's rules apply them: None without those rules, or without a parameter they
+        # apply differently (system-version only when an entry doesn't resolve)
+        version_rules = VersionRules.of(self, build_evaluation, bool(unresolved_system_versions)) \
+            if should_reevaluate else None
+        value_set_versions = version_rules.value_set_versions if version_rules else None
+        if not version_rules:  # under the rules, one counts only where it decides a reference's version
+            unresolved_repo_versions += unresolved_system_versions
 
         def get_ref_system_version(ref):
             if ref.system:
@@ -2790,11 +2795,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """The unresolved entry keys a reference's evaluation decides, whether it resolves them or not"""
         keys = {('reference.valueset', valueset) for valueset in reference.valueset or []}
         keys.add((UNRESOLVED_FILTER_TYPE, reference.expression, reference.include))
-        keys.add((VERSION_CHECK_FAILED_TYPE, reference.expression))
         if reference.system:
             keys.add(('reference.system', reference.system, reference.version or None))
         if is_reevaluating:
             keys.add((UNRESOLVED_RESOURCE_VERSION_TYPE, reference.expression))
+            keys.add((VERSION_CHECK_FAILED_TYPE, reference.expression))
         return keys
 
     @classmethod

@@ -56,17 +56,20 @@ class VersionRules:
 
     def __init__(self, evaluation, namespace, parameters):
         self.evaluation, self.namespace, self.parameters = evaluation, namespace, parameters
+        self.repository_urls = {}  # by what a reference names, so references to one code system resolve it once
 
     @classmethod
-    def of(cls, expansion, evaluation):
+    def of(cls, expansion, evaluation, system_version_differs=False):
         """
-        The rules an expansion's parameters give under the evaluation, or None when it gives none or the evaluation
+        The rules an expansion's parameters give under the evaluation, or None: when it gives none the rules apply
+        differently (system-version only when `system_version_differs`: an entry doesn't resolve), or the evaluation
         doesn't follow FHIR's rules, which is asked only when it gives one.
         """
         from core.collections.models import ExpansionParameters
         parameters = ExpansionParameters.normalize_keys(expansion.parameters or {})
         given = {name: entries_of(parameters.get(name)) for name in PARAMETERS}
-        if not any(given.values()) or not evaluation.fhir_rules:
+        differs = [name for name in PARAMETERS if name != SYSTEM_VERSION or system_version_differs]
+        if not any(given[name] for name in differs) or not evaluation.fhir_rules:
             return None
         return cls(evaluation, expansion.get_system_version_namespace(expansion.collection_version.parent_url), given)
 
@@ -101,6 +104,12 @@ class VersionRules:
                 rules[repository_url] = VersionRule(entry, spec, version if version.id else None)
         return rules
 
+    def repository_url_of(self, reference):
+        key = (reference.system, reference.version, reference.resolution_namespace)
+        if key not in self.repository_urls:
+            self.repository_urls[key] = reference.system_repository_url
+        return self.repository_urls[key]
+
     @staticmethod
     def applies_to(reference):
         """A reference to a code system, but not one to a concept or mapping version, which keeps its own resolution"""
@@ -114,7 +123,7 @@ class VersionRules:
         """
         if not self.applies_to(reference) or not (self.force or self.system_version or self.check):
             return None
-        repository_url = reference.system_repository_url
+        repository_url = self.repository_url_of(reference)
         if repository_url in self.force:
             return self.force[repository_url]
         if not reference.is_versionless_expression:
@@ -123,7 +132,7 @@ class VersionRules:
 
     def failed_checks(self, reference, versions):
         """A failed check entry for each of the versions a reference used that its check-system-version doesn't name"""
-        rule = self.check.get(reference.system_repository_url) if self.check and self.applies_to(reference) else None
+        rule = self.check.get(self.repository_url_of(reference)) if self.check and self.applies_to(reference) else None
         if not rule:
             return []
         return [

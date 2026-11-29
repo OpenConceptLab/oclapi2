@@ -209,6 +209,11 @@ class VersionAlgorithmTest(VersionRulesTestMixin, OCLTestCase):
             self.assertEqual(self.expand(**parameters), {'code1', 'code2', 'code3'})
         self.assertEqual([call.args[0] for call in toggle_get.call_args_list].count(EXPANSION_FHIR_RULES_TOGGLE), 1)
 
+    def test_a_system_version_that_resolves_reads_no_toggle(self):
+        with patch.object(Toggle, 'get', wraps=Toggle.get) as toggle_get:
+            self.assertEqual(self.expand(**{'system-version': f'{CODE_SYSTEM}|1.0.0'}), {'code1', 'code2'})
+        self.assertNotIn(EXPANSION_FHIR_RULES_TOGGLE, [call.args[0] for call in toggle_get.call_args_list])
+
     def test_a_wildcard_system_version_reads_the_toggle_once_a_build(self):
         with patch.object(Toggle, 'get', wraps=Toggle.get) as toggle_get:
             self.assertEqual(self.expand(**{'system-version': f'{CODE_SYSTEM}|1.0.x'}), {'code1'})
@@ -286,11 +291,38 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         """Under the rules system-version decides before the check and the default, and never falls back"""
         self.reference(system=CODE_SYSTEM)
         self.assertEqual(self.expand(ON, **self.CHECK, **{'system-version': f'{CODE_SYSTEM}|9.x'}), set())
-        self.assertIn({'url': CODE_SYSTEM, 'namespace': None, 'version': None, 'type': 'reference.system',
-                       'parameter': f'{CODE_SYSTEM}|9.x'}, self.unresolved())
-        self.assertIn({'url': f'{CODE_SYSTEM}|9.x', 'type': 'expansion.parameters.system-version'}, self.unresolved())
-        # without the rules the reference falls back to its default, as before
+        self.assertEqual(self.unresolved(), [{'url': CODE_SYSTEM, 'namespace': None, 'version': None,
+                                              'type': 'reference.system', 'parameter': f'{CODE_SYSTEM}|9.x'}])
+        # without the rules the entry is unresolved and the reference falls back to its default, as before
         self.assertEqual(self.expand(OFF), {'code1', 'code2', 'code3'})
+        self.assertEqual(self.unresolved(), [{'url': f'{CODE_SYSTEM}|9.x', 'type': 'expansion.parameters.system-version'}])
+
+    def test_a_system_version_that_force_overrides_is_not_unresolved(self):
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(self.expand(ON, **self.FORCE, **{'system-version': f'{CODE_SYSTEM}|9.x'}), {'code1', 'code2'})
+        self.assertEqual(self.unresolved(), [])
+
+    def test_references_to_one_code_system_resolve_it_once(self):
+        def resolutions(codes):
+            self.collection.references.all().delete()
+            for code in codes:
+                self.reference(system=CODE_SYSTEM, code=code)
+            evaluation = ExpansionEvaluation(fhir_rules=True)
+            with patch.object(ExpansionEvaluation, 'resolve', wraps=evaluation.resolve) as resolve:
+                self.assertEqual(self.expand(evaluation, **self.FORCE, **self.CHECK), {'code1', 'code2'} & set(codes))
+            return resolve.call_count
+
+        self.assertEqual(resolutions(['code1']), resolutions(['code1', 'code2', 'code3', 'code1']))
+
+    def test_a_failed_check_survives_a_build_that_reuses_saved_results(self):
+        reference = self.reference(system=CODE_SYSTEM, version='1.2.0')
+        self.expand(ON, **self.CHECK)
+        self.assertEqual(len(self.unresolved(VERSION_CHECK_FAILED_TYPE)), 1)
+
+        # as the build after a reference is removed: the others' saved results, not evaluated again
+        self.expansion.add_references([reference], index=False, is_adding_all=True, attempt_reevaluate=False,
+                                      evaluation=ON)
+        self.assertEqual(len(self.unresolved(VERSION_CHECK_FAILED_TYPE)), 1)
 
     def test_a_check_reads_its_version_as_the_resolver_does(self):
         self.release('1.3.0+build', 'code1')
