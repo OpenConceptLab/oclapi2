@@ -119,7 +119,8 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
         expansion = self.value_set_version.expansion
         expansion.evaluated_source_versions.clear()
         expansion.explicit_source_versions.add(self.v100)
-        self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1'})
+        # evaluated again (a version recorded as named may have been chosen), where the version it names holds
+        self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2'})
         self.assertEqual(
             self.build(on(), **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2', 'code3'})
 
@@ -147,11 +148,12 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
         self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|9.0.0'}), set())
         self.assertEqual(self.expansion.unresolved_repo_versions, [{
             'url': CODE_SYSTEM, 'namespace': None, 'version': None, 'type': 'reference.system',
-            'parameter': f'{CODE_SYSTEM}|9.0.0', 'via': VALUE_SET, 'via_path': [[VALUE_SET, None]]}])
+            'parameter': f'{CODE_SYSTEM}|9.0.0', 'via': VALUE_SET, 'via_path': [[VALUE_SET, None]],
+            'via_versions': [self.value_set_version.id]}])
 
     def test_what_came_through_an_import_is_named_only_to_a_reader_who_can_view_it(self):
         self.build(on(), **{'system-version': f'{CODE_SYSTEM}|9.0.0'})
-        entry = self.expansion.unresolved_repo_versions[0]
+        entry = {key: value for key, value in self.expansion.unresolved_repo_versions[0].items() if key != 'via_versions'}
         self.assertEqual(self.expansion.get_unresolved_repo_versions_for(None), [entry])
         Collection.objects.filter(id=self.value_set_version.id).update(public_access=ACCESS_TYPE_NONE)
         self.assertEqual(
@@ -168,7 +170,8 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
         self.build(on(), **{'default-valueset-version': f'{inner_url}|9.9.9'})
         self.assertIn({
             'url': inner_url, 'namespace': None, 'type': 'reference.valueset',
-            'parameter': f'{inner_url}|9.9.9', 'via': VALUE_SET, 'via_path': [[VALUE_SET, None]]
+            'parameter': f'{inner_url}|9.9.9', 'via': VALUE_SET, 'via_path': [[VALUE_SET, None]],
+            'via_versions': [self.value_set_version.id]
         }, self.expansion.unresolved_repo_versions)
 
     def test_what_came_through_two_imports_is_named_only_to_a_reader_who_can_view_both(self):
@@ -178,13 +181,49 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
         CollectionReference.objects.filter(collection=self.collection).update(
             expression=middle_url, valueset=[middle_url])
         self.build(on(), **{'system-version': f'{CODE_SYSTEM}|9.0.0'})
-        entry = self.expansion.unresolved_repo_versions[0]
+        entry = dict(self.expansion.unresolved_repo_versions[0])
         self.assertEqual(entry['via_path'], [[middle_url, None], [VALUE_SET, None]])
+        self.assertEqual(entry.pop('via_versions'), [middle.id, self.value_set_version.id])
         self.assertEqual(self.expansion.get_unresolved_repo_versions_for(None), [entry])
         Collection.objects.filter(id=self.value_set_version.id).update(public_access=ACCESS_TYPE_NONE)
         self.assertEqual(
             self.expansion.get_unresolved_repo_versions_for(None), [{'type': 'reference.system', 'via': middle_url}])
-        self.assertIsNotNone(middle)
+
+    def test_the_versions_an_import_came_by_are_what_a_reader_must_view(self):
+        """Not what its URL names now: another, public, release of it"""
+        self.build(on(), **{'system-version': f'{CODE_SYSTEM}|9.0.0'})
+        OrganizationCollectionFactory(
+            mnemonic=self.value_set_version.mnemonic, organization=self.organization, version='2.0.0',
+            released=True, canonical_url=VALUE_SET)
+        Collection.objects.filter(id=self.value_set_version.id).update(public_access=ACCESS_TYPE_NONE)
+        self.assertEqual(
+            self.expansion.get_unresolved_repo_versions_for(None), [{'type': 'reference.system', 'via': VALUE_SET}])
+        entries = [{**entry, 'via_versions': [0]} for entry in self.expansion.unresolved_repo_versions]
+        self.expansion.unresolved_repo_versions = entries  # a version on the route that no longer exists
+        self.assertEqual(
+            self.expansion.get_unresolved_repo_versions_for(None), [{'type': 'reference.system', 'via': VALUE_SET}])
+
+    def test_a_version_recorded_as_named_is_asked_of_system_version_too(self):
+        """An expansion built before OCL told apart named and chosen versions recorded both as named"""
+        expansion = self.value_set_version.expansion
+        expansion.evaluated_source_versions.clear()
+        expansion.explicit_source_versions.add(self.v100)
+        self.assertEqual(self.build(on()), {'code1'})
+        self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2', 'code3'})
+
+    def test_what_a_carried_import_built_under_the_request_found_is_recorded_through_it(self):
+        CollectionReference.objects.filter(collection=self.value_set_version).update(version='1.0.0')
+        evaluation = on()
+        parameters = {'check-system-version': f'{CODE_SYSTEM}|1.2.x'}
+        with evaluation.at_request_time(30):
+            built = Expansion.build_at_request_time(self.value_set_version, evaluation, parameters)
+            self.assertEqual([entry['type'] for entry in built.unresolved_repo_versions], [VERSION_CHECK_FAILED_TYPE])
+            Collection.objects.filter(id=self.value_set_version.id).update(expansion_uri=built.uri)
+            expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
+            self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'code1', 'code2'})
+            self.assertEqual(
+                [(entry['type'], entry['via']) for entry in expansion.unresolved_repo_versions],
+                [(VERSION_CHECK_FAILED_TYPE, VALUE_SET)])
 
     def test_recorded_entries_follow_the_reference_that_imports(self):
         self.build(on(), **{'system-version': f'{CODE_SYSTEM}|9.0.0'})

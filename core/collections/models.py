@@ -3065,7 +3065,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     def get_unresolved_entry_key(cls, entry):
         entry_type = entry.get('type')
         if entry.get('via'):  # met evaluating an import again: decided by the references naming that value set
-            return entry_type, 'via', entry['via']
+            return entry_type, 'via', entry['via'], (entry.get('via_path') or [[None, None]])[0][1]
         if entry_type == cls.SYSTEM_VERSION_UNRESOLVED_TYPE:
             return (entry_type,)
         if entry_type == 'reference.system':
@@ -3080,7 +3080,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         keys = {('reference.valueset', valueset) for valueset in reference.valueset or []}
         if is_reevaluating:
             keys.update(
-                (entry_type, 'via', valueset) for valueset in reference.valueset or []
+                (entry_type, 'via', valueset, reference.resolution_namespace) for valueset in reference.valueset or []
                 for entry_type in PROPAGATED_TYPES)
         keys.add((UNRESOLVED_FILTER_TYPE, reference.expression, reference.include))
         if reference.system:
@@ -3316,13 +3316,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         recorded = None
         for entry in self.unresolved_repo_versions or []:
             if entry.get('via'):  # met evaluating value sets again: what it is only to a reader who can view them all
-                if recorded is None:
-                    recorded = self.get_recorded_collection_versions()
-                route = [self.get_valueset_entry_versions(url, namespace, recorded)
-                         for url, namespace in entry.get('via_path') or [[entry['via'], None]]]
-                if not all(versions and all(_version.has_view_access(user) for _version in versions)
-                           for versions in route):
+                ids = set(entry.get('via_versions') or [])
+                route = list(Collection.objects.filter(id__in=ids))
+                if not ids or len(route) != len(ids) or not all(_version.has_view_access(user) for _version in route):
                     entry = {'type': entry.get('type'), 'via': entry['via']}
+                else:
+                    entry = {key: value for key, value in entry.items() if key != 'via_versions'}
             elif entry.get('reason') and entry.get('type') == 'reference.valueset':
                 if recorded is None:
                     recorded = self.get_recorded_collection_versions()

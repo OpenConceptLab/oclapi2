@@ -8,11 +8,11 @@ import. Without those rules a value set reference reads the imported version's d
   expansion's locks: what the parameters don't change stays as it was. An importer's entry that names no repository
   in its own namespace doesn't reach the import. Its default expansion is read as it is only when nothing the importer
   brings would change it:
-  (1) every repository version it used resolves the same: none it reached by a URL the evaluation has content of its
+  (1) every source version it used resolves the same: none it reached by a URL the evaluation has content of its
       own for (ExpansionEvaluation.has_own: a canonical a request carries), as its references and parameters name
-      them; none of a repository whose version force-system-version fixes to another; none check-system-version
-      doesn't name; and none it chose itself (named without a version) that system-version, check-system-version or
-      default-valueset-version gives another version;
+      them; and none of a repository force-system-version, system-version or check-system-version gives another
+      version, or check-system-version doesn't name. An expansion built before OCL told apart the versions its
+      references named from those it chose recorded both alike, so system-version is asked of every one;
   (2) nothing it recorded as unresolved is something the evaluation can now resolve: a URL it has content of its own
       for, or a repository a version parameter names;
   (3) it used one version of each source;
@@ -24,8 +24,9 @@ import. Without those rules a value set reference reads the imported version's d
   evaluation; otherwise it's built in one opened for it, rolled back once its members are read (EvaluatedImport). What
   the importer's version parameters cause in it (a failed version check, a parameter naming no version that exists)
   is recorded on the importing expansion too, marked with the value set it came through (`via`) and the route of
-  value sets it came by (`via_path`, each [url, namespace], outermost first): a reader sees what it is only when
-  they can view every value set on that route.
+  value sets it came by (`via_path`, each [url, namespace], outermost first, and `via_versions`, the value set
+  versions it reached by them): a reader sees what it is only when they can view each of those versions. What a
+  value set the evaluation built under the same parameters (a carried one) found is recorded alike.
 - A value set that leads back to itself is refused. An import of a value set version whose evaluation leads back to a
   version being evaluated (the one being built, or one importing it), or to itself, directly or through others,
   adds nothing and is recorded as such (REFERENCE_VALUESET_LOOP). A version reached twice by two routes is not a
@@ -100,7 +101,8 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         # the versions being evaluated, outermost first: an import leading back to one loops
         self.chain = (*evaluation.import_chain, collection_version.id)
         self.read = {}  # version id: what its importers read (its default expansion, or one evaluated here), or None
-        self.evaluated_ids = set()  # those of them evaluated here
+        # those of them built under these parameters by this evaluation: what the parameters caused there counts here
+        self.reporting_ids = set()
         self._children, self._looping, self._stable = {}, {}, {}
         if root is None:  # shared by all it answers for
             self._defaults, self._namespaces = {}, {}
@@ -161,10 +163,13 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
             return entry
         klass = klass_of(name)
         url, spec = split_canonical(entry)
+        key = repository_of(klass, url, self.namespace, self.evaluation)  # a version it names may not exist
+        if key is None:
+            return None
+        if repository_of(klass, url, namespace, self.evaluation) == key:
+            return entry
         found, _ = self.evaluation.resolve(klass, url, self.namespace)
         if not found.id:
-            return None
-        if repository_of(klass, url, namespace, self.evaluation) == repository_key(found):
             return entry
         rewritten = f'{found.versioned_object_url}|{spec}' if spec else found.versioned_object_url
         if repository_of(klass, rewritten, namespace, self.evaluation) != repository_key(found):
@@ -209,46 +214,60 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         """Whether evaluating an import of `version` here loops: it leads back to a version being evaluated, or to
         itself, directly or through others"""
         if version.id not in self._looping:
-            self._looping[version.id] = self.visit(version, set(), set())
+            self._looping[version.id] = self.visit(version, set(), {})
         return self._looping[version.id]
 
     def visit(self, version, open_ids, loop_free):
-        """Depth first, `open_ids` the versions on the route here; `loop_free`, what this walk found leads nowhere back
-        under the parameters reaching it (only this walk's: another's route has other versions open)"""
+        """Depth first, `open_ids` the versions on the route here; `loop_free`, {(version id, the parameters reaching
+        it): the versions it leads to} for those found to lead nowhere back, which another route loops through when
+        one of those versions is on it"""
         if version.id in self.root.chain or version.id in open_ids:
             return True
         child = self.child(version)
         key = (version.id, child.signature)
         if key in loop_free:
-            return False
+            return bool(loop_free[key] & open_ids)
         self.evaluation.check_deadline()
         open_ids.add(version.id)
-        if any(child.visit(imported, open_ids, loop_free) for imported in child.imports()):
-            return True
+        reached = {version.id}
+        for imported in child.imports():
+            if child.visit(imported, open_ids, loop_free):
+                return True
+            reached |= loop_free[(imported.id, child.child(imported).signature)]
         open_ids.discard(version.id)
-        loop_free.add(key)
+        loop_free[key] = frozenset(reached)
         return False
 
     def leads_to(self, version, target_id):
         """Whether evaluating `version` here reaches the version `target_id`, directly or through others"""
-        return self.reaches(version, target_id, set(), set())
+        return bool(self.reaches(version, target_id, set(), set()))
 
     def reaches(self, version, target_id, open_ids, not_reaching):
+        """True when it reaches the target; False when all it leads to doesn't; None when that can't be told, a loop
+        elsewhere cutting the walk short. Only what doesn't reach it is kept (`not_reaching`), whatever the route"""
         if version.id == target_id:
             return True
+        if version.id in open_ids:
+            return None
         child = self.child(version)
         key = (version.id, child.signature)
-        if version.id in open_ids or key in not_reaching:  # a loop elsewhere doesn't lead to it
+        if key in not_reaching:
             return False
         self.evaluation.check_deadline()
         open_ids.add(version.id)
+        complete = True
         try:
-            if any(child.reaches(imported, target_id, open_ids, not_reaching) for imported in child.imports()):
-                return True
+            for imported in child.imports():
+                found = child.reaches(imported, target_id, open_ids, not_reaching)
+                if found:
+                    return True
+                complete = complete and found is not None
         finally:
             open_ids.discard(version.id)
-        not_reaching.add(key)
-        return False
+        if complete:
+            not_reaching.add(key)
+            return False
+        return None
 
     # --- reading or evaluating ---
     def expansion_of(self, version):
@@ -256,17 +275,20 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         (or when this only checks for loops), else one evaluated here; None when it has no default expansion"""
         if version.id not in self.read:
             stored = self.default_expansion(version)
-            if stored is None or not self.evaluates or self.can_read(version, stored):
+            built_with = self.evaluation.built.get(stored.id) if stored else None
+            if stored is None or not self.evaluates:
+                self.read[version.id] = stored
+            elif built_with is not None and built_with == self.signature:  # a carried one, built for the request
+                self.read[version.id] = stored
+                self.reporting_ids.add(version.id)
+            elif built_with is None and self.is_stable(version, stored):
                 self.read[version.id] = stored
             else:
                 self.read[version.id] = self.evaluate(version)
-                self.evaluated_ids.add(version.id)
+                self.reporting_ids.add(version.id)
         return self.read[version.id]
 
-    def can_read(self, version, stored):
-        built_with = self.evaluation.built.get(stored.id)
-        if built_with is not None:  # built at request time under this evaluation (a carried value set's)
-            return built_with == self.signature
+    def is_stable(self, version, stored):
         if stored.id not in self._stable:
             self._stable[stored.id] = not stored.recorded_explicit_collection_versions and \
                 not stored.recorded_evaluated_collection_versions and self.uses_one_version_per_source(stored) and \
@@ -301,21 +323,17 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
     def versions_hold(self, expansion):
         """(1): each source version it used, as the version parameters leave it"""
         rules = self.rules
-        return rules is None or all(
-            self.source_holds(rules, version, False) for version in expansion.recorded_explicit_source_versions) and \
-            all(self.source_holds(rules, version, True) for version in expansion.recorded_evaluated_source_versions)
+        return rules is None or all(self.source_holds(rules, version) for version in expansion.recorded_source_versions)
 
-    def source_holds(self, rules, version, chosen):
-        """Whether the version parameters leave a source version an expansion used as it is: `chosen`, one it chose
-        for a reference naming no version"""
+    def source_holds(self, rules, version):
+        """Whether the version parameters leave a source version an expansion used as it is, as one it may have chosen
+        for a reference naming no version: force-system-version, else system-version, else check-system-version gives
+        it, and check-system-version names it"""
         key = repository_key(version)
-        force, check = rules.force.get(key), rules.check.get(key)
-        if (force and not self.resolves_to(force, version)) or (
-                check and not (check.spec and matches(check.spec, version.version))):
-            return False
-        # system-version, else check-system-version, gives a version the expansion chose; force-system-version wins
-        given = (rules.system_version.get(key) or check) if chosen and not force else None
-        return not given or self.resolves_to(given, version)
+        check = rules.check.get(key)
+        given = rules.force.get(key) or rules.system_version.get(key) or check
+        return (not given or self.resolves_to(given, version)) and (
+            not check or bool(check.spec and matches(check.spec, version.version)))
 
 
     def resolves_now(self, expansion):
@@ -363,7 +381,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         originals = self.root.originals
         found = []
         for valueset, version in reference.resolved_valuesets:
-            if version.id not in self.evaluated_ids:
+            if version.id not in self.reporting_ids:
                 continue
             for entry in self.read[version.id].unresolved_repo_versions or []:
                 if entry.get('type') not in PROPAGATED_TYPES:
@@ -382,7 +400,8 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
                     if parameter not in given:
                         continue
                     propagated = {**entry, 'parameter': parameter}
-                route = entry.get('via_path') or []
-                found.append({**propagated, 'via': valueset,
-                              'via_path': [[valueset, reference.resolution_namespace], *route]})
+                found.append({
+                    **propagated, 'via': valueset,
+                    'via_path': [[valueset, reference.resolution_namespace], *(entry.get('via_path') or [])],
+                    'via_versions': [version.id, *(entry.get('via_versions') or [])]})
         return found
