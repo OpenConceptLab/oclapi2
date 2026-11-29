@@ -2284,7 +2284,6 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         valueset_locks = None
         valueset_locked_refs = []
         evaluated_refs = []
-        code_batch = CodeReferenceBatch()
         if use_any_lock:
             # this expansion's own value set locks, not the default expansion's
             valueset_locks = list(self.evaluated_collection_versions.filter(is_active=True).order_by('-id')) \
@@ -2401,8 +2400,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 ref.unresolved_reason = ref.unapplied_valuesets[0][1]
             elif unapplied_filters:
                 ref.unresolved_reason = REFERENCE_FILTER_NOT_APPLIED
-            if should_reevaluate and ref.include and ref.is_plain_code_reference:
-                code_batch.add(ref, ref_system_versions)  # evaluated with the others once the rest are in
+            if defers(ref):
+                code_batch.add(ref, ref_system_versions)  # evaluated with the run of them it's in
                 _concepts = None
             elif should_reevaluate:
                 # with no system, a reference evaluates against the value sets it names
@@ -2445,12 +2444,35 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 explicit_system_versions += ref_system_versions
             return _concepts, _mappings
 
+        def defers(ref):
+            return should_reevaluate and ref.is_plain_code_reference
+
+        # told every code it will be given, so each source version is searched once, whatever runs they come in
+        code_batch = CodeReferenceBatch(
+            decode_string(ref.code) for ref in [*include_refs, *exclude_refs] if defers(ref))
+
+        def apply_code_batch(include):
+            """The run of code references deferred so far, applied together: before any other reference, which may
+            read what's in the expansion by then, and once the last is evaluated"""
+            nonlocal index_concepts
+            resolved, unresolved, changed = self.__apply_code_references(
+                code_batch.take(), should_write_back, include, index)
+            resolved_ref_ids.extend(resolved)
+            unresolved_ref_ids.extend(unresolved)
+            if index and changed:
+                if include:
+                    index_concepts = [*index_concepts, *changed]
+                else:
+                    self.__index_excluded('concept', changed)
+
         try:
             for reference in include_refs:
                 reference.unresolved_reason = None
+                if not defers(reference):
+                    apply_code_batch(include=True)
                 concepts, mappings = get_ref_results(reference)
                 if concepts is None:
-                    continue  # in the code batch, included below
+                    continue  # in the code batch
                 concepts_updated = self.__include_resources(self.concepts, concepts, True)
                 if index and concepts_updated is not False:
                     index_concepts = [*index_concepts, *concepts_updated.values_list('id', flat=True)]
@@ -2462,31 +2484,22 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     reference.unresolved_reason = REFERENCE_EXCLUDED_BY_PARAMETERS if found else REFERENCE_FOUND_NOTHING
                 if index and mappings_updated is not False:
                     index_mappings = [*index_mappings, *mappings_updated.values_list('id', flat=True)]
-            resolved, unresolved, included = self.__include_code_references(code_batch, should_write_back)
-            resolved_ref_ids += resolved
-            unresolved_ref_ids += unresolved
-            if index:
-                index_concepts = [*index_concepts, *included]
+            apply_code_batch(include=True)
 
             for reference in exclude_refs:
+                if not defers(reference):
+                    apply_code_batch(include=False)
                 concepts, mappings = get_ref_results(reference)
+                if concepts is None:
+                    continue  # in the code batch
                 concepts_updated = self.__exclude_resources(reference, self.concepts, concepts, Concept)
                 mappings_updated = self.__exclude_resources(reference, self.mappings, mappings, Mapping)
                 if index:
                     if concepts_updated is not False:
-                        filters = {
-                            'id__in': list(concepts_updated.values_list('id', flat=True))}
-                        if get(settings, 'TEST_MODE', False):
-                            batch_index_resources('concept', filters)
-                        else:
-                            batch_index_resources.apply_async(('concept', filters), queue='indexing', permanent=False)
+                        self.__index_excluded('concept', list(concepts_updated.values_list('id', flat=True)))
                     if mappings_updated is not False:
-                        filters = {
-                            'id__in': list(mappings_updated.values_list('id', flat=True))}
-                        if get(settings, 'TEST_MODE', False):
-                            batch_index_resources('mapping', filters)
-                        else:
-                            batch_index_resources.apply_async(('mapping', filters), queue='indexing', permanent=False)
+                        self.__index_excluded('mapping', list(mappings_updated.values_list('id', flat=True)))
+            apply_code_batch(include=False)
 
         finally:
             for reference in valueset_locked_refs:
@@ -2550,26 +2563,49 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     def __dedupe_mappings(self):
         self.mappings.set(self.mappings.order_by('versioned_object_id', '-id').distinct('versioned_object_id'))
 
-    def __include_code_references(self, batch, should_write_back):
-        """The code references the batch evaluates, written back and included as each would be on its own: (ids of
-        those resolved, of those not, of the concepts included)"""
-        resolved, unresolved, results = [], [], batch.evaluate()
+    def __apply_code_references(self, results, should_write_back, include, index=False):  # pylint: disable=too-many-locals
+        """Code references a CodeReferenceBatch evaluated, written back and included, or excluded, as each would be on
+        its own: (ids of those resolved, of those not, of the concepts to index: included, or excluded)"""
+        resolved, unresolved = [], []
         for reference, versions, concept_ids in results:
             if should_write_back and reference.id:
                 reference.concepts.set(concept_ids)
                 reference.mappings.set([])
                 (resolved if versions else unresolved).append(reference.id)
         found = set().union(*(concept_ids for _, _, concept_ids in results))
-        included = set()
-        if found:
-            included = set(self.apply_parameters(Concept.objects.filter(id__in=found), True).values_list(
-                'id', flat=True))
-            self.concepts.add(*included)
-        for reference, _, concept_ids in results:
-            if not reference.unresolved_reason and not concept_ids & included:
-                reference.unresolved_reason = \
-                    REFERENCE_EXCLUDED_BY_PARAMETERS if concept_ids else REFERENCE_FOUND_NOTHING
-        return resolved, unresolved, included
+        if not include:  # every version of what they found goes
+            excluded = set(Concept.objects.filter(versioned_object_id__in=Concept.objects.filter(
+                id__in=found).values('versioned_object_id')).values_list('id', flat=True)) if found else set()
+            if excluded:
+                self.concepts.remove(*excluded)
+            return resolved, unresolved, excluded
+        # parameters that read what's in the expansion so far apply reference by reference, as they did
+        reads_members = ExpansionParameters(self.parameters).reads_members
+        to_index = set()
+        for run in [[result] for result in results] if reads_members else [results]:
+            found = set().union(*(concept_ids for _, _, concept_ids in run))
+            queryset = self.apply_parameters(Concept.objects.filter(id__in=found), True) if found else None
+            included = set(queryset.values_list('id', flat=True)) if found else set()
+            if included:
+                self.concepts.add(*included)
+            if index and reads_members and found:
+                # as one at a time, its query re-read once added: such a parameter can now exclude what it let in
+                to_index |= set(queryset.values_list('id', flat=True))
+            else:
+                to_index |= included
+            for reference, _, concept_ids in run:
+                if not reference.unresolved_reason and not concept_ids & included:
+                    reference.unresolved_reason = \
+                        REFERENCE_EXCLUDED_BY_PARAMETERS if concept_ids else REFERENCE_FOUND_NOTHING
+        return resolved, unresolved, to_index
+
+    @staticmethod
+    def __index_excluded(resource, ids):
+        filters = {'id__in': sorted(ids)}  # a list: the task's arguments are sent as JSON
+        if get(settings, 'TEST_MODE', False):
+            batch_index_resources(resource, filters)
+        else:
+            batch_index_resources.apply_async((resource, filters), queue='indexing', permanent=False)
 
     def __include_resources(self, rel, resources, is_concept_queryset):
         resources_updated = False
@@ -3369,6 +3405,13 @@ class ExpansionParameters:
         self.before_filters = {}
         self.is_concept_queryset = is_concept_queryset
         self.to_parameter_classes()
+
+    @property
+    def reads_members(self):
+        """Whether applying them reads expansions' members: exclude-system and date match by membership in the value
+        sets they name, which can include the expansion being built"""
+        parameters = self.normalize_keys(self.parameters)
+        return bool(get(parameters, self.EXCLUDE_SYSTEM) or get(parameters, self.DATE))
 
     @staticmethod
     def normalize_keys(parameters):

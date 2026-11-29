@@ -38,6 +38,7 @@ from core.common.utils import reverse_resource, reverse_resource_version, parse_
 from core.common.utils import to_owner_uri, chunks
 from core.common.constants import VERSION_UNCOPYABLE_EXTRAS, SERIALIZATION_RETRY_ATTEMPTS, REINDEX_CHUNK_SIZE
 from core.settings import DEFAULT_LOCALE
+from core.side_effects import refuse
 from . import ERRBIT_LOGGER
 from .checksums import ChecksumModel
 from .constants import (
@@ -126,6 +127,8 @@ class BatchIndexRun:
         failed chunk -- parallel_bulk drops the other chunks' errors, streaming_bulk never sends the later chunks --
         so a batch spanning chunks would be under-counted. Request-level errors (e.g. a 429 ApiError) still raise.
         """
+        if refuse('search index write', doc):  # here: the guard is this thread's, not its workers'
+            return
         client = doc._get_connection()  # pylint: disable=protected-access
         if parallel:
             if doc.django.queryset_pagination and 'chunk_size' not in kwargs:

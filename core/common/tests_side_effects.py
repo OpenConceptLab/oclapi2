@@ -1,15 +1,19 @@
-from django.core.cache import cache
+import time
+
+from django.core.cache import cache, caches
 from django.core.cache.backends.locmem import LocMemCache
 from django.test import SimpleTestCase, override_settings
 from django_redis.cache import RedisCache as DjangoRedisCache
 from elastic_transport import Transport, NodeConfig
-from mock import patch
+from mock import patch, Mock
 
 import core.settings
 from core.common.cache import RedisCache, RefusingWrites
-from core.common.tasks import delete_s3_objects, delete_organization
+from core.common.models import BatchIndexRun
+from core.common.tasks import delete_s3_objects, delete_organization, handle_save, handle_m2m_changed
+from core.concepts.documents import ConceptDocument
 from core.side_effects import SideEffectRefused, refusing_side_effects, refuse, is_search_read, \
-    RefusingTransport
+    RefusingTransport, DeadlineExceeded
 
 
 class SideEffectGuardTest(SimpleTestCase):
@@ -58,6 +62,42 @@ class TaskGuardTest(SimpleTestCase):
         send.assert_called_once()
 
 
+class BulkIndexGuardTest(SimpleTestCase):
+    """Writes sent from worker threads, which don't see the guard, are refused before they're dispatched"""
+
+    def test_a_bulk_index_is_refused_before_its_threads_start(self):
+        with patch('core.common.models.parallel_bulk') as parallel, \
+                patch('core.common.models.streaming_bulk') as stream, refusing_side_effects():
+            for parallel_run in (True, False):
+                with self.assertRaises(SideEffectRefused):
+                    BatchIndexRun.bulk(ConceptDocument, iter([]), parallel=parallel_run)
+        parallel.assert_not_called()
+        stream.assert_not_called()
+
+    def test_a_bulk_index_runs_outside_the_guard_for_a_document_class_or_instance(self):
+        with patch('core.common.models.parallel_bulk', return_value=[]) as parallel:
+            for doc in (ConceptDocument, ConceptDocument()):
+                BatchIndexRun.bulk(doc, iter([]), parallel=True)
+        self.assertEqual(parallel.call_count, 2)
+
+    @override_settings(TEST_MODE=False)
+    def test_a_bulk_index_is_skipped_in_production(self):
+        with patch('core.common.models.parallel_bulk') as parallel, refusing_side_effects(), \
+                self.assertLogs('core.side_effects', 'ERROR'):
+            BatchIndexRun.bulk(ConceptDocument, iter([]), parallel=True)
+        parallel.assert_not_called()
+
+    def test_a_save_or_delete_is_not_indexed(self):
+        with patch('core.common.tasks.registry') as registry, refusing_side_effects():
+            for task, args in ((handle_save, ('concepts', 'concept', 1)),
+                               (handle_m2m_changed, ('concepts', 'concept', 1, 'pre_clear'))):
+                with patch('django.apps.apps.get_model') as get_model, self.assertRaises(SideEffectRefused):
+                    get_model.return_value.objects.filter.return_value.first.return_value = object()
+                    task(*args)
+        registry.update.assert_not_called()
+        registry.delete_related.assert_not_called()
+
+
 class RefusingLocMemCache(RefusingWrites, LocMemCache):
     """The test cache a request-time evaluation's tests use, as the test runner's own doesn't keep anything"""
 
@@ -66,6 +106,11 @@ REFUSING_LOCMEM = {'default': {'BACKEND': 'core.common.tests_side_effects.Refusi
 
 
 class CacheGuardTest(SimpleTestCase):
+    def test_the_test_runners_own_cache_refuses_writes_too(self):
+        self.assertIsInstance(caches['default'], RefusingWrites)
+        with refusing_side_effects(), self.assertRaises(SideEffectRefused):
+            cache.set('side-effects-test', 1)
+
     def test_the_deployed_cache_refuses_writes(self):
         self.assertEqual(core.settings.CACHES['default']['BACKEND'], 'core.common.cache.RedisCache')
         self.assertTrue(issubclass(RedisCache, RefusingWrites))
@@ -115,7 +160,10 @@ class SearchGuardTest(SimpleTestCase):
                 ('PUT', '/concepts/_doc/1'), ('POST', '/concepts/_doc'), ('POST', '/_bulk'),
                 ('POST', '/concepts/_update/1'), ('POST', '/concepts/_update_by_query'),
                 ('POST', '/concepts/_delete_by_query'), ('DELETE', '/concepts/_doc/1'), ('POST', '/concepts/_refresh'),
-                ('PUT', '/concepts'), ('DELETE', '/concepts'), ('POST', '/concepts/_search_not_really')):
+                ('PUT', '/concepts'), ('DELETE', '/concepts'), ('POST', '/concepts/_search_not_really'),
+                # a document whose id looks like a read's endpoint
+                ('POST', '/concepts/_update/_count'), ('POST', '/concepts/_doc/_search'), ('PUT', '/concepts/_doc/_mget'),
+                ('DELETE', '/concepts/_doc/_search')):
             self.assertFalse(is_search_read(method, target), (method, target))
 
     def test_the_client_refuses_writes_only(self):
@@ -135,6 +183,32 @@ class SearchGuardTest(SimpleTestCase):
                 self.assertLogs('core.side_effects', 'ERROR'), self.assertRaises(SideEffectRefused):
             transport.perform_request('POST', '/_bulk', body=[])
         send.assert_not_called()
+
+    def test_a_read_gets_the_time_left_and_no_retries(self):
+        transport = RefusingTransport([NodeConfig('http', 'localhost', 9200)])
+        deadline = time.monotonic() + 5
+        with patch.object(Transport, 'perform_request', return_value=Mock(body={'timed_out': False})) as send:
+            with refusing_side_effects(lambda: deadline):
+                transport.perform_request('POST', '/concepts/_search?size=1', body={}, request_timeout=300)
+                transport.perform_request('POST', '/concepts/_count', body={})
+            transport.perform_request('POST', '/concepts/_search', body={}, request_timeout=300)
+        search, count, outside = send.call_args_list
+        self.assertRegex(search.args[1], r'^/concepts/_search\?size=1&timeout=\d+ms$')
+        self.assertLessEqual(search.kwargs['request_timeout'], 5)
+        self.assertEqual((search.kwargs['max_retries'], search.kwargs['retry_on_timeout']), (0, False))
+        self.assertEqual(count.args[1], '/concepts/_count')
+        self.assertLessEqual(count.kwargs['request_timeout'], 5)
+        self.assertEqual(outside.args[1], '/concepts/_search')
+        self.assertEqual(outside.kwargs, {'body': {}, 'request_timeout': 300})
+
+    def test_a_read_with_no_time_left_or_that_timed_out_raises(self):
+        transport = RefusingTransport([NodeConfig('http', 'localhost', 9200)])
+        with patch.object(Transport, 'perform_request', return_value=Mock(body={'timed_out': True})) as send:
+            with refusing_side_effects(lambda: time.monotonic() - 1), self.assertRaises(DeadlineExceeded):
+                transport.perform_request('POST', '/concepts/_search', body={})
+            send.assert_not_called()
+            with refusing_side_effects(lambda: time.monotonic() + 5), self.assertRaises(DeadlineExceeded):
+                transport.perform_request('POST', '/concepts/_search', body={})
 
     def test_the_search_client_uses_it(self):
         from elasticsearch_dsl.connections import connections

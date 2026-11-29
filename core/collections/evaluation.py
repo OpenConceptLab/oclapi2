@@ -2,14 +2,16 @@ import math
 import time
 from contextlib import contextmanager
 
-from django.db import connection, transaction, OperationalError
+from django.db import connection, connections, transaction, OperationalError, DEFAULT_DB_ALIAS
 from django.db.models import F
 from django.utils.functional import cached_property
+from elastic_transport import ConnectionTimeout
 from psycopg2 import errorcodes
+from psycopg2.extensions import TRANSACTION_STATUS_INERROR
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE
 from core.common.utils import is_canonical_uri, decode_string
-from core.side_effects import refusing_side_effects, refuse
+from core.side_effects import refusing_side_effects, refuse, DeadlineExceeded, current_deadline
 from core.toggles.models import Toggle
 
 
@@ -44,6 +46,26 @@ def link_sequence_usage():
         return {table: last_value / max_value for table, last_value, max_value in cursor.fetchall()}
 
 
+@contextmanager
+def refusing_on_commit():
+    """This thread's database connection refuses on_commit hooks (core.side_effects.refuse) while it's open"""
+    wrapper = connections[DEFAULT_DB_ALIAS]
+    outer = wrapper.__dict__.get('on_commit')  # an enclosing evaluation's
+    register = wrapper.on_commit
+
+    def refusing(func, robust=False):
+        if not refuse('on_commit hook', func):
+            register(func, robust)
+    wrapper.on_commit = refusing
+    try:
+        yield
+    finally:
+        if outer is None:
+            del wrapper.on_commit  # the class's own again
+        else:
+            wrapper.on_commit = outer
+
+
 class ExpansionEvaluation:
     """
     How one expansion is evaluated. A caller that passes none gets this default, which evaluates as OCL always has.
@@ -67,25 +89,27 @@ class ExpansionEvaluation:
     def at_request_time(self, seconds):
         """
         Open for one request: in a transaction rolled back when it closes, so nothing it writes is kept, with side
-        effects refused (core.side_effects: tasks, cache and search index writes; an on_commit hook is refused here,
-        as the rollback drops it) and one deadline, `seconds` from now, for all it runs. Each statement may take only
-        the time left (SET LOCAL statement_timeout, which the rollback undoes), and loops check it (check_deadline).
-        Running out raises EvaluationTooCostly, once rolled back. Expansions evaluated under it are built at once,
-        unindexed, with no write-back, health marks or tasks. It doesn't open (EvaluationUnavailable) once a link
-        table's sequence reaches LINK_SEQUENCE_LIMIT.
+        effects refused (core.side_effects: tasks, cache and search index writes, and on_commit hooks, which the
+        rollback would drop anyway) and one deadline, `seconds` from now, for all of it. Each statement may take only
+        the time left (SET LOCAL statement_timeout, which the rollback undoes), loops check it (check_deadline), and
+        so does closing. Running out raises EvaluationTooCostly, once rolled back. Expansions evaluated under it are
+        built at once, unindexed, with no write-back, health marks or tasks. It doesn't open (EvaluationUnavailable)
+        once a link table's sequence reaches LINK_SEQUENCE_LIMIT.
         """
-        near_limit = sorted(table for table, used in link_sequence_usage().items() if used >= LINK_SEQUENCE_LIMIT)
-        if near_limit:
-            raise EvaluationUnavailable(f"Link sequences near their 32-bit limit: {', '.join(near_limit)}")
-        self.deadline = time.monotonic() + seconds
+        outer = current_deadline()  # one this opens within: its own can't end later
+        self.deadline = time.monotonic() + seconds if outer is None else min(time.monotonic() + seconds, outer)
         try:
-            with transaction.atomic(), refusing_side_effects(), connection.execute_wrapper(self.within_deadline):
-                pending_hooks = len(connection.run_on_commit)
+            with transaction.atomic(), refusing_side_effects(lambda: self.deadline), \
+                    connection.execute_wrapper(self.within_deadline), refusing_on_commit():
+                near_limit = sorted(
+                    table for table, used in link_sequence_usage().items() if used >= LINK_SEQUENCE_LIMIT)
+                if near_limit:
+                    raise EvaluationUnavailable(f"Link sequences near their 32-bit limit: {', '.join(near_limit)}")
+                self.check_deadline()
                 self.is_request_time = True
                 try:
                     yield self
-                    if len(connection.run_on_commit) > pending_hooks:
-                        refuse('on_commit hook', str(connection.run_on_commit[pending_hooks:]))
+                    self.check_deadline()
                 finally:
                     self.is_request_time = False
                     transaction.set_rollback(True)
@@ -93,11 +117,17 @@ class ExpansionEvaluation:
             if getattr(ex.__cause__, 'pgcode', None) != errorcodes.QUERY_CANCELED:
                 raise
             raise EvaluationTooCostly() from ex
+        except (DeadlineExceeded, ConnectionTimeout) as ex:  # a search index read out of time
+            raise EvaluationTooCostly() from ex
         finally:
             self.deadline = None
 
     def within_deadline(self, execute, sql, params, many, context):
-        """An execute wrapper: the statement may take only the time left"""
+        """An execute wrapper: the statement may take only the time left. Not a savepoint's rollback or release, nor
+        a statement in a failed transaction, which takes nothing else until rolled back: they run as they are"""
+        if sql.startswith(('ROLLBACK TO SAVEPOINT', 'RELEASE SAVEPOINT')) or \
+                context['connection'].connection.info.transaction_status == TRANSACTION_STATUS_INERROR:
+            return execute(sql, params, many, context)
         left = math.ceil((self.deadline - time.monotonic()) * 1000)
         if left <= 0:
             raise EvaluationTooCostly()
@@ -127,50 +157,67 @@ class ExpansionEvaluation:
     @staticmethod
     def split_version(url, version=None):
         """
-        A canonical url|version as (url, version), a version given apart winning, as the resolver reads them. An OCL
-        path stays as written, as its version may be in the path, and so does what the resolver refuses (two |).
+        A url|version as (url, version), a version given apart winning, as the resolver reads them. As written: what
+        the resolver refuses (two |), and an OCL path with a ':' in its version, which the resolver reads as canonical.
         """
         head, separator, tail = (url or '').partition('|')
-        if not separator or '|' in tail or not is_canonical_uri(head):
+        if not separator or '|' in tail or (':' in tail and not is_canonical_uri(head)):
             return url, version
         return head, version or tail or None
 
 
 class CodeReferenceBatch:
     """
-    References to one concept by its code (CollectionReference.is_plain_code_reference), evaluated together: their
-    codes are found with one query per source version, each as it would find its own on its own (in a version, the
-    concept with that code, the newest if the version holds more than one; in HEAD, the concept itself), in the
-    versions its creator can view. Expansion.add_references includes them as it would one at a time.
+    References to one concept by its code (CollectionReference.is_plain_code_reference), evaluated together: each
+    source version they're evaluated in is searched once, for every code it was told of, and each reference finds what
+    it would on its own (in a version, the concept with that code, the newest if the version holds more than one; in
+    HEAD, the concept itself), in the versions its creator can view. Expansion.add_references takes a run of them
+    before any other reference and includes them as it would one at a time; later runs reuse what was found.
     """
 
-    def __init__(self):
+    def __init__(self, codes=()):
+        self.codes = set(codes)  # the codes of every reference it may be given, decoded
         self.references = []  # (reference, the source versions it's evaluated in), in order
+        self.viewable = {}  # (version id, creator id): whether the creator can view all of the version
+        self.searched = {}  # version id: the codes it was searched for
+        self.found = {}  # (version id, code): the concept it finds
 
     def add(self, reference, system_versions):
         self.references.append((reference, system_versions))
 
+    def take(self):
+        """evaluate() for those added so far, which it then forgets"""
+        results = self.evaluate() if self.references else []
+        self.references = []
+        return results
+
+    def can_view(self, version, reference):
+        key = (version.id, reference.created_by_id)
+        if key not in self.viewable:
+            self.viewable[key] = version.can_view_all_content(reference.created_by)
+        return self.viewable[key]
+
     def evaluate(self):
         """[(reference, its source versions, the ids of the concepts it finds)], in the order added"""
-        viewable, versions_by_id, codes = {}, {}, {}
+        needed = {}
         for reference, versions in self.references:
             for version in versions:
-                key = (version.id, reference.created_by_id)
-                if key not in viewable:
-                    viewable[key] = version.can_view_all_content(reference.created_by)
-                if viewable[key]:
-                    versions_by_id[version.id] = version
-                    codes.setdefault(version.id, set()).add(decode_string(reference.code))
-        found = {}
-        for version_id, version_codes in codes.items():
-            version = versions_by_id[version_id]
-            concepts = version.concepts.filter(mnemonic__in=version_codes)
-            if version.is_head:
-                concepts = concepts.filter(id=F('versioned_object_id'))
-            for code, concept_id in concepts.values_list('mnemonic', 'id'):
-                found[(version_id, code)] = max(concept_id, found.get((version_id, code), concept_id))
+                if self.can_view(version, reference):
+                    needed.setdefault(version.id, (version, set()))[1].add(decode_string(reference.code))
+        for version, codes in needed.values():
+            searched = self.searched.setdefault(version.id, set())
+            if codes - searched:
+                self.search(version, (codes | self.codes) - searched)
         return [
             (reference, versions, {
-                found[key] for key in ((version.id, decode_string(reference.code)) for version in versions)
-                if key in found and viewable[(key[0], reference.created_by_id)]})
+                self.found[key] for key in ((version.id, decode_string(reference.code)) for version in versions)
+                if key in self.found and self.viewable[(key[0], reference.created_by_id)]})
             for reference, versions in self.references]
+
+    def search(self, version, codes):
+        concepts = version.concepts.filter(mnemonic__in=codes)
+        if version.is_head:
+            concepts = concepts.filter(id=F('versioned_object_id'))
+        for code, concept_id in concepts.values_list('mnemonic', 'id'):
+            self.found[(version.id, code)] = max(concept_id, self.found.get((version.id, code), concept_id))
+        self.searched[version.id] |= codes
