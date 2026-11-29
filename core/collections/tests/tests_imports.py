@@ -119,8 +119,7 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
         expansion = self.value_set_version.expansion
         expansion.evaluated_source_versions.clear()
         expansion.explicit_source_versions.add(self.v100)
-        # evaluated again (a version recorded as named may have been chosen), where the version it names holds
-        self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2'})
+        self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1'})
         self.assertEqual(
             self.build(on(), **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2', 'code3'})
 
@@ -626,6 +625,21 @@ class AddingALoopTest(ImportsTestMixin, OCLTestCase):
             expression='http://example.org/ValueSet/first', valueset=['http://example.org/ValueSet/first'])])
         self.assertEqual((len(added), errors), (1, {}))
 
+    def test_a_loop_elsewhere_is_walked_once_whatever_the_routes_to_it(self):
+        below = ['http://example.org/ValueSet/first', 'http://example.org/ValueSet/second']
+        self.import_reference('http://example.org/ValueSet/second', collection=self.first)  # first and second loop
+        for level in range(8):
+            urls = [f'http://example.org/ValueSet/level{level}-{side}' for side in ('left', 'right')]
+            for url in urls:
+                version = self.value_set(url, members=['code1'])
+                for imported in below:
+                    self.import_reference(imported, collection=version)
+            below = urls
+        evaluation = CountingEvaluation()
+        top = Collection.objects.get(canonical_url=below[0])
+        self.assertFalse(ValueSetImports(evaluation, self.collection, {}).leads_to(top, self.collection.id))
+        self.assertLessEqual(evaluation.walked, 18)  # each of the 18 value sets once
+
     def test_a_reference_with_no_value_set_never_asks(self):
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
         reference = CollectionReference(expression=CODE_SYSTEM, system=CODE_SYSTEM)
@@ -644,6 +658,17 @@ class AddingALoopTest(ImportsTestMixin, OCLTestCase):
         self.assertEqual(item['reason'], 'valueset_loop')
         self.assertEqual(item['repo_versions'], ['http://example.org/ValueSet/first'])
         self.assertIn('leads back', item['message'])
+
+
+class CountingEvaluation(ExpansionEvaluation):
+    """FHIR's rules, counting the versions a walk steps into"""
+    walked = 0
+
+    def __init__(self):
+        super().__init__(fhir_rules=True)
+
+    def check_deadline(self):
+        self.walked += 1
 
 
 class NamespacedEvaluation(ExpansionEvaluation):
@@ -674,6 +699,15 @@ class NamespacesTest(ImportsTestMixin, OCLTestCase):
 
         imports.root._namespaces[value_set.id] = 'a'  # pylint: disable=protected-access
         self.assertEqual(imports.parameters_for(value_set), {'force-system-version': f'{CODE_SYSTEM}|1.2.0'})
+
+    def test_a_diagnostic_counts_as_the_importers_only_for_the_repository_its_rule_names(self):
+        other = OrganizationSourceFactory(canonical_url=CODE_SYSTEM)
+        evaluation = NamespacedEvaluation({CODE_SYSTEM: {'a': self.source, 'b': other}})
+        imports = ValueSetImports(evaluation, self.collection, {'system-version': f'{CODE_SYSTEM}|9.0.0'})
+        imports.__dict__['namespace'] = 'a'
+        entry = {'url': CODE_SYSTEM, 'type': 'reference.system', 'parameter': f'{CODE_SYSTEM}|9.0.0'}
+        self.assertTrue(imports.is_own_rule({**entry, 'namespace': 'a'}, f'{CODE_SYSTEM}|9.0.0'))
+        self.assertFalse(imports.is_own_rule({**entry, 'namespace': 'b'}, f'{CODE_SYSTEM}|9.0.0'))
 
     def test_an_entry_naming_no_repository_in_the_importers_namespace_does_not_reach_the_import(self):
         other = OrganizationSourceFactory(canonical_url=CODE_SYSTEM)

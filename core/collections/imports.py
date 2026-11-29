@@ -10,9 +10,10 @@ import. Without those rules a value set reference reads the imported version's d
   brings would change it:
   (1) every source version it used resolves the same: none it reached by a URL the evaluation has content of its
       own for (ExpansionEvaluation.has_own: a canonical a request carries), as its references and parameters name
-      them; and none of a repository force-system-version, system-version or check-system-version gives another
-      version, or check-system-version doesn't name. An expansion built before OCL told apart the versions its
-      references named from those it chose recorded both alike, so system-version is asked of every one;
+      them; none of a repository whose version force-system-version fixes to another; none check-system-version
+      doesn't name; and none of a repository its references name without a version that system-version, else
+      check-system-version, gives another version. Its references tell which it chose, not how it recorded them: an
+      expansion built before OCL told the two apart recorded both as named;
   (2) nothing it recorded as unresolved is something the evaluation can now resolve: a URL it has content of its own
       for, or a repository a version parameter names;
   (3) it used one version of each source;
@@ -103,9 +104,9 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         self.read = {}  # version id: what its importers read (its default expansion, or one evaluated here), or None
         # those of them built under these parameters by this evaluation: what the parameters caused there counts here
         self.reporting_ids = set()
-        self._children, self._looping = {}, {}
+        self._children, self._looping, self._imports = {}, {}, None
         if root is None:  # shared by all it answers for
-            self._defaults, self._namespaces = {}, {}
+            self._defaults, self._namespaces, self._contexts = {}, {}, {}
             self.originals = {}  # an entry as rewritten for another namespace: the entry it was given as
 
     @cached_property
@@ -178,17 +179,22 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         return rewritten
 
     def child(self, version):
-        """The imports of an imported version, as evaluating it here reads them: under parameters_for it"""
+        """The imports of an imported version, as evaluating it here reads them: under parameters_for it. One for each
+        version and parameters, whatever route reaches it, so each reads its imports once"""
         if version.id not in self._children:
-            self._children[version.id] = ValueSetImports(
-                self.evaluation, version, self.parameters_for(version), evaluates=False, root=self.root)
+            parameters = self.parameters_for(version)
+            contexts = self.root._contexts  # pylint: disable=protected-access
+            key = (version.id, json.dumps(version_parameters(parameters), sort_keys=True))
+            if key not in contexts:
+                contexts[key] = ValueSetImports(self.evaluation, version, parameters, evaluates=False, root=self.root)
+            self._children[version.id] = contexts[key]
         return self._children[version.id]
 
     # --- loops ---
     def imports(self):
         """The value set versions the references of the version this answers for import, as its evaluation resolves
         them: each reference's own creator able to view them"""
-        if 'imports' not in self.__dict__:
+        if self._imports is None:
             stored = self.default_expansion(self.collection_version)
             # as Expansion.add_references reads them for an expansion built from that one (build_at_request_time)
             locks = list(stored.evaluated_collection_versions.filter(is_active=True).order_by('-id')) if (
@@ -207,8 +213,8 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
                 for imported in reference.resolve_valueset_versions:
                     if imported.id in reference.viewable_valueset_version_ids:
                         found.setdefault(imported.id, imported)
-            self.__dict__['imports'] = list(found.values())
-        return self.__dict__['imports']
+            self._imports = list(found.values())
+        return self._imports
 
     def leads_back(self, version):
         """Whether evaluating an import of `version` here loops: it leads back to a version being evaluated, or to
@@ -243,31 +249,24 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         return bool(self.reaches(version, target_id, set(), set()))
 
     def reaches(self, version, target_id, open_ids, not_reaching):
-        """True when it reaches the target; False when all it leads to doesn't; None when that can't be told, a loop
-        elsewhere cutting the walk short. Only what doesn't reach it is kept (`not_reaching`), whatever the route"""
+        """Depth first, each version and parameters once (`not_reaching`): a version on the route again is a loop
+        elsewhere, which doesn't lead to the target here (were the target on it, the route to it would be walked too),
+        and evaluation refuses that loop anyway"""
         if version.id == target_id:
             return True
-        if version.id in open_ids:
-            return None
         child = self.child(version)
         key = (version.id, child.signature)
-        if key in not_reaching:
+        if version.id in open_ids or key in not_reaching:
             return False
         self.evaluation.check_deadline()
         open_ids.add(version.id)
-        complete = True
         try:
-            for imported in child.imports():
-                found = child.reaches(imported, target_id, open_ids, not_reaching)
-                if found:
-                    return True
-                complete = complete and found is not None
+            if any(child.reaches(imported, target_id, open_ids, not_reaching) for imported in child.imports()):
+                return True
         finally:
             open_ids.discard(version.id)
-        if complete:
-            not_reaching.add(key)
-            return False
-        return None
+        not_reaching.add(key)
+        return False
 
     # --- reading or evaluating ---
     def expansion_of(self, version):
@@ -292,7 +291,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         """Whether a version's default expansion may be read as it is: (1) to (4) in the module's list"""
         return not stored.recorded_explicit_collection_versions and not stored.recorded_evaluated_collection_versions \
             and self.uses_one_version_per_source(stored) and not self.uses_own_url(version, stored) and \
-            self.versions_hold(stored) and not self.resolves_now(stored)
+            self.versions_hold(version, stored) and not self.resolves_now(stored)
 
     @staticmethod
     def uses_one_version_per_source(expansion):
@@ -314,18 +313,37 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
                  for entry in entries]
         return any(self.evaluation.has_own(klass, split_canonical(url)[0]) for klass, url in urls)
 
-    def versions_hold(self, expansion):
-        """(1): each source version it used, as the version parameters leave it"""
+    def versions_hold(self, version, stored):
+        """(1): each source version its default expansion used, as the version parameters leave it"""
         rules = self.rules
-        return rules is None or all(self.source_holds(rules, version) for version in expansion.recorded_source_versions)
+        if rules is None:
+            return True
+        chosen = self.chosen_repositories(version) if rules.system_version or rules.check else set()
+        return all(
+            self.source_holds(rules, used, repository_key(used) in chosen) for used in stored.recorded_source_versions)
 
-    def source_holds(self, rules, version):
-        """Whether the version parameters leave a source version an expansion used as it is, as one it may have chosen
-        for a reference naming no version: force-system-version, else system-version, else check-system-version gives
-        it, and check-system-version names it"""
+    def chosen_repositories(self, version):
+        """The keys of the repositories the version's references name without a version"""
+        from core.collections.models import CollectionReference
+        from core.sources.models import Source
+        namespace = self.namespace_of(version)
+        named = {
+            (system, reference_namespace or namespace)
+            for system, reference_version, resource_version, reference_namespace in version.references.exclude(
+                system=None).values_list('system', 'version', 'resource_version', 'namespace').distinct()
+            if CollectionReference(
+                system=system, version=reference_version, resource_version=resource_version).is_versionless_expression
+        }
+        return {repository_of(Source, system, system_namespace, self.evaluation) for system, system_namespace in named}
+
+    @staticmethod
+    def source_holds(rules, version, chosen):
+        """Whether the version parameters leave a source version an expansion used as it is: force-system-version
+        gives it, check-system-version names it, and for one it chose (`chosen`), system-version, else
+        check-system-version, gives it"""
         key = repository_key(version)
         check = rules.check.get(key)
-        given = rules.force.get(key) or rules.system_version.get(key) or check
+        given = rules.force.get(key) or ((rules.system_version.get(key) or check) if chosen else None)
         return (not given or (given.version is not None and given.version.id == version.id)) and (
             not check or bool(check.spec and matches(check.spec, version.version)))
 
@@ -366,6 +384,19 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
             return EvaluatedImport(
                 Expansion.build_at_request_time(version, self.evaluation, parameters, locks_of=stored))
 
+    def is_own_rule(self, entry, parameter):
+        """Whether `parameter` is this expansion's rule for the repository an entry names, not only its text"""
+        from core.collections.models import Collection
+        from core.sources.models import Source
+        rules = self.rules
+        if rules is None:
+            return False
+        is_value_set = entry.get('type') == 'reference.valueset'
+        key = repository_of(
+            Collection if is_value_set else Source, entry.get('url') or '', entry.get('namespace'), self.evaluation)
+        named = [rules.value_set_versions] if is_value_set else [rules.force, rules.system_version, rules.check]
+        return any(key in rules_of and rules_of[key].entry == parameter for rules_of in named)
+
     def entries_of(self, reference):
         """What evaluating a reference's imports again found that this expansion's version parameters caused (a failed
         version check, a parameter naming no version that exists), marked with the value set it came through"""
@@ -390,7 +421,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
                 else:
                     parameter = entry.get('parameter')
                     parameter = originals.get(parameter, parameter)
-                    if parameter not in given:
+                    if parameter not in given or not self.is_own_rule(entry, parameter):
                         continue
                     propagated = {**entry, 'parameter': parameter}
                 found.append({
