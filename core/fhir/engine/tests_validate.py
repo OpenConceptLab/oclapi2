@@ -877,3 +877,26 @@ class ValidateCodeSystemTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ImportedSupplementTest(unittest.TestCase):
+    """A supplement a value set names (valueset-supplement) would be used when it's imported, too."""
+
+    def test_a_supplement_an_imported_value_set_names_is_refused(self):
+        supplement = {'resourceType': 'CodeSystem', 'url': f'{TEST}/CodeSystem/simple-supplement', 'version': '1',
+                      'status': 'active', 'content': 'supplement', 'supplements': SIMPLE,
+                      'concept': [{'code': 'code1', 'designation': [{'language': 'de', 'value': 'Anzeige 1'}]}]}
+        child = {'resourceType': 'ValueSet', 'url': f'{TEST}/ValueSet/child', 'status': 'active',
+                 'extension': [{'url': 'http://hl7.org/fhir/StructureDefinition/valueset-supplement',
+                                'valueCanonical': supplement['url']}],
+                 'compose': {'include': [{'system': SIMPLE}]}}
+        parent = {'resourceType': 'ValueSet', 'url': f'{TEST}/ValueSet/parent', 'status': 'active',
+                  'compose': {'include': [{'valueSet': [child['url']]}]}}
+        with self.assertRaises(outcomes.FhirError) as raised:
+            run(validate_value_set, [CS_SIMPLE, supplement, child, parent], ('url', parent['url']),
+                ('system', SIMPLE), ('code', 'code1'))
+        self.assertEqual(raised.exception.issue.code, 'not-supported')
+        without = {**child, 'extension': []}
+        answer = run(validate_value_set, [CS_SIMPLE, supplement, without, parent], ('url', parent['url']),
+                     ('system', SIMPLE), ('code', 'code1'))
+        self.assertIs(answer['result'], True)

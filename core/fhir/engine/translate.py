@@ -379,7 +379,7 @@ class Translation:
         resolution = self.context.code_system(system, version)
         self.context.refuse_supplements(systems=[f'{system}|{resolution.version}' if resolution.version else system])
         provider = resolution.provider
-        if resolution.stored is not None:  # OCL stores it: the stored path's to check, not this one's
+        if resolution.row is not None and provider is None:  # OCL stores it: the stored path's to check, not this one's
             return None
         if provider is None:
             return {'name': 'note',
@@ -447,7 +447,8 @@ def translate(parameters, context):
                                         for item in in_play])
     translation = Translation(context, request)
     if not url and stored_mappings_answer(context, request, in_play) and not any(
-            next(translation.groups(view, concept), None) for view in views for concept in request.concepts if concept):
+            next(translation.groups(view, concept), None) and translation.applies(view, concept)
+            for view in views for concept in request.concepts if concept):
         return StoredRepository(None, None)  # no carried map is about these stored codes: OCL's own mappings answer
     return translation.answer(views)
 

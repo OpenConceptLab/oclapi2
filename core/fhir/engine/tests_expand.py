@@ -9,12 +9,13 @@ import re
 import unittest
 from unittest.mock import patch
 
-from core.fhir.engine import expand
+from core.fhir.engine import expand, operations, validate
 from core.fhir.engine.context import TxContext
+from core.fhir.engine.valuesets import ValueSetCompose
 from core.fhir.engine.ig_fixtures import (
     deprecated_cs, deprecating_vs, draft_cs, fragment_cs, fragment_vs, overload_1, overload_2, overload_all,
     overload_all_merged, search_all, search_cs, search_filter, simple_active, simple_all, simple_enumerated,
-    simple_full, simple_isa, withdrawn_vs, engine_context)
+    simple_full, simple_isa, withdrawn_vs, engine_context, NothingStored)
 from core.fhir.engine.outcome import Issue
 from core.fhir.parameters import FhirParameters
 
@@ -407,6 +408,22 @@ class SharedImportsTest(unittest.TestCase):
                          ['code1', 'code2', 'code2a', 'code2aI', 'code2aII', 'code2b', 'code3'])
         self.assertEqual(len(checked), len(set(checked)))  # each value set once
         self.assertEqual(len(parameter(answer, 'used-valueset')), 25)  # 0, and a and b on each of 12 levels
+
+    def test_inferring_a_code_s_system_reads_each_value_set_once(self):
+        resources, top = self.resources()
+        inferred = []
+        original = ValueSetCompose.inferred_systems
+
+        def counted(compose, code):
+            inferred.append(compose.url)
+            return original(compose, code)
+
+        parameters = FhirParameters([('tx-resource', resource) for resource in resources] + [
+            ('url', top), ('code', 'code1'), ('inferSystem', True)])
+        with patch.object(ValueSetCompose, 'inferred_systems', counted):
+            answer = operations.run(validate.validate_value_set, parameters, NothingStored())
+        self.assertIn({'name': 'result', 'valueBoolean': True}, answer['parameters'])
+        self.assertEqual(len(inferred), len(set(inferred)))  # each value set once
 
     def test_walking_every_route_keeps_to_the_request_s_time(self):
         resources, top = self.resources(levels=30)  # a billion routes to the bottom value set

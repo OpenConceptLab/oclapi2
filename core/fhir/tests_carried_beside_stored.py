@@ -10,6 +10,7 @@ from django.test import override_settings
 
 from core.collections.tests.factories import ExpansionFactory
 from core.common.tests import OCLTestCase
+from core.concepts.tests.factories import ConceptNameFactory
 from core.fhir import capabilities
 from core.fhir.engine import (
     lookup as engine_lookup, operations as engine_operations, subsumes as engine_subsumes,
@@ -20,6 +21,7 @@ from core.fhir.engine.resources import RequestResources
 from core.fhir.engine.translate import Request
 from core.fhir.parameters import FhirParameters
 from core.fhir.resolve import FhirResolver
+from core.fhir.stored import StoredValueSet
 from core.fhir.tests_ops_hierarchy import HierarchyCorpusMixin, OTHER, SIMPLE, head_concept, release
 from core.fhir.tests_search import collection, source
 
@@ -27,6 +29,7 @@ STORED_VS = 'http://example.org/fhir/ValueSet/stored-two'
 CARRIED_VS = 'http://example.org/fhir/ValueSet/carried'
 MAP = 'http://example.org/fhir/ConceptMap/simple-to-other'
 GENDER = 'http://hl7.org/fhir/administrative-gender'
+STORED_SUPPLEMENT = 'http://example.org/fhir/CodeSystem/simple-de'
 
 
 def supplement(of):
@@ -52,6 +55,10 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
         expansion.concepts.add(cls.v2_rows['code2'], cls.v2_rows['code2a'], cls.v2_rows['retired'])
         cls.two_v1.expansion_uri = expansion.uri
         cls.two_v1.save()
+        ConceptNameFactory(concept=cls.v2_rows['code2a'], name='Heart attack', locale='en', locale_preferred=False,
+                           type='Synonym')
+        source(cls.hl7, 'simple-de', canonical_url=STORED_SUPPLEMENT, content_type='supplement')
+        source(cls.hl7, 'simple-de', '1', released=True, canonical_url=STORED_SUPPLEMENT, content_type='supplement')
         cls.gender = source(cls.hl7, 'gender', canonical_url=GENDER)
         cls.gender_v9 = source(cls.hl7, 'gender', '9.9', released=True, canonical_url=GENDER)
         release(cls.gender_v9, [head_concept(cls.gender, 'stored-only')], {})
@@ -227,3 +234,37 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
                           side_effect=lambda build, too_costly, deadline: build()) as timed:
             engine_operations.run_expand(parameters, FhirResolver({}, None))
         self.assertIsNotNone(timed.call_args.kwargs['deadline'])
+
+    def test_a_stored_value_set_says_whether_it_holds_a_code_system_in_one_query(self):
+        provider = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
+        with self.assertNumQueries(2):  # its stored expansion, then whether a member is of the code system
+            self.assertTrue(provider.holds_system(SIMPLE))
+        self.assertFalse(provider.holds_system(OTHER))
+
+    def test_a_text_filter_on_a_stored_import_matches_any_name(self):
+        importing = {'resourceType': 'ValueSet', 'url': CARRIED_VS, 'version': '1', 'status': 'active',
+                     'compose': {'include': [{'valueSet': [STORED_VS]}]}}
+        for designations in (False, True):
+            with self.subTest(includeDesignations=designations):
+                response = self.call('ValueSet', '$expand', [
+                    {'name': 'url', 'valueUri': CARRIED_VS}, {'name': 'filter', 'valueString': 'heart'},
+                    {'name': 'includeDesignations', 'valueBoolean': designations}, *carried(importing)])
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertEqual([item['code'] for item in response.data['expansion']['contains']], ['code2a'])
+                self.assertEqual('designation' in response.data['expansion']['contains'][0], designations)
+
+    def test_translate_without_a_map_named_beside_a_map_whose_scope_leaves_the_code_out(self):
+        scope = {'resourceType': 'ValueSet', 'url': CARRIED_VS, 'version': '1', 'status': 'active',
+                 'compose': {'include': [{'system': SIMPLE, 'concept': [{'code': 'code1'}]}]}}
+        concept_map = {'resourceType': 'ConceptMap', 'url': MAP, 'status': 'active', 'sourceUri': CARRIED_VS,
+                       'group': [{'source': SIMPLE, 'target': OTHER, 'element': [
+                           {'code': 'code2', 'target': [{'code': 'code2', 'equivalence': 'equivalent'}]}]}]}
+        self.same_with_and_without('ConceptMap', '$translate', [
+            {'name': 'system', 'valueUri': SIMPLE}, {'name': 'code', 'valueCode': 'code2'}], concept_map, scope)
+
+    def test_a_carried_value_set_including_a_stored_supplement_is_an_error(self):
+        value_set = {'resourceType': 'ValueSet', 'url': CARRIED_VS, 'version': '1', 'status': 'active',
+                     'compose': {'include': [{'system': SIMPLE}, {'system': STORED_SUPPLEMENT}]}}
+        response = self.call('ValueSet', '$expand', [{'name': 'url', 'valueUri': CARRIED_VS}, *carried(value_set)])
+        self.assertEqual(response.status_code // 100, 4, response.data)
+        self.assertIn('CODESYSTEM_CS_NO_SUPPLEMENT', str(response.data))

@@ -441,13 +441,12 @@ class StoredValueSet(api.ValueSetProvider):
             Expansion.objects.filter(uri=version.expansion_uri).first()
         return expander
 
-    def code_systems(self):
-        """Each code system and release its stored expansion reports members in (system|version), as stored $expand's
-        used-codesystem lists them; none without a stored expansion."""
+    def holds_system(self, url):
+        """Whether its stored expansion has a member of the code system with this canonical (one query)."""
         if not self.collection_version.expansion_uri:
-            return []
+            return False
         expander = self.expander(served=False)
-        return expander.used() if expander.expansion is not None else []
+        return expander.expansion is not None and expander.members().filter(parent__canonical_url=url).exists()
 
     def systems_for_code(self, code):
         """The code systems of its members with this code, named as its stored expansion names them (the release
@@ -485,7 +484,7 @@ class StoredValueSet(api.ValueSetProvider):
         expander = self.expander(
             bool(params.active_only), next((str(language.code) for language in getattr(languages, 'languages', [])
                                             if language.code and language.code != '*'), None),
-            bool(params.include_designations))
+            bool(params.include_designations or params.filter))  # a text filter matches any name
         ids = list(expander.matching().order_by('id').values_list('id', flat=True)[:limit + 1])
         if len(ids) > limit:
             raise messages.issue('error', 'too-costly', 'too-costly', 'VALUESET_TOO_COSTLY', value_set=version.uri,

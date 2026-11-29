@@ -499,7 +499,15 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
 
     def systems_for_code(self, code):
         """The code systems in which the value set holds the code (to infer a coding's system). One it includes that
-        the request doesn't know stops inference (a 4xx, as the IG has it)."""
+        the request doesn't know stops inference (a 4xx, as the IG has it). Worked out once per value set and code,
+        however many routes reach it, within the request's time."""
+        key = ('systems_for_code', code)
+        if key not in self.memo:
+            self.memo[key] = self.inferred_systems(code)
+        return self.memo[key]
+
+    def inferred_systems(self, code):
+        self.context.check_time()
         systems = []
         for source in self.includes:
             if source.resolution is not None and source.resolution.unknown_system:

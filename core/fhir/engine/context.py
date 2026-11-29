@@ -220,14 +220,17 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
     def refuse_stored_supplements(self, provider, named=()):
         """
         Refuse a carried global supplement of a code system (of one of `named`, when given) that a stored value set's
-        expansion (its api.ValueSetProvider) reports members in, in the release it reports them in: the engine reads
-        those members as they're stored, and would ignore it.
+        expansion (its api.ValueSetProvider) holds members of: the engine reads those members as they're stored, and
+        would ignore it. One query a supplement, whatever the expansion's size; any release of the code system counts.
         """
-        if provider is None or not any(is_global_supplement(item) for item in self.resources.all('CodeSystem')):
+        if provider is None:
             return
         named = {split(system, None)[0] for system in named if system}
-        self.refuse_supplements(systems=[system for system in provider.code_systems()
-                                         if not named or split(system, None)[0] in named])
+        for resource in self.resources.all('CodeSystem'):
+            target = split(resource.supplements, None)[0] if is_global_supplement(resource) else None
+            if target and (not named or target in named) and provider.holds_system(target):
+                raise messages.issue('error', 'not-supported', 'not-supported', 'supplement_not_supported',
+                                     supplement=resource.canonical, system=resource.supplements)
 
     def check_time(self):
         """Past the request's deadline, the request is too costly."""
@@ -324,6 +327,9 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
             return CodeSystemResolution(url, stated, spec=spec, how=how, reason='unknown-version',
                                         known_versions=known)
         version = getattr(row, 'version', None) or chosen
+        if getattr(row, 'is_supplement', False):  # never a code system to validate in or expand, here or stored
+            return CodeSystemResolution(url, stated, spec=spec, how=how, version=version, known_versions=known,
+                                        row=row, reason='supplement')
         key = ('stored', url, version)
         if key not in self.providers:
             self.providers[key] = self.stored.provider_for(row, url)
