@@ -457,8 +457,7 @@ class ExpandCases(OpsCorpusMixin):
             response = self.expand(**({'url': FEVERS} if expression != 'url' else {}), **params)
             self.assert_outcome(response, 400, 'invalid', 'invalid-data')
             self.assertEqual(response.data['issue'][0]['expression'], [expression], params)
-        for parameter in ({'name': 'valueSet', 'resource': {'resourceType': 'ValueSet', 'status': 'active'}},
-                          {'name': 'context', 'valueUri': 'http://example.org/context'}):
+        for parameter in ({'name': 'context', 'valueUri': 'http://example.org/context'},):
             response = self.post_expand([{'name': 'url', 'valueUri': FEVERS}, parameter])
             self.assert_outcome(response, 400, 'not-supported', 'not-supported')
             self.assertEqual(response.data['issue'][0]['expression'], [parameter['name']])

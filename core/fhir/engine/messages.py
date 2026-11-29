@@ -151,6 +151,37 @@ MESSAGES = {
         codings_not_codings="Each of {name}'s codings must be a Coding",
         coding_not_coding="{name} must be a Coding, its system, version, code and display text",
     ),
+    # --- $expand, $lookup, $subsumes and $translate (fhir-clean-ops) ---
+    **define(
+        lookup_no_code="$lookup needs the code to look up: code and system, or coding",
+        lookup_no_system="$lookup needs the code system the code is from: system, or the coding's system",
+        lookup_language_none="The code system '{system}' has no display in the language '{language}': the display "
+                             "is in its own language",
+        expand_no_value_set="$expand needs the value set to expand: url, or valueSet",
+        expand_unclosed_fragment="The expansion is incomplete: the code system {systems} is a fragment, so it "
+                                 "has codes this server doesn't know",
+        expand_no_definition="The value set '{value_set}' has an expansion but no definition (compose): an "
+                             "expansion is made from a definition, and one given without it isn't reused",
+        expand_unclosed="The expansion is incomplete: it includes codes that can't all be listed",
+        subsumes_content="The code system '{system}' has content '{content}', so it doesn't hold the concepts "
+                         "$subsumes compares",
+        translate_no_concept="$translate needs the concept to translate: sourceCode and sourceSystem, sourceCoding "
+                             "or sourceCodeableConcept (in R4: code and system, coding or codeableConcept)",
+        translate_no_map="No ConceptMap that applies translates '{concept}'",
+        translate_no_map_to="No ConceptMap that applies translates '{concept}' into '{target}'",
+        translate_map_not_found="The ConceptMap '{concept_map}' could not be found",
+        translate_other_map_not_found="The ConceptMap '{other_map}', to which '{concept_map}' passes the codes it "
+                                      "doesn't map, could not be found",
+        translate_delegation_too_long="The ConceptMaps pass a code on (unmapped other-map) more than {limit} times "
+                                      "from '{concept_map}': the chain is circular, or too long",
+        translate_value_set_in_map="The ConceptMap '{concept_map}' names a value set in place of a code at {path}, "
+                                   "which $translate does not support",
+        translate_target_system_unknown="The code system '{system}' is not known, so the target code '{code}' has "
+                                        "not been checked",
+        translate_conditional_target="The ConceptMap '{concept_map}' maps to '{code}' only under conditions "
+                                     "(dependsOn), which $translate does not evaluate",
+        translate_target_code_invalid="The target code '{code}' is not a code of the code system '{system}'",
+    ),
 }
 
 
