@@ -9,7 +9,16 @@ CapabilityStatement, TerminologyCapabilities and $versions Parameters.
   view lists it; nothing else does.
 - The search parameters are the search's own (core.fhir.search's PARAMETERS and STRING_FIELDS).
 - The FHIR versions are those the fhirVersion MIME parameter negotiates (core.fhir.negotiation): R4, 4.0.
-- The software is the OCL API and its version; the base URL is the request's.
+- The software is the OCL API and its version, and in the CapabilityStatement its release date: when its image was
+  built (set_build_version.sh stamps it), or in a checkout, which has none, when its version file (core/__init__.py)
+  was last written, the same for every process. The base URL is the request's. Each statement's url is where the base
+  serves it, and its version the software's.
+- Security: an OCL API token (Authorization: Token), and an OpenID Connect access token where single sign-on is set up
+  (core.common.authentication); cors when django-cors-headers allows any origin, or names some, on every route the
+  statement lists (its CORS_URLS_REGEX).
+- The terminology ecosystem IG's features: CodeSystemAsParameter, whether the operations use CodeSystems passed in
+  tx-resource (not yet), and the newest release of the IG's test cases this build passes, left out until one passes in
+  full (TEST_CASES_VERSION).
 - TerminologyCapabilities lists each repository a CodeSystem search at the base shows the caller, under the identifier
   the resolver serves it at there: its canonical URL (its HEAD's) when the resolver picks it for that URL (with the URL
   registry when the toggle is on), else its OCL path as a CodeSystem; as resolve() serves them were the repositories
@@ -19,23 +28,35 @@ CapabilityStatement, TerminologyCapabilities and $versions Parameters.
   that the operations serve by name there (a version named resolves to its holder). A fixed number of queries,
   bounded as a search's are (FHIR_SEARCH_TIMEOUT_MS; past it the list is too costly, a 422).
 - The routed operations' contracts fill TerminologyCapabilities' blocks: $translate finds the map from the code's
-  system (core.fhir.ops.translate), so it needs none; $expand pages, with offset and count.
+  system (core.fhir.ops.translate), so it needs none; $expand pages, with offset and count, and takes the inputs its
+  contract reads or satisfies (core.fhir.ops.expand's PARAMETERS).
 """
+import os
 import re
+from datetime import datetime, timezone as utc
 from functools import lru_cache
 
+from corsheaders.conf import conf as cors
 from django.urls import URLResolver, get_resolver
 from django.utils import timezone
 
-from core import __version__
+import core
+from core import API_BUILD_DATE, __version__
 from core.fhir.constants import CODE_SYSTEMS_TOO_COSTLY, RESOURCE_TYPES
 from core.fhir.mixins import FhirOperationView, FhirReadMixin, FhirSearchMixin, FhirViewMixin
 from core.fhir.negotiation import FhirVersioning
+from core.fhir.ops.expand import PARAMETERS as EXPANSION_PARAMETERS
 from core.fhir.resolve import FhirResolver
 from core.fhir.search import PARAMETERS, STRING_FIELDS, within_search_timeout
-from core.fhir.utils import fhir_base_url
+from core.fhir.utils import fhir_base_url, namespace_of
+from core.services.auth.core import AuthService
 
 SOFTWARE = {'name': 'OCL API', 'version': __version__}
+# The terminology ecosystem IG's features, by the definition its test cases (1.11.0's capstmt.json) look for
+CODE_SYSTEM_AS_PARAMETER_FEATURE = 'http://hl7.org/fhir/uv/tx-ecosystem/FeatureDefinition/CodeSystemAsParameter'
+TEST_CASES_VERSION_FEATURE = 'http://hl7.org/fhir/uv/tx-tests/FeatureDefinition/test-version'
+CODE_SYSTEM_AS_PARAMETER = False  # whether the operations use CodeSystems passed in tx-resource
+TEST_CASES_VERSION = None  # the newest release of the IG's test cases this build passes in full: none yet
 FORMATS = [renderer.media_type for renderer in FhirViewMixin.renderer_classes if 'fhir' in renderer.media_type]
 OWNER_BASES = {'orgs': 'org', 'users': 'user'}  # the owner bases' first segment, and the route kwarg naming the owner
 INTERACTIONS = {'read': FhirReadMixin, 'search-type': FhirSearchMixin}  # in R4's order, by the view serving each
@@ -43,7 +64,8 @@ CONVERTER = re.compile(r'<(?:\w+:)?(\w+)>')  # a route's <converter:name> segmen
 # What TerminologyCapabilities says of an operation the base routes, by its block: its contract
 OPERATION_BLOCKS = {
     ('ConceptMap', 'translate'): ('translation', {'needsMap': False}),
-    ('ValueSet', 'expand'): ('expansion', {'paging': True}),
+    ('ValueSet', 'expand'): ('expansion', {
+        'paging': True, 'parameter': [{'name': name} for name in EXPANSION_PARAMETERS]}),
 }
 
 
@@ -131,16 +153,54 @@ def offered(kwargs):
     return routed(get_resolver()).get(kind, ([], []))
 
 
-def described(request, kwargs):
-    """What both statements say of the service: the base URL, when it was deployed, and the software."""
-    return {'url': fhir_base_url(request, kwargs), 'date': started(), 'software': SOFTWARE}
+def described(request, kwargs, statement):
+    """
+    What both statements say of the service: the base URL, where the base serves the statement (`statement`, under
+    the base), its version, when it was deployed, and the software.
+    """
+    url = fhir_base_url(request, kwargs)
+    return {'url': url, 'statement': f'{url}/{statement}', 'version': __version__, 'date': started(),
+            'software': SOFTWARE}
+
+
+@lru_cache(maxsize=None)
+def release_date():
+    """When this build was released: its image's build time as set_build_version.sh stamps it, else (a checkout) when
+    its version file was last written."""
+    return API_BUILD_DATE or datetime.fromtimestamp(
+        int(os.path.getmtime(core.__file__)), utc.utc).isoformat()
+
+
+def security(kwargs, resources, system):
+    """How a caller authenticates (core.common.authentication), and whether django-cors-headers answers cross-origin
+    calls, from any origin or from named ones, on every route the statement lists at the base (its CORS_URLS_REGEX):
+    the metadata, each resource type's search and read, its operations at the type and instance level, and the system
+    operations, each with and without a trailing slash."""
+    base = namespace_of(kwargs) or '/fhir/'
+    paths = [f'{base}metadata', *(f'{base}${name}' for name in system)]
+    for resource in resources:
+        paths += [f"{base}{resource['type']}{rest}" for rest in (
+            '', '/id', *(f'{instance}/${name}' for name in resource['operations'] for instance in ('', '/id')))]
+    return {'cors': all(re.match(cors.CORS_URLS_REGEX, path + slash) for path in paths for slash in ('', '/')) and bool(
+                cors.CORS_ALLOW_ALL_ORIGINS or cors.CORS_ALLOWED_ORIGINS or cors.CORS_ALLOWED_ORIGIN_REGEXES),
+            'services': [*(['OAuth'] if AuthService.is_sso_enabled() else []), 'token']}
+
+
+def features():
+    """[(definition, value)]: the terminology ecosystem IG's features the CapabilityStatement declares."""
+    return [*([(TEST_CASES_VERSION_FEATURE, TEST_CASES_VERSION)] if TEST_CASES_VERSION else []),
+            (CODE_SYSTEM_AS_PARAMETER_FEATURE, CODE_SYSTEM_AS_PARAMETER)]
 
 
 def capability_statement(request, kwargs):
     """The CapabilityStatement of the base `kwargs` names, as the routes under it make it."""
     resources, system = offered(kwargs)
     return {
-        **described(request, kwargs),
+        **described(request, kwargs, 'metadata'),
+        # a TerminologyCapabilities' software has no release date
+        'software': {**SOFTWARE, 'releaseDate': release_date()},
+        'features': features(),
+        'security': security(kwargs, resources, system),
         'formats': FORMATS,
         'resources': [{
             **resource,
@@ -180,7 +240,7 @@ def terminology_capabilities(request, kwargs):
     resources, _ = offered(kwargs)
     operations = {(resource['type'], name) for resource in resources for name in resource['operations']}
     return {
-        **described(request, kwargs),
+        **described(request, kwargs, 'metadata?mode=terminology'),
         'code_systems': within_search_timeout(lambda: code_systems(resolver), CODE_SYSTEMS_TOO_COSTLY),
         **dict(block for operation, block in OPERATION_BLOCKS.items() if operation in operations),
     }
