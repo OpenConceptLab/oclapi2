@@ -127,7 +127,7 @@ class BatchIndexRun:
         failed chunk -- parallel_bulk drops the other chunks' errors, streaming_bulk never sends the later chunks --
         so a batch spanning chunks would be under-counted. Request-level errors (e.g. a 429 ApiError) still raise.
         """
-        if refuse('search index write', f'bulk {doc.__name__}'):  # here: the guard is this thread's, not its workers'
+        if refuse('search index write', doc):  # here: the guard is this thread's, not its workers'
             return
         client = doc._get_connection()  # pylint: disable=protected-access
         if parallel:

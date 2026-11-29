@@ -2284,7 +2284,6 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         valueset_locks = None
         valueset_locked_refs = []
         evaluated_refs = []
-        code_batch = CodeReferenceBatch()
         if use_any_lock:
             # this expansion's own value set locks, not the default expansion's
             valueset_locks = list(self.evaluated_collection_versions.filter(is_active=True).order_by('-id')) \
@@ -2448,6 +2447,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         def defers(ref):
             return should_reevaluate and ref.is_plain_code_reference
 
+        # told every code it will be given, so each source version is searched once, whatever runs they come in
+        code_batch = CodeReferenceBatch(
+            decode_string(ref.code) for ref in [*include_refs, *exclude_refs] if defers(ref))
+
         def apply_code_batch(include):
             """The run of code references deferred so far, applied together: before any other reference, which may
             read what's in the expansion by then, and once the last is evaluated"""
@@ -2575,15 +2578,20 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if excluded:
                 self.concepts.remove(*excluded)
             return resolved, unresolved, excluded
+        # parameters that read what's in the expansion so far apply reference by reference, as they did
+        runs = [[result] for result in results] if ExpansionParameters(self.parameters).reads_members else [results]
         included = set()
-        if found:
-            included = set(self.apply_parameters(Concept.objects.filter(id__in=found), True).values_list(
-                'id', flat=True))
-            self.concepts.add(*included)
-        for reference, _, concept_ids in results:
-            if not reference.unresolved_reason and not concept_ids & included:
-                reference.unresolved_reason = \
-                    REFERENCE_EXCLUDED_BY_PARAMETERS if concept_ids else REFERENCE_FOUND_NOTHING
+        for run in runs:
+            found = set().union(*(concept_ids for _, _, concept_ids in run))
+            run_included = set(self.apply_parameters(Concept.objects.filter(id__in=found), True).values_list(
+                'id', flat=True)) if found else set()
+            if run_included:
+                self.concepts.add(*run_included)
+            included |= run_included
+            for reference, _, concept_ids in run:
+                if not reference.unresolved_reason and not concept_ids & run_included:
+                    reference.unresolved_reason = \
+                        REFERENCE_EXCLUDED_BY_PARAMETERS if concept_ids else REFERENCE_FOUND_NOTHING
         return resolved, unresolved, included
 
     @staticmethod
@@ -3392,6 +3400,13 @@ class ExpansionParameters:
         self.before_filters = {}
         self.is_concept_queryset = is_concept_queryset
         self.to_parameter_classes()
+
+    @property
+    def reads_members(self):
+        """Whether applying them reads expansions' members: exclude-system and date match by membership in the value
+        sets they name, which can include the expansion being built"""
+        parameters = self.normalize_keys(self.parameters)
+        return bool(get(parameters, self.EXCLUDE_SYSTEM) or get(parameters, self.DATE))
 
     @staticmethod
     def normalize_keys(parameters):

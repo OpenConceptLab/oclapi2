@@ -2,6 +2,8 @@ import time
 from contextlib import nullcontext
 
 from django.core.cache import cache
+from elastic_transport import Transport, ConnectionTimeout
+from elasticsearch_dsl.connections import connections as connections_es
 from django.db import connection, transaction
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
@@ -312,6 +314,33 @@ class RequestTimeEvaluationTest(OCLTestCase):
             [query['sql'] for query in queries.captured_queries if query['sql'].startswith('UPDATE "collections"')],
             [])
 
+    def test_the_sequence_check_runs_within_the_deadline(self):
+        def blocked_usage():
+            with connection.cursor() as cursor:
+                cursor.execute('SELECT pg_sleep(3)')
+            return {}
+
+        with patch('core.collections.evaluation.link_sequence_usage', side_effect=blocked_usage), \
+                self.assertRaises(EvaluationTooCostly):
+            with ExpansionEvaluation().at_request_time(seconds=0.3):
+                raise AssertionError('never opened')
+
+    def test_a_nested_evaluation_leaves_the_outer_one_refusing(self):
+        pending = len(connection.run_on_commit)
+        with ExpansionEvaluation().at_request_time(seconds=30):
+            with ExpansionEvaluation().at_request_time(seconds=30):
+                pass
+            with self.assertRaises(SideEffectRefused):
+                transaction.on_commit(lambda: None)
+        transaction.on_commit(lambda: None)
+        self.assertEqual(len(connection.run_on_commit), pending + 1)
+
+    def test_a_search_index_read_out_of_time_is_too_costly(self):
+        with patch.object(Transport, 'perform_request', side_effect=ConnectionTimeout('timed out')), \
+                self.assertRaises(EvaluationTooCostly):
+            with ExpansionEvaluation().at_request_time(seconds=30):
+                connections_es.get_connection().search(index='concepts', body={})
+
     def test_each_statement_gets_the_time_left(self):
         def statement_timeout():
             with connection.cursor() as cursor:
@@ -439,7 +468,7 @@ class CodeReferenceBatchTest(OCLTestCase):
         self.private = OrganizationSourceFactory(public_access=ACCESS_TYPE_NONE)
         ConceptFactory(parent=self.private, mnemonic='p')
 
-        self.collection = OrganizationCollectionFactory()
+        self.collection = OrganizationCollectionFactory(canonical_url='http://example.org/vs/batch')
         for kwargs in (
                 {'code': 'a'}, {'code': 'b', 'version': 'v1'}, {'code': 'd', 'version': 'v1'},
                 {'code': 'c', 'version': 'HEAD'}, {'code': 'missing'}, {'code': 'a', 'version': 'v9'},
@@ -448,7 +477,7 @@ class CodeReferenceBatchTest(OCLTestCase):
                 {'code': 'b', 'version': 'v1', 'include': False}, {'code': 'a', 'system': self.S_URL},
                 {'code': 'c', 'system': f'{self.S_URL}|v2'}, {'code': 'b'},
                 # reads the expansion being built: what came before it is in
-                {'system': None, 'valueset': [self.collection.uri]}, {'code': 'c'},
+                {'system': None, 'valueset': [self.collection.uri]}, {'code': 'c'}, {'code': 'c', 'version': 'HEAD'},
                 {'code': 'd', 'version': 'v1', 'include': False}, {'code': 'missing', 'include': False},
                 {'code': 'c', 'version': 'HEAD', 'include': False, 'cascade': 'sourcetoconcepts'},
                 {'code': 'r', 'version': 'v1', 'include': False},
@@ -513,6 +542,11 @@ class CodeReferenceBatchTest(OCLTestCase):
     def test_the_same_expansion_with_system_version(self):
         self.assert_same_either_way({'system-version': f'{self.S_URL}|v1'})
 
+    def test_the_same_expansion_when_a_parameter_reads_the_expansion_being_built(self):
+        # exclude-system naming the collection itself: a concept its first reference added excludes it for the next
+        snapshot = self.assert_same_either_way({'exclude-system': 'http://example.org/vs/batch'})
+        self.assertIn(REFERENCE_EXCLUDED_BY_PARAMETERS, dict(snapshot['reasons']).values())
+
     def test_the_same_expansion_when_not_written_back(self):
         self.collection.expansion_uri = None
         self.collection.save()
@@ -525,10 +559,9 @@ class CodeReferenceBatchTest(OCLTestCase):
         one_by_one = [
             query['sql'] for query in queries.captured_queries if '"concepts"."mnemonic" = ' in query['sql'] and
             "'a'" not in query['sql'] and "'c'" not in query['sql']]  # the cascades' own, 'a' and 'c', only
-        # one query per source version for each run of code references between the others, which see the expansion
-        # as it stands: includes before the cascade (v1, v2, HEAD), up to the value set reference (v1, v2), after it
-        # (v2); exclusions before the cascade one (v1, v2) and after it (v1; p's source is private)
-        self.assertEqual(len(lookups), 9, lookups)
+        # one query per source version, for every code, however the code references are split into runs by the
+        # others between them: v1, v2 and HEAD (p's source is private)
+        self.assertEqual(len(lookups), 3, lookups)
         self.assertEqual(one_by_one, [])
         self.assertTrue(snapshot['indexed_excluded'])
 
