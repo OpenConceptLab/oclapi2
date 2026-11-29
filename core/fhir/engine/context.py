@@ -203,8 +203,9 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
         in_play = [split(system, None) for system in systems]
         for resource in supplements:
             target, version = split(resource.supplements, None)
-            if is_global_supplement(resource) and any(url == target and (not version or not used or versions.matches(version, used))
-                                 for url, used in in_play):  # a version it doesn't supplement doesn't use it
+            if is_global_supplement(resource) and any(
+                    url == target and (not version or not used or versions.matches(version, used))
+                    for url, used in in_play):  # a version it doesn't supplement doesn't use it
                 raise messages.issue('error', 'not-supported', 'not-supported', 'supplement_not_supported',
                                      supplement=resource.canonical, system=resource.supplements)
 

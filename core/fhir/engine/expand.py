@@ -128,7 +128,7 @@ def composes(compose):
 
 
 def sources(compose):
-    """Every include and exclude of a carried value set's compose and of the carried value sets it imports (composes)."""
+    """Every include and exclude of a carried value set's compose and of those it imports, each once (composes)."""
     for current in composes(compose):
         yield from current.includes
         yield from current.excludes
