@@ -2455,7 +2455,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             """The run of code references deferred so far, applied together: before any other reference, which may
             read what's in the expansion by then, and once the last is evaluated"""
             nonlocal index_concepts
-            resolved, unresolved, changed = self.__apply_code_references(code_batch.take(), should_write_back, include)
+            resolved, unresolved, changed = self.__apply_code_references(
+                code_batch.take(), should_write_back, include, index)
             resolved_ref_ids.extend(resolved)
             unresolved_ref_ids.extend(unresolved)
             if index and changed:
@@ -2562,9 +2563,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     def __dedupe_mappings(self):
         self.mappings.set(self.mappings.order_by('versioned_object_id', '-id').distinct('versioned_object_id'))
 
-    def __apply_code_references(self, results, should_write_back, include):
+    def __apply_code_references(self, results, should_write_back, include, index=False):  # pylint: disable=too-many-locals
         """Code references a CodeReferenceBatch evaluated, written back and included, or excluded, as each would be on
-        its own: (ids of those resolved, of those not, of the concepts included, or excluded)"""
+        its own: (ids of those resolved, of those not, of the concepts to index: included, or excluded)"""
         resolved, unresolved = [], []
         for reference, versions, concept_ids in results:
             if should_write_back and reference.id:
@@ -2579,24 +2580,29 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 self.concepts.remove(*excluded)
             return resolved, unresolved, excluded
         # parameters that read what's in the expansion so far apply reference by reference, as they did
-        runs = [[result] for result in results] if ExpansionParameters(self.parameters).reads_members else [results]
-        included = set()
-        for run in runs:
+        reads_members = ExpansionParameters(self.parameters).reads_members
+        to_index = set()
+        for run in [[result] for result in results] if reads_members else [results]:
             found = set().union(*(concept_ids for _, _, concept_ids in run))
-            run_included = set(self.apply_parameters(Concept.objects.filter(id__in=found), True).values_list(
+            included = set(self.apply_parameters(Concept.objects.filter(id__in=found), True).values_list(
                 'id', flat=True)) if found else set()
-            if run_included:
-                self.concepts.add(*run_included)
-            included |= run_included
+            if included:
+                self.concepts.add(*included)
+            if index and reads_members and found:
+                # as one at a time, re-read once added: such a parameter can now exclude what it just let in
+                included_now = self.apply_parameters(Concept.objects.filter(id__in=found), True)
+                to_index |= set(included_now.values_list('id', flat=True))
+            else:
+                to_index |= included
             for reference, _, concept_ids in run:
-                if not reference.unresolved_reason and not concept_ids & run_included:
+                if not reference.unresolved_reason and not concept_ids & included:
                     reference.unresolved_reason = \
                         REFERENCE_EXCLUDED_BY_PARAMETERS if concept_ids else REFERENCE_FOUND_NOTHING
-        return resolved, unresolved, included
+        return resolved, unresolved, to_index
 
     @staticmethod
     def __index_excluded(resource, ids):
-        filters = {'id__in': ids}
+        filters = {'id__in': sorted(ids)}  # a list: the task's arguments are sent as JSON
         if get(settings, 'TEST_MODE', False):
             batch_index_resources(resource, filters)
         else:

@@ -1,3 +1,4 @@
+import json
 import time
 from contextlib import nullcontext
 
@@ -546,6 +547,18 @@ class CodeReferenceBatchTest(OCLTestCase):
         # exclude-system naming the collection itself: a concept its first reference added excludes it for the next
         snapshot = self.assert_same_either_way({'exclude-system': 'http://example.org/vs/batch'})
         self.assertIn(REFERENCE_EXCLUDED_BY_PARAMETERS, dict(snapshot['reasons']).values())
+
+    @override_settings(TEST_MODE=False)
+    def test_an_indexed_build_queues_what_its_code_exclusions_removed(self):
+        with patch('core.collections.models.batch_index_resources') as task, \
+                patch.object(Expansion, 'index_resources'), patch.object(Expansion, 'full_index_resources'):
+            task.apply_async.side_effect = lambda args, **kwargs: json.dumps(args)  # as Celery sends it
+            Expansion.objects.get(id=self.expansion.id).add_references(
+                list(self.collection.references.order_by('id')), index=True, is_adding_all=True,
+                force_reevaluate=True)
+        queued = [call.args[0] for call in task.apply_async.call_args_list]
+        self.assertIn('concept', [resource for resource, _ in queued])
+        self.assertTrue(all(isinstance(filters['id__in'], list) for _, filters in queued))
 
     def test_the_same_expansion_when_not_written_back(self):
         self.collection.expansion_uri = None
