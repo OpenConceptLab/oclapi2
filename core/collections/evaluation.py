@@ -3,7 +3,9 @@ import time
 from contextlib import contextmanager
 
 from django.db import connection, connections, transaction, OperationalError, DEFAULT_DB_ALIAS
-from django.db.models import F
+from django.db.models import F, Q
+from django.db.models.functions import Lower
+from django.db.models.lookups import In
 from django.utils.functional import cached_property
 from elastic_transport import ConnectionTimeout
 from psycopg2 import errorcodes
@@ -175,8 +177,9 @@ class CodeReferenceBatch:
     before any other reference and includes them as it would one at a time; later runs reuse what was found.
     """
 
-    def __init__(self, codes=()):
+    def __init__(self, codes=(), fhir_rules=False):
         self.codes = set(codes)  # the codes of every reference it may be given, decoded
+        self.fhir_rules = fhir_rules  # under them, a code is found ignoring case in a source that isn't case-sensitive
         self.references = []  # (reference, the source versions it's evaluated in), in order
         self.viewable = {}  # (version id, creator id): whether the creator can view all of the version
         self.searched = {}  # version id: the codes it was searched for
@@ -215,9 +218,20 @@ class CodeReferenceBatch:
             for reference, versions in self.references]
 
     def search(self, version, codes):
-        concepts = version.concepts.filter(mnemonic__in=codes)
+        from core.collections.filters import codes_ignore_case
+        ignore_case = self.fhir_rules and codes_ignore_case(version)
+        concepts = version.concepts.filter(
+            In(Lower('mnemonic'), {code.lower() for code in codes}) if ignore_case else Q(mnemonic__in=codes))
         if version.is_head:
             concepts = concepts.filter(id=F('versioned_object_id'))
+        newest = {}  # code: its newest concept
         for code, concept_id in concepts.values_list('mnemonic', 'id'):
-            self.found[(version.id, code)] = max(concept_id, self.found.get((version.id, code), concept_id))
+            newest[code] = max(concept_id, newest.get(code, concept_id))
+        for code in codes:
+            if code in newest:
+                self.found[(version.id, code)] = newest[code]
+            elif ignore_case:  # a code with no exact match: the newest concept whose code differs only in case
+                folded = [concept_id for found, concept_id in newest.items() if found.lower() == code.lower()]
+                if folded:
+                    self.found[(version.id, code)] = max(folded)
         self.searched[version.id] |= codes

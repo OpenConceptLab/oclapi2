@@ -323,11 +323,21 @@ class CollectionReferenceExpressionStringParser(CollectionReferenceAbstractParse
     def set_filter(self):
         if '?' in self.expression:
             from core.collections.models import CollectionReference
+            from core.collections.evaluation import ExpansionEvaluation
+            from core.collections.filters import PROPERTY_OPS, CODE_OPS
+            # under FHIR's rules, property:op=value names an op other than = and in (CollectionReference
+            # .filter_to_querystring)
+            named_ops = {*PROPERTY_OPS, *CODE_OPS} - set(CollectionReference.ALLOWED_FILTER_OPS) if \
+                ExpansionEvaluation().fhir_rules else set()
             self.filter = []
             querystring = self.expression.split('?')[1]
             params = parse.parse_qs(querystring)
             for key, value in params.items():
                 is_single = len(value) <= 1 if isinstance(value, list) else True
+                prop, _, operator = key.rpartition(':')
+                if prop and operator in named_ops:
+                    self.filter.append({'op': operator, 'property': prop, 'value': ','.join(value)})
+                    continue
                 self.filter.append({
                     'op': CollectionReference.OPERATOR_EQUAL if is_single else CollectionReference.OPERATOR_IN,
                     'property': key,

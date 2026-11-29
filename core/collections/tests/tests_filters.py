@@ -1,0 +1,370 @@
+from django.test import override_settings, tag
+
+from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE
+from core.collections.dry_runs import ExpansionDryRun
+from core.collections.evaluation import ExpansionEvaluation, EvaluationTooCostly
+from core.collections.filters import compile_regex, FilterRegexError, value_texts, display_expression
+from core.collections.models import CollectionReference, Collection
+from core.collections.parsers import CollectionReferenceExpressionStringParser
+from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
+from core.common.tests import OCLTestCase
+from core.concepts.documents import ConceptDocument
+from core.concepts.models import Concept
+from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, ConceptDescriptionFactory, \
+    release_with_a_link_to_an_older_row
+from core.sources.tests.factories import OrganizationSourceFactory
+from core.toggles.models import Toggle
+
+ALL_CODES = ['A1', 'B2', 'D4', 'E5', 'c3']
+
+
+def set_fhir_rules(value):
+    Toggle.objects.update_or_create(name=EXPANSION_FHIR_RULES_TOGGLE, defaults={'dev': value, 'is_active': True})
+
+
+def name(text, locale='en', preferred=False, name_type='FULLY_SPECIFIED'):
+    return ConceptNameFactory.build(name=text, locale=locale, locale_preferred=preferred, type=name_type)
+
+
+def source_with_concepts(**source_attrs):
+    """
+    A source's HEAD: A1 > B2 (retired) > c3, and A1 > D4; E5 apart. Their classes, datatypes, names, descriptions
+    and extras differ, so each filter selects some of them.
+    """
+    source = OrganizationSourceFactory(**source_attrs)
+    concepts = {
+        'A1': ConceptFactory(
+            parent=source, mnemonic='A1', concept_class='Diagnosis', datatype='Coded',
+            names=[name('Alpha', preferred=True), name('Alpha FR', 'fr', name_type='SHORT')],
+            extras={'CLASS': 'Chronic Care', 'notSelectable': True, 'scale': 2, 'tags': ['x', 'y'],
+                    'parent': {'system': 'http://example.org', 'code': 'P'}}),
+        'B2': ConceptFactory(
+            parent=source, mnemonic='B2', concept_class='Symptom', datatype='Text', retired=True,
+            names=[name('Beta')], extras={'CLASS': 'chronic', 'notSelectable': False}),
+        'c3': ConceptFactory(
+            parent=source, mnemonic='c3', concept_class='diagnosis', datatype='N/A',
+            names=[name('Gamma', 'es', preferred=True, name_type='SHORT')], extras=None),
+        'D4': ConceptFactory(parent=source, mnemonic='D4', concept_class='Test', datatype='Numeric',
+                             names=[name('Delta', name_type='SHORT')], extras={}),
+        'E5': ConceptFactory(parent=source, mnemonic='E5', concept_class='Test', datatype='Numeric',
+                             names=[name('Epsilon', name_type='SHORT')], extras={}),
+    }
+    ConceptDescriptionFactory(concept=concepts['D4'], type='Definition')
+    concepts['B2'].parent_concepts.add(concepts['A1'])
+    concepts['c3'].parent_concepts.add(concepts['B2'])
+    concepts['D4'].parent_concepts.add(concepts['A1'])
+    return source, concepts
+
+
+class DatabaseFilterTest(OCLTestCase):
+    """Reference filters under FHIR's rules, matched in the database"""
+
+    def setUp(self):
+        super().setUp()
+        self.source, self.concepts = source_with_concepts()
+        self.insensitive, _ = source_with_concepts(case_sensitive=False)
+
+    @staticmethod
+    def reference(filters, source, fhir_rules=True, version='HEAD', **kwargs):
+        reference = CollectionReference(
+            system=source.uri, version=version, created_by=source.created_by,
+            filter=[{'property': prop, 'op': op, 'value': value} for prop, op, value in filters], **kwargs)
+        reference.set_evaluation(ExpansionEvaluation(fhir_rules=fhir_rules))
+        return reference
+
+    def codes(self, *filters, source=None, **kwargs):
+        concepts, _ = self.reference(filters, source or self.source, **kwargs).get_concepts()
+        return sorted(concepts.values_list('mnemonic', flat=True))
+
+    def test_code(self):
+        self.assertEqual(self.codes(('concept', '=', 'A1')), ['A1'])
+        self.assertEqual(self.codes(('code', 'in', 'A1, D4')), ['A1', 'D4'])
+        self.assertEqual(self.codes(('concept', 'not-in', 'A1,D4')), ['B2', 'E5', 'c3'])
+        self.assertEqual(self.codes(('code', 'regex', '[A-Z][0-9]')), ['A1', 'B2', 'D4', 'E5'])
+        self.assertEqual(self.codes(('code', 'regex', '[A-Z]')), [])  # the whole code
+        self.assertEqual(self.codes(('concept', '=', 'a1')), [])
+        self.assertEqual(self.codes(('concept', '=', 'a1'), source=self.insensitive), ['A1'])
+        self.assertEqual(self.codes(('concept', 'not-in', 'a1,C3'), source=self.insensitive), ['B2', 'D4', 'E5'])
+
+    def test_keyword_fields_as_the_index_matches_them(self):
+        self.assertEqual(self.codes(('concept_class', '=', 'DIAGNOSIS')), ['A1', 'c3'])  # case ignored
+        self.assertEqual(self.codes(('conceptClass', 'in', 'symptom,test')), ['B2', 'D4', 'E5'])
+        self.assertEqual(self.codes(('datatype', 'not-in', 'numeric')), ['A1', 'B2', 'c3'])
+        self.assertEqual(self.codes(('concept_class', 'regex', '[Dd]iag.*')), ['A1', 'c3'])
+        self.assertEqual(self.codes(('concept_class', 'exists', 'true')), ALL_CODES)
+        self.assertEqual(self.codes(('retired', '=', 'true')), ['B2'])
+        self.assertEqual(self.codes(('retired', '=', 'True')), [])  # exact, as the index has it
+        self.assertEqual(self.codes(('retired', 'in', 'false')), ['A1', 'D4', 'E5', 'c3'])
+        self.assertEqual(self.codes(('locale', '=', 'fr')), ['A1'])
+        self.assertEqual(self.codes(('locale', '=', 'FR')), [])  # exact
+        self.assertEqual(self.codes(('locale', 'in', 'fr,es')), ['A1', 'c3'])
+        self.assertEqual(self.codes(('locale', 'not-in', 'en')), ['c3'])
+        self.assertEqual(self.codes(('locale', 'regex', 'e.')), ['A1', 'B2', 'D4', 'E5', 'c3'])
+        self.assertEqual(self.codes(('name_types', '=', 'FULLY_SPECIFIED')), ['A1', 'B2'])
+        self.assertEqual(self.codes(('description_types', '=', 'Definition')), ['D4'])
+        self.assertEqual(self.codes(('description_types', 'exists', 'false')), ['A1', 'B2', 'E5', 'c3'])
+
+    def test_extras_exactly(self):
+        self.assertEqual(self.codes(('extras.CLASS', '=', 'chronic')), ['B2'])  # the index matched both, as words
+        self.assertEqual(self.codes(('extras.CLASS', '=', 'Chronic Care')), ['A1'])
+        self.assertEqual(self.codes(('extras.notSelectable', '=', 'true')), ['A1'])
+        self.assertEqual(self.codes(('extras.notSelectable', 'in', 'false')), ['B2'])
+        self.assertEqual(self.codes(('extras.scale', '=', '2')), ['A1'])
+        self.assertEqual(self.codes(('extras.tags', '=', 'y')), ['A1'])  # any item of a list
+        self.assertEqual(self.codes(('extras.parent', '=', 'P')), ['A1'])  # a Coding by its code
+        self.assertEqual(self.codes(('extras.CLASS', 'not-in', 'chronic')), ['A1', 'D4', 'E5', 'c3'])
+        self.assertEqual(self.codes(('extras.CLASS', 'exists', 'true')), ['A1', 'B2'])
+        self.assertEqual(self.codes(('extras.CLASS', 'exists', 'false')), ['D4', 'E5', 'c3'])
+        self.assertEqual(self.codes(('extras.CLASS', 'regex', 'Chron.*')), ['A1'])
+        self.assertEqual(self.codes(('extras.tags', 'regex', 'x|z')), ['A1'])
+
+    def test_display(self):
+        for concept in Concept.objects.filter(id__in=[concept.id for concept in self.concepts.values()]).annotate(
+                display=display_expression()):
+            self.assertEqual(concept.display, concept.display_name)
+        self.assertEqual(self.codes(('display', '=', 'Alpha')), ['A1'])
+        self.assertEqual(self.codes(('display', 'regex', 'G.*')), ['c3'])
+        self.assertEqual(self.codes(('display', 'not-in', 'Alpha,Beta')), ['D4', 'E5', 'c3'])
+        self.assertEqual(self.codes(('display', 'exists', 'false')), [])
+
+    def test_filters_and_together(self):
+        self.assertEqual(self.codes(('concept_class', '=', 'diagnosis'), ('concept', 'is-a', 'B2')), ['c3'])
+
+    def test_hierarchy(self):
+        self.assertEqual(self.codes(('concept', 'is-a', 'A1')), ['A1', 'B2', 'D4', 'c3'])  # through a retired one
+        self.assertEqual(self.codes(('code', 'descendent-of', 'A1')), ['B2', 'D4', 'c3'])
+        self.assertEqual(self.codes(('concept', 'child-of', 'A1')), ['B2', 'D4'])
+        self.assertEqual(self.codes(('concept', 'descendent-leaf', 'A1')), ['D4', 'c3'])
+        self.assertEqual(self.codes(('concept', 'generalizes', 'c3')), ['A1', 'B2', 'c3'])
+        self.assertEqual(self.codes(('concept', 'is-not-a', 'B2')), ['A1', 'D4', 'E5'])
+        self.assertEqual(self.codes(('concept', 'is-a', 'ZZ')), [])
+        self.assertEqual(self.codes(('concept', 'is-not-a', 'ZZ')), ALL_CODES)
+        self.assertEqual(self.codes(('concept', 'is-a', 'b2')), [])
+        self.assertEqual(self.codes(('concept', 'is-a', 'b2'), source=self.insensitive), ['B2', 'c3'])
+
+    def test_a_hierarchy_selects_head_s_latest_versions_for_a_reference_transformed_to_them(self):
+        reference = self.reference([('concept', 'is-a', 'B2')], self.source, transform='resourceversions')
+        self.assertEqual(
+            sorted(reference.get_concepts()[0].values_list('id', flat=True)),
+            sorted(self.concepts[code].get_latest_version().id for code in ('B2', 'c3')))
+
+    def test_a_hierarchy_past_the_limit_is_too_costly_unless_evaluated_in_the_background(self):
+        reference = self.reference([('concept', 'is-a', 'A1')], self.source)
+        with override_settings(REFERENCE_HIERARCHY_FILTER_LIMIT=4):
+            self.assertEqual(len(reference.get_concepts()[0]), 4)
+        with override_settings(REFERENCE_HIERARCHY_FILTER_LIMIT=3):
+            with self.assertRaisesMessage(EvaluationTooCostly, "'concept is-a A1' selects more than 3 concepts"):
+                reference.get_concepts()
+            reference._async = True  # pylint: disable=protected-access
+            self.assertEqual(len(reference.get_concepts()[0]), 4)
+
+    def test_a_hierarchy_in_a_release_with_a_link_to_an_older_row(self):
+        """LOINC 2.81's shape: child's row links to an older row of parent, one the release doesn't hold"""
+        source, release, rows = release_with_a_link_to_an_older_row()
+
+        def ids(*filters):
+            reference = self.reference(filters, source, version=release.version)
+            return sorted(reference.get_concepts()[0].values_list('id', flat=True))
+
+        self.assertEqual(ids(('concept', 'is-a', 'top')), sorted(row.id for row in rows.values()))
+        self.assertEqual(ids(('concept', 'descendent-leaf', 'top')), [rows['child'].id])
+        self.assertEqual(ids(('concept', 'generalizes', 'child')), sorted(row.id for row in rows.values()))
+        self.assertEqual(ids(('concept', 'child-of', 'parent')), [rows['child'].id])
+
+    def test_a_hierarchy_in_a_collection(self):
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        collection.expansion_uri = expansion.uri
+        collection.save()
+        expansion.concepts.add(*(self.concepts[code] for code in ('A1', 'B2', 'c3', 'E5')))
+        reference = CollectionReference(
+            valueset=[collection.uri], created_by=collection.created_by,
+            filter=[{'property': 'concept', 'op': 'descendent-of', 'value': 'A1'}])
+        reference.set_evaluation(ExpansionEvaluation(fhir_rules=True))
+
+        self.assertEqual(sorted(reference.get_concepts()[0].values_list('mnemonic', flat=True)), ['B2', 'c3'])
+
+    def test_what_can_t_be_applied_is_refused_and_selects_nothing(self):
+        for filters, error in (
+                ([('concept', 'exists', 'true')], "Filter op 'exists' is not supported for property 'concept'"),
+                ([('concept_class', 'is-a', 'x')], "Filter op 'is-a' is not supported for property 'concept_class'"),
+                ([('map_source', '=', 'x')], "Filter property 'map_source' is not supported."),
+                ([('extras.', '=', 'x')], "Filter property 'extras.' is not supported."),
+                ([('display', 'exists', 'yes')], "Filter op 'exists' for property 'display' takes true or false"),
+                ([('code', 'regex', '(')], "Filter regex '(' for property 'code' can't be run"),
+                ([('code', 'not-in', ' , ')], "Filter op 'not-in' for property 'code' has no value."),
+                ([('q', 'not-in', 'x')], "Filter op 'not-in' is not supported for property 'q'"),
+        ):
+            reference = self.reference(filters, self.source)
+            self.assertEqual(len(reference.get_filter_errors()), 1, filters)
+            self.assertIn(error, reference.get_filter_errors()[0])
+            self.assertEqual(self.codes(*filters), [], filters)
+            self.assertEqual(reference.unapplied_filters, [{'property': filters[0][0], 'op': filters[0][1]}])
+
+    def test_search_modifiers_and_pasted_parameters_are_set_aside(self):
+        self.assertEqual(
+            self.codes(('concept', '=', 'A1'), ('exactMatch', '=', 'on'), ('exclude_wildcard', '=', 'true'),
+                       ('page', '=', '2'), ('verbose', '=', 'true')), ['A1'])
+
+    def test_switched_off_nothing_changes(self):
+        reference = self.reference(
+            [('concept', 'is-a', 'A1'), ('concept_class', 'not-in', 'x'), ('extras.CLASS', 'regex', 'x')],
+            self.source, fhir_rules=False)
+        self.assertEqual(reference.get_filter_errors(), [
+            "Filter property 'concept' is not supported.",
+            "Filter op 'is-a' is not supported for property 'concept'. Use one of: =, in.",
+            "Filter op 'not-in' is not supported for property 'concept_class'. Use one of: =, in.",
+            "Filter op 'regex' is not supported for property 'extras.CLASS'. Use one of: =, in.",
+        ])
+        self.assertEqual(reference.get_concepts()[0].count(), 0)
+
+    def test_a_release_that_says_nothing_of_case_is_as_its_head(self):
+        source = OrganizationSourceFactory(case_sensitive=False)
+        concept = ConceptFactory(parent=source, mnemonic='ABC')
+        release = OrganizationSourceFactory(
+            mnemonic=source.mnemonic, organization=source.organization, version='v1', case_sensitive=None)
+        release.concepts.add(concept.get_latest_version())
+        reference = self.reference([('concept', '=', 'abc')], source, version='v1')
+        self.assertEqual(reference.get_concepts()[0].count(), 1)
+        type(source).objects.filter(id=source.id).update(case_sensitive=True)
+        self.assertEqual(self.reference([('concept', '=', 'abc')], source, version='v1').get_concepts()[0].count(), 0)
+
+    def test_a_code_reference_ignores_case_in_a_source_that_isn_t_case_sensitive(self):
+        def codes(source, code, fhir_rules=True):
+            reference = CollectionReference(system=source.uri, version='HEAD', code=code, created_by=source.created_by)
+            reference.set_evaluation(ExpansionEvaluation(fhir_rules=fhir_rules))
+            return list(reference.get_concepts()[0].values_list('mnemonic', flat=True))
+
+        self.assertEqual(codes(self.insensitive, 'b2'), ['B2'])
+        self.assertEqual(codes(self.insensitive, 'b2', fhir_rules=False), [])
+        self.assertEqual(codes(self.source, 'b2'), [])
+
+    def test_an_expansion_s_code_references_ignore_case_in_a_source_that_isn_t_case_sensitive(self):
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        references = [
+            CollectionReference(
+                system=source.uri, version='HEAD', code=code, collection=collection, created_by=source.created_by)
+            for source, code in ((self.insensitive, 'b2'), (self.insensitive, 'E5'), (self.source, 'd4'))]
+        for reference in references:
+            reference.save()
+        expansion.add_references(
+            references, index=False, evaluation=ExpansionEvaluation(fhir_rules=True), force_reevaluate=True)
+        self.assertEqual(sorted(expansion.concepts.values_list('mnemonic', flat=True)), ['B2', 'E5'])
+
+
+class FilterExpressionTest(OCLTestCase):
+    def test_an_expression_records_an_op_other_than_equal_and_in_under_fhir_rules(self):
+        source = OrganizationSourceFactory()
+
+        def expression(op, value, fhir_rules):
+            reference = CollectionReference(
+                system=source.uri, version='HEAD', filter=[{'property': 'concept_class', 'op': op, 'value': value}])
+            reference.set_evaluation(ExpansionEvaluation(fhir_rules=fhir_rules))
+            return reference.build_expression()
+
+        self.assertEqual(expression('=', 'A', True), f'{source.uri}HEAD/concepts/?concept_class=A')
+        self.assertEqual(expression('not-in', 'A,B', True), f'{source.uri}HEAD/concepts/?concept_class:not-in=A,B')
+        self.assertEqual(
+            expression('regex', 'A&B=+', True), f'{source.uri}HEAD/concepts/?concept_class:regex=A%26B%3D%2B')
+        self.assertEqual(expression('not-in', 'A,B', False), f'{source.uri}HEAD/concepts/?concept_class=A,B')
+
+    def test_the_parser_reads_the_op_back_under_fhir_rules(self):
+        def parsed(expression):
+            parser = CollectionReferenceExpressionStringParser(expression)
+            parser.parse()
+            return parser.filter
+
+        expression = '/orgs/MyOrg/sources/MySource/concepts/?concept_class:not-in=A,B&code:regex=A%26B&q=x'
+        self.assertEqual(parsed(expression), [
+            {'op': '=', 'property': 'concept_class:not-in', 'value': 'A,B'},
+            {'op': '=', 'property': 'code:regex', 'value': 'A&B'},
+            {'op': '=', 'property': 'q', 'value': 'x'}])
+        set_fhir_rules(True)
+        self.assertEqual(parsed(expression), [
+            {'op': 'not-in', 'property': 'concept_class', 'value': 'A,B'},
+            {'op': 'regex', 'property': 'code', 'value': 'A&B'},
+            {'op': '=', 'property': 'q', 'value': 'x'}])
+
+    def test_two_references_differing_only_in_their_op_are_two_expressions_under_fhir_rules(self):
+        source, _ = source_with_concepts()
+
+        def add(fhir_rules):
+            set_fhir_rules(fhir_rules)
+            collection = OrganizationCollectionFactory()
+            references = [
+                CollectionReference(system=source.uri, version='HEAD', filter=[
+                    {'property': 'concept_class', 'op': op, 'value': 'Test'}]) for op in ('=', 'not-in')]
+            added, errors = collection.add_references(references, collection.created_by)
+            self.assertEqual(errors, {})
+            return sorted(reference.expression for reference in added)
+
+        self.assertEqual(add(True), [
+            f'{source.uri}HEAD/concepts/?concept_class:not-in=Test', f'{source.uri}HEAD/concepts/?concept_class=Test'])
+        self.assertEqual(add(False), [f'{source.uri}HEAD/concepts/?concept_class=Test'])  # as before: one
+
+
+class RegexTest(OCLTestCase):
+    def test_compile_regex(self):
+        self.assertTrue(compile_regex('a|b').fullmatch('b'))
+        self.assertFalse(compile_regex('a').fullmatch('ab'))
+        with self.assertRaises(FilterRegexError):
+            compile_regex('(')
+        with self.assertRaises(FilterRegexError):
+            compile_regex('(a)\\1')  # a backreference: RE2 has none
+
+    def test_value_texts(self):
+        self.assertEqual(
+            value_texts([True, 1.0, 2.5, 'a', {'code': 'c'}, {'x': 1}, None]), ['true', '1', '2.5', 'a', 'c'])
+
+
+@tag('es')
+class FilterParityTest(OCLTestCase):
+    """With FHIR's rules, OCL's keyword fields match in the database as they matched through the index"""
+
+    def test_keyword_fields_select_what_the_index_selected(self):
+        source, concepts = source_with_concepts()
+        ConceptDocument().update(list(concepts.values()))
+        for filters in (
+                [('concept_class', '=', 'diagnosis')], [('concept_class', '=', 'DIAGNOSIS')],
+                [('conceptClass', 'in', 'Symptom,test')], [('datatype', '=', 'numeric')],
+                [('retired', '=', 'true')], [('retired', '=', 'false')], [('retired', '=', 'True')],
+                [('locale', '=', 'fr')], [('locale', '=', 'FR')], [('locale', 'in', 'es,fr')],
+                [('name_types', '=', 'SHORT')], [('description_types', '=', 'Definition')],
+                [('concept_class', '=', 'Test'), ('locale', '=', 'en')],
+                [('q', '=', 'Alpha')], [('q', '=', 'Alpha'), ('concept_class', '=', 'diagnosis')],
+        ):
+            members = {}
+            for fhir_rules in (False, True):
+                reference = DatabaseFilterTest.reference(filters, source, fhir_rules=fhir_rules)
+                members[fhir_rules] = sorted(reference.get_concepts()[0].values_list('mnemonic', flat=True))
+            self.assertEqual(members[True], members[False], filters)
+
+    def test_a_dry_run_rebuild_changes_only_the_extras_word_match(self):
+        """A collection with references filtered as production's are, rebuilt with FHIR's rules off and on, and
+        rebuilt off against what's stored"""
+        source, concepts = source_with_concepts()
+        ConceptDocument().update(list(concepts.values()))
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        collection.expansion_uri = expansion.uri
+        collection.save()
+        collection.add_expressions({'expressions': [
+            f'{source.uri}HEAD/concepts/?retired=true',
+            f'{source.uri}HEAD/concepts/?locale=es',
+            f'{source.uri}HEAD/concepts/?map_source=x',
+            f'{source.uri}HEAD/concepts/?extras.CLASS=chronic',
+        ]}, collection.created_by)
+        expansion = Collection.objects.get(id=collection.id).expansion
+        self.assertEqual(sorted(expansion.concepts.values_list('mnemonic', flat=True)), ['A1', 'B2', 'c3'])
+
+        report = ExpansionDryRun([EXPANSION_FHIR_RULES_TOGGLE], base_env='development').rebuild(expansion)
+
+        # A1's CLASS is "Chronic Care": the index matched the word, the database matches the whole value
+        self.assertEqual(report['concepts'], {'added': 0, 'removed': 1, 'changed': 0})
+        self.assertEqual(list(report['references']), [f'{source.uri}HEAD/concepts/?extras.CLASS=chronic'])
+        self.assertEqual(report['references'][f'{source.uri}HEAD/concepts/?extras.CLASS=chronic'][0]['before'],
+                         concepts['A1'].uri)
+        report = ExpansionDryRun([EXPANSION_FHIR_RULES_TOGGLE], base_env='development').rebuild_against_stored(
+            expansion)
+        self.assertEqual(report['concepts'], {'added': 0, 'removed': 0, 'changed': 0})

@@ -28,6 +28,7 @@ from core.collections.constants import (
     REFERENCE_NOT_SAVED_VALUESET_NOT_EXPANDED_FMT, REFERENCE_FILTER_NOT_APPLIED, UNRESOLVED_FILTER_TYPE,
     EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
+from core.collections import filters as database_filters
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
 from core.collections.parsers import CollectionReferenceParser
 from core.collections.translators import CollectionReferenceTranslator
@@ -794,6 +795,7 @@ class CollectionReference(models.Model):
 
     OPERATOR_EQUAL = '='
     OPERATOR_IN = 'in'
+    OPERATOR_NOT_IN = 'not-in'
     ALLOWED_FILTER_OPS = [OPERATOR_EQUAL, OPERATOR_IN]
 
     _concepts = None
@@ -954,14 +956,14 @@ class CollectionReference(models.Model):
             return Concept.objects.none(), mapping_queryset
 
         if self.code:
-            concept_queryset = concept_queryset.filter(mnemonic=decode_string(self.code))
+            concept_queryset = self.filter_by_code(concept_queryset, system_version)
             if self.resource_version:
                 concept_queryset = concept_queryset.filter(version=self.resource_version)
             elif concept_queryset.count() > 1:
                 concept_queryset = Concept.objects.filter(id=concept_queryset.order_by('-id').first().id)
 
         if self.should_apply_filter():
-            concept_queryset = self._apply_filters(concept_queryset, Concept)
+            concept_queryset = self._apply_filters(concept_queryset, Concept, system_version)
         if self.cascade:
             concept_queryset, mapping_queryset = self._apply_cascade(
                 concept_queryset, mapping_queryset, system_version, valueset_versions)
@@ -1213,15 +1215,78 @@ class CollectionReference(models.Model):
     SEARCH_MODIFIER_FILTER_PROPERTIES = (
         EXCLUDE_WILDCARD_SEARCH_PARAM, EXCLUDE_FUZZY_SEARCH_PARAM, SEARCH_MAP_CODES_PARAM, INCLUDE_SEARCH_META_PARAM,
         VERBOSE_PARAM)
+    # the same, in snake case, with exact_match: what get_database_filter_property sets aside
+    SEARCH_MODIFIERS = (
+        'exact_match', 'exclude_wildcard', 'exclude_fuzzy', 'search_map_codes', 'include_search_meta', 'verbose')
 
     # a pasted search URL's parameters that aren't filters (paging, sorting, what each result shows): set aside
     NON_FILTER_SEARCH_PARAMS = (
         'page', LIMIT_PARAM, OFFSET_PARAM, 'sortAsc', 'sortDesc', FACETS_ONLY, BRIEF_PARAM, RAW_PARAM,
         INCLUDE_RETIRED_PARAM, INCLUDE_MAPPINGS_PARAM, INCLUDE_INVERSE_MAPPINGS_PARAM, INCLUDE_EXTRAS_PARAM)
 
+    def filter_by_code(self, concept_queryset, system_version):
+        """Its concepts with its code. Under FHIR's rules, in a source that says it isn't case-sensitive, a code with
+        no exact match matches ignoring case"""
+        code = decode_string(self.code)
+        matched = concept_queryset.filter(mnemonic=code)
+        if self.evaluation.fhir_rules and database_filters.codes_ignore_case(system_version) and not matched.exists():
+            return concept_queryset.filter(mnemonic__iexact=code)
+        return matched
+
+    @property
+    def filters_in_database(self):
+        """Its filter entries are matched in the database (core.collections.filters), as FHIR's rules need: on a
+        reference to concepts evaluated under them. Otherwise through the search index, as OCL always has"""
+        return bool(self.filter) and self.is_concept and self.evaluation.fhir_rules
+
+    def is_search_filter_property(self, prop):
+        """A property matched through the search index even under FHIR's rules: a text search, or a field of the
+        index's own (a text or relation field) that isn't matched in the database"""
+        return prop == 'q' or (prop in Concept.es_fields and prop not in database_filters.DATABASE_FIELDS)
+
+    def get_database_filter_property(  # pylint: disable=too-many-return-statements,too-many-branches
+            self, filter_def):
+        """get_filter_clause_property under FHIR's rules: (the property, why it can't be applied)"""
+        prop, operator, value = filter_def.get('property'), filter_def.get('op'), filter_def.get('value')
+        if prop in self.NON_FILTER_SEARCH_PARAMS or (prop and (to_snake_case(prop) in self.SEARCH_MODIFIERS or (
+                prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES))):
+            return None, None
+        if prop and prop not in Concept.es_fields and to_snake_case(prop) in {
+                *Concept.es_fields, *database_filters.DATABASE_FIELDS}:
+            prop = to_snake_case(prop)
+        if self.is_search_filter_property(prop):  # as the search index has always applied them
+            if operator not in self.ALLOWED_FILTER_OPS:
+                return prop, (f"Filter op '{operator}' is not supported for property '{prop}'. "
+                              f"Use one of: {', '.join(self.ALLOWED_FILTER_OPS)}.")
+            if not self.get_filter_values(filter_def):
+                return prop, f"Filter op 'in' for property '{prop}' has no values."
+            return prop, None
+        if prop in database_filters.CODE_PROPERTIES:
+            allowed = database_filters.CODE_OPS
+        elif prop == database_filters.DISPLAY or prop in database_filters.DATABASE_FIELDS or (
+                prop and prop.startswith('extras.') and len(prop) > len('extras.')):
+            allowed = database_filters.PROPERTY_OPS
+        else:
+            return prop, f"Filter property '{prop}' is not supported."
+        if operator not in allowed:
+            return prop, (
+                f"Filter op '{operator}' is not supported for property '{prop}'. Use one of: {', '.join(allowed)}.")
+        if not self.get_filter_values(filter_def) or not value:
+            return prop, f"Filter op '{operator}' for property '{prop}' has no value."
+        if operator == database_filters.OP_EXISTS and value not in database_filters.BOOLEAN_TEXTS:
+            return prop, f"Filter op 'exists' for property '{prop}' takes true or false, not '{value}'."
+        if operator == database_filters.OP_REGEX:
+            error = database_filters.regex_error(value)
+            if error:
+                return prop, f"Filter regex '{value}' for property '{prop}' can't be run: {error}."
+        return prop, None
+
     def get_filter_clause_property(self, filter_def):
         """The property a filter entry matches on; None for a search modifier (exact_match, verbose and the like) or
         a parameter set aside; False for one that can't be applied: a property not allowed, or an op not allowed"""
+        if self.filters_in_database:
+            prop, error = self.get_database_filter_property(filter_def)
+            return False if error else prop
         prop = filter_def.get('property')
         if filter_def.get('op') not in self.ALLOWED_FILTER_OPS or (
                 filter_def.get('op') == self.OPERATOR_IN and not self.get_filter_values(filter_def)):
@@ -1243,6 +1308,9 @@ class CollectionReference(models.Model):
         code never applies its filter, so it has none"""
         if not self.should_apply_filter() or not self.is_valid_filter():
             return []
+        if self.filters_in_database:
+            return compact([
+                self.get_database_filter_property(filter_def)[1] for filter_def in self.filter])  # pylint: disable=not-an-iterable
         errors = []
         for filter_def in self.filter:  # pylint: disable=not-an-iterable
             if self.get_filter_clause_property(filter_def) is not False:
@@ -1264,14 +1332,16 @@ class CollectionReference(models.Model):
 
     def get_filter_values(self, filter_def):
         value = filter_def.get('value')
-        if filter_def.get('op') == self.OPERATOR_IN:
+        if filter_def.get('op') in (self.OPERATOR_IN, self.OPERATOR_NOT_IN):
             if value is None:
                 return []
             values = value if isinstance(value, list) else str(value).split(',')
             return compact([str(val).strip() for val in values])
         return [value]
 
-    def _apply_filters(self, queryset, resource_klass):
+    def _apply_filters(self, queryset, resource_klass, system_version=None):
+        if self.filters_in_database:
+            return self._apply_database_filters(queryset, system_version)
         if self.filter:
             pks = []
             document = resource_klass.get_search_document()
@@ -1306,6 +1376,51 @@ class CollectionReference(models.Model):
             return resource_klass.objects.none()
 
         return queryset
+
+    def _apply_database_filters(self, queryset, system_version):
+        """_apply_filters under FHIR's rules: each entry matched in the database (core.collections.filters), but a
+        text search and the index's own fields, which go through the search index as before. A hierarchy is walked
+        in the version evaluated, if its creator can view it, else in the first value set it names"""
+        walk_version = system_version if system_version and system_version.can_view_all_content(
+            self.created_by) else get(self.resolve_valueset_versions, '0')
+        search_entries = []
+        for filter_def in self.filter:  # pylint: disable=not-an-iterable
+            prop = self.get_filter_clause_property(filter_def)
+            if prop is False:
+                return Concept.objects.none()  # an entry it can't apply never leaves the others to widen it
+            if prop is None:
+                continue
+            if self.is_search_filter_property(prop):
+                search_entries.append((prop, self.get_filter_values(filter_def)))
+            elif filter_def['op'] in database_filters.HIERARCHY_OPS and not walk_version:
+                return Concept.objects.none()
+            else:
+                queryset = database_filters.DatabaseFilter(
+                    prop, filter_def['op'], filter_def['value'], self, walk_version).apply(queryset)
+        ids = self._search_ids(queryset, search_entries) if search_entries else list(
+            queryset.values_list('id', flat=True))
+        if self.version or self.valueset or self.is_static_transform or self.is_intensional_resource_versions_on():
+            return Concept.objects.filter(id__in=ids)
+        return Concept.objects.filter(id__in=list(Concept.objects.filter(id__in=ids).values_list(
+            'versioned_object_id', flat=True)))
+
+    def _search_ids(self, queryset, search_entries):
+        """The ids of the queryset's concepts the search index finds for the (property, values) entries, a text search
+        or a match on one of its fields, as _apply_filters searches it"""
+        document = Concept.get_search_document()
+        search = document.search()
+        for prop, values in search_entries:
+            if prop == 'q':
+                criteria = compact([self._get_search_criterion(val, document) for val in values])
+                if criteria:
+                    search = search.query(Q('bool', should=criteria, minimum_should_match=1))
+            else:
+                search = search.filter(Q('bool', should=[
+                    Q('match', **{prop: val}) for val in values], minimum_should_match=1))
+        ids = []
+        for batch in id_batches(queryset, 500):
+            ids += es_to_pks(es_id_in(search, batch).params(request_timeout=ES_REQUEST_TIMEOUT_ASYNC), len(batch))
+        return ids
 
     # returns intersection of system and valueset resources considering creator permissions
     def get_resource_queryset_from_system_and_valueset(self, resource_relation, system_version=None):
@@ -1653,7 +1768,13 @@ class CollectionReference(models.Model):
         if filters:
             queries = []
             for filter_def in filters:  # pylint: disable=not-an-iterable
-                if filter_def.get('op') == self.OPERATOR_IN:  # repeated, as the parser reads an in back
+                operator = filter_def.get('op')
+                if operator not in self.ALLOWED_FILTER_OPS and self.evaluation.fhir_rules:
+                    # any other op as property:op, so p=v and p not-in v are two expressions, as the parser reads them
+                    queries.append(
+                        f'{filter_def["property"]}:{operator}={self.quote_filter_value(filter_def.get("value"))}')
+                    continue
+                if operator == self.OPERATOR_IN:  # repeated, as the parser reads an in back
                     queries += [
                         f'{filter_def["property"]}={self.quote_filter_value(value)}'
                         for value in self.get_filter_values(filter_def)]
@@ -2449,7 +2570,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
         # told every code it will be given, so each source version is searched once, whatever runs they come in
         code_batch = CodeReferenceBatch(
-            decode_string(ref.code) for ref in [*include_refs, *exclude_refs] if defers(ref))
+            (decode_string(ref.code) for ref in [*include_refs, *exclude_refs] if defers(ref)),
+            fhir_rules=(evaluation or ExpansionEvaluation()).fhir_rules)
 
         def apply_code_batch(include):
             """The run of code references deferred so far, applied together: before any other reference, which may
