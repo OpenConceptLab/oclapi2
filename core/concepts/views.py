@@ -599,12 +599,17 @@ class ConceptCascadeView(ConceptBaseView):
         if self.parent_resource and not self.parent_resource.has_view_access(self.request.user):
             raise Http404()
 
+    def get_cascade_expansion(self):
+        """The collection version's expansion the cascade walks; None for its default one."""
+        return None
+
     def get(self, request, **kwargs):  # pylint: disable=unused-argument
         instance = self.get_object()
         self.set_cascade_repo()
         bundle = Bundle(
             root=instance, params=self.request.query_params, verbose=self.is_verbose(),
-            repo_version=self.parent_resource, requested_url=self.request.get_full_path(), user=self.request.user
+            repo_version=self.parent_resource, requested_url=self.request.get_full_path(), user=self.request.user,
+            expansion=self.get_cascade_expansion()
         )
         bundle.cascade()
         return Response(BundleSerializer(bundle, context={'request': request}).data)

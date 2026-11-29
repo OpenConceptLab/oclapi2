@@ -1465,12 +1465,19 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
     def child_concept_urls(self):
         return self.get_hierarchy_concept_urls('child_concepts')
 
-    def get_hierarchy_concept_urls(self, relation, versioned=False):
-        return list(self.get_hierarchy_related_queryset(relation, versioned).values_list('uri', flat=True))
+    def get_hierarchy_concept_urls(self, relation):
+        return list(self.get_hierarchy_related_queryset(relation).values_list('uri', flat=True))
 
-    def get_hierarchy_queryset(self, relation, repo_version, filters=None):
-        filters = filters or {}
-        return self.get_hierarchy_related_queryset(relation, versioned=not repo_version.is_head).filter(**filters)
+    def get_hierarchy_queryset(self, relation, repo_version, filters):
+        """
+        $cascade's hierarchy step among the repo version's concepts (`filters`): HEAD rows at a source's HEAD,
+        otherwise matched by concept (get_version_hierarchy_queryset).
+        """
+        is_collection = repo_version.is_collection
+        if repo_version.is_head and not is_collection:
+            return self.get_hierarchy_related_queryset(relation).filter(**filters)
+        return self.get_version_hierarchy_queryset(  # deleted rows are no part of a version's hierarchy here
+            relation, repo_version, Concept.objects.filter(**filters, is_active=True), as_at_head=is_collection)
 
     def get_hierarchy_ids(self):
         """This concept's rows whose hierarchy links count as its own: itself, its HEAD and its latest version."""
@@ -1483,15 +1490,13 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                 ids.add(latest_version.id)
         return ids
 
-    def get_hierarchy_related_queryset(self, relation, versioned=False):
+    def get_hierarchy_related_queryset(self, relation):
         """
-        The concepts linked through relation, in one query: their HEADs, or with versioned the linked versions.
-        Read from HEAD, concepts dropped from HEAD are left out; a version's links stay as they were.
+        The HEADs of the concepts linked through relation, in one query. Read from HEAD, concepts dropped from HEAD
+        are left out.
         """
         own, other = {'child_concepts': ('parent', 'child'), 'parent_concepts': ('child', 'parent')}[relation]
         links = HierarchicalConcepts.objects.filter(**{f'{own}_id__in': self.get_hierarchy_ids()})
-        if versioned:
-            return Concept.objects.filter(id__in=links.values(f'{other}_id')).exclude(id=F('versioned_object_id'))
         queryset = Concept.objects.filter(id__in=links.values(f'{other}__versioned_object_id'))
         return queryset.filter(is_active=True) if self.is_versioned_object else queryset
 
@@ -1506,10 +1511,8 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                 parent_concepts__versioned_object_id=OuterRef('versioned_object_id'))))
         own = HierarchicalConcepts.objects.filter(parent_id=OuterRef('id'))
         of_head = HierarchicalConcepts.objects.filter(parent_id=OuterRef('versioned_object_id'))
-        newest_latest_version = Concept.objects.filter(
-            versioned_object_id=OuterRef(OuterRef('id')), is_latest_version=True, is_active=True
-        ).order_by('-created_at').values('id')[:1]
-        of_latest = HierarchicalConcepts.objects.filter(parent_id=Subquery(newest_latest_version))
+        of_latest = HierarchicalConcepts.objects.filter(
+            parent_id=Subquery(Concept.newest_latest_version_id(OuterRef('id'))))
         return queryset.annotate(
             has_children_annotated=Exists(own) | (Q(is_latest_version=True) & Exists(of_head)) |
             (Q(id=F('versioned_object_id')) & Exists(of_latest)))
@@ -1559,16 +1562,55 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                 latest[versioned_object_id] = concept_id
         return latest
 
-    def get_version_hierarchy_queryset(self, relation, repo_version):
+    def get_version_hierarchy_queryset(self, relation, repo_version, members=None, as_at_head=False):
+        """
+        The concepts one step up ('parent_concepts') or down ('child_concepts') from this one in a repo version,
+        matched by concept: a link names one row of a concept, and the step answers with the version's rows of it,
+        whichever row the link names. Children: the version's rows that link to any row of this concept. Parents:
+        those the version's rows of this concept link to; in the version views (no `members`, a source version's
+        concepts), those its first row links to. `members`: the concepts the cascade walks. With as_at_head (a
+        collection's expansion, which can hold HEAD rows), each member's links are those get_hierarchy_ids reads for
+        it: a latest version also has its HEAD's, and a HEAD its latest version's; a reverse cascade also reads this
+        concept's own row, which can come from another expansion. Each set of rows is a union, not an OR, so each part
+        is read through its index.
+        """
+        if members is None:
+            members = repo_version.concepts.all()
+            if relation == 'parent_concepts':
+                member = members.filter(versioned_object_id=self.versioned_object_id).first()
+                if not member:
+                    return Concept.objects.none()
+                return members.filter(versioned_object_id__in=member.parent_concepts.values('versioned_object_id'))
         if relation == 'parent_concepts':
-            member = repo_version.concepts.filter(versioned_object_id=self.versioned_object_id).first()
-            if not member:
-                return Concept.objects.none()
-            return repo_version.concepts.filter(
-                versioned_object_id__in=member.parent_concepts.values('versioned_object_id'))
-        return repo_version.concepts.filter(
-            id__in=Concept.objects.filter(
-                parent_concepts__versioned_object_id=self.versioned_object_id).values('id'))
+            own_rows = members.filter(versioned_object_id=self.versioned_object_id)
+            linking_rows = own_rows.values('id')
+            if as_at_head:  # each row's links as get_hierarchy_ids reads them, this concept's own row's too
+                parts = []
+                for rows in (own_rows, Concept.objects.filter(id=self.id, is_active=True)):
+                    parts += [rows.values('id'), rows.filter(is_latest_version=True).values('versioned_object_id'),
+                              rows.filter(id=F('versioned_object_id')).annotate(latest_id=Subquery(
+                                  self.newest_latest_version_id('versioned_object_id'))).values('latest_id')]
+                linking_rows = parts[0].union(*parts[1:], all=True)
+            return members.filter(versioned_object_id__in=HierarchicalConcepts.objects.filter(
+                child_id__in=linking_rows).values('parent__versioned_object_id'))
+        links = HierarchicalConcepts.objects.filter(parent__versioned_object_id=self.versioned_object_id)
+        linking_rows = links.values('child_id')
+        if as_at_head:  # the rows whose links these are, as get_hierarchy_ids reads them
+            linking_rows = linking_rows.union(
+                Concept.objects.filter(is_latest_version=True, versioned_object_id__in=links.filter(
+                    child_id=F('child__versioned_object_id')).values('child_id')).values('id'),
+                links.filter(child_id=Subquery(self.newest_latest_version_id('child__versioned_object_id'))).values(
+                    'child__versioned_object_id'),
+                all=True)
+        return members.filter(id__in=linking_rows)
+
+    @staticmethod
+    def newest_latest_version_id(versioned_object_id):
+        """The newest active latest version of the versioned object an outer query's field names, as
+        get_latest_version finds it."""
+        return Concept.objects.filter(
+            versioned_object_id=OuterRef(versioned_object_id), is_latest_version=True, is_active=True
+        ).order_by('-created_at').values('id')[:1]
 
     def child_concept_queryset(self):
         return self.get_hierarchy_related_queryset('child_concepts')
@@ -1671,9 +1713,10 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
             map_types=None, exclude_map_types=None, return_map_types=ALL, equivalency_map_types=None,
             cascade_mappings=True, cascade_hierarchy=True, cascade_levels=ALL,
             include_retired=False, reverse=False, omit_if_exists_in=None,
-            include_self=True, max_results=1000, max_results_strict=False,
+            include_self=True, max_results=1000, max_results_strict=False, expansion=None,
     ):
         """
+        In a collection version, `expansion` is the expansion it walks; by default the version's default one.
         `max_results` is checked between levels, so one wide level can return far more. With
         `max_results_strict` the walk stops as soon as the running total reaches `max_results`, even mid-level,
         and the result is trimmed to `max_results` ($clone uses it to know it is over its budget).
@@ -1756,7 +1799,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                                 mappings_criteria=mappings_criteria, cascade_mappings=cascade_mappings,
                                 cascade_hierarchy=cascade_hierarchy,
                                 include_retired=include_retired, reverse=reverse, is_collection=is_collection,
-                                return_map_types_criteria=return_map_types_criteria
+                                return_map_types_criteria=return_map_types_criteria, expansion=expansion
                             )
                             cascaded.append(concept.versioned_object_id)
                             concept_ids.update(
@@ -1780,7 +1823,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
             map_types=None, exclude_map_types=None, return_map_types=ALL, equivalency_map_types=None,
             cascade_mappings=True, cascade_hierarchy=True, cascade_levels=ALL,
             include_retired=False, reverse=False, omit_if_exists_in=None,
-            include_self=True, max_results=1000, max_results_strict=False
+            include_self=True, max_results=1000, max_results_strict=False, expansion=None
     ):
         """
         With `max_results_strict` the walk stops once `max_results` entries are collected, trimming the last
@@ -1851,7 +1894,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                         cascade_hierarchy=cascade_hierarchy,
                         include_retired=include_retired, include_self=False,
                         reverse=reverse, is_collection=is_collection,
-                        return_map_types_criteria=return_map_types_criteria
+                        return_map_types_criteria=return_map_types_criteria, expansion=expansion
                     )
                     concept_ids = list(
                         cascaded_entries['concepts'].union(
@@ -1886,9 +1929,9 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
 
         return self
 
-    def get_cascaded_resources(self, **kwargs):
+    def get_cascaded_resources(self, expansion=None, **kwargs):
         if kwargs.pop('is_collection', None):
-            return self.get_cascaded_resources_for_collection_version(**kwargs)
+            return self.get_cascaded_resources_for_collection_version(expansion=expansion, **kwargs)
         return self.get_cascaded_resources_for_source_version(**kwargs)
 
     def get_cascaded_resources_for_source_version(self, **kwargs):
@@ -1992,7 +2035,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
     def cascaded_resources_forward_for_collection_version(  # pylint: disable=too-many-arguments,too-many-locals
             self, repo_version, source_mappings=True, source_to_concepts=True, mappings_criteria=None,
             cascade_mappings=True, cascade_hierarchy=True, include_retired=False,
-            include_self=True, return_map_types_criteria=None
+            include_self=True, return_map_types_criteria=None, expansion=None
     ):
         from core.mappings.models import Mapping
         mappings = Mapping.objects.none()
@@ -2002,7 +2045,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         return_map_types_criteria = return_map_types_criteria if return_map_types_criteria is False else (
                 return_map_types_criteria or Q()
         )
-        expansion = repo_version.expansion
+        expansion = expansion or repo_version.expansion
         if not expansion:
             return result
         if cascade_mappings and (source_mappings or source_to_concepts):
@@ -2016,7 +2059,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         if source_to_concepts:
             if cascade_hierarchy:
                 hierarchy_queryset = self.get_hierarchy_queryset(
-                    'child_concepts', repo_version, {'expansion_set__collection_version': repo_version})
+                    'child_concepts', repo_version, {'expansion_set': expansion})
                 if not include_retired:
                     hierarchy_queryset = hierarchy_queryset.filter(retired=False)
                 result['hierarchy_concepts'] = result['hierarchy_concepts'].union(hierarchy_queryset)
@@ -2033,7 +2076,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
     def cascaded_resources_reverse_for_collection_version(  # pylint: disable=too-many-arguments,too-many-locals
             self, repo_version, source_mappings=True, source_to_concepts=True, mappings_criteria=None,
             cascade_mappings=True, cascade_hierarchy=True, include_retired=False,
-            include_self=True, return_map_types_criteria=None
+            include_self=True, return_map_types_criteria=None, expansion=None
     ):
         from core.mappings.models import Mapping
         mappings = Mapping.objects.none()
@@ -2043,7 +2086,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         return_map_types_criteria = return_map_types_criteria if return_map_types_criteria is False else (
                 return_map_types_criteria or Q()
         )
-        expansion = repo_version.expansion
+        expansion = expansion or repo_version.expansion
 
         if not expansion:
             return result
@@ -2059,7 +2102,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         if source_to_concepts:
             if cascade_hierarchy:
                 hierarchy_queryset = self.get_hierarchy_queryset(
-                    'parent_concepts', repo_version, {'expansion_set__collection_version': repo_version})
+                    'parent_concepts', repo_version, {'expansion_set': expansion})
                 if not include_retired:
                     hierarchy_queryset = hierarchy_queryset.filter(retired=False)
                 result['hierarchy_concepts'] = result['hierarchy_concepts'].union(hierarchy_queryset)
