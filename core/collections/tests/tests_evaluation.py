@@ -1,17 +1,22 @@
 import time
+from contextlib import nullcontext
 
 from django.core.cache import cache
 from django.db import connection, transaction
 from django.test import override_settings
-from mock import patch
+from django.test.utils import CaptureQueriesContext
+from mock import patch, PropertyMock
 
-from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE
+from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, REFERENCE_FOUND_NOTHING, \
+    REFERENCE_EXCLUDED_BY_PARAMETERS
 from core.collections.evaluation import ExpansionEvaluation, EvaluationTooCostly
 from core.collections.models import CollectionReference, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
+from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tasks import delete_s3_objects
 from core.common.tests import OCLTestCase, OCLAPITestCase
 from core.common.tests_side_effects import REFUSING_LOCMEM
+from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
 from core.mappings.tests.factories import MappingFactory
 from core.side_effects import SideEffectRefused
@@ -339,17 +344,17 @@ class EvaluationRulesPerRequestTest(OCLAPITestCase):
         self.collection.save()
         self.source = OrganizationSourceFactory()
         self.seen = []
-        original = CollectionReference.get_concepts
+        original = ExpansionEvaluation.resolve
 
-        def spy(reference, system_version=None):
-            self.seen.append(reference.evaluation.fhir_rules)
-            return original(reference, system_version)
+        def spy(evaluation, klass, url, namespace=None, version=None):
+            self.seen.append(evaluation.fhir_rules)
+            return original(evaluation, klass, url, namespace, version)
         self.spy = spy
 
     def add_through_the_api(self, code):
         concept = ConceptFactory(parent=self.source, mnemonic=code)
         self.seen.clear()
-        with patch.object(CollectionReference, 'get_concepts', autospec=True, side_effect=self.spy):
+        with patch.object(ExpansionEvaluation, 'resolve', autospec=True, side_effect=self.spy):
             response = self.client.put(
                 self.collection.uri + 'references/', {'data': {'concepts': [concept.uri]}},
                 HTTP_AUTHORIZATION='Token ' + self.user.get_token(), format='json')
@@ -359,7 +364,7 @@ class EvaluationRulesPerRequestTest(OCLAPITestCase):
 
     def evaluate_for_fhir(self):
         self.seen.clear()
-        with patch.object(CollectionReference, 'get_concepts', autospec=True, side_effect=self.spy), \
+        with patch.object(ExpansionEvaluation, 'resolve', autospec=True, side_effect=self.spy), \
                 ExpansionEvaluation(fhir_rules=True).at_request_time(seconds=30) as evaluation:
             Expansion.build_at_request_time(self.collection, evaluation)
         self.assertTrue(self.seen)
@@ -373,3 +378,122 @@ class EvaluationRulesPerRequestTest(OCLAPITestCase):
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
         self.assertEqual(self.add_through_the_api('c2'), {True})
         self.assertEqual(self.evaluate_for_fhir(), {True})
+
+
+class CodeReferenceBatchTest(OCLTestCase):
+    """References to one concept by its code, evaluated together: the same expansion as one at a time"""
+    S_URL = 'http://example.org/cs/batch'
+
+    def setUp(self):
+        super().setUp()
+        self.user = UserProfileFactory()
+        source = self.source = OrganizationSourceFactory(canonical_url=self.S_URL)
+        concepts = {
+            code: ConceptFactory(parent=source, mnemonic=code, retired=code == 'r')
+            for code in ('a', 'b', 'c', 'd', 'r', 'a+b')}
+        self.v1 = OrganizationSourceFactory(
+            mnemonic=source.mnemonic, organization=source.organization, version='v1', released=True,
+            canonical_url=self.S_URL)
+        self.v2 = OrganizationSourceFactory(
+            mnemonic=source.mnemonic, organization=source.organization, version='v2', released=True,
+            canonical_url=self.S_URL)
+        for code in ('a', 'b', 'd', 'r', 'a+b'):
+            concepts[code].get_latest_version().sources.add(self.v1)
+        # a second version of d in v1 too: the newer one is picked
+        ConceptFactory(parent=source, mnemonic='d', versioned_object=concepts['d'], version='d2').sources.add(self.v1)
+        newer_a = ConceptFactory(parent=source, mnemonic='a', versioned_object=concepts['a'], version='a2')
+        newer_a.sources.add(self.v2)
+        concepts['c'].get_latest_version().sources.add(self.v2)
+        MappingFactory(parent=source, from_concept=concepts['a'], to_concept=concepts['c'])
+        self.private = OrganizationSourceFactory(public_access=ACCESS_TYPE_NONE)
+        ConceptFactory(parent=self.private, mnemonic='p')
+
+        self.collection = OrganizationCollectionFactory()
+        for kwargs in (
+                {'code': 'a'}, {'code': 'b', 'version': 'v1'}, {'code': 'd', 'version': 'v1'},
+                {'code': 'c', 'version': 'HEAD'}, {'code': 'missing'}, {'code': 'a', 'version': 'v9'},
+                {'code': 'p', 'system': self.private.uri}, {'code': 'r', 'version': 'v1'},
+                {'code': 'a', 'cascade': 'sourcetoconcepts', 'version': 'HEAD'}, {'code': 'a%2Bb', 'version': 'v1'},
+                {'code': 'b', 'version': 'v1', 'include': False}, {'code': 'a', 'system': self.S_URL},
+                {'code': 'c', 'system': f'{self.S_URL}|v2'}, {'code': 'b'}):
+            kwargs = {'system': source.uri, **kwargs}
+            CollectionReference(
+                collection=self.collection, expression=kwargs['system'], created_by=self.user, **kwargs).save()
+        self.expansion = ExpansionFactory(collection_version=self.collection, mnemonic='e1')
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+
+    def snapshot(self, batched, parameters=None):
+        """What a rebuild of the default expansion makes and records, rolled back"""
+        one_at_a_time = patch.object(
+            CollectionReference, 'is_plain_code_reference', new_callable=PropertyMock, return_value=False)
+        with transaction.atomic(), (nullcontext() if batched else one_at_a_time), \
+                patch.object(Expansion, 'index_resources') as index_resources, \
+                patch.object(Expansion, 'full_index_resources'):
+            expansion = Expansion.objects.get(id=self.expansion.id)
+            expansion.parameters = parameters or {}
+            references = list(self.collection.references.order_by('id'))
+            expansion.add_references(references, index=True, is_adding_all=True, force_reevaluate=True)
+            stored = {ref.id: ref for ref in CollectionReference.objects.filter(collection=self.collection)}
+            snapshot = {
+                'concepts': sorted(expansion.concepts.values_list('id', flat=True)),
+                'mappings': sorted(expansion.mappings.values_list('id', flat=True)),
+                'unresolved': expansion.unresolved_repo_versions,
+                'versions': {
+                    relation: sorted(getattr(expansion, relation).values_list('id', flat=True))
+                    for relation in Expansion.REPO_VERSION_RELATIONS},
+                'reasons': [(ref.id, ref.unresolved_reason) for ref in references],
+                'written_back': [
+                    (ref.id, sorted(stored[ref.id].concepts.values_list('id', flat=True)),
+                     sorted(stored[ref.id].mappings.values_list('id', flat=True)),
+                     stored[ref.id].last_resolved_at is None) for ref in references],
+                'indexed': [[sorted(ids) for ids in call.args] for call in index_resources.call_args_list],
+            }
+            transaction.set_rollback(True)
+        return snapshot
+
+    def assert_same_either_way(self, parameters=None):
+        batched = self.snapshot(True, parameters)
+        self.assertEqual(batched, self.snapshot(False, parameters))
+        return batched
+
+    def test_the_same_expansion(self):
+        snapshot = self.assert_same_either_way()
+        self.assertEqual(
+            set(Concept.objects.filter(id__in=snapshot['concepts']).values_list('mnemonic', flat=True)),
+            {'a', 'c', 'd', 'r', 'a+b'})
+        self.assertIn(REFERENCE_FOUND_NOTHING, dict(snapshot['reasons']).values())
+
+    def test_the_same_expansion_with_active_only(self):
+        snapshot = self.assert_same_either_way({'activeOnly': True})
+        self.assertIn(REFERENCE_EXCLUDED_BY_PARAMETERS, dict(snapshot['reasons']).values())
+
+    def test_the_same_expansion_with_system_version(self):
+        self.assert_same_either_way({'system-version': f'{self.S_URL}|v1'})
+
+    def test_the_same_expansion_when_not_written_back(self):
+        self.collection.expansion_uri = None
+        self.collection.save()
+        self.assert_same_either_way()
+
+    def test_code_references_to_one_version_are_found_in_one_query(self):
+        with CaptureQueriesContext(connection) as queries:
+            self.snapshot(True)
+        lookups = [query['sql'] for query in queries.captured_queries if '"concepts"."mnemonic" IN' in query['sql']]
+        # v1, v2 and HEAD: one query each, whatever the number of references
+        self.assertEqual(len(lookups), 3, lookups)
+
+    def test_a_request_time_build_runs_as_many_queries_for_ten_or_forty_code_references(self):
+        source = OrganizationSourceFactory()
+        counts = []
+        for count in (10, 40):
+            collection = OrganizationCollectionFactory()
+            for index in range(count):
+                ConceptFactory(parent=source, mnemonic=f'n{count}-{index}')
+                CollectionReference(
+                    collection=collection, system=source.uri, expression=source.uri, code=f'n{count}-{index}').save()
+            with ExpansionEvaluation().at_request_time(seconds=30) as evaluation, \
+                    CaptureQueriesContext(connection) as queries:
+                self.assertEqual(Expansion.build_at_request_time(collection, evaluation).concepts.count(), count)
+            counts.append(len(queries.captured_queries))
+        self.assertEqual(counts[0], counts[1])

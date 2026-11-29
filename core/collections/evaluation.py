@@ -3,11 +3,12 @@ import time
 from contextlib import contextmanager
 
 from django.db import connection, transaction, OperationalError
+from django.db.models import F
 from django.utils.functional import cached_property
 from psycopg2 import errorcodes
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE
-from core.common.utils import is_canonical_uri
+from core.common.utils import is_canonical_uri, decode_string
 from core.side_effects import refusing_side_effects, refuse
 from core.toggles.models import Toggle
 
@@ -102,3 +103,43 @@ class ExpansionEvaluation:
         if not separator or '|' in tail or not is_canonical_uri(head):
             return url, version
         return head, version or tail or None
+
+
+class CodeReferenceBatch:
+    """
+    References to one concept by its code (CollectionReference.is_plain_code_reference), evaluated together: their
+    codes are found with one query per source version, each as it would find its own on its own (in a version, the
+    concept with that code, the newest if the version holds more than one; in HEAD, the concept itself), in the
+    versions its creator can view. Expansion.add_references includes them as it would one at a time.
+    """
+
+    def __init__(self):
+        self.references = []  # (reference, the source versions it's evaluated in), in order
+
+    def add(self, reference, system_versions):
+        self.references.append((reference, system_versions))
+
+    def evaluate(self):
+        """[(reference, its source versions, the ids of the concepts it finds)], in the order added"""
+        viewable, versions_by_id, codes = {}, {}, {}
+        for reference, versions in self.references:
+            for version in versions:
+                key = (version.id, reference.created_by_id)
+                if key not in viewable:
+                    viewable[key] = version.can_view_all_content(reference.created_by)
+                if viewable[key]:
+                    versions_by_id[version.id] = version
+                    codes.setdefault(version.id, set()).add(decode_string(reference.code))
+        found = {}
+        for version_id, version_codes in codes.items():
+            version = versions_by_id[version_id]
+            concepts = version.concepts.filter(mnemonic__in=version_codes)
+            if version.is_head:
+                concepts = concepts.filter(id=F('versioned_object_id'))
+            for code, concept_id in concepts.values_list('mnemonic', 'id'):
+                found[(version_id, code)] = max(concept_id, found.get((version_id, code), concept_id))
+        return [
+            (reference, versions, {
+                found[key] for key in ((version.id, decode_string(reference.code)) for version in versions)
+                if key in found and viewable[(key[0], reference.created_by_id)]})
+            for reference, versions in self.references]

@@ -27,7 +27,7 @@ from core.collections.constants import (
     REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_NOT_SAVED_VALUESET_NOT_FOUND_FMT,
     REFERENCE_NOT_SAVED_VALUESET_NOT_EXPANDED_FMT, REFERENCE_FILTER_NOT_APPLIED, UNRESOLVED_FILTER_TYPE,
     EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS)
-from core.collections.evaluation import ExpansionEvaluation
+from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
 from core.collections.parsers import CollectionReferenceParser
 from core.collections.translators import CollectionReferenceTranslator
@@ -1389,6 +1389,14 @@ class CollectionReference(models.Model):
         self.clear_resolution_cache()
 
     @property
+    def is_plain_code_reference(self):
+        """A reference to one concept by its code in a system, with nothing else to apply (no concept version,
+        cascade, transform or value set): an expansion evaluates these together (CodeReferenceBatch)"""
+        return bool(
+            self.system and self.code and not self.resource_version and not self.cascade and not self.transform and
+            not self.valueset and not self.is_mapping)
+
+    @property
     def is_resource_versioned(self):
         return bool(self.system and self.code and self.resource_version)
 
@@ -2276,6 +2284,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         valueset_locks = None
         valueset_locked_refs = []
         evaluated_refs = []
+        code_batch = CodeReferenceBatch()
         if use_any_lock:
             # this expansion's own value set locks, not the default expansion's
             valueset_locks = list(self.evaluated_collection_versions.filter(is_active=True).order_by('-id')) \
@@ -2293,10 +2302,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         ] if resolve_by_resource_version else []
         _holding_versions_cache = {}
 
+        # the namespace its own references and system-version resolve in, read once: a toggle read per reference
+        owner_namespace = self.get_system_version_namespace(self.collection_version.parent_url)
         include_system_versions = []
         system_versions = ExpansionParameters.get_system_version(self.parameters)
         if should_reevaluate and system_versions:
-            namespace = self.get_system_version_namespace(self.collection_version.parent_url)
+            namespace = owner_namespace
             evaluated_entry_keys.add((self.SYSTEM_VERSION_UNRESOLVED_TYPE,))
             for _system, version in self.resolve_system_version_entries(system_versions, namespace, evaluation):
                 # unresolved is None here too, as a reference resolving the same URL itself would get
@@ -2333,6 +2344,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 evaluation.check_deadline()
                 ref.set_evaluation(evaluation)
                 evaluated_refs.append(ref)
+            if not ref.namespace and ref.collection_id == self.collection_version_id:
+                ref.__dict__.setdefault('resolution_namespace', owner_namespace)
             if valueset_locks is not None:
                 ref.set_valueset_locks(valueset_locks)
                 valueset_locked_refs.append(ref)
@@ -2388,7 +2401,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 ref.unresolved_reason = ref.unapplied_valuesets[0][1]
             elif unapplied_filters:
                 ref.unresolved_reason = REFERENCE_FILTER_NOT_APPLIED
-            if should_reevaluate:
+            if should_reevaluate and ref.include and ref.is_plain_code_reference:
+                code_batch.add(ref, ref_system_versions)  # evaluated with the others once the rest are in
+                _concepts = None
+            elif should_reevaluate:
                 # with no system, a reference evaluates against the value sets it names
                 is_valueset_only = use_any_lock and not ref.system and bool(ref.valueset)
                 for _system_version in ([None] if is_valueset_only else ref_system_versions):
@@ -2433,6 +2449,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             for reference in include_refs:
                 reference.unresolved_reason = None
                 concepts, mappings = get_ref_results(reference)
+                if concepts is None:
+                    continue  # in the code batch, included below
                 concepts_updated = self.__include_resources(self.concepts, concepts, True)
                 if index and concepts_updated is not False:
                     index_concepts = [*index_concepts, *concepts_updated.values_list('id', flat=True)]
@@ -2444,6 +2462,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     reference.unresolved_reason = REFERENCE_EXCLUDED_BY_PARAMETERS if found else REFERENCE_FOUND_NOTHING
                 if index and mappings_updated is not False:
                     index_mappings = [*index_mappings, *mappings_updated.values_list('id', flat=True)]
+            resolved, unresolved, included = self.__include_code_references(code_batch, should_write_back)
+            resolved_ref_ids += resolved
+            unresolved_ref_ids += unresolved
+            if index:
+                index_concepts = [*index_concepts, *included]
 
             for reference in exclude_refs:
                 concepts, mappings = get_ref_results(reference)
@@ -2526,6 +2549,27 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def __dedupe_mappings(self):
         self.mappings.set(self.mappings.order_by('versioned_object_id', '-id').distinct('versioned_object_id'))
+
+    def __include_code_references(self, batch, should_write_back):
+        """The code references the batch evaluates, written back and included as each would be on its own: (ids of
+        those resolved, of those not, of the concepts included)"""
+        resolved, unresolved, results = [], [], batch.evaluate()
+        for reference, versions, concept_ids in results:
+            if should_write_back and reference.id:
+                reference.concepts.set(concept_ids)
+                reference.mappings.set([])
+                (resolved if versions else unresolved).append(reference.id)
+        found = set().union(*(concept_ids for _, _, concept_ids in results))
+        included = set()
+        if found:
+            included = set(self.apply_parameters(Concept.objects.filter(id__in=found), True).values_list(
+                'id', flat=True))
+            self.concepts.add(*included)
+        for reference, _, concept_ids in results:
+            if not reference.unresolved_reason and not concept_ids & included:
+                reference.unresolved_reason = \
+                    REFERENCE_EXCLUDED_BY_PARAMETERS if concept_ids else REFERENCE_FOUND_NOTHING
+        return resolved, unresolved, included
 
     def __include_resources(self, rel, resources, is_concept_queryset):
         resources_updated = False
