@@ -60,11 +60,11 @@ SEARCH_READ_ENDPOINTS = ('_search', '_count', '_msearch', '_mget', '_search/scro
 
 
 def search_endpoint(target):
-    """A search index request's endpoint: its first segment starting with _ (an index's name can't), with a scroll
-    segment after it; '' for none"""
+    """A search index request's endpoint: its first segment starting with _ (an index's name can't), but _all, which
+    names every index, with a scroll segment after it; '' for none"""
     segments = target.split('?')[0].strip('/').split('/')
     for index, segment in enumerate(segments):
-        if segment.startswith('_'):
+        if segment.startswith('_') and segment != '_all':
             following = segments[index + 1] if index + 1 < len(segments) else ''
             return f'{segment}/{following}' if following == 'scroll' else segment
     return ''

@@ -9,6 +9,7 @@ from django.test.utils import CaptureQueriesContext
 from elastic_transport import Transport, ConnectionTimeout
 from elasticsearch_dsl.connections import connections as connections_es
 from mock import patch, PropertyMock
+from psycopg2 import sql as psycopg2_sql
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, REFERENCE_FOUND_NOTHING, \
     REFERENCE_EXCLUDED_BY_PARAMETERS
@@ -327,6 +328,11 @@ class RequestTimeEvaluationTest(OCLTestCase):
                 with connection.cursor() as cursor:
                     cursor.execute('SELECT pg_sleep(3)')
 
+    def test_a_composed_query_runs_within_the_deadline(self):
+        with ExpansionEvaluation().at_request_time(seconds=30), connection.cursor() as cursor:
+            cursor.execute(psycopg2_sql.SQL('SELECT 1'))
+            self.assertEqual(cursor.fetchone(), (1,))
+
     def test_an_error_caught_in_a_savepoint_leaves_the_evaluation_usable(self):
         name = Toggle.objects.values_list('name', flat=True).first()
         with ExpansionEvaluation().at_request_time(seconds=30):
@@ -559,7 +565,8 @@ class CodeReferenceBatchTest(OCLTestCase):
     def test_the_same_expansion_with_a_text_filter_and_a_parameter_that_reads_members(self):
         def text_filter(parameter, queryset, is_concept_queryset):  # pylint: disable=unused-argument
             # as the search index answers it: the ids it matched, read then, as a new query
-            return Concept.objects.filter(id__in=set(queryset.exclude(mnemonic='r').values_list('id', flat=True)))
+            return queryset.model.objects.filter(
+                id__in=set(queryset.exclude(mnemonic='r').values_list('id', flat=True)))
 
         with patch.object(ExpansionTextFilterParameter, 'apply', autospec=True, side_effect=text_filter):
             snapshot = self.assert_same_either_way({'exclude-system': 'http://example.org/vs/batch', 'filter': 'x'})
