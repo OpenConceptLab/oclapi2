@@ -76,15 +76,6 @@ def compile_regex(pattern):
         raise FilterRegexError(detail.decode() if isinstance(detail, bytes) else str(detail)) from error
 
 
-def regex_error(pattern):
-    """Why RE2 can't compile the pattern, or None"""
-    try:
-        compile_regex(pattern)
-    except FilterRegexError as error:
-        return str(error) or 'invalid pattern'
-    return None
-
-
 def listed(value):
     return [item.strip() for item in str(value).split(',') if item.strip()]
 
@@ -123,11 +114,10 @@ def item_text(item):
     return str(int(item)) if isinstance(item, float) and item.is_integer() else str(item)
 
 
-def is_property(prop, declared):
-    """A property filters compare values of: the display, an OCL keyword field, extras.<key>, or one of the
-    properties the source declares (`declared`)"""
+def is_property(prop):
+    """A property of OCL's own filters compare values of: the display, a keyword field, or extras.<key>"""
     return prop == DISPLAY or prop in DATABASE_FIELDS or (
-        prop.startswith(EXTRAS_PREFIX) and len(prop) > len(EXTRAS_PREFIX)) or prop in declared
+        prop.startswith(EXTRAS_PREFIX) and len(prop) > len(EXTRAS_PREFIX))
 
 
 def json_candidates(text):
@@ -155,21 +145,13 @@ def codes_ignore_case(version):
     return case_sensitive is False
 
 
-class EqualsAny(Func):  # pylint: disable=abstract-method
-    """value = ANY(array)"""
-    output_field = BooleanField()
-
-    def as_sql(self, compiler, connection, **extra_context):  # pylint: disable=arguments-differ
-        value_sql, value_params = compiler.compile(self.source_expressions[0])
-        array_sql, array_params = compiler.compile(self.source_expressions[1])
-        return f'({value_sql} = ANY({array_sql}))', [*value_params, *array_params]
-
-
 def display_expression():
     """A concept's display, as Concept.display_name picks it: of its names that aren't retired, one in its source's
     default locale, else in a supported locale, else in OCL's default locale, else any; preferred first, then newest"""
-    default_locale, supported = OuterRef('parent__default_locale'), EqualsAny(
-        F('locale'), OuterRef('parent__supported_locales'))
+    default_locale = OuterRef('parent__default_locale')
+    supported = Func(  # locale = ANY(supported_locales)
+        F('locale'), OuterRef('parent__supported_locales'), arg_joiner=' = ANY(', template='(%(expressions)s))',
+        output_field=BooleanField())
     rank = Case(
         When(locale=default_locale, locale_preferred=True, then=Value(1)),
         When(locale=default_locale, then=Value(2)),

@@ -1224,8 +1224,7 @@ class CollectionReference(models.Model):
         EXCLUDE_WILDCARD_SEARCH_PARAM, EXCLUDE_FUZZY_SEARCH_PARAM, SEARCH_MAP_CODES_PARAM, INCLUDE_SEARCH_META_PARAM,
         VERBOSE_PARAM)
     # the same, in snake case, with exact_match: what get_database_filter_property sets aside
-    SEARCH_MODIFIERS = (
-        'exact_match', 'exclude_wildcard', 'exclude_fuzzy', 'search_map_codes', 'include_search_meta', 'verbose')
+    SEARCH_MODIFIERS = {'exact_match', *map(to_snake_case, SEARCH_MODIFIER_FILTER_PROPERTIES)}
 
     # a pasted search URL's parameters that aren't filters (paging, sorting, what each result shows): set aside
     NON_FILTER_SEARCH_PARAMS = (
@@ -1283,8 +1282,8 @@ class CollectionReference(models.Model):
         prop, operator, value = filter_def.get('property'), filter_def.get('op'), filter_def.get('value')
         is_declared = bool(prop) and prop != 'q' and prop not in database_filters.CODE_PROPERTIES and (
             prop in self.get_declared_filter_properties(versions))
-        if not is_declared and (prop in self.NON_FILTER_SEARCH_PARAMS or (prop and (
-                to_snake_case(prop) in self.SEARCH_MODIFIERS or prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES))):
+        if not is_declared and (prop in self.NON_FILTER_SEARCH_PARAMS or (
+                prop and to_snake_case(prop) in self.SEARCH_MODIFIERS)):
             return None, None
         if not is_declared and prop and prop not in Concept.es_fields and to_snake_case(prop) in {
                 *Concept.es_fields, *database_filters.DATABASE_FIELDS}:
@@ -1298,7 +1297,7 @@ class CollectionReference(models.Model):
             return prop, None
         if prop in database_filters.CODE_PROPERTIES:
             allowed = database_filters.CODE_OPS
-        elif is_declared or (prop and database_filters.is_property(prop, ())):
+        elif is_declared or (prop and database_filters.is_property(prop)):
             allowed = database_filters.PROPERTY_OPS
         else:
             return prop, f"Filter property '{prop}' is not supported."
@@ -1310,8 +1309,9 @@ class CollectionReference(models.Model):
         if operator == database_filters.OP_EXISTS and value not in database_filters.BOOLEAN_TEXTS:
             return prop, f"Filter op 'exists' for property '{prop}' takes true or false, not '{value}'."
         if operator == database_filters.OP_REGEX:
-            error = database_filters.regex_error(value)
-            if error:
+            try:
+                database_filters.compile_regex(value)
+            except database_filters.FilterRegexError as error:
                 return prop, f"Filter regex '{value}' for property '{prop}' can't be run: {error}."
         return prop, None
 
@@ -1797,14 +1797,10 @@ class CollectionReference(models.Model):
             self.expression = self.build_expression()
 
     EXPRESSION_EQUAL_TOKEN = 'eq'  # an = clause written as property:eq=value (filter_to_querystring)
-
-    @classmethod
-    def get_expression_filter_tokens(cls):
-        """{token: op} of the ops an expression writes as property:token=value"""
-        tokens = {op: op for op in {*database_filters.PROPERTY_OPS, *database_filters.CODE_OPS}}
-        tokens.pop(cls.OPERATOR_EQUAL)
-        tokens[cls.EXPRESSION_EQUAL_TOKEN] = cls.OPERATOR_EQUAL
-        return tokens
+    # {token: op} of the ops an expression writes as property:token=value
+    EXPRESSION_FILTER_TOKENS = {
+        **{op: op for op in {*database_filters.PROPERTY_OPS, *database_filters.CODE_OPS} - {OPERATOR_EQUAL}},
+        EXPRESSION_EQUAL_TOKEN: OPERATOR_EQUAL}
 
     def expression_agrees_with_filter(self):
         """Its expression's query string reads (under FHIR's rules) as its structured filter"""
@@ -1826,7 +1822,7 @@ class CollectionReference(models.Model):
     def reads_as_filter_op(cls, prop):
         """A property name the parser would read as property:op (extras.label:regex), so written with its own op"""
         name, _, token = (prop or '').rpartition(':')
-        return bool(name) and token in cls.get_expression_filter_tokens()
+        return bool(name) and token in cls.EXPRESSION_FILTER_TOKENS
 
     # only what splits or changes a value as the parser reads it; spaces stay, so earlier expressions still match
     FILTER_VALUE_ESCAPES = (('%', '%25'), ('&', '%26'), ('=', '%3D'), ('#', '%23'), ('+', '%2B'), ('?', '%3F'))

@@ -34,7 +34,7 @@ class CascadeLevelStepTest(OCLTestCase):
     def assert_level_step_is_each_concepts_step(self, concepts, repo_version, **kwargs):
         def entries(result):
             return (
-                set(result['concepts'].union(result['hierarchy_concepts']).values_list('id', flat=True)),
+                set(Concept.get_reached_ids(result)),
                 set(result['mappings'].values_list('id', flat=True)))
 
         level = entries(Concept.get_level_cascaded_resources(concepts, repo_version=repo_version, **kwargs))
@@ -187,7 +187,7 @@ class CascadeWalkTest(OCLTestCase):
                 break
             for concept in frontier:
                 step = concept.get_cascaded_resources(repo_version=repo_version, **kwargs)
-                concept_ids.update(step['concepts'].union(step['hierarchy_concepts']).values_list('id', flat=True))
+                concept_ids.update(Concept.get_reached_ids(step))
                 mapping_ids.update(step['mappings'].values_list('id', flat=True))
             cascaded.update(concept.versioned_object_id for concept in frontier)
             levels = None if levels is None else levels - 1

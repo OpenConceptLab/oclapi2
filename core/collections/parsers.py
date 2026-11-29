@@ -327,7 +327,7 @@ class CollectionReferenceExpressionStringParser(CollectionReferenceAbstractParse
             self.filter = []
             querystring = self.expression.split('?')[1]
             if ExpansionEvaluation().fhir_rules:
-                self.set_filter_with_ops(querystring)
+                self.filter += self.read_filter_with_ops(querystring)
                 return
             params = parse.parse_qs(querystring)
             for key, value in params.items():
@@ -338,16 +338,13 @@ class CollectionReferenceExpressionStringParser(CollectionReferenceAbstractParse
                     'value': ','.join(value)
                 })
 
-    def set_filter_with_ops(self, querystring):
-        self.filter += self.read_filter_with_ops(querystring)
-
     @staticmethod
     def read_filter_with_ops(querystring):
         """Under FHIR's rules: property:op=value is one clause with that op (eq for =; CollectionReference
         .filter_to_querystring), each time it appears; property=value as before, a property's values together, = for
         one and in for more"""
         from core.collections.models import CollectionReference
-        tokens = CollectionReference.get_expression_filter_tokens()
+        tokens = CollectionReference.EXPRESSION_FILTER_TOKENS
         filters, values = [], {}
         for key, value in parse.parse_qsl(querystring):
             prop, _, token = key.rpartition(':')

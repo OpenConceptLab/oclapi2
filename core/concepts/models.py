@@ -1486,10 +1486,6 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         return Concept.get_level_version_hierarchy_queryset(  # deleted rows are no part of a version's hierarchy here
             concepts, relation, Concept.objects.filter(**filters, is_active=True), as_at_head=is_collection)
 
-    def get_hierarchy_ids(self):
-        """This concept's rows whose hierarchy links count as its own: itself, its HEAD and its latest version."""
-        return Concept.get_level_hierarchy_ids([self])
-
     @staticmethod
     def get_level_hierarchy_ids(concepts):
         """The rows whose hierarchy links count as the concepts' own: each one, its HEAD and its latest version."""
@@ -1618,7 +1614,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         if relation == 'parent_concepts':
             own_rows = members.filter(versioned_object_id__in=versioned_object_ids)
             linking_rows = own_rows.values('id')
-            if as_at_head:  # each row's links as get_hierarchy_ids reads them, each concept's own row's too
+            if as_at_head:  # each row's links as get_level_hierarchy_ids reads them, each concept's own row's too
                 parts = []
                 own = Concept.objects.filter(id__in={concept.id for concept in concepts}, is_active=True)
                 for rows in (own_rows, own):
@@ -1630,7 +1626,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                 child_id__in=linking_rows).values('parent__versioned_object_id'))
         links = HierarchicalConcepts.objects.filter(parent__versioned_object_id__in=versioned_object_ids)
         linking_rows = links.values('child_id')
-        if as_at_head:  # the rows whose links these are, as get_hierarchy_ids reads them
+        if as_at_head:  # the rows whose links these are, as get_level_hierarchy_ids reads them
             linking_rows = linking_rows.union(
                 Concept.objects.filter(is_latest_version=True, versioned_object_id__in=links.filter(
                     child_id=F('child__versioned_object_id')).values('child_id')).values('id'),
@@ -1960,15 +1956,16 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         """
         $cascade's step from a whole level of concepts at once, in one query per kind: what each concept's own step
         answers, together. {'concepts': the concepts its mappings reach (and the level's own, with include_self),
-        'mappings', 'hierarchy_concepts'}. Forward: the mappings from them and their children; reverse: the mappings
-        to them and their parents. In a source version, a mapping reaches the version's rows of a concept in the
-        source it starts from; in a collection version, the members of `expansion` (by default its default one).
+        'mappings', 'parts': all it reaches, part by part (get_reached_ids)}. Forward: the mappings from them and their
+        children; reverse: the mappings to them and their parents. In a source version, a mapping reaches the
+        version's rows of a concept in the source it starts from; in a collection version, the members of `expansion`
+        (by default its default one).
         """
         from core.mappings.models import Mapping
         ids = {concept.id for concept in concepts}
         result = {
             'concepts': Concept.objects.filter(id__in=ids) if include_self else Concept.objects.none(),
-            'mappings': Mapping.objects.none(), 'hierarchy_concepts': Concept.objects.none()
+            'mappings': Mapping.objects.none()
         }
         result['parts'] = [result['concepts']]  # what it reaches, each part a plain queryset (get_reached_ids)
         mappings_criteria = mappings_criteria or Q()  # cascade mappings criteria
@@ -1999,7 +1996,6 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                     {'expansion_set': expansion} if is_collection else {'sources': repo_version})
                 if not include_retired:
                     hierarchy_queryset = hierarchy_queryset.filter(retired=False)
-                result['hierarchy_concepts'] = result['hierarchy_concepts'].union(hierarchy_queryset)
                 result['parts'].append(hierarchy_queryset)
             to_cascade_mappings = mappings.filter(mappings_criteria)
             if to_cascade_mappings.exists():
@@ -2020,7 +2016,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
     @staticmethod
     def get_reached_ids(step, exclude=None, exclude_ids=None, limit=None):
         """
-        The ids of the concepts a $cascade step reaches (its 'concepts' and 'hierarchy_concepts'), in id order, leaving
+        The ids of the concepts a $cascade step reaches (its concepts and its hierarchy), in id order, leaving
         out those `exclude` (a Q) or `exclude_ids` names; at most `limit` (None: all). Each part is read on its own,
         through its own indexes, never wrapped in one query over all concepts.
         """
