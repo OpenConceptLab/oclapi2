@@ -16,7 +16,7 @@ class Bundle:
         params = params or {}
         self.user = user
         self.repo_version = repo_version
-        self.expansion = expansion  # in a collection version, the expansion to walk; None for its default one
+        self.expansion = expansion
         self.params = params
         self.verbose = verbose
         self.listing = params.get('listing', '') in TRUTHY
