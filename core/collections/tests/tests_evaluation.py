@@ -9,7 +9,8 @@ from mock import patch, PropertyMock
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, REFERENCE_FOUND_NOTHING, \
     REFERENCE_EXCLUDED_BY_PARAMETERS
-from core.collections.evaluation import ExpansionEvaluation, EvaluationTooCostly
+from core.collections.evaluation import ExpansionEvaluation, EvaluationTooCostly, EvaluationUnavailable, \
+    LINK_SEQUENCE_TABLES, link_sequence_usage
 from core.collections.models import CollectionReference, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
 from core.common.constants import ACCESS_TYPE_NONE
@@ -497,3 +498,55 @@ class CodeReferenceBatchTest(OCLTestCase):
                 self.assertEqual(Expansion.build_at_request_time(collection, evaluation).concepts.count(), count)
             counts.append(len(queries.captured_queries))
         self.assertEqual(counts[0], counts[1])
+
+
+class LinkSequenceCheckTest(OCLTestCase):
+    """A rollback gives back none of the ids a request-time evaluation used: its 32-bit link tables are checked"""
+
+    def test_usage_of_each_link_table(self):
+        usage = link_sequence_usage()
+        self.assertEqual(set(usage), set(LINK_SEQUENCE_TABLES))
+        for table, used in usage.items():
+            self.assertTrue(0 <= used < 1, (table, used))
+
+    def test_the_listed_tables_have_32_bit_ids(self):
+        with connection.cursor() as cursor:
+            for table in LINK_SEQUENCE_TABLES:
+                cursor.execute(
+                    "SELECT data_type FROM information_schema.columns WHERE table_name = %s AND column_name = 'id'",
+                    [table])
+                self.assertEqual(cursor.fetchone(), ('integer',), table)
+
+    def test_every_32_bit_id_table_a_request_time_build_writes_is_listed(self):
+        source = OrganizationSourceFactory()
+        parent = ConceptFactory(parent=source, mnemonic='parent')
+        child = ConceptFactory(parent=source, mnemonic='child')
+        MappingFactory(parent=source, from_concept=child, to_concept=parent)
+        valueset = OrganizationCollectionFactory()
+        valueset_expansion = ExpansionFactory(collection_version=valueset)
+        valueset.expansion_uri = valueset_expansion.uri
+        valueset.save()
+        valueset_expansion.concepts.add(parent, child)
+        collection = OrganizationCollectionFactory()
+        for kwargs in (
+                {'code': 'child', 'cascade': 'sourcetoconcepts'}, {'code': 'parent'},
+                {'valueset': [valueset.uri]}, {'code': 'child', 'include': False}):
+            CollectionReference(collection=collection, system=source.uri, expression=source.uri, **kwargs).save()
+
+        with ExpansionEvaluation().at_request_time(seconds=30) as evaluation, \
+                CaptureQueriesContext(connection) as queries:
+            Expansion.build_at_request_time(collection, evaluation, {'system-version': source.uri})
+        written = {
+            query['sql'].split('"')[1] for query in queries.captured_queries if query['sql'].startswith('INSERT')}
+        self.assertIn('collection_expansions_concepts', written)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT table_name FROM information_schema.columns WHERE column_name = 'id' AND data_type = 'integer' "
+                "AND table_name = ANY(%s)", [list(written)])
+            self.assertEqual({row[0] for row in cursor.fetchall()} - set(LINK_SEQUENCE_TABLES), set())
+
+    def test_no_request_time_evaluation_opens_near_the_limit(self):
+        with patch('core.collections.evaluation.link_sequence_usage', return_value={'concepts_sources': 0.91}), \
+                self.assertRaisesMessage(EvaluationUnavailable, 'concepts_sources'):
+            with ExpansionEvaluation().at_request_time(seconds=30):
+                raise AssertionError('never opened')

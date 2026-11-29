@@ -17,6 +17,33 @@ class EvaluationTooCostly(Exception):
     """A request-time evaluation ran out of time: its deadline passed, or the database cancelled a statement"""
 
 
+class EvaluationUnavailable(Exception):
+    """No request-time evaluation opens now (see link_sequence_usage)"""
+
+
+# The link tables with 32-bit ids that a request-time evaluation, or content loaded for one, writes. A rollback gives
+# back none of the ids it used, so each request advances their sequences for good.
+LINK_SEQUENCE_TABLES = (
+    'concepts_sources', 'mappings_sources', 'concepts_hierarchicalconcepts', 'collection_expansions_concepts',
+    'collection_expansions_mappings', 'collections_referencedconcept', 'collections_referencedmapping',
+    'collection_expansions_explicit_source_versions', 'collection_expansions_evaluated_source_versions',
+    'collection_expansions_explicit_collection_versions', 'collection_expansions_evaluated_collection_versions')
+# the share of a 32-bit id range at which request-time evaluations stop, leaving the rest to OCL's own writes
+LINK_SEQUENCE_LIMIT = 0.9
+INT32_MAX = 2 ** 31 - 1
+
+
+def link_sequence_usage():
+    """{link table: the share of its 32-bit id range its sequence has used}, for LINK_SEQUENCE_TABLES"""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            'SELECT tables.name, COALESCE(sequences.last_value, 0), LEAST(sequences.max_value, %s) '
+            'FROM unnest(%s::text[]) AS tables(name) JOIN pg_sequences sequences '
+            "ON sequences.schemaname || '.' || sequences.sequencename = pg_get_serial_sequence(tables.name, 'id')",
+            [INT32_MAX, list(LINK_SEQUENCE_TABLES)])
+        return {table: last_value / max_value for table, last_value, max_value in cursor.fetchall()}
+
+
 class ExpansionEvaluation:
     """
     How one expansion is evaluated. A caller that passes none gets this default, which evaluates as OCL always has.
@@ -44,8 +71,12 @@ class ExpansionEvaluation:
         as the rollback drops it) and one deadline, `seconds` from now, for all it runs. Each statement may take only
         the time left (SET LOCAL statement_timeout, which the rollback undoes), and loops check it (check_deadline).
         Running out raises EvaluationTooCostly, once rolled back. Expansions evaluated under it are built at once,
-        unindexed, with no write-back, health marks or tasks.
+        unindexed, with no write-back, health marks or tasks. It doesn't open (EvaluationUnavailable) once a link
+        table's sequence reaches LINK_SEQUENCE_LIMIT.
         """
+        near_limit = sorted(table for table, used in link_sequence_usage().items() if used >= LINK_SEQUENCE_LIMIT)
+        if near_limit:
+            raise EvaluationUnavailable(f"Link sequences near their 32-bit limit: {', '.join(near_limit)}")
         self.deadline = time.monotonic() + seconds
         try:
             with transaction.atomic(), refusing_side_effects(), connection.execute_wrapper(self.within_deadline):
