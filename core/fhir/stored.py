@@ -22,7 +22,6 @@ is validated against. install() puts them in the engine (StoredContent's hooks).
 import time
 
 from django.conf import settings
-from django.db.models import Exists, OuterRef
 
 from core.collections.constants import SOURCE_TO_CONCEPTS
 from core.common.constants import ALL
@@ -417,14 +416,6 @@ class StoredValueSet(api.ValueSetProvider):
         version = self.collection_version
         return {'status': value_set_status(version), 'standards_status': None,
                 'experimental': bool(version.experimental)}
-
-    def stored_members(self):
-        """Its stored expansion's concepts of code systems the caller is shown, not deleted."""
-        if not self.collection_version.expansion_uri:
-            return Concept.objects.none()
-        return Concept.objects.filter(
-            Exists(self.resolver.viewable_rows(Source).filter(id=OuterRef('parent_id'))),
-            expansion_set__uri=self.collection_version.expansion_uri, is_active=True)
 
     def expander(self, active_only=False, language=None, designations=False, served=True):
         """

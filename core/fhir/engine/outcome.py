@@ -8,7 +8,9 @@ the server's own message id in the operationoutcome-message-id extension.
   OperationOutcome with its status (422 unless it says otherwise) and the issues it carries in `extra`.
 - Issues is a request's issues in the order found, each once: the `issues` OperationOutcome of $validate-code.
 """
-from core.fhir.outcomes import MESSAGE_ID_EXTENSION as MESSAGE_ID, TX_ISSUE_TYPE_SYSTEM as TX_ISSUE_TYPE
+from core.fhir import outcomes
+
+MESSAGE_ID, TX_ISSUE_TYPE = outcomes.MESSAGE_ID_EXTENSION, outcomes.TX_ISSUE_TYPE_SYSTEM
 
 
 class Issue(Exception):
@@ -26,18 +28,11 @@ class Issue(Exception):
         return self.severity, self.code, self.tx_issue_type, self.message, tuple(self.expression)
 
     def as_dict(self):
-        """The OperationOutcome.issue."""
-        result = {}
-        if self.message_id:
-            result['extension'] = [{'url': MESSAGE_ID, 'valueString': self.message_id}]
-        result.update({
-            'severity': self.severity,
-            'code': self.code,
-            'details': {'coding': [{'system': TX_ISSUE_TYPE, 'code': self.tx_issue_type}], 'text': self.message},
-        })
+        """The OperationOutcome.issue (core.fhir.outcomes.issue), with the location R4 still reads."""
+        result = outcomes.issue(self.code, self.message, self.severity, self.expression or None, self.tx_issue_type,
+                                self.message_id)
         if self.expression:
             result['location'] = list(self.expression)
-            result['expression'] = list(self.expression)
         return result
 
 
