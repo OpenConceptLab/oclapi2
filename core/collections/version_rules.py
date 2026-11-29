@@ -33,14 +33,19 @@ def entries_of(value):
     return [entry.strip() for entry in value.split(',') if entry.strip()] if isinstance(value, str) else []
 
 
-def repository_url_of(klass, url, namespace, evaluation):
-    """The URL of the repository `url` names, whatever version it names (url|version, or in an OCL path); None when
+def repository_key(version):
+    """What identifies the repository a repo version is a version of: its type, owner and short code, read exactly"""
+    return type(version).__name__, version.organization_id, version.user_id, version.mnemonic
+
+
+def repository_of(klass, url, namespace, evaluation):
+    """The key of the repository `url` names, whatever version it names (url|version, or in an OCL path); None when
     there's none"""
     url, _ = split_canonical(url)
-    if not is_canonical_uri(url):
-        url = drop_version(url if url.endswith('/') else url + '/')
-    repository, _ = evaluation.resolve(klass, url, namespace)
-    return drop_version(repository.uri) if repository.id else None
+    found, _ = evaluation.resolve(klass, url, namespace)
+    if not found.id and not is_canonical_uri(url):  # an OCL path naming a version that doesn't exist
+        found, _ = evaluation.resolve(klass, drop_version(url if url.endswith('/') else url + '/'), namespace)
+    return repository_key(found) if found.id else None
 
 
 class VersionRule:
@@ -52,11 +57,11 @@ class VersionRule:
 
 
 class VersionRules:
-    """The version parameters an expansion applies, each {repository url: VersionRule}"""
+    """The version parameters an expansion applies, each {repository key: VersionRule}"""
 
     def __init__(self, evaluation, namespace, parameters):
         self.evaluation, self.namespace, self.parameters = evaluation, namespace, parameters
-        self.repository_urls = {}  # by what a reference names, so references to one code system resolve it once
+        self.repositories = {}  # by what a reference names, so references to one code system resolve it once
 
     @classmethod
     def of(cls, expansion, evaluation, system_version_differs=False):
@@ -98,18 +103,18 @@ class VersionRules:
         for entry in self.parameters[name]:
             url, spec = split_canonical(entry)  # a canonical URL or an OCL path, |version
             version, _ = self.evaluation.resolve(klass, url, self.namespace, spec)
-            repository_url = drop_version(version.uri) if version.id else \
-                repository_url_of(klass, url, self.namespace, self.evaluation)
-            if repository_url and repository_url not in rules:
+            repository = repository_key(version) if version.id else \
+                repository_of(klass, url, self.namespace, self.evaluation)
+            if repository and repository not in rules:
                 spec = decode_string(spec) if spec else (version.version if version.id else None)
-                rules[repository_url] = VersionRule(entry, spec, version if version.id else None)
+                rules[repository] = VersionRule(entry, spec, version if version.id else None)
         return rules
 
-    def repository_url_of(self, reference):
+    def repository_of(self, reference):
         key = (reference.system, reference.version, reference.resolution_namespace)
-        if key not in self.repository_urls:
-            self.repository_urls[key] = reference.system_repository_url
-        return self.repository_urls[key]
+        if key not in self.repositories:
+            self.repositories[key] = reference.system_repository
+        return self.repositories[key]
 
     @staticmethod
     def applies_to(reference):
@@ -124,16 +129,16 @@ class VersionRules:
         """
         if not self.applies_to(reference) or not (self.force or self.system_version or self.check):
             return None
-        repository_url = self.repository_url_of(reference)
-        if repository_url in self.force:
-            return self.force[repository_url]
+        repository = self.repository_of(reference)
+        if repository in self.force:
+            return self.force[repository]
         if not reference.is_versionless_expression:
             return None
-        return self.system_version.get(repository_url) or self.check.get(repository_url)
+        return self.system_version.get(repository) or self.check.get(repository)
 
     def failed_checks(self, reference, versions):
         """A failed check entry for each of the versions a reference used that its check-system-version doesn't name"""
-        rule = self.check.get(self.repository_url_of(reference)) if self.check and self.applies_to(reference) else None
+        rule = self.check.get(self.repository_of(reference)) if self.check and self.applies_to(reference) else None
         if not rule:
             return []
         return [

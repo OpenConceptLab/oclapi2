@@ -15,9 +15,10 @@ from core.collections.health import ExpansionHealth
 from core.collections.models import CollectionReference, ExpansionParameters
 from core.collections.serializers import ExpansionParametersValidationMixin
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
-from core.collections.version_rules import VersionRule
+from core.collections.version_rules import VersionRule, repository_key
 from core.common.tests import OCLTestCase
 from core.concepts.tests.factories import ConceptFactory
+from core.orgs.tests.factories import OrganizationFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.toggles.models import Toggle
@@ -198,6 +199,7 @@ class VersionAlgorithmTest(VersionRulesTestMixin, OCLTestCase):
         self.reference(system=CODE_SYSTEM, code='code1')
         for parameters, reads in (
                 ({'system-version': f'{CODE_SYSTEM}|1.0.0'}, 0),  # resolves: the rules apply it alike
+                ({'system-version': f'{CODE_SYSTEM}|1.0.0,{self.source.uri}1.0.0/'}, 0),  # one release, two names
                 ({'system-version': f'{CODE_SYSTEM}|1.0.x'}, 1),
                 ({'force-system-version': f'{CODE_SYSTEM}|1.0.0', 'check-system-version': f'{CODE_SYSTEM}|1.0.0'}, 1)):
             with self.subTest(parameters=parameters):
@@ -287,6 +289,16 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(
             self.expand(ON, **{'system-version': f'{CODE_SYSTEM}|1.0.0,{self.source.uri}|1.2.0'}), {'code1', 'code2'})
         self.assertEqual(self.evaluated(), {'1.0.0'})
+
+    def test_parameters_tell_apart_code_systems_whatever_their_paths_look_like(self):
+        """An owner named like a resource type: /orgs/sources/sources/a/ and /orgs/sources/sources/b/ are two"""
+        owner = OrganizationFactory(mnemonic='sources')
+        sources = {name: OrganizationSourceFactory(mnemonic=name, organization=owner) for name in ('a', 'b')}
+        for source in sources.values():
+            ConceptFactory(parent=source, mnemonic=f'{source.mnemonic}1')
+            self.reference(system=source.uri, version='HEAD')
+        self.assertEqual(self.expand(OFF), {'a1', 'b1'})
+        self.assertEqual(self.expand(ON, **{'force-system-version': f"{sources['a'].uri}|HEAD"}), {'a1', 'b1'})
 
     def test_a_system_version_that_force_overrides_is_not_unresolved(self):
         self.reference(system=CODE_SYSTEM)
@@ -418,7 +430,7 @@ class DefaultValueSetVersionTest(VersionRulesTestMixin, OCLTestCase):
         reference.set_valueset_locks([self.value_set_versions['1.0.0']])
         self.assertEqual(reference.resolve_valueset_version(VALUE_SET), self.value_set_versions['1.0.0'])
         given = VersionRule(f'{VALUE_SET}|2.0.0', '2.0.0', self.value_set_versions['2.0.0'])
-        reference.set_valueset_locks([self.value_set_versions['1.0.0']], {self.value_set.uri: given})
+        reference.set_valueset_locks([self.value_set_versions['1.0.0']], {repository_key(self.value_set): given})
         self.assertEqual(reference.resolve_valueset_version(VALUE_SET), self.value_set_versions['2.0.0'])
 
     def test_without_the_rules_it_is_not_applied(self):
