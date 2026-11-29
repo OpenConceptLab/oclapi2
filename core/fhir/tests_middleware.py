@@ -393,10 +393,13 @@ class TokensAtTheGlobalBaseTest(OCLTestCase):
         self.assertEqual(outcome_issue(response), 'error|login|invalid-data')
 
     def test_an_api_token_is_answered(self):
+        """With and without sign-in (SSO) on: an OCL API token is checked as one either way."""
         token = f'Token {self.user.get_token()}'
 
-        self.assert_answered_for_the_user(self.lookup(HTTP_AUTHORIZATION=token))
-        self.assert_answered_for_the_user(self.post_lookup(HTTP_AUTHORIZATION=token))
+        for sso in ({}, {'TEST_MODE': False, 'OIDC_SERVER_URL': 'https://sso.example.org'}):
+            with self.subTest(sso=bool(sso)), self.settings(**sso):
+                self.assert_answered_for_the_user(self.lookup(HTTP_AUTHORIZATION=token))
+                self.assert_answered_for_the_user(self.post_lookup(HTTP_AUTHORIZATION=token))
 
     def test_a_sign_in_bearer_token_is_answered(self):
         """A Keycloak access token, checked by the sign-in service's authentication class."""
