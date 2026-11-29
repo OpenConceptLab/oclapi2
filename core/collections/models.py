@@ -29,7 +29,8 @@ from core.collections.constants import (
     EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS,
     VERSION_CHECK_FAILED_TYPE)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
-from core.collections.version_rules import DEFAULT_VALUESET_VERSION, VersionRules, repository_key, repository_of
+from core.collections.version_rules import DEFAULT_VALUESET_VERSION, VersionRules, canonical_key, held_apart, \
+    repository_key, repository_of
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
 from core.collections.parsers import CollectionReferenceParser
 from core.collections.translators import CollectionReferenceTranslator
@@ -1589,8 +1590,9 @@ class CollectionReference(models.Model):
         url, named_version = ExpansionEvaluation.split_version(valueset)
         version, _ = self.evaluation.resolve(Collection, url, self.resolution_namespace, named_version)
         is_explicit = self.is_explicit_valueset(valueset)
-        if version.id and not is_explicit and self._value_set_versions:
-            given = self._value_set_versions.get(repository_key(version))
+        if not is_explicit and self._value_set_versions:  # by its canonical URL even when that names no version
+            alone = repository_key(version) if version.id else None  # what the URL names here without a version
+            given = self._value_set_versions.find(alone, canonical_key(url, alone))
             if given:  # the version given, or none when it doesn't exist: never the lock
                 return given.version or Collection()
         if version.id and self.collection_id and not is_explicit:
@@ -1603,7 +1605,7 @@ class CollectionReference(models.Model):
 
     def set_valueset_locks(self, locked_versions, value_set_versions=None):
         """Value set versions locked by the expansion this reference is evaluated for (None: those of the
-        collection's default expansion), and the versions it gives value set repositories ({url: VersionRule})"""
+        collection's default expansion), and the versions it gives value sets (version_rules.Rules)"""
         self._valueset_locks = locked_versions
         self._value_set_versions = value_set_versions
         for attr in self.VALUESET_RESOLUTION_CACHE:
@@ -2328,6 +2330,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         owner_namespace = self.get_system_version_namespace(self.collection_version.parent_url)
         include_system_versions = []
         unresolved_system_versions = []
+        system_versions_held_apart = False
         # one evaluation for the build's own questions, so OCL's toggle is read once at most
         build_evaluation = evaluation or ExpansionEvaluation()
         system_versions = ExpansionParameters.get_system_version(self.parameters)
@@ -2339,17 +2342,21 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 _system_version_cache[f"{namespace or 'NONE'}-{_system}-NONE"] = version if version.id else None
                 if version.id:
                     include_system_versions.append(version)
+                    system_versions_held_apart = system_versions_held_apart or held_apart(
+                        _system, version, namespace, build_evaluation)
                 else:
                     unresolved_system_versions.append({'url': _system, 'type': self.SYSTEM_VERSION_UNRESOLVED_TYPE})
         # the version parameters as FHIR's rules apply them: None without those rules, or without a parameter they
         # apply differently. system-version differs only when an entry doesn't resolve, or when two resolve to
         # different versions of one code system, or to versions the path below runs together, as it matches entries
-        # to references by URL without version
+        # to references by URL without version, or when one naming a canonical URL resolves to another repository
+        # with it than a reference to the URL resolves to (held_apart)
         versions_by = {}
         for version in include_system_versions:
             for key in (repository_key(version), drop_version(version.uri)):
                 versions_by.setdefault(key, set()).add(version.id)
-        system_version_differs = bool(unresolved_system_versions) or any(len(ids) > 1 for ids in versions_by.values())
+        system_version_differs = bool(unresolved_system_versions) or system_versions_held_apart or any(
+            len(ids) > 1 for ids in versions_by.values())
         version_rules = VersionRules.of(self, build_evaluation, system_version_differs) if should_reevaluate else None
         value_set_versions = version_rules.value_set_versions if version_rules else None
         if not version_rules:  # under the rules, one counts only where it decides a reference's version
