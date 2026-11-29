@@ -198,8 +198,8 @@ class MemberVersions:
         """The versions a reference is evaluated in: a second version of one source decides"""
         if self.on is not None:
             return
-        for version in versions:
-            met = self.met.setdefault(self.head_id(version), set())
+        for version in versions:  # by the source's owner and code: no query
+            met = self.met.setdefault((version.organization_id, version.user_id, version.mnemonic), set())
             met.add(version.id)
             if len(met) > 1:
                 self.decide()
@@ -456,11 +456,16 @@ class ImportedValueSet:
     def references(self):
         """(include references, exclusions) to a code system, each with the source its system resolves to (the id of
         its HEAD), resolved under the build's evaluation, once for each system written alike"""
+        from core.collections.models import Expansion
         resolved, includes, exclusions = {}, [], []
+        # the namespace its own references resolve in, read once, as Expansion.add_references reads it
+        namespace = Expansion.get_system_version_namespace(self.collection_version.parent_url)
         for reference in self.collection_version.references.exclude(system__isnull=True).exclude(system=''):
             if reference.is_mapping:
                 continue
             reference.set_evaluation(self.member_versions.evaluation)
+            if not reference.namespace:
+                reference.__dict__['resolution_namespace'] = namespace
             key = (reference.system, reference.version, reference.resolution_namespace)
             if key not in resolved:
                 version = reference.resolve_expression_system_version
