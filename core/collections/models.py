@@ -2665,7 +2665,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         # told every code it will be given, so each source version is searched once, whatever runs they come in
         code_batch = CodeReferenceBatch(
             (decode_string(ref.code) for ref in [*include_refs, *exclude_refs] if defers(ref)),
-            fhir_rules=(evaluation or ExpansionEvaluation()).fhir_rules)
+            evaluation=evaluation or ExpansionEvaluation())
 
         def apply_code_batch(include):
             """The run of code references deferred so far, applied together: before any other reference, which may
