@@ -10,7 +10,8 @@ from django.test import override_settings
 
 from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
-from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
+from core.concepts.tests.factories import (
+    ConceptFactory, ConceptNameFactory, release_with_a_link_to_an_older_row)
 from core.fhir.engine import api
 from core.fhir.engine.context import StoredContent, StoredRepository, TxContext
 from core.fhir.engine.params import TxParameters
@@ -272,6 +273,20 @@ class StoredIncludeTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual((raised.exception.tx_issue_type, raised.exception.status), ('too-costly', 422))
         self.assertEqual(len(list(include_concepts(self.v1, is_a_root, provider, FhirResolver({}, None), limit=100))),
                          9)
+
+    def test_a_release_linking_to_an_older_row(self):
+        """LOINC 2.81's shape: a child's row links to an older row of its parent. The hierarchy filters follow OCL's
+        cascade, which matches a link by concept, so the child is under its parent in the release."""
+        canonical = 'http://example.org/fhir/CodeSystem/older-row'
+        _, release_v2, _ = release_with_a_link_to_an_older_row(canonical_url=canonical)
+        provider = StoredCodeSystemProvider(release_v2, FhirResolver({}, None), canonical)
+        for op, value, expected in (('is-a', 'top', ['child', 'parent', 'top']),
+                                    ('is-a', 'parent', ['child', 'parent']), ('child-of', 'parent', ['child']),
+                                    ('descendent-of', 'top', ['child', 'parent'])):
+            with self.subTest(f'{op} {value}'):
+                concepts = include_concepts(release_v2, {'filter': [{'property': 'concept', 'op': op, 'value': value}]},
+                                            provider, FhirResolver({}, None))
+                self.assertEqual(sorted(provider.code(item) for item in concepts), expected)
 
     def test_each_code_once(self):
         duplicate = ConceptFactory(parent=self.simple, mnemonic='code2a', version='v1.dup3', is_latest_version=False,
