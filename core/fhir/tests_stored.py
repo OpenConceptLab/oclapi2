@@ -6,26 +6,24 @@ OpenConceptLab/ocl_online#452.
 """
 from unittest.mock import patch
 
-from django.db import connection
 from django.test import override_settings
-from django.test.utils import CaptureQueriesContext
 
 from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
 from core.fhir.engine import api
-from core.fhir.engine.api import FilterError
 from core.fhir.engine.context import StoredContent, StoredRepository, TxContext
 from core.fhir.engine.params import TxParameters
 from core.fhir.engine.resources import RequestResources
 from core.fhir.parameters import FhirParameters
 from core.fhir.engine.outcome import Issue
 from core.fhir.resolve import FhirResolver
-from core.fhir.stored import StoredCodeSystemProvider, StoredValueSet, release_of, stored_code_system_provider
+from core.fhir.stored import (
+    IncludeNotSupported, StoredCodeSystemProvider, StoredValueSet, include_concepts, release_of,
+    stored_code_system_provider)
 from core.fhir.tests_ops_hierarchy import HierarchyCorpusMixin, OTHER, PROPERTIES, SIMPLE
 from core.collections.tests.factories import ExpansionFactory
 from core.fhir.tests_search import collection, source
-from core.sources.models import Source
 
 VS = 'http://example.org/fhir/ValueSet/simple-two'
 
@@ -53,8 +51,6 @@ class StoredProviderTest(HierarchyCorpusMixin, OCLTestCase):
                           provider.default_language(), provider.is_case_sensitive(), provider.version_needed()),
                          (SIMPLE, 'v1', 'simple', 'complete', 'en', True, False))
         self.assertEqual(provider.status(), {'status': 'active', 'standards_status': '', 'experimental': False})
-        self.assertTrue(provider.has_parents())
-        self.assertFalse(self.provider(self.other_v1, OTHER).has_parents())
         self.assertEqual(provider.total_count(), 10)
         self.assertEqual([item['code'] for item in provider.property_definitions()],
                          ['units', 'is_set', 'conceptclass', 'datatype', 'inactive', 'status'])
@@ -83,103 +79,18 @@ class StoredProviderTest(HierarchyCorpusMixin, OCLTestCase):
         self.v1.case_sensitive = False
         self.assertEqual(provider.code(provider.locate('CODE2')), 'code2')
 
-    def test_the_hierarchy(self):
+    def test_no_hierarchy_and_no_filters_of_its_own(self):
+        """What an include selects is OCL's references' (include_concepts); the provider only reads concepts."""
         provider = self.provider()
         code2 = provider.locate('code2')
-        self.assertEqual(codes(provider, provider.roots()), ['root', 'code3'])
-        self.assertEqual(sorted(codes(provider, provider.children(code2))), ['code2a', 'code2b', 'retired'])
-        self.assertEqual(sorted(codes(provider, provider.parents(provider.locate('multi')))), ['code2a', 'code2b'])
-        self.assertTrue(provider.subsumes(code2, provider.locate('code2r')))
-        self.assertTrue(provider.subsumes(code2, code2))
-        self.assertFalse(provider.subsumes(provider.locate('code2a'), provider.locate('code2b')))
-        with patch('core.fhir.stored.CHUNK', 3):  # read lazily, a chunk at a time, every concept once
+        self.assertEqual((list(provider.roots()), list(provider.children(code2)), list(provider.parents(code2)),
+                          provider.has_parents()), ([], [], [], False))
+        self.assertTrue(provider.subsumes(code2, provider.locate('code2')))
+        self.assertFalse(provider.subsumes(code2, provider.locate('code2a')))
+        with self.assertRaises(api.FilterNotSupported):
+            provider.filter('concept', 'is-a', 'code2')
+        with patch('core.fhir.stored.CHUNK', 3):  # read lazily, a chunk at a time, every code once
             self.assertEqual(sorted(codes(provider, provider.iterate_all())), sorted(self.v1_rows))
-        with override_settings(FHIR_SUBSUMES_HIERARCHY_LIMIT=1):  # a walk cut short is too costly, never a guess
-            with self.assertRaises(Issue) as raised:
-                provider.subsumes(provider.locate('root'), provider.locate('code2aI'))
-        self.assertEqual((raised.exception.tx_issue_type, raised.exception.status), ('too-costly', 422))
-
-    def test_a_filter_on_inactive_under_the_versions_own_code(self):
-        Source.objects.filter(id=self.v1.id).update(properties=[
-            {'code': 'retirement', 'uri': 'http://hl7.org/fhir/concept-properties#inactive', 'type': 'boolean'}])
-        self.v1.refresh_from_db()
-        provider = self.provider()
-        for value, expected in (('true', ['retired']), ('false', sorted(set(self.v1_rows) - {'retired'}))):
-            with self.subTest(value):
-                selected = provider.filter('retirement', '=', value)
-                self.assertEqual(sorted(code for code in self.v1_rows if provider.locate(code) in selected), expected)
-
-    def test_filters_for_membership(self):
-        provider = self.provider()
-        concept = provider.locate
-
-        def members(prop, op, value):
-            selected = provider.filter(prop, op, value)
-            return sorted(code for code in self.v1_rows if concept(code) in selected)
-
-        self.assertEqual(members('concept', 'is-a', 'code2a'), ['code2a', 'code2aI', 'multi'])
-        self.assertEqual(members('concept', 'descendent-of', 'code2a'), ['code2aI', 'multi'])
-        self.assertEqual(members('concept', 'child-of', 'code2'), ['code2a', 'code2b', 'retired'])
-        self.assertEqual(members('concept', 'is-not-a', 'code2'), ['code1', 'code3', 'root'])
-        self.assertEqual(members('concept', 'is-a', 'nope'), [])
-        self.assertEqual(len(members('concept', 'is-not-a', 'nope')), len(self.v1_rows))
-        self.assertEqual(members('code', 'in', 'code1,code3,nope'), ['code1', 'code3'])
-        self.assertEqual(len(members('code', 'not-in', 'code1')), len(self.v1_rows) - 1)
-        self.assertEqual(members('concept', 'regex', 'code2a.*'), ['code2a', 'code2aI'])
-        self.assertEqual(members('inactive', '=', 'true'), ['retired'])
-        self.assertEqual(members('status', 'in', 'retired,deprecated'), ['retired'])
-        self.assertEqual(members('units', '=', 'mg'), ['code2'])
-        self.assertEqual(members('is_set', 'exists', 'true'), ['code2'])
-        self.assertEqual(members('units', 'regex', 'm.'), ['code2'])
-        for prop, op in (('units', 'is-a'), ('nope', '='), ('concept', 'descendent-leaf'), ('notSelectable', '=')):
-            with self.assertRaises(api.FilterNotSupported, msg=(prop, op)):
-                provider.filter(prop, op, 'x')
-        with self.assertRaises(api.FilterNotSupported):
-            provider.filter('concept', 'is-a', '')
-        with self.assertRaises(FilterError):
-            provider.filter('concept', 'regex', '(a')
-        self.v1.properties = [{'code': 'parent', 'type': 'code'}]  # its hierarchy, not a property to filter on
-        with self.assertRaises(api.FilterNotSupported):
-            provider.filter('parent', '=', 'code2')
-
-    def test_walks_are_lazy_sequences_the_engine_can_count_index_and_reverse(self):
-        """The engine's $expand takes len() of roots, reverses children and indexes parents."""
-        provider = self.provider()
-        roots, children = provider.roots(), provider.children(provider.locate('code2'))
-        self.assertEqual((len(roots), bool(roots)), (2, True))
-        self.assertEqual(codes(provider, reversed(children)), list(reversed(codes(provider, children))))
-        self.assertEqual(provider.code(children[0]), codes(provider, children)[0])
-        self.assertEqual(provider.code(children[-1]), codes(provider, children)[-1])
-        self.assertEqual(codes(provider, children[1:]), codes(provider, children)[1:])
-        self.assertFalse(provider.parents(provider.locate('root')))
-        with self.assertRaises(IndexError):
-            provider.parents(provider.locate('root'))[0]  # pylint: disable=expression-not-assigned
-
-    def test_an_is_a_walk_reads_the_subtree_as_it_goes(self):
-        """The first member comes before the rest of the subtree is read."""
-        provider = self.provider()
-        with patch.object(StoredCodeSystemProvider, 'children', side_effect=AssertionError('read')):
-            self.assertEqual(provider.code(next(iter(provider.filter('concept', 'is-a', 'code2')))), 'code2')
-        with patch('core.fhir.stored.time.monotonic', return_value=provider.deadline + 1):
-            with self.assertRaises(Issue):
-                list(provider.filter('units', '=', 'mg'))
-
-    def test_a_code_list_with_spaces_after_its_commas(self):
-        """A space after a comma in a code list isn't part of the next code."""
-        provider = self.provider()
-        self.assertIn(provider.locate('code3'), provider.filter('code', 'in', 'code1, code3'))
-        self.assertNotIn(provider.locate('code3'), provider.filter('code', 'not-in', 'code1, code3'))
-
-    def test_roots_and_count_follow_the_hierarchy_s_rows(self):
-        """A link to a deleted parent leaves the child a root; two rows of a code are one code."""
-        provider = self.provider()
-        Concept.objects.filter(id=self.v1_rows['code1'].id).update(is_active=False)  # a parent deleted from v1
-        self.v1_rows['code3'].parent_concepts.add(self.v1_rows['code1'])
-        self.assertEqual(codes(provider, provider.roots()), ['root', 'code3'])
-        duplicate = ConceptFactory(parent=self.simple, mnemonic='code2a', version='v1.dup', is_latest_version=False,
-                                   versioned_object=self.v1_rows['code2a'].versioned_object, sources=[self.v1])
-        duplicate.sources.remove(self.simple)
-        self.assertEqual(provider.total_count(), 9)  # ten codes, one deleted; code2a's two rows are one code
 
     def test_a_supplement_or_an_ocl_path_is_left_to_the_stored_path(self):
         """The factory declines them."""
@@ -217,50 +128,11 @@ class StoredProviderTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual((provider.get_status(code1), provider.is_deprecated(code1)), ('deprecated', True))
         self.assertEqual((provider.get_status(provider.locate('code3')), provider.is_deprecated(provider.locate(
             'code3'))), (None, False))
-        self.assertIn(code1, provider.filter('status', '=', 'deprecated'))
-        with self.assertRaises(FilterError):
-            provider.filter('units', 'regex', '(?=m)mg')
 
         duplicate = ConceptFactory(parent=self.simple, mnemonic='code2a', version='v1.dup2', is_latest_version=False,
                                    versioned_object=self.v1_rows['code2a'].versioned_object, sources=[self.v1])
         duplicate.sources.remove(self.simple)
-        self.assertEqual(codes(provider, provider.filter('code', '=', 'code2a')), ['code2a'])
         self.assertEqual(sorted(codes(provider, provider.iterate_all())), sorted(self.v1_rows))
-        self.assertEqual(len(provider.children(provider.locate('code2'))), 3)
-
-    def test_one_row_per_code_whichever_way_a_sequence_is_read(self):
-        """A release holding two rows of a code that disagree, read forward or reversed: the lowest id."""
-        newer = ConceptFactory(parent=self.simple, mnemonic='code2b', version='v1.newer', is_latest_version=False,
-                               retired=True, versioned_object=self.v1_rows['code2b'].versioned_object,
-                               sources=[self.v1])
-        newer.sources.remove(self.simple)
-        newer.parent_concepts.add(self.v1_rows['code2'])
-        provider = self.provider()
-        children = provider.children(provider.locate('code2'))
-        forward = {provider.code(item): item.id for item in children}
-        backward = {provider.code(item): item.id for item in reversed(children)}
-        self.assertEqual(forward, backward)
-        self.assertEqual(forward['code2b'], self.v1_rows['code2b'].id)
-        self.assertEqual(len(children), 3)
-
-    def test_a_code_list_is_one_query(self):
-        """A long code list is at most two queries; and in a code system that isn't case-sensitive, a percent-encoded
-        code in another case."""
-        encoded = ConceptFactory(parent=self.simple, mnemonic='abc%2Bxyz', version='v1.enc', is_latest_version=False,
-                                 versioned_object=self.v1_rows['code1'].versioned_object, sources=[self.v1])
-        encoded.versioned_object = encoded
-        encoded.save()
-        self.v1.case_sensitive = False
-        provider = self.provider()
-        self.assertIn(provider.locate('ABC+XYZ'), provider.filter('code', 'in', 'ABC+XYZ, code3'))
-        Concept.objects.filter(id=encoded.id).update(mnemonic='abc%2bxyz')  # escapes in lower case
-        self.assertEqual(len(provider.listed(['ABC+XYZ'])), 1)
-        self.v1.case_sensitive = None
-        codes_listed = ','.join([*self.v1_rows, *(f'missing{index}' for index in range(200))])
-        with CaptureQueriesContext(connection) as context:
-            selected = provider.filter('code', 'in', codes_listed)
-        self.assertLessEqual(len(context.captured_queries), 2)
-        self.assertIn(provider.locate('code3'), selected)
 
     def test_a_preferred_name_ranks_first_for_its_language(self):
         """An untyped synonym in French doesn't outrank the preferred French name."""
@@ -282,13 +154,98 @@ class StoredProviderTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual(release_of(row, None).id, self.simple.id)
         self.assertEqual(release_of(row, 'nope').id, self.simple.id)
 
-    def test_a_filter_walks_only_what_it_selects(self):
-        provider = self.provider()
-        self.assertEqual(sorted(codes(provider, provider.filter('concept', 'is-a', 'code2a'))),
+
+
+@override_settings(FHIR_TX_TIME_LIMIT_MS=600000)  # one provider serves a whole test here; a request's is its own
+class StoredIncludeTest(HierarchyCorpusMixin, OCLTestCase):
+    """
+    An include of a stored code system, as OCL's own collection references evaluate it (unsaved): the code system,
+    enumerated codes, the hierarchy by cascade, OCL's property filters; and what references can't express refused.
+    """
+
+    def selected(self, include, version=None):
+        version = version or self.v1
+        provider = StoredCodeSystemProvider(version, FhirResolver({}, None), SIMPLE)
+        return provider, include_concepts(version, include, provider, FhirResolver({}, None))
+
+    def codes_of(self, *filters, concept=None, version=None):
+        include = {'system': SIMPLE, **({'filter': list(filters)} if filters else {}),
+                   **({'concept': [{'code': code} for code in concept]} if concept else {})}
+        provider, concepts = self.selected(include, version)
+        return sorted(provider.code(item) for item in concepts)
+
+    def test_a_whole_code_system(self):
+        self.assertEqual(self.codes_of(), sorted(self.v1_rows))
+        provider, concepts = self.selected({'system': SIMPLE})
+        self.assertIn(provider.locate('code2aI'), concepts)
+        self.assertNotIn(StoredCodeSystemProvider(self.other_v1, None, OTHER).locate('code2'), concepts)
+        self.assertTrue(concepts.closed)
+
+    def test_enumerated_codes(self):
+        self.assertEqual(self.codes_of(concept=['code1', 'code3', 'nope']), ['code1', 'code3'])
+        self.assertEqual(self.codes_of({'property': 'code', 'op': 'in', 'value': 'code1, code3'}), ['code1', 'code3'])
+        self.assertEqual(self.codes_of({'property': 'concept', 'op': '=', 'value': 'code2'}), ['code2'])
+
+    def test_the_hierarchy_by_cascade(self):
+        self.assertEqual(self.codes_of({'property': 'concept', 'op': 'is-a', 'value': 'code2a'}),
                          ['code2a', 'code2aI', 'multi'])
-        self.assertEqual(sorted(codes(provider, provider.filter('code', 'in', 'code1,code3'))), ['code1', 'code3'])
-        self.assertEqual(codes(provider, provider.filter('inactive', '=', 'true')), ['retired'])
-        self.assertTrue(provider.filter('concept', 'is-a', 'code2').closed)
+        self.assertEqual(self.codes_of({'property': 'concept', 'op': 'descendent-of', 'value': 'code2a'}),
+                         ['code2aI', 'multi'])
+        self.assertEqual(self.codes_of({'property': 'concept', 'op': 'child-of', 'value': 'code2'}),
+                         ['code2a', 'code2b', 'retired'])
+        self.assertEqual(self.codes_of({'property': 'concept', 'op': 'is-a', 'value': 'code2'}),
+                         ['code2', 'code2a', 'code2aI', 'code2b', 'code2r', 'multi', 'retired'])
+        self.assertIn('code3', self.codes_of({'property': 'concept', 'op': 'is-a', 'value': 'code2'}, version=self.v2))
+        self.assertEqual(self.codes_of({'property': 'concept', 'op': 'is-a', 'value': 'nope'}), [])
+
+    def test_filters_and_codes_all_apply(self):
+        self.assertEqual(self.codes_of({'property': 'concept', 'op': 'is-a', 'value': 'code2'},
+                                       {'property': 'code', 'op': 'in', 'value': 'code2a,code1'}), ['code2a'])
+        self.assertEqual(self.codes_of({'property': 'concept', 'op': 'is-a', 'value': 'code2a'},
+                                       concept=['multi', 'code1']), ['multi'])
+
+    def test_what_references_cannot_express_is_refused(self):
+        allowed = {'property': 'concept', 'op': 'is-a', 'value': 'code2'}
+        for prop, op, value in (('concept', 'is-not-a', 'code2'), ('concept', 'regex', 'code2.*'),
+                                ('concept', 'generalizes', 'code2a'), ('concept', 'descendent-leaf', 'code2'),
+                                ('code', 'not-in', 'code1'), ('units', 'exists', 'true'), ('units', 'regex', 'm.'),
+                                ('nope', '=', 'x'), ('status', '=', 'retired')):
+            with self.subTest(f'{prop} {op}'):
+                with self.assertRaises(IncludeNotSupported) as raised:
+                    self.selected({'system': SIMPLE, 'filter': [allowed, {'property': prop, 'op': op, 'value': value}]})
+                self.assertEqual(raised.exception.index, 1)
+
+    def test_each_code_once(self):
+        duplicate = ConceptFactory(parent=self.simple, mnemonic='code2a', version='v1.dup3', is_latest_version=False,
+                                   versioned_object=self.v1_rows['code2a'].versioned_object, sources=[self.v1])
+        duplicate.sources.remove(self.simple)
+        self.assertEqual(self.codes_of(), sorted(self.v1_rows))
+
+    def test_in_a_carried_value_set(self):
+        """valuesets.ValueSetCompose over a stored include: membership and walking from OCL's references."""
+        from core.fhir.engine.valuesets import ValueSetCompose  # pylint: disable=import-outside-toplevel
+        value_set = {'resourceType': 'ValueSet', 'url': VS, 'version': '1', 'status': 'active', 'compose': {
+            'include': [{'system': SIMPLE, 'version': 'v1', 'filter': [
+                {'property': 'concept', 'op': 'is-a', 'value': 'code2a'}]}],
+            'exclude': [{'system': SIMPLE, 'version': 'v1', 'concept': [{'code': 'multi'}]}]}}
+        parameters = FhirParameters([('tx-resource', value_set)])
+        context = TxContext(RequestResources.from_parameters(parameters, 100, 10000), TxParameters(parameters),
+                            StoredContent(FhirResolver({}, None)), 600000, 1000, 10000)
+        compose = ValueSetCompose(context, context.resources.find('ValueSet', VS))
+        self.assertEqual(sorted(member.code for member in compose.walk()), ['code2a', 'code2aI'])
+        self.assertTrue(compose.matches(SIMPLE, 'code2aI').result)
+        self.assertFalse(compose.matches(SIMPLE, 'multi').result)
+        self.assertFalse(compose.matches(SIMPLE, 'code1').result)
+        member, = compose.matches(SIMPLE, 'code2a').members
+        self.assertEqual((member.version, member.provider.display(member.concept)), ('v1', 'Display code2a'))
+        value_set['compose']['include'][0]['filter'] = [{'property': 'concept', 'op': 'regex', 'value': 'code.*'}]
+        parameters = FhirParameters([('tx-resource', value_set)])
+        context = TxContext(RequestResources.from_parameters(parameters, 100, 10000), TxParameters(parameters),
+                            StoredContent(FhirResolver({}, None)), 600000, 1000, 10000)
+        with self.assertRaises(Issue) as raised:
+            ValueSetCompose(context, context.resources.find('ValueSet', VS))
+        self.assertEqual((raised.exception.code, raised.exception.tx_issue_type, raised.exception.expression),
+                         ('not-supported', 'not-supported', ['ValueSet.compose.include[0].filter[0]']))
 
 
 @override_settings(FHIR_TX_TIME_LIMIT_MS=600000)  # no test depends on how loaded the machine is

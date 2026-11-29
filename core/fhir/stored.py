@@ -1,59 +1,50 @@
 """
-A code system version OCL stores, as the request-scoped engine reads one (core.fhir.engine.api.CodeSystemProvider), so
-an engine operation can use stored content: a tx-resource ValueSet that includes CIEL, or a CodeableConcept of several
-codings validated against a stored code system; and a value set OCL stores, as a carried value set imports it
-(StoredValueSet). install() puts them in the engine (StoredContent.code_system_provider, code_system_versions and
-value_set_provider).
+OCL's stored content as the request-scoped engine reads it, through OCL's own capabilities (the OCL API and FHIR share
+one implementation of each): a code system version OCL stores, which a carried value set includes or a CodeableConcept
+of several codings is validated against; and a value set OCL stores, which a carried one imports or a CodeableConcept
+is validated against. install() puts them in the engine (StoredContent's hooks).
 
-It answers what the stored operations (core.fhir.ops) answer for the same content:
-- The code system: its canonical (else its repository's, else the url it was named by), version, name, title, status
-  (as a read gives it), language, content (supplement, or the content mode it was saved with, else complete),
-  versionNeeded, and its property declarations (core.fhir.properties).
-- A code is found as $subsumes finds it (locate_concept: the version's own concept, retired ones included, as FHIR
-  spells the code or percent-encoded; in a source that says it isn't case-sensitive, in upper or lower case too, each
-  an index lookup). One that doesn't say is matched exactly, as OCL's own operations match it.
-- A concept: its display and definition as a CodeSystem read gives them, its names as designations (a retired name is
-  withdrawn), inactive and the status retired when it's retired, its property values as a read lists them.
-- The hierarchy is the one a version's children and parents show (core.fhir.hierarchy, as $lookup and $subsumes read
-  it): parents and children, roots, and subsumption by the walk up.
-- Filters, for membership: on the concept or code (=, in, not-in, regex, is-a, descendent-of, is-not-a, child-of),
-  on inactive and status, and on the properties the code system declares (=, in, not-in, exists, regex), but those
-  that are its hierarchy. Anything else is FilterNotSupported, which the engine answers as a filter it doesn't
-  understand; a regex on the code RE2 can't run is a FilterError, as for a code system the request carries.
-- Walks (roots, children, every concept, a filter's members) read lazily, in chunks, in the order a CodeSystem read
-  lists concepts (by id): the engine bounds
-  what it reads (FHIR_TX_EXPANSION_LIMIT, its deadline), so the provider never refuses a large code system itself.
-  A $subsumes-style test whose walk up is cut at FHIR_SUBSUMES_HIERARCHY_LIMIT is too costly rather than a guess.
+- What an include of a stored code system selects (include_concepts): the collection references the FHIR ValueSet
+  write path makes of it (core.value_sets.serializers), evaluated as OCL evaluates them (CollectionReference
+  .get_concepts), unsaved, pinned to the source version FHIR's resolution picked: the whole version; listed codes,
+  and concept or code = and in; is-a, descendent-of and child-of as cascade references (OCL's hierarchy walk); a
+  property = or in on a field a reference's filter matches (OCL's search). Codes and filters all apply. Anything else
+  is IncludeNotSupported, which the engine refuses as not supported; nothing is evaluated by engine rules.
+- A concept (StoredCodeSystemProvider), as the stored operations (core.fhir.ops) read it: found as $subsumes finds it
+  (locate_concept); its display and definition as a CodeSystem read gives them, its names as designations (a retired
+  name is withdrawn), inactive and the status retired when it's retired, its property values as a read lists them;
+  the code system's canonical, version, name, title, status, language, content and property declarations. It has no
+  hierarchy or filters of its own.
+- A stored value set (StoredValueSet): its default stored expansion, one code at a time or walked.
+- Walks read lazily, in chunks, in the order a CodeSystem read lists concepts (by id), each code once, within the
+  request's time; the engine bounds how much it reads (FHIR_TX_EXPANSION_LIMIT, its deadline).
 """
 import time
-from collections import deque
-import itertools
 
 from django.conf import settings
-from django.db.models import Exists, Min, OuterRef
+from django.db.models import Exists, OuterRef
 
+from core.collections.constants import SOURCE_TO_CONCEPTS
+from core.common.constants import ALL
 from core.common.fhir_helpers import bcp47
-from core.concepts.models import Concept, HierarchicalConcepts
+from core.common.utils import drop_version
+from core.concepts.models import Concept
 from core.fhir import hierarchy
-from core.fhir.constants import SUBSUMPTION_TOO_COSTLY
 from core.fhir.engine import api, messages
-from core.fhir.engine.api import FilterError
-from core.fhir.engine.codesystem import RegexError, compile_regex
 from core.fhir.engine.context import StoredContent
 from core.fhir.engine.designations import DesignationUse
-from core.fhir.engine.outcome import Issue
 from core.fhir.engine.resources import is_absolute_url
-from core.fhir.ops.concepts import code_q, display_of, fhir_code, locate_concept, stored_codes, system_of
+from core.fhir.ops.concepts import code_q, display_of, fhir_code, locate_concept, system_of
 from core.fhir.parameters import Coding, FhirParameters
-from core.fhir.properties import (
-    RELATIONS, declarations, definition_of, property_values, recorded_value, standard_meaning)
+from core.fhir.properties import declarations, definition_of, property_values, recorded_value, standard_meaning
 from core.fhir.search import STATED_CONTENT
 from core.sources.models import Source
 
 CHUNK = 500  # the concepts one query of a walk reads
-CONCEPT_OPS = ('=', 'in', 'not-in', 'regex', 'is-a', 'descendent-of', 'is-not-a', 'child-of')
-PROPERTY_OPS = ('=', 'in', 'not-in', 'exists', 'regex')
-KNOWN_PROPERTIES = ('inactive', 'status')
+# a FHIR hierarchy filter as a cascade reference: (cascade levels, whether the code itself is selected)
+HIERARCHY = {'is-a': (ALL, True), 'descendent-of': (ALL, False), 'child-of': (1, False)}
+# the OCL fields behind the properties OCL itself declares (core.fhir.properties), for a reference's filter
+OCL_FIELDS = {'conceptclass': 'concept_class', 'datatype': 'datatype', 'inactive': 'retired'}
 
 
 def with_names(queryset):
@@ -77,95 +68,91 @@ def chunked(queryset, descending=False):
         last = rows[-1].id
 
 
-class Concepts:
-    """
-    Concepts a provider hands the engine (roots, children, parents): a sequence read lazily, as the engine reads one
-    (iterated, reversed, counted, indexed), each read by queries of at most CHUNK rows, never all at once, each code
-    once (a release can hold two rows of one).
-    """
+class IncludeNotSupported(api.FilterNotSupported):
+    """A filter of an include that OCL's collection references can't express: `index` is its place in the include."""
+
+    def __init__(self, index, prop, op, value):
+        super().__init__(prop, op, value)
+        self.index = index
+
+
+class ReferenceConceptSet(api.ConceptSet):
+    """The concepts an include of a stored code system selects, as OCL's collection references evaluate it."""
 
     def __init__(self, provider, queryset):
-        self.provider = provider
-        # one row per code, the lowest id, as locate() finds it: the same whichever way the sequence is read (one
-        # grouped subquery, not one per row)
-        self.queryset = queryset.filter(id__in=queryset.order_by().values('versioned_object_id').annotate(
-            first=Min('id')).values('first'))
-        self._count = None
+        self.provider, self.queryset = provider, queryset
+
+    def __contains__(self, concept):
+        return self.provider.holds(concept) and \
+            self.queryset.filter(versioned_object_id=concept.versioned_object_id).exists()
 
     def __iter__(self):
         return self.provider.once(chunked(self.queryset))
 
-    def __reversed__(self):
-        return self.provider.once(chunked(self.queryset, True))
 
-    def __len__(self):
-        if self._count is None:
-            self._count = self.queryset.count()
-        return self._count
-
-    def __bool__(self):
-        return self.queryset.exists()
-
-    def __getitem__(self, index):
-        if isinstance(index, slice):
-            return list(self)[index]
-        if index < 0:
-            index += len(self)
-            if index < 0:
-                raise IndexError(index)
-        found = list(with_names(self.queryset).order_by('id')[index:index + 1])
-        if not found:
-            raise IndexError(index)
-        return self.provider.own(found[0])
+def reference_field(provider, prop, op, value):
+    """The OCL field a property filter matches in a reference, or None when a reference can't apply it: one of the
+    properties OCL declares itself, else one the source declares (an extra)."""
+    from core.collections.models import CollectionReference  # pylint: disable=import-outside-toplevel
+    declared = {item.get('code') for item in provider.property_definitions()}
+    field = OCL_FIELDS.get(prop) or (f'extras.{prop}' if prop in declared - {'status', 'parent', 'child'} else None)
+    if not field or op not in CollectionReference.ALLOWED_FILTER_OPS:
+        return None
+    entry = {'property': field, 'op': op, 'value': value}
+    return field if CollectionReference(reference_type='concepts', filter=[entry]).get_filter_clause_property(entry) \
+        else None
 
 
-def text(value):
-    """A property value as a filter compares it: a Coding by its code, a boolean as true or false, else as text."""
-    if isinstance(value, dict):
-        return value.get('code') or ''
-    if isinstance(value, bool):
-        return 'true' if value else 'false'
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
-    return str(value)
+def include_concepts(version, include, provider, resolver):  # pylint: disable=too-many-locals
+    """
+    The concepts an include (or exclude) of a stored code system selects, as the FHIR ValueSet write path turns a
+    compose into collection references (core.value_sets.serializers) and OCL evaluates them
+    (CollectionReference.get_concepts), unsaved, pinned to the source version FHIR's resolution picked: the whole
+    version; its listed codes, and concept or code = and in; is-a, descendent-of and child-of by cascade, OCL's own
+    hierarchy walk; a property = or in on a field OCL's reference filters match. Codes and filters all apply. Anything
+    else is an IncludeNotSupported, which the engine refuses.
+    """
+    from core.collections.models import CollectionReference  # pylint: disable=import-outside-toplevel
+    user = getattr(resolver, 'user', None)
+    system, pinned = drop_version(version.uri), version.version
 
+    def evaluated(**more):
+        return CollectionReference(
+            system=system, version=pinned, reference_type='concepts', created_by=user, **more).get_concepts()[0]
 
-def regex_of(value):
-    """A filter's regex, compiled by RE2; one it can't run is a FilterError."""
-    try:
-        return compile_regex(value)
-    except RegexError as error:
-        raise FilterError(f"The regex '{value}' could not be executed: {error}") from error
+    def codes_of(codes):
+        found = set()
+        for code in codes:
+            found.update(evaluated(code=code).values_list('versioned_object_id', flat=True))
+        return found
 
-
-def value_test(op, value, values_of):
-    """A property filter's test over the values (text) values_of(concept) gives, as the engine's in-memory code
-    systems test theirs: exists true/false, a regex on the whole value (one RE2 can't run is a FilterError), =, in and
-    not-in (a concept with none is in not-in)."""
-    if op == 'exists':
-        wanted = {'true': True, 'false': False}.get(value)
-        return lambda concept: wanted is not None and bool(values_of(concept)) == wanted
-    if op == 'regex':
-        regex = regex_of(value)
-        return lambda concept: any(regex.fullmatch(item) for item in values_of(concept))
-    listed = {value} if op == '=' else {item.strip() for item in value.split(',')}
-    if op == 'not-in':
-        return lambda concept: not listed.intersection(values_of(concept))
-    return lambda concept: bool(listed.intersection(values_of(concept)))
-
-
-class Selection(api.ConceptSet):
-    """The concepts of a stored code system a test picks: tested one at a time, or walked over `candidates`."""
-
-    def __init__(self, provider, test, candidates=None):
-        self.provider, self.test, self.candidates = provider, test, candidates
-
-    def __contains__(self, concept):
-        return self.provider.holds(concept) and bool(self.test(concept))
-
-    def __iter__(self):
-        candidates = self.candidates() if self.candidates else self.provider.iterate_all()
-        return (concept for concept in self.provider.once(candidates) if self.test(concept))
+    selections = []
+    listed = [item.get('code') for item in include.get('concept') or [] if item.get('code')]
+    if listed:
+        selections.append(codes_of(listed))
+    for index, item in enumerate(include.get('filter') or []):
+        prop, op, value = item.get('property'), item.get('op'), item.get('value')
+        if prop in ('concept', 'code') and op in ('=', 'in'):
+            selections.append(codes_of([value] if op == '=' else [code.strip() for code in value.split(',')
+                                                                    if code.strip()]))
+        elif prop == 'concept' and op in HIERARCHY:
+            levels, itself = HIERARCHY[op]
+            cascade = {'method': SOURCE_TO_CONCEPTS, 'cascade_hierarchy': True, 'cascade_mappings': False,
+                       'cascade_levels': levels, 'include_retired': True}
+            found = evaluated(code=value, cascade=cascade).values('versioned_object_id')
+            root = codes_of([value]) if not itself else set()
+            selections.append(found.exclude(versioned_object_id__in=root) if root else found)
+        elif op in ('=', 'in') and (field := reference_field(provider, prop, op, value)):
+            selections.append(evaluated(filter=[{'property': field, 'op': op, 'value': value}]).values(
+                'versioned_object_id'))
+        else:
+            raise IncludeNotSupported(index, prop, op, value)
+    if not selections:
+        selections.append(evaluated().values('versioned_object_id'))
+    queryset = provider.members()
+    for selection in selections:
+        queryset = queryset.filter(versioned_object_id__in=selection)
+    return ReferenceConceptSet(provider, queryset)
 
 
 class StoredCodeSystemProvider(api.CodeSystemProvider):  # pylint: disable=too-many-public-methods
@@ -173,7 +160,6 @@ class StoredCodeSystemProvider(api.CodeSystemProvider):  # pylint: disable=too-m
 
     def __init__(self, version, resolver=None, url=None):
         self.repository_version, self.resolver, self.url = version, resolver, url
-        self._has_parents = None
         self.deadline = time.monotonic() + settings.FHIR_TX_TIME_LIMIT_MS / 1000
 
     def timed(self, concepts):
@@ -231,12 +217,6 @@ class StoredCodeSystemProvider(api.CodeSystemProvider):  # pylint: disable=too-m
 
     def version_needed(self):
         return bool(self.repository_version.version_needed)
-
-    def has_parents(self):
-        """Whether any of its concepts links to a parent (by whichever row of it, as hierarchy.related reads them)."""
-        if self._has_parents is None:
-            self._has_parents = HierarchicalConcepts.objects.filter(child__sources=self.repository_version).exists()
-        return self._has_parents
 
     def total_count(self):
         """How many codes it holds: its rows' distinct concepts, deleted ones not."""
@@ -317,103 +297,21 @@ class StoredCodeSystemProvider(api.CodeSystemProvider):  # pylint: disable=too-m
     def properties(self, concept):
         return property_values(concept, self.repository_version)
 
-    # --- the hierarchy ---
-    def related(self, concept, relation):
-        return Concepts(self, hierarchy.related_queryset(concept, self.repository_version, relation))
-
+    # --- no hierarchy or filters of its own: what an include selects is OCL's references' (include_concepts) ---
     def roots(self):
-        """
-        The concepts with no parent in the version, by the hierarchy's own rows and links: none of the concept's rows
-        links to a concept the version holds.
-        """
-        version = self.repository_version
-        parented = HierarchicalConcepts.objects.filter(
-            child__in=hierarchy.rows(version), child__versioned_object_id=OuterRef('versioned_object_id'),
-            parent__versioned_object_id__in=hierarchy.held(version).values('versioned_object_id'))
-        return Concepts(self, self.members().filter(~Exists(parented)))
+        return []
 
     def children(self, concept):
-        return self.related(concept, RELATIONS['child'])
-
-    def parents(self, concept):
-        return self.related(concept, RELATIONS['parent'])
+        return []
 
     def subsumes(self, ancestor, concept):
-        if ancestor.versioned_object_id == concept.versioned_object_id:
-            return True
-        found, cut = hierarchy.ancestors(concept, self.repository_version)
-        if ancestor.versioned_object_id in found:
-            return True
-        if cut:
-            raise Issue('error', 'too-costly', 'too-costly', SUBSUMPTION_TOO_COSTLY)
-        return False
+        return ancestor.versioned_object_id == concept.versioned_object_id
 
     def iterate_all(self):
-        return iter(Concepts(self, self.members()))
+        return self.once(chunked(self.members()))
 
-    def descendants(self, root):
-        """The concepts below one, however far, each once (a breadth-first walk of children())."""
-        seen, pending = {root.versioned_object_id}, deque([root])
-        while pending:
-            for child in self.children(pending.popleft()):
-                if child.versioned_object_id not in seen:
-                    seen.add(child.versioned_object_id)
-                    pending.append(child)
-                    yield child
-
-    # --- filters ---
     def filter(self, prop, op, value):
-        if not value or not isinstance(value, str):
-            raise api.FilterNotSupported(prop, op, value)
-        declared = {item.get('code'): item for item in declarations(self.repository_version)}
-        meaning = standard_meaning(declared.get(prop, {'code': prop}))
-        if meaning in KNOWN_PROPERTIES and op in PROPERTY_OPS:  # under its own code or one the version declares
-            return Selection(self, value_test(op, value, lambda concept: [
-                text(recorded_value(concept, meaning, self.status_code() if meaning == 'status' else None))]))
-        if prop in declared and op in PROPERTY_OPS and meaning not in RELATIONS:
-            return Selection(self, value_test(op, value, lambda concept: [
-                text(item[next(key for key in item if key.startswith('value'))])
-                for item in property_values(concept, self.repository_version, {prop})]))
-        if prop in ('concept', 'code') and op in CONCEPT_OPS:
-            return self.concept_filter(op, value)
         raise api.FilterNotSupported(prop, op, value)
-
-    def listed(self, codes):
-        """The versioned object ids of the codes, found as locate() finds them, in one query however many."""
-        variants = codes if self.is_case_sensitive() else [
-            variant for code in codes for variant in (code, code.upper(), code.lower())]
-        forms = {form for variant in variants for form in stored_codes(variant)}
-        if not self.is_case_sensitive():  # a stored code's escapes may be in either case (%2B, %2b)
-            forms |= {form.lower() for form in forms} | {form.upper() for form in forms}
-        return set(self.members().filter(mnemonic__in=forms).values_list('versioned_object_id', flat=True))
-
-    def concept_filter(self, op, value):  # pylint: disable=too-many-return-statements
-        """A filter on the concept itself: its code (=, in, not-in, regex), or its place in the hierarchy."""
-        if op == 'regex':
-            regex = regex_of(value)
-            return Selection(self, lambda concept: regex.fullmatch(fhir_code(concept.mnemonic)))
-        if op in ('=', 'in', 'not-in'):
-            codes = [value] if op == '=' else [code.strip() for code in value.split(',') if code.strip()]
-            listed = self.listed(codes)
-            if op == 'not-in':
-                return Selection(self, lambda concept: concept.versioned_object_id not in listed)
-            return Selection(self, lambda concept: concept.versioned_object_id in listed, lambda: iter(
-                Concepts(self, self.members().filter(versioned_object_id__in=listed))))
-        root = self.locate(value)
-        if root is None:  # a code it doesn't have: only is-not-a selects anything, and it selects everything
-            return Selection(self, (lambda _concept: True) if op == 'is-not-a' else (lambda _concept: False),
-                             None if op == 'is-not-a' else lambda: iter(()))
-        if op == 'child-of':
-            return Selection(self, lambda concept: concept.versioned_object_id != root.versioned_object_id and any(
-                parent.versioned_object_id == root.versioned_object_id for parent in self.parents(concept)),
-                lambda: self.children(root))
-        if op == 'is-not-a':
-            return Selection(self, lambda concept: not self.subsumes(root, concept))
-        if op == 'is-a':
-            return Selection(self, lambda concept: self.subsumes(root, concept),
-                             lambda: itertools.chain([root], self.descendants(root)))
-        return Selection(self, lambda concept: concept.versioned_object_id != root.versioned_object_id and
-                         self.subsumes(root, concept), lambda: self.descendants(root))
 
 
 def code_system_versions(stored, url):
@@ -551,6 +449,7 @@ def install():
     StoredContent.code_system_provider = stored_code_system_provider
     StoredContent.code_system_versions = code_system_versions
     StoredContent.value_set_provider = StoredValueSet
+    StoredContent.include_concept_set = include_concepts
 
 
 install()

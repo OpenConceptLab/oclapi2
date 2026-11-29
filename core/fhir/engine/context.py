@@ -64,11 +64,15 @@ class StoredContent:
     - code_system_provider(repository_version, resolver, url): its CodeSystemProvider, or None to leave it to the
       stored path;
     - code_system_versions(stored, url): the versions of a stored code system, newest first (read as a method);
-    - value_set_provider(stored_repository, context): an api.ValueSetProvider for a stored value set.
+    - value_set_provider(stored_repository, context): an api.ValueSetProvider for a stored value set;
+    - include_concept_set(repository_version, include, provider, resolver): the api.ConceptSet an include (or
+      exclude) of a stored code system selects, as OCL's own collection references evaluate it; an
+      api.FilterNotSupported (with the filter's `index`) for one they can't express.
     """
     code_system_provider = None
     code_system_versions = None
     value_set_provider = None
+    include_concept_set = None
 
     def __init__(self, resolver):
         self.resolver = resolver
@@ -87,6 +91,11 @@ class StoredContent:
     def provider_for(self, row, url):
         hook = type(self).code_system_provider
         return hook(row, self.resolver, url) if hook else None
+
+    def include_concepts(self, row, include, provider):
+        """What an include of a stored code system selects (include_concept_set), or None with no hook."""
+        hook = type(self).include_concept_set
+        return hook(row, include, provider, self.resolver) if hook else None
 
     def code_system(self, url, version=None):
         """The provider of a stored code system version, or None."""
@@ -107,7 +116,7 @@ class CodeSystemResolution:  # pylint: disable=too-many-instance-attributes
         self.spec, self.version, self.how = found.get('spec'), found.get('version'), found.get('how')
         self.provider, self.stored, self.reason = found.get('provider'), found.get('stored'), found.get('reason')
         self.known_versions, self.check = list(found.get('known_versions') or []), found.get('check')
-        self.resource = found.get('resource')
+        self.resource, self.row = found.get('resource'), found.get('row')  # the carried resource, or stored row
 
     @property
     def found(self):
@@ -266,7 +275,8 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
         if key not in self.providers:
             self.providers[key] = self.stored.provider_for(row, url)
         result = CodeSystemResolution(url, stated, spec=spec, how=how, version=version, known_versions=known,
-                                      provider=self.providers[key], check=self.disagreement(url, version, rules))
+                                      provider=self.providers[key], row=row,
+                                      check=self.disagreement(url, version, rules))
         if result.provider is None:
             result.stored = StoredRepository(row, url, version)
         self.note_rules(url, how)

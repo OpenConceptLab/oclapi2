@@ -66,10 +66,15 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
         self.imports = [compose.import_of(reference) for reference in data.get('valueSet') or []]
 
     def bind(self):
-        """Read the filters and enumerated codes against the code system version resolved."""
+        """Read the filters and enumerated codes against the code system version resolved: a stored one's by OCL's
+        own collection references (StoredContent.include_concepts), a carried one's by the engine."""
         provider = self.provider
-        self.concept_sets = [self.concept_set(index, item) for index, item in enumerate(self.filters)] \
-            if provider and not self.concepts else []
+        self.stored_set = self.stored_concepts() if provider and self.resolution.row is not None else None
+        if self.stored_set is not None:
+            self.concept_sets = [self.stored_set]
+        else:
+            self.concept_sets = [self.concept_set(index, item) for index, item in enumerate(self.filters)] \
+                if provider and not self.concepts else []
         fold = provider is not None and not provider.is_case_sensitive()
         self.enumerated = {(item['code'].casefold() if fold else item['code']): item for item in self.concepts}
 
@@ -120,6 +125,17 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
                 raise refused('UNABLE_TO_HANDLE_SYSTEM_FILTER_WITH_NO_VALUE', f'{self.path}.filter[{index}]',
                               system=self.system, property=item.get('property'), op=item.get('op'))
 
+    def stored_concepts(self):
+        """What OCL's references select for this include of a stored code system; a filter they can't express is
+        refused, never evaluated by the engine's rules."""
+        try:
+            return self.compose.context.stored.include_concepts(self.resolution.row, self.data, self.provider)
+        except api.FilterNotSupported as error:
+            index = getattr(error, 'index', 0)
+            raise messages.issue('error', 'not-supported', 'not-supported', 'filter_not_supported',
+                                 expression=f'{self.path}.filter[{index}]', system=self.system, property=error.prop,
+                                 op=error.op, value=error.value) from error
+
     def concept_set(self, index, item):
         values = {'system': self.system, 'property': item.get('property'), 'op': item.get('op'),
                   'value': item.get('value')}
@@ -143,6 +159,8 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
         """Whether the code system part (enumerated concepts, else every filter) selects a concept: (bool, entry)."""
         if self.compose.inactive_left_out and self.provider.is_inactive(concept):
             return False, None
+        if self.stored_set is not None:
+            return concept in self.stored_set, self.entry_for(concept) if self.concepts else None
         if self.concepts:
             entry = self.entry_for(concept)
             return entry is not None, entry
@@ -200,7 +218,7 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
         if self.concepts:
             for entry in self.concepts:
                 concept = provider.locate(entry.get('code'))
-                if concept is not None:
+                if concept is not None and (self.stored_set is None or concept in self.stored_set):
                     yield concept, entry
         elif self.concept_sets:
             first, *others = self.concept_sets
