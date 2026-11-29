@@ -119,6 +119,9 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     case_sensitive = models.BooleanField(null=True, blank=True, default=None)
     compositional = models.BooleanField(null=True, blank=True, default=None)
     version_needed = models.BooleanField(null=True, blank=True, default=None)
+    # the version algorithm that ranks its versions (core.common.versions: semver, integer, date, alpha, natural);
+    # empty: by when they were created. Read only by an expansion evaluation under FHIR's rules
+    version_algorithm = models.TextField(null=True, blank=True)
     hierarchy_root = models.ForeignKey('concepts.Concept', null=True, blank=True, on_delete=models.SET_NULL)
     # what a version was seeded from, recorded once at creation; on HEAD, what an import last re-seeded it from
     seeded_from = models.JSONField(null=True, blank=True)
@@ -300,6 +303,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         self.case_sensitive = head.case_sensitive
         self.compositional = head.compositional
         self.version_needed = head.version_needed
+        self.version_algorithm = head.version_algorithm
 
     @property
     def is_seeded_from_import(self):
@@ -486,6 +490,11 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     @property
     def is_supplement(self):
         return self.content_type == CONTENT_TYPE_SUPPLEMENT
+
+    @property
+    def declared_version_algorithm(self):
+        head = self.head
+        return (head.version_algorithm if head else self.version_algorithm) or None
 
     def clean(self):
         self.hierarchy_meaning = self.hierarchy_meaning or None

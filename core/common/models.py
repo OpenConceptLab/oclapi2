@@ -36,6 +36,7 @@ from core.common.utils import reverse_resource, reverse_resource_version, parse_
     canonical_url_to_url_and_version, get_current_authorized_user, encode_string, decode_string, \
     normalize_public_access, get_export_key_pattern, EXPORT_KEY_TIMESTAMP_PATTERN
 from core.common.utils import to_owner_uri, chunks
+from core.common.versions import is_wildcard, matches, newest
 from core.common.constants import VERSION_UNCOPYABLE_EXTRAS, SERIALIZATION_RETRY_ATTEMPTS, REINDEX_CHUNK_SIZE
 from core.settings import DEFAULT_LOCALE
 from core.side_effects import refuse
@@ -768,6 +769,31 @@ class VersionedModel(BaseResourceModel):
         return versions.order_by('-created_at').first()
 
     @property
+    def declared_version_algorithm(self):
+        """How its versions are ordered, if it says (core.common.versions); None: by when they were created"""
+        return None
+
+    def get_newest_released_version(self, spec=None):
+        """
+        The version rules' latest release: the newest released version that isn't retired and that `spec` names (a
+        version or a wildcard, core.common.versions; none names any), by the declared version algorithm, else the most
+        recently created. HEAD, which has no version to match or rank, only as get_latest_released_version() has it,
+        with neither a spec nor an algorithm.
+        """
+        algorithm = self.declared_version_algorithm
+        if not spec and not algorithm:
+            return self.get_latest_released_version()
+        versions = self.released_versions.filter(retired=False).exclude(version=HEAD)
+        rows = versions.order_by('-created_at').values_list('id', 'version')
+        named = [(version_id, version) for version_id, version in rows if matches(spec, version)]
+        if not named:
+            return None
+        if algorithm:
+            chosen = newest([version for _, version in named], algorithm)
+            named = [row for row in named if row[1] == chosen]
+        return versions.filter(id=named[0][0]).first()
+
+    @property
     def is_latest_released(self):
         latest_released = self.get_latest_released_version()
         return bool(self.released and latest_released and self.id == latest_released.id)
@@ -791,7 +817,14 @@ class ReferenceResolution:
     How ConceptContainerModel.resolve_reference_expression picks a repository and the version it answers with: the
     rules $resolveReference has always used. A caller with stricter rules (FHIR's, core.fhir.resolve) passes a
     subclass; the resolver itself holds none of them.
+
+    With `version_rules` (an expansion evaluation's, core.collections.evaluation), a wildcard named names the newest
+    release it matches, and a repository that declares a version algorithm has its latest release by it
+    (VersionedModel.get_newest_released_version). It's read only for those two, so a resolution that meets neither
+    never asks. Without, a version names itself only and the latest release is the most recently created, as
+    $resolveReference answers.
     """
+    version_rules = False
 
     def repository(self, criteria):
         """The repository a canonical URL or an OCL path matches: the lowest-id one, a Source before a Collection."""
@@ -813,8 +846,13 @@ class ReferenceResolution:
     def version(self, repository, version):
         """The repository's version named, else its latest release, else itself; None when no version is so named."""
         if version:
-            return repository.versions.filter(version=decode_string(version)).first()
+            version = decode_string(version)
+            if is_wildcard(version) and self.version_rules:
+                return repository.get_newest_released_version(version)
+            return repository.versions.filter(version=version).first()
         if repository.is_head:
+            if repository.declared_version_algorithm and self.version_rules:
+                return repository.get_newest_released_version() or repository
             return repository.get_latest_released_version() or repository
         return repository
 
