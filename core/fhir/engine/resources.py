@@ -18,7 +18,7 @@ import re
 from core.fhir.engine import versions
 
 X = 'http://hl7.org/fhir/5.0/StructureDefinition/extension-'
-EXT_VERSION_ALGORITHM = X + 'ValueSet.versionAlgorithm'
+EXT_VERSION_ALGORITHM = X + 'CanonicalResource.versionAlgorithm'  # as the IG's test runner writes it in R4
 VERSION_ALGORITHM_EXTENSIONS = frozenset(
     f'{X}{owner}.versionAlgorithm{suffix}' for owner in ('CodeSystem', 'ValueSet', 'ConceptMap', 'CanonicalResource')
     for suffix in ('', '[x]'))

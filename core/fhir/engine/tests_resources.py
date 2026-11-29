@@ -137,6 +137,11 @@ class R5ShapedTest(unittest.TestCase):
         self.assertEqual(read['compose']['include'][0]['concept'][0]['designation'][0],
                          {'value': 'x', 'additionalUse': [{'system': 'http://example.org', 'code': 'u'}]})
 
+    def test_the_spelling_the_ig_s_runner_writes(self):
+        """In R4 the runner sends versionAlgorithm as extension-CanonicalResource.versionAlgorithm."""
+        self.assertEqual(EXT_VERSION_ALGORITHM,
+                         'http://hl7.org/fhir/5.0/StructureDefinition/extension-CanonicalResource.versionAlgorithm')
+
     def test_the_code_system_spelling_and_a_coding(self):
         r4 = code_system(extension=[{
             'url': 'http://hl7.org/fhir/5.0/StructureDefinition/extension-CodeSystem.versionAlgorithm',
