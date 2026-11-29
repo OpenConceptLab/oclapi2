@@ -147,7 +147,7 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
         self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|9.0.0'}), set())
         self.assertEqual(self.expansion.unresolved_repo_versions, [{
             'url': CODE_SYSTEM, 'namespace': None, 'version': None, 'type': 'reference.system',
-            'parameter': f'{CODE_SYSTEM}|9.0.0', 'via': VALUE_SET, 'via_namespace': None}])
+            'parameter': f'{CODE_SYSTEM}|9.0.0', 'via': VALUE_SET, 'via_path': [[VALUE_SET, None]]}])
 
     def test_what_came_through_an_import_is_named_only_to_a_reader_who_can_view_it(self):
         self.build(on(), **{'system-version': f'{CODE_SYSTEM}|9.0.0'})
@@ -164,12 +164,27 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
         inner = self.value_set(inner_url, [{'system': CODE_SYSTEM}], ['code2'])
         CollectionReference(collection=self.value_set_version, expression=inner_url, valueset=[inner_url]).save()
         self.value_set_version.expansion.evaluated_collection_versions.add(inner)
-        self.assertEqual(self.build(on()), {'code1'})
+        self.assertEqual(self.build(on()), {'code1', 'code2'})
         self.build(on(), **{'default-valueset-version': f'{inner_url}|9.9.9'})
         self.assertIn({
             'url': inner_url, 'namespace': None, 'type': 'reference.valueset',
-            'parameter': f'{inner_url}|9.9.9', 'via': VALUE_SET, 'via_namespace': None
+            'parameter': f'{inner_url}|9.9.9', 'via': VALUE_SET, 'via_path': [[VALUE_SET, None]]
         }, self.expansion.unresolved_repo_versions)
+
+    def test_what_came_through_two_imports_is_named_only_to_a_reader_who_can_view_both(self):
+        middle_url = 'http://example.org/ValueSet/middle'
+        middle = self.value_set(middle_url, [{'valueset': [VALUE_SET]}], ['code1'], collections=[
+            self.value_set_version])
+        CollectionReference.objects.filter(collection=self.collection).update(
+            expression=middle_url, valueset=[middle_url])
+        self.build(on(), **{'system-version': f'{CODE_SYSTEM}|9.0.0'})
+        entry = self.expansion.unresolved_repo_versions[0]
+        self.assertEqual(entry['via_path'], [[middle_url, None], [VALUE_SET, None]])
+        self.assertEqual(self.expansion.get_unresolved_repo_versions_for(None), [entry])
+        Collection.objects.filter(id=self.value_set_version.id).update(public_access=ACCESS_TYPE_NONE)
+        self.assertEqual(
+            self.expansion.get_unresolved_repo_versions_for(None), [{'type': 'reference.system', 'via': middle_url}])
+        self.assertIsNotNone(middle)
 
     def test_recorded_entries_follow_the_reference_that_imports(self):
         self.build(on(), **{'system-version': f'{CODE_SYSTEM}|9.0.0'})
@@ -291,20 +306,23 @@ class ReadAsItIsTest(ImportsTestMixin, OCLTestCase):
         # evaluated again from its locks (1.0.0): a request's own content at that URL would be another repository
         self.assertEqual(self.build(CarryingEvaluation(CODE_SYSTEM)), {'code1', 'code2'})
 
-    def test_one_whose_source_head_has_the_url_the_evaluation_has_content_for_is_evaluated_again(self):
-        self.imported()
+    def test_the_url_its_reference_names_is_asked_not_the_one_its_release_holds(self):
+        renamed = 'http://example.org/CodeSystem/renamed'
+        Source.objects.filter(id=self.source.id).update(canonical_url=renamed)
+        self.value_set(VALUE_SET, [{'system': renamed}], ['code1'], evaluated=[self.v100])
         self.import_reference()
-        Source.objects.filter(id=self.source.id).update(canonical_url='http://example.org/CodeSystem/renamed')
-        self.assertEqual(self.build(CarryingEvaluation('http://example.org/CodeSystem/renamed')), {'code1', 'code2'})
+        self.assertEqual(self.build(CarryingEvaluation(CODE_SYSTEM)), {'code1'})
+        self.assertEqual(self.build(CarryingEvaluation(renamed)), {'code1', 'code2'})
 
-    def test_what_an_import_read_counts_as_changed_when_a_parameter_names_what_it_used(self):
-        """Its default expansion now may not be what the importer read"""
+    def test_one_that_read_other_value_sets_is_always_evaluated_again(self):
+        """What they held when it read them isn't recorded"""
         inner_url = 'http://example.org/ValueSet/inner'
         inner = self.value_set(inner_url, [{'system': CODE_SYSTEM}], ['code3'], evaluated=[self.v120])
         self.value_set(VALUE_SET, [{'valueset': [inner_url]}], ['code1'], collections=[inner])
         self.import_reference()
-        self.assertEqual(self.build(on()), {'code1'})
+        self.assertEqual(self.build(on()), {'code3'})
         self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code3'})
+        self.assertEqual(self.build(off()), {'code1'})
 
     def test_one_that_could_not_resolve_what_the_evaluation_now_can_is_evaluated_again(self):
         value_set = self.imported()
@@ -349,9 +367,9 @@ class ReadAsItIsTest(ImportsTestMixin, OCLTestCase):
         newer.save()
         self.value_set(VALUE_SET, [{'valueset': [inner_url]}], ['code1'], collections=[newer])
         self.import_reference()
-        self.assertEqual(self.build(on()), {'code1'})
+        self.assertEqual(self.build(on()), {'code3'})  # from its lock
         self.assertEqual(self.build(on(), **{'default-valueset-version': f'{inner_url}|1.0.0'}), {'code2'})
-        self.assertEqual(self.build(on(), **{'default-valueset-version': f'{inner_url}|2.0.0'}), {'code1'})
+        self.assertEqual(self.build(on(), **{'default-valueset-version': f'{inner_url}|2.0.0'}), {'code3'})
 
     def test_stored_expansions_that_read_each_other_are_not_read_as_they_are(self):
         """Their members depend on which was built first"""
@@ -558,6 +576,16 @@ class AddingALoopTest(ImportsTestMixin, OCLTestCase):
         self.assertEqual(len(added), 1)
         self.assertEqual(errors, {})
 
+    def test_reaching_a_loop_with_parameters_of_its_own_ends(self):
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.import_reference('http://example.org/ValueSet/second', collection=self.first)
+        expansion = self.first.expansion
+        expansion.parameters = {'system-version': f'{CODE_SYSTEM}|1.0.0'}
+        expansion.save()
+        added, errors = self.collection.add_references([CollectionReference(
+            expression='http://example.org/ValueSet/first', valueset=['http://example.org/ValueSet/first'])])
+        self.assertEqual((len(added), errors), (1, {}))
+
     def test_a_reference_with_no_value_set_never_asks(self):
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
         reference = CollectionReference(expression=CODE_SYSTEM, system=CODE_SYSTEM)
@@ -606,6 +634,15 @@ class NamespacesTest(ImportsTestMixin, OCLTestCase):
 
         imports.root._namespaces[value_set.id] = 'a'  # pylint: disable=protected-access
         self.assertEqual(imports.parameters_for(value_set), {'force-system-version': f'{CODE_SYSTEM}|1.2.0'})
+
+    def test_an_entry_naming_no_repository_in_the_importers_namespace_does_not_reach_the_import(self):
+        other = OrganizationSourceFactory(canonical_url=CODE_SYSTEM)
+        evaluation = NamespacedEvaluation({CODE_SYSTEM: {'b': other}})
+        value_set = self.imported()
+        imports = ValueSetImports(evaluation, self.collection, {'force-system-version': f'{CODE_SYSTEM}|1.2.0'})
+        imports.__dict__['namespace'] = 'a'
+        imports.root._namespaces[value_set.id] = 'b'  # pylint: disable=protected-access
+        self.assertEqual(imports.parameters_for(value_set), {})
 
 
 class EvaluationTest(OCLTestCase):

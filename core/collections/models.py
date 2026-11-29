@@ -3315,11 +3315,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         entries = []
         recorded = None
         for entry in self.unresolved_repo_versions or []:
-            if entry.get('via'):  # met evaluating a value set again: what it is only to a reader who can view it
+            if entry.get('via'):  # met evaluating value sets again: what it is only to a reader who can view them all
                 if recorded is None:
                     recorded = self.get_recorded_collection_versions()
-                versions = self.get_valueset_entry_versions(entry['via'], entry.get('via_namespace'), recorded)
-                if not versions or not all(_version.has_view_access(user) for _version in versions):
+                route = [self.get_valueset_entry_versions(url, namespace, recorded)
+                         for url, namespace in entry.get('via_path') or [[entry['via'], None]]]
+                if not all(versions and all(_version.has_view_access(user) for _version in versions)
+                           for versions in route):
                     entry = {'type': entry.get('type'), 'via': entry['via']}
             elif entry.get('reason') and entry.get('type') == 'reference.valueset':
                 if recorded is None:
