@@ -1420,6 +1420,8 @@ class CollectionReference(models.Model):
         """_apply_filters under FHIR's rules: each entry matched in the database (core.collections.filters), but a
         text search and the index's own fields, which go through the search index as before. A hierarchy is walked
         in the version evaluated, if its creator can view it, else in the first value set it names"""
+        if not self.is_valid_filter():
+            return Concept.objects.none()  # a filter saved without its schema checked selects nothing
         walk_version = system_version if system_version and system_version.can_view_all_content(
             self.created_by) else get(self.resolve_valueset_versions, '0')
         versions = [system_version or self.resolve_system_version]  # what the version evaluated declares, alone

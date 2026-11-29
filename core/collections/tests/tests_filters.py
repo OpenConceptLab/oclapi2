@@ -3,7 +3,7 @@ from unittest.mock import patch
 from django.db.models import F
 from django.test import override_settings, tag
 
-from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE
+from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE
 from core.collections.dry_runs import ExpansionDryRun
 from core.collections.evaluation import ExpansionEvaluation, EvaluationTooCostly
 from core.collections.filters import compile_regex, FilterRegexError, value_texts, display_expression, HIERARCHY_OPS
@@ -222,6 +222,37 @@ class DatabaseFilterTest(OCLTestCase):
         reference.filter_versions = [release]
         self.assertEqual(reference.unapplied_filters, [])  # reported as applied: it applies in the release
         self.assertEqual(reference.get_concepts()[0].count(), 0)  # but HEAD, which doesn't declare it, matches none
+
+    def test_an_invalid_filter_saved_unchecked_selects_nothing(self):
+        reference = CollectionReference(
+            system=self.source.uri, version='HEAD', created_by=self.source.created_by, filter=['invalid'])
+        reference.set_evaluation(ExpansionEvaluation(fhir_rules=True))
+        self.assertEqual(reference.get_concepts()[0].count(), 0)
+
+    def test_an_expansion_finds_the_versions_holding_a_concept_version_under_its_own_rules(self):
+        """Its rules, not the toggle's, though a pinned mapping comes first, before the concept reference is given
+        them"""
+        Toggle.objects.update_or_create(
+            name=RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE, defaults={'dev': True, 'is_active': True})
+        source = OrganizationSourceFactory(case_sensitive=False)
+        old = ConceptFactory(parent=source, mnemonic='ABC').get_latest_version()
+        release = OrganizationSourceFactory(mnemonic=source.mnemonic, organization=source.organization, version='v1')
+        release.concepts.add(old)
+        old.sources.remove(source)  # only the older release holds it
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        references = [
+            CollectionReference(
+                system=source.uri, code='M1', resource_version='1', reference_type='mappings', collection=collection,
+                expression=f'{source.uri}mappings/M1/1/', created_by=source.created_by),
+            CollectionReference(
+                system=source.uri, code='abc', resource_version=old.version, collection=collection,
+                expression=f'{source.uri}concepts/abc/{old.version}/', created_by=source.created_by)]
+        for reference in references:
+            reference.save()
+        expansion.add_references(
+            references, index=False, evaluation=ExpansionEvaluation(fhir_rules=True), force_reevaluate=True)
+        self.assertEqual(list(expansion.concepts.all()), [old])
 
     def test_q_is_a_search_even_where_it_s_declared(self):
         source = OrganizationSourceFactory(properties=[{'code': 'q'}])
@@ -580,6 +611,15 @@ class FilterParityTest(OCLTestCase):
                 reference = DatabaseFilterTest.reference(filters, source, fhir_rules=fhir_rules)
                 members[fhir_rules] = sorted(reference.get_concepts()[0].values_list('mnemonic', flat=True))
             self.assertEqual(members[True], members[False], filters)
+
+    def test_a_declared_q_is_a_text_search(self):
+        source = OrganizationSourceFactory(properties=[{'code': 'q'}])
+        alpha = ConceptFactory(parent=source, mnemonic='alpha', names=[name('Alpha')], extras={'q': 'x'})
+        other = ConceptFactory(parent=source, mnemonic='other', names=[name('Other')], extras={'q': 'Alpha'})
+        ConceptDocument().update([alpha, other])
+        for fhir_rules in (False, True):
+            reference = DatabaseFilterTest.reference([('q', '=', 'Alpha')], source, fhir_rules=fhir_rules)
+            self.assertEqual(list(reference.get_concepts()[0].values_list('mnemonic', flat=True)), ['alpha'])
 
     def test_a_dry_run_rebuild_changes_only_the_extras_word_match(self):
         """A collection with references filtered as production's are, rebuilt with FHIR's rules off and on, and
