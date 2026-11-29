@@ -282,6 +282,12 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(
             self.unresolved(), [{'url': f'{CODE_SYSTEM}|9.x', 'type': 'expansion.parameters.system-version'}])
 
+    def test_two_system_version_entries_for_one_code_system_the_first_counts(self):
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(
+            self.expand(ON, **{'system-version': f'{CODE_SYSTEM}|1.0.0,{self.source.uri}|1.2.0'}), {'code1', 'code2'})
+        self.assertEqual(self.evaluated(), {'1.0.0'})
+
     def test_a_system_version_that_force_overrides_is_not_unresolved(self):
         self.reference(system=CODE_SYSTEM)
         self.assertEqual(self.expand(ON, **self.FORCE, **{'system-version': f'{CODE_SYSTEM}|9.x'}), {'code1', 'code2'})

@@ -62,7 +62,8 @@ class VersionRules:
     def of(cls, expansion, evaluation, system_version_differs=False):
         """
         The rules an expansion's parameters give under the evaluation, or None: when it gives none the rules apply
-        differently (system-version only when `system_version_differs`: an entry doesn't resolve), or the evaluation
+        differently (system-version only when `system_version_differs`: an entry doesn't resolve, or two name one
+        repository, where the rules take the first), or the evaluation
         doesn't follow FHIR's rules, which is asked only when it gives one.
         """
         from core.collections.models import ExpansionParameters

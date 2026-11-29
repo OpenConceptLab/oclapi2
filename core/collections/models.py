@@ -2342,9 +2342,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 else:
                     unresolved_system_versions.append({'url': _system, 'type': self.SYSTEM_VERSION_UNRESOLVED_TYPE})
         # the version parameters as FHIR's rules apply them: None without those rules, or without a parameter they
-        # apply differently (system-version only when an entry doesn't resolve)
-        version_rules = VersionRules.of(self, build_evaluation, bool(unresolved_system_versions)) \
-            if should_reevaluate else None
+        # apply differently (system-version only when an entry doesn't resolve, or two name one repository)
+        system_version_differs = bool(unresolved_system_versions) or len(
+            {drop_version(version.uri) for version in include_system_versions}) < len(include_system_versions)
+        version_rules = VersionRules.of(self, build_evaluation, system_version_differs) if should_reevaluate else None
         value_set_versions = version_rules.value_set_versions if version_rules else None
         if not version_rules:  # under the rules, one counts only where it decides a reference's version
             unresolved_repo_versions += unresolved_system_versions
