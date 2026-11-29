@@ -12,7 +12,7 @@ from core.collections.constants import (
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.health import ExpansionHealth
 from core.collections.imports import ValueSetImports
-from core.collections.models import Collection, CollectionReference, Expansion
+from core.collections.models import Collection, CollectionReference, ConceptMembership, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.collections.tests.tests_version_rules import VersionRulesTestMixin, CODE_SYSTEM, set_toggle
 from core.common.constants import ACCESS_TYPE_NONE
@@ -266,16 +266,22 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
         self.assertEqual(set(stored.concepts.values_list('mnemonic', flat=True)), {'code1'})
         self.assertEqual(stored.parameters, {})
 
-    def test_an_intersection_with_a_system_reads_the_import_alike(self):
+    def test_an_intersection_with_a_system_asks_the_import_by_version(self):
+        """Versions kept apart: the import holds a candidate when its include, evaluated in that version, selects it"""
         CollectionReference.objects.filter(collection=self.collection).update(system=CODE_SYSTEM)
-        self.assertEqual(self.build(on()), {'code1'})
+        self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.0.0'}), {'code1', 'code2'})
         self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2', 'code3'})
 
-    def test_an_exclusion_of_the_import_reads_it_alike(self):
+    def test_an_exclusion_reads_an_import_evaluated_again_by_its_memberships(self):
+        """The import names 1.0.0; force-system-version fixes it at 1.2.0, where it then holds all three"""
+        CollectionReference.objects.filter(collection=self.value_set_version).update(version='1.0.0')
+        expansion = self.value_set_version.expansion
+        expansion.evaluated_source_versions.clear()
+        expansion.explicit_source_versions.add(self.v100)
         CollectionReference(collection=self.collection, expression=CODE_SYSTEM, system=CODE_SYSTEM).save()
         CollectionReference.objects.filter(collection=self.collection, valueset__isnull=False).update(include=False)
-        self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.0.0'}), {'code2'})
-        self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), set())
+        self.assertEqual(self.build(on()), {'code2', 'code3'})  # stored: code1, from 1.0.0 only
+        self.assertEqual(self.build(on(), **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'}), set())
 
     def test_at_request_time_the_import_lasts_as_long_as_the_evaluation(self):
         evaluation = on()
@@ -297,7 +303,9 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
         parameters = {'system-version': f'{CODE_SYSTEM}|1.2.0'}
         with evaluation.at_request_time(30):
             built = Expansion.build_at_request_time(self.value_set_version, evaluation, parameters)
-            built.concepts.set([self.concepts['code2'].get_latest_version()])  # what it holds tells it was read
+            # what it holds tells it was read: its members, and its memberships by version
+            built.concepts.set([self.concepts['code2'].get_latest_version()])
+            ConceptMembership.objects.filter(expansion_id=built.id).exclude(concept__mnemonic='code2').delete()
             Collection.objects.filter(id=self.value_set_version.id).update(expansion_uri=built.uri)
             expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
             self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'code2'})

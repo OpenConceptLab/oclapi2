@@ -66,25 +66,66 @@ def klass_of(name):
 
 class EvaluatedImport:
     """
-    An imported version's members as an expansion evaluated in a rolled-back transaction found them, read before the
-    rollback: what a value set reference reads in place of that expansion
+    An imported version's expansion as an evaluation in a rolled-back transaction built it, read before the rollback:
+    what a value set reference reads in place of that expansion, and what reading it by version needs
+    (core.collections.member_versions.ImportedValueSet): its parameters, how it was built, the versions it recorded,
+    its members and their memberships
     """
     id = None
 
     def __init__(self, expansion):
-        self.concept_ids = list(expansion.concepts.values_list('id', flat=True))
-        self.mapping_ids = list(expansion.mappings.values_list('id', flat=True))
+        from core.collections.models import ConceptMembership, Expansion
+        self.collection_version = expansion.collection_version
+        self.parameters = dict(expansion.parameters or {})
+        self.built_with = expansion.built_with
+        self.versions_apart = Expansion.objects.filter(id=expansion.id).values_list(
+            'versions_apart', flat=True).first()
         self.unresolved_repo_versions = list(expansion.unresolved_repo_versions or [])
+        self.ids = {
+            relation: list(getattr(expansion, relation).values_list('id', flat=True)) for relation in (
+                'concepts', 'mappings', 'explicit_source_versions', 'evaluated_source_versions',
+                'explicit_collection_versions', 'evaluated_collection_versions')}
+        self.memberships = list(ConceptMembership.objects.filter(expansion_id=expansion.id).values(
+            'concept_id', 'source_version_id'))
+
+    @staticmethod
+    def get_system_version_namespace(owner_url):
+        from core.collections.models import Expansion
+        return Expansion.get_system_version_namespace(owner_url)
+
+    def apply_parameters(self, queryset, is_concept_queryset):
+        from core.collections.models import ExpansionParameters
+        return ExpansionParameters(self.parameters, is_concept_queryset).apply(queryset)
 
     @property
     def concepts(self):
         from core.concepts.models import Concept
-        return Concept.objects.filter(id__in=self.concept_ids)
+        return Concept.objects.filter(id__in=self.ids['concepts'])
 
     @property
     def mappings(self):
         from core.mappings.models import Mapping
-        return Mapping.objects.filter(id__in=self.mapping_ids)
+        return Mapping.objects.filter(id__in=self.ids['mappings'])
+
+    @property
+    def explicit_source_versions(self):
+        from core.sources.models import Source
+        return Source.objects.filter(id__in=self.ids['explicit_source_versions'])
+
+    @property
+    def evaluated_source_versions(self):
+        from core.sources.models import Source
+        return Source.objects.filter(id__in=self.ids['evaluated_source_versions'])
+
+    @property
+    def explicit_collection_versions(self):
+        from core.collections.models import Collection
+        return Collection.objects.filter(id__in=self.ids['explicit_collection_versions'])
+
+    @property
+    def evaluated_collection_versions(self):
+        from core.collections.models import Collection
+        return Collection.objects.filter(id__in=self.ids['evaluated_collection_versions'])
 
 
 class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-public-methods
