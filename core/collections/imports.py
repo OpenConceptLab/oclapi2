@@ -246,27 +246,36 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
 
     def leads_to(self, version, target_id):
         """Whether evaluating `version` here reaches the version `target_id`, directly or through others"""
-        return bool(self.reaches(version, target_id, set(), set()))
+        return self.reaches(version, target_id, set(), {})[0]
 
     def reaches(self, version, target_id, open_ids, not_reaching):
-        """Depth first, each version and parameters once (`not_reaching`): a version on the route again is a loop
-        elsewhere, which doesn't lead to the target here (were the target on it, the route to it would be walked too),
-        and evaluation refuses that loop anyway"""
+        """
+        Depth first: (whether it reaches the target, the versions on the route that cut its walk short). A version on
+        the route again is a loop elsewhere, which evaluation refuses anyway. `not_reaching`: {(version id, the
+        parameters reaching it): what cut it short}, reused only while all of those are on the route again
+        """
         if version.id == target_id:
-            return True
+            return True, frozenset()
+        if version.id in open_ids:
+            return False, frozenset((version.id,))
         child = self.child(version)
         key = (version.id, child.signature)
-        if version.id in open_ids or key in not_reaching:
-            return False
+        if key in not_reaching and not_reaching[key] <= open_ids:
+            return False, not_reaching[key]
         self.evaluation.check_deadline()
         open_ids.add(version.id)
+        cut_by = set()
         try:
-            if any(child.reaches(imported, target_id, open_ids, not_reaching) for imported in child.imports()):
-                return True
+            for imported in child.imports():
+                found, cut = child.reaches(imported, target_id, open_ids, not_reaching)
+                if found:
+                    return True, frozenset()
+                cut_by |= cut
         finally:
             open_ids.discard(version.id)
-        not_reaching.add(key)
-        return False
+        cut_by.discard(version.id)
+        not_reaching[key] = frozenset(cut_by)
+        return False, not_reaching[key]
 
     # --- reading or evaluating ---
     def expansion_of(self, version):

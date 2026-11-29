@@ -640,6 +640,25 @@ class AddingALoopTest(ImportsTestMixin, OCLTestCase):
         self.assertFalse(ValueSetImports(evaluation, self.collection, {}).leads_to(top, self.collection.id))
         self.assertLessEqual(evaluation.walked, 18)  # each of the 18 value sets once
 
+    def test_a_route_with_other_parameters_is_walked_again(self):
+        """Z imports A, then B; A imports B, and T, which B's default expansion pins to T's HEAD: Z reaches T's HEAD
+        only through B, then A"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        urls = {name: f'http://example.org/ValueSet/{name}' for name in ('z', 'a', 'b', 't')}
+        versions = {name: self.value_set(url, members=['code1']) for name, url in urls.items()}
+        OrganizationCollectionFactory(
+            mnemonic=versions['t'].mnemonic, organization=self.organization, version='1.0.0', released=True,
+            canonical_url=urls['t'])
+        for importer, imported in (('z', 'a'), ('z', 'b'), ('a', 'b'), ('a', 't'), ('b', 'a')):
+            self.import_reference(urls[imported], collection=versions[importer])
+        expansion = versions['b'].expansion
+        expansion.parameters = {'default-valueset-version': f"{urls['t']}|HEAD"}
+        expansion.save()
+        added, errors = versions['t'].add_references(
+            [CollectionReference(expression=urls['z'], valueset=[urls['z']])])
+        self.assertEqual(added, [])
+        self.assertIn(urls['z'], errors)
+
     def test_a_reference_with_no_value_set_never_asks(self):
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
         reference = CollectionReference(expression=CODE_SYSTEM, system=CODE_SYSTEM)
