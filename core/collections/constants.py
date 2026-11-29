@@ -18,12 +18,16 @@ MAPPING_ADDED_TO_COLLECTION_FMT = 'The mapping {} is successfully added to colle
 UNKNOWN_REFERENCE_ADDED_TO_COLLECTION_FMT = 'The reference is successfully added to collection {}'
 REFERENCE_RESOLVED_TO_NOTHING_FMT = 'The reference is saved in collection {}, but it resolved to no concepts ' \
                                     'or mappings in {}'
-REFERENCE_VERSION_NOT_HELD_FMT = 'The reference is saved in collection {}, but no version of {} holds ' \
+REFERENCE_VERSION_NOT_HELD_FMT = 'The reference is saved in collection {}, but no version of {} has ' \
                                  'resource version {}'
-REFERENCE_NAMED_VERSION_NOT_HELD_FMT = 'The reference is saved in collection {}, but {} does not hold ' \
+REFERENCE_NAMED_VERSION_NOT_HELD_FMT = 'The reference is saved in collection {}, but {} does not have ' \
                                        'resource version {}'
 REFERENCE_EXCLUDED_BY_PARAMETERS_FMT = "The reference is saved in collection {}, but the expansion's parameters " \
                                        "exclude everything it resolved to in {}"
+REFERENCE_ADDED_AFTER_RELEASE_FMT = 'The reference is saved in collection {}, but its {} is not in {}, the release ' \
+                                    'the collection uses, because it was added after that release. ' \
+                                    'To include it, create a new release of {} and rebuild the expansion, or refer ' \
+                                    'to a version of {} that has it'
 REFERENCE_FOUND_NOTHING = 'found_nothing'
 REFERENCE_EXCLUDED_BY_PARAMETERS = 'excluded_by_parameters'
 REFERENCE_VERSION_NOT_HELD = 'resource_version_not_held'
@@ -32,6 +36,16 @@ REFERENCE_VALUESET_NOT_FOUND = 'valueset_not_found'
 REFERENCE_VALUESET_NOT_EXPANDED = 'valueset_not_expanded'
 # its filter names a property or op OCL can't apply, so OCL couldn't evaluate it: not one that matched nothing
 REFERENCE_FILTER_NOT_APPLIED = 'filter_not_applied'
+# stable codes the add-references response gives each unresolved reference, its message being a fallback
+UNRESOLVED_NOT_IN_RELEASE = 'not_in_release'
+UNRESOLVED_NOT_FOUND = 'not_found'
+UNRESOLVED_REASON_CODES = {
+    REFERENCE_EXCLUDED_BY_PARAMETERS: 'filtered_by_parameters',
+    REFERENCE_VERSION_NOT_HELD: 'concept_version_not_found',
+    REFERENCE_FILTER_NOT_APPLIED: 'filter_not_applied',
+    REFERENCE_VALUESET_NOT_FOUND: 'repository_not_found',
+    REFERENCE_VALUESET_NOT_EXPANDED: 'valueset_not_expanded',
+}
 UNRESOLVED_FILTER_TYPE = 'reference.filter'
 REFERENCE_FILTER_NOT_APPLIED_FMT = 'The reference is saved in collection {}, but it adds nothing: its filter could ' \
                                    'not be applied ({})'

@@ -12,7 +12,8 @@ from mock import patch, Mock, ANY
 from mock.mock import PropertyMock
 from rest_framework.exceptions import ErrorDetail
 
-from core.collections.constants import REFERENCE_VERSION_NOT_HELD, REFERENCE_EXCLUDED_BY_PARAMETERS
+from core.collections.constants import REFERENCE_VERSION_NOT_HELD, REFERENCE_EXCLUDED_BY_PARAMETERS, \
+    REFERENCE_FOUND_NOTHING, REFERENCE_FILTER_NOT_APPLIED, REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED
 from core.collections.models import CollectionReference, Collection, default_expansion_parameters
 from core.collections.serializers import CollectionVersionExportSerializer, CollectionReferenceDetailSerializer
 from core.collections.tests.factories import OrganizationCollectionFactory, UserCollectionFactory, ExpansionFactory
@@ -1185,6 +1186,7 @@ class CollectionReferencesViewTest(OCLAPITestCase):
                 {
                     'added': True,
                     'resolved': False,
+                    'reason': 'not_found',
                     'expression': missing_expression,
                     'repo_versions': [empty_version.uri],
                     'message': f'The reference is saved in collection {self.collection.name}, but it resolved to '
@@ -1232,10 +1234,11 @@ class CollectionReferencesViewTest(OCLAPITestCase):
             [{
                 'added': True,
                 'resolved': False,
+                'reason': 'concept_version_not_found',
                 'expression': old.uri,
                 'repo_versions': [source.uri],
                 'message': f'The reference is saved in collection {self.collection.name}, but no version of '
-                           f'{source.uri} holds resource version {old.version}'
+                           f'{source.uri} has resource version {old.version}'
             }]
         )
 
@@ -1249,9 +1252,10 @@ class CollectionReferencesViewTest(OCLAPITestCase):
         self.assertEqual(len(response.data), 1)
         self.assertEqual(response.data[0]['resolved'], False)
         self.assertEqual(response.data[0]['repo_versions'], [v2.uri])
+        self.assertEqual(response.data[0]['reason'], 'concept_version_not_found')
         self.assertEqual(
             response.data[0]['message'],
-            f'The reference is saved in collection {self.collection.name}, but {v2.uri} does not hold '
+            f'The reference is saved in collection {self.collection.name}, but {v2.uri} does not have '
             f'resource version {old.version}'
         )
 
@@ -1278,10 +1282,11 @@ class CollectionReferencesViewTest(OCLAPITestCase):
             [{
                 'added': True,
                 'resolved': False,
+                'reason': 'concept_version_not_found',
                 'expression': reference.expression,
                 'repo_versions': [source.uri],
                 'message': f'The reference is saved in collection {self.collection.name}, but no version of '
-                           f'{source.uri} holds resource version v9'
+                           f'{source.uri} has resource version v9'
             }]
         )
 
@@ -1352,6 +1357,7 @@ class CollectionReferencesViewTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(response.data), 1)
         self.assertEqual(response.data[0]['resolved'], False)
+        self.assertEqual(response.data[0]['reason'], 'valueset_not_expanded')
         self.assertEqual(
             response.data[0]['message'],
             f'The reference is saved in collection {collection.name}, but it adds nothing: '
@@ -1375,6 +1381,7 @@ class CollectionReferencesViewTest(OCLAPITestCase):
         self.assertEqual(response.data[0]['added'], True)
         self.assertEqual(response.data[0]['resolved'], False)
         self.assertEqual(response.data[0]['repo_versions'], [unexpanded.uri])
+        self.assertEqual(response.data[0]['reason'], 'valueset_not_expanded')
         self.assertEqual(
             response.data[0]['message'],
             f'The reference is saved in collection {self.collection.name}, but it adds nothing: '
@@ -1402,11 +1409,44 @@ class CollectionReferencesViewTest(OCLAPITestCase):
         self.assertEqual(len(response.data), 1)
         self.assertEqual(response.data[0]['resolved'], False)
         self.assertEqual(response.data[0]['repo_versions'], [source.uri])
+        self.assertEqual(response.data[0]['reason'], 'filtered_by_parameters')
         self.assertEqual(
             response.data[0]['message'],
             f"The reference is saved in collection {self.collection.name}, but the expansion's parameters "
             f"exclude everything it resolved to in {source.uri}"
         )
+
+    @patch('core.collections.views.add_references')
+    def test_put_200_unresolved_reference_gives_a_stable_reason_code(self, add_references_mock):
+        add_references_mock.__name__ = 'add_references'
+        source = self.concept.parent
+        reference = CollectionReference(
+            expression=self.concept.uri, collection=self.collection, system=source.uri, code=self.concept.mnemonic)
+        reference.save()
+
+        for reason, code in (
+                (REFERENCE_FOUND_NOTHING, 'not_found'),
+                (REFERENCE_EXCLUDED_BY_PARAMETERS, 'filtered_by_parameters'),
+                (REFERENCE_VERSION_NOT_HELD, 'concept_version_not_found'),
+                (REFERENCE_FILTER_NOT_APPLIED, 'filter_not_applied'),
+                (REFERENCE_VALUESET_NOT_FOUND, 'repository_not_found'),
+                (REFERENCE_VALUESET_NOT_EXPANDED, 'valueset_not_expanded'),
+                ('some_future_reason', 'not_found')):
+            with self.subTest(reason=reason):
+                add_references_mock.return_value = ([reference.id], {}, [[reference.id, reason]])
+
+                response = self.client.put(
+                    self.collection.uri + 'references/',
+                    {'data': {'concepts': [self.concept.uri]}},
+                    HTTP_AUTHORIZATION='Token ' + self.token,
+                    format='json'
+                )
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(len(response.data), 1)
+                self.assertEqual(response.data[0]['resolved'], False)
+                self.assertEqual(response.data[0]['reason'], code)
+                self.assertTrue(response.data[0]['message'])
 
     @patch('core.collections.views.add_references')
     def test_put_200_with_a_result_from_an_older_worker(self, add_references_mock):
@@ -1457,11 +1497,92 @@ class CollectionReferencesViewTest(OCLAPITestCase):
         return {
             'added': True,
             'resolved': False,
+            'reason': 'not_found',
             'expression': expression,
             'repo_versions': [repo_version],
             'message': f'The reference is saved in collection {self.collection.name}, but it resolved to '
                        f'no concepts or mappings in {repo_version}'
         }
+
+    def _added_after_release_item(self, expression, release, resource_type='concept'):
+        return {
+            'added': True,
+            'resolved': False,
+            'reason': 'not_in_release',
+            'expression': expression,
+            'repo_versions': [release.uri],
+            'message': f'The reference is saved in collection {self.collection.name}, but its {resource_type} is not '
+                       f'in {release.uri}, the release the collection uses, because it was added after '
+                       f'that release. To include it, create a new release of {drop_version(release.uri)} and '
+                       f'rebuild the expansion, or refer to a version of {drop_version(release.uri)} that has it'
+        }
+
+    def _use_auto_generated_expansion(self):
+        expansion = ExpansionFactory(collection_version=self.collection, mnemonic='autoexpand-HEAD')
+        self.collection.expansion_uri = expansion.uri
+        self.collection.save()
+        self.assertTrue(self.collection.expansion.is_auto_generated)
+
+    @staticmethod
+    def _source_with_concept_and_mapping_added_after_release():
+        source = OrganizationSourceFactory(organization=OrganizationFactory())
+        release = OrganizationSourceFactory(
+            mnemonic=source.mnemonic, organization=source.organization, version='v1', released=True)
+        concept = ConceptFactory(parent=source, mnemonic='c1')
+        mapping = MappingFactory(parent=source, mnemonic='m1')
+        return concept, mapping, release
+
+    def test_put_200_reference_to_a_concept_added_after_the_release_says_why_on_both_kinds_of_expansion(self):
+        for is_auto_generated in (False, True):
+            with self.subTest(is_auto_generated=is_auto_generated):
+                if is_auto_generated:
+                    self._use_auto_generated_expansion()
+                else:
+                    self.assertFalse(self.collection.expansion.is_auto_generated)
+                concept, mapping, release = self._source_with_concept_and_mapping_added_after_release()
+
+                response = self._put_expressions([concept.uri, mapping.uri])
+
+                self.assertEqual(response.status_code, 200)
+                self.assertCountEqual(
+                    list(response.data),
+                    [
+                        self._added_after_release_item(concept.uri, release),
+                        self._added_after_release_item(mapping.uri, release, 'mapping')
+                    ]
+                )
+
+    def test_put_200_reference_naming_the_release_a_concept_was_added_after_names_only_that_version(self):
+        concept, _, release = self._source_with_concept_and_mapping_added_after_release()
+        expression = f'{release.uri}concepts/{concept.mnemonic}/'
+
+        response = self._put_expressions([expression])
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(list(response.data), [self._resolved_to_nothing_item(expression, release.uri)])
+
+    def test_put_200_pinned_reference_no_version_holds_says_so_on_both_kinds_of_expansion(self):
+        for is_auto_generated in (False, True):
+            with self.subTest(is_auto_generated=is_auto_generated):
+                if is_auto_generated:
+                    self._use_auto_generated_expansion()
+                source, old, _ = self._source_with_concept_version_no_release_holds()
+
+                response = self._put_with_resolution_on(old.uri)
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(
+                    response.data,
+                    [{
+                        'added': True,
+                        'resolved': False,
+                        'reason': 'concept_version_not_found',
+                        'expression': old.uri,
+                        'repo_versions': [source.uri],
+                        'message': f'The reference is saved in collection {self.collection.name}, but no version '
+                                   f'of {source.uri} has resource version {old.version}'
+                    }]
+                )
 
     def test_put_200_reference_to_a_repository_the_requester_cannot_view_answers_like_a_missing_one(self):
         source, concept, _ = self._private_source_with_empty_release()
@@ -1485,7 +1606,7 @@ class CollectionReferencesViewTest(OCLAPITestCase):
         response = self._put_expressions([concept.uri])
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(list(response.data), [self._resolved_to_nothing_item(concept.uri, release.uri)])
+        self.assertEqual(list(response.data), [self._added_after_release_item(concept.uri, release)])
 
     def test_put_200_reference_to_a_private_repository_names_the_version_to_staff(self):
         _, concept, release = self._private_source_with_empty_release()
@@ -1495,7 +1616,7 @@ class CollectionReferencesViewTest(OCLAPITestCase):
         response = self._put_expressions([concept.uri])
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(list(response.data), [self._resolved_to_nothing_item(concept.uri, release.uri)])
+        self.assertEqual(list(response.data), [self._added_after_release_item(concept.uri, release)])
 
     def test_put_200_pinned_reference_naming_a_version_the_requester_cannot_view_answers_like_a_missing_one(self):
         source, old, v2 = self._source_with_concept_version_no_release_holds()
@@ -1515,10 +1636,11 @@ class CollectionReferencesViewTest(OCLAPITestCase):
                 {
                     'added': True,
                     'resolved': False,
+                    'reason': 'concept_version_not_found',
                     'expression': _expression,
                     'repo_versions': [source_uri],
                     'message': f'The reference is saved in collection {self.collection.name}, but no version of '
-                               f'{source_uri} holds resource version {old.version}'
+                               f'{source_uri} has resource version {old.version}'
                 } for _expression, source_uri in ((expression, source.uri), (missing_expression, missing_source_uri))
             ]
         )
@@ -2232,7 +2354,7 @@ class CollectionReferencesViewTest(OCLAPITestCase):
                 {
                     'added': True,
                     'expression': source1_v1.uri + 'concepts/' + concept1_v2.mnemonic + '/',
-                    'message': 'The reference is successfully added to collection '
+                    'message': f'The reference is successfully added to collection {collection.name}'
                 }
             ]
         )
@@ -2259,7 +2381,7 @@ class CollectionReferencesViewTest(OCLAPITestCase):
                 {
                     'added': True,
                     'expression': source1_v2.uri + 'concepts/' + concept1_v2.mnemonic + '/',
-                    'message': 'The reference is successfully added to collection '
+                    'message': f'The reference is successfully added to collection {collection.name}'
                 }
             ]
         )
