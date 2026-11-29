@@ -273,16 +273,13 @@ class MemberVersions:
         from core.concepts.models import Concept
         if not concept_ids:
             return
-        head_id = self.head_id(version)
-        self.write_pairs(
-            (concept_id, version.id if parent_id == head_id else parent_id)
-            for concept_id, parent_id in Concept.objects.filter(id__in=concept_ids).values_list('id', 'parent_id'))
-
-    def write_pairs(self, pairs):
         from core.collections.models import ConceptMembership
+        head_id = self.head_id(version)
         ConceptMembership.objects.bulk_create([
-            ConceptMembership(expansion_id=self.expansion.id, concept_id=concept_id, source_version_id=version_id)
-            for concept_id, version_id in pairs], ignore_conflicts=True, batch_size=MEMBERSHIP_BATCH_SIZE)
+            ConceptMembership(expansion_id=self.expansion.id, concept_id=concept_id,
+                              source_version_id=version.id if parent_id == head_id else parent_id)
+            for concept_id, parent_id in Concept.objects.filter(id__in=concept_ids).values_list('id', 'parent_id')
+        ], ignore_conflicts=True, batch_size=MEMBERSHIP_BATCH_SIZE)
 
     # --- includes and exclusions ---
     def include(self, selection, apply_parameters):
@@ -318,8 +315,9 @@ class MemberVersions:
                     {'source_version_id': version.id} if self.versions_match == 'false' else {}))
                 for version, concepts in selection))
         elif not reference.system:  # by concept in each version, as any exclusion
-            doomed = reduce(or_, (Q(source_version_id=version.id) & concepts_q([concepts], 'concept__versioned_object_id')
-                                  for version, concepts in selection))
+            doomed = reduce(or_, (
+                Q(source_version_id=version.id) & concepts_q([concepts], 'concept__versioned_object_id')
+                for version, concepts in selection))
         else:
             doomed = self.removed_by(reference, selection)
         memberships = self.memberships

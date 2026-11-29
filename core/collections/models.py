@@ -2096,8 +2096,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             id__in={version_id for _, version_id in before | after if version_id}).values_list('id', 'version'))
 
         def entries(pairs):
-            return [{'concept': uri, 'version': version} for uri, version in sorted(
-                {(uri, labels.get(version_id)) for uri, version_id in pairs}, key=lambda entry: (entry[0], entry[1] or ''))]
+            named = {(uri, labels.get(version_id)) for uri, version_id in pairs}
+            return [{'concept': uri, 'version': version}
+                    for uri, version in sorted(named, key=lambda entry: (entry[0], entry[1] or ''))]
         result['concept_versions'] = {'removed': entries(before - after), 'added': entries(after - before)}
         return result
 
