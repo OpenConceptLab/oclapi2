@@ -300,6 +300,15 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(self.expand(OFF), {'a1', 'b1'})
         self.assertEqual(self.expand(ON, **{'force-system-version': f"{sources['a'].uri}|HEAD"}), {'a1', 'b1'})
 
+    def test_system_version_entries_for_code_systems_whose_paths_look_alike(self):
+        owner = OrganizationFactory(mnemonic='sources')
+        sources = {name: OrganizationSourceFactory(mnemonic=name, organization=owner) for name in ('a', 'b')}
+        for source in sources.values():
+            ConceptFactory(parent=source, mnemonic=f'{source.mnemonic}1')
+        self.reference(system=sources['a'].uri)
+        entries = f"{sources['a'].uri}|HEAD,{sources['b'].uri}|HEAD"
+        self.assertEqual(self.expand(ON, **{'system-version': entries}), {'a1'})
+
     def test_a_system_version_that_force_overrides_is_not_unresolved(self):
         self.reference(system=CODE_SYSTEM)
         self.assertEqual(self.expand(ON, **self.FORCE, **{'system-version': f'{CODE_SYSTEM}|9.x'}), {'code1', 'code2'})
