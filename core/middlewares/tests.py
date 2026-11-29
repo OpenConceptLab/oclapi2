@@ -126,6 +126,21 @@ class RequireAuthenticationMiddlewareTest(SimpleTestCase):
 
         self.assertEqual(response.status_code, 200)
 
+    def test_an_approved_client_header_opens_no_fhir_path(self):
+        """FHIR callers sign in or use an approved key or IP; a web app's client header isn't enough."""
+        for path in ('/fhir/CodeSystem/', '/fhir/ValueSet/$expand', '/orgs/OCL/CodeSystem/', '/users/alice/ValueSet/'):
+            with self.subTest(path=path):
+                response = self.middleware(self.make_request(path, HTTP_X_OCL_CLIENT='test-client'))
+                self.assertEqual(response.status_code, 403)
+
+        for credentials in ({'HTTP_X_API_KEY': 'test-api-key'}, {'REMOTE_ADDR': '10.0.0.1'}):
+            with self.subTest(credentials=credentials):
+                response = self.middleware(self.make_request('/fhir/CodeSystem/', **credentials))
+                self.assertEqual(response.status_code, 200)
+
+        response = self.middleware(self.make_request('/fhir/metadata', HTTP_X_OCL_CLIENT='test-client'))
+        self.assertEqual(response.status_code, 200)
+
     def test_blocks_anonymous_request_for_unapproved_client_header(self):
         """Unknown X-OCL-CLIENT values should still be rejected."""
         response = self.middleware(self.make_request('/orgs/OCL/', HTTP_X_OCL_CLIENT='unknown-client'))
@@ -261,6 +276,23 @@ class RequireAuthenticationMiddlewareTest(SimpleTestCase):
             with self.subTest(path=path):
                 response = self.middleware(self.make_request(path))
                 self.assertEqual(response.status_code, 200)
+
+    def test_blocks_user_paths_that_only_contain_an_exempt_word(self):
+        """A repository, concept or FHIR resource named verify, following or sso-migrate is no exemption."""
+        paths = [
+            '/users/alice/sources/verify/',
+            '/users/alice/CodeSystem/verify/',
+            '/users/alice/sources/codes/concepts/following/',
+            '/users/alice/collections/sso-migrate/',
+            '/users/alice/verify/token-123/concepts/',
+            '/users/alice/following/1/',
+            '/users/alice/following/%0A',  # a newline after the route
+        ]
+
+        for path in paths:
+            with self.subTest(path=path):
+                response = self.middleware(self.make_request(path))
+                self.assertEqual(response.status_code, 403)
 
 
 @override_settings(REQUIRE_AUTHENTICATION=False)

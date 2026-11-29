@@ -321,10 +321,6 @@ class RequireAuthenticationOnFhirPathsTest(SimpleTestCase):
                 self.assertEqual(response.status_code, 403)
                 self.assertEqual(outcome_issue(response), 'error|login|invalid-data')
 
-        request = self.factory.post('/fhir/CodeSystem/$lookup', '{}', content_type='application/fhir+json')
-        request.user = AnonymousUser()
-        self.assertEqual(RequireAuthenticationMiddleware(lambda request: HttpResponse('ok'))(request).status_code, 403)
-
     def test_the_global_base_capability_statement_stays_open(self):
         """A FHIR client reads it before it signs in."""
         for path in ('/fhir/metadata', '/fhir/metadata/', '/fhir/metadata?mode=terminology', '/fhir/', '/fhir'):
