@@ -240,6 +240,7 @@ def expand(parameters, resolver, instance_id=None):
         if not isinstance(engine_answer, StoredRepository):
             return engine_answer
         parameters = engine.for_stored_path(parameters, engine_answer, 'valueSetVersion')
+    engine.refuse_supplements_on_stored(parameters)
     inputs = Inputs(parameters)
     if not instance_id and not parameters.text('url'):
         raise outcomes.InvalidError('url is required: the value set to expand.', expression='url')

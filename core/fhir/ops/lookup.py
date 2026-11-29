@@ -67,6 +67,7 @@ def lookup(parameters, resolver, instance_id=None):  # pylint: disable=too-many-
         engine_answer = engine.run(engine_lookup.lookup, parameters, resolver)
         if not isinstance(engine_answer, StoredRepository):
             return engine_answer
+    engine.refuse_supplements_on_stored(parameters)
     coding = coded_input(parameters, 'system', 'version')
     target = coding._replace(version=parameters.text('version') or coding.version)
     code = coding.require('code', '$lookup needs the code to look up.')

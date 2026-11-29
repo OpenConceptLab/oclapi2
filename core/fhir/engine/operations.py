@@ -16,7 +16,7 @@ from contextvars import ContextVar
 
 import core.fhir.stored  # pylint: disable=unused-import  # installs the stored provider
 from core.fhir import outcomes
-from core.fhir.engine import expand
+from core.fhir.engine import expand, messages
 from core.fhir.engine.context import (
     BUILD_LIMIT_FACTOR, GLOBAL_SUPPLEMENT, StoredContent, StoredRepository, TxContext, limits)
 from core.fhir.engine.outcome import Issue
@@ -24,6 +24,7 @@ from core.fhir.engine.params import ParameterError, TxParameters
 from core.fhir.engine.resources import RequestResources, ResourceError, TooManyResources, is_absolute_url
 from core.fhir.parameters import FhirParameters
 from core.fhir.resolve import UnresolvedError
+from core.fhir.search import within_search_timeout
 
 RESOURCE_INPUTS = ('valueSet', 'codeSystem')
 
@@ -90,8 +91,25 @@ def takes(parameters, resolver, resource_type, targets, inline=None):
         return True  # nothing named: the engine says what's missing, as the IG words it
     if urls & {canonical(resource.get('url')) for resource in top_level(parameters, resource_type)}:
         return True  # (its versions are the engine's to resolve: it hands back to the stored path when they pick one)
-    return any(map(global_supplement, carried_resources(parameters))) or any(
-        not ocl_stores(resolver, resource_type, url) for url in urls)
+    return any(not ocl_stores(resolver, resource_type, url) for url in urls)
+
+
+SUPPLEMENTS_ON_STORED = ("Code system supplements aren't supported yet for content OCL stores: send the request "
+                         "without them (a global supplement in tx-resource, or useSupplement).")
+
+
+def refuse_supplements_on_stored(parameters):
+    """
+    Before the stored path answers (a target OCL stores, at the type or the instance level): a supplement the request
+    carries globally (codesystem-supplement-global) or names (useSupplement) is refused as not supported, since the
+    stored path reads none and would ignore it. One about another code system is refused too: never ignored.
+    """
+    if 'useSupplement' in parameters:
+        raise outcomes.NotSupportedError(SUPPLEMENTS_ON_STORED, expression='useSupplement',
+                                         tx_issue_type='not-supported', status_code=422)
+    if any(map(global_supplement, carried_resources(parameters))):
+        raise outcomes.NotSupportedError(SUPPLEMENTS_ON_STORED, expression='tx-resource',
+                                         tx_issue_type='not-supported', status_code=422)
 
 
 def carried_at_top(parameters):
@@ -159,6 +177,8 @@ def expansion_limit(parameters, limit):
 
 # The deadline of the batch an operation runs in ($batch-validate-code), which bounds each entry's own
 BATCH_DEADLINE = ContextVar('fhir_tx_batch_deadline', default=None)
+# What the batch's validations read once for all of them (StoredContent.cache): they're one caller's, at one base
+BATCH_STORED = ContextVar('fhir_tx_batch_stored', default=None)
 
 
 def deadline_from(start, time_limit_ms):
@@ -188,7 +208,7 @@ def context_for(parameters, resolver, validating=True):
     except Issue as issue:
         raise EngineError(issue) from issue
     return TxContext(
-        resources, params, StoredContent(resolver), settings['time_limit_ms'],
+        resources, params, StoredContent(resolver, BATCH_STORED.get()), settings['time_limit_ms'],
         expansion_limit(parameters, settings['expansion_limit']),
         settings['expansion_limit'] * BUILD_LIMIT_FACTOR, deadline=deadline_from(start, settings['time_limit_ms']))
 
@@ -217,12 +237,19 @@ def answer_of(operation, parameters, context):
         raise outcomes.InvalidError(str(ex), expression=ex.name) from ex
 
 
+def timed_answer(operation, parameters, context):
+    """answer_of, each database query it runs bounded by the time the request has left (its deadline): a query the
+    database cancels makes it too costly."""
+    return within_search_timeout(lambda: answer_of(operation, parameters, context), messages.text('too_slow'),
+                                 deadline=context.deadline)
+
+
 def run(operation, parameters, resolver):
     """
     The engine's answer to the operation: its output parameters as a Parameters resource ({'parameters': ...}), or
     the StoredRepository the stored path is to answer for.
     """
-    answer = answer_of(operation, parameters, context_for(parameters, resolver))
+    answer = timed_answer(operation, parameters, context_for(parameters, resolver))
     if isinstance(answer, StoredRepository):
         return answer
     return {'parameters': answer}
@@ -233,7 +260,7 @@ def run_expand(parameters, resolver):
     The engine's $expand: the expanded ValueSet, R5-shaped ({'engine_value_set': ...}), or the StoredRepository the
     stored path is to answer for.
     """
-    answer = answer_of(expand.expand, parameters, context_for(parameters, resolver, validating=False))
+    answer = timed_answer(expand.expand, parameters, context_for(parameters, resolver, validating=False))
     if isinstance(answer, StoredRepository):
         return answer
     return {'engine_value_set': answer}

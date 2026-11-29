@@ -83,11 +83,12 @@ class StoredContent:
     value_set_provider = None
     include_concept_set = None
 
-    def __init__(self, resolver):
+    def __init__(self, resolver, cache=None):
         self.resolver = resolver
         self.deadline = None  # the request's (TxContext sets it), which bounds the providers made for it
-        self.catalog = None  # what core.fhir.stored lists of the stored code systems, read once a request
-        self.listed = {}  # versions_of, by url
+        # what is read once a request (a batch's validations, made for one caller, share theirs): 'catalog', what
+        # core.fhir.stored lists of the stored code systems; 'versions', versions_of by url
+        self.cache = {} if cache is None else cache
 
 
     def resolve(self, resource_type, url, version=None):
@@ -99,10 +100,11 @@ class StoredContent:
 
     def versions_of(self, url):
         """The versions of a stored code system, newest first, read once a request."""
-        if url not in self.listed:
+        listed = self.cache.setdefault('versions', {})
+        if url not in listed:
             hook = type(self).code_system_versions
-            self.listed[url] = hook(self, url) if hook else []
-        return self.listed[url]
+            listed[url] = hook(self, url) if hook else []
+        return listed[url]
 
     def provider_for(self, row, url):
         hook = type(self).code_system_provider
@@ -209,18 +211,17 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
                 raise messages.issue('error', 'not-supported', 'not-supported', 'supplement_not_supported',
                                      supplement=resource.canonical, system=resource.supplements)
 
-    def refuse_stored_supplements(self, stored, named=()):
+    def refuse_stored_supplements(self, provider, named=()):
         """
-        Refuse a carried global supplement of a code system the stored expansion of a stored value set (a
-        StoredRepository) reports its members in, of one of the code systems `named` when the request names any: the
-        stored path answers for it and reads no supplements, so one would be ignored.
+        Refuse a carried global supplement of a code system (of one of `named`, when given) that a stored value set's
+        expansion (its api.ValueSetProvider) reports members in, in the release it reports them in: the engine reads
+        those members as they're stored, and would ignore it.
         """
-        if not any(is_global_supplement(resource) for resource in self.resources.all('CodeSystem')):
+        if provider is None or not any(is_global_supplement(item) for item in self.resources.all('CodeSystem')):
             return
-        provider = self.value_set_provider(stored)
-        used = provider.code_systems() if provider is not None else []
         named = {split(system, None)[0] for system in named if system}
-        self.refuse_supplements(systems=[system for system in used if not named or split(system, None)[0] in named])
+        self.refuse_supplements(systems=[system for system in provider.code_systems()
+                                         if not named or split(system, None)[0] in named])
 
     def check_time(self):
         """Past the request's deadline, the request is too costly."""

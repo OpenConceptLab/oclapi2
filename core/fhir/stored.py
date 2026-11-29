@@ -378,9 +378,9 @@ def code_system_versions(stored, url):
     found = stored.resolve('CodeSystem', url, None) if url else None
     if found is None:
         return []
-    if stored.catalog is None:  # read once a request, however many code systems it names
-        stored.catalog = {item['url']: item['versions'] for item in code_systems(stored.resolver)}
-    listed = stored.catalog
+    if 'catalog' not in stored.cache:  # read once a request, however many code systems it names
+        stored.cache['catalog'] = {item['url']: item['versions'] for item in code_systems(stored.resolver)}
+    listed = stored.cache['catalog']
     # the url as named, else as the resolver served it: its repository's canonical, then its release's
     names = [url, found.repository_canonical_url, found.canonical_url]
     return next((listed[name] for name in names if name and name in listed), [])

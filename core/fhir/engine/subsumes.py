@@ -22,8 +22,7 @@ USABLE_CONTENT = ('complete', 'fragment')
 def code_system(context, url, version):
     """The provider $subsumes uses for the system (and version) named, or None for the stored path to answer."""
     resolution = context.code_system(url, version)
-    if resolution.row is not None:  # stored: the stored path answers, unless a global supplement of it is carried
-        context.refuse_supplements(systems=[f'{url}|{resolution.version}' if resolution.version else url])
+    if resolution.row is not None:  # stored: the stored path answers, reading the hierarchy as the API does
         return None
     if resolution.provider is None and resolution.unknown_system:
         return None

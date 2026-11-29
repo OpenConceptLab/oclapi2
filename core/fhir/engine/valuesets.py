@@ -270,6 +270,7 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
         if not self.imports or self.imports[0] is None:
             return
         first, *others = self.imports
+        self.compose.context.check_time()  # each walk into an import is charged to the request's time
         for found in first.walk():
             if not self.compose.left_out(found) and all(
                     item is not None and item.matches(found.system, found.code, found.version).result

@@ -216,9 +216,11 @@ def in_value_set(context, canonical, system, code, version, container=None):  # 
     else:
         value_set = context.value_set(*canonical_parts(canonical))
     if isinstance(value_set, StoredRepository):
-        context.refuse_stored_supplements(value_set, [system])
         stored = membership_of(context, value_set)
-        return stored.matches(system, code, version).result if stored is not None else None
+        if stored is None:
+            return None
+        context.refuse_stored_supplements(stored.provider, [system])
+        return stored.matches(system, code, version).result
     if value_set is None:
         return None
     if not value_set.data.get('compose'):  # given without its definition (an expansion alone): undecided
@@ -444,10 +446,18 @@ def translate(parameters, context):
     context.refuse_supplements(systems=[f'{item.system}|{item.version}' if item.version else item.system
                                         for item in in_play])
     translation = Translation(context, request)
-    if not url and in_play and all(item.row is not None for item in in_play) and not any(
+    if not url and stored_mappings_answer(context, request, in_play) and not any(
             next(translation.groups(view, concept), None) for view in views for concept in request.concepts if concept):
         return StoredRepository(None, None)  # no carried map is about these stored codes: OCL's own mappings answer
     return translation.answer(views)
+
+
+def stored_mappings_answer(context, request, in_play):
+    """Whether OCL's own mappings could answer the request: the concepts' code systems are stored, or the one asked
+    for is (in reverse, the stored mappings are read from it)."""
+    if in_play and all(item.row is not None for item in in_play):
+        return True
+    return bool(request.answer_system) and context.code_system(request.answer_system).row is not None
 
 
 def as_r4(parameters):

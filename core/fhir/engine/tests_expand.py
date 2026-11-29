@@ -4,6 +4,7 @@ Ecosystem IG's expansion cases (hl7.fhir.uv.tx-ecosystem 1.11.0: simple-cases, p
 deprecated, fragment, big), over small fixtures written from its CC0 test resources.
 """
 import copy
+import itertools
 import re
 import unittest
 from unittest.mock import patch
@@ -406,3 +407,10 @@ class SharedImportsTest(unittest.TestCase):
                          ['code1', 'code2', 'code2a', 'code2aI', 'code2aII', 'code2b', 'code3'])
         self.assertEqual(len(checked), len(set(checked)))  # each value set once
         self.assertEqual(len(parameter(answer, 'used-valueset')), 25)  # 0, and a and b on each of 12 levels
+
+    def test_walking_every_route_keeps_to_the_request_s_time(self):
+        resources, top = self.resources(levels=30)  # a billion routes to the bottom value set
+        with patch('core.fhir.engine.context.time.monotonic', side_effect=itertools.count(0, 0.001)):
+            with self.assertRaises(Issue) as raised:
+                run([('url', top)], resources)
+        self.assertEqual(raised.exception.code, 'too-costly')

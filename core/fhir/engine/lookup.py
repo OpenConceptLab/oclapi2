@@ -168,10 +168,10 @@ def lookup(parameters, context):
         raise messages.issue('error', 'required', 'invalid-data', 'lookup_no_system', expression='system',
                              http_status=400)
     resolution = context.code_system(system, version)
-    # a global supplement of the release resolved (any release when none is) would be used
-    context.refuse_supplements(systems=[f'{system}|{resolution.version}' if resolution.version else system])
     if resolution.row is not None:  # stored: the stored path answers, reading its hierarchy as the API does
         return resolution.stored or StoredRepository(resolution.row, system, resolution.version)
+    # a global supplement of the release resolved (any release when none is) would be used
+    context.refuse_supplements(systems=[f'{system}|{resolution.version}' if resolution.version else system])
     if resolution.provider is None:
         raise resolution.issue(expression='system', status=404)
     provider = resolution.provider

@@ -11,9 +11,13 @@ from django.test import override_settings
 from core.collections.tests.factories import ExpansionFactory
 from core.common.tests import OCLTestCase
 from core.fhir import capabilities
-from core.fhir.engine.context import GLOBAL_SUPPLEMENT, StoredContent, TxContext
+from core.fhir.engine import (
+    lookup as engine_lookup, operations as engine_operations, subsumes as engine_subsumes,
+    translate as engine_translate)
+from core.fhir.engine.context import GLOBAL_SUPPLEMENT, StoredContent, StoredRepository, TxContext
 from core.fhir.engine.params import TxParameters
 from core.fhir.engine.resources import RequestResources
+from core.fhir.engine.translate import Request
 from core.fhir.parameters import FhirParameters
 from core.fhir.resolve import FhirResolver
 from core.fhir.tests_ops_hierarchy import HierarchyCorpusMixin, OTHER, SIMPLE, head_concept, release
@@ -65,36 +69,81 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
 
     def assert_refused(self, response):
         self.assertEqual(response.status_code // 100, 4, response.data)
-        self.assertEqual(response.data['issue'][0]['code'], 'not-supported', response.data)
+        self.assertIn("'not-supported'", str(response.data))
+        self.assertIn("supplements aren't supported yet", str(response.data))
 
-    def test_subsumes_and_lookup_read_the_stored_hierarchy_beside_a_global_supplement_of_another_code_system(self):
-        subsumes = [{'name': 'system', 'valueUri': SIMPLE}, {'name': 'codeA', 'valueCode': 'code2'},
-                    {'name': 'codeB', 'valueCode': 'code2a'}]
-        answer = self.same_with_and_without('CodeSystem', '$subsumes', subsumes, supplement(OTHER))
-        self.assertEqual(answer.data['parameter'], [{'name': 'outcome', 'valueCode': 'subsumes'}])
+    def stored_requests(self):
+        """(resource, operation, parameters) about stored content, at the type and the instance level, each of which
+        the stored path answers."""
         lookup = [{'name': 'system', 'valueUri': SIMPLE}, {'name': 'code', 'valueCode': 'code2a'},
                   {'name': 'property', 'valueCode': 'parent'}]
-        answer = self.same_with_and_without('CodeSystem', '$lookup', lookup, supplement(OTHER))
-        self.assertIn('code2', str(answer.data['parameter']))
-        # a supplement of another release of the code system isn't used either: the newest, v2, is looked up
-        self.same_with_and_without('CodeSystem', '$lookup', lookup, supplement(f'{SIMPLE}|v1'))
+        subsumes = [{'name': 'system', 'valueUri': SIMPLE}, {'name': 'codeA', 'valueCode': 'code2'},
+                    {'name': 'codeB', 'valueCode': 'code2a'}]
+        in_code_system = [{'name': 'url', 'valueUri': SIMPLE}, {'name': 'code', 'valueCode': 'code2'}]
+        in_value_set = [{'name': 'url', 'valueUri': STORED_VS}, {'name': 'system', 'valueUri': SIMPLE},
+                        {'name': 'code', 'valueCode': 'code2'}]
+        code_system, value_set = f'CodeSystem/{self.v2.id}', f'ValueSet/{self.two_v1.id}'
+        return [
+            ('CodeSystem', '$lookup', lookup), ('CodeSystem', '$subsumes', subsumes),
+            ('CodeSystem', '$validate-code', in_code_system), ('ValueSet', '$validate-code', in_value_set),
+            ('ValueSet', '$expand', [{'name': 'url', 'valueUri': STORED_VS}]),
+            ('ConceptMap', '$translate', [{'name': 'system', 'valueUri': SIMPLE},
+                                          {'name': 'code', 'valueCode': 'code2'}]),
+            (code_system, '$lookup', lookup[1:]), (code_system, '$subsumes', subsumes[1:]),
+            (code_system, '$validate-code', in_code_system[1:]), (value_set, '$validate-code', in_value_set[1:]),
+            (value_set, '$expand', []),
+        ]
 
-    def test_a_global_supplement_of_the_stored_code_system_is_refused(self):
-        self.assert_refused(self.call('CodeSystem', '$subsumes', [
-            {'name': 'system', 'valueUri': SIMPLE}, {'name': 'codeA', 'valueCode': 'code2'},
-            {'name': 'codeB', 'valueCode': 'code2a'}, *carried(supplement(SIMPLE))]))
-        self.assert_refused(self.call('CodeSystem', '$lookup', [
-            {'name': 'system', 'valueUri': SIMPLE}, {'name': 'code', 'valueCode': 'code2a'},
-            *carried(supplement(f'{SIMPLE}|v2'))]))
+    def test_every_stored_route_refuses_a_global_supplement_of_any_code_system(self):
+        for resource, operation, parameters in self.stored_requests():
+            with self.subTest(f'{resource}/{operation}'):
+                self.assertEqual(self.call(resource, operation, parameters).status_code, 200)
+                self.assert_refused(self.call(resource, operation, parameters + carried(supplement(OTHER))))
+                self.assert_refused(self.call(resource, operation, parameters + carried(supplement(SIMPLE))))
 
-    def test_a_stored_value_set_beside_global_supplements(self):
-        expand = [{'name': 'url', 'valueUri': STORED_VS}]
-        self.same_with_and_without('ValueSet', '$expand', expand, supplement(OTHER))
-        self.assert_refused(self.call('ValueSet', '$expand', expand + carried(supplement(SIMPLE))))
-        validate = [{'name': 'url', 'valueUri': STORED_VS}, {'name': 'system', 'valueUri': SIMPLE},
-                    {'name': 'code', 'valueCode': 'code2'}]
-        self.same_with_and_without('ValueSet', '$validate-code', validate, supplement(OTHER))
-        self.assert_refused(self.call('ValueSet', '$validate-code', validate + carried(supplement(SIMPLE))))
+    def test_every_stored_route_refuses_a_supplement_named_by_use_supplement(self):
+        named = [{'name': 'useSupplement', 'valueCanonical': 'http://example.org/fhir/CodeSystem/a-supplement'}]
+        for resource, operation, parameters in self.stored_requests():
+            with self.subTest(f'{resource}/{operation}'):
+                self.assert_refused(self.call(resource, operation, parameters + named))
+
+    def test_a_supplement_neither_global_nor_named_changes_nothing(self):
+        unused = {**supplement(SIMPLE), 'extension': []}
+        for resource, operation, parameters in self.stored_requests():
+            with self.subTest(f'{resource}/{operation}'):
+                self.same_with_and_without(resource, operation, parameters, unused)
+
+    def test_a_batch_on_stored_content_refuses_a_global_supplement(self):
+        for resource, validation in (
+                ('CodeSystem', [{'name': 'url', 'valueUri': SIMPLE}, {'name': 'code', 'valueCode': 'code2'}]),
+                ('ValueSet', [{'name': 'url', 'valueUri': STORED_VS}, {'name': 'system', 'valueUri': SIMPLE},
+                              {'name': 'code', 'valueCode': 'code2'}])):
+            with self.subTest(resource):
+                entry = {'name': 'validation', 'resource': {'resourceType': 'Parameters', 'parameter': validation}}
+                answered = self.call(resource, '$batch-validate-code', [entry])
+                self.assertEqual(answered.status_code, 200, answered.data)
+                self.assertNotIn('not-supported', str(answered.data))
+                refused = self.call(resource, '$batch-validate-code', [entry, *carried(supplement(OTHER))])
+                self.assertIn("supplements aren't supported yet", str(refused.data))
+
+    def test_stored_hierarchies_are_the_stored_path_s_in_the_engine_too(self):
+        """A stored code system the engine resolves for $lookup or $subsumes is handed back."""
+        context = self.context()
+        lookup = FhirParameters([('system', SIMPLE), ('code', 'code2a')])
+        self.assertIsInstance(engine_lookup.lookup(lookup, context), StoredRepository)
+        self.assertIsNone(engine_subsumes.code_system(context, SIMPLE, None))
+
+    def test_a_carried_value_set_importing_a_stored_one_refuses_a_global_supplement_its_expansion_uses(self):
+        importing = {'resourceType': 'ValueSet', 'url': CARRIED_VS, 'version': '1', 'status': 'active',
+                     'compose': {'include': [{'valueSet': [STORED_VS]}]}}
+        expand = [{'name': 'url', 'valueUri': CARRIED_VS}]
+        answered = self.call('ValueSet', '$expand', expand + carried(importing, supplement(OTHER)))
+        self.assertEqual(answered.status_code, 200, answered.data)
+        self.assertEqual(sorted(item['code'] for item in answered.data['expansion']['contains']),
+                         ['code2', 'code2a', 'retired'])
+        refused = self.call('ValueSet', '$expand', expand + carried(importing, supplement(SIMPLE)))
+        self.assertEqual(refused.status_code // 100, 4, refused.data)
+        self.assertIn("supplements yet", str(refused.data))
 
     def test_a_stored_value_set_as_a_carried_map_s_scope(self):
         concept_map = {
@@ -126,7 +175,8 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
         response = self.call('CodeSystem', '$validate-code', [
             {'name': 'url', 'valueUri': path}, {'name': 'codeableConcept', 'valueCodeableConcept': {'coding': [
                 {'system': path, 'code': 'code2'}, {'system': path, 'code': 'code1'}]}}])
-        self.assert_refused(response)
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(response.data['issue'][0]['code'], 'not-supported')
 
     def test_a_stored_copy_of_a_fhir_built_in_code_system_is_the_one_read(self):
         value_set = {'resourceType': 'ValueSet', 'url': CARRIED_VS, 'version': '1', 'status': 'active',
@@ -151,3 +201,29 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
             self.assertEqual(context.code_system(SIMPLE, 'v1').version, 'v1')
             self.assertIsNotNone(context.code_system(OTHER).provider)
         self.assertEqual(listed.call_count, 1)
+
+    def test_a_batch_lists_the_stored_code_systems_once(self):
+        entry = {'name': 'validation', 'resource': {'resourceType': 'Parameters', 'parameter': [
+            {'name': 'url', 'valueUri': SIMPLE}, {'name': 'codeableConcept', 'valueCodeableConcept': {'coding': [
+                {'system': SIMPLE, 'code': 'code2'}, {'system': SIMPLE, 'code': 'code1'}]}}]}}
+        with patch.object(capabilities, 'code_systems', wraps=capabilities.code_systems) as listed:
+            response = self.call('CodeSystem', '$batch-validate-code', [entry, entry, entry])
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(listed.call_count, 1)
+
+    def test_reverse_translate_reads_stored_mappings_from_the_code_system_asked_for(self):
+        """With no map named and none carried about it, OCL's own mappings answer when the code system asked for is
+        stored, though the code's own isn't."""
+        request = Request([], True, SIMPLE, None, None)
+        self.assertTrue(engine_translate.stored_mappings_answer(self.context(), request, []))
+        unknown = Request([], True, 'http://example.org/fhir/CodeSystem/unknown', None, None)
+        self.assertFalse(engine_translate.stored_mappings_answer(self.context(), unknown, []))
+
+    def test_the_engine_s_queries_keep_to_the_request_s_deadline(self):
+        parameters = FhirParameters([('url', CARRIED_VS), ('tx-resource', {
+            'resourceType': 'ValueSet', 'url': CARRIED_VS, 'status': 'active',
+            'compose': {'include': [{'system': SIMPLE}]}})])
+        with patch.object(engine_operations, 'within_search_timeout',
+                          side_effect=lambda build, too_costly, deadline: build()) as timed:
+            engine_operations.run_expand(parameters, FhirResolver({}, None))
+        self.assertIsNotNone(timed.call_args.kwargs['deadline'])

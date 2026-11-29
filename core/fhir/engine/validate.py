@@ -665,14 +665,6 @@ def value_set_of(context):
     return value_set
 
 
-def named_systems(params):
-    """The code systems the request's code inputs name, as given (the stored path checks them)."""
-    codings = (params.codeable_concept or {}).get('coding')
-    found = [params.system] + [item.get('system') for item in [params.coding, *(
-        codings if isinstance(codings, list) else [])] if isinstance(item, dict)]
-    return [system for system in found if isinstance(system, str) and system]
-
-
 def several_codings(params):
     """Whether the request validates a CodeableConcept of several codings (which the stored path refuses)."""
     codings = (params.codeable_concept or {}).get('coding')
@@ -692,7 +684,6 @@ def validate_value_set(parameters, context):  # pylint: disable=unused-argument
     value_set = value_set_of(context)
     stored = isinstance(value_set, StoredRepository)
     if stored and not several_codings(params):
-        context.refuse_stored_supplements(value_set, named_systems(params))
         return value_set  # the stored path answers, as it does without the request's resources
     compose = membership_of(context, value_set)
     if compose is None:

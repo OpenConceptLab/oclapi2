@@ -54,7 +54,8 @@ MESSAGES = {
                                     "validated against a supplement",
         VALUESET_SUPPLEMENT_MISSING="Required supplement not found: {supplement}",
         supplement_not_supported="The supplement '{supplement}' of the code system '{system}' would be used here, "
-                                 "and this server does not support code system supplements",
+                                 "and this server doesn't support code system supplements yet: send the request "
+                                 "without it",
         MSG_DEPRECATED="The {resource} {canonical} is deprecated",
         MSG_DRAFT_SRC_STATUS="The {resource} {canonical} is a draft",
         MSG_EXPERIMENTAL="The {resource} {canonical} is experimental",

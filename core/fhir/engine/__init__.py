@@ -10,14 +10,21 @@ carries terminology resources:
   inside its container;
 - a target OCL doesn't store, or doesn't show the caller: a FHIR built-in (core.fhir.engine.builtin), or one nobody
   has;
-- no target at all: the engine says what's missing;
-- any request carrying a global supplement, the one case where carried content could change the answer about stored
-  content: the engine refuses it where it would be used.
+- no target at all: the engine says what's missing.
 Every other request, about a target OCL stores, goes to the stored path, which answers it as if nothing were carried.
 A CodeableConcept of several codings about stored content is the engine's at the type level, since the stored path
-refuses it. The rule matches by canonical and resource type; versions are the engine's to resolve, and when its version
-rules pick a stored value set or concept map, it hands the request back (context.StoredRepository) with the version
-chosen. Inside an engine answer, stored code systems and value sets are read through core.fhir.stored.
+refuses it (not when an OCL path names its target, which only the stored path reads). The rule matches by canonical and
+resource type; versions are the engine's to resolve, and when its version rules pick a stored value set or concept
+map, it hands the request back (context.StoredRepository) with the version chosen; it hands back a stored code system
+too, for $lookup and $subsumes, which read its hierarchy as the API does; and a $translate with no map named about
+codes no carried map has a group for, when their code system or the one asked for is stored. Inside an engine answer,
+stored code systems and value sets are read through core.fhir.stored.
+
+Supplements are out of scope, and never ignored: the engine refuses one where it would be used (a carried value set's,
+a code system's in play, a global one of a code system a stored import's expansion holds); and before the stored path
+answers, at the type or the instance level, any supplement the request carries globally or names by useSupplement is
+refused as not supported yet (operations.refuse_supplements_on_stored), one about another code system included,
+since the stored path reads none.
 
 The parts: api (what the engine asks of a code system), operations (dispatch and running an operation), context (the
 request: its resources, inputs, limits and resolution), valuesets (a value set's compose), codesystem (a carried code

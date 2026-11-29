@@ -141,6 +141,7 @@ def code_system(parameters, resolver, instance_id, sides):
                                     f"'{versions[0][0]}' and '{versions[-1][0]}' are two.", expression=versions[-1][1])
     version_named = versions[0][0] if versions else None
     if instance_id:
+        engine.refuse_supplements_on_stored(parameters)
         version = instance_version('CodeSystem', instance_id, version_named, resolver)
     else:
         if not systems or any(not side.coding.system for side in sides) and not parameters.text('system'):
@@ -151,6 +152,7 @@ def code_system(parameters, resolver, instance_id, sides):
         carried = engine_code_system(parameters, resolver, systems, version_named)
         if carried is not None:
             return carried
+        engine.refuse_supplements_on_stored(parameters)
         try:
             version = resolver.resolve('CodeSystem', systems[0][0], version_named)
         except UnresolvedError as ex:

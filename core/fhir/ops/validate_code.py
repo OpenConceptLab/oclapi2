@@ -154,6 +154,7 @@ def validate_code_system(parameters, resolver, instance_id=None):
         if not isinstance(engine_answer, StoredRepository):
             return engine_answer
         parameters = engine.for_stored_path(parameters, engine_answer, 'version')
+    engine.refuse_supplements_on_stored(parameters)
     coding = coded_input(parameters, 'url', 'version')
     # the code system validated against: the instance, else url and version, else the coding's
     target = coding._replace(
@@ -292,6 +293,7 @@ def validate_value_set(parameters, resolver, instance_id=None):
         if not isinstance(engine_answer, StoredRepository):
             return engine_answer
         parameters = engine.for_stored_path(parameters, engine_answer, 'valueSetVersion')
+    engine.refuse_supplements_on_stored(parameters)
     coding = coded_input(parameters, 'system', 'systemVersion')
     coding.require('code', 'A code to validate is required.')
     coding.require('system', 'system is required with a code: the code system the code is from.')

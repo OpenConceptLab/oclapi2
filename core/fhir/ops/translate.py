@@ -385,8 +385,7 @@ def translation_taken(parameters, resolver):
     """
     if parameters.get('url'):
         return engine.takes(parameters, resolver, 'ConceptMap', [parameters.get('url')])
-    return engine.applies(parameters) and (bool(engine.top_level(parameters, 'ConceptMap')) or any(
-        map(engine.global_supplement, engine.carried_resources(parameters))))
+    return engine.applies(parameters) and bool(engine.top_level(parameters, 'ConceptMap'))
 
 
 def translate(parameters, resolver, _instance_id=None):
@@ -399,4 +398,5 @@ def translate(parameters, resolver, _instance_id=None):
         engine_answer = engine.run(engine_translate.translate, parameters, resolver)
         if not isinstance(engine_answer, StoredRepository):
             return engine_answer
+    engine.refuse_supplements_on_stored(parameters)
     return within_search_timeout(lambda: Translation(parameters, resolver).answer(), TRANSLATION_TOO_COSTLY)

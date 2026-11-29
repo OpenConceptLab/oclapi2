@@ -20,7 +20,7 @@ import time
 from django.conf import settings
 
 from core.fhir import outcomes
-from core.fhir.engine.operations import BATCH_DEADLINE
+from core.fhir.engine.operations import BATCH_DEADLINE, BATCH_STORED
 from core.fhir.engine.resources import ResourceError, TooManyResources, carried, check_limits, concept_count
 from core.fhir.ops.validate_code import validate_code_system, validate_value_set
 from core.fhir.parameters import FhirParameters
@@ -94,12 +94,13 @@ def batch(parameters, resolver, code_system):
         too_late = outcomes.outcome_for_exception(outcomes.TooCostlyError(TOO_LATE, tx_issue_type='too-costly'))[1]
         return {'validations': [{'outcome': too_late} for _ in entries]}
     shared = [(name, value) for name, value in parameters.items if name != 'validation']
-    token = BATCH_DEADLINE.set(deadline)
+    token, stored_token = BATCH_DEADLINE.set(deadline), BATCH_STORED.set({})
     try:
         return {'validations': [validated(entry, shared, parameters.headers, resolver, code_system, deadline)
                                 for entry in entries]}
     finally:
         BATCH_DEADLINE.reset(token)
+        BATCH_STORED.reset(stored_token)
 
 
 def validated(entry, shared, headers, resolver, code_system, deadline):  # pylint: disable=too-many-arguments

@@ -141,13 +141,17 @@ def canonical_of(source):
 
 
 def refuse_supplements(context, compose):
-    """A supplement a carried value set, or one it imports, would use is refused (context.refuse_supplements): a stored
-    import's are the stored path's. Each value set is checked once, within the request's time."""
-    for current in composes(compose):
+    """A supplement a carried value set, or one it imports, would use is refused (context.refuse_supplements); for a
+    stored import, a global one of a code system its stored expansion holds. Each value set is checked once, within
+    the request's time."""
+    for current in compose.reachable():
         context.check_time()
-        context.refuse_supplements(current.resource, [canonical_of(source) for source in [*current.includes,
-                                                                                          *current.excludes]
-                                                      if source.system])
+        if isinstance(current, ValueSetCompose):
+            context.refuse_supplements(current.resource, [canonical_of(source) for source in [*current.includes,
+                                                                                              *current.excludes]
+                                                          if source.system])
+        else:
+            context.refuse_stored_supplements(current.provider)
 
 
 class TextFilter:  # pylint: disable=too-few-public-methods
@@ -679,7 +683,6 @@ def expand(parameters, context):
     """The expanded value set, R5-shaped; a StoredRepository for a url naming a value set OCL stores."""
     value_set = target_value_set(parameters, context)
     if isinstance(value_set, StoredRepository):
-        context.refuse_stored_supplements(value_set)
         return value_set
     if not value_set.data.get('compose') and value_set.data.get('expansion'):
         raise messages.issue('error', 'not-supported', 'not-supported', 'expand_no_definition',
