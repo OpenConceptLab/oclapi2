@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 from django.db.models import F
 from django.test import override_settings, tag
 
@@ -197,17 +199,64 @@ class DatabaseFilterTest(OCLTestCase):
         self.assertEqual(self.codes(('kind', '=', 'x'), source=source), [])  # not declared
         self.assertEqual({prop['code']: prop for prop in with_units.properties}['units']['valueString'], 'mg')
 
+    def test_a_declared_property_named_as_an_ocl_field_is_read_as_declared(self):
+        source = OrganizationSourceFactory(properties=[{'code': 'datatype'}])
+        ConceptFactory(parent=source, mnemonic='own', datatype='Coded', extras={'datatype': {'value': 'string'}})
+        ConceptFactory(parent=source, mnemonic='column', datatype='Coded', extras={})
+        self.assertEqual(self.codes(('datatype', '=', 'string'), source=source), ['own'])
+        self.assertEqual(self.codes(('datatype', '=', 'coded'), source=source), ['column'])  # as the index has it
+
+    def test_a_property_declared_by_the_version_evaluated(self):
+        """A versionless reference resolves to HEAD, which doesn't declare units; an expansion evaluates it in a
+        release that does"""
+        source = OrganizationSourceFactory()
+        concept = ConceptFactory(parent=source, mnemonic='mg', extras={'units': 'mg'})
+        release = OrganizationSourceFactory(
+            mnemonic=source.mnemonic, organization=source.organization, version='v1', properties=[{'code': 'units'}])
+        release.concepts.add(concept.get_latest_version())
+        reference = self.reference([('units', '=', 'mg')], source)
+        self.assertEqual(reference.get_concepts()[0].count(), 0)
+        self.assertEqual(reference.unapplied_filters, [{'property': 'units', 'op': '='}])
+        self.assertEqual(list(reference.get_concepts(release)[0]), [concept.get_latest_version()])
+        reference.filter_versions = [release]
+        self.assertEqual(reference.unapplied_filters, [])
+
+    def test_the_preflight_resolves_a_reference_in_its_collection(self):
+        collection = OrganizationCollectionFactory()
+        seen = []
+
+        def get_filter_errors(reference):
+            seen.append(reference.collection)
+            return []
+
+        with patch.object(CollectionReference, 'get_filter_errors', get_filter_errors):
+            Collection.get_reference_filter_errors(
+                {'expressions': [f'{self.source.uri}concepts/?concept_class=x']}, collection.created_by,
+                collection=collection)
+        self.assertEqual(seen, [collection])
+
+    def test_concept_fields_of_its_own_in_the_database(self):
+        self.assertEqual(self.codes(('is_latest_version', '=', 'true')), [])  # HEAD rows aren't flagged latest
+        self.assertEqual(self.codes(('is_latest_version', 'in', 'false')), ALL_CODES)
+        self.assertEqual(self.codes(('id_lowercase', 'in', 'a1,C3')), ['A1', 'c3'])
+        username = self.concepts['A1'].updated_by.username
+        self.assertEqual(len(self.codes(('updated_by', '=', username))), Concept.objects.filter(
+            id__in=[concept.id for concept in self.concepts.values()], updated_by__username=username).count())
+
     def test_extras_values_are_matched_by_their_text(self):
         source = OrganizationSourceFactory()
-        ConceptFactory(parent=source, mnemonic='two', extras={'scale': 2, 'tags': [], 'big': '1e309'})
+        ConceptFactory(parent=source, mnemonic='two', extras={'scale': 2, 'tags': [], 'big': '1e309', 'digit': '12٣'})
         ConceptFactory(parent=source, mnemonic='half', extras={'scale': 2.5, 'tags': ['x']})
+        ConceptFactory(parent=source, mnemonic='wrapped', extras={'tags': {'value': []}, 'scale': {'value': None}})
         self.assertEqual(self.codes(('extras.scale', '=', '2'), source=source), ['two'])
         self.assertEqual(self.codes(('extras.scale', '=', '2e0'), source=source), [])
         self.assertEqual(self.codes(('extras.scale', '=', '2.0'), source=source), [])
         self.assertEqual(self.codes(('extras.scale', 'in', '2.5,3'), source=source), ['half'])
         self.assertEqual(self.codes(('extras.big', '=', '1e309'), source=source), ['two'])
+        self.assertEqual(self.codes(('extras.digit', '=', '12٣'), source=source), ['two'])
         self.assertEqual(self.codes(('extras.tags', 'exists', 'true'), source=source), ['half'])  # [] is no value
-        self.assertEqual(self.codes(('extras.tags', 'exists', 'false'), source=source), ['two'])
+        self.assertEqual(self.codes(('extras.tags', 'exists', 'false'), source=source), ['two', 'wrapped'])
+        self.assertEqual(self.codes(('extras.scale', 'exists', 'false'), source=source), ['wrapped'])
 
     def test_descendent_leaf_through_a_cycle_back_to_the_root(self):
         source = OrganizationSourceFactory()
@@ -313,7 +362,26 @@ class DatabaseFilterTest(OCLTestCase):
             system=self.insensitive.uri, version='HEAD', code='b2', resource_version=concept_version.version,
             created_by=self.insensitive.created_by)
         reference.set_evaluation(ExpansionEvaluation(fhir_rules=True))
-        self.assertEqual(reference.get_concepts()[0].count(), 0)  # a concept version's code is exact
+        self.assertEqual(list(reference.get_concepts()[0]), [concept_version])
+
+    def test_the_versions_holding_a_concept_version_are_found_ignoring_case_too(self):
+        source = OrganizationSourceFactory(case_sensitive=False)
+        concept = ConceptFactory(parent=source, mnemonic='ABC')
+        old = concept.get_latest_version()
+        release = OrganizationSourceFactory(mnemonic=source.mnemonic, organization=source.organization, version='v1')
+        release.concepts.add(old)
+        references = [CollectionReference(
+            system=source.uri, code=code, resource_version=old.version, created_by=source.created_by)
+            for code in ('abc', 'ABC')]
+        for reference in references:
+            reference.expression = reference.build_expression()
+            reference.set_evaluation(ExpansionEvaluation(fhir_rules=True))
+            self.assertIn(release, list(reference.get_repo_versions_with_resource_version(source)))
+        holders = CollectionReference.get_repo_versions_holding_resource_versions(references, source)
+        for reference in references:
+            self.assertIn(release, holders[reference.resource_version_key])
+        references[0].set_evaluation(ExpansionEvaluation(fhir_rules=False))
+        self.assertEqual(list(references[0].get_repo_versions_with_resource_version(source)), [])
 
     def test_an_expansion_s_code_references_ignore_case_in_a_source_that_isn_t_case_sensitive(self):
         collection = OrganizationCollectionFactory()
@@ -370,6 +438,8 @@ class FilterExpressionTest(OCLTestCase):
                 [('concept_class', '=', 'A'), ('concept_class', '=', 'B')],
                 [('concept_class', '=', 'A, B'), ('concept_class', 'in', 'C,D')],
                 [('concept_class', 'in', 'A,B'), ('datatype', '=', 'x'), ('q', '=', 'y')],
+                [('extras.label:regex', '=', 'x')], [('extras.label', 'regex', 'x')],
+                [('extras.label:eq', 'in', 'x,y')],
         ):
             filters = [{'property': prop, 'op': op, 'value': value} for prop, op, value in clauses]
             expression = CollectionReference(system=source.uri, version='HEAD', filter=filters).build_expression()
@@ -428,7 +498,8 @@ class FilterParityTest(OCLTestCase):
                 [('retired', '=', 'true')], [('retired', '=', 'false')], [('retired', '=', 'True')],
                 [('locale', '=', 'fr')], [('locale', '=', 'FR')], [('locale', 'in', 'es,fr')],
                 [('name_types', '=', 'SHORT')], [('description_types', '=', 'Definition')],
-                [('concept_class', '=', 'Test'), ('locale', '=', 'en')],
+                [('concept_class', '=', 'Test'), ('locale', '=', 'en')], [('is_latest_version', '=', 'true')],
+                [('id_lowercase', '=', 'a1')], [('id_lowercase', 'in', 'B2,c3')],
                 [('q', '=', 'Alpha')], [('q', '=', 'Alpha'), ('concept_class', '=', 'diagnosis')],
         ):
             members = {}

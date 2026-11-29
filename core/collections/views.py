@@ -527,10 +527,10 @@ class CollectionReferencesView(
             raise Http400()
         return data, cascade, transform
 
-    def check_filters(self, data, cascade, transform):
+    def check_filters(self, data, cascade, transform, collection=None):
         """Before anything is queued: a filter that can't be applied is a 400, never saved to match everything"""
         try:
-            errors = Collection.get_reference_filter_errors(data, self.request.user, cascade, transform)
+            errors = Collection.get_reference_filter_errors(data, self.request.user, cascade, transform, collection)
         except Exception:  # pylint: disable=broad-except
             errors = None  # data the parser can't read is answered by adding it, as before
         if errors:
@@ -539,7 +539,7 @@ class CollectionReferencesView(
     def update(self, request, *args, **kwargs):  # pylint: disable=too-many-locals,unused-argument # Fixme: Sny
         collection = self.get_object()
         data, cascade, transform = self.get_data()
-        self.check_filters(data, cascade, transform)
+        self.check_filters(data, cascade, transform, collection)
         task_args = (self.request.user.id, data, collection.id, cascade, transform)
 
         result = self.perform_task(add_references, task_args, queue='default')

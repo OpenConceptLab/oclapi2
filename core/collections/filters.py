@@ -25,7 +25,7 @@ from django.db.models import Q, Exists, OuterRef, Subquery, Case, When, Value, I
     JSONField
 from django.db.models.fields.json import KeyTransform
 from django.db.models.functions import Lower
-from django.db.models.lookups import In, Exact
+from django.db.models.lookups import In, Exact, IsNull
 
 from core.collections.evaluation import EvaluationTooCostly
 from core.common.constants import ALL
@@ -49,14 +49,19 @@ BOOLEAN_TEXTS = ('true', 'false')
 DATABASE_FIELDS = {
     'concept_class': ('concept_class', True),
     'datatype': ('datatype', True),
+    'id_lowercase': ('mnemonic', True),
     'retired': ('retired', False),
+    'is_latest_version': ('is_latest_version', False),
+    'updated_by': ('updated_by__username', False),
     'locale': ((ConceptName, 'locale'), False),  # its names that aren't retired
     'name_types': ((ConceptName, 'type'), False),
     'description_types': ((ConceptDescription, 'type'), False),
 }
+BOOLEAN_FIELDS = ('retired', 'is_latest_version')  # true or false, as the index has a boolean
 # a declared property with no extras value of its own reads the concept's, as Concept.properties does
-DECLARED_FALLBACK_FIELDS = {'class': 'concept_class', 'conceptclass': 'concept_class', 'datatype': 'datatype'}
-JSON_NUMBER = re.compile(r'-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?')
+DECLARED_FALLBACK_FIELDS = {
+    'concept_class': 'concept_class', 'class': 'concept_class', 'conceptclass': 'concept_class', 'datatype': 'datatype'}
+JSON_NUMBER = re.compile(r'-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?')
 PAGE_SIZE = 5000
 
 
@@ -114,11 +119,11 @@ def value_texts(value):
     return [text]
 
 
-def is_property(prop, version):
-    """A property filters compare values of: the display, an OCL keyword field, extras.<key>, or one the version's
-    source declares"""
+def is_property(prop, declared):
+    """A property filters compare values of: the display, an OCL keyword field, extras.<key>, or one of the
+    properties the source declares (`declared`)"""
     return prop == DISPLAY or prop in DATABASE_FIELDS or (
-        prop.startswith(EXTRAS_PREFIX) and len(prop) > len(EXTRAS_PREFIX)) or prop in declared_properties(version)
+        prop.startswith(EXTRAS_PREFIX) and len(prop) > len(EXTRAS_PREFIX)) or prop in declared
 
 
 def json_candidates(text):
@@ -129,7 +134,7 @@ def json_candidates(text):
         scalars.append(text == 'true')
     if JSON_NUMBER.fullmatch(text):
         number = json.loads(text)
-        if value_texts(number) == [text]:  # only a number written as JSON writes it: 2, not 2e0 or 2.0
+        if value_texts(number) == [text]:  # only a number written as JSON writes it: 2, not 2e0, 2.0 or 1e309
             scalars.append(number)
     values = [*scalars, {'code': text}]
     return [form for value in values for form in (value, [value], {'value': value}, {'value': [value]})]
@@ -176,17 +181,18 @@ class DatabaseFilter:
     """
     One filter entry on concepts. apply(queryset) narrows the queryset to the concepts it selects. `version` is the
     repo version the reference is evaluated in: hierarchy filters walk it, and its source says whether codes are
-    case-sensitive.
+    case-sensitive. `declared`: the property is one the source declares, read as Concept.properties reads it, even
+    when OCL has a field of that name.
     """
 
-    def __init__(self, prop, op, value, reference, version):  # pylint: disable=too-many-arguments
+    def __init__(self, prop, op, value, reference, version, declared=False):  # pylint: disable=too-many-arguments
         self.prop, self.op, self.value = prop, op, value
         self.reference, self.version = reference, version
         # extras.<key>, or a property the source declares: the extras key it's read from, and a field to fall back on
         self.extras_key = self.fallback_field = None
         if prop.startswith(EXTRAS_PREFIX):
             self.extras_key = prop[len(EXTRAS_PREFIX):]
-        elif prop not in CODE_PROPERTIES and prop != DISPLAY and prop not in DATABASE_FIELDS:
+        elif declared:
             self.extras_key, self.fallback_field = prop, DECLARED_FALLBACK_FIELDS.get(prop.lower())
 
     @property
@@ -204,7 +210,7 @@ class DatabaseFilter:
             matches = compile_regex(self.value).fullmatch
             return queryset.filter(id__in=[
                 concept_id for concept_id, texts in self.read_texts(queryset) if any(map(matches, texts))])
-        if self.prop == DISPLAY:
+        if self.prop == DISPLAY and self.extras_key is None:
             return self.apply_display(queryset)
         return self.apply_match(queryset)
 
@@ -235,9 +241,12 @@ class DatabaseFilter:
         key = self.extras_key
         has_key, no_key = Q(extras__has_key=key), Q(extras__isnull=True) | ~Q(extras__has_key=key)
         own_value = ~Q(**{self.fallback_field: ''}) if self.fallback_field else None
-        if self.op == OP_EXISTS:  # under the key, a value that isn't null, empty or an empty list
-            value = ~Q(extras__contains={key: None}) & ~Q(extras__contains={key: ''}) & ~Q(
-                Exact(KeyTransform(key, 'extras'), Value([], output_field=JSONField())))
+        if self.op == OP_EXISTS:  # under the key, a value that isn't null, empty or an empty list, nor wraps one
+            value = Q()
+            for empty in (None, ''):
+                value &= ~Q(extras__contains={key: empty}) & ~Q(extras__contains={key: {'value': empty}})
+            for path in (KeyTransform(key, 'extras'), KeyTransform('value', KeyTransform(key, 'extras'))):
+                value &= Q(IsNull(path, True)) | ~Q(Exact(path, Value([], output_field=JSONField())))
             if self.value == 'true':
                 return (has_key & value) | (no_key & own_value) if own_value is not None else has_key & value
             return (has_key & ~value) | (no_key & ~own_value if own_value is not None else no_key)
@@ -245,7 +254,8 @@ class DatabaseFilter:
         for text in self.values:
             for candidate in json_candidates(text):
                 matched |= Q(extras__contains={key: candidate})
-        own = Q(**{f'{self.fallback_field}__in': self.values}) if self.fallback_field else None
+        # the concept's own class or datatype, compared as the index compares them: ignoring case
+        own = Q(In(Lower(self.fallback_field), [text.lower() for text in self.values])) if self.fallback_field else None
         if self.op == OP_NOT_IN:
             return (has_key & ~matched) | (no_key & ~own if own is not None else no_key)
         return (has_key & matched) | (no_key & own) if own is not None else matched
@@ -257,9 +267,9 @@ class DatabaseFilter:
             return Q(In(Lower('mnemonic'), [code.lower() for code in values])) if self.ignores_case else Q(
                 mnemonic__in=values)
         field, ignore_case = DATABASE_FIELDS[self.prop]
-        if self.prop == 'retired':
+        if self.prop in BOOLEAN_FIELDS:
             wanted = {text == 'true' for text in values if text in BOOLEAN_TEXTS}
-            return Q(retired__in=wanted) if wanted else Q(pk__in=[])
+            return Q(**{f'{field}__in': wanted}) if wanted else Q(pk__in=[])
         if isinstance(field, tuple):
             model, column = field
             return Q(Exists(model.objects.filter(
@@ -268,8 +278,8 @@ class DatabaseFilter:
 
     def exists_criterion(self):
         field, _ = DATABASE_FIELDS[self.prop]
-        if self.prop == 'retired':
-            return Q(retired__isnull=False)
+        if self.prop in BOOLEAN_FIELDS:
+            return Q(**{f'{field}__isnull': False})
         if isinstance(field, tuple):
             model, column = field
             return Q(Exists(model.objects.filter(concept_id=OuterRef('id'), retired=False).exclude(

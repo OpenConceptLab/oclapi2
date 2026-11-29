@@ -343,10 +343,7 @@ class CollectionReferenceExpressionStringParser(CollectionReferenceAbstractParse
         .filter_to_querystring), each time it appears; property=value as before, a property's values together, = for
         one and in for more"""
         from core.collections.models import CollectionReference
-        from core.collections.filters import PROPERTY_OPS, CODE_OPS
-        tokens = {
-            op: op for op in {*PROPERTY_OPS, *CODE_OPS} if op != CollectionReference.OPERATOR_EQUAL}
-        tokens[CollectionReference.EXPRESSION_EQUAL_TOKEN] = CollectionReference.OPERATOR_EQUAL
+        tokens = CollectionReference.get_expression_filter_tokens()
         values = {}
         for key, value in parse.parse_qsl(querystring):
             prop, _, token = key.rpartition(':')

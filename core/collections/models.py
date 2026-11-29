@@ -11,7 +11,8 @@ from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
 from django.db import models, transaction, OperationalError
 from django.db.models import UniqueConstraint, F, QuerySet, Max, Exists, OuterRef
-from django.db.models.functions import Coalesce
+from django.db.models.functions import Coalesce, Lower
+from django.db.models.lookups import In
 from django.utils import timezone
 from django.utils.functional import cached_property
 from elasticsearch_dsl import Q
@@ -302,15 +303,18 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             self.name, ', '.join(valueset for valueset, _reason in reference.unapplied_valuesets if _reason == reason))
 
     @staticmethod
-    def get_reference_filter_errors(data, user=None, cascade=False, transform=False):
-        """{expression: {'filter': [why]}} for each reference to add whose filter names a property or op it can't
-        apply. Parsed only: nothing resolves or is saved"""
+    def get_reference_filter_errors(data, user=None, cascade=False, transform=False, collection=None):  # pylint: disable=too-many-arguments
+        """{expression: {'filter': [why]}} for each reference to add to the collection whose filter names a property
+        or op it can't apply. Nothing is saved; under FHIR's rules, a reference's source is resolved, as the
+        collection would resolve it, to read the properties it declares"""
         parser = CollectionReferenceParser(data, transform, cascade, user)
         parser.parse()
         errors = {}
         for structure in parser.to_reference_structure():
             reference = CollectionReference(
                 **{**structure, 'valueset': parser.get_formatted_valueset(structure.get('valueset'))})
+            if collection is not None:
+                reference.collection = collection
             filter_errors = reference.get_filter_errors()
             if filter_errors:
                 errors[reference.expression or reference.build_expression()] = {'filter': filter_errors}
@@ -1225,14 +1229,16 @@ class CollectionReference(models.Model):
         'page', LIMIT_PARAM, OFFSET_PARAM, 'sortAsc', 'sortDesc', FACETS_ONLY, BRIEF_PARAM, RAW_PARAM,
         INCLUDE_RETIRED_PARAM, INCLUDE_MAPPINGS_PARAM, INCLUDE_INVERSE_MAPPINGS_PARAM, INCLUDE_EXTRAS_PARAM)
 
+    def ignores_code_case(self, version):
+        """Under FHIR's rules, a concept's code is matched ignoring case in a source that says it isn't case-sensitive
+        (when it has no exact match)"""
+        return not self.is_mapping and self.evaluation.fhir_rules and database_filters.codes_ignore_case(version)
+
     def filter_by_code(self, concept_queryset, system_version):
-        """Its concepts with its code. Under FHIR's rules, in a source that says it isn't case-sensitive, a code with
-        no exact match matches ignoring case; a concept version's code never does, as the versions holding it are
-        found by its exact code"""
+        """Its concepts with its code: exactly, else, as ignores_code_case says, ignoring case"""
         code = decode_string(self.code)
         matched = concept_queryset.filter(mnemonic=code)
-        if self.evaluation.fhir_rules and not self.resource_version and database_filters.codes_ignore_case(
-                system_version) and not matched.exists():
+        if self.ignores_code_case(system_version) and not matched.exists():
             return concept_queryset.filter(mnemonic__iexact=code)
         return matched
 
@@ -1247,17 +1253,36 @@ class CollectionReference(models.Model):
         index's own (a text or relation field) that isn't matched in the database"""
         return prop == 'q' or (prop in Concept.es_fields and prop not in database_filters.DATABASE_FIELDS)
 
+    # the repo versions it's evaluated in, besides its own resolution, as an expansion evaluates it: whether a filter
+    # names a property the source declares is read in these too
+    filter_versions = ()
+
+    def get_declared_filter_properties(self, versions=()):
+        """The codes of the properties declared by the source of its version, of the versions it's evaluated in
+        (filter_versions) and of `versions`"""
+        cache = self.__dict__.setdefault('_declared_filter_properties', {})
+        declared = set()
+        for version in [self.resolve_system_version, *self.filter_versions, *versions]:
+            if version is not None:
+                if version.id not in cache:
+                    cache[version.id] = database_filters.declared_properties(version)
+                declared |= cache[version.id]
+        return declared
+
     def get_database_filter_property(  # pylint: disable=too-many-return-statements,too-many-branches
-            self, filter_def):
-        """get_filter_clause_property under FHIR's rules: (the property, why it can't be applied)"""
+            self, filter_def, versions=()):
+        """get_filter_clause_property under FHIR's rules: (the property, why it can't be applied). A property the
+        source declares (in the versions it's evaluated in too) is read as declared, whatever OCL's own fields are"""
         prop, operator, value = filter_def.get('property'), filter_def.get('op'), filter_def.get('value')
         if prop in self.NON_FILTER_SEARCH_PARAMS or (prop and (to_snake_case(prop) in self.SEARCH_MODIFIERS or (
                 prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES))):
             return None, None
-        if prop and prop not in Concept.es_fields and to_snake_case(prop) in {
+        is_declared = bool(prop) and prop not in database_filters.CODE_PROPERTIES and (
+            prop in self.get_declared_filter_properties(versions))
+        if not is_declared and prop and prop not in Concept.es_fields and to_snake_case(prop) in {
                 *Concept.es_fields, *database_filters.DATABASE_FIELDS}:
             prop = to_snake_case(prop)
-        if self.is_search_filter_property(prop):  # as the search index has always applied them
+        if not is_declared and self.is_search_filter_property(prop):  # as the search index has always applied them
             if operator not in self.ALLOWED_FILTER_OPS:
                 return prop, (f"Filter op '{operator}' is not supported for property '{prop}'. "
                               f"Use one of: {', '.join(self.ALLOWED_FILTER_OPS)}.")
@@ -1266,7 +1291,7 @@ class CollectionReference(models.Model):
             return prop, None
         if prop in database_filters.CODE_PROPERTIES:
             allowed = database_filters.CODE_OPS
-        elif prop and database_filters.is_property(prop, self.resolve_system_version):
+        elif is_declared or (prop and database_filters.is_property(prop, ())):
             allowed = database_filters.PROPERTY_OPS
         else:
             return prop, f"Filter property '{prop}' is not supported."
@@ -1283,11 +1308,11 @@ class CollectionReference(models.Model):
                 return prop, f"Filter regex '{value}' for property '{prop}' can't be run: {error}."
         return prop, None
 
-    def get_filter_clause_property(self, filter_def):
+    def get_filter_clause_property(self, filter_def, versions=()):
         """The property a filter entry matches on; None for a search modifier (exact_match, verbose and the like) or
         a parameter set aside; False for one that can't be applied: a property not allowed, or an op not allowed"""
         if self.filters_in_database:
-            prop, error = self.get_database_filter_property(filter_def)
+            prop, error = self.get_database_filter_property(filter_def, versions)
             return False if error else prop
         prop = filter_def.get('property')
         if filter_def.get('op') not in self.ALLOWED_FILTER_OPS or (
@@ -1385,20 +1410,23 @@ class CollectionReference(models.Model):
         in the version evaluated, if its creator can view it, else in the first value set it names"""
         walk_version = system_version if system_version and system_version.can_view_all_content(
             self.created_by) else get(self.resolve_valueset_versions, '0')
+        versions = [system_version] if system_version else []
+        declared = self.get_declared_filter_properties(versions)
         search_entries = []
         for filter_def in self.filter:  # pylint: disable=not-an-iterable
-            prop = self.get_filter_clause_property(filter_def)
+            prop = self.get_filter_clause_property(filter_def, versions)
             if prop is False:
                 return Concept.objects.none()  # an entry it can't apply never leaves the others to widen it
             if prop is None:
                 continue
-            if self.is_search_filter_property(prop):
+            if prop not in declared and self.is_search_filter_property(prop):
                 search_entries.append((prop, self.get_filter_values(filter_def)))
             elif filter_def['op'] in database_filters.HIERARCHY_OPS and not walk_version:
                 return Concept.objects.none()
             else:
                 queryset = database_filters.DatabaseFilter(
-                    prop, filter_def['op'], filter_def['value'], self, walk_version).apply(queryset)
+                    prop, filter_def['op'], filter_def['value'], self, walk_version,
+                    declared=prop in declared and prop not in database_filters.CODE_PROPERTIES).apply(queryset)
         ids = self._search_ids(queryset, search_entries) if search_entries else list(
             queryset.values_list('id', flat=True))
         if self.version or self.valueset or self.is_static_transform or self.is_intensional_resource_versions_on():
@@ -1590,32 +1618,39 @@ class CollectionReference(models.Model):
     def get_repo_versions_with_resource_version(self, repo_version):
         relation = MAPPING_REFERENCE_TYPE if self.is_mapping else CONCEPT_REFERENCE_TYPE
         _, code, resource_version = self.resource_version_key
+        code_lookup = 'mnemonic__iexact' if self.ignores_code_case(repo_version) else 'mnemonic'
         return repo_version.active_versions.filter(
-            **{f'{relation}__mnemonic': code, f'{relation}__version': resource_version}).distinct()
+            **{f'{relation}__{code_lookup}': code, f'{relation}__version': resource_version}).distinct()
 
     @staticmethod
-    def get_repo_versions_holding_resource_versions(references, repo_version):
+    def get_repo_versions_holding_resource_versions(references, repo_version):  # pylint: disable=too-many-locals
         """Per resource_version_key, the active versions of repo_version's repository holding it, newest first"""
         versions = list(repo_version.active_versions)
         version_ids = [version.id for version in versions]
         keys = {reference.resource_version_key for reference in references}
+        # concepts' codes as ignores_code_case says (the references are evaluated under one evaluation)
+        fold = bool(references) and references[0].ignores_code_case(repo_version)
         holder_ids = {}
         for of_mappings, klass in ((False, Concept), (True, Mapping)):
-            pairs = {
-                (code, resource_version) for key_of_mappings, code, resource_version in keys
-                if key_of_mappings == of_mappings
-            }
+            ignore_case = fold and not of_mappings
+            pairs = {}  # (code as matched, resource version): the keys asking for it
+            for key_of_mappings, code, resource_version in keys:
+                if bool(key_of_mappings) == of_mappings:
+                    pairs.setdefault((code.lower() if ignore_case else code, resource_version), []).append(
+                        (key_of_mappings, code, resource_version))
             if not pairs:
                 continue
             resource = 'mapping' if of_mappings else 'concept'
-            rows = klass.sources.through.objects.filter(**{
-                'source_id__in': version_ids,
-                f'{resource}__mnemonic__in': {code for code, _ in pairs},
-                f'{resource}__version__in': {resource_version for _, resource_version in pairs},
-            }).values_list(f'{resource}__mnemonic', f'{resource}__version', 'source_id')
+            codes = {code for code, _ in pairs}
+            rows = klass.sources.through.objects.filter(
+                In(Lower(f'{resource}__mnemonic'), codes) if ignore_case else models.Q(**{
+                    f'{resource}__mnemonic__in': codes}),
+                source_id__in=version_ids,
+                **{f'{resource}__version__in': {resource_version for _, resource_version in pairs}},
+            ).values_list(f'{resource}__mnemonic', f'{resource}__version', 'source_id')
             for code, resource_version, source_id in rows:
-                if (code, resource_version) in pairs:
-                    holder_ids.setdefault((of_mappings, code, resource_version), set()).add(source_id)
+                for key in pairs.get((code.lower() if ignore_case else code, resource_version), []):
+                    holder_ids.setdefault(key, set()).add(source_id)
         return {key: [version for version in versions if version.id in ids] for key, ids in holder_ids.items()}
 
     def find_repo_version_with_resource_version(self, repo_version, locked_versions=None, holding_versions=None):
@@ -1755,6 +1790,20 @@ class CollectionReference(models.Model):
 
     EXPRESSION_EQUAL_TOKEN = 'eq'  # an = clause written as property:eq=value (filter_to_querystring)
 
+    @classmethod
+    def get_expression_filter_tokens(cls):
+        """{token: op} of the ops an expression writes as property:token=value"""
+        tokens = {op: op for op in {*database_filters.PROPERTY_OPS, *database_filters.CODE_OPS}}
+        tokens.pop(cls.OPERATOR_EQUAL)
+        tokens[cls.EXPRESSION_EQUAL_TOKEN] = cls.OPERATOR_EQUAL
+        return tokens
+
+    @classmethod
+    def reads_as_filter_op(cls, prop):
+        """A property name the parser would read as property:op (extras.label:regex), so written with its own op"""
+        name, _, token = (prop or '').rpartition(':')
+        return bool(name) and token in cls.get_expression_filter_tokens()
+
     # only what splits or changes a value as the parser reads it; spaces stay, so earlier expressions still match
     FILTER_VALUE_ESCAPES = (('%', '%25'), ('&', '%26'), ('=', '%3D'), ('#', '%23'), ('+', '%2B'), ('?', '%3F'))
 
@@ -1775,7 +1824,8 @@ class CollectionReference(models.Model):
             for filter_def in filters:  # pylint: disable=not-an-iterable
                 operator = filter_def.get('op')
                 if self.evaluation.fhir_rules and (
-                        operator not in self.ALLOWED_FILTER_OPS or clauses[filter_def.get('property')] > 1):
+                        operator not in self.ALLOWED_FILTER_OPS or clauses[filter_def.get('property')] > 1 or
+                        self.reads_as_filter_op(filter_def.get('property'))):
                     # as property:op, one clause each, so p=v and p not-in v are two expressions, and two clauses on
                     # one property aren't one (the parser reads p=v&p=w as one in); = as eq
                     token = self.EXPRESSION_EQUAL_TOKEN if operator == self.OPERATOR_EQUAL else operator
@@ -2522,6 +2572,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             _concepts = Concept.objects.none()
             _mappings = Mapping.objects.none()
 
+            ref.filter_versions = ref_system_versions
             unapplied_filters = ref.unapplied_filters
             if unapplied_filters:
                 unresolved_repo_versions.append(ref.to_unresolved_filter())
