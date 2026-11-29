@@ -17,8 +17,8 @@ version the request names. core.fhir.adapters.r4 writes the answer as R4 Paramet
   definition, in the display language, else its code system's, else the default locale, else any.
   `displayLanguage` picks the display among the concept's names in that language; a concept without names is
   displayed by its code.
-- Errors, as FHIRsmith answers them: no code, or no system at the type level, is a 400; a code system that doesn't
-  resolve is a 422 not-found, a code it doesn't hold a 404 (tx-issue-type invalid-code).
+- Errors: no code, or no system at the type level, is a 400; a code system that doesn't resolve is a 422
+  not-found, a code it doesn't hold a 404 (tx-issue-type invalid-code).
 - Cost: a fixed number of queries whatever the size of the code system: resolution, the concept, its names, and as
   asked for, its descriptions, and its parents and children ($cascade's step, a probe and two queries each; more than
   FHIR_LOOKUP_RELATED_LIMIT of either is too costly, a 422), the properties within FHIR_SEARCH_TIMEOUT_MS.
