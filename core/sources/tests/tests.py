@@ -36,7 +36,7 @@ from core.common.tasks import index_source_public_access
 from core.common.tests import OCLTestCase, OCLAPITestCase, OCLAPITransactionTestCase
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
-from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
+from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, release_with_a_link_to_an_older_row
 from core.mappings.documents import MappingDocument
 from core.mappings.models import Mapping
 from core.mappings.tests.factories import MappingFactory
@@ -2093,6 +2093,16 @@ class SourceTest(OCLTestCase):
                 mnemonic=f'child{index}', parent=source1, names=[ConceptNameFactory.build(name=f'child{index}')])
             MappingFactory(from_concept=parent, to_concept=child, parent=source1, map_type='Q-AND-A')
         return parent
+
+    def test_clone_with_cascade_from_a_release_takes_a_child_linked_to_an_older_row(self):
+        """$clone from a release whose child links to an older row of its parent (LOINC 2.81's shape)."""
+        _, release, rows = release_with_a_link_to_an_older_row()
+        target = OrganizationSourceFactory(mnemonic='target')
+
+        added_concepts, _ = target.clone_with_cascade(
+            concept_to_clone=rows['top'], user=target.created_by, repo_version=release, cascade_mappings=False)
+
+        self.assertEqual(sorted(concept.display_name for concept in added_concepts), ['child', 'parent', 'top'])
 
     def test_clone_with_cascade_refuses_over_resource_budget(self):
         parent = self._source_with_wide_concept()

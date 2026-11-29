@@ -36,7 +36,8 @@ from core.concepts.serializers import ConceptListSerializer, ConceptVersionListS
     ConceptVersionDetailSerializer, ConceptMinimalSerializer, ConceptCascadeMinimalSerializer, \
     ConceptLocaleSerializer, ConceptDescriptionSerializer, ConceptLookupListSerializer, \
     ConceptVersionExportSerializer, ConceptChildrenSerializer, ConceptParentsSerializer
-from core.concepts.tests.factories import ConceptNameFactory, ConceptFactory, ConceptDescriptionFactory
+from core.concepts.tests.factories import ConceptNameFactory, ConceptFactory, ConceptDescriptionFactory, \
+    release_with_a_link_to_an_older_row
 from core.concepts.validators import ValidatorSpecifier
 from core.mappings.models import Mapping
 from core.mappings.tests.factories import MappingFactory
@@ -3054,16 +3055,6 @@ class ConceptTest(OCLTestCase):
         # a collection whose URL differs only in case is another collection
         self.assertNotIn(twin_mapping.id, results.values_list('id', flat=True))
 
-    def test_get_hierarchy_concept_urls_versioned(self):
-        source = OrganizationSourceFactory()
-        parent_concept = ConceptFactory(parent=source)
-        child_concept = ConceptFactory(parent=source)
-        child_concept.parent_concepts.add(parent_concept)
-
-        urls = child_concept.get_hierarchy_concept_urls('parent_concepts', versioned=True)
-
-        self.assertEqual(urls, [])  # parent_concept's uri here is unversioned, so nothing qualifies
-
     def test_has_children_via_versioned_object(self):
         source = OrganizationSourceFactory()
         parent_concept = ConceptFactory(parent=source)
@@ -3089,24 +3080,96 @@ class ConceptTest(OCLTestCase):
             self.assertEqual(
                 list(concept.parent_concept_queryset().values_list('uri', flat=True)), [parent_concept.uri])
 
-    def test_get_hierarchy_queryset_versioned_matches_urls(self):
+    def test_get_hierarchy_queryset_matches_a_version_s_rows_by_concept(self):
         source = OrganizationSourceFactory()
         parent_concept = ConceptFactory(parent=source)
         child_concept = ConceptFactory(parent=source)
-        latest_child = child_concept.get_latest_version()
-        latest_child.parent_concepts.add(parent_concept.get_latest_version())
+        latest_parent, latest_child = parent_concept.get_latest_version(), child_concept.get_latest_version()
+        latest_child.parent_concepts.add(latest_parent)
         child_concept.parent_concepts.add(parent_concept)
         version = OrganizationSourceFactory(
             version='v1', mnemonic=source.mnemonic, organization=source.organization)
+        in_version = {'sources': version}
+
+        def ids(concept, relation):
+            return list(concept.get_hierarchy_queryset(relation, version, in_version).values_list('id', flat=True))
+
+        self.assertEqual(ids(parent_concept, 'child_concepts'), [])  # the version holds neither
+
+        version.concepts.add(latest_parent, latest_child)
+
+        for parent in (parent_concept, latest_parent):  # from any row of the concept: the version's rows
+            self.assertEqual(ids(parent, 'child_concepts'), [latest_child.id])
+        for child in (child_concept, latest_child):
+            self.assertEqual(ids(child, 'parent_concepts'), [latest_parent.id])
+        # HEAD: the linked concepts' HEAD rows
+        self.assertEqual(
+            list(parent_concept.get_hierarchy_queryset(
+                'child_concepts', source, {'sources': source}).values_list('uri', flat=True)),
+            [child_concept.uri])
+
+    def test_version_parents_are_read_from_every_row_of_the_concept_the_version_holds(self):
+        _, release, rows = release_with_a_link_to_an_older_row()
+        second_child_row = ConceptFactory(
+            parent=rows['child'].parent, mnemonic='child', version='v2.dup',
+            versioned_object=rows['child'].versioned_object, is_latest_version=False, sources=[release])
+        rows['child'].parent_concepts.clear()
+        second_child_row.parent_concepts.add(rows['parent'])
 
         self.assertEqual(
-            list(parent_concept.get_hierarchy_queryset('child_concepts', version).values_list('uri', flat=True)),
-            [latest_child.uri])
-        self.assertEqual(
-            list(parent_concept.get_hierarchy_queryset('child_concepts', source).values_list('uri', flat=True)),
-            [child_concept.uri])
-        self.assertEqual(
-            parent_concept.get_hierarchy_concept_urls('child_concepts', versioned=True), [latest_child.uri])
+            list(rows['child'].get_version_hierarchy_queryset('parent_concepts', release)), [rows['parent']])
+
+    def test_cascade_in_a_release_follows_a_link_to_an_older_row_of_a_parent(self):
+        """
+        Child's row in the release links to an older row of its parent, one the release doesn't hold (LOINC 2.81's
+        shape). The cascade answers with the release's row of each concept, down and up, flat and as a hierarchy.
+        """
+        _, release, rows = release_with_a_link_to_an_older_row()
+        self.assert_cascade_reaches_every_row(release, rows)
+
+    def test_cascade_in_a_collection_follows_a_link_to_an_older_row_of_a_parent(self):
+        """A collection's expansion holding a release's rows, at HEAD (which walked HEAD rows, none of them in the
+        expansion) and in a version."""
+        _, _, rows = release_with_a_link_to_an_older_row()
+        for version in (HEAD, 'v1'):
+            collection = OrganizationCollectionFactory(version=version)
+            expansion = ExpansionFactory(collection_version=collection)
+            collection.expansion_uri = expansion.uri
+            collection.save()
+            expansion.concepts.add(*rows.values())
+
+            self.assert_cascade_reaches_every_row(collection, rows)
+
+    def test_cascade_in_a_collection_holding_head_rows_reads_their_latest_versions_links(self):
+        """
+        An expansion holding HEAD rows whose links are on their latest versions only (as many LOINC HEAD rows have):
+        each member is read as at HEAD, its own links and its latest version's, at HEAD (as before) and in a version
+        (which found none of them).
+        """
+        source = OrganizationSourceFactory()
+        heads = {code: ConceptFactory(parent=source, mnemonic=code) for code in ('top', 'parent', 'child')}
+        heads['parent'].get_latest_version().parent_concepts.add(heads['top'].get_latest_version())
+        heads['child'].get_latest_version().parent_concepts.add(heads['parent'].get_latest_version())
+        for version in (HEAD, 'v1'):
+            collection = OrganizationCollectionFactory(version=version)
+            expansion = ExpansionFactory(collection_version=collection)
+            collection.expansion_uri = expansion.uri
+            collection.save()
+            expansion.concepts.add(*heads.values())
+
+            self.assert_cascade_reaches_every_row(collection, heads)
+
+    def assert_cascade_reaches_every_row(self, repo_version, rows):
+        every_row = {row.id for row in rows.values()}
+        for root, reverse in ((rows['top'], False), (rows['child'], True)):
+            result = root.cascade(repo_version=repo_version, reverse=reverse)
+            self.assertEqual(set(result['concepts'].values_list('id', flat=True)), every_row, root.mnemonic)
+
+        for root, reverse, last in ((rows['top'], False, rows['child']), (rows['child'], True, rows['top'])):
+            tree = Concept.objects.get(id=root.id).cascade_as_hierarchy(repo_version=repo_version, reverse=reverse)
+            [parent] = tree.cascaded_entries['concepts']
+            self.assertEqual(parent.id, rows['parent'].id)
+            self.assertEqual([concept.id for concept in parent.cascaded_entries['concepts']], [last.id])
 
     def test_get_hierarchy_queryset_for_a_collection_version(self):
         source = OrganizationSourceFactory()

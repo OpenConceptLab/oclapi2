@@ -34,7 +34,8 @@ from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.concepts.search import ConceptFuzzySearch
 from core.concepts.serializers import ConceptListSerializer, ConceptDetailSerializer, ConceptAbstractSerializer
-from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, ConceptDescriptionFactory
+from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, ConceptDescriptionFactory, \
+    release_with_a_link_to_an_older_row
 from core.concepts.views import MetadataToConceptsListView
 from core.integration_tests.test_utils import SourceChildListQueryCountMixin
 from core.mappings.models import Mapping
@@ -2363,6 +2364,24 @@ class ConceptMappingsViewTest(OCLAPITestCase):
 
 
 class ConceptCascadeViewTest(OCLAPITestCase):
+    def test_a_release_whose_child_links_to_an_older_row_of_its_parent(self):
+        """$cascade over a release in LOINC 2.81's shape: child's row links to a row of parent the release doesn't hold.
+        Each concept's release row is reached, down and up, flat and as a hierarchy."""
+        _, release, rows = release_with_a_link_to_an_older_row(released=True)
+        every_concept = sorted(row.versioned_object.uri for row in rows.values())  # $cascade lists versionless urls
+
+        def get(code, query):
+            response = self.client.get(f'{release.uri}concepts/{code}/$cascade/?method=sourceToConcepts&{query}')
+            self.assertEqual(response.status_code, 200, response.data)
+            return response.data
+
+        for code, query in (('top', 'cascadeLevels=*'), ('child', 'cascadeLevels=*&reverse=true')):
+            self.assertEqual(sorted(entry['url'] for entry in get(code, query)['entry']), every_concept, code)
+        for code, query, last in (('top', 'view=hierarchy', 'child'), ('child', 'view=hierarchy&reverse=true', 'top')):
+            [parent] = get(code, query)['entry']['entries']
+            self.assertEqual(parent['url'], rows['parent'].uri)  # the hierarchy view names the release's rows
+            self.assertEqual([entry['url'] for entry in parent['entries']], [rows[last].uri])
+
     def test_get_200_for_source_version(self):  # pylint: disable=too-many-statements
         source1 = OrganizationSourceFactory()
         source2 = OrganizationSourceFactory()
