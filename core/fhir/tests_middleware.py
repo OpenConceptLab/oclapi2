@@ -2,24 +2,43 @@
 import gzip
 import json
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import requests
 from django.conf import settings
+from django.contrib.auth.backends import ModelBackend
 from django.contrib.auth.models import AnonymousUser
 from django.core.handlers.wsgi import WSGIRequest
 from django.http import HttpResponse, JsonResponse, HttpResponseNotFound
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from fhir.resources.R4B.operationoutcome import OperationOutcome
 from lxml import etree
+from rest_framework.authentication import BaseAuthentication, get_authorization_header
+from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.test import APIClient
 
+from core.common.constants import REQUEST_USER_HEADER
 from core.common.exceptions import DeactivatedAccountLoginRefused
+from core.common.tests import OCLTestCase
+from core.concepts.tests.factories import ConceptFactory
 from core.fhir.outcomes import TX_ISSUE_TYPE_SYSTEM
+from core.fhir.tests_search import source
 from core.middlewares.middlewares import FhirErrorMiddleware, FhirMiddleware, RequireAuthenticationMiddleware
+from core.orgs.tests.factories import OrganizationFactory
+from core.url_registry.tests_resolution import set_registry_toggle
+from core.users.tests.factories import UserProfileFactory
 from core.wsgi import application
 
 REQUIRE_AUTHENTICATION = 'core.middlewares.middlewares.RequireAuthenticationMiddleware'
+AUTHENTICATION = 'django.contrib.auth.middleware.AuthenticationMiddleware'
+# anonymous access off, with the middleware where settings.py puts it when REQUIRE_AUTHENTICATION is on
+ANONYMOUS_ACCESS_OFF = {
+    'REQUIRE_AUTHENTICATION': True, 'APPROVED_ANONYMOUS_CLIENTS': [], 'APPROVED_ANONYMOUS_API_KEYS': [],
+    'APPROVED_ANONYMOUS_IPS': [], 'MIDDLEWARE': [
+        *settings.MIDDLEWARE[:settings.MIDDLEWARE.index(AUTHENTICATION) + 1], REQUIRE_AUTHENTICATION,
+        *[name for name in settings.MIDDLEWARE[settings.MIDDLEWARE.index(AUTHENTICATION) + 1:]
+          if name != REQUIRE_AUTHENTICATION]]}
 
 
 def outcome_issue(response):
@@ -246,14 +265,7 @@ class ProductionRequestOffFhirPathsTest(SimpleTestCase):
         self.assertFalse(hasattr(request, 'fhir_content_type_error'))
 
 
-@override_settings(REQUIRE_AUTHENTICATION=True, APPROVED_ANONYMOUS_CLIENTS=[], APPROVED_ANONYMOUS_API_KEYS=[],
-                   APPROVED_ANONYMOUS_IPS=[], MIDDLEWARE=[
-                       *settings.MIDDLEWARE[:settings.MIDDLEWARE.index(
-                           'django.contrib.auth.middleware.AuthenticationMiddleware') + 1],
-                       REQUIRE_AUTHENTICATION,
-                       *[name for name in settings.MIDDLEWARE[settings.MIDDLEWARE.index(
-                           'django.contrib.auth.middleware.AuthenticationMiddleware') + 1:]
-                         if name != REQUIRE_AUTHENTICATION]])
+@override_settings(**ANONYMOUS_ACCESS_OFF)
 class OuterMiddlewareFailureTest(TestCase):
     """An outer middleware failing on a FHIR path (the sign-in provider down) is not a 5xx."""
 
@@ -299,8 +311,27 @@ class RequireAuthenticationOnFhirPathsTest(SimpleTestCase):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(json.loads(response.content), RequireAuthenticationMiddleware.forbidden_response)
 
-    def test_the_global_fhir_base_stays_open(self):
-        self.assertEqual(self.answer('/fhir/CodeSystem/$lookup?system=x&code=1').content, b'ok')
+    def test_anonymous_access_to_the_global_base_is_a_403_outcome(self):
+        for path in ('/fhir/CodeSystem/$lookup?system=x&code=1', '/fhir/CodeSystem/', '/fhir/CodeSystem/6885',
+                     '/fhir/ValueSet/$expand?url=x', '/fhir/ConceptMap/$translate', '/fhir/$versions',
+                     '/fhir/metadata/../CodeSystem/', '/fhir/metadata/CodeSystem/', '/fhir/metadataX'):
+            with self.subTest(path=path):
+                response = self.answer(path)
+                self.assertEqual(response.status_code, 403)
+                self.assertEqual(outcome_issue(response), 'error|login|invalid-data')
+
+        request = self.factory.post('/fhir/CodeSystem/$lookup', '{}', content_type='application/fhir+json')
+        request.user = AnonymousUser()
+        self.assertEqual(RequireAuthenticationMiddleware(lambda request: HttpResponse('ok'))(request).status_code, 403)
+
+    def test_the_global_base_capability_statement_stays_open(self):
+        """A FHIR client reads it before it signs in."""
+        for path in ('/fhir/metadata', '/fhir/metadata/', '/fhir/metadata?mode=terminology', '/fhir/', '/fhir'):
+            with self.subTest(path=path):
+                self.assertEqual(self.answer(path).content, b'ok')
+
+    def test_an_owner_base_capability_statement_still_needs_a_token(self):
+        self.assertEqual(self.answer('/orgs/CIEL/metadata').status_code, 403)
 
     def test_a_refused_sign_in_on_a_fhir_path_is_an_outcome(self):
         middleware = RequireAuthenticationMiddleware(lambda request: HttpResponse('ok'))
@@ -316,6 +347,76 @@ class RequireAuthenticationOnFhirPathsTest(SimpleTestCase):
         response = middleware(self.factory.get('/orgs/CIEL/sources/', HTTP_AUTHORIZATION='Bearer x'))
         self.assertEqual(response.status_code, 401)
         self.assertIn('detail', json.loads(response.content))
+
+
+@override_settings(FHIR_SUBDOMAIN=None, **ANONYMOUS_ACCESS_OFF)
+class TokensAtTheGlobalBaseTest(OCLTestCase):
+    """
+    With anonymous access off, the whole middleware stack lets an OCL API token or a sign-in bearer token through to the
+    global base, GET and POST, and answers no token or a bad one with a 403 outcome (OpenConceptLab/ocl_online#795).
+    """
+    system = 'https://CIELterminology.org'
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        set_registry_toggle(False)  # as in production
+        cls.user = UserProfileFactory(username='fhir-caller')
+        org = OrganizationFactory(mnemonic='CIEL')
+        head = source(org, 'CIEL', canonical_url=cls.system)
+        release = source(org, 'CIEL', 'v1', released=True, canonical_url=cls.system)
+        ConceptFactory(parent=head, mnemonic='117053', sources=[release])
+
+    def lookup(self, **headers):
+        return APIClient().get('/fhir/CodeSystem/$lookup', {'system': self.system, 'code': '117053'}, **headers)
+
+    def assert_answered_for_the_user(self, response):
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(json.loads(response.content)['resourceType'], 'Parameters')
+        self.assertEqual(response[REQUEST_USER_HEADER], 'fhir-caller')
+
+    def test_an_api_token_is_answered(self):
+        self.assert_answered_for_the_user(self.lookup(HTTP_AUTHORIZATION=f'Token {self.user.get_token()}'))
+
+    def test_an_api_token_post_is_answered(self):
+        response = APIClient().post(
+            '/fhir/CodeSystem/$lookup', json.dumps({'resourceType': 'Parameters', 'parameter': [
+                {'name': 'system', 'valueUri': self.system}, {'name': 'code', 'valueCode': '117053'}]}),
+            content_type='application/fhir+json', HTTP_AUTHORIZATION=f'Token {self.user.get_token()}')
+
+        self.assert_answered_for_the_user(response)
+
+    def test_a_sign_in_bearer_token_is_answered(self):
+        """A Keycloak access token, checked by the sign-in service's authentication class."""
+        user = self.user
+
+        class SignInAuthentication(BaseAuthentication):
+            def authenticate(self, request):
+                if get_authorization_header(request) == b'Bearer valid-sign-in-token':
+                    return user, None
+                raise AuthenticationFailed('Invalid token')
+
+        sign_in = SimpleNamespace(
+            authentication_class=SignInAuthentication, token_type='Bearer', authentication_backend_class=ModelBackend)
+        with self.settings(TEST_MODE=False), patch('core.services.auth.core.AuthService.get', return_value=sign_in):
+            self.assert_answered_for_the_user(self.lookup(HTTP_AUTHORIZATION='Bearer valid-sign-in-token'))
+            refused = self.lookup(HTTP_AUTHORIZATION='Bearer expired-sign-in-token')
+
+        self.assertEqual(refused.status_code, 403)
+        self.assertEqual(outcome_issue(refused), 'error|login|invalid-data')
+
+    def test_no_token_or_a_bad_one_is_a_403_outcome(self):
+        for headers in ({}, {'HTTP_AUTHORIZATION': 'Token not-a-token'}):
+            with self.subTest(headers=headers):
+                response = self.lookup(**headers)
+                self.assertEqual(response.status_code, 403)
+                self.assertEqual(outcome_issue(response), 'error|login|invalid-data')
+
+    def test_the_capability_statement_needs_no_token(self):
+        response = APIClient().get('/fhir/metadata')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.content)['resourceType'], 'CapabilityStatement')
 
 
 @patch.dict('rest_framework.throttling.UserRateThrottle.THROTTLE_RATES', {

@@ -181,7 +181,6 @@ class RequireAuthenticationMiddleware(BaseMiddleware):
         '/users/password/reset/',
         '/users/oidc/',
         '/oidc/',
-        '/fhir/',
         '/swagger',
         '/redoc/',
         '/admin/',
@@ -194,6 +193,10 @@ class RequireAuthenticationMiddleware(BaseMiddleware):
         '/toggles',
         '/locales',
         '/events',
+        # the global FHIR base's CapabilityStatement, which a FHIR client reads before it signs in; the rest of the
+        # FHIR API needs a token like any other path (OpenConceptLab/ocl_online#795)
+        '/fhir',
+        '/fhir/metadata',
     }
     forbidden_response = {
         'detail': 'Authentication required. Anonymous API access is disabled.',

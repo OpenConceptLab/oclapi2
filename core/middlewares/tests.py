@@ -228,7 +228,7 @@ class RequireAuthenticationMiddlewareTest(SimpleTestCase):
                 self.assertEqual(response.status_code, 200)
 
     def test_allows_exempt_path_prefixes(self):
-        """Auth, docs, admin, and FHIR prefixes should remain anonymous."""
+        """Auth, docs and admin prefixes should remain anonymous."""
         paths = [
             '/healthcheck/',
             '/users/api-token/',
@@ -238,7 +238,6 @@ class RequireAuthenticationMiddlewareTest(SimpleTestCase):
             '/users/password/reset/',
             '/users/oidc/code-exchange/',
             '/oidc/authenticate/',
-            '/fhir/',
             '/swagger/',
             '/swagger.json',
             '/redoc/',
