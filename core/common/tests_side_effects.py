@@ -88,7 +88,7 @@ class CacheGuardTest(SimpleTestCase):
                     lambda: cache.set('side-effects-test', 'during'), lambda: cache.add('side-effects-new', 1),
                     lambda: cache.delete('side-effects-test'), lambda: cache.set_many({'side-effects-test': 1}),
                     lambda: cache.get_or_set('side-effects-new', 1), lambda: cache.incr('side-effects-test'),
-                    lambda: cache.clear()):
+                    cache.clear):
                 with self.assertRaises(SideEffectRefused):
                     write()
         self.assertEqual(cache.get('side-effects-test'), 'before')
