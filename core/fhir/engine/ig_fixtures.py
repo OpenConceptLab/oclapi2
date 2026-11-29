@@ -149,3 +149,53 @@ def display_languages(variant='en'):
     if variant != 'none':
         resource['language'] = 'en'
     return resource
+
+
+# --- fhir-clean-validate: $validate-code ---
+@fresh
+def inactive():
+    """inactive/codesystem-inactive.json: an active code, one the inactive property marks, one with status retired."""
+    return {'resourceType': 'CodeSystem', 'language': 'en', 'url': f'{TEST}/CodeSystem/inactive', 'version': '0.1.0',
+            'status': 'active', 'content': 'complete', 'caseSensitive': True,
+            'concept': [{'code': 'codeActive', 'display': 'Display Active'},
+                        {'code': 'codeInactive', 'display': 'Display inactive',
+                         'property': [{'code': 'inactive', 'valueBoolean': True}]},
+                        {'code': 'codeRetired', 'display': 'Display Retired',
+                         'property': [{'code': 'status', 'valueCode': 'retired'}]}]}
+
+
+@fresh
+def en_multi():
+    """language/codesystem-en-multi.json, trimmed: English displays, a German designation, a designation with no
+    language."""
+    return {'resourceType': 'CodeSystem', 'language': 'en', 'url': f'{TEST}/CodeSystem/en-multi', 'status': 'active',
+            'content': 'complete', 'caseSensitive': True,
+            'concept': [
+                {'code': 'code1', 'display': 'Display 1', 'designation': [{'language': 'de', 'value': 'Anzeige 1'}]},
+                {'code': 'code2', 'display': 'Display 2', 'designation': [{'value': 'Alternate Display 2'}]}]}
+
+
+@fresh
+def extensions():
+    """extensions/codesystem-extensions.json, trimmed: a withdrawn German designation, a deprecated concept."""
+    return {'resourceType': 'CodeSystem', 'language': 'en', 'url': f'{TEST}/CodeSystem/extensions', 'status': 'active',
+            'content': 'complete', 'caseSensitive': True,
+            'concept': [
+                {'code': 'code2', 'display': 'Display 2', 'designation': [{
+                    'language': 'de', 'value': '2nd Code',
+                    'extension': [{'url': STANDARDS_STATUS, 'valueCode': 'withdrawn'}]}]},
+                {'code': 'code5', 'display': 'Display 5',
+                 'extension': [{'url': STANDARDS_STATUS, 'valueCode': 'deprecated'}]}]}
+
+
+@fresh
+def overload(version='1.0.0'):
+    """overload/codesystem-overload-{1,2}.json: code1 in both versions, code2 with another display in each, code3 only
+    in 1.0.0, code4 only in 2.0.0."""
+    second = version == '2.0.0'
+    return {'resourceType': 'CodeSystem', 'language': 'en', 'url': f'{TEST}/CodeSystem/overload', 'version': version,
+            'status': 'active', 'content': 'complete', 'caseSensitive': True,
+            'concept': [{'code': 'code1', 'display': 'Display 1'},
+                        {'code': 'code2', 'display': 'Display #2' if second else 'Display 2'},
+                        {'code': 'code4', 'display': 'Display 4'} if second else
+                        {'code': 'code3', 'display': 'Display 3'}]}

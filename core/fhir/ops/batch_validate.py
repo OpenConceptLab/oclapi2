@@ -5,9 +5,9 @@ many $validate-code validations, each a `validation` parameter holding a Paramet
 - Every input given at the top level (url, the resources carried, version rules, lenient-display-validation,
   displayLanguage...) applies to every validation, as the IG has it; one an entry gives itself overrides the top-level
   one for that entry, but tx-resource always applies.
-- Each entry is answered as $validate-code answers it (core.fhir.ops.validate_code, so the request-scoped engine when
-  the entry carries terminology resources, the stored path otherwise). On ValueSet, an entry with neither url nor
-  valueSet is a CodeSystem validation; on CodeSystem, every entry is.
+- Each entry is answered as that type's $validate-code answers it (core.fhir.ops.validate_code, so the request-scoped
+  engine when the entry carries terminology resources, the stored path otherwise): on ValueSet, an entry with neither
+  url nor valueSet validates its code in its own code system, as ValueSet/$validate-code does.
 - The answer has one `validation` per entry, in order: its Parameters, or the OperationOutcome of a validation that
   couldn't be performed. One bad entry never fails the batch.
 - Bounds: at most FHIR_TX_BATCH_LIMIT entries, and the terminology resources of the whole batch within the engine's
@@ -108,8 +108,7 @@ def validated(entry, shared, headers, resolver, code_system, deadline):  # pylin
         if time.monotonic() > deadline:
             raise outcomes.TooCostlyError(TOO_LATE, tx_issue_type='too-costly')
         inputs = entry_parameters(entry, shared, headers)
-        on_value_set = not code_system and ('url' in inputs or 'valueSet' in inputs)
-        validate = validate_value_set if on_value_set else validate_code_system
+        validate = validate_code_system if code_system else validate_value_set
         return {'answer': validate(inputs, resolver)}
     except Exception as ex:  # pylint: disable=broad-exception-caught
         return {'outcome': outcomes.outcome_for_exception(ex)[1]}

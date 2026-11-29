@@ -138,10 +138,18 @@ MESSAGES = {
         VALUESET_VALUE_MISMATCH_DEFAULT="The coding's version '{version}' of the code system '{system}' is not the "
                                         "default version '{used}'",
         VALUESET_VALUE_MISMATCH_CHANGED="The coding's version '{version}' of the code system '{system}' is not "
-                                        "version '{used}', which the version parameter '{rule}' makes the value set "
-                                        "use",
-        VALUESET_VERSION_CHECK="The value set uses version '{version}' of the code system '{system}', but "
-                               "check-system-version asks for '{check}'",
+                                        "version '{used}', which the version parameter '{rule}' requires",
+        VALUESET_VERSION_CHECK="Version '{version}' of the code system '{system}' is used, but check-system-version "
+                               "asks for '{check}'",
+    ),
+    # --- fhir-clean-validate: $validate-code ---
+    **define(
+        coding_not_of_code_system="The coding's system '{system}' is not the code system '{url}' this validates "
+                                  "against",
+        coding_version_not_of_code_system="The coding's version '{version}' is not version '{used}' of the code "
+                                          "system '{system}' this validates against",
+        codings_not_codings="Each of {name}'s codings must be a Coding",
+        coding_not_coding="{name} must be a Coding, its system, version, code and display text",
     ),
 }
 

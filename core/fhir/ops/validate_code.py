@@ -10,8 +10,8 @@ valid, with what OCL knows about it. core.fhir.adapters.r4 writes the answer as 
   display; `display` must be one of the concept's names (ignoring case); a retired concept is valid but flagged
   inactive, with a warning. The code system is the instance, else url (and version), else a coding's system; a
   coding of another system is result false (invalid-data). A code system that doesn't resolve answers result false
-  with a not-found issue and x-caused-by-unknown-system, as FHIRsmith does, with or without a code. Then a code is
-  required (400), and a url.
+  with a not-found issue and x-caused-by-unknown-system, as the IG's test cases have it, with or without a code. Then a
+  code is required (400), and a url.
 - ValueSet: membership is the resolved version's default expansion: the code, from a concept whose code system is
   `system` (and `systemVersion`), in a code system version the caller is shown, released or not. The version
   answered is a live release the caller is shown that holds the member's row: the expansion's explicit pin, then
@@ -20,8 +20,8 @@ valid, with what OCL knows about it. core.fhir.adapters.r4 writes the answer as 
   or an unreleased version). Not a member: result false (not-in-vs), with what the code system itself says of the code
   (unknown system, unknown code, or its display). A value set that doesn't resolve is a 422 not-found OperationOutcome.
   Without url (and not at the instance level), the code is checked in its code system alone, as OCL has always answered.
-- Issues carry FHIRsmith's message ids (operationoutcome-message-id) and expressions, so clients and the parity
-  suite compare them by kind; `message` joins their texts.
+- Issues carry the message ids of the IG's test cases (operationoutcome-message-id) and expressions, so clients and
+  the parity suite compare them by kind; `message` joins their texts.
 - A request that carries terminology resources (tx-resource, an inline valueSet or codeSystem) is answered by the
   request-scoped engine (core.fhir.engine), except that a url naming a stored value set none of them has comes back
   here. The engine reads stored code systems and value sets through core.fhir.stored, so a codeableConcept with
@@ -57,7 +57,7 @@ def issue(coding, part, kind, message_id, message):
                           tx_issue_type=tx_issue_type, message_id=message_id)
 
 
-# kind: (severity, issue type, tx-issue-type), as FHIRsmith reports each
+# kind: (severity, issue type, tx-issue-type), as the IG's test cases report each
 KINDS = {
     'unknown-system': ('error', 'not-found', 'not-found'),
     'unknown-code': ('error', 'code-invalid', 'invalid-code'),

@@ -1,10 +1,11 @@
 """
 CodeSystem/$validate-code and ValueSet/$validate-code (SVCM ITI-99, FHIR R4 $validate-code) at the global base /fhir/
 and at owner bases, GET and POST, at the type and instance levels, with the URL registry toggle off and on: the
-answer's code, system, version used and display; FHIRsmith's issues and message ids (unknown system or version, unknown
-code, wrong display, inactive, not in the value set); value set membership from the resolved release's default
-expansion; a value set that doesn't resolve is a 422 OperationOutcome; whatever the caller isn't shown answers as
-missing; a fixed number of queries. OpenConceptLab/ocl_online#451.
+answer's code, system, version used and display; the issues and message ids of the HL7 Terminology Ecosystem IG's test
+cases (unknown system or version, unknown code, wrong display, inactive, not in the value set); value set membership
+from the resolved release's default expansion; a value set that doesn't resolve is a 422 OperationOutcome; whatever the
+caller isn't shown answers as missing; a fixed number of queries; a CodeableConcept of several codings answered by the
+request-scoped engine. OpenConceptLab/ocl_online#451, OpenConceptLab/ocl_online#452.
 """
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
@@ -132,10 +133,18 @@ class ValidateCodeCases(OpsCorpusMixin):
         response = self.post('$validate-code', [{'name': 'codeableConcept', 'valueCodeableConcept': {
             'coding': [{'system': CIEL, 'code': '117053', 'display': 'Infectious enteritis'}]}}])
         self.assertTrue(self.answer(response)['result'])
+        # several codings: the request-scoped engine answers, by the IG's rules for a CodeableConcept (valid when a
+        # coding validates and nothing is wrong with the others)
         response = self.post('$validate-code', [{'name': 'codeableConcept', 'valueCodeableConcept': {
             'coding': [{'system': CIEL, 'code': '117053'}, {'system': ICD10, 'code': 'S20.4'}]}}])
-        self.assert_outcome(response, 400, 'not-supported', 'not-supported')
-        self.assertEqual(response.data['issue'][0]['expression'], ['codeableConcept'])
+        answer = self.answer(response)
+        self.assertEqual((answer['result'], answer['code'], answer['system']), (True, '117053', CIEL))
+        response = self.post('$validate-code', [{'name': 'codeableConcept', 'valueCodeableConcept': {
+            'coding': [{'system': CIEL, 'code': '117053'}, {'system': ICD10, 'code': 'X99.99'}]}}])
+        answer = self.answer(response)
+        self.assertFalse(answer['result'])
+        self.assertEqual(answer['issues'], [
+            'error|code-invalid|invalid-code|CodeableConcept.coding[1].code|Unknown_Code_in_Version'])
         for parameter, expression in (({'name': 'url', 'valueBoolean': True}, 'url'),
                                       ({'name': 'coding', 'valueCoding': {'system': CIEL, 'code': 7}}, 'coding')):
             response = self.post('$validate-code', [parameter, {'name': 'code', 'valueCode': '117053'}])
