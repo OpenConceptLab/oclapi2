@@ -95,6 +95,10 @@ class NewestAndPickTest(SimpleTestCase):
         self.assertEqual(found, {'1.0.0-rc.1'})
         self.assertEqual(newest(['1.0.0', '1.0.0-rc.1'], 'semver'), '1.0.0')
 
+    def test_a_digit_that_is_not_decimal_is_text(self):
+        self.assertEqual(newest(['1', '\u00b2'], 'natural'), '\u00b2')
+        self.assertEqual(newest(['2', '10'], 'natural'), '10')
+
     def test_pick_the_newest_that_matches(self):
         known = ['1.0.0', '1.2.0', '2.4.0']
         self.assertEqual(pick('1.x.x', known), '1.2.0')

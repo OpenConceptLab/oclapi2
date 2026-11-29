@@ -2336,7 +2336,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         if should_reevaluate and system_versions:
             namespace = owner_namespace
             evaluated_entry_keys.add((self.SYSTEM_VERSION_UNRESOLVED_TYPE,))
-            for _system, version in self.resolve_system_version_entries(system_versions, namespace, evaluation):
+            for _system, version in self.resolve_system_version_entries(system_versions, namespace, build_evaluation):
                 # unresolved is None here too, as a reference resolving the same URL itself would get
                 _system_version_cache[f"{namespace or 'NONE'}-{_system}-NONE"] = version if version.id else None
                 if version.id:

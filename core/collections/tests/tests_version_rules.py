@@ -209,6 +209,11 @@ class VersionAlgorithmTest(VersionRulesTestMixin, OCLTestCase):
             self.assertEqual(self.expand(**parameters), {'code1', 'code2', 'code3'})
         self.assertEqual([call.args[0] for call in toggle_get.call_args_list].count(EXPANSION_FHIR_RULES_TOGGLE), 1)
 
+    def test_a_wildcard_system_version_reads_the_toggle_once_a_build(self):
+        with patch.object(Toggle, 'get', wraps=Toggle.get) as toggle_get:
+            self.assertEqual(self.expand(**{'system-version': f'{CODE_SYSTEM}|1.0.x'}), {'code1'})
+        self.assertEqual([call.args[0] for call in toggle_get.call_args_list].count(EXPANSION_FHIR_RULES_TOGGLE), 1)
+
     def test_the_toggle_turns_the_rules_on_for_an_expansion_given_no_evaluation(self):
         Source.objects.filter(id=self.source.id).update(version_algorithm='semver')
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
@@ -291,6 +296,23 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         self.release('1.3.0+build', 'code1')
         self.reference(system=CODE_SYSTEM, version='1.3.0%2Bbuild')  # the resolver decodes a version: + is a space
         self.assertEqual(self.expand(ON, **{'check-system-version': f'{CODE_SYSTEM}|1.3.0%2Bbuild'}), {'code1'})
+        self.assertEqual(self.unresolved(), [])
+
+    def test_parameters_naming_the_code_system_by_its_ocl_path(self):
+        self.reference(system=CODE_SYSTEM, version='1.0.0')
+        self.assertEqual(self.expand(ON, **{'check-system-version': f'{self.source.uri}|1.x'}), {'code1', 'code2'})
+        self.assertEqual(self.unresolved(), [])
+
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(self.expand(ON, **{'system-version': f'{self.source.uri}|9.x'}), {'code1', 'code2'})
+        self.assertEqual(self.unresolved('reference.system')[0]['parameter'], f'{self.source.uri}|9.x')
+
+    def test_a_reference_to_a_concept_version_keeps_its_own_resolution(self):
+        set_toggle('RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE', True)
+        code3 = self.concepts['code3'].get_latest_version()
+        self.reference(system=self.source.uri, code='code3', resource_version=code3.version)
+        self.assertEqual(self.expand(OFF), {'code3'})
+        self.assertEqual(self.expand(ON, **self.FORCE, **self.CHECK), {'code3'})
         self.assertEqual(self.unresolved(), [])
 
     def test_a_failed_check_is_its_own_health_reason(self):

@@ -51,7 +51,7 @@ def semver_key(version):
 
 def natural_key(version):
     """Runs of digits as numbers, the rest as text."""
-    return tuple((0, int(part)) if part.isdigit() else (1, part) for part in re.split(r'(\d+)', version))
+    return tuple((0, int(part)) if part.isdecimal() else (1, part) for part in re.split(r'(\d+)', version))
 
 
 KEYS = {  # each algorithm's sort key, None for a version it doesn't fit

@@ -19,8 +19,7 @@ counts.
 from django.utils.functional import cached_property
 
 from core.collections.constants import VERSION_CHECK_FAILED_TYPE
-from core.collections.evaluation import ExpansionEvaluation
-from core.common.utils import decode_string, drop_version, is_canonical_uri
+from core.common.utils import decode_string, drop_version, is_canonical_uri, split_canonical
 from core.common.versions import matches
 
 SYSTEM_VERSION = 'system-version'
@@ -35,8 +34,9 @@ def entries_of(value):
 
 
 def repository_url_of(klass, url, namespace, evaluation):
-    """The URL of the repository `url` names, whatever version it names; None when there's none"""
-    url, _ = ExpansionEvaluation.split_version(url)
+    """The URL of the repository `url` names, whatever version it names (url|version, or in an OCL path); None when
+    there's none"""
+    url, _ = split_canonical(url)
     if not is_canonical_uri(url):
         url = drop_version(url if url.endswith('/') else url + '/')
     repository, _ = evaluation.resolve(klass, url, namespace)
@@ -92,7 +92,7 @@ class VersionRules:
         klass = Collection if name == DEFAULT_VALUESET_VERSION else Source
         rules = {}
         for entry in self.parameters[name]:
-            url, spec = ExpansionEvaluation.split_version(entry)
+            url, spec = split_canonical(entry)  # a canonical URL or an OCL path, |version
             version, _ = self.evaluation.resolve(klass, url, self.namespace, spec)
             repository_url = drop_version(version.uri) if version.id else \
                 repository_url_of(klass, url, self.namespace, self.evaluation)
@@ -101,13 +101,18 @@ class VersionRules:
                 rules[repository_url] = VersionRule(entry, spec, version if version.id else None)
         return rules
 
+    @staticmethod
+    def applies_to(reference):
+        """A reference to a code system, but not one to a concept or mapping version, which keeps its own resolution"""
+        return bool(reference.system) and not reference.resource_version
+
     def rule_for(self, reference):
         """
         The parameter that decides the version of the code system a reference names, in the IG's order:
         force-system-version; then, for a reference that names no version, system-version, then check-system-version.
         None: the reference's own version, else OCL's default.
         """
-        if not reference.system or not (self.force or self.system_version or self.check):
+        if not self.applies_to(reference) or not (self.force or self.system_version or self.check):
             return None
         repository_url = reference.system_repository_url
         if repository_url in self.force:
@@ -118,7 +123,7 @@ class VersionRules:
 
     def failed_checks(self, reference, versions):
         """A failed check entry for each of the versions a reference used that its check-system-version doesn't name"""
-        rule = self.check.get(reference.system_repository_url) if self.check and reference.system else None
+        rule = self.check.get(reference.system_repository_url) if self.check and self.applies_to(reference) else None
         if not rule:
             return []
         return [
