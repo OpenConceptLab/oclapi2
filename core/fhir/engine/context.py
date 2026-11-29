@@ -50,11 +50,17 @@ def split(url, version):
     return url, version or None
 
 
-def is_global_supplement(resource):
-    """Whether a carried code system is a global supplement (codesystem-supplement-global)."""
-    return resource.is_supplement and any(
+def marked_global(resource):
+    """Whether a resource (as given, or read) says it's global (codesystem-supplement-global)."""
+    extensions = resource.get('extension')
+    return isinstance(extensions, list) and any(
         isinstance(item, dict) and item.get('url') == GLOBAL_SUPPLEMENT and item.get('valueBoolean') is True
-        for item in resource.get('extension') or [])
+        for item in extensions)
+
+
+def is_global_supplement(resource):
+    """Whether a carried code system is a global supplement."""
+    return resource.is_supplement and marked_global(resource)
 
 
 class StoredRepository:  # pylint: disable=too-few-public-methods

@@ -18,7 +18,7 @@ import core.fhir.stored  # pylint: disable=unused-import  # installs the stored 
 from core.fhir import outcomes
 from core.fhir.engine import expand, messages
 from core.fhir.engine.context import (
-    BUILD_LIMIT_FACTOR, GLOBAL_SUPPLEMENT, StoredContent, StoredRepository, TxContext, limits)
+    BUILD_LIMIT_FACTOR, StoredContent, StoredRepository, TxContext, limits, marked_global)
 from core.fhir.engine.outcome import Issue
 from core.fhir.engine.params import ParameterError, TxParameters
 from core.fhir.engine.resources import RequestResources, ResourceError, TooManyResources, is_absolute_url
@@ -104,11 +104,9 @@ def refuse_supplements_on_stored(parameters):
     carries globally (codesystem-supplement-global) or names (useSupplement) is refused as not supported, since the
     stored path reads none and would ignore it. One about another code system is refused too: never ignored.
     """
-    if 'useSupplement' in parameters:
-        raise outcomes.NotSupportedError(SUPPLEMENTS_ON_STORED, expression='useSupplement',
-                                         tx_issue_type='not-supported', status_code=422)
-    if any(map(global_supplement, carried_resources(parameters))):
-        raise outcomes.NotSupportedError(SUPPLEMENTS_ON_STORED, expression='tx-resource',
+    named = 'useSupplement' in parameters
+    if named or any(map(global_supplement, carried_resources(parameters))):
+        raise outcomes.NotSupportedError(SUPPLEMENTS_ON_STORED, expression='useSupplement' if named else 'tx-resource',
                                          tx_issue_type='not-supported', status_code=422)
 
 
@@ -126,10 +124,7 @@ def top_level(parameters, resource_type):
 
 def global_supplement(resource):
     """Whether the resource, as given, is a global supplement (codesystem-supplement-global)."""
-    extensions = resource.get('extension')
-    return resource.get('content') == 'supplement' and isinstance(extensions, list) and any(
-        isinstance(ext, dict) and ext.get('url') == GLOBAL_SUPPLEMENT and ext.get('valueBoolean') is True
-        for ext in extensions)
+    return resource.get('content') == 'supplement' and marked_global(resource)
 
 
 def takes_codeable_concept(parameters, resource_type):
