@@ -271,14 +271,14 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         """Whether evaluating an import of `version` here loops: it leads back to a version being evaluated, or to
         itself, directly or through others"""
         if version.id not in self._looping:
-            self._looping[version.id] = self.visit(version, set(), {})
+            self._looping[version.id] = self.visit(version, set(self.chain), {})  # its route leads back too
         return self._looping[version.id]
 
     def visit(self, version, open_ids, loop_free):
-        """Depth first, `open_ids` the versions on the route here; `loop_free`, {(version id, the parameters reaching
-        it): the versions it leads to} for those found to lead nowhere back, which another route loops through when
-        one of those versions is on it"""
-        if version.id in self.root.chain or version.id in open_ids:
+        """Depth first, `open_ids` the versions on the route here, from the versions being evaluated; `loop_free`,
+        {(version id, the parameters reaching it): the versions it leads to} for those found to lead nowhere back, which
+        another route loops through when one of those versions is on it"""
+        if version.id in open_ids:
             return True
         child = self.child(version)
         key = (version.id, child.signature)

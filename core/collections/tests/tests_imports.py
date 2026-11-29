@@ -613,6 +613,15 @@ class LoopTest(ImportsTestMixin, OCLTestCase):
         expansion.save()
         self.assertTrue(ValueSetImports(on(), self.collection, {}).leads_back(releases['2.0.0']))
 
+    def test_a_loop_back_to_an_import_being_evaluated_again_is_one(self):
+        """Its references, evaluated again inside it, are within its route: one leading back to it loops"""
+        middle = self.value_set('http://example.org/ValueSet/middle', members=['code1'])
+        back = self.value_set('http://example.org/ValueSet/back', members=['code1'])
+        self.import_reference('http://example.org/ValueSet/middle', collection=back)
+        imports = ValueSetImports(on(), self.collection, {})
+        self.assertFalse(imports.leads_back(back))
+        self.assertTrue(imports.inner(middle).leads_back(back))
+
     def test_an_import_that_reaches_a_loop_elsewhere_adds_nothing(self):
         first = self.value_set('http://example.org/ValueSet/first', members=['code1'])
         second = self.value_set('http://example.org/ValueSet/second', members=['code1'])
