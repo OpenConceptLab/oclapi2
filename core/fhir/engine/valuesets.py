@@ -1,0 +1,367 @@
+"""
+A value set's compose, resolved for one request: what $validate-code asks one code at a time and $expand walks.
+
+- Each include and exclude is a ConceptSource: a code system (its version by the request's version rules,
+  core.fhir.engine.context), then its enumerated concepts (with the value set's own display, designations and
+  extensions for each) or its filters, all of which apply; and the value sets it imports, carried, built in, stored, or
+  contained (#id, inside the value set that contains them). A code system and imports in one include intersect, as
+  FHIR defines; includes add up; excludes take away, an exclude that states a version only from that version.
+- compose.inactive false leaves inactive codes out. The request's own inputs (activeOnly, the text filter, paging,
+  nesting) are the operations'.
+- Membership is True, False, or None when the answer depends on something unknown: a code system or version the
+  request doesn't resolve, a fragment that doesn't have the code, an import that can't be found.
+- What the IG makes an error of the definition is raised (vs-invalid, a 4xx): an import of itself, directly or through
+  others (a value set imported twice by different routes is not); a filter with no value; a filter or modifier
+  extension the code system or server doesn't understand; a regex RE2 can't run. A missing import is reported in
+  `issues` and leaves membership open, as $validate-code reports it.
+- Walking is bounded by the request's build limit and deadline.
+"""
+from collections import namedtuple
+
+from core.fhir.engine import api, messages
+from core.fhir.engine.context import StoredRepository, split
+from core.fhir.engine.outcome import Issues
+
+# system, version, code; provider and concept (the code system's handle: None for a stored import's member);
+# vs_concept, the value set's own entry for it when enumerated (or a stored import's expansion entry); source, the
+# ConceptSource it came from
+Member = namedtuple('Member', 'system version code provider concept vs_concept source')
+Membership = namedtuple('Membership', 'result members excluded unknown')
+ValueSetInfo = namedtuple('ValueSetInfo', 'url version status experimental standards_status')
+HIERARCHY_FILTERS = ('is-a', 'descendent-of', 'generalizes')
+STANDARDS_STATUS = 'http://hl7.org/fhir/StructureDefinition/structuredefinition-standards-status'
+CHECK_EVERY = 200  # members walked between deadline checks
+
+
+def unique(values):
+    return list(dict.fromkeys(value for value in values if value))
+
+
+def refused(key, expression=None, **values):
+    return messages.issue('error', 'invalid', 'vs-invalid', key, expression=expression, **values)
+
+
+class ConceptSource:  # pylint: disable=too-many-instance-attributes
+    """One include or exclude."""
+
+    def __init__(self, compose, role, index, data):
+        self.compose, self.role, self.data = compose, role, data
+        self.path = f'ValueSet.compose.{role}[{index}]'
+        self.system, self.version_stated = data.get('system'), data.get('version')
+        self.concepts, self.filters = data.get('concept') or [], data.get('filter') or []
+        self.kind = 'import' if not self.system else 'concept' if self.concepts else \
+            'filter' if self.filters else 'system'
+        self.hierarchical = self.kind == 'system' or (
+            self.kind == 'filter' and any(item.get('op') in HIERARCHY_FILTERS for item in self.filters))
+        self.check_definition()
+        self.resolution = compose.context.code_system(self.system, self.version_stated) if self.system else None
+        provider = self.provider
+        self.concept_sets = [self.concept_set(index, item) for index, item in enumerate(self.filters)] \
+            if provider and not self.concepts else []
+        fold = provider is not None and not provider.is_case_sensitive()
+        self.enumerated = {(item['code'].casefold() if fold else item['code']): item for item in self.concepts}
+        self.imports = [compose.import_of(reference) for reference in data.get('valueSet') or []]
+
+    @property
+    def provider(self):
+        return self.resolution.provider if self.resolution else None
+
+    @property
+    def version(self):
+        return self.resolution.version if self.resolution else None
+
+    @property
+    def scoped(self):
+        """An exclude that states its version removes codes from that version only."""
+        return bool(self.version_stated)
+
+    def check_definition(self):
+        for path, element in [(self.path, self.data), *(
+                (f'{self.path}.filter[{index}]', item) for index, item in enumerate(self.filters))]:
+            for extension in element.get('modifierExtension') or []:
+                raise refused('VALUESET_MODIFIER_EXTENSION_UNKNOWN', path, url=extension.get('url'))
+        for index, item in enumerate(self.filters):
+            if not item.get('value'):
+                raise refused('UNABLE_TO_HANDLE_SYSTEM_FILTER_WITH_NO_VALUE', f'{self.path}.filter[{index}]',
+                              system=self.system, property=item.get('property'), op=item.get('op'))
+
+    def concept_set(self, index, item):
+        values = {'system': self.system, 'property': item.get('property'), 'op': item.get('op'),
+                  'value': item.get('value')}
+        try:
+            return self.provider.filter(item.get('property'), item.get('op'), item.get('value'))
+        except api.FilterNotSupported as error:
+            raise refused('filter_not_supported', f'{self.path}.filter[{index}]', **values) from error
+        except api.FilterError as error:
+            raise refused('filter_invalid', f'{self.path}.filter[{index}]', error=str(error), **values) from error
+
+    @property
+    def closed(self):
+        return all(concept_set.closed for concept_set in self.concept_sets) and \
+            all(item.closed for item in self.imports if item is not None)
+
+    def entry_for(self, concept):
+        code = self.provider.code(concept)
+        return self.enumerated.get(code.casefold() if not self.provider.is_case_sensitive() else code)
+
+    def selects(self, concept):
+        """Whether the code system part (enumerated concepts, else every filter) selects a concept: (bool, entry)."""
+        if self.compose.inactive_left_out and self.provider.is_inactive(concept):
+            return False, None
+        if self.concepts:
+            entry = self.entry_for(concept)
+            return entry is not None, entry
+        return all(concept in concept_set for concept_set in self.concept_sets), None
+
+    def member(self, concept, entry=None):
+        provider = self.provider
+        return Member(self.system, self.version, provider.code(concept), provider, concept, entry, self)
+
+    def system_holds(self, system, code):
+        """(the code system part's members with this code, the resolutions that kept the answer open)."""
+        if system != self.system:
+            return [], []
+        provider = self.provider
+        if provider is None:
+            return [], [self.resolution]
+        concept = provider.locate(code)
+        if concept is None:
+            return [], [self.resolution] if provider.content_mode() == 'fragment' else []
+        chosen, entry = self.selects(concept)
+        return [self.member(concept, entry)] if chosen else [], []
+
+    def holds(self, system, code, version=None):
+        """(its members with this code, the resolutions that kept the answer open, whether an import did)."""
+        members = None
+        if self.system:
+            members, unknown = self.system_holds(system, code)
+            if not members:
+                return [], unknown, False
+        for imported in self.imports:
+            if imported is None:
+                return [], [], True
+            found = imported.matches(system, code, version)
+            if not found.result:
+                return [], list(found.unknown), found.result is None
+            if members is None:
+                members = [item._replace(source=self) for item in found.members]
+        return members or [], [], False
+
+    def removes(self, member):
+        """Whether this exclude takes a member away."""
+        if self.system and self.scoped and member.version != self.version:
+            return False
+        return bool(self.holds(member.system, member.code, member.version)[0])
+
+    def candidates(self):
+        provider = self.provider
+        if self.concepts:
+            for entry in self.concepts:
+                concept = provider.locate(entry.get('code'))
+                if concept is not None:
+                    yield concept, entry
+        elif self.concept_sets:
+            first, *others = self.concept_sets
+            for concept in first:
+                if all(concept in other for other in others):
+                    yield concept, None
+        else:
+            for concept in provider.iterate_all():
+                yield concept, None
+
+    def members(self):
+        """Its members, for walking."""
+        if self.system:
+            if self.provider is None:
+                return
+            for concept, entry in self.candidates():
+                if self.compose.inactive_left_out and self.provider.is_inactive(concept):
+                    continue
+                code = self.provider.code(concept)
+                if all(item is not None and item.matches(self.system, code, self.version).result
+                       for item in self.imports):
+                    yield self.member(concept, entry)
+            return
+        if not self.imports or self.imports[0] is None:
+            return
+        first, *others = self.imports
+        for found in first.walk():
+            if all(item is not None and item.matches(found.system, found.code, found.version).result
+                   for item in others):
+                yield found._replace(source=self)
+
+
+class StoredImport:
+    """A stored value set (an api.ValueSetProvider) that a carried one imports."""
+    closed, issues, unknown, used_code_systems, used_value_sets = True, Issues(), [], [], []
+
+    def __init__(self, context, provider):
+        self.context, self.provider = context, provider
+        status = provider.status() or {}
+        self.value_sets = [ValueSetInfo(provider.url(), provider.version(), status.get('status'),
+                                        status.get('experimental'), status.get('standards_status'))]
+        self.canonical = f'{provider.url()}|{provider.version()}' if provider.version() else provider.url()
+
+    def matches(self, system, code, version=None):
+        found = [Member(system, version, code, provider, concept, None, None)
+                 for provider, concept in self.provider.members(system, code, version)]
+        return Membership(bool(found), found, False, [])
+
+    def walk(self):
+        expansion = self.provider.expansion(self.context.params, self.context.build_limit).get('expansion') or {}
+        for entry in expansion.get('contains') or []:
+            yield Member(entry.get('system'), entry.get('version'), entry.get('code'), None, None, entry, None)
+
+    def systems_for_code(self, code):
+        return list(self.provider.systems_for_code(code))
+
+
+class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
+    """A value set (a TxResource) with its compose resolved for the request (`context`)."""
+
+    def __init__(self, context, value_set, chain=()):
+        self.context, self.resource, self.data = context, value_set, value_set.data
+        self.url, self.version = value_set.url, value_set.version
+        self.key = self.key_of(value_set)
+        self.chain = (*chain, self.key)
+        self.issues = Issues()
+        compose = self.data.get('compose') if isinstance(self.data.get('compose'), dict) else {}
+        self.inactive_left_out = compose.get('inactive') is False
+        self.imported = []
+        self.includes = [ConceptSource(self, 'include', index, item)
+                         for index, item in enumerate(compose.get('include') or [])]
+        self.excludes = [ConceptSource(self, 'exclude', index, item)
+                         for index, item in enumerate(compose.get('exclude') or [])]
+
+    @staticmethod
+    def key_of(resource):
+        """What identifies a value set in a chain of imports."""
+        if resource.container is not None:
+            return f'{ValueSetCompose.key_of(resource.container)}#{resource.id}'
+        return resource.canonical or f'#{id(resource.data)}'
+
+    # --- imports ---
+    def import_of(self, reference):
+        """The value set an include or exclude imports (a ValueSetCompose or StoredImport), or None, reported."""
+        pinned = None
+        if isinstance(reference, str) and reference.startswith('#'):
+            target = self.resource.contained(reference)
+        else:
+            url, version = split(reference, None)
+            if not version:
+                version = pinned = self.context.params.default_value_set_versions.get(url)
+            target = self.context.value_set(url, version)
+            if isinstance(target, StoredRepository):
+                provider = self.context.value_set_provider(target)
+                target = StoredImport(self.context, provider) if provider else None
+        if target is None:
+            if pinned:
+                self.issues.add(messages.issue('error', 'not-found', 'not-found', 'VS_EXP_IMPORT_UNK_PINNED',
+                                               value_set=url, version=pinned))
+            else:
+                self.issues.add(messages.issue('error', 'not-found', 'not-found', 'Unable_to_resolve_value_Set_',
+                                               value_set=reference))
+            return None
+        if pinned:
+            entry = ('default-valueset-version', f'{url}|{pinned}')
+            if entry not in self.context.rules_used:
+                self.context.rules_used.append(entry)
+        if not isinstance(target, StoredImport):
+            if self.key_of(target) in self.chain:
+                raise messages.issue('error', 'processing', 'vs-invalid', 'VALUESET_CIRCULAR_REFERENCE',
+                                     value_set=reference)
+            target = ValueSetCompose(self.context, target, self.chain)
+        self.imported.append(target)
+        return target
+
+    # --- what it holds ---
+    def matches(self, system, code, version=None):
+        """Membership of one code (a Membership)."""
+        members, unknown, still_open = [], [], False
+        for source in self.includes:
+            found, kept_open, imported_open = source.holds(system, code, version)
+            members += found
+            unknown += kept_open
+            still_open = still_open or imported_open
+        if not members:
+            return Membership(None if unknown or still_open else False, [], False, unknown)
+        remaining = [member for member in members if not self.removed(member)]
+        return Membership(bool(remaining), remaining, not remaining, unknown)
+
+    def removed(self, member):
+        return any(source.removes(member) for source in self.excludes)
+
+    def walk(self):
+        """Every member, each code of each version once, in order: bounded by the build limit and the deadline."""
+        seen, count = set(), 0
+        for source in self.includes:
+            for member in source.members():
+                count += 1
+                if count > self.context.build_limit:
+                    raise messages.issue('error', 'too-costly', 'too-costly', 'VALUESET_TOO_COSTLY',
+                                         value_set=self.url or '', limit=self.context.expansion_limit)
+                if count % CHECK_EVERY == 0:
+                    self.context.check_time()
+                key = (member.system, member.version, member.code)
+                if key not in seen and not self.removed(member):
+                    seen.add(key)
+                    yield member
+
+    def systems_for_code(self, code):
+        """The code systems in which the value set holds the code (to infer a coding's system). One it includes that
+        the request doesn't know stops inference (a 4xx, as the IG has it)."""
+        systems = []
+        for source in self.includes:
+            if source.resolution is not None and source.resolution.unknown_system:
+                raise messages.issue('error', 'not-found', 'not-found', 'UNABLE_TO_INFER_CODESYSTEM_UNKNOWN_SYSTEM',
+                                     system=source.system)
+            if source.system:
+                systems.append(source.system)
+            for imported in source.imports:
+                if imported is not None:
+                    systems += imported.systems_for_code(code)
+        return [system for system in unique(systems) if self.matches(system, code).result]
+
+    # --- what it used ---
+    @property
+    def closed(self):
+        return all(source.closed for source in self.includes)
+
+    @property
+    def unknown(self):
+        found = [source.resolution for source in self.includes
+                 if source.resolution is not None and source.provider is None]
+        for imported in self.imported:
+            found += [item for item in imported.unknown if item not in found]
+        return found
+
+    @property
+    def used_code_systems(self):
+        own = [f'{source.system}|{source.version}' if source.version else source.system
+               for source in self.includes if source.provider is not None]
+        return unique([*own, *(system for imported in self.imported for system in imported.used_code_systems)])
+
+    @property
+    def used_value_sets(self):
+        found = []
+        for imported in self.imported:
+            found += [imported.canonical, *imported.used_value_sets]
+        return unique(found)
+
+    @property
+    def canonical(self):
+        return self.resource.canonical
+
+    @property
+    def value_sets(self):
+        """The value sets in play: this one, then those it imports."""
+        own = next((item.get('valueCode') for item in self.data.get('extension') or []
+                    if item.get('url') == STANDARDS_STATUS), None)
+        found = [ValueSetInfo(self.url, self.version, self.data.get('status'), self.data.get('experimental'), own)]
+        for imported in self.imported:
+            found += [info for info in imported.value_sets if info not in found]
+        return found
+
+    @property
+    def version_rules_used(self):
+        return list(self.context.rules_used)

@@ -102,6 +102,10 @@ MESSAGES = {
                                             "does not understand",
         UNABLE_TO_HANDLE_SYSTEM_FILTER_WITH_NO_VALUE="The filter '{property} {op}' on the code system '{system}' has "
                                                      "no value",
+        filter_not_supported="The filter '{property} {op} {value}' on the code system '{system}' is not "
+                             "supported",
+        filter_invalid="The filter '{property} {op} {value}' on the code system '{system}' cannot be applied: "
+                       "{error}",
         VALUESET_TOO_COSTLY="The value set '{value_set}' has more than {limit} codes, too many to expand",
         None_of_the_provided_codes_are_in_the_value_set_one="The code '{system}#{code}' is not in the value set "
                                                             "'{value_set}'",

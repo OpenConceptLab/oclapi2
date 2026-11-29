@@ -1,0 +1,314 @@
+"""
+Tests for a value set's compose (core.fhir.engine.valuesets.ValueSetCompose), over the HL7 Terminology Ecosystem IG's
+test code systems: includes and excludes (a whole code system, enumerated codes, filters, imported value sets,
+contained ones by #id), membership one code at a time (true, false, or open when a code system is unknown), walking
+the members for $expand, two versions kept apart, and the definitions the IG makes errors (a circular import, a filter
+with no value or one not understood, a modifier extension not understood).
+"""
+import unittest
+
+from core.fhir.engine import api, ig_fixtures
+from core.fhir.engine.context import StoredContent, StoredRepository, TxContext
+from core.fhir.engine.outcome import Issue
+from core.fhir.engine.params import TxParameters
+from core.fhir.engine.resources import RequestResources, TxResource
+from core.fhir.engine.valuesets import ValueSetCompose
+from core.fhir.parameters import FhirParameters
+from core.fhir.resolve import UnresolvedError
+
+SIMPLE = 'http://hl7.org/fhir/test/CodeSystem/simple'
+VERSION = 'http://hl7.org/fhir/test/CodeSystem/version'
+VS = 'http://example.org/fhir/ValueSet/'
+
+
+class NoStored:  # pylint: disable=too-few-public-methods
+    def resolve(self, resource_type, url, version=None, expression=None):
+        raise UnresolvedError(resource_type, url, version, expression)
+
+
+def value_set(name, compose, **more):
+    return {'resourceType': 'ValueSet', 'url': VS + name, 'version': '5.0.0', 'status': 'active', 'compose': compose,
+            **more}
+
+
+def compose_of(resource, *carried, items=(), build_limit=10000):
+    parameters = FhirParameters([*(('tx-resource', item) for item in (
+        ig_fixtures.simple(), ig_fixtures.version_code_system('1.0.0'), ig_fixtures.version_code_system('1.2.0'),
+        *carried)), *items])
+    context = TxContext(RequestResources.from_parameters(parameters, 100, 10000), TxParameters(parameters),
+                        StoredContent(NoStored()), 10000, 1000, build_limit)
+    return ValueSetCompose(context, TxResource(resource))
+
+
+def walked(compose):
+    return [member.code for member in compose.walk()]
+
+
+def held(compose, code, system=SIMPLE, version=None):
+    return compose.matches(system, code, version).result
+
+
+class IncludeTest(unittest.TestCase):
+    def test_a_whole_code_system(self):
+        compose = compose_of(value_set('all', {'include': [{'system': SIMPLE}]}))
+        self.assertEqual(walked(compose), ['code1', 'code2', 'code2a', 'code2aI', 'code2aII', 'code2b', 'code3'])
+        self.assertTrue(held(compose, 'code2aI'))
+        self.assertFalse(held(compose, 'nope'))
+        self.assertFalse(held(compose, 'code1', 'http://example.org/other'))
+        source = compose.includes[0]
+        self.assertEqual((source.kind, source.hierarchical, source.path),
+                         ('system', True, 'ValueSet.compose.include[0]'))
+        self.assertEqual(compose.used_code_systems, [f'{SIMPLE}|0.1.0'])
+        self.assertTrue(compose.closed)
+        member = next(compose.walk())
+        self.assertEqual((member.system, member.version, member.code, member.vs_concept, member.source),
+                         (SIMPLE, '0.1.0', 'code1', None, source))
+        self.assertEqual(member.provider.code(member.concept), 'code1')
+
+    def test_enumerated_codes_with_the_value_set_s_own_display(self):
+        compose = compose_of(value_set('enum', {'include': [{'system': SIMPLE, 'concept': [
+            {'code': 'code3', 'display': 'Mine'}, {'code': 'unknown'}, {'code': 'code1'}]}]}))
+        self.assertEqual(walked(compose), ['code3', 'code1'])  # an unknown enumerated code is skipped
+        self.assertEqual(next(compose.walk()).vs_concept, {'code': 'code3', 'display': 'Mine'})
+        found = compose.matches(SIMPLE, 'code3')
+        self.assertEqual((found.result, found.members[0].vs_concept['display']), (True, 'Mine'))
+        self.assertFalse(held(compose, 'code2'))
+        self.assertEqual(compose.includes[0].kind, 'concept')
+
+    def test_filters_all_apply(self):
+        compose = compose_of(value_set('filters', {'include': [{'system': SIMPLE, 'filter': [
+            {'property': 'concept', 'op': 'is-a', 'value': 'code2'},
+            {'property': 'prop', 'op': '=', 'value': 'old'}]}]}))
+        self.assertEqual(walked(compose), ['code2aI', 'code2b'])
+        self.assertTrue(held(compose, 'code2b'))
+        self.assertFalse(held(compose, 'code2a'))
+        self.assertEqual((compose.includes[0].kind, compose.includes[0].hierarchical), ('filter', True))
+
+    def test_includes_add_up_each_code_once(self):
+        compose = compose_of(value_set('two', {'include': [
+            {'system': SIMPLE, 'concept': [{'code': 'code1'}, {'code': 'code3'}]},
+            {'system': SIMPLE, 'filter': [{'property': 'concept', 'op': '=', 'value': 'code1'}]}]}))
+        self.assertEqual(walked(compose), ['code1', 'code3'])
+        self.assertEqual(len(compose.matches(SIMPLE, 'code1').members), 2)
+
+    def test_inactive_codes_left_out_when_the_compose_says_so(self):
+        compose = compose_of(value_set('active', {'inactive': False, 'include': [{'system': SIMPLE}]}))
+        self.assertNotIn('code2', walked(compose))
+        self.assertFalse(held(compose, 'code2'))
+
+
+class ExcludeTest(unittest.TestCase):
+    def test_excluding_codes_and_a_filter(self):
+        compose = compose_of(value_set('ex', {
+            'include': [{'system': SIMPLE}],
+            'exclude': [{'system': SIMPLE, 'concept': [{'code': 'code1'}]},
+                        {'system': SIMPLE, 'filter': [{'property': 'concept', 'op': 'is-a', 'value': 'code2a'}]}]}))
+        self.assertEqual(walked(compose), ['code2', 'code2b', 'code3'])
+        found = compose.matches(SIMPLE, 'code1')
+        self.assertEqual((found.result, found.excluded, found.members), (False, True, []))
+
+    def test_excluding_everything_is_empty(self):
+        compose = compose_of(value_set('none', {'include': [{'system': SIMPLE}], 'exclude': [{'system': SIMPLE}]}))
+        self.assertEqual(walked(compose), [])
+
+    def test_excluding_by_an_imported_value_set(self):
+        some = value_set('some', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code1'}, {'code': 'code3'}]}]})
+        compose = compose_of(value_set('rest', {'include': [{'system': SIMPLE}],
+                                                'exclude': [{'valueSet': [VS + 'some']}]}), some)
+        self.assertEqual(walked(compose), ['code2', 'code2a', 'code2aI', 'code2aII', 'code2b'])
+
+
+class VersionsTest(unittest.TestCase):
+    def test_two_versions_kept_apart(self):
+        """The IG's overload: an include of each version; an exclusion scoped to one version leaves the other."""
+        both = value_set('both', {'include': [{'system': VERSION, 'version': '1.0.0'},
+                                              {'system': VERSION, 'version': '1.2.0'}]})
+        compose = compose_of(both)
+        self.assertEqual([(member.version, member.code) for member in compose.walk()],
+                         [('1.0.0', 'code1'), ('1.0.0', 'code2'), ('1.2.0', 'code1'), ('1.2.0', 'code2')])
+        found = compose.matches(VERSION, 'code1')
+        self.assertEqual([member.version for member in found.members], ['1.0.0', '1.2.0'])
+        self.assertEqual(compose.used_code_systems, [f'{VERSION}|1.0.0', f'{VERSION}|1.2.0'])
+        scoped = compose_of(value_set('scoped', {'include': [{'system': VERSION, 'version': '1.2.0'}],
+                                                 'exclude': [{'system': VERSION, 'version': '1.0.0'}]}))
+        self.assertEqual(walked(scoped), ['code1', 'code2'])
+
+    def test_the_version_rules_apply_to_an_include(self):
+        compose = compose_of(value_set('n', {'include': [{'system': VERSION}]}),
+                             items=[('system-version', f'{VERSION}|1.0.0')])
+        self.assertEqual({member.version for member in compose.walk()}, {'1.0.0'})
+        self.assertEqual(compose.includes[0].resolution.how, 'default')
+        self.assertEqual(compose.version_rules_used, [('system-version', f'{VERSION}|1.0.0')])
+
+    def test_an_unknown_version_leaves_membership_open(self):
+        compose = compose_of(value_set('bad', {'include': [{'system': VERSION, 'version': '1'}]}))
+        found = compose.matches(VERSION, 'code1')
+        self.assertIsNone(found.result)
+        self.assertEqual([item.reason for item in found.unknown], ['unknown-version'])
+        self.assertEqual(walked(compose), [])
+        self.assertEqual([item.reason for item in compose.unknown], ['unknown-version'])
+
+    def test_an_unknown_code_system(self):
+        compose = compose_of(value_set('unknown', {'include': [{'system': 'http://example.org/unknown'},
+                                                               {'system': SIMPLE}]}))
+        self.assertIsNone(held(compose, 'x', 'http://example.org/unknown'))
+        self.assertTrue(held(compose, 'code1'))
+        self.assertEqual(compose.used_code_systems, [f'{SIMPLE}|0.1.0'])
+
+
+class ImportTest(unittest.TestCase):
+    def test_an_imported_value_set(self):
+        some = value_set('some', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code1'}, {'code': 'code3'}]}]})
+        compose = compose_of(value_set('outer', {'include': [{'valueSet': [VS + 'some']}]}), some)
+        self.assertEqual(walked(compose), ['code1', 'code3'])
+        self.assertTrue(held(compose, 'code3'))
+        self.assertFalse(held(compose, 'code2'))
+        self.assertEqual(compose.includes[0].kind, 'import')
+        self.assertEqual(compose.used_value_sets, [VS + 'some|5.0.0'])
+        self.assertEqual([info.url for info in compose.value_sets], [VS + 'outer', VS + 'some'])
+
+    def test_a_system_and_a_value_set_intersect(self):
+        some = value_set('some', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code1'}, {'code': 'code3'}]}]})
+        compose = compose_of(value_set('both', {'include': [{'system': SIMPLE, 'filter': [
+            {'property': 'prop', 'op': '=', 'value': 'old'}], 'valueSet': [VS + 'some']}]}), some)
+        self.assertEqual(walked(compose), ['code1', 'code3'])
+        self.assertFalse(held(compose, 'code2b'))
+
+    def test_a_contained_value_set_by_id(self):
+        inner = value_set('inner', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code2'}]}]}, id='vs1')
+        compose = compose_of(value_set('outer', {'include': [{'valueSet': ['#vs1']}]}, contained=[inner]))
+        self.assertEqual(walked(compose), ['code2'])
+
+    def test_a_missing_import_is_reported_and_leaves_membership_open(self):
+        compose = compose_of(value_set('outer', {'include': [{'valueSet': [VS + 'missing']}]}))
+        self.assertIsNone(held(compose, 'code1'))
+        issue, = compose.issues
+        self.assertEqual((issue.message_id, issue.severity, issue.tx_issue_type, issue.expression),
+                         ('Unable_to_resolve_value_Set_', 'error', 'not-found', []))
+        self.assertIn(VS + 'missing', issue.message)
+
+    def test_default_valueset_version_picks_an_import(self):
+        some = value_set('some', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code1'}]}]})
+        newer = value_set('some', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code3'}]}]}, version='6.0.0')
+        outer = value_set('outer', {'include': [{'valueSet': [VS + 'some']}]})
+        self.assertEqual(walked(compose_of(outer, some, newer)), ['code3'])
+        compose = compose_of(outer, some, newer, items=[('default-valueset-version', VS + 'some|5.0.0')])
+        self.assertEqual(walked(compose), ['code1'])
+        self.assertIn(('default-valueset-version', VS + 'some|5.0.0'), compose.version_rules_used)
+        wrong = compose_of(outer, some, items=[('default-valueset-version', VS + 'some|3.0.0')])
+        self.assertEqual(wrong.issues.items[0].message_id, 'VS_EXP_IMPORT_UNK_PINNED')
+
+    def test_a_value_set_imported_by_two_routes_is_not_circular(self):
+        third = value_set('third', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code1'}]}]})
+        left = value_set('left', {'include': [{'valueSet': [VS + 'third']}]})
+        right = value_set('right', {'include': [{'valueSet': [VS + 'third']}]})
+        compose = compose_of(value_set('top', {'include': [{'valueSet': [VS + 'left']}, {'valueSet': [VS + 'right']}]}),
+                             third, left, right)
+        self.assertEqual(walked(compose), ['code1'])
+
+    def test_a_stored_import(self):
+        class StoredValueSet(api.ValueSetProvider):
+            def members(self, system, code, version=None):
+                return [('provider', code)] if code == 'stored1' else []
+
+            def url(self):
+                return VS + 'stored'
+
+            def version(self):
+                return 'v1'
+
+            def systems_for_code(self, code):
+                return ['http://example.org/s'] if code == 'stored1' else []
+
+            def expansion(self, params, limit):
+                return {'expansion': {'contains': [{'system': 'http://example.org/s', 'code': 'stored1'}]}}
+
+        compose = compose_of(value_set('outer', {'include': [{'valueSet': [VS + 'stored']}]}))
+        compose.context.value_set = lambda url, version=None: StoredRepository(None, url)
+        compose.context.value_set_provider = lambda stored: StoredValueSet()
+        rebuilt = ValueSetCompose(compose.context, compose.resource)
+        self.assertTrue(held(rebuilt, 'stored1', 'http://example.org/s'))
+        self.assertFalse(held(rebuilt, 'other', 'http://example.org/s'))
+        self.assertEqual([(member.system, member.code, member.vs_concept['code']) for member in rebuilt.walk()],
+                         [('http://example.org/s', 'stored1', 'stored1')])
+        self.assertEqual(rebuilt.systems_for_code('stored1'), ['http://example.org/s'])
+        self.assertEqual(rebuilt.used_value_sets, [VS + 'stored|v1'])
+
+
+class ErrorsTest(unittest.TestCase):
+    def assert_refused(self, compose, message_id, expression=None, **more):
+        with self.assertRaises(Issue) as raised:
+            compose_of(compose, **more)
+        issue = raised.exception
+        self.assertEqual((issue.message_id, issue.severity, issue.tx_issue_type), (message_id, 'error', 'vs-invalid'))
+        if expression:
+            self.assertEqual(issue.expression, [expression])
+        return issue
+
+    def test_a_circular_import(self):
+        circle = value_set('circle', {'include': [{'valueSet': [VS + 'circle']}]})
+        with self.assertRaises(Issue) as raised:
+            compose_of(circle, circle)
+        self.assertEqual((raised.exception.message_id, raised.exception.tx_issue_type),
+                         ('VALUESET_CIRCULAR_REFERENCE', 'vs-invalid'))
+        self.assertIn(VS + 'circle', raised.exception.message)
+        inner = value_set('inner', {'include': [{'valueSet': ['#vs1']}]}, id='vs1')
+        issue = self.assert_refused(value_set('outer', {'include': [{'valueSet': ['#vs1']}]}, contained=[inner]),
+                                    'VALUESET_CIRCULAR_REFERENCE')
+        self.assertIn('vs1', issue.message)
+
+    def test_a_filter_without_a_value(self):
+        issue = self.assert_refused(value_set('broken', {'include': [{'system': SIMPLE, 'filter': [
+            {'property': 'concept', 'op': 'is-a'}]}]}), 'UNABLE_TO_HANDLE_SYSTEM_FILTER_WITH_NO_VALUE',
+            'ValueSet.compose.include[0].filter[0]')
+        for fragment in (SIMPLE, 'concept', 'is-a'):
+            self.assertIn(fragment, issue.message)
+
+    def test_a_modifier_extension_not_understood(self):
+        url = 'http://hl7.org/fhir/test/StructureDefinition/unknown-filter-modifier'
+        self.assert_refused(value_set('modifier', {'include': [{'system': SIMPLE, 'filter': [
+            {'modifierExtension': [{'url': url, 'valueBoolean': True}], 'property': 'concept', 'op': 'is-a',
+             'value': 'code2'}]}]}), 'VALUESET_MODIFIER_EXTENSION_UNKNOWN', 'ValueSet.compose.include[0].filter[0]')
+
+    def test_a_filter_not_understood(self):
+        self.assert_refused(value_set('unknown-filter', {'include': [{'system': SIMPLE, 'filter': [
+            {'property': 'prop', 'op': 'is-a', 'value': 'old'}]}]}), None, 'ValueSet.compose.include[0].filter[0]')
+
+    def test_a_regex_re2_cannot_run(self):
+        self.assert_refused(value_set('regex', {'include': [{'system': SIMPLE, 'filter': [
+            {'property': 'code', 'op': 'regex', 'value': '(a)\\1'}]}]}), None, 'ValueSet.compose.include[0].filter[0]')
+
+    def test_too_many_codes_to_build(self):
+        with self.assertRaises(Issue) as raised:
+            list(compose_of(value_set('all', {'include': [{'system': SIMPLE}]}), build_limit=3).walk())
+        self.assertEqual(raised.exception.tx_issue_type, 'too-costly')
+
+
+class InferTest(unittest.TestCase):
+    def test_the_systems_holding_a_code(self):
+        other = dict(ig_fixtures.simple(), url='http://example.org/simple2')
+        compose = compose_of(value_set('combination', {'include': [{'system': SIMPLE},
+                                                                   {'system': 'http://example.org/simple2'}]}), other)
+        self.assertEqual(compose.systems_for_code('code1'), [SIMPLE, 'http://example.org/simple2'])
+        self.assertEqual(compose.systems_for_code('nope'), [])
+
+    def test_an_unknown_code_system_stops_inference(self):
+        some = value_set('some', {'include': [{'system': 'http://example.org/unknown'}]})
+        compose = compose_of(value_set('infer', {'include': [{'system': SIMPLE}, {'valueSet': [VS + 'some']}]}), some)
+        with self.assertRaises(Issue) as raised:
+            compose.systems_for_code('code1')
+        self.assertEqual(raised.exception.message_id, 'UNABLE_TO_INFER_CODESYSTEM_UNKNOWN_SYSTEM')
+        self.assertIn('http://example.org/unknown', raised.exception.message)
+
+
+class InfoTest(unittest.TestCase):
+    def test_the_value_sets_in_play(self):
+        compose = compose_of(value_set('draft', {'include': [{'system': SIMPLE}]}, status='draft', experimental=True))
+        info, = compose.value_sets
+        self.assertEqual((info.url, info.version, info.status, info.experimental, info.standards_status),
+                         (VS + 'draft', '5.0.0', 'draft', True, None))
+        self.assertEqual((compose.url, compose.version), (VS + 'draft', '5.0.0'))
+
+
+if __name__ == '__main__':
+    unittest.main()

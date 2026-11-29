@@ -196,3 +196,35 @@ class CodeSystemProvider(ABC):  # pylint: disable=too-many-public-methods
     def filter(self, prop, op, value):
         """The ConceptSet one ValueSet.compose.include.filter selects. Raises FilterNotSupported for a filter it can't
         apply, FilterError for a value it can't apply (a regex RE2 can't run)."""
+
+
+class ValueSetProvider(ABC):
+    """
+    A value set the engine reads without its definition: one OCL stores (a collection version), whose stored expansion
+    says what's in it. A carried value set that imports it asks it one code at a time, or walks it.
+    """
+
+    @abstractmethod
+    def url(self):
+        """Its canonical url."""
+
+    @abstractmethod
+    def version(self):
+        """Its version, or None."""
+
+    def status(self):
+        """{'status', 'standards_status', 'experimental'}, as CodeSystemProvider.status gives them."""
+        return {}
+
+    @abstractmethod
+    def members(self, system, code, version=None):
+        """[(CodeSystemProvider, concept)]: the members with this code in this code system (and version, if named)."""
+
+    @abstractmethod
+    def systems_for_code(self, code):
+        """The code systems of its members with this code (to infer a coding's system)."""
+
+    @abstractmethod
+    def expansion(self, params, limit):
+        """Its members as an R5-shaped ValueSet's expansion.contains, with the request's inputs (params) applied as
+        stored $expand applies them, at most `limit` (more is too costly)."""
