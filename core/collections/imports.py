@@ -103,7 +103,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         self.read = {}  # version id: what its importers read (its default expansion, or one evaluated here), or None
         # those of them built under these parameters by this evaluation: what the parameters caused there counts here
         self.reporting_ids = set()
-        self._children, self._looping, self._stable = {}, {}, {}
+        self._children, self._looping = {}, {}
         if root is None:  # shared by all it answers for
             self._defaults, self._namespaces = {}, {}
             self.originals = {}  # an entry as rewritten for another namespace: the entry it was given as
@@ -289,12 +289,10 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         return self.read[version.id]
 
     def is_stable(self, version, stored):
-        if stored.id not in self._stable:
-            self._stable[stored.id] = not stored.recorded_explicit_collection_versions and \
-                not stored.recorded_evaluated_collection_versions and self.uses_one_version_per_source(stored) and \
-                not self.uses_own_url(version, stored) and self.versions_hold(stored) and \
-                not self.resolves_now(stored)
-        return self._stable[stored.id]
+        """Whether a version's default expansion may be read as it is: (1) to (4) in the module's list"""
+        return not stored.recorded_explicit_collection_versions and not stored.recorded_evaluated_collection_versions \
+            and self.uses_one_version_per_source(stored) and not self.uses_own_url(version, stored) and \
+            self.versions_hold(stored) and not self.resolves_now(stored)
 
     @staticmethod
     def uses_one_version_per_source(expansion):
@@ -316,10 +314,6 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
                  for entry in entries]
         return any(self.evaluation.has_own(klass, split_canonical(url)[0]) for klass, url in urls)
 
-    @staticmethod
-    def resolves_to(rule, version):
-        return rule.version is not None and rule.version.id == version.id
-
     def versions_hold(self, expansion):
         """(1): each source version it used, as the version parameters leave it"""
         rules = self.rules
@@ -332,9 +326,8 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         key = repository_key(version)
         check = rules.check.get(key)
         given = rules.force.get(key) or rules.system_version.get(key) or check
-        return (not given or self.resolves_to(given, version)) and (
+        return (not given or (given.version is not None and given.version.id == version.id)) and (
             not check or bool(check.spec and matches(check.spec, version.version)))
-
 
     def resolves_now(self, expansion):
         """(2): whether something it recorded as unresolved is what the evaluation's own content or a version
@@ -393,7 +386,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
                         else None
                     if not rule or rule.spec != entry.get('check'):
                         continue
-                    propagated = dict(entry)
+                    propagated = entry
                 else:
                     parameter = entry.get('parameter')
                     parameter = originals.get(parameter, parameter)

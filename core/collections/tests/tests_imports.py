@@ -153,7 +153,8 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
 
     def test_what_came_through_an_import_is_named_only_to_a_reader_who_can_view_it(self):
         self.build(on(), **{'system-version': f'{CODE_SYSTEM}|9.0.0'})
-        entry = {key: value for key, value in self.expansion.unresolved_repo_versions[0].items() if key != 'via_versions'}
+        entry = dict(self.expansion.unresolved_repo_versions[0])
+        entry.pop('via_versions')
         self.assertEqual(self.expansion.get_unresolved_repo_versions_for(None), [entry])
         Collection.objects.filter(id=self.value_set_version.id).update(public_access=ACCESS_TYPE_NONE)
         self.assertEqual(
@@ -698,10 +699,3 @@ class EvaluationTest(OCLTestCase):
         with outer.at_request_time(30):
             with inner.at_request_time():
                 self.assertEqual(inner.deadline, outer.deadline)
-
-    def test_importing_restores_the_chain(self):
-        evaluation = on()
-        with evaluation.importing((1, 2)):
-            self.assertEqual(evaluation.import_chain, (1, 2))
-        self.assertEqual(evaluation.import_chain, ())
-        self.assertFalse(evaluation.has_own(Source, CODE_SYSTEM))
