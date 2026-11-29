@@ -11,7 +11,7 @@ version the request names. core.fhir.adapters.r4 writes the answer as R4 Paramet
   none asked for, as ever: abstract (OCL has no abstract concepts), each of the concept's names as a designation (its
   language, and its OCL name type as use), and the inactive property. With `property`, those named among abstract,
   definition, designation and the properties its code system declares (core.fhir.properties: its own, conceptclass,
-  datatype, inactive and status), and parent and child, the hierarchy as a version's views read it
+  datatype, inactive and status), and parent and child, the hierarchy as the API's $cascade reads it
   (core.fhir.hierarchy), each with its display; `*` asks for all of them, and lang.X for the designations in
   language X. A name it doesn't know is ignored, as the IG's tests have it. `definition` is the concept's
   definition, in the display language, else its code system's, else the default locale, else any.
@@ -20,7 +20,7 @@ version the request names. core.fhir.adapters.r4 writes the answer as R4 Paramet
 - Errors, as FHIRsmith answers them: no code, or no system at the type level, is a 400; a code system that doesn't
   resolve is a 422 not-found, a code it doesn't hold a 404 (tx-issue-type invalid-code).
 - Cost: a fixed number of queries whatever the size of the code system: resolution, the concept, its names, and as
-  asked for, its descriptions, and its parents and children (a probe and two queries each; more than
+  asked for, its descriptions, and its parents and children ($cascade's step, a probe and two queries each; more than
   FHIR_LOOKUP_RELATED_LIMIT of either is too costly, a 422), the properties within FHIR_SEARCH_TIMEOUT_MS.
 - A type-level request that carries terminology resources (tx-resource) is the request-scoped engine's
   (core.fhir.engine.lookup), which hands back to this path a code system OCL stores that it has no provider for.

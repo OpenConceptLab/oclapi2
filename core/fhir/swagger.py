@@ -141,7 +141,7 @@ OPERATION_DESCRIPTIONS = {
     ('CodeSystem', '$subsumes'): (
         'Test the subsumption of two codes',
         'Returns the outcome equivalent, subsumes, subsumed-by or not-subsumed, from the code system\'s hierarchy '
-        '(its parent and child links, as a version\'s hierarchy shows them, not mappings). Both codes and, at type '
+        '(its parent and child links, as $cascade follows them, not mappings). Both codes and, at type '
         'level, the system are required (or supply codings). An unknown code returns 404; a hierarchy too deep to '
         'walk returns 422.',
         (400, 404, 422)),

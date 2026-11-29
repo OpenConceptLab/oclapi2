@@ -1480,14 +1480,21 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
             relation, repo_version, Concept.objects.filter(**filters, is_active=True), as_at_head=is_collection)
 
     def get_hierarchy_ids(self):
-        """This concept's rows whose hierarchy links count as its own: itself, its HEAD and its latest version."""
+        """
+        This concept's rows whose hierarchy links count as its own: itself, its HEAD and its latest version. A query
+        can annotate a HEAD row's latest version as hierarchy_latest_version_id (newest_latest_version_id), saving the
+        query for it.
+        """
         ids = {self.id}
         if self.is_latest_version:
             ids.add(self.versioned_object_id)
         if self.is_versioned_object:
-            latest_version = self.get_latest_version()
-            if latest_version:
-                ids.add(latest_version.id)
+            if 'hierarchy_latest_version_id' in self.__dict__:
+                latest_id = self.hierarchy_latest_version_id
+            else:
+                latest_id = get(self.get_latest_version(), 'id')
+            if latest_id:
+                ids.add(latest_id)
         return ids
 
     def get_hierarchy_related_queryset(self, relation):

@@ -22,6 +22,7 @@ is validated against. install() puts them in the engine (StoredContent's hooks).
 import time
 
 from django.conf import settings
+from django.db.models import F
 
 from core.collections.constants import SOURCE_TO_CONCEPTS
 from core.common.constants import ALL
@@ -29,7 +30,6 @@ from core.common.fhir_helpers import bcp47
 from core.common.utils import drop_version, encode_string
 from core.collections.models import Expansion
 from core.concepts.models import Concept
-from core.fhir import hierarchy
 from core.fhir.engine import api, messages
 from core.fhir.engine.context import BUILD_LIMIT_FACTOR, StoredContent
 from core.fhir.engine.designations import DesignationUse
@@ -276,8 +276,12 @@ class StoredCodeSystemProvider(api.CodeSystemProvider):  # pylint: disable=too-m
 
     # --- its concepts ---
     def members(self):
-        """The version's own concepts, retired ones included, deleted ones not (as the hierarchy holds them)."""
-        return hierarchy.held(self.repository_version)
+        """The version's own concepts, retired ones included, deleted ones not: a release's rows; at HEAD, the
+        concepts' own rows."""
+        version = self.repository_version
+        found = Concept.objects.filter(parent_id=version.id, id=F('versioned_object_id')) if version.is_head else \
+            version.concepts.all()
+        return found.filter(is_active=True)
 
     def holds(self, concept):
         """Whether a handle is one of this version's concepts (every handle this provider hands out is)."""
