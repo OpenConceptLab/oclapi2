@@ -1175,20 +1175,26 @@ class CollectionReference(models.Model):
         return cascade_params
 
     def has_param_in_filter(self, param, expected_values):
-        return bool(next(
-            (filter_def for filter_def in self.filter if  # pylint:disable=not-an-iterable
-             filter_def['property'].lower() == param and filter_def['value'] in expected_values),
-            False
-        ))
+        """Whether the filter sets the search option `param` to one of `expected_values`, in either spelling"""
+        modifier = self.get_search_modifier(param)
+        return bool(modifier) and any(
+            self.get_search_modifier(filter_def.get('property')) == modifier and
+            filter_def.get('value') in expected_values
+            for filter_def in self.filter or []  # pylint:disable=not-an-iterable
+        )
 
     def _apply_search(self, search, val, document):
         criterion = self._get_search_criterion(val, document)
         return search.query(criterion) if criterion is not None else search
 
     def _get_search_criterion(self, val, document):
-        include_wildcard = self.has_param_in_filter(EXCLUDE_WILDCARD_SEARCH_PARAM.lower(), FALSEY)
-        include_fuzzy = self.has_param_in_filter(EXCLUDE_FUZZY_SEARCH_PARAM.lower(), FALSEY)
-        exclude_search_map_codes = self.has_param_in_filter(SEARCH_MAP_CODES_PARAM.lower(), FALSEY)
+        """What a `q` value matches, with the filter's search options applied as the search API applies them: exact
+        matches, or wildcard matches too when excludeWildcard is false, or fuzzy matches too when excludeFuzzy is
+        false (a reference matches exactly unless its filter says otherwise); searchMapCodes false leaves out map
+        codes"""
+        include_wildcard = self.has_param_in_filter(EXCLUDE_WILDCARD_SEARCH_PARAM, FALSEY)
+        include_fuzzy = self.has_param_in_filter(EXCLUDE_FUZZY_SEARCH_PARAM, FALSEY)
+        exclude_search_map_codes = self.has_param_in_filter(SEARCH_MAP_CODES_PARAM, FALSEY)
 
         def clean_fields(_fields):
             if exclude_search_map_codes:
@@ -1205,36 +1211,43 @@ class CollectionReference(models.Model):
             criteria.append(CustomESSearch.get_fuzzy_match_criterion(val, document.get_fuzzy_search_attrs(), 10000, 2))
         criterion = None
         for _criterion in compact(criteria):
-            criterion = _criterion if criterion is None else criterion & _criterion
+            criterion = _criterion if criterion is None else criterion | _criterion
         return criterion
 
+    # a pasted search URL's search options: they change how `q` matches, or what each result shows, never which
+    # field a filter matches, so a filter of search options alone selects everything the reference's system or
+    # value set has, as that search with no `q` lists it
     SEARCH_MODIFIER_FILTER_PROPERTIES = (
-        EXCLUDE_WILDCARD_SEARCH_PARAM, EXCLUDE_FUZZY_SEARCH_PARAM, SEARCH_MAP_CODES_PARAM, INCLUDE_SEARCH_META_PARAM,
-        VERBOSE_PARAM)
+        'exactMatch', EXCLUDE_WILDCARD_SEARCH_PARAM, EXCLUDE_FUZZY_SEARCH_PARAM, SEARCH_MAP_CODES_PARAM,
+        INCLUDE_SEARCH_META_PARAM, VERBOSE_PARAM)
 
     # a pasted search URL's parameters that aren't filters (paging, sorting, what each result shows): set aside
     NON_FILTER_SEARCH_PARAMS = (
         'page', LIMIT_PARAM, OFFSET_PARAM, 'sortAsc', 'sortDesc', FACETS_ONLY, BRIEF_PARAM, RAW_PARAM,
         INCLUDE_RETIRED_PARAM, INCLUDE_MAPPINGS_PARAM, INCLUDE_INVERSE_MAPPINGS_PARAM, INCLUDE_EXTRAS_PARAM)
 
+    @classmethod
+    def get_search_modifier(cls, prop):
+        """The search option a filter property names, in either spelling (excludeWildcard, exclude_wildcard: older
+        references store some snake_cased), else None"""
+        key = prop.replace('_', '').lower() if isinstance(prop, str) else None
+        return next((modifier for modifier in cls.SEARCH_MODIFIER_FILTER_PROPERTIES if modifier.lower() == key), None)
+
     def get_filter_clause_property(self, filter_def):
-        """The property a filter entry matches on; None for a search modifier (exact_match, verbose and the like) or
-        a parameter set aside; False for one that can't be applied: a property not allowed, or an op not allowed"""
+        """The property a filter entry matches on; None for a search option (excludeWildcard, exact_match and the
+        like, applied to `q`) or a parameter set aside; False for one that can't be applied: a property not
+        allowed, or an op not allowed"""
         prop = filter_def.get('property')
         if filter_def.get('op') not in self.ALLOWED_FILTER_OPS or (
                 filter_def.get('op') == self.OPERATOR_IN and not self.get_filter_values(filter_def)):
             return False
-        if prop in self.NON_FILTER_SEARCH_PARAMS:
+        if prop in self.NON_FILTER_SEARCH_PARAMS or self.get_search_modifier(prop):
             return None
-        is_modifier = bool(prop) and (
-            to_snake_case(prop) == 'exact_match' or prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES)
-        if is_modifier or not prop or (
-                not prop.startswith('extras.') and prop not in self.get_allowed_filter_properties()):
-            if prop and prop in self.get_allowed_filter_properties_but_need_case_switch():
-                prop = to_snake_case(prop)
-            else:
-                return None if is_modifier else False
-        return prop
+        if prop and (prop.startswith('extras.') or prop in self.get_allowed_filter_properties()):
+            return prop
+        if prop and prop in self.get_allowed_filter_properties_but_need_case_switch():
+            return to_snake_case(prop)
+        return False
 
     def get_filter_errors(self):
         """Why each filter entry that can't be applied can't be, for a reference being saved. A reference to a
@@ -1247,7 +1260,7 @@ class CollectionReference(models.Model):
                 continue
             prop, operator = filter_def.get('property'), filter_def.get('op')
             is_known_property = prop and (
-                prop.startswith('extras.') or prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES or
+                prop.startswith('extras.') or self.get_search_modifier(prop) or
                 prop in self.get_allowed_filter_properties() or
                 prop in self.get_allowed_filter_properties_but_need_case_switch())
             if not is_known_property:
@@ -1657,7 +1670,7 @@ class CollectionReference(models.Model):
         return all(map(self.__is_valid_filter_schema, self.filter))
 
     def get_allowed_filter_properties(self):
-        common = ['q', 'exact_match', 'exclude_wildcard', 'exclude_fuzzy', 'search_map_codes', 'include_search_meta']
+        common = ['q']
         if self.is_concept:
             common = [*Concept.es_fields.keys(), *common]
         elif self.is_mapping:
