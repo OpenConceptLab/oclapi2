@@ -383,7 +383,7 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
 
     def entry(self, member):
         if member.provider is None:  # a stored import's member: its expansion entry, as the stored path made it
-            listed = self.params.designations or self.boolean('includeDesignations') is True  # (read to filter too)
+            listed = self.boolean('includeDesignations') is True  # (they're read to filter by, too)
             return {key: value for key, value in (member.vs_concept or {}).items()
                     if key != 'contains' and (key != 'designation' or listed)}
         provider, concept = member.provider, member.concept

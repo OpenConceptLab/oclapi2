@@ -455,7 +455,10 @@ def translate(parameters, context):
 
 def stored_mappings_answer(context, request, in_play):
     """Whether OCL's own mappings could answer the request: the concepts' code systems are stored, or the one asked
-    for is (in reverse, the stored mappings are read from it)."""
+    for is (in reverse, the stored mappings are read from it); and the request sets no scope of its own, which only
+    the engine reads."""
+    if request.source_scope or request.target_scope:
+        return False
     if in_play and all(item.row is not None for item in in_play):
         return True
     return bool(request.answer_system) and context.code_system(request.answer_system).row is not None

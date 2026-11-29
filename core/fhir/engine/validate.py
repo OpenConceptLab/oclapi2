@@ -696,7 +696,7 @@ def validate_value_set(parameters, context):  # pylint: disable=unused-argument
         validation.in_value_set(check)
     context.check_time()
     context.refuse_supplements(None if stored else value_set, systems=used_systems(checks))
-    for imported in compose.reachable():  # a supplement an imported value set names would be used too
+    for imported in compose.reachable() if not stored else ():  # a supplement an imported one names is used too
         if imported is not compose and getattr(imported, 'resource', None) is not None:
             context.refuse_supplements(imported.resource)
     return validation.answer(form, checks, given)

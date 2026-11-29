@@ -22,6 +22,7 @@ from core.fhir.engine.translate import Request
 from core.fhir.parameters import FhirParameters
 from core.fhir.resolve import FhirResolver
 from core.fhir.stored import StoredValueSet
+from core.sources.models import Source
 from core.fhir.tests_ops_hierarchy import HierarchyCorpusMixin, OTHER, SIMPLE, head_concept, release
 from core.fhir.tests_search import collection, source
 
@@ -225,6 +226,8 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertTrue(engine_translate.stored_mappings_answer(self.context(), request, []))
         unknown = Request([], True, 'http://example.org/fhir/CodeSystem/unknown', None, None)
         self.assertFalse(engine_translate.stored_mappings_answer(self.context(), unknown, []))
+        scoped = Request([], True, SIMPLE, CARRIED_VS, None)  # a scope of the request's own: only the engine reads it
+        self.assertFalse(engine_translate.stored_mappings_answer(self.context(), scoped, []))
 
     def test_the_engine_s_queries_keep_to_the_request_s_deadline(self):
         parameters = FhirParameters([('url', CARRIED_VS), ('tx-resource', {
@@ -240,6 +243,9 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
         with self.assertNumQueries(2):  # its stored expansion, then whether a member is of the code system
             self.assertTrue(provider.holds_system(SIMPLE))
         self.assertFalse(provider.holds_system(OTHER))
+        renamed = 'http://example.org/fhir/CodeSystem/simple-renamed'
+        Source.objects.filter(id=self.v2.id).update(canonical_url=renamed)  # the release its members are reported in
+        self.assertTrue(provider.holds_system(renamed))
 
     def test_a_text_filter_on_a_stored_import_matches_any_name(self):
         importing = {'resourceType': 'ValueSet', 'url': CARRIED_VS, 'version': '1', 'status': 'active',
@@ -252,6 +258,10 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
                 self.assertEqual(response.status_code, 200, response.data)
                 self.assertEqual([item['code'] for item in response.data['expansion']['contains']], ['code2a'])
                 self.assertEqual('designation' in response.data['expansion']['contains'][0], designations)
+        response = self.call('ValueSet', '$expand', [
+            {'name': 'url', 'valueUri': CARRIED_VS}, {'name': 'filter', 'valueString': 'heart'},
+            {'name': 'designation', 'valueString': 'urn:ietf:bcp:47|fr'}, *carried(importing)])
+        self.assertNotIn('designation', response.data['expansion']['contains'][0])
 
     def test_translate_without_a_map_named_beside_a_map_whose_scope_leaves_the_code_out(self):
         scope = {'resourceType': 'ValueSet', 'url': CARRIED_VS, 'version': '1', 'status': 'active',
