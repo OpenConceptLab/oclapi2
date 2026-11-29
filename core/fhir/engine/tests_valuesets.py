@@ -40,6 +40,11 @@ def compose_of(resource, *carried, items=(), build_limit=10000):
     return ValueSetCompose(context, TxResource(resource))
 
 
+def versions_match(value):
+    return {'url': 'http://hl7.org/fhir/StructureDefinition/valueset-expansion-parameter', 'extension': [
+        {'url': 'name', 'valueCode': 'versionsMatch'}, {'url': 'value', 'valueString': value}]}
+
+
 def walked(compose):
     return [member.code for member in compose.walk()]
 
@@ -129,9 +134,39 @@ class VersionsTest(unittest.TestCase):
         found = compose.matches(VERSION, 'code1')
         self.assertEqual([member.version for member in found.members], ['1.0.0', '1.2.0'])
         self.assertEqual(compose.used_code_systems, [f'{VERSION}|1.0.0', f'{VERSION}|1.2.0'])
-        scoped = compose_of(value_set('scoped', {'include': [{'system': VERSION, 'version': '1.2.0'}],
-                                                 'exclude': [{'system': VERSION, 'version': '1.0.0'}]}))
-        self.assertEqual(walked(scoped), ['code1', 'code2'])
+
+    def test_an_exclude_removes_a_code_whatever_version_included_it(self):
+        """overload-exclude: include 2.0.0, exclude 1.0.0 removes the codes 1.0.0 has from the 2.0.0 include."""
+        compose = compose_of(value_set('ex', {'include': [{'system': VERSION, 'version': '1.2.0'}],
+                                              'exclude': [{'system': VERSION, 'version': '1.0.0',
+                                                           'concept': [{'code': 'code1'}]}]}))
+        self.assertEqual(walked(compose), ['code2'])
+        self.assertEqual((held(compose, 'code1', VERSION), held(compose, 'code2', VERSION)), (False, True))
+
+    def test_versions_match_false_keeps_an_exclude_to_its_version(self):
+        """overload-exclude-versioned."""
+        compose = compose_of(value_set('scoped', {'extension': [versions_match('false')],
+                                                  'include': [{'system': VERSION, 'version': '1.2.0'}],
+                                                  'exclude': [{'system': VERSION, 'version': '1.0.0'}]}))
+        self.assertEqual(walked(compose), ['code1', 'code2'])
+        self.assertTrue(held(compose, 'code1', VERSION))
+
+    def test_versions_match_true_merges_the_versions(self):
+        """overload-all-merged: each code once, in the newest version that has it."""
+        compose = compose_of(value_set('merged', {'extension': [versions_match('true')], 'include': [
+            {'system': VERSION, 'version': '1.0.0'}, {'system': VERSION, 'version': '1.2.0'}]}))
+        self.assertEqual([(member.version, member.code) for member in compose.walk()],
+                         [('1.2.0', 'code1'), ('1.2.0', 'code2')])
+        self.assertEqual([member.version for member in compose.matches(VERSION, 'code1').members], ['1.2.0'])
+
+    def test_a_wildcard_include_at_the_coding_s_version(self):
+        """version-w: an include of 1.x.x holds a 1.0.0 coding at 1.0.0, not at the newest it names."""
+        compose = compose_of(value_set('w', {'include': [{'system': VERSION, 'version': '1.x.x'}]}))
+        member, = compose.matches(VERSION, 'code1', '1.0.0').members
+        self.assertEqual((member.version, member.provider.version(), member.provider.display(member.concept)),
+                         ('1.0.0', '1.0.0', 'Display 1 (1.0)'))
+        self.assertEqual([item.version for item in compose.matches(VERSION, 'code1').members], ['1.2.0'])
+        self.assertEqual([item.version for item in compose.matches(VERSION, 'code1', '2.4.0').members], ['1.2.0'])
 
     def test_the_version_rules_apply_to_an_include(self):
         compose = compose_of(value_set('n', {'include': [{'system': VERSION}]}),
@@ -178,6 +213,7 @@ class ImportTest(unittest.TestCase):
         inner = value_set('inner', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code2'}]}]}, id='vs1')
         compose = compose_of(value_set('outer', {'include': [{'valueSet': ['#vs1']}]}, contained=[inner]))
         self.assertEqual(walked(compose), ['code2'])
+        self.assertEqual(compose.used_value_sets, [])  # a contained value set is part of the one containing it
 
     def test_a_missing_import_is_reported_and_leaves_membership_open(self):
         compose = compose_of(value_set('outer', {'include': [{'valueSet': [VS + 'missing']}]}))

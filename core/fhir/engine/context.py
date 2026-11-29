@@ -13,6 +13,9 @@ resolving a canonical for it.
 - A code system that can't be used says why (unknown, an unknown version with the versions known, a supplement,
   content not-present or example) and CodeSystemResolution.issue() words it. A stored one the engine has no provider
   for, and a stored value set or concept map, come back as a StoredRepository: the stored path answers for it.
+- Supplements are out of scope, and refused wherever they would be used, never ignored (refuse_supplements): one
+  named by useSupplement or a value set's valueset-supplement extension (not found, the IG's
+  VALUESET_SUPPLEMENT_MISSING; carried, not supported), and a carried global supplement of a code system in play.
 - Limits are the server's fixed FHIR_TX_* settings, the same for every caller.
 """
 import time
@@ -25,6 +28,7 @@ from core.fhir.engine.codesystem import InMemoryCodeSystem
 from core.fhir.resolve import UnresolvedError
 
 GLOBAL_SUPPLEMENT = 'http://hl7.org/fhir/StructureDefinition/codesystem-supplement-global'
+VALUESET_SUPPLEMENT = 'http://hl7.org/fhir/StructureDefinition/valueset-supplement'
 BUILD_LIMIT_FACTOR = 10  # the codes building an expansion may walk (imports, exclusions...), per code it may return
 NOT_PROCESSED = ('not-present', 'example')
 
@@ -114,7 +118,7 @@ class CodeSystemResolution:  # pylint: disable=too-many-instance-attributes
     def issue(self, expression=None, status=422):
         """The Issue saying why the code system can't be used (None when it can)."""
         asked = self.spec or self.stated
-        common = {'expression': expression, 'status': status}
+        common = {'expression': expression, 'http_status': status}
         if self.reason in ('unknown-system', 'unknown-version') and not self.known_versions:
             if asked:
                 return messages.issue('error', 'not-found', 'not-found', 'UNKNOWN_CODESYSTEM_VERSION_NONE',
@@ -148,6 +152,31 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
         self.deadline = deadline if deadline is not None else time.monotonic() + time_limit_ms / 1000
         self.builtins = builtin_resources()
         self.rules_used, self.providers = [], {}
+
+    def refuse_supplements(self, value_set=None, systems=()):
+        """Refuse a supplement this request would use: named (by useSupplement, or `value_set`'s valueset-supplement
+        extension), or a carried global one of a code system in `systems`."""
+        named = list(self.params.use_supplements)
+        data = getattr(value_set, 'data', None) or {}
+        named += [item.get('valueCanonical') for item in data.get('extension') or []
+                  if isinstance(item, dict) and item.get('url') == VALUESET_SUPPLEMENT and item.get('valueCanonical')]
+        supplements = [resource for resource in self.resources.all('CodeSystem') if resource.is_supplement]
+        for canonical in named:
+            url, version = split(canonical, None)
+            found = next((resource for resource in supplements
+                          if resource.url == url and versions.matches(version, resource.version)), None)
+            if found is None:
+                raise messages.issue('error', 'not-found', 'not-found', 'VALUESET_SUPPLEMENT_MISSING',
+                                     supplement=canonical)
+            raise messages.issue('error', 'not-supported', 'not-supported', 'supplement_not_supported',
+                                 supplement=canonical, system=found.supplements)
+        wanted = set(systems)
+        for resource in supplements:
+            is_global = any(isinstance(item, dict) and item.get('url') == GLOBAL_SUPPLEMENT and
+                            item.get('valueBoolean') is True for item in resource.get('extension') or [])
+            if is_global and split(resource.supplements, None)[0] in wanted:
+                raise messages.issue('error', 'not-supported', 'not-supported', 'supplement_not_supported',
+                                     supplement=resource.canonical, system=resource.supplements)
 
     def check_time(self):
         """Past the request's deadline, the request is too costly."""

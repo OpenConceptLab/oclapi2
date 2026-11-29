@@ -112,6 +112,7 @@ class TxParameters:  # pylint: disable=too-many-instance-attributes
         self.coding = self.coding_input('coding')
         self.codeable_concept = self.dict_input('codeableConcept')
         self.designations, self.properties = self.texts('designation'), self.texts('property')
+        self.use_supplements = self.texts('useSupplement')
         self.version_rules = VersionRules.from_parameters(parameters)
         self.default_value_set_versions = dict(
             canonical_and_version(value, 'default-valueset-version')
@@ -186,7 +187,7 @@ class TxParameters:  # pylint: disable=too-many-instance-attributes
         try:
             return Languages.parse(text, wildcard=not self.validating)
         except LanguageError as error:
-            raise messages.issue('error', 'processing', 'invalid-display', 'INVALID_DISPLAY_NAME', status=400,
+            raise messages.issue('error', 'processing', 'invalid-display', 'INVALID_DISPLAY_NAME', http_status=400,
                                  value=error.value) from error
 
     def working_languages(self, value_set=None):

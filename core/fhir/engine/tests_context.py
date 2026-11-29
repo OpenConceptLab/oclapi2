@@ -15,7 +15,7 @@ from core.fhir.engine.codesystem import InMemoryCodeSystem
 from core.fhir.engine.context import StoredContent, StoredRepository, TxContext, limits
 from core.fhir.engine.outcome import Issue
 from core.fhir.engine.params import TxParameters
-from core.fhir.engine.resources import RequestResources
+from core.fhir.engine.resources import RequestResources, TxResource
 from core.fhir.parameters import FhirParameters
 from core.fhir.resolve import UnresolvedError
 
@@ -244,6 +244,52 @@ class ValueSetAndConceptMapTest(unittest.TestCase):
         self.assertIsNone(ctx.value_set_provider(stored))
         with patch.object(StoredContent, 'value_set_provider', lambda repository, ctx: ('provider', repository)):
             self.assertEqual(ctx.value_set_provider(stored), ('provider', stored))
+
+
+class SupplementsTest(unittest.TestCase):
+    """Supplements are out of scope: refused wherever they'd be used, never ignored."""
+    SUPPLEMENT = 'http://hl7.org/fhir/test/CodeSystem/supplement'
+
+    def supplement(self, is_global=False):
+        resource = {'resourceType': 'CodeSystem', 'url': self.SUPPLEMENT, 'version': '0.1.1', 'status': 'active',
+                    'content': 'supplement', 'supplements': f'{SIMPLE}|0.1.0',
+                    'concept': [{'code': 'code1', 'designation': [{'language': 'nl', 'value': 'Eerste'}]}]}
+        if is_global:
+            resource['extension'] = [{'url': 'http://hl7.org/fhir/StructureDefinition/codesystem-supplement-global',
+                                      'valueBoolean': True}]
+        return resource
+
+    def refused(self, ctx, **more):
+        with self.assertRaises(Issue) as raised:
+            ctx.refuse_supplements(**more)
+        return raised.exception
+
+    def test_a_named_supplement_not_carried_is_missing(self):
+        """parameters-*-supplement-bad: useSupplement naming one nobody has."""
+        issue = self.refused(context(('useSupplement', 'http://hl7.org/fhir/test/CodeSystem/supplement-X')))
+        self.assertEqual((issue.message, issue.message_id, issue.code, issue.tx_issue_type, issue.status),
+                         ('Required supplement not found: http://hl7.org/fhir/test/CodeSystem/supplement-X',
+                          'VALUESET_SUPPLEMENT_MISSING', 'not-found', 'not-found', 422))
+
+    def test_a_value_set_s_supplement_extension(self):
+        value_set = TxResource({'resourceType': 'ValueSet', 'url': 'http://example.org/vs', 'extension': [
+            {'url': 'http://hl7.org/fhir/StructureDefinition/valueset-supplement',
+             'valueCanonical': 'http://hl7.org/fhir/test/CodeSystem/supplementX'}]})
+        issue = self.refused(context(), value_set=value_set)
+        self.assertIn('http://hl7.org/fhir/test/CodeSystem/supplementX', issue.message)
+
+    def test_a_named_supplement_carried_is_not_supported(self):
+        issue = self.refused(context(*carried(self.supplement()), ('useSupplement', self.SUPPLEMENT)))
+        self.assertEqual((issue.code, issue.tx_issue_type), ('not-supported', 'not-supported'))
+        self.assertIn(self.SUPPLEMENT, issue.message)
+
+    def test_a_carried_global_supplement_for_a_code_system_in_play(self):
+        ctx = context(*carried(self.supplement(is_global=True)))
+        self.assertEqual(self.refused(ctx, systems=[SIMPLE]).tx_issue_type, 'not-supported')
+        ctx.refuse_supplements(systems=[VERSION])
+
+    def test_a_carried_supplement_nobody_names_is_not_used(self):
+        context(*carried(self.supplement())).refuse_supplements(systems=[SIMPLE])
 
 
 class LimitsTest(unittest.TestCase):

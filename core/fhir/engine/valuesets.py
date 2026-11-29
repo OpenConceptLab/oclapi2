@@ -5,7 +5,10 @@ A value set's compose, resolved for one request: what $validate-code asks one co
   core.fhir.engine.context), then its enumerated concepts (with the value set's own display, designations and
   extensions for each) or its filters, all of which apply; and the value sets it imports, carried, built in, stored, or
   contained (#id, inside the value set that contains them). A code system and imports in one include intersect, as
-  FHIR defines; includes add up; excludes take away, an exclude that states a version only from that version.
+  FHIR defines; includes add up, two versions of a code system kept apart; excludes take away a code whatever
+  version included it. The value set's versionsMatch expansion parameter changes both, as the IG's overload cases
+  have it: true merges each code's versions into the newest, false keeps an exclude to its own version. An include
+  of a wildcard version holds a coding at the coding's own version when the wildcard names it.
 - compose.inactive false leaves inactive codes out. The request's own inputs (activeOnly, the text filter, paging,
   nesting) are the operations'.
 - Membership is True, False, or None when the answer depends on something unknown: a code system or version the
@@ -16,11 +19,13 @@ A value set's compose, resolved for one request: what $validate-code asks one co
   `issues` and leaves membership open, as $validate-code reports it.
 - Walking is bounded by the request's build limit and deadline.
 """
+import copy
 from collections import namedtuple
 
-from core.fhir.engine import api, messages
+from core.fhir.engine import api, messages, versions
 from core.fhir.engine.context import StoredRepository, split
 from core.fhir.engine.outcome import Issues
+from core.fhir.engine.params import value_set_parameters
 
 # system, version, code; provider and concept (the code system's handle: None for a stored import's member);
 # vs_concept, the value set's own entry for it when enumerated (or a stored import's expansion entry); source, the
@@ -55,12 +60,33 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
             self.kind == 'filter' and any(item.get('op') in HIERARCHY_FILTERS for item in self.filters))
         self.check_definition()
         self.resolution = compose.context.code_system(self.system, self.version_stated) if self.system else None
+        self.bind()
+        self.alternates = {}
+        self.imports = [compose.import_of(reference) for reference in data.get('valueSet') or []]
+
+    def bind(self):
+        """Read the filters and enumerated codes against the code system version resolved."""
         provider = self.provider
         self.concept_sets = [self.concept_set(index, item) for index, item in enumerate(self.filters)] \
             if provider and not self.concepts else []
         fold = provider is not None and not provider.is_case_sensitive()
         self.enumerated = {(item['code'].casefold() if fold else item['code']): item for item in self.concepts}
-        self.imports = [compose.import_of(reference) for reference in data.get('valueSet') or []]
+
+    def at_version(self, version):
+        """
+        This source at a coding's own version, when the version is one its wildcard names (the IG's version-w cases:
+        an include of 1.x.x holds a 1.0.0 coding at 1.0.0); itself otherwise.
+        """
+        resolution = self.resolution
+        if not version or resolution is None or resolution.how != 'wildcard' or version == resolution.version or \
+                not versions.matches(self.version_stated, version):
+            return self
+        if version not in self.alternates:
+            alternate = copy.copy(self)
+            alternate.resolution = self.compose.context.code_system(self.system, version, rules=False)
+            alternate.bind()
+            self.alternates[version] = alternate if alternate.provider is not None else self
+        return self.alternates[version]
 
     @property
     def provider(self):
@@ -69,11 +95,6 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
     @property
     def version(self):
         return self.resolution.version if self.resolution else None
-
-    @property
-    def scoped(self):
-        """An exclude that states its version removes codes from that version only."""
-        return bool(self.version_stated)
 
     def check_definition(self):
         for path, element in [(self.path, self.data), *(
@@ -117,24 +138,25 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
         provider = self.provider
         return Member(self.system, self.version, provider.code(concept), provider, concept, entry, self)
 
-    def system_holds(self, system, code):
+    def system_holds(self, system, code, version=None):
         """(the code system part's members with this code, the resolutions that kept the answer open)."""
         if system != self.system:
             return [], []
-        provider = self.provider
+        source = self.at_version(version)
+        provider = source.provider
         if provider is None:
-            return [], [self.resolution]
+            return [], [source.resolution]
         concept = provider.locate(code)
         if concept is None:
-            return [], [self.resolution] if provider.content_mode() == 'fragment' else []
-        chosen, entry = self.selects(concept)
-        return [self.member(concept, entry)] if chosen else [], []
+            return [], [source.resolution] if provider.content_mode() == 'fragment' else []
+        chosen, entry = source.selects(concept)
+        return [source.member(concept, entry)] if chosen else [], []
 
     def holds(self, system, code, version=None):
         """(its members with this code, the resolutions that kept the answer open, whether an import did)."""
         members = None
         if self.system:
-            members, unknown = self.system_holds(system, code)
+            members, unknown = self.system_holds(system, code, version)
             if not members:
                 return [], unknown, False
         for imported in self.imports:
@@ -148,8 +170,11 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
         return members or [], [], False
 
     def removes(self, member):
-        """Whether this exclude takes a member away."""
-        if self.system and self.scoped and member.version != self.version:
+        """
+        Whether this exclude takes a member away: a code it holds, whatever version included it, unless the value set
+        says versionsMatch false (the IG's overload cases), when only from its own version.
+        """
+        if self.system and self.compose.versions_match == 'false' and member.version != self.version:
             return False
         return bool(self.holds(member.system, member.code, member.version)[0])
 
@@ -227,6 +252,8 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
         self.issues = Issues()
         compose = self.data.get('compose') if isinstance(self.data.get('compose'), dict) else {}
         self.inactive_left_out = compose.get('inactive') is False
+        self.versions_match = next((str(value).lower() for name, value in value_set_parameters(value_set)
+                                    if name == 'versionsMatch'), None)
         self.imported = []
         self.includes = [ConceptSource(self, 'include', index, item)
                          for index, item in enumerate(compose.get('include') or [])]
@@ -285,14 +312,24 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
             still_open = still_open or imported_open
         if not members:
             return Membership(None if unknown or still_open else False, [], False, unknown)
-        remaining = [member for member in members if not self.removed(member)]
+        remaining = self.merged([member for member in members if not self.removed(member)])
         return Membership(bool(remaining), remaining, not remaining, unknown)
+
+    def merged(self, members):
+        """With versionsMatch true, each code of a code system once, in the newest version that has it."""
+        if self.versions_match != 'true':
+            return members
+        kept = {}
+        for member in members:
+            key = (member.system, member.code)
+            if key not in kept or versions.compare(member.version or '', kept[key].version or '') > 0:
+                kept[key] = member
+        return list(kept.values())
 
     def removed(self, member):
         return any(source.removes(member) for source in self.excludes)
 
-    def walk(self):
-        """Every member, each code of each version once, in order: bounded by the build limit and the deadline."""
+    def each_member(self):
         seen, count = set(), 0
         for source in self.includes:
             for member in source.members():
@@ -306,6 +343,13 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
                 if key not in seen and not self.removed(member):
                     seen.add(key)
                     yield member
+
+    def walk(self):
+        """Every member, each code of each version once (each code once with versionsMatch true), in order: bounded
+        by the build limit and the deadline."""
+        if self.versions_match == 'true':
+            return iter(self.merged(list(self.each_member())))
+        return self.each_member()
 
     def systems_for_code(self, code):
         """The code systems in which the value set holds the code (to infer a coding's system). One it includes that
@@ -343,9 +387,11 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
 
     @property
     def used_value_sets(self):
+        """The value sets it imports, by canonical, however deep: a contained one is part of this one, not used."""
         found = []
         for imported in self.imported:
-            found += [imported.canonical, *imported.used_value_sets]
+            contained = getattr(imported, 'resource', None) is not None and imported.resource.container is not None
+            found += [*([] if contained else [imported.canonical]), *imported.used_value_sets]
         return unique(found)
 
     @property

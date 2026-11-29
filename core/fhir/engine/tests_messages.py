@@ -161,8 +161,15 @@ class MessagesTest(unittest.TestCase):
         self.assertEqual((made.message_id, made.expression, made.status),
                          ('UNKNOWN_CODESYSTEM', ['Coding.system'], 422))
         self.assertEqual(made.message, text('UNKNOWN_CODESYSTEM', system='http://example.org/x'))
-        self.assertEqual(issue('error', 'too-costly', 'too-costly', 'VALUESET_TOO_COSTLY', status=422,
+        self.assertEqual(issue('error', 'too-costly', 'too-costly', 'VALUESET_TOO_COSTLY', http_status=422,
                                value_set='http://x', limit=10).tx_issue_type, 'too-costly')
+
+    def test_a_status_value_is_the_message_s(self):
+        made = issue('warning', 'business-rule', 'code-comment', 'INACTIVE_CONCEPT_FOUND', http_status=400,
+                     code='code2', status='retired')
+        self.assertEqual((made.status, made.message),
+                         (400, text('INACTIVE_CONCEPT_FOUND', code='code2', status='retired')))
+        self.assertIn('retired', made.message)
 
     def test_a_message_the_ig_gives_no_id_carries_none(self):
         self.assertIsNone(issue('warning', 'invalid', 'invalid-data', 'no_code', expression='Coding').message_id)

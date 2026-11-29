@@ -8,7 +8,8 @@ Ecosystem IG's test cases use (the operationoutcome-message-id extension, which 
 - A key in lower case is a message the IG gives no id for: it is reported without one.
 - Values are named; a list reads as a comma-separated list.
 
-text(key, **values) writes one; issue(severity, issue_code, tx_type, key, **values) makes the Issue that carries it.
+text(key, **values) writes one; issue(severity, issue_code, tx_type, key, **values) makes the Issue that carries it
+(expression, http_status and extra are the Issue's; every other keyword is a value).
 Each crew adds the messages its operations report in its own section below.
 """
 import string
@@ -50,6 +51,8 @@ MESSAGES = {
         CODESYSTEM_CS_NO_SUPPLEMENT="'{canonical}' is a code system supplement, not a code system: codes are not "
                                     "validated against a supplement",
         VALUESET_SUPPLEMENT_MISSING="Required supplement not found: {supplement}",
+        supplement_not_supported="The supplement '{supplement}' of the code system '{system}' would be used here, "
+                                 "and this server does not support code system supplements",
         MSG_DEPRECATED="The {resource} {canonical} is deprecated",
         MSG_DRAFT_SRC_STATUS="The {resource} {canonical} is a draft",
         MSG_EXPERIMENTAL="The {resource} {canonical} is experimental",
@@ -154,7 +157,7 @@ def text(key, **values):
 
 
 def issue(  # pylint: disable=too-many-arguments
-        severity, issue_code, tx_type, key, *, expression=None, status=422, extra=(), **values):
-    """The Issue reporting message `key`, with its message id."""
+        severity, issue_code, tx_type, key, *, expression=None, http_status=422, extra=(), **values):
+    """The Issue reporting message `key`, with its message id; raised, it fails the request with http_status."""
     return Issue(severity, issue_code, tx_type, text(key, **values), expression=expression,
-                 message_id=MESSAGES[key].message_id, status=status, extra=extra)
+                 message_id=MESSAGES[key].message_id, status=http_status, extra=extra)
