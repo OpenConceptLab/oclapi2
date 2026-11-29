@@ -128,7 +128,8 @@ class RequireAuthenticationMiddlewareTest(SimpleTestCase):
 
     def test_an_approved_client_header_opens_no_fhir_path(self):
         """FHIR callers sign in or use an approved key or IP; a web app's client header isn't enough."""
-        for path in ('/fhir/CodeSystem/', '/fhir/ValueSet/$expand', '/orgs/OCL/CodeSystem/', '/users/alice/ValueSet/'):
+        for path in ('/fhir/CodeSystem/', '/fhir/ValueSet/$expand', '/orgs/OCL/CodeSystem/', '/users/alice/ValueSet/',
+                     '/orgs/OCL/CodeSystem$lookup', '/users/alice/ConceptMapX/'):
             with self.subTest(path=path):
                 response = self.middleware(self.make_request(path, HTTP_X_OCL_CLIENT='test-client'))
                 self.assertEqual(response.status_code, 403)
@@ -268,6 +269,7 @@ class RequireAuthenticationMiddlewareTest(SimpleTestCase):
         """Public user verification and following endpoints should remain anonymous."""
         paths = [
             '/users/alice/verify/token-123/',
+            '/users/alice/verify/token-123',
             '/users/alice/sso-migrate/',
             '/users/alice/following/',
         ]

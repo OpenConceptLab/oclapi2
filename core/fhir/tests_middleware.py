@@ -330,6 +330,14 @@ class RequireAuthenticationOnFhirPathsTest(SimpleTestCase):
     def test_an_owner_base_capability_statement_still_needs_a_token(self):
         self.assertEqual(self.answer('/orgs/CIEL/metadata').status_code, 403)
 
+    def test_no_generic_exemption_opens_an_owner_base(self):
+        for path in ('/users/login/metadata', '/users/login/CodeSystem/', '/users/signup/ValueSet/x/$expand',
+                     '/users/api-token/ConceptMap/'):
+            with self.subTest(path=path):
+                response = self.answer(path)
+                self.assertEqual(response.status_code, 403)
+                self.assertEqual(outcome_issue(response), 'error|login|invalid-data')
+
     def test_a_refused_sign_in_on_a_fhir_path_is_an_outcome(self):
         middleware = RequireAuthenticationMiddleware(lambda request: HttpResponse('ok'))
         middleware.is_request_allowed = lambda request: (_ for _ in ()).throw(DeactivatedAccountLoginRefused())
