@@ -2343,12 +2343,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     unresolved_system_versions.append({'url': _system, 'type': self.SYSTEM_VERSION_UNRESOLVED_TYPE})
         # the version parameters as FHIR's rules apply them: None without those rules, or without a parameter they
         # apply differently. system-version differs only when an entry doesn't resolve, or when two resolve to
-        # different versions the path below runs together: it matches entries to references by URL without version
-        versions_by_url = {}
+        # different versions of one code system, or to versions the path below runs together, as it matches entries
+        # to references by URL without version
+        versions_by = {}
         for version in include_system_versions:
-            versions_by_url.setdefault(drop_version(version.uri), set()).add(version.id)
-        system_version_differs = bool(unresolved_system_versions) or any(
-            len(ids) > 1 for ids in versions_by_url.values())
+            for key in (repository_key(version), drop_version(version.uri)):
+                versions_by.setdefault(key, set()).add(version.id)
+        system_version_differs = bool(unresolved_system_versions) or any(len(ids) > 1 for ids in versions_by.values())
         version_rules = VersionRules.of(self, build_evaluation, system_version_differs) if should_reevaluate else None
         value_set_versions = version_rules.value_set_versions if version_rules else None
         if not version_rules:  # under the rules, one counts only where it decides a reference's version

@@ -309,6 +309,10 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         entries = f"{sources['a'].uri}|HEAD,{sources['b'].uri}|HEAD"
         self.assertEqual(self.expand(ON, **{'system-version': entries}), {'a1'})
 
+        OrganizationSourceFactory(mnemonic='a', organization=owner, version='1.0.0', released=True)  # holds no a1
+        entries = f"{sources['a'].uri}|HEAD,{sources['a'].uri}|1.0.0"
+        self.assertEqual(self.expand(ON, **{'system-version': entries}), {'a1'})  # the first entry counts
+
     def test_a_system_version_that_force_overrides_is_not_unresolved(self):
         self.reference(system=CODE_SYSTEM)
         self.assertEqual(self.expand(ON, **self.FORCE, **{'system-version': f'{CODE_SYSTEM}|9.x'}), {'code1', 'code2'})
