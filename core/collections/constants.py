@@ -25,7 +25,7 @@ REFERENCE_NAMED_VERSION_NOT_HELD_FMT = 'The reference is saved in collection {},
 REFERENCE_EXCLUDED_BY_PARAMETERS_FMT = "The reference is saved in collection {}, but the expansion's parameters " \
                                        "exclude everything it resolved to in {}"
 REFERENCE_ADDED_AFTER_RELEASE_FMT = 'The reference is saved in collection {}, but its {} is not in {}, the release ' \
-                                    'the collection resolves through, because it was added after that release. ' \
+                                    'the collection uses, because it was added after that release. ' \
                                     'To include it, create a new release of {} and rebuild the expansion, or refer ' \
                                     'to a version of {} that has it'
 REFERENCE_FOUND_NOTHING = 'found_nothing'

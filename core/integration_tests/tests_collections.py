@@ -1512,7 +1512,7 @@ class CollectionReferencesViewTest(OCLAPITestCase):
             'expression': expression,
             'repo_versions': [release.uri],
             'message': f'The reference is saved in collection {self.collection.name}, but its {resource_type} is not '
-                       f'in {release.uri}, the release the collection resolves through, because it was added after '
+                       f'in {release.uri}, the release the collection uses, because it was added after '
                        f'that release. To include it, create a new release of {drop_version(release.uri)} and '
                        f'rebuild the expansion, or refer to a version of {drop_version(release.uri)} that has it'
         }
