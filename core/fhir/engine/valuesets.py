@@ -22,7 +22,7 @@ A value set's compose, resolved for one request: what $validate-code asks one co
 """
 import copy
 from collections import namedtuple
-from functools import cmp_to_key
+from functools import cached_property, cmp_to_key
 
 from core.fhir.engine import api, messages, versions
 from core.fhir.engine.context import StoredRepository, split
@@ -152,10 +152,10 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
     def closed(self):
         """Whether its members can all be listed: not when a filter's set is open, nor when it takes more of a
         fragment code system than the codes it lists or an imported value set bounds (the fragment can have others)."""
-        bounded = self.concepts or any(item is not None and item.closed for item in self.imports)
+        imported = [item.closed for item in self.imports if item is not None]  # each import's, read once
+        bounded = bool(self.concepts) or any(imported)
         fragment = self.provider is not None and self.provider.content_mode() == 'fragment' and not bounded
-        return not fragment and all(concept_set.closed for concept_set in self.concept_sets) and \
-            all(item.closed for item in self.imports if item is not None)
+        return not fragment and all(concept_set.closed for concept_set in self.concept_sets) and all(imported)
 
     def entry_for(self, concept):
         code = self.provider.code(concept)
@@ -524,8 +524,10 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
             found += [item for item in imported.missing_imports if item not in found]
         return found
 
-    @property
+    @cached_property
     def closed(self):
+        """Whether every include's members can be listed: worked out once per value set per request."""
+        self.context.check_time()
         return all(source.closed for source in self.includes)
 
     @property

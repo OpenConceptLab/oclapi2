@@ -105,4 +105,5 @@ def algorithm_of(resource):
     if not isinstance(resource, dict):
         return None
     coding = resource.get('versionAlgorithmCoding')
-    return resource.get('versionAlgorithmString') or (coding.get('code') if isinstance(coding, dict) else None)
+    found = resource.get('versionAlgorithmString') or (coding.get('code') if isinstance(coding, dict) else None)
+    return found if isinstance(found, str) else None

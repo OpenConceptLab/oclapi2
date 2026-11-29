@@ -208,6 +208,11 @@ class RequestResourcesTest(unittest.TestCase):
                 {'code': 'a', 'designation': 'x'}]}]})))
         self.assertEqual(raised.exception.expression, 'ValueSet.compose.include[0].concept[0].designation')
 
+    def test_a_version_algorithm_coding_without_a_text_code(self):
+        with self.assertRaises(ResourceError) as raised:
+            self.resources(('tx-resource', code_system(versionAlgorithmCoding={'code': ['semver']})))
+        self.assertEqual(raised.exception.expression, 'CodeSystem.versionAlgorithmCoding.code')
+
     def test_an_extension_without_a_text_url(self):
         with self.assertRaises(ResourceError) as raised:
             self.resources(('tx-resource', value_set(extension=[{'url': {'not': 'text'}}])))

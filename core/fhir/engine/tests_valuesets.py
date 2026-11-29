@@ -288,11 +288,27 @@ class VersionsTest(unittest.TestCase):
 
     def test_many_open_imports_report_each_unknown_once(self):
         unknown = value_set('unknown', {'include': [{'system': 'http://example.org/unknown'}]})
-        compose = compose_of(value_set('many', {'include': [{'system': 'http://example.org/unknown',
-                                                             'valueSet': [VS + 'unknown'] * 200}]}), unknown)
-        found = compose.matches('http://example.org/unknown', 'x')
-        self.assertIsNone(found.result)
-        self.assertEqual(len(found.unknown), 1)
+        compose = compose_of(value_set('many', {'include': [{'valueSet': [VS + 'unknown'] * 200}]}), unknown)
+        members, kept_open, still_open = compose.includes[0].holds('http://example.org/unknown', 'x')
+        self.assertEqual((members, len(kept_open), still_open), ([], 1, True))
+        compose.context.deadline = 0  # the deadline is checked between imports, cached ones too
+        with self.assertRaises(Issue):
+            compose.includes[0].holds('http://example.org/unknown', 'y')
+
+    def test_closure_of_a_long_chain_of_imports_is_worked_out_once_each(self):
+        carried, below = [value_set('c0', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code1'}]}]})], 'c0'
+        for level in range(1, 12):
+            carried.append(value_set(f'c{level}', {'include': [{'valueSet': [VS + below]}]}))
+            below = f'c{level}'
+        compose = compose_of(value_set('chain', {'include': [{'valueSet': [VS + below]}]}), *carried)
+        reads, original = [], ConceptSource.closed
+
+        def counted(source):
+            reads.append(source)
+            return original.fget(source)
+        with patch.object(ConceptSource, 'closed', property(counted)):
+            self.assertTrue(compose.closed)
+        self.assertLessEqual(len(reads), 13)  # each include once, not twice per level
 
     def test_an_intersection_with_a_missing_import_settled_by_the_other(self):
         """An exclude of (missing ∩ a value set of code2 only) can't remove code1, whichever import comes first."""

@@ -148,7 +148,8 @@ PROPERTY_VALUE = 'a property value'  # a code and exactly one value[x]
 CONCEPT = fields({'code': CODE, 'display': STRING, 'definition': STRING, 'designation': items(DESIGNATION),
                   'property': items(PROPERTY_VALUE), 'concept': 'concepts'}, required=('code',))
 CANONICAL = {'url': STRING, 'version': STRING, 'name': STRING, 'title': STRING, 'status': STRING, 'language': STRING,
-             'experimental': BOOLEAN, 'versionAlgorithmString': STRING, 'versionAlgorithmCoding': OBJECT,
+             'experimental': BOOLEAN, 'versionAlgorithmString': STRING,
+             'versionAlgorithmCoding': fields({'system': STRING, 'version': STRING, 'code': STRING, 'display': STRING}),
              'extension': EXTENSIONS}
 SCHEMAS = {
     'CodeSystem': fields({
