@@ -31,6 +31,9 @@ types as R5-shaped relationships. core.fhir.adapters.r4 writes the answer as an 
 - Cost: a fixed number of queries whatever the number of mappings (resolution, the sources the systems name, the ids
   of the release's mappings of the code, then those mappings, with whether the caller is shown their sources); at
   most FHIR_TRANSLATE_MATCH_LIMIT matches. Its statements are bounded as a search's are (too long is too costly, a 422).
+- A request that carries terminology resources (tx-resource) is the request-scoped engine's
+  (core.fhir.engine.translate), which translates with the ConceptMaps it carries; it hands back to this path a url
+  naming a ConceptMap OCL stores, and a code with no map in the request whose code system OCL stores.
 """
 import re
 from collections import namedtuple
@@ -49,6 +52,8 @@ from core.concept_maps.constants import (
     MAP_TYPE_RELATIONSHIPS, NOT_RELATED_TO, RELATED_TO, RESOURCE_TYPE, REVERSED_RELATIONSHIPS)
 from core.fhir import outcomes
 from core.fhir.constants import TRANSLATION_TOO_COSTLY
+from core.fhir.engine import operations as engine, translate as engine_translate
+from core.fhir.engine.context import StoredRepository
 from core.fhir.ops.concepts import fhir_code, stored_codes
 from core.fhir.parameters import Coding
 from core.fhir.resolve import UnresolvedError
@@ -372,9 +377,26 @@ class Translation:
         return list(matches.values())[:limit], len(ids) > limit
 
 
+def translation_taken(parameters, resolver):
+    """
+    Whether the engine answers a $translate (core.fhir.engine.operations.takes): it is about the concept map its url
+    names; with none, about the maps the request carries, so it's the engine's when the request carries one (or a
+    global supplement, which the engine refuses where it would apply).
+    """
+    if parameters.get('url'):
+        return engine.takes(parameters, resolver, 'ConceptMap', [parameters.get('url')])
+    return engine.applies(parameters) and (bool(engine.top_level(parameters, 'ConceptMap')) or any(
+        map(engine.global_supplement, engine.carried_resources(parameters))))
+
+
 def translate(parameters, resolver, _instance_id=None):
     """
     A $translate's answer (Translation.answer) for its FhirParameters, for the resolver's caller, its statements
-    bounded as a search's are (a cancelled one is too costly). It has no instance level.
+    bounded as a search's are (a cancelled one is too costly); the engine's for a request that carries terminology
+    resources, unless it hands the request back. It has no instance level.
     """
+    if translation_taken(parameters, resolver):
+        engine_answer = engine.run(engine_translate.translate, parameters, resolver)
+        if not isinstance(engine_answer, StoredRepository):
+            return engine_answer
     return within_search_timeout(lambda: Translation(parameters, resolver).answer(), TRANSLATION_TOO_COSTLY)

@@ -38,6 +38,9 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
   probed per member only for those still unresolved. Full concepts and names are read for the page alone. A filtered
   expansion reads the ids of its matching members once, and its total and page come from them. All queries within
   FHIR_SEARCH_TIMEOUT_MS together, past which the expansion is too costly (422).
+- A request that carries terminology resources (tx-resource, an inline valueSet) is answered by the request-scoped
+  engine (core.fhir.engine.expand), which computes the expansion for the request; a url naming a stored value set that
+  none of them has comes back here. Every other request is answered here, as before.
 """
 import re
 
@@ -56,6 +59,8 @@ from core.common.serializers import IdentifierSerializer
 from core.concepts.models import Concept, ConceptName
 from core.fhir import outcomes
 from core.fhir.constants import EXPANSION_TOO_COSTLY
+from core.fhir.engine import operations as engine
+from core.fhir.engine.context import StoredRepository
 from core.fhir.ops.concepts import designations, display_of, fhir_code
 from core.fhir.ops.validate_code import value_set_version
 from core.fhir.search import within_search_timeout
@@ -94,10 +99,15 @@ ONLY_FALSE = {  # boolean R4 $expand inputs supported when false
 SATISFIED = ('excludeNested', 'excludeNotForUI')  # booleans every stored expansion meets
 SELECTORS = ('url', 'valueSetVersion')  # what names the value set at the type level (value_set_version)
 READ = ('filter', 'displayLanguage', 'includeDesignations', 'activeOnly', 'offset', 'count')  # what Inputs reads
+# What a request that carries terminology resources can also give: the request-scoped engine (core.fhir.engine) reads
+# them, for the value sets and code systems the request carries
+ENGINE_READ = (
+    'tx-resource', 'valueSet', 'system-version', 'check-system-version', 'force-system-version',
+    'default-valueset-version', 'includeDefinition', 'property', 'designation')
 # The inputs TerminologyCapabilities lists in expansion.parameter (core.fhir.capabilities): those that name the value
-# set, those that shape the answer and those every stored expansion meets. Not ONLY_FALSE's, which can't do what they
-# ask for, nor NOT_SUPPORTED's.
-PARAMETERS = tuple(sorted((*SELECTORS, *READ, *SATISFIED)))
+# set, those that shape the answer, those every stored expansion meets, and those the engine reads. Not ONLY_FALSE's
+# for a stored expansion, nor NOT_SUPPORTED's, unless the engine reads them.
+PARAMETERS = tuple(sorted({*SELECTORS, *READ, *SATISFIED, *ENGINE_READ}))
 # a reference an expansion couldn't resolve, by its type: (message id, message) without and with a version named. A
 # pinned concept or mapping (reference.resource_version) gets OCL's own ids: HL7's have none for a version of a
 # concept, or for a mapping
@@ -223,7 +233,13 @@ def name_has_word(word):
 
 
 def expand(parameters, resolver, instance_id=None):
-    """Expand the named value set for the resolver's base and caller."""
+    """Expand the named value set for the resolver's base and caller: the engine's expansion for a request that carries
+    terminology resources, unless the value set it names is a stored one."""
+    if not instance_id and engine.takes(parameters, resolver, 'ValueSet', [parameters.get('url')], inline='valueSet'):
+        engine_answer = engine.run_expand(parameters, resolver)
+        if not isinstance(engine_answer, StoredRepository):
+            return engine_answer
+        parameters = engine.for_stored_path(parameters, engine_answer, 'valueSetVersion')
     inputs = Inputs(parameters)
     if not instance_id and not parameters.text('url'):
         raise outcomes.InvalidError('url is required: the value set to expand.', expression='url')

@@ -6,10 +6,10 @@ its hierarchy. core.fhir.adapters.r4 writes the answer as R4 Parameters.
   without a system is of `system`. At the type level both must name one code system, and a version named anywhere
   (version, a coding's) must be the same; at the instance level the id names it, as $lookup's does
   (CodeSystem/{id}/$subsumes), and any system or version named (a url|version, an OCL path's, too) must be its.
-- The code system: resolved as $lookup resolves it (core.fhir.resolve: a released version, the newest the caller is
-  shown unless one is named; one the caller isn't shown answers as a missing one). code_system() is where a request's
-  code systems are found; today only stored ones (StoredCodeSystem), which is where a tx-resource one will be looked
-  for first.
+- The code system: at the type level, one the request carries in tx-resource first (EngineCodeSystem, through the
+  request-scoped engine, core.fhir.engine.subsumes: complete ones only, by FHIR's version rules); else resolved as
+  $lookup resolves it (core.fhir.resolve: a released version, the newest the caller is shown unless one is named; one
+  the caller isn't shown answers as a missing one), a StoredCodeSystem. code_system() is where both are found.
 - The codes: the version's concepts, retired ones included; in a code system that says it isn't case-sensitive, in
   upper or lower case too (locate_concept).
 - The outcome: equivalent for the same code; subsumes when A is B's ancestor, subsumed-by when B is A's, else
@@ -28,6 +28,7 @@ from rest_framework import status
 
 from core.fhir import outcomes
 from core.fhir.constants import SUBSUMPTION_TOO_COSTLY
+from core.fhir.engine import operations as engine, subsumes as engine_subsumes
 from core.fhir.hierarchy import ancestors
 from core.fhir.ops.concepts import fhir_code, instance_version, is_system_of, locate_concept, system_of
 from core.fhir.parameters import Coding
@@ -85,6 +86,38 @@ class StoredCodeSystem:
         return NOT_SUBSUMED
 
 
+class EngineCodeSystem:  # pylint: disable=too-few-public-methods
+    """A code system the request carries, as $subsumes reads it: through the engine, its failures as core.fhir's."""
+    def __init__(self, provider, parameters, context):
+        self.provider, self.parameters, self.context = provider, parameters, context
+
+    def outcome(self, side_a, side_b):
+        return engine.answer_of(lambda _parameters, context: engine_subsumes.outcome(
+            context, self.provider, (side_a.coding.code, side_a.expression), (side_b.coding.code, side_b.expression)),
+            self.parameters, self.context)
+
+
+def engine_code_system(parameters, resolver, systems, version):
+    """
+    The code system the request carries in tx-resource for the system named (and the version named, by FHIR's version
+    rules), as an EngineCodeSystem; None for a request that carries no tx-resource ($subsumes has no inline code
+    system), or none for that system, which the stored path answers. Every system named must be that one.
+    """
+    if 'tx-resource' not in parameters or not engine.takes(parameters, resolver, 'CodeSystem', [s for s, _ in systems]):
+        return None
+    context = engine.context_for(parameters, resolver)
+    url = systems[0][0].partition('|')[0]
+    provider = engine.answer_of(lambda _parameters, found: engine_subsumes.code_system(found, url, version),
+                                parameters, context)
+    if provider is None:
+        return None
+    for system, expression in systems:
+        if system.partition('|')[0] != url:
+            raise outcomes.InvalidError(f"'{system}' is not the code system '{url}' this $subsumes is on.",
+                                        expression=expression)
+    return EngineCodeSystem(provider, parameters, context)
+
+
 def systems_and_versions(parameters, sides):
     """(the systems, the versions) the request names, each with the input naming it, the empty ones left out."""
     systems = [(parameters.text('system'), 'system')] + [
@@ -98,8 +131,9 @@ def systems_and_versions(parameters, sides):
 
 def code_system(parameters, resolver, instance_id, sides):
     """
-    The code system version both codes are of: the instance, else the system the inputs name, in the version they
-    name. Every system and version named must be that one's.
+    The code system version both codes are of: the instance; else the system the inputs name, in the version they
+    name, one the request carries first (engine_code_system), else a stored one. Every system and version named must
+    be that one's.
     """
     systems, versions = systems_and_versions(parameters, sides)
     if len({version for version, _ in versions}) > 1:
@@ -114,6 +148,9 @@ def code_system(parameters, resolver, instance_id, sides):
                 '$subsumes needs the system the codes are from: system, or the codings\' system.',
                 expression=next((side.expression for side in sides if not side.coding.system), 'system'),
                 message_id='SUBSUMPTION_NO_SYSTEM')
+        carried = engine_code_system(parameters, resolver, systems, version_named)
+        if carried is not None:
+            return carried
         try:
             version = resolver.resolve('CodeSystem', systems[0][0], version_named)
         except UnresolvedError as ex:

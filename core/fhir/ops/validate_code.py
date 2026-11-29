@@ -22,6 +22,11 @@ valid, with what OCL knows about it. core.fhir.adapters.r4 writes the answer as 
   Without url (and not at the instance level), the code is checked in its code system alone, as OCL has always answered.
 - Issues carry FHIRsmith's message ids (operationoutcome-message-id) and expressions, so clients and the parity
   suite compare them by kind; `message` joins their texts.
+- A request that carries terminology resources (tx-resource, an inline valueSet or codeSystem) is answered by the
+  request-scoped engine (core.fhir.engine), except that a url naming a stored value set none of them has comes back
+  here. The engine reads stored code systems and value sets through core.fhir.stored, so a codeableConcept with
+  several codings is the engine's too, at the type level, by the IG's rules for one (which coding decides, the issues
+  for each); at the instance level it's refused. Every other request is answered here, as before.
 - Cost: a fixed number of queries whatever the size of the code system or value set.
 """
 from django.db.models import Case, Exists, IntegerField, OuterRef, Q, Value, When
@@ -32,6 +37,8 @@ from core.common.constants import HEAD
 from core.common.fhir_helpers import to_ocl_path
 from core.concepts.models import Concept
 from core.fhir import outcomes
+from core.fhir.engine import operations as engine, validate as engine_validate
+from core.fhir.engine.context import StoredRepository
 from core.fhir.ops.concepts import (
     code_q, coded_input, display_of, fhir_code, find_concept, has_name, instance_version, is_system_of, mismatch,
     system_of)
@@ -127,8 +134,26 @@ def in_code_system(coding, version, language):
     return found(coding, concept, version.version, language)
 
 
+def value_set_taken(parameters, resolver):
+    """
+    Whether the engine answers a ValueSet $validate-code (core.fhir.engine.operations.takes): it is about the value
+    set its url or inline valueSet names; with neither, about the code system its code is validated in.
+    """
+    if parameters.get('url') or isinstance(parameters.get('valueSet'), dict):
+        return engine.takes(parameters, resolver, 'ValueSet', [parameters.get('url')], inline='valueSet')
+    return engine.takes(parameters, resolver, 'CodeSystem', engine.coding_systems(parameters))
+
+
 def validate_code_system(parameters, resolver, instance_id=None):
     """Validate a code in its system; resolve the system before requiring a code."""
+    targets = [parameters.get('url')] if parameters.get('url') else engine.coding_systems(parameters)
+    if not instance_id and (engine.takes(parameters, resolver, 'CodeSystem', targets,
+                                         inline='codeSystem')
+                            or engine.takes_codeable_concept(parameters, 'CodeSystem')):
+        engine_answer = engine.run(engine_validate.validate_code_system, parameters, resolver)
+        if not isinstance(engine_answer, StoredRepository):
+            return engine_answer
+        parameters = engine.for_stored_path(parameters, engine_answer, 'version')
     coding = coded_input(parameters, 'url', 'version')
     # the code system validated against: the instance, else url and version, else the coding's
     target = coding._replace(
@@ -261,6 +286,12 @@ def value_set_version(parameters, resolver, instance_id):
 
 def validate_value_set(parameters, resolver, instance_id=None):
     """Validate value set membership for the resolver's caller; require a code and system first."""
+    if not instance_id and (value_set_taken(parameters, resolver)
+                            or engine.takes_codeable_concept(parameters, 'ValueSet')):
+        engine_answer = engine.run(engine_validate.validate_value_set, parameters, resolver)
+        if not isinstance(engine_answer, StoredRepository):
+            return engine_answer
+        parameters = engine.for_stored_path(parameters, engine_answer, 'valueSetVersion')
     coding = coded_input(parameters, 'system', 'systemVersion')
     coding.require('code', 'A code to validate is required.')
     coding.require('system', 'system is required with a code: the code system the code is from.')

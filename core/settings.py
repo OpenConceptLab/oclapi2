@@ -601,6 +601,13 @@ FHIR_EXPAND_MAX_COUNT = int(os.environ.get('FHIR_EXPAND_MAX_COUNT', 1000))
 FHIR_TRANSLATE_MATCH_LIMIT = int(os.environ.get('FHIR_TRANSLATE_MATCH_LIMIT', 1000))
 FHIR_LOOKUP_RELATED_LIMIT = int(os.environ.get('FHIR_LOOKUP_RELATED_LIMIT', 1000))
 FHIR_SUBSUMES_HIERARCHY_LIMIT = int(os.environ.get('FHIR_SUBSUMES_HIERARCHY_LIMIT', 1000))
+# The request-scoped terminology engine (core.fhir.engine), the same for every caller: the terminology resources one
+# request may carry (tx-resource), the code system concepts across them, the codes one expansion may hold, and its time
+FHIR_TX_RESOURCE_LIMIT = int(os.environ.get('FHIR_TX_RESOURCE_LIMIT', 100))
+FHIR_TX_CONCEPT_LIMIT = int(os.environ.get('FHIR_TX_CONCEPT_LIMIT', 10000))
+FHIR_TX_EXPANSION_LIMIT = int(os.environ.get('FHIR_TX_EXPANSION_LIMIT', 10000))
+FHIR_TX_TIME_LIMIT_MS = int(os.environ.get('FHIR_TX_TIME_LIMIT_MS', 10000))
+FHIR_TX_BATCH_LIMIT = int(os.environ.get('FHIR_TX_BATCH_LIMIT', 1000))  # validations in one $batch-validate-code
 # A request taking this long or longer writes a `slow_request` line to the API log (SlowRequestLogMiddleware); 0 turns
 # it off
 SLOW_REQUEST_LOG_MS = int(os.environ.get('SLOW_REQUEST_LOG_MS', 2000))

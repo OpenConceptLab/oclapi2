@@ -9,10 +9,16 @@ The FHIR R4 wire form of the version-neutral (R5-shaped) answers core.fhir.ops b
   issues as an OperationOutcome.
 - $translate: result, message, and each match's equivalence (a ConceptMap relationship as R4's equivalence), concept
   and source.
+- $lookup and $translate answered by the engine (core.fhir.engine) are its output parameters, $translate's written as
+  R4 by core.fhir.engine.translate.as_r4.
+- $expand: the stored expansion of a value set version (expansion_value_set), or the engine's expansion of a value set
+  the request carries (engine_value_set), its R5 elements as the IG's cross-version extensions (core.fhir.engine.r4).
 """
 from core.concept_maps.constants import (
     EQUIVALENT, NOT_RELATED_TO, RELATED_TO, SOURCE_IS_BROADER, SOURCE_IS_NARROWER)
 from core.fhir.constants import FHIR_RELEASE
+from core.fhir.engine.r4 import value_set_r4
+from core.fhir.engine.translate import as_r4
 from core.fhir.xml import prune
 
 # R5 relationship -> R4 equivalence, as HL7's R4/R5 ConceptMap conversion maps them: the target is wider than a source
@@ -160,7 +166,9 @@ def property_part(value):
 
 
 def lookup_parameters(answer):
-    """$lookup's answer (core.fhir.ops.lookup) as R4 Parameters."""
+    """$lookup's answer (core.fhir.ops.lookup) as R4 Parameters; the engine's is its output parameters already."""
+    if 'parameters' in answer:
+        return parameters(answer['parameters'])
     return parameters([
         ('name', 'valueString', answer['name']),
         ('version', 'valueString', answer['version']),
@@ -183,7 +191,12 @@ def subsumes_parameters(answer):
 
 
 def validate_code_parameters(answer):
-    """$validate-code's answer (core.fhir.ops.validate_code) as R4 Parameters."""
+    """
+    $validate-code's answer (core.fhir.ops.validate_code) as R4 Parameters. The engine's (core.fhir.engine) is its
+    output parameters already, in the form R4 and R5 share.
+    """
+    if 'parameters' in answer:
+        return parameters(answer['parameters'])
     unknown_name, unknown_system = answer.get('unknown') or (None, None)
     issues = answer['issues']
     return parameters([
@@ -199,6 +212,15 @@ def validate_code_parameters(answer):
     ])
 
 
+def batch_validate_parameters(answer):
+    """$batch-validate-code's answer (core.fhir.ops.batch_validate) as R4 Parameters: one validation per entry, in
+    order, each its $validate-code Parameters or its OperationOutcome."""
+    return {'resourceType': 'Parameters', 'parameter': [
+        {'name': 'validation',
+         'resource': validate_code_parameters(item['answer']) if 'answer' in item else item['outcome']}
+        for item in answer['validations']]}
+
+
 def equivalence(relationship_code):
     """A relationship's R4 equivalence."""
     return EQUIVALENCES[relationship_code]
@@ -212,7 +234,10 @@ def concept_map_groups(groups):
 
 
 def translate_parameters(answer):
-    """$translate's answer (core.fhir.ops.translate) as R4 Parameters: result, message, and each match's parts."""
+    """$translate's answer (core.fhir.ops.translate) as R4 Parameters: result, message, and each match's parts; the
+    engine's in R4 (as_r4)."""
+    if 'parameters' in answer:
+        return parameters(as_r4(answer['parameters']))
     items = [{'name': 'result', 'valueBoolean': answer['result']}]
     if answer.get('message'):
         items.append({'name': 'message', 'valueString': answer['message']})
@@ -248,3 +273,8 @@ def expansion_value_set(resource, answer):
         )) for member in answer['contains']],
     }
     return {**resource, 'expansion': present(expansion.items())}
+
+
+def engine_value_set(value_set):
+    """The engine's $expand answer (core.fhir.engine.expand: an R5-shaped ValueSet) as an R4 ValueSet."""
+    return value_set_r4(value_set)

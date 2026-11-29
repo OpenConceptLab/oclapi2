@@ -6,7 +6,7 @@ CapabilityStatement, TerminologyCapabilities and $versions Parameters.
   /users/{user}/). A resource type's search route (a FhirSearchMixin view) is its search-type interaction, its
   instance route (a FhirReadMixin view) its read, and each $operation route to a FhirOperationView, at the type or
   instance level, one of its operations; a $operation route directly under the base is a system operation. Routing a
-  view lists it; nothing else does.
+  view lists it; nothing else does, but for $batch-validate-code (UNLISTED_OPERATIONS).
 - The search parameters are the search's own (core.fhir.search's PARAMETERS and STRING_FIELDS).
 - The FHIR versions are those the fhirVersion MIME parameter negotiates (core.fhir.negotiation): R4, 4.0.
 - The software is the OCL API and its version, and in the CapabilityStatement its release date: when its image was
@@ -17,8 +17,8 @@ CapabilityStatement, TerminologyCapabilities and $versions Parameters.
   (core.common.authentication); cors when django-cors-headers allows any origin, or names some, on every route the
   statement lists (its CORS_URLS_REGEX).
 - The terminology ecosystem IG's features: CodeSystemAsParameter, whether the operations use CodeSystems passed in
-  tx-resource (not yet), and the newest release of the IG's test cases this build passes, left out until one passes in
-  full (TEST_CASES_VERSION).
+  tx-resource (they do: core.fhir.engine), and the newest release of the IG's test cases this build passes, left out
+  until one passes in full (TEST_CASES_VERSION).
 - TerminologyCapabilities lists each repository a CodeSystem search at the base shows the caller, under the identifier
   the resolver serves it at there: its canonical URL (its HEAD's) when the resolver picks it for that URL (with the URL
   registry when the toggle is on), else its OCL path as a CodeSystem; as resolve() serves them were the repositories
@@ -55,11 +55,14 @@ SOFTWARE = {'name': 'OCL API', 'version': __version__}
 # The terminology ecosystem IG's features, by the definition its test cases (1.11.0's capstmt.json) look for
 CODE_SYSTEM_AS_PARAMETER_FEATURE = 'http://hl7.org/fhir/uv/tx-ecosystem/FeatureDefinition/CodeSystemAsParameter'
 TEST_CASES_VERSION_FEATURE = 'http://hl7.org/fhir/uv/tx-tests/FeatureDefinition/test-version'
-CODE_SYSTEM_AS_PARAMETER = False  # whether the operations use CodeSystems passed in tx-resource
+CODE_SYSTEM_AS_PARAMETER = True  # whether the operations use CodeSystems passed in tx-resource (core.fhir.engine)
 TEST_CASES_VERSION = None  # the newest release of the IG's test cases this build passes in full: none yet
 FORMATS = [renderer.media_type for renderer in FhirViewMixin.renderer_classes if 'fhir' in renderer.media_type]
 OWNER_BASES = {'orgs': 'org', 'users': 'user'}  # the owner bases' first segment, and the route kwarg naming the owner
 INTERACTIONS = {'read': FhirReadMixin, 'search-type': FhirSearchMixin}  # in R4's order, by the view serving each
+# Routed operations the statement leaves out: $batch-validate-code has no R4 OperationDefinition, and the IG's test
+# cases (capstmt.json) expect each resource type to list exactly the operations FHIR defines
+UNLISTED_OPERATIONS = ('batch-validate-code',)
 CONVERTER = re.compile(r'<(?:\w+:)?(\w+)>')  # a route's <converter:name> segment
 # What TerminologyCapabilities says of an operation the base routes, by its block: its contract
 OPERATION_BLOCKS = {
@@ -110,7 +113,8 @@ def offering(segments, view):
     interaction = 'read' if instance else 'search-type'
     if not rest and is_view(view, INTERACTIONS[interaction]):
         return resource_type, 'interaction', interaction
-    if len(rest) == 1 and rest[0].startswith('$') and is_view(view, FhirOperationView):
+    if len(rest) == 1 and rest[0].startswith('$') and is_view(view, FhirOperationView) and \
+            rest[0][1:] not in UNLISTED_OPERATIONS:
         return resource_type, 'operation', rest[0][1:]
     return None
 
