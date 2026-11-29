@@ -1865,6 +1865,7 @@ class CollectionReferenceTest(OCLTestCase):
                 ({'property': 'searchMapCodes', 'op': '='}, None),
                 ({'property': 'search_map_codes', 'op': '='}, None),
                 ({'property': 'excludeWildcard', 'op': 'is-a'}, False),
+                ({'property': 'exclude__wildcard', 'op': '='}, False),
                 ({'property': 'verbose', 'op': '='}, None),
                 ({'property': 'verbose', 'op': 'regex'}, False),
                 ({'property': 'exact_match', 'op': 'is-a'}, False),
@@ -1987,6 +1988,13 @@ class CollectionReferenceTest(OCLTestCase):
             reference = CollectionReference(system=source.uri, created_by=source.created_by, filter=filters)
             return sorted(reference.get_concepts()[0].values_list('id', flat=True))
 
+        unindexed = ConceptFactory(parent=source)
+        with patch('core.collections.models.es_to_pks') as es_to_pks:  # all it has, indexed or not
+            self.assertEqual(
+                select(self.SEARCH_URL_OPTIONS), sorted(c.id for c in [*everything, unindexed]))
+        es_to_pks.assert_not_called()
+        everything.append(unindexed)
+
         for prop in (
                 'excludeWildcard', 'exclude_wildcard', 'excludeFuzzy', 'exclude_fuzzy', 'includeSearchMeta',
                 'include_search_meta', 'searchMapCodes', 'search_map_codes', 'exactMatch', 'exact_match', 'verbose'):
@@ -2057,7 +2065,19 @@ class CollectionReferenceTest(OCLTestCase):
         for prop in ('excludeFuzzy', 'exclude_fuzzy'):
             with self.subTest(prop=prop):
                 self.assertEqual(select('Headacke', option(prop, 'false')), [headache.id])
+                self.assertEqual(select('HEADACKE', option(prop, 'false')), [headache.id])
                 self.assertEqual(select('12345', option(prop, 'false')), [named.id])
+        # a repeated parameter, as a pasted URL's is parsed: its last value
+        self.assertEqual(
+            select('Headacke', {'property': 'excludeFuzzy', 'value': 'true,false', 'op': 'in'}), [headache.id])
+        self.assertEqual(select('Headacke', {'property': 'excludeFuzzy', 'value': 'false,true', 'op': 'in'}), [])
+        parser = CollectionReferenceExpressionStringParser(expression=(
+            f'{source.uri}concepts/?q=Headacke&excludeWildcard=true&excludeFuzzy=true&excludeFuzzy=false'
+            '&includeSearchMeta=true'))
+        parser.parse()
+        reference = CollectionReference(
+            system=source.uri, created_by=source.created_by, filter=parser.to_reference_structure()[0]['filter'])
+        self.assertEqual(list(reference.get_concepts()[0].values_list('id', flat=True)), [headache.id])
 
     def test_get_concepts_q_with_search_map_codes_false_leaves_out_map_codes(self):
         source = OrganizationSourceFactory()
@@ -2245,9 +2265,8 @@ class CollectionReferenceTest(OCLTestCase):
 
     def test_has_param_in_filter(self):
         reference = CollectionReference(filter=[{'property': 'excludeWildcard', 'value': 'false', 'op': '='}])
-        self.assertTrue(reference.has_param_in_filter('excludewildcard', get_falsy_values()))
         self.assertTrue(reference.has_param_in_filter('excludeWildcard', get_falsy_values()))
-        self.assertFalse(reference.has_param_in_filter('excludefuzzy', get_falsy_values()))
+        self.assertFalse(reference.has_param_in_filter('excludeFuzzy', get_falsy_values()))
         self.assertFalse(reference.has_param_in_filter('excludeWildcard', ['true']))
 
         reference = CollectionReference(filter=[{'property': 'exclude_fuzzy', 'value': 'false', 'op': '='}])
@@ -2255,11 +2274,17 @@ class CollectionReferenceTest(OCLTestCase):
         self.assertFalse(reference.has_param_in_filter('excludeWildcard', get_falsy_values()))
         self.assertFalse(reference.has_param_in_filter('q', get_falsy_values()))
 
+        for value, expected in (('true,false', True), ('false,true', False)):  # a repeated parameter: its last value
+            with self.subTest(value=value):
+                reference = CollectionReference(filter=[{'property': 'excludeFuzzy', 'value': value, 'op': 'in'}])
+                self.assertEqual(reference.has_param_in_filter('excludeFuzzy', get_falsy_values()), expected)
+
     def test_get_search_modifier(self):
         for prop, expected in (
                 ('excludeWildcard', 'excludeWildcard'), ('exclude_wildcard', 'excludeWildcard'),
-                ('ExcludeFuzzy', 'excludeFuzzy'), ('include_search_meta', 'includeSearchMeta'),
-                ('searchMapCodes', 'searchMapCodes'), ('exact_match', 'exactMatch'), ('verbose', 'verbose'),
+                ('excludeFuzzy', 'excludeFuzzy'), ('include_search_meta', 'includeSearchMeta'),
+                ('searchMapCodes', 'searchMapCodes'), ('exact_match', 'exactMatch'), ('exactMatch', 'exactMatch'),
+                ('verbose', 'verbose'), ('ExcludeFuzzy', None), ('excludewildcard', None), ('exclude__wildcard', None),
                 ('q', None), ('conceptClass', None), ('extras.excludeWildcard', None), ('', None), (None, None)):
             with self.subTest(prop=prop):
                 self.assertEqual(CollectionReference.get_search_modifier(prop), expected)

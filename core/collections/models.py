@@ -1175,13 +1175,14 @@ class CollectionReference(models.Model):
         return cascade_params
 
     def has_param_in_filter(self, param, expected_values):
-        """Whether the filter sets the search option `param` to one of `expected_values`, in either spelling"""
+        """Whether the filter sets the search option `param`, in either spelling, to one of `expected_values`: its last
+        value, as the search API reads a repeated parameter"""
         modifier = self.get_search_modifier(param)
-        return bool(modifier) and any(
-            self.get_search_modifier(filter_def.get('property')) == modifier and
-            filter_def.get('value') in expected_values
-            for filter_def in self.filter or []  # pylint:disable=not-an-iterable
-        )
+        values = [
+            value for filter_def in self.filter or []  # pylint:disable=not-an-iterable
+            if modifier and self.get_search_modifier(filter_def.get('property')) == modifier
+            for value in self.get_filter_values(filter_def)]
+        return bool(values) and values[-1] in expected_values
 
     def _apply_search(self, search, val, document):
         criterion = self._get_search_criterion(val, document)
@@ -1208,7 +1209,8 @@ class CollectionReference(models.Model):
             criteria.append(
                 CustomESSearch.get_wildcard_match_criterion(val, clean_fields(document.get_wildcard_search_attrs())))
         if include_fuzzy:
-            criteria.append(CustomESSearch.get_fuzzy_match_criterion(val, document.get_fuzzy_search_attrs(), 10000, 2))
+            criteria.append(CustomESSearch.get_fuzzy_match_criterion(
+                CustomESSearch.get_search_string(val, decode=False), document.get_fuzzy_search_attrs(), 10000, 2))
         criterion = None
         for _criterion in compact(criteria):
             criterion = _criterion if criterion is None else criterion | _criterion
@@ -1228,10 +1230,10 @@ class CollectionReference(models.Model):
 
     @classmethod
     def get_search_modifier(cls, prop):
-        """The search option a filter property names, in either spelling (excludeWildcard, exclude_wildcard: older
-        references store some snake_cased), else None"""
-        key = prop.replace('_', '').lower() if isinstance(prop, str) else None
-        return next((modifier for modifier in cls.SEARCH_MODIFIER_FILTER_PROPERTIES if modifier.lower() == key), None)
+        """The search option a filter property names, as the search API spells it or snake_cased (excludeWildcard,
+        exclude_wildcard: older references store some so), else None"""
+        return next((modifier for modifier in cls.SEARCH_MODIFIER_FILTER_PROPERTIES
+                     if prop in (modifier, to_snake_case(modifier))), None)
 
     def get_filter_clause_property(self, filter_def):
         """The property a filter entry matches on; None for a search option (excludeWildcard, exact_match and the
@@ -1288,6 +1290,7 @@ class CollectionReference(models.Model):
             document = resource_klass.get_search_document()
             search = document.search()
             has_unapplied = False
+            is_searched = False
             for filter_def in self.filter:  # pylint: disable=not-an-iterable
                 prop = self.get_filter_clause_property(filter_def)
                 if not prop:
@@ -1298,23 +1301,26 @@ class CollectionReference(models.Model):
                     criteria = compact([self._get_search_criterion(val, document) for val in values])
                     if criteria:
                         search = search.query(Q('bool', should=criteria, minimum_should_match=1))
+                        is_searched = True
                 else:
                     field = prop if prop.startswith('extras.') else to_snake_case(prop)
                     search = search.filter(Q('bool', should=[
                         Q('match', **{field: val}) for val in values], minimum_should_match=1))
+                    is_searched = True
             if has_unapplied:
                 return resource_klass.objects.none()  # an entry it can't apply never leaves the others to widen it
-            for ids in id_batches(queryset, 500):
-                # iterating on queryset because ES has max_clause limit default to 1024
-                pks += es_to_pks(es_id_in(search, ids).params(request_timeout=ES_REQUEST_TIMEOUT_ASYNC), len(ids))
-            if pks:
+            if not is_searched:  # search options alone: all it has, as the search with no `q` lists, indexed or not
+                resource_versions = queryset
+            else:
+                for ids in id_batches(queryset, 500):
+                    # iterating on queryset because ES has max_clause limit default to 1024
+                    pks += es_to_pks(es_id_in(search, ids).params(request_timeout=ES_REQUEST_TIMEOUT_ASYNC), len(ids))
+                if not pks:
+                    return resource_klass.objects.none()
                 resource_versions = resource_klass.objects.filter(id__in=set(pks))
-                if self.version or self.valueset or self.is_static_transform or \
-                        self.is_intensional_resource_versions_on():
-                    return resource_versions
-                return resource_klass.objects.filter(
-                    id__in=resource_versions.values_list('versioned_object_id', flat=True))
-            return resource_klass.objects.none()
+            if self.version or self.valueset or self.is_static_transform or self.is_intensional_resource_versions_on():
+                return resource_versions
+            return resource_klass.objects.filter(id__in=resource_versions.values_list('versioned_object_id', flat=True))
 
         return queryset
 
