@@ -21,11 +21,9 @@ import re
 
 import re2
 from django.conf import settings
-from django.db.models import Q, Exists, OuterRef, Subquery, Case, When, Value, IntegerField, F, Func, BooleanField, \
-    JSONField
-from django.db.models.fields.json import KeyTransform
+from django.db.models import Q, Exists, OuterRef, Subquery, Case, When, Value, IntegerField, F, Func, BooleanField
 from django.db.models.functions import Lower
-from django.db.models.lookups import In, Exact, IsNull
+from django.db.models.lookups import In
 
 from core.collections.evaluation import EvaluationTooCostly
 from core.common.constants import ALL
@@ -101,22 +99,28 @@ def declared_properties(version):
     return {prop['code'] for prop in properties or [] if isinstance(prop, dict) and prop.get('code')}
 
 
-def value_texts(value):
-    """A value's texts as a filter compares them: a string as it is, a boolean as true or false, a number as JSON
-    writes it, each item of a list, an object with a value by its value, a Coding (an object with a code) by its code"""
-    if isinstance(value, list):
-        return [text for item in value for text in value_texts(item)]
-    if isinstance(value, dict):
-        if 'value' in value:
-            return value_texts(value['value'])
-        return value_texts(value['code']) if isinstance(value.get('code'), str) else []
-    if value is None:
-        return []
-    if isinstance(value, bool):
-        text = 'true' if value else 'false'
-    else:
-        text = str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
-    return [text]
+def value_texts(value, wrapped=False):
+    """
+    An extras value's texts, the one definition every filter op compares: an object with a value, by that value (as
+    Concept.properties reads a property), whose texts are those of a list of items or an item; an item is a string as
+    it is, a boolean as true or false, a number as JSON writes it, or a Coding (an object with a code but no value) by
+    its code. Anything else has none: null, a nested list, a value wrapped twice.
+    """
+    if isinstance(value, dict) and 'value' in value and not wrapped:
+        return value_texts(value['value'], wrapped=True)
+    items = value if isinstance(value, list) else [value]
+    return [text for item in items if (text := item_text(item)) is not None]
+
+
+def item_text(item):
+    if isinstance(item, dict):
+        code = item.get('code')
+        return code if isinstance(code, str) and 'value' not in item else None
+    if item is None or isinstance(item, list):
+        return None
+    if isinstance(item, bool):
+        return 'true' if item else 'false'
+    return str(int(item)) if isinstance(item, float) and item.is_integer() else str(item)
 
 
 def is_property(prop, declared):
@@ -127,17 +131,19 @@ def is_property(prop, declared):
 
 
 def json_candidates(text):
-    """The JSON values an extras value contains when one of its texts (value_texts) is `text`: as itself, an item of a
-    list, or under an object's value"""
-    scalars = [text]
+    """JSON an extras value contains whenever one of its texts (value_texts) is `text`, so a containment search on them
+    finds every such value (and some others, which value_texts then rules out)"""
+    items = [text, {'code': text}]
     if text in BOOLEAN_TEXTS:
-        scalars.append(text == 'true')
+        items.append(text == 'true')
     if JSON_NUMBER.fullmatch(text):
-        number = json.loads(text)
-        if value_texts(number) == [text]:  # only a number written as JSON writes it: 2, not 2e0, 2.0 or 1e309
-            scalars.append(number)
-    values = [*scalars, {'code': text}]
-    return [form for value in values for form in (value, [value], {'value': value}, {'value': [value]})]
+        try:
+            number = json.loads(text)
+        except ValueError:  # past Python's digit limit for an int
+            number = None
+        if number is not None and value_texts(number) == [text]:  # as JSON writes it: 2, not 2e0, 2.0 or 1e309
+            items.append(number)
+    return [form for item in items for form in (item, [item], {'value': item}, {'value': [item]})]
 
 
 def codes_ignore_case(version):
@@ -227,38 +233,44 @@ class DatabaseFilter:
     def apply_match(self, queryset):
         """=, in, not-in or exists on any other property"""
         if self.extras_key is not None:
-            return queryset.filter(self.extras_criterion())
+            return self.apply_extras(queryset)
         if self.op == OP_EXISTS:
             criterion = self.exists_criterion()
             return queryset.filter(criterion) if self.value == 'true' else queryset.exclude(criterion)
         criterion = self.match_criterion()
         return queryset.exclude(criterion) if self.op == OP_NOT_IN else queryset.filter(criterion)
 
-    def extras_criterion(self):
-        """A Q for the concepts an op on an extras value selects, written so a concept with no extras at all, or none
-        under the key, has no value (rather than an unknown one): not-in and exists false keep it. A declared class or
-        datatype property with no extras value has the concept's own"""
+    def apply_extras(self, queryset):
+        """
+        An op on an extras value, by value_texts: the concepts with a value under the key whose texts meet it, found
+        by a containment search (which the database can index) and then checked one by one. A concept with none under
+        the key has no value: not-in and exists false keep it. A declared class or datatype property with no extras
+        value has the concept's own, compared as the index compares it (ignoring case).
+        """
         key = self.extras_key
-        has_key, no_key = Q(extras__has_key=key), Q(extras__isnull=True) | ~Q(extras__has_key=key)
-        own_value = ~Q(**{self.fallback_field: ''}) if self.fallback_field else None
-        if self.op == OP_EXISTS:  # under the key, a value that isn't null, empty or an empty list, nor wraps one
-            value = Q()
-            for empty in (None, ''):
-                value &= ~Q(extras__contains={key: empty}) & ~Q(extras__contains={key: {'value': empty}})
-            for path in (KeyTransform(key, 'extras'), KeyTransform('value', KeyTransform(key, 'extras'))):
-                value &= Q(IsNull(path, True)) | ~Q(Exact(path, Value([], output_field=JSONField())))
-            if self.value == 'true':
-                return (has_key & value) | (no_key & own_value) if own_value is not None else has_key & value
-            return (has_key & ~value) | (no_key & ~own_value if own_value is not None else no_key)
-        matched = Q(pk__in=[])
-        for text in self.values:
-            for candidate in json_candidates(text):
-                matched |= Q(extras__contains={key: candidate})
-        # the concept's own class or datatype, compared as the index compares them: ignoring case
-        own = Q(In(Lower(self.fallback_field), [text.lower() for text in self.values])) if self.fallback_field else None
-        if self.op == OP_NOT_IN:
-            return (has_key & ~matched) | (no_key & ~own if own is not None else no_key)
-        return (has_key & matched) | (no_key & own) if own is not None else matched
+        has_key = queryset.filter(extras__has_key=key)
+        if self.op == OP_EXISTS:
+            meets, candidates = bool, has_key
+        else:
+            wanted = set(self.values)
+            meets = wanted.intersection
+            contains = Q(pk__in=[])
+            for text in self.values:
+                for candidate in json_candidates(text):
+                    contains |= Q(extras__contains={key: candidate})
+            candidates = has_key.filter(contains)
+        selected = [
+            concept_id for concept_id, extras in self.paged(candidates, 'extras') if meets(value_texts(extras[key]))]
+        no_key = Q(extras__isnull=True) | ~Q(extras__has_key=key)
+        if self.fallback_field and self.op == OP_EXISTS:
+            own = ~Q(**{self.fallback_field: ''})
+        elif self.fallback_field:
+            own = Q(In(Lower(self.fallback_field), [text.lower() for text in self.values]))
+        else:
+            own = Q(pk__in=[])  # no value of its own
+        if self.op == OP_NOT_IN or (self.op == OP_EXISTS and self.value == 'false'):
+            return queryset.filter((~no_key & ~Q(id__in=selected)) | (no_key & ~own))
+        return queryset.filter(Q(id__in=selected) | (no_key & own))
 
     def match_criterion(self):
         """A Q for the concepts with any of the values"""
@@ -289,13 +301,13 @@ class DatabaseFilter:
     # --- regex ---
     def read_texts(self, queryset):
         """(concept id, its texts for the property), for the queryset's concepts, a page at a time"""
+        if self.extras_key is not None:
+            return self.extras_texts(queryset)
         if self.prop in CODE_PROPERTIES:
             return ((concept_id, [code]) for concept_id, code in self.paged(queryset, 'mnemonic'))
         if self.prop == DISPLAY:
             rows = self.paged(queryset.annotate(display=display_expression()), 'display')
             return ((concept_id, [display]) for concept_id, display in rows if display is not None)
-        if self.extras_key is not None:
-            return self.extras_texts(queryset)
         field, _ = DATABASE_FIELDS[self.prop]
         if isinstance(field, tuple):
             return self.related_texts(queryset, *field)

@@ -17,6 +17,7 @@ from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, Co
     release_with_a_link_to_an_older_row
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.toggles.models import Toggle
+from core.users.tests.factories import UserProfileFactory
 
 ALL_CODES = ['A1', 'B2', 'D4', 'E5', 'c3']
 
@@ -219,7 +220,32 @@ class DatabaseFilterTest(OCLTestCase):
         self.assertEqual(reference.unapplied_filters, [{'property': 'units', 'op': '='}])
         self.assertEqual(list(reference.get_concepts(release)[0]), [concept.get_latest_version()])
         reference.filter_versions = [release]
-        self.assertEqual(reference.unapplied_filters, [])
+        self.assertEqual(reference.unapplied_filters, [])  # reported as applied: it applies in the release
+        self.assertEqual(reference.get_concepts()[0].count(), 0)  # but HEAD, which doesn't declare it, matches none
+
+    def test_a_declared_property_named_as_a_search_parameter_is_a_filter(self):
+        source = OrganizationSourceFactory(properties=[{'code': 'page'}])
+        ConceptFactory(parent=source, mnemonic='two', extras={'page': '2'})
+        ConceptFactory(parent=source, mnemonic='three', extras={'page': '3'})
+        self.assertEqual(self.codes(('page', '=', '2'), source=source), ['two'])
+        self.assertEqual(self.codes(('page', '=', '2')), ALL_CODES)  # set aside where it isn't declared
+
+    def test_a_private_source_s_declarations_aren_t_read_for_someone_who_can_t_view_it(self):
+        source = OrganizationSourceFactory(properties=[{'code': 'units'}], public_access='None')
+        reference = CollectionReference(
+            system=source.uri, version='HEAD', created_by=UserProfileFactory(),
+            filter=[{'property': 'units', 'op': '=', 'value': 'mg'}])
+        reference.set_evaluation(ExpansionEvaluation(fhir_rules=True))
+        self.assertEqual(reference.get_filter_errors(), ["Filter property 'units' is not supported."])
+        reference = self.reference([('units', '=', 'mg')], source)
+        self.assertEqual(reference.get_filter_errors(), [])
+
+    def test_a_declared_display_is_read_from_its_extras_value_by_every_op(self):
+        source = OrganizationSourceFactory(properties=[{'code': 'display'}])
+        ConceptFactory(parent=source, mnemonic='own', names=[name('Alpha', preferred=True)], extras={'display': 'Beta'})
+        self.assertEqual(self.codes(('display', '=', 'Beta'), source=source), ['own'])
+        self.assertEqual(self.codes(('display', 'regex', 'B.*'), source=source), ['own'])
+        self.assertEqual(self.codes(('display', 'regex', 'A.*'), source=source), [])
 
     def test_the_preflight_resolves_a_reference_in_its_collection(self):
         collection = OrganizationCollectionFactory()
@@ -248,6 +274,8 @@ class DatabaseFilterTest(OCLTestCase):
         ConceptFactory(parent=source, mnemonic='two', extras={'scale': 2, 'tags': [], 'big': '1e309', 'digit': '12٣'})
         ConceptFactory(parent=source, mnemonic='half', extras={'scale': 2.5, 'tags': ['x']})
         ConceptFactory(parent=source, mnemonic='wrapped', extras={'tags': {'value': []}, 'scale': {'value': None}})
+        ConceptFactory(parent=source, mnemonic='both', extras={'tags': [None], 'parent': {'code': 'P', 'value': 'Q'},
+                                                                'long': '9' * 4301})
         self.assertEqual(self.codes(('extras.scale', '=', '2'), source=source), ['two'])
         self.assertEqual(self.codes(('extras.scale', '=', '2e0'), source=source), [])
         self.assertEqual(self.codes(('extras.scale', '=', '2.0'), source=source), [])
@@ -255,8 +283,11 @@ class DatabaseFilterTest(OCLTestCase):
         self.assertEqual(self.codes(('extras.big', '=', '1e309'), source=source), ['two'])
         self.assertEqual(self.codes(('extras.digit', '=', '12٣'), source=source), ['two'])
         self.assertEqual(self.codes(('extras.tags', 'exists', 'true'), source=source), ['half'])  # [] is no value
-        self.assertEqual(self.codes(('extras.tags', 'exists', 'false'), source=source), ['two', 'wrapped'])
-        self.assertEqual(self.codes(('extras.scale', 'exists', 'false'), source=source), ['wrapped'])
+        self.assertEqual(self.codes(('extras.scale', 'exists', 'false'), source=source), ['both', 'wrapped'])
+        self.assertEqual(self.codes(('extras.tags', 'exists', 'false'), source=source), ['both', 'two', 'wrapped'])
+        for op, value, expected in (('=', 'Q', ['both']), ('=', 'P', []), ('regex', 'Q', ['both']), ('regex', 'P', [])):
+            self.assertEqual(self.codes(('extras.parent', op, value), source=source), expected)  # its value, not code
+        self.assertEqual(self.codes(('extras.long', '=', '9' * 4301), source=source), ['both'])
 
     def test_descendent_leaf_through_a_cycle_back_to_the_root(self):
         source = OrganizationSourceFactory()
@@ -377,7 +408,12 @@ class DatabaseFilterTest(OCLTestCase):
             reference.expression = reference.build_expression()
             reference.set_evaluation(ExpansionEvaluation(fhir_rules=True))
             self.assertIn(release, list(reference.get_repo_versions_with_resource_version(source)))
-        holders = CollectionReference.get_repo_versions_holding_resource_versions(references, source)
+        mapping_reference = CollectionReference(
+            system=source.uri, code='M1', resource_version='1', reference_type='mappings',
+            expression=f'{source.uri}mappings/M1/1/', created_by=source.created_by)
+        mapping_reference.set_evaluation(ExpansionEvaluation(fhir_rules=True))
+        holders = CollectionReference.get_repo_versions_holding_resource_versions(
+            [mapping_reference, *references], source)  # a mapping first changes nothing for the concepts
         for reference in references:
             self.assertIn(release, holders[reference.resource_version_key])
         references[0].set_evaluation(ExpansionEvaluation(fhir_rules=False))
@@ -452,6 +488,20 @@ class FilterExpressionTest(OCLTestCase):
             ).build_expression(),
             CollectionReference(system=source.uri, version='HEAD', filter=[
                 {'property': 'p', 'op': 'in', 'value': 'A,B'}]).build_expression())
+
+    def test_a_supplied_expression_follows_its_structured_filter_under_fhir_rules(self):
+        source = OrganizationSourceFactory()
+        set_fhir_rules(True)
+        copied = f'{source.uri}HEAD/concepts/?concept_class=Test'
+        for op, expression in (('=', copied), ('not-in', f'{source.uri}HEAD/concepts/?concept_class:not-in=Test')):
+            reference = CollectionReference(expression=copied, system=source.uri, version='HEAD', filter=[
+                {'property': 'concept_class', 'op': op, 'value': 'Test'}])
+            self.assertEqual(reference.build_expression(), expression)
+        self.assertEqual(CollectionReference(
+            expression=f'{source.uri}HEAD/concepts/?concept_class=A&concept_class=B&page=2', system=source.uri,
+            version='HEAD', filter=[{'property': 'concept_class', 'op': 'in', 'value': 'A, B'},
+                                    {'property': 'page', 'op': '=', 'value': '2'}]).build_expression(),
+            f'{source.uri}HEAD/concepts/?concept_class=A&concept_class=B&page=2')  # its own, kept as written
 
     def test_two_references_differing_only_in_their_op_are_two_expressions_under_fhir_rules(self):
         source, _ = source_with_concepts()

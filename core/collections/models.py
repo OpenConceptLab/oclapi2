@@ -892,8 +892,11 @@ class CollectionReference(models.Model):
             **kwargs,
         )
 
-    def build_expression(self):
+    def build_expression(self):  # pylint: disable=too-many-branches
         if self.expression:
+            if self.filter and self.evaluation.fhir_rules and not self.expression_agrees_with_filter():
+                # a supplied expression whose filter isn't its own (a copied one, changed): its path, with its filter
+                return self.expression.split('?')[0] + '?' + (self.filter_to_querystring() or '')
             return self.expression
 
         expression = ''
@@ -1257,28 +1260,32 @@ class CollectionReference(models.Model):
     # names a property the source declares is read in these too
     filter_versions = ()
 
-    def get_declared_filter_properties(self, versions=()):
-        """The codes of the properties declared by the source of its version, of the versions it's evaluated in
-        (filter_versions) and of `versions`"""
+    def get_declared_filter_properties(self, versions=None):
+        """The codes of the properties the sources of `versions` declare, those its creator can view; by default, of
+        its own version and the versions it's evaluated in (filter_versions), as reported"""
+        if versions is None:
+            versions = [self.resolve_system_version, *self.filter_versions]
         cache = self.__dict__.setdefault('_declared_filter_properties', {})
         declared = set()
-        for version in [self.resolve_system_version, *self.filter_versions, *versions]:
+        for version in versions:
             if version is not None:
                 if version.id not in cache:
-                    cache[version.id] = database_filters.declared_properties(version)
+                    cache[version.id] = database_filters.declared_properties(
+                        version) if version.can_view_all_content(self.created_by) else set()
                 declared |= cache[version.id]
         return declared
 
     def get_database_filter_property(  # pylint: disable=too-many-return-statements,too-many-branches
-            self, filter_def, versions=()):
+            self, filter_def, versions=None):
         """get_filter_clause_property under FHIR's rules: (the property, why it can't be applied). A property the
-        source declares (in the versions it's evaluated in too) is read as declared, whatever OCL's own fields are"""
+        source of `versions` declares (get_declared_filter_properties) is read as declared, whatever OCL's own fields
+        and search parameters are named, but q"""
         prop, operator, value = filter_def.get('property'), filter_def.get('op'), filter_def.get('value')
-        if prop in self.NON_FILTER_SEARCH_PARAMS or (prop and (to_snake_case(prop) in self.SEARCH_MODIFIERS or (
-                prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES))):
-            return None, None
-        is_declared = bool(prop) and prop not in database_filters.CODE_PROPERTIES and (
+        is_declared = bool(prop) and prop != 'q' and prop not in database_filters.CODE_PROPERTIES and (
             prop in self.get_declared_filter_properties(versions))
+        if not is_declared and (prop in self.NON_FILTER_SEARCH_PARAMS or (prop and (
+                to_snake_case(prop) in self.SEARCH_MODIFIERS or prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES))):
+            return None, None
         if not is_declared and prop and prop not in Concept.es_fields and to_snake_case(prop) in {
                 *Concept.es_fields, *database_filters.DATABASE_FIELDS}:
             prop = to_snake_case(prop)
@@ -1308,7 +1315,7 @@ class CollectionReference(models.Model):
                 return prop, f"Filter regex '{value}' for property '{prop}' can't be run: {error}."
         return prop, None
 
-    def get_filter_clause_property(self, filter_def, versions=()):
+    def get_filter_clause_property(self, filter_def, versions=None):
         """The property a filter entry matches on; None for a search modifier (exact_match, verbose and the like) or
         a parameter set aside; False for one that can't be applied: a property not allowed, or an op not allowed"""
         if self.filters_in_database:
@@ -1410,7 +1417,7 @@ class CollectionReference(models.Model):
         in the version evaluated, if its creator can view it, else in the first value set it names"""
         walk_version = system_version if system_version and system_version.can_view_all_content(
             self.created_by) else get(self.resolve_valueset_versions, '0')
-        versions = [system_version] if system_version else []
+        versions = [system_version or self.resolve_system_version]  # what the version evaluated declares, alone
         declared = self.get_declared_filter_properties(versions)
         search_entries = []
         for filter_def in self.filter:  # pylint: disable=not-an-iterable
@@ -1629,7 +1636,8 @@ class CollectionReference(models.Model):
         version_ids = [version.id for version in versions]
         keys = {reference.resource_version_key for reference in references}
         # concepts' codes as ignores_code_case says (the references are evaluated under one evaluation)
-        fold = bool(references) and references[0].ignores_code_case(repo_version)
+        concept_reference = next((reference for reference in references if not reference.is_mapping), None)
+        fold = bool(concept_reference) and concept_reference.ignores_code_case(repo_version)
         holder_ids = {}
         for of_mappings, klass in ((False, Concept), (True, Mapping)):
             ignore_case = fold and not of_mappings
@@ -1797,6 +1805,22 @@ class CollectionReference(models.Model):
         tokens.pop(cls.OPERATOR_EQUAL)
         tokens[cls.EXPRESSION_EQUAL_TOKEN] = cls.OPERATOR_EQUAL
         return tokens
+
+    def expression_agrees_with_filter(self):
+        """Its expression's query string reads (under FHIR's rules) as its structured filter"""
+        from core.collections.parsers import CollectionReferenceExpressionStringParser
+
+        def clauses(filter_defs):
+            return sorted(
+                (filter_def.get('property'), self.OPERATOR_EQUAL if filter_def.get('op') == self.OPERATOR_IN and len(
+                    self.get_filter_values(filter_def)) == 1 else filter_def.get('op'),
+                 ','.join(self.get_filter_values(filter_def)) if filter_def.get('op') in (
+                     self.OPERATOR_IN, self.OPERATOR_NOT_IN) else filter_def.get('value'))
+                for filter_def in filter_defs or [])
+
+        _, separator, querystring = self.expression.partition('?')
+        read = CollectionReferenceExpressionStringParser.read_filter_with_ops(querystring) if separator else []
+        return clauses(read) == clauses(self.filter)
 
     @classmethod
     def reads_as_filter_op(cls, prop):

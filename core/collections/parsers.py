@@ -339,22 +339,27 @@ class CollectionReferenceExpressionStringParser(CollectionReferenceAbstractParse
                 })
 
     def set_filter_with_ops(self, querystring):
+        self.filter += self.read_filter_with_ops(querystring)
+
+    @staticmethod
+    def read_filter_with_ops(querystring):
         """Under FHIR's rules: property:op=value is one clause with that op (eq for =; CollectionReference
         .filter_to_querystring), each time it appears; property=value as before, a property's values together, = for
         one and in for more"""
         from core.collections.models import CollectionReference
         tokens = CollectionReference.get_expression_filter_tokens()
-        values = {}
+        filters, values = [], {}
         for key, value in parse.parse_qsl(querystring):
             prop, _, token = key.rpartition(':')
             if prop and token in tokens:
-                self.filter.append({'op': tokens[token], 'property': prop, 'value': value})
+                filters.append({'op': tokens[token], 'property': prop, 'value': value})
             elif key in values:
                 values[key]['op'] = CollectionReference.OPERATOR_IN
                 values[key]['value'] += ',' + value
             else:
                 values[key] = {'op': CollectionReference.OPERATOR_EQUAL, 'property': key, 'value': value}
-                self.filter.append(values[key])
+                filters.append(values[key])
+        return filters
 
     def set_version(self):
         self.version = get(self.kwargs, 'version')
