@@ -6,13 +6,14 @@ the members for $expand, two versions kept apart, and the definitions the IG mak
 with no value or one not understood, a modifier extension not understood).
 """
 import unittest
+from unittest.mock import patch
 
 from core.fhir.engine import api, ig_fixtures
 from core.fhir.engine.context import StoredContent, StoredRepository, TxContext
 from core.fhir.engine.outcome import Issue
 from core.fhir.engine.params import TxParameters
 from core.fhir.engine.resources import RequestResources, TxResource
-from core.fhir.engine.valuesets import ValueSetCompose, membership_of
+from core.fhir.engine.valuesets import ConceptSource, ValueSetCompose, membership_of
 from core.fhir.parameters import FhirParameters
 from core.fhir.resolve import UnresolvedError
 
@@ -179,6 +180,18 @@ class VersionsTest(unittest.TestCase):
                          [('code1', '1.2.0'), ('code2', '1.2.0')])
         self.assertEqual([member.version for member in compose.matches(VERSION, 'code1').members], ['1.2.0'])
 
+    def test_versions_match_true_by_the_code_system_s_version_algorithm(self):
+        """alpha orders 9 after 10: the newest is 9."""
+        def alpha(version):
+            resource = ig_fixtures.version_code_system('1.0.0')
+            resource.pop('versionAlgorithmCoding')
+            return dict(resource, version=version, versionAlgorithmString='alpha')
+        compose = compose_of(value_set('alpha', {'extension': [versions_match('true')], 'include': [
+            {'system': VERSION, 'version': '10'}, {'system': VERSION, 'version': '9'}]}),
+            items=[('tx-resource', alpha('9')), ('tx-resource', alpha('10'))], base=False)
+        self.assertEqual({member.version for member in compose.walk()}, {'9'})
+        self.assertEqual([member.version for member in compose.matches(VERSION, 'code1').members], ['9'])
+
     def test_versions_match_true_streams(self):
         """The first member comes before the rest are read, so a paged expansion stays within the build limit."""
         compose = compose_of(value_set('merged', {'extension': [versions_match('true')], 'include': [
@@ -259,6 +272,23 @@ class VersionsTest(unittest.TestCase):
         self.assertIs(held(compose, 'codeB', 'http://example.org/fragment'), False)
         self.assertIs(held(compose, 'code1', 'http://example.org/fragment'), True)
 
+    def test_an_exclusion_of_a_missing_import_leaves_membership_open(self):
+        compose = compose_of(value_set('ex-missing', {'include': [{'system': SIMPLE}],
+                                                      'exclude': [{'valueSet': [VS + 'missing']}]}))
+        self.assertIsNone(held(compose, 'code1'))
+
+    def test_an_unresolved_clause_that_lists_other_codes_does_not_touch_a_code(self):
+        # an exclude naming codes in a version keeps to that version, resolved or not
+        compose = compose_of(value_set('ex-listed', {'include': [{'system': SIMPLE}], 'exclude': [
+            {'system': SIMPLE, 'version': '9.9.9', 'concept': [{'code': 'code3'}]}]}))
+        self.assertIs(held(compose, 'code1'), True)
+        self.assertIs(held(compose, 'code3'), True)
+        # an include that can't be resolved still settles the codes it doesn't list
+        listed = compose_of(value_set('in-listed', {'include': [
+            {'system': SIMPLE, 'version': '9.9.9', 'concept': [{'code': 'code3'}]}]}))
+        self.assertIs(held(listed, 'code1'), False)
+        self.assertIsNone(held(listed, 'code3'))
+
     def test_an_unknown_code_system(self):
         compose = compose_of(value_set('unknown', {'include': [{'system': 'http://example.org/unknown'},
                                                                {'system': SIMPLE}]}))
@@ -303,6 +333,19 @@ class ImportTest(unittest.TestCase):
         compose = compose_of(value_set('top', {'include': [{'valueSet': [VS + 'left']},
                                                            {'valueSet': [VS + 'right']}]}), third, left, right)
         self.assertIs(compose.imported[0].imported[0], compose.imported[1].imported[0])
+
+    def test_membership_through_imports_by_many_routes_is_worked_out_once(self):
+        """Layers of value sets that each import the next layer's two: 2^16 routes, one evaluation per value set."""
+        layers, carried = 16, [value_set('bottom', {'include': [{'system': SIMPLE, 'concept': [{'code': 'code1'}]}]})]
+        below = [VS + 'bottom']
+        for layer in range(layers):
+            names = [f'l{layer}a', f'l{layer}b']
+            carried += [value_set(name, {'include': [{'valueSet': [url]} for url in below]}) for name in names]
+            below = [VS + name for name in names]
+        compose = compose_of(value_set('top', {'include': [{'valueSet': [url]} for url in below]}), *carried)
+        with patch.object(ConceptSource, 'system_holds', autospec=True, side_effect=ConceptSource.system_holds) as spy:
+            self.assertIs(held(compose, 'code1'), True)
+        self.assertEqual(spy.call_count, 1)
 
     def test_preparing_imports_keeps_to_the_deadline(self):
         some = value_set('some', {'include': [{'system': SIMPLE}]})
@@ -366,7 +409,7 @@ class ImportTest(unittest.TestCase):
     def test_a_stored_import(self):
         class StoredValueSet(api.ValueSetProvider):
             def members(self, system, code, version=None):
-                return [('provider', code)] if code == 'stored1' else []
+                return [('provider', code, None)] if code == 'stored1' else []
 
             def url(self):
                 return VS + 'stored'
@@ -408,7 +451,7 @@ class MembershipOfTest(unittest.TestCase):
                 return '0.1.0'
 
         def members(self, system, code, version=None):
-            return [(self.Provider(), code)] if (system, code) == (SIMPLE, 'code1') else []
+            return [(self.Provider(), code, '0.1.0')] if (system, code) == (SIMPLE, 'code1') else []
 
         def systems_for_code(self, code):
             return [SIMPLE] if code == 'code1' else []

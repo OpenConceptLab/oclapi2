@@ -22,6 +22,7 @@ from core.fhir.stored import (
     IncludeNotSupported, StoredCodeSystemProvider, StoredValueSet, include_concepts, release_of,
     stored_code_system_provider)
 from core.fhir.tests_ops_hierarchy import HierarchyCorpusMixin, OTHER, PROPERTIES, SIMPLE, release
+from core.collections.models import Expansion
 from core.collections.tests.factories import ExpansionFactory
 from core.fhir.tests_search import collection, source
 
@@ -241,6 +242,17 @@ class StoredIncludeTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual(self.codes_of(version=build), ['code1', 'code2'])
         self.assertEqual(self.codes_of({'property': 'concept', 'op': 'is-a', 'value': 'code1'}, version=build),
                          ['code1'])
+
+    def test_a_property_filter_searches_only_a_bounded_selection(self):
+        """OCL's reference filters search what the include's other clauses select, never more than the scan bound
+        (the build limit over BUILD_LIMIT_FACTOR) in one request."""
+        provider = StoredCodeSystemProvider(self.v1, FhirResolver({}, None), SIMPLE)
+        inactive = {'property': 'inactive', 'op': '=', 'value': 'true'}
+        with self.assertRaises(Issue) as raised:
+            include_concepts(self.v1, {'system': SIMPLE, 'filter': [inactive]}, provider, FhirResolver({}, None),
+                             limit=50)
+        self.assertEqual((raised.exception.tx_issue_type, raised.exception.message_id), ('too-costly', None))
+        self.assertIn('inactive', raised.exception.message)
 
     def test_a_hierarchy_too_large_to_walk_is_too_costly(self):
         """A cascade cut at its limit is never taken as the whole subtree."""
@@ -480,7 +492,7 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
                          (STORED_VS, 'v1', {'status': 'active', 'standards_status': None, 'experimental': False}))
         self.assertEqual(stored.systems_for_code('code2'), [SIMPLE])
         self.assertEqual(stored.systems_for_code('code1'), [])
-        (provider, concept), = stored.members(SIMPLE, 'code2a')
+        (provider, concept, _), = stored.members(SIMPLE, 'code2a')
         self.assertEqual((provider.code(concept), provider.version(), provider.display(concept)),
                          ('code2a', 'v2', 'Display code2a'))
         self.assertEqual(stored.members(SIMPLE, 'code1'), [])
@@ -526,6 +538,26 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
         code2a = next(item for item in response.data['expansion']['contains'] if item['code'] == 'code2a')
         self.assertEqual(code2a['display'], 'Affichage 2a')
         self.assertIn('Affichage 2a', [item['value'] for item in code2a.get('designation', [])])
+
+    def test_a_member_s_version_is_the_release_it_is_reported_in(self):
+        """As the stored expansion reports it: a member only HEAD holds has none."""
+        stored = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
+        (_, _, version), = stored.members(SIMPLE, 'code2a')
+        self.assertEqual(version, 'v2')
+        head_only = ConceptFactory(parent=self.simple, mnemonic='headonly')
+        Expansion.objects.get(uri=self.two_v1.expansion_uri).concepts.add(head_only)
+        (_, concept, version), = stored.members(SIMPLE, 'headonly')
+        self.assertEqual((concept.mnemonic, version), ('headonly', None))
+
+    def test_a_code_s_system_is_its_release_s_canonical(self):
+        """Inferring a coding's system reads the release each member is reported in, as the stored expansion does."""
+        then = source(self.hl7, 'renamed', canonical_url='http://example.org/fhir/CodeSystem/now')
+        then_v1 = source(self.hl7, 'renamed', 'v1', released=True,
+                         canonical_url='http://example.org/fhir/CodeSystem/then')
+        row = release(then_v1, [ConceptFactory(parent=then, mnemonic='moved')], {})['moved']
+        Expansion.objects.get(uri=self.two_v1.expansion_uri).concepts.add(row)
+        stored = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
+        self.assertEqual(stored.systems_for_code('moved'), ['http://example.org/fhir/CodeSystem/then'])
 
     def test_a_stored_expansion_past_the_limit_is_too_costly(self):
         context = self.context()

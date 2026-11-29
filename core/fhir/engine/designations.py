@@ -97,7 +97,7 @@ class Designations:
 
     def display_for(self, languages):
         """The display for the languages asked (core.fhir.engine.languages.Languages), or None when none fits."""
-        if not languages:
+        if languages is None:
             return self.default_display()
         usable = [item for item in self.active() if is_display_use(item)]
         tag = languages.best([item.language for item in usable])

@@ -59,7 +59,8 @@ def take_extensions(element, urls):
     extensions = element.get('extension')
     if not isinstance(extensions, list):
         return []
-    taken = [item for item in extensions if isinstance(item, dict) and item.get('url') in urls]
+    taken = [item for item in extensions if isinstance(item, dict) and isinstance(item.get('url'), str) and
+             item.get('url') in urls]
     if taken:
         kept = [item for item in extensions if item not in taken]
         if kept:
@@ -142,11 +143,13 @@ def items(spec):
 
 
 DESIGNATION = fields({'language': STRING, 'use': OBJECT, 'value': STRING}, required=('value',))
+EXTENSIONS = items(fields({'url': CODE}, required=('url',)))
 PROPERTY_VALUE = 'a property value'  # a code and exactly one value[x]
 CONCEPT = fields({'code': CODE, 'display': STRING, 'definition': STRING, 'designation': items(DESIGNATION),
                   'property': items(PROPERTY_VALUE), 'concept': 'concepts'}, required=('code',))
 CANONICAL = {'url': STRING, 'version': STRING, 'name': STRING, 'title': STRING, 'status': STRING, 'language': STRING,
-             'experimental': BOOLEAN, 'versionAlgorithmString': STRING, 'versionAlgorithmCoding': OBJECT}
+             'experimental': BOOLEAN, 'versionAlgorithmString': STRING, 'versionAlgorithmCoding': OBJECT,
+             'extension': EXTENSIONS}
 SCHEMAS = {
     'CodeSystem': fields({
         **CANONICAL, 'content': STRING, 'caseSensitive': BOOLEAN, 'supplements': STRING, 'valueSet': STRING,
@@ -156,7 +159,8 @@ SCHEMAS = {
         'concept': 'concepts'}),
     'ValueSet': fields({
         **CANONICAL, 'immutable': BOOLEAN, 'expansion': OBJECT,
-        'compose': fields({'inactive': BOOLEAN, 'lockedDate': STRING, 'property': items(STRING), **{
+        'compose': fields({'inactive': BOOLEAN, 'lockedDate': STRING, 'property': items(STRING),
+                           'extension': EXTENSIONS, **{
             role: items(fields({
                 'system': STRING, 'version': STRING, 'valueSet': items(STRING),
                 'concept': items(fields({'code': CODE, 'display': STRING, 'designation': items(DESIGNATION)},

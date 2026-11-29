@@ -208,6 +208,14 @@ class RequestResourcesTest(unittest.TestCase):
                 {'code': 'a', 'designation': 'x'}]}]})))
         self.assertEqual(raised.exception.expression, 'ValueSet.compose.include[0].concept[0].designation')
 
+    def test_an_extension_without_a_text_url(self):
+        with self.assertRaises(ResourceError) as raised:
+            self.resources(('tx-resource', value_set(extension=[{'url': {'not': 'text'}}])))
+        self.assertEqual(raised.exception.expression, 'ValueSet.extension[0].url')
+        with self.assertRaises(ResourceError) as raised:
+            self.resources(('tx-resource', value_set(compose={'extension': 'x', 'include': [{'system': SIMPLE}]})))
+        self.assertEqual(raised.exception.expression, 'ValueSet.compose.extension')
+
     def test_over_the_limits(self):
         with self.assertRaises(TooManyResources):
             RequestResources.from_parameters(FhirParameters([('tx-resource', code_system())] * 3), 2, 10000)

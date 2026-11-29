@@ -151,7 +151,23 @@ def include_concepts(version, include, provider, resolver, limit=None):  # pylin
                                  system=provider.system(), limit=f'{limit:,}')
         return found
 
-    selections = []
+    def searched_among(queryset, searched, named, limit):
+        """
+        The concepts OCL's reference filter step (a search) keeps of those the include's other clauses selected: it
+        searches them in batches, so more than the scan bound (the build limit over BUILD_LIMIT_FACTOR) is too
+        costly for one request, rather than outrunning its time.
+        """
+        bound, count = max(limit // BUILD_LIMIT_FACTOR, 1), queryset.count()
+        if count > bound:
+            raise messages.issue('error', 'too-costly', 'too-costly', 'filter_too_costly',
+                                 filters=', '.join(named),
+                                 count=f'{count:,}', system=provider.system(), limit=f'{bound:,}')
+        reference = CollectionReference(system=system, version=pinned, reference_type='concepts', created_by=user,
+                                        filter=searched)
+        found = reference._apply_filters(queryset, Concept)  # pylint: disable=protected-access
+        return provider.members().filter(versioned_object_id__in=found.values('versioned_object_id'))
+
+    selections, searched, named = [], [], []
     listed = [item.get('code') for item in include.get('concept') or [] if item.get('code')]
     if listed:
         selections.append(codes_of(listed))
@@ -166,8 +182,8 @@ def include_concepts(version, include, provider, resolver, limit=None):  # pylin
             root = codes_of([value]) if not itself else set()
             selections.append(found.exclude(versioned_object_id__in=root) if root else found)
         elif op in ('=', 'in') and (field := reference_field(provider, prop, op, value)):
-            selections.append(evaluated(filter=[{'property': field, 'op': op, 'value': value}]).values(
-                'versioned_object_id'))
+            searched.append({'property': field, 'op': op, 'value': value})
+            named.append(f"'{prop} {op} {value}'")
         else:
             raise IncludeNotSupported(index, prop, op, value)
     if not selections:
@@ -175,6 +191,8 @@ def include_concepts(version, include, provider, resolver, limit=None):  # pylin
     queryset = provider.members()
     for selection in selections:
         queryset = queryset.filter(versioned_object_id__in=selection)
+    if searched:
+        queryset = searched_among(queryset, searched, named, limit)
     return ReferenceConceptSet(provider, queryset)
 
 
@@ -400,26 +418,37 @@ class StoredValueSet(api.ValueSetProvider):
             Exists(self.resolver.viewable_rows(Source).filter(id=OuterRef('parent_id'))),
             expansion_set__uri=self.collection_version.expansion_uri, is_active=True)
 
+    def expander(self, active_only=False, language=None, designations=False):
+        """Stored $expand's reading of this value set (core.fhir.ops.expand.Expander), with the inputs given."""
+        from core.fhir.ops.expand import Expander, Inputs, stored_expansion  # pylint: disable=import-outside-toplevel
+        version = self.collection_version
+        expander = Expander.__new__(Expander)
+        expander.inputs, expander.value_set, expander.resolver = Inputs(FhirParameters()), version, self.resolver
+        expander.inputs.active_only, expander.inputs.filter = active_only, None
+        expander.inputs.language, expander.inputs.designations = language, designations
+        expander.expansion = stored_expansion(version, self.resolver.user)
+        return expander
+
     def systems_for_code(self, code):
-        """The code systems of its members with this code."""
-        from core.fhir.ops.expand import code_system  # pylint: disable=import-outside-toplevel
-        systems = []
-        for canonical_url, uri in self.stored_members().filter(code_q('mnemonic', code)).values_list(
-                'parent__canonical_url', 'parent__uri').distinct():
-            system = code_system(canonical_url, uri)[0]
-            if system not in systems:
-                systems.append(system)
-        return systems
+        """The code systems of its members with this code, named as its stored expansion names them (the release
+        each member is reported in)."""
+        if not self.collection_version.expansion_uri:
+            return []
+        expander = self.expander()
+        ids = list(expander.members().filter(code_q('mnemonic', code)).order_by('id').values_list('id', flat=True))
+        return list(dict.fromkeys(member['system'] for member in expander.page(ids)))
 
     def members(self, system, code, version=None):
-        """The member with this code in this code system, through the provider of the release it's reported in."""
+        """The member with this code in this code system, read through the provider of the release it's reported in
+        (else its repository's HEAD), with that release's version as the stored expansion reports it (None for one
+        only HEAD holds)."""
         from core.fhir.ops.validate_code import member  # pylint: disable=import-outside-toplevel
         found = member(self.collection_version, Coding(system, code, version, None, None), self.resolver)
         if not found:
             return []
         concept, release = found
         provider = StoredCodeSystemProvider(release_of(concept, release), self.resolver, system)
-        return [(provider, provider.own(concept))]
+        return [(provider, provider.own(concept), release)]
 
     def expansion(self, params, limit):
         """
@@ -429,16 +458,12 @@ class StoredValueSet(api.ValueSetProvider):
         filters an import's codes by text itself), at most `limit`, too costly past it. One with no stored expansion
         is the stored $expand's 422.
         """
-        from core.fhir.ops.expand import Expander, Inputs, stored_expansion  # pylint: disable=import-outside-toplevel
         version = self.collection_version
-        expander = Expander.__new__(Expander)
-        expander.inputs, expander.value_set, expander.resolver = Inputs(FhirParameters()), version, self.resolver
-        expander.inputs.active_only, expander.inputs.filter = bool(params.active_only), None
         languages = params.working_languages()
-        expander.inputs.language = next((str(language.code) for language in getattr(languages, 'languages', [])
-                                         if language.code and language.code != '*'), None)
-        expander.inputs.designations = bool(params.include_designations)
-        expander.expansion = stored_expansion(version, self.resolver.user)
+        expander = self.expander(
+            bool(params.active_only), next((str(language.code) for language in getattr(languages, 'languages', [])
+                                            if language.code and language.code != '*'), None),
+            bool(params.include_designations))
         ids = list(expander.matching().order_by('id').values_list('id', flat=True)[:limit + 1])
         if len(ids) > limit:
             raise messages.issue('error', 'too-costly', 'too-costly', 'VALUESET_TOO_COSTLY', value_set=version.uri,

@@ -113,6 +113,8 @@ MESSAGES = {
                        "{error}",
         hierarchy_too_costly="The concepts under '{code}' in the code system '{system}' are more than {limit}, too "
                              "many to walk",
+        filter_too_costly="The filters {filters} would search {count} concepts of the code system '{system}', more "
+                          "than {limit} in one request: narrow the include with codes or a hierarchy filter",
         VALUESET_TOO_COSTLY="The value set '{value_set}' has more than {limit} codes, too many to expand",
         None_of_the_provided_codes_are_in_the_value_set_one="The code '{system}#{code}' is not in the value set "
                                                             "'{value_set}'",

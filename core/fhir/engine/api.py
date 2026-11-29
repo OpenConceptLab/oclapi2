@@ -218,7 +218,8 @@ class ValueSetProvider(ABC):
 
     @abstractmethod
     def members(self, system, code, version=None):
-        """[(CodeSystemProvider, concept)]: the members with this code in this code system (and version, if named)."""
+        """[(CodeSystemProvider, concept, version)]: the members with this code in this code system (and version, if
+        named), each with the code system version it is reported in (None when none is)."""
 
     @abstractmethod
     def systems_for_code(self, code):

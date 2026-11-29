@@ -172,19 +172,25 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
         provider = self.provider
         return Member(self.system, self.version, provider.code(concept), provider, concept, entry, self)
 
+    def lists(self, code, provider=None):
+        """Whether its enumeration (if any) could name the code."""
+        if not self.concepts:
+            return True
+        return (code.casefold() if provider is not None and not provider.is_case_sensitive() else code) in \
+            self.enumerated or (provider is None and code.casefold() in {key.casefold() for key in self.enumerated})
+
     def system_holds(self, system, code, version=None):
         """(the code system part's members with this code, the resolutions that kept the answer open)."""
         if system != self.system:
             return [], []
         source = self.at_version(version)
         provider = source.provider
-        if provider is None:
-            return [], [source.resolution]
+        if provider is None:  # unresolved: open, unless its enumeration settles it
+            return [], [source.resolution] if self.lists(code) else []
         concept = provider.locate(code)
         if concept is None:  # a fragment can't say a code isn't in it, but an enumeration that doesn't list it can
-            listed = not self.concepts or (code.casefold() if not provider.is_case_sensitive() else code) in \
-                source.enumerated
-            return [], [source.resolution] if provider.content_mode() == 'fragment' and listed else []
+            return [], [source.resolution] if provider.content_mode() == 'fragment' and source.lists(code, provider) \
+                else []
         chosen, entry = source.selects(concept)
         return [source.member(concept, entry)] if chosen else [], []
 
@@ -209,15 +215,17 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
 
     def removes(self, member):
         """
-        Whether this exclude takes a member away, as the IG's overload cases have it: an exclude of a whole version
-        removes the codes it holds whatever version included them; one that names codes or filters in a version it
-        states removes them from that version only, and with versionsMatch false every exclude keeps to its version.
+        Whether this exclude takes a member away (True, False, or None when that depends on something unknown), as
+        the IG's overload cases have it: an exclude of a whole version removes the codes it holds whatever version
+        included them; one that names codes or filters in a version it states removes them from that version only,
+        and with versionsMatch false every exclude keeps to its version.
         """
         scoped = self.compose.versions_match == 'false' or (
             self.version_stated and self.kind in ('concept', 'filter') and self.compose.versions_match != 'true')
         if self.system and scoped and member.version != self.version:
             return False
-        return bool(self.holds(member.system, member.code, member.version)[0])
+        found, unknown, still_open = self.holds(member.system, member.code, member.version)
+        return True if found else None if unknown or still_open else False
 
     def candidates(self):
         provider = self.provider
@@ -277,9 +285,8 @@ class StoredImport:  # pylint: disable=too-many-instance-attributes
         self.canonical = f'{provider.url()}|{provider.version()}' if provider.version() else provider.url()
 
     def matches(self, system, code, version=None):
-        found = [Member(system, provider.version() if callable(getattr(provider, 'version', None)) else version, code,
-                        provider, concept, None, None)
-                 for provider, concept in self.provider.members(system, code, version)]
+        found = [Member(system, reported, code, provider, concept, None, None)
+                 for provider, concept, reported in self.provider.members(system, code, version)]
         return Membership(bool(found), found, False, [])
 
     def walk(self):
@@ -315,7 +322,7 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
         self.url, self.version = value_set.url, value_set.version
         self.key = self.key_of(value_set)
         self.chain = (*chain, self.key)
-        self.own_issues = Issues()
+        self.own_issues, self.memo = Issues(), {}
         self.own_missing = []  # (url, version, whether default-valueset-version named it), for $expand's message
         compose = self.data.get('compose') if isinstance(self.data.get('compose'), dict) else {}
         self.inactive_left_out = compose.get('inactive') is False
@@ -374,27 +381,39 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
     # --- what it holds ---
     def matches(self, system, code, version=None):
         """
-        Membership of one code (a Membership). With a coding's own version, the includes of its code system that can
-        be at that version are read at it, and only they count (the IG's overload cases: a 1.0.0 coding of a code only
-        2.0.0 has isn't a member); when none can, every include counts.
+        Membership of one code (a Membership), worked out once per request for each value set, however many routes
+        reach it. With a coding's own version, the includes of its code system that can be at that version are read at
+        it, and only they count (the IG's overload cases: a 1.0.0 coding of a code only 2.0.0 has isn't a member);
+        when none can, every include counts.
         """
+        key = (system, code, version)
+        if key not in self.memo:
+            self.context.check_time()
+            self.memo[key] = self.membership(system, code, version)
+        return self.memo[key]
+
+    def includes_for(self, system, version):
+        """The includes that count for a coding of this system and version (matches())."""
+        if version and any(source.system == system and source.can_be(version) for source in self.includes):
+            return [source for source in self.includes if source.system != system or source.can_be(version)]
+        return self.includes
+
+    def membership(self, system, code, version):
         members, unknown, still_open = [], [], False
-        includes = self.includes
-        if version and any(source.system == system and source.can_be(version) for source in includes):
-            includes = [source for source in includes
-                        if source.system != system or source.can_be(version)]
-        for source in includes:
+        for source in self.includes_for(system, version):
             found, kept_open, imported_open = source.holds(system, code, version)
             members += found
             unknown += kept_open
             still_open = still_open or imported_open
         if not members:
             return Membership(None if unknown or still_open else False, [], False, unknown)
-        remaining = self.merged([member for member in members if not self.removed(member)])
-        unresolved = [source.resolution for source in self.excludes
-                      if source.system == system and source.resolution is not None and source.provider is None]
-        if remaining and unresolved:  # an exclusion that can't be read could remove it
-            return Membership(None, remaining, False, unknown + unresolved)
+        states = [(member, self.removed(member)) for member in members]
+        remaining = self.merged([member for member, state in states if state is False])
+        doubtful = [member for member, state in states if state is None]
+        if not remaining and doubtful:  # an exclusion that can't be read could remove it
+            unresolved = [source.resolution for source in self.excludes
+                          if source.resolution is not None and source.provider is None]
+            return Membership(None, self.merged(doubtful), False, unknown + unresolved)
         return Membership(bool(remaining), remaining, not remaining, unknown)
 
     def left_out(self, member):
@@ -412,21 +431,28 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
         kept = {}
         for member in members:
             key = (member.system, member.code)
-            if key not in kept or versions.compare(member.version or '', kept[key].version or '') > 0:
+            algorithm = member.provider.version_algorithm() if member.provider is not None else None
+            if key not in kept or versions.compare(member.version or '', kept[key].version or '', algorithm) > 0:
                 kept[key] = member
         return list(kept.values())
 
     def removed(self, member):
-        return any(source.removes(member) for source in self.excludes)
+        """Whether the excludes take a member away: True, False, or None when that depends on something unknown."""
+        states = [source.removes(member) for source in self.excludes]
+        return True if True in states else None if None in states else False
 
     def newest_first(self):
         """The includes with each code system's newest version first (compose order otherwise), so that with
         versionsMatch true a code's first member is in the newest version that has it."""
         systems = list(dict.fromkeys(source.system for source in self.includes))
+
+        def newer(left, right):  # by the code system's own version algorithm
+            if not (left.system and left.version and right.version):
+                return 0
+            algorithm = left.provider.version_algorithm() if left.provider is not None else None
+            return -versions.compare(left.version, right.version, algorithm)
         return sorted(self.includes, key=cmp_to_key(lambda left, right: (
-            systems.index(left.system) - systems.index(right.system)) or (
-            -versions.compare(left.version or '', right.version or '') if left.system and left.version and
-            right.version else 0)))
+            systems.index(left.system) - systems.index(right.system)) or newer(left, right)))
 
     def walk(self):
         """Every member, each code of each version once (each code once, in its newest version, with versionsMatch
@@ -450,7 +476,7 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
                 if count % CHECK_EVERY == 0:
                     self.context.check_time()
                 key = (member.system, member.code) if merging else (member.system, member.version, member.code)
-                if key not in seen and not self.removed(member):
+                if key not in seen and self.removed(member) is not True:
                     seen.add(key)
                     yield member
 

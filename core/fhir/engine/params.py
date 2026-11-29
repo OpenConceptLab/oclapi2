@@ -192,7 +192,7 @@ class TxParameters:  # pylint: disable=too-many-instance-attributes
 
     def working_languages(self, value_set=None):
         """The languages displays are wanted in, by the IG's precedence, or None when nothing says."""
-        if self.display_language:
+        if self.display_language is not None:  # even only a wildcard and languages ruled out decides
             return self.display_language
         own = next((value for name, value in value_set_parameters(value_set) if name == 'displayLanguage'), None)
         data = getattr(value_set, 'data', value_set)

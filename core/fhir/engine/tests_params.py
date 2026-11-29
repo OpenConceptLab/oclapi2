@@ -149,6 +149,12 @@ class LanguagesTest(unittest.TestCase):
                          ('error', 'processing', 'invalid-display', "Invalid displayLanguage: '-'",
                           'INVALID_DISPLAY_NAME', 400))
 
+    def test_a_parameter_with_only_the_wildcard_still_decides(self):
+        params = inputs(('displayLanguage', '*;q=1,en;q=0'), headers={'Accept-Language': 'en'})
+        languages = params.working_languages()
+        self.assertEqual((languages.codes(), languages.wildcard, languages.takes('en'), languages.takes('fr')),
+                         ([], True, False, True))
+
     def test_an_invalid_header_is_left_out(self):
         self.assertIsNone(inputs(headers={'Accept-Language': ';;'}).working_languages())
 
