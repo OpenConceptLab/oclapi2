@@ -21,7 +21,7 @@ from core.fhir.engine.context import (
     BUILD_LIMIT_FACTOR, GLOBAL_SUPPLEMENT, StoredContent, StoredRepository, TxContext, limits)
 from core.fhir.engine.outcome import Issue
 from core.fhir.engine.params import ParameterError, TxParameters
-from core.fhir.engine.resources import RequestResources, ResourceError, TooManyResources
+from core.fhir.engine.resources import RequestResources, ResourceError, TooManyResources, is_absolute_url
 from core.fhir.parameters import FhirParameters
 from core.fhir.resolve import UnresolvedError
 
@@ -118,11 +118,15 @@ def takes_codeable_concept(parameters, resource_type):
     """
     Whether the engine answers a CodeableConcept of several codings on stored content, which the stored path refuses:
     when the stored value set provider (ValueSet) or stored code-system provider (CodeSystem) is installed, so that
-    the several-coding rules stay the engine's (core.fhir.engine.validate).
+    the several-coding rules stay the engine's (core.fhir.engine.validate). Not when the url or a coding names its
+    target by an OCL path, which only the stored path reads.
     """
     concept = parameters.get('codeableConcept')
     codings = concept.get('coding') if isinstance(concept, dict) else None
     if not isinstance(codings, list) or len(codings) < 2:
+        return False
+    named = [parameters.get('url')] + [coding.get('system') for coding in codings if isinstance(coding, dict)]
+    if any(isinstance(name, str) and name and not is_absolute_url(name) for name in named):
         return False
     hook = StoredContent.value_set_provider if resource_type == 'ValueSet' else StoredContent.code_system_provider
     return hook is not None

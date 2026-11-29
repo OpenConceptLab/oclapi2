@@ -18,6 +18,7 @@ OCL stores is the stored path's (core.fhir.ops.lookup): it is handed back (Store
 """
 from core.fhir.engine import messages
 from core.fhir.engine.api import CONCEPT_PROPERTIES
+from core.fhir.engine.context import StoredRepository
 
 PREFERRED_FOR_LANGUAGE = {'system': 'http://terminology.hl7.org/CodeSystem/hl7TermMaintInfra',
                           'code': 'preferredForLanguage', 'display': 'Preferred For Language'}
@@ -166,10 +167,11 @@ def lookup(parameters, context):
     if not system:
         raise messages.issue('error', 'required', 'invalid-data', 'lookup_no_system', expression='system',
                              http_status=400)
-    context.refuse_supplements(systems=[system])
     resolution = context.code_system(system, version)
-    if resolution.stored is not None:
-        return resolution.stored
+    # a global supplement of the release resolved (any release when none is) would be used
+    context.refuse_supplements(systems=[f'{system}|{resolution.version}' if resolution.version else system])
+    if resolution.row is not None:  # stored: the stored path answers, reading its hierarchy as the API does
+        return resolution.stored or StoredRepository(resolution.row, system, resolution.version)
     if resolution.provider is None:
         raise resolution.issue(expression='system', status=404)
     provider = resolution.provider

@@ -3,9 +3,10 @@ CodeSystem $subsumes on a code system the request carries (tx-resource) or FHIR'
 which reads the inputs and finds the code system through code_system() here before it looks for a stored one.
 
 - The code system: the one the system names, in the version named, by FHIR's version rules (core.fhir.engine.context);
-  one OCL stores, or none at all, is left to the stored path (None). A version the request's code system doesn't have
-  is an error, as is a code system that doesn't hold its concepts (content other than complete or fragment, or a
-  supplement), since then no answer would mean anything; and a supplement it would use, which isn't supported.
+  one OCL stores, or none at all, is left to the stored path (None), which reads a stored hierarchy as the API does.
+  A version the request's code system doesn't have is an error, as is a code system that doesn't hold its concepts
+  (content other than complete or fragment, or a supplement), since then no answer would mean anything; and a
+  supplement it would use (of the release resolved, a stored one's included), which isn't supported.
 - The outcome (outcome()): equivalent for one code (as the code system matches codes: ignoring case when it isn't
   case-sensitive), subsumes when A is an ancestor of B, subsumed-by when B is one of A, else not-subsumed. Ancestry is
   the provider's: transitive, by nesting or by parent / subsumedBy properties, every parent followed.
@@ -21,7 +22,10 @@ USABLE_CONTENT = ('complete', 'fragment')
 def code_system(context, url, version):
     """The provider $subsumes uses for the system (and version) named, or None for the stored path to answer."""
     resolution = context.code_system(url, version)
-    if resolution.stored is not None or resolution.provider is None and resolution.unknown_system:
+    if resolution.row is not None:  # stored: the stored path answers, unless a global supplement of it is carried
+        context.refuse_supplements(systems=[f'{url}|{resolution.version}' if resolution.version else url])
+        return None
+    if resolution.provider is None and resolution.unknown_system:
         return None
     if resolution.provider is None:
         raise resolution.issue(expression='system', status=404)

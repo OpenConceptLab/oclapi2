@@ -3,8 +3,9 @@ A request's context: what it carries, its inputs, OCL's stored content behind th
 resolving a canonical for it.
 
 - A canonical resolves against the first place that has it: what the request carries (top-level resources; a
-  contained one resolves only inside its container), then FHIR's built-ins (core.fhir.engine.builtin), then OCL's
-  stored content (StoredContent: core.fhir.resolve.FhirResolver, and the stored provider core.fhir.stored installs).
+  contained one resolves only inside its container), then OCL's stored content (StoredContent:
+  core.fhir.resolve.FhirResolver, and the stored provider core.fhir.stored installs), then FHIR's built-ins
+  (core.fhir.engine.builtin), which stand in only for a canonical OCL stores no copy of, as the dispatch rule has it.
 - A code system's version, by the HL7 Terminology Ecosystem IG's version rules: force-system-version overrides
   anything; else the version stated (a wildcard picks the newest it names); else system-version's default; else the
   check-system-version's version, when nothing else names one; else the newest (by the code system's
@@ -18,7 +19,8 @@ resolving a canonical for it.
 - Supplements are out of scope, and refused wherever they would be used, never ignored (refuse_supplements): one
   named by useSupplement or a value set's valueset-supplement extension (not found, the IG's
   VALUESET_SUPPLEMENT_MISSING; carried, not supported), and a carried global supplement of a code system in play.
-- Limits are the server's fixed FHIR_TX_* settings, the same for every caller.
+- Limits are the server's fixed FHIR_TX_* settings, the same for every caller. The request's deadline bounds the
+  stored providers it makes too.
 """
 import time
 
@@ -48,6 +50,13 @@ def split(url, version):
     return url, version or None
 
 
+def is_global_supplement(resource):
+    """Whether a carried code system is a global supplement (codesystem-supplement-global)."""
+    return resource.is_supplement and any(
+        isinstance(item, dict) and item.get('url') == GLOBAL_SUPPLEMENT and item.get('valueBoolean') is True
+        for item in resource.get('extension') or [])
+
+
 class StoredRepository:  # pylint: disable=too-few-public-methods
     """A repository version OCL stores that the stored path answers for: the engine hands the request back."""
 
@@ -61,8 +70,8 @@ class StoredRepository:  # pylint: disable=too-few-public-methods
 class StoredContent:
     """
     OCL's stored content, for one request's resolver. core.fhir.stored installs the hooks:
-    - code_system_provider(repository_version, resolver, url): its CodeSystemProvider, or None to leave it to the
-      stored path;
+    - code_system_provider(repository_version, resolver, url, deadline): its CodeSystemProvider, bounded by the
+      request's deadline, or None to leave it to the stored path;
     - code_system_versions(stored, url): the versions of a stored code system, newest first (read as a method);
     - value_set_provider(stored_repository, context): an api.ValueSetProvider for a stored value set;
     - include_concept_set(repository_version, include, provider, resolver, limit): the api.ConceptSet an include (or
@@ -76,6 +85,10 @@ class StoredContent:
 
     def __init__(self, resolver):
         self.resolver = resolver
+        self.deadline = None  # the request's (TxContext sets it), which bounds the providers made for it
+        self.catalog = None  # what core.fhir.stored lists of the stored code systems, read once a request
+        self.listed = {}  # versions_of, by url
+
 
     def resolve(self, resource_type, url, version=None):
         """The repository version the resolver serves for a canonical (and version), or None."""
@@ -85,12 +98,15 @@ class StoredContent:
             return None
 
     def versions_of(self, url):
-        hook = type(self).code_system_versions
-        return hook(self, url) if hook else []
+        """The versions of a stored code system, newest first, read once a request."""
+        if url not in self.listed:
+            hook = type(self).code_system_versions
+            self.listed[url] = hook(self, url) if hook else []
+        return self.listed[url]
 
     def provider_for(self, row, url):
         hook = type(self).code_system_provider
-        return hook(row, self.resolver, url) if hook else None
+        return hook(row, self.resolver, url, self.deadline) if hook else None
 
     def include_concepts(self, row, include, provider, limit=None):
         """What an include of a stored code system selects (include_concept_set), within `limit` concepts walked, or
@@ -162,6 +178,7 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
         self.resources, self.params, self.stored = resources, params, stored
         self.time_limit_ms, self.expansion_limit, self.build_limit = time_limit_ms, expansion_limit, build_limit
         self.deadline = deadline if deadline is not None else time.monotonic() + time_limit_ms / 1000
+        stored.deadline = self.deadline
         self.builtins = builtin_resources()
         self.rules_used, self.providers = [], {}
         self.composes = {}  # value set composes prepared for this request, by key (valuesets.ValueSetCompose.key_of)
@@ -185,13 +202,24 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
                                  supplement=canonical, system=found.supplements)
         in_play = [split(system, None) for system in systems]
         for resource in supplements:
-            is_global = any(isinstance(item, dict) and item.get('url') == GLOBAL_SUPPLEMENT and
-                            item.get('valueBoolean') is True for item in resource.get('extension') or [])
             target, version = split(resource.supplements, None)
-            if is_global and any(url == target and (not version or not used or versions.matches(version, used))
+            if is_global_supplement(resource) and any(url == target and (not version or not used or versions.matches(version, used))
                                  for url, used in in_play):  # a version it doesn't supplement doesn't use it
                 raise messages.issue('error', 'not-supported', 'not-supported', 'supplement_not_supported',
                                      supplement=resource.canonical, system=resource.supplements)
+
+    def refuse_stored_supplements(self, stored, named=()):
+        """
+        Refuse a carried global supplement of a code system the stored expansion of a stored value set (a
+        StoredRepository) reports its members in, of one of the code systems `named` when the request names any: the
+        stored path answers for it and reads no supplements, so one would be ignored.
+        """
+        if not any(is_global_supplement(resource) for resource in self.resources.all('CodeSystem')):
+            return
+        provider = self.value_set_provider(stored)
+        used = provider.code_systems() if provider is not None else []
+        named = {split(system, None)[0] for system in named if system}
+        self.refuse_supplements(systems=[system for system in used if not named or split(system, None)[0] in named])
 
     def check_time(self):
         """Past the request's deadline, the request is too costly."""
@@ -209,16 +237,16 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
         return None
 
     def code_system_source(self, url):
-        """Where a code system canonical resolves: ('carried' or 'builtin', its resources), ('stored', its versions),
-        or (None, [])."""
-        for source, resources in (('carried', self.resources), ('builtin', self.builtins)):
-            found = [resource for resource in resources.all('CodeSystem') if resource.url == url]
-            if found:
-                return source, found
+        """Where a code system canonical resolves: ('carried', its resources), ('stored', its versions), ('builtin',
+        its resources: a FHIR built-in OCL stores no copy of), or (None, [])."""
+        found = [resource for resource in self.resources.all('CodeSystem') if resource.url == url]
+        if found:
+            return 'carried', found
         known = self.stored.versions_of(url)
         if known or self.stored.resolve('CodeSystem', url):
             return 'stored', known
-        return None, []
+        found = [resource for resource in self.builtins.all('CodeSystem') if resource.url == url]
+        return ('builtin', found) if found else (None, [])
 
     def code_system_versions(self, url):
         """The versions of a code system canonical where it resolves."""
@@ -305,14 +333,18 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
 
     # --- value sets and concept maps ---
     def resolve_resource(self, resource_type, url, version=None):
-        """A value set or concept map: the carried (or built-in) resource, a StoredRepository for one OCL stores, or
-        None. A canonical the request carries never resolves elsewhere."""
+        """A value set or concept map: the carried resource, a StoredRepository for one OCL stores, the built-in one
+        (a FHIR built-in OCL stores no copy of), or None. A canonical the request carries never resolves elsewhere."""
         url, version = split(url, version)
-        for resources in (self.resources, self.builtins):
-            if any(resource.url == url for resource in resources.all(resource_type)):
-                return resources.find(resource_type, url, version)
+        if any(resource.url == url for resource in self.resources.all(resource_type)):
+            return self.resources.find(resource_type, url, version)
         row = self.stored.resolve(resource_type, url, version)
-        return StoredRepository(row, url, version) if row else None
+        if row:
+            return StoredRepository(row, url, version)
+        if self.stored.resolve(resource_type, url) is None and any(
+                resource.url == url for resource in self.builtins.all(resource_type)):
+            return self.builtins.find(resource_type, url, version)
+        return None
 
     def value_set(self, url, version=None):
         return self.resolve_resource('ValueSet', url, version)
@@ -321,12 +353,11 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
         return self.resolve_resource('ConceptMap', url, version)
 
     def value_set_versions(self, url):
-        """The versions carried (or built in) of a value set canonical."""
-        for resources in (self.resources, self.builtins):
-            listed = resources.versions('ValueSet', url)
-            if listed:
-                return listed
-        return []
+        """The versions carried (or built in, when OCL stores no copy) of a value set canonical."""
+        listed = self.resources.versions('ValueSet', url)
+        if listed or self.stored.resolve('ValueSet', url) is not None:
+            return listed
+        return self.builtins.versions('ValueSet', url)
 
     def value_set_provider(self, stored):
         """The api.ValueSetProvider for a stored value set (a StoredRepository), or None."""

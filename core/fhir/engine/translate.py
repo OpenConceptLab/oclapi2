@@ -9,10 +9,12 @@ as_r4() writes it with R4's.
   reverse, else system) is on their source side.
 - The maps: the one `url` names (url|version, or with conceptMapVersion), else every ConceptMap the request carries,
   in the order it carries them. A url naming a ConceptMap OCL stores, and none the request carries, is the stored
-  path's: it is handed back (StoredRepository) before anything else is read.
+  path's: it is handed back (StoredRepository) before anything else is read. So is a request with no url about codes
+  of code systems OCL stores that no carried map has a group for: OCL's own mappings answer it.
 - A map applies to a concept within its scope: its sourceScope (in reverse, its targetScope), a value set, when it
   declares one; a concept the value set leaves out is not the map's business, whether the map was named or not, and
-  its unmapped doesn't fire. A concept whose membership can't be settled (an unknown code system) is let through. A
+  its unmapped doesn't fire. A value set OCL stores is read through its stored expansion. A concept whose membership
+  can't be settled (an unknown code system) is let through. A
   request's own sourceScope / targetScope (R4: source / target) narrows the same way: the source concepts must be in
   the one, the target concepts in the other, whichever way the request reads the maps.
 - A group applies when its source (in reverse, its target) is the concept's system, in the concept's version when both
@@ -41,7 +43,7 @@ from core.fhir import outcomes
 from core.fhir.engine import messages
 from core.fhir.engine.context import StoredRepository
 from core.fhir.engine.expand import refuse_supplements
-from core.fhir.engine.valuesets import ValueSetCompose
+from core.fhir.engine.valuesets import ValueSetCompose, membership_of
 
 ELEMENT_COMMENT = 'http://hl7.org/fhir/6.0/StructureDefinition/extension-ConceptMap.group.element.comment'
 UNMAPPED_RELATIONSHIP = 'http://hl7.org/fhir/5.0/StructureDefinition/extension-ConceptMap.group.unmapped.relationship'
@@ -206,14 +208,18 @@ class Request(namedtuple('Request', 'concepts reverse answer_system source_scope
 
 def in_value_set(context, canonical, system, code, version, container=None):  # pylint: disable=too-many-arguments
     """Whether a code is in the value set a scope names (#id: one its ConceptMap contains): True, False, or None when
-    that can't be settled (an unknown code system; a value set the request can't resolve or OCL stores, or one given
-    without its definition, as $expand won't reuse an expansion either). A supplement the value set, or one it
-    imports, needs is refused."""
+    that can't be settled (an unknown code system; a value set the request can't resolve, or one given without its
+    definition, as $expand won't reuse an expansion either). One OCL stores is read through its stored expansion, as
+    ValueSet $validate-code reads it. A supplement the value set, or one it imports, needs is refused."""
     if canonical.startswith('#'):
         value_set = container.contained(canonical) if container is not None else None
     else:
         value_set = context.value_set(*canonical_parts(canonical))
-    if value_set is None or isinstance(value_set, StoredRepository):
+    if isinstance(value_set, StoredRepository):
+        context.refuse_stored_supplements(value_set, [system])
+        stored = membership_of(context, value_set)
+        return stored.matches(system, code, version).result if stored is not None else None
+    if value_set is None:
         return None
     if not value_set.data.get('compose'):  # given without its definition (an expansion alone): undecided
         context.refuse_supplements(value_set)
@@ -437,7 +443,11 @@ def translate(parameters, context):
                if concept and concept.system]
     context.refuse_supplements(systems=[f'{item.system}|{item.version}' if item.version else item.system
                                         for item in in_play])
-    return Translation(context, request).answer(views)
+    translation = Translation(context, request)
+    if not url and in_play and all(item.row is not None for item in in_play) and not any(
+            next(translation.groups(view, concept), None) for view in views for concept in request.concepts if concept):
+        return StoredRepository(None, None)  # no carried map is about these stored codes: OCL's own mappings answer
+    return translation.answer(views)
 
 
 def as_r4(parameters):

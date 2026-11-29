@@ -294,6 +294,9 @@ class StoredImport:  # pylint: disable=too-many-instance-attributes
         self.value_sets = [ValueSetInfo(provider.url(), provider.version(), status.get('status'),
                                         status.get('experimental'), status.get('standards_status'))]
         self.canonical = f'{provider.url()}|{provider.version()}' if provider.version() else provider.url()
+        # what it adds itself to what an importing value set gathers (ValueSetCompose.reachable): all it has
+        self.own_issues, self.own_missing, self.own_unknown, self.own_code_systems = self.issues, [], [], []
+        self.own_value_sets = self.value_sets
 
     def matches(self, system, code, version=None):
         found = [Member(system, reported, code, provider, concept, None, None)
@@ -509,12 +512,27 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
         return [system for system in unique(systems) if self.matches(system, code).result]
 
     # --- what it used ---
+    def reachable(self):
+        """
+        This value set and those it imports, however deep, depth first, each once however many routes reach it: what
+        the properties below gather from them comes in the order a walk of every route gives it, without the repeats,
+        and a value set imported along many routes costs one visit.
+        """
+        seen, stack = set(), [self]
+        while stack:
+            current = stack.pop()
+            if id(current) in seen:
+                continue
+            seen.add(id(current))
+            yield current
+            stack.extend(reversed(current.imported))
+
     @property
     def issues(self):
         """What it reports (a missing import), with what the value sets it imports report, however deep."""
-        found = Issues(self.own_issues)
-        for imported in self.imported:
-            for issue in imported.issues:
+        found = Issues()
+        for current in self.reachable():
+            for issue in current.own_issues:
                 found.add(issue)
         return found
 
@@ -522,8 +540,8 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
     def missing_imports(self):
         """The imports that couldn't be found, its own and its imports', however deep."""
         found = list(self.own_missing)
-        for imported in self.imported:
-            found += [item for item in imported.missing_imports if item not in found]
+        for current in self.reachable():
+            found += [item for item in current.own_missing if item not in found]
         return found
 
     @cached_property
@@ -533,27 +551,32 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
         return all(source.closed for source in self.includes)
 
     @property
+    def own_unknown(self):
+        return [source.resolution for source in [*self.includes, *self.excludes]
+                if source.resolution is not None and source.provider is None]
+
+    @property
     def unknown(self):
-        found = [source.resolution for source in [*self.includes, *self.excludes]
-                 if source.resolution is not None and source.provider is None]
-        for imported in self.imported:
-            found += [item for item in imported.unknown if item not in found]
+        found = []
+        for current in self.reachable():
+            found += [item for item in current.own_unknown if item not in found]
         return found
 
     @property
+    def own_code_systems(self):
+        return [f'{source.system}|{source.version}' if source.version else source.system
+                for source in self.includes if source.provider is not None]
+
+    @property
     def used_code_systems(self):
-        own = [f'{source.system}|{source.version}' if source.version else source.system
-               for source in self.includes if source.provider is not None]
-        return unique([*own, *(system for imported in self.imported for system in imported.used_code_systems)])
+        return unique([system for current in self.reachable()
+                       for system in current.own_code_systems])
 
     @property
     def used_value_sets(self):
         """The value sets it imports, by canonical, however deep: a contained one is part of this one, not used."""
-        found = []
-        for imported in self.imported:
-            contained = getattr(imported, 'resource', None) is not None and imported.resource.container is not None
-            found += [*([] if contained else [imported.canonical]), *imported.used_value_sets]
-        return unique(found)
+        return unique([current.canonical for current in self.reachable() if current is not self and not (
+            getattr(current, 'resource', None) is not None and current.resource.container is not None)])
 
     @property
     def canonical(self):
@@ -562,12 +585,17 @@ class ValueSetCompose:  # pylint: disable=too-many-instance-attributes
     @property
     def value_sets(self):
         """The value sets in play: this one, then those it imports."""
+        found = []
+        for current in self.reachable():
+            found += [info for info in current.own_value_sets if info not in found]
+        return found
+
+    @property
+    def own_value_sets(self):
+        """This value set alone, as value_sets lists it."""
         own = next((item.get('valueCode') for item in self.data.get('extension') or []
                     if item.get('url') == STANDARDS_STATUS), None)
-        found = [ValueSetInfo(self.url, self.version, self.data.get('status'), self.data.get('experimental'), own)]
-        for imported in self.imported:
-            found += [info for info in imported.value_sets if info not in found]
-        return found
+        return [ValueSetInfo(self.url, self.version, self.data.get('status'), self.data.get('experimental'), own)]
 
     @property
     def version_rules_used(self):

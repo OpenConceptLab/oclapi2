@@ -55,7 +55,7 @@ class Provider:  # pylint: disable=too-few-public-methods
         return self.row.version
 
 
-def stored_provider(row, resolver, url):  # pylint: disable=unused-argument
+def stored_provider(row, resolver, url, deadline=None):  # pylint: disable=unused-argument
     return None if url.endswith('declined') else Provider(row)
 
 

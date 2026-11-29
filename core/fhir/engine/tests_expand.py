@@ -6,8 +6,10 @@ deprecated, fragment, big), over small fixtures written from its CC0 test resour
 import copy
 import re
 import unittest
+from unittest.mock import patch
 
 from core.fhir.engine import expand
+from core.fhir.engine.context import TxContext
 from core.fhir.engine.ig_fixtures import (
     deprecated_cs, deprecating_vs, draft_cs, fragment_cs, fragment_vs, overload_1, overload_2, overload_all,
     overload_all_merged, search_all, search_cs, search_filter, simple_active, simple_all, simple_enumerated,
@@ -368,3 +370,39 @@ class NarrowingTest(unittest.TestCase):
         with self.assertRaises(Issue) as raised:
             run([('valueSet', inline)], [overload_1(), overload_2(), supplement])
         self.assertEqual(raised.exception.code, 'not-supported')
+
+
+class SharedImportsTest(unittest.TestCase):
+    """A value set imported along many routes is read once: twelve levels of two value sets that each import both of
+    the level below make 4,096 routes to the bottom one."""
+
+    @staticmethod
+    def resources(levels=12):
+        base = 'http://example.org/fhir/ValueSet/shared'
+
+        def value_set(name, *imports):
+            return {'resourceType': 'ValueSet', 'url': f'{base}-{name}', 'status': 'active', 'compose': {
+                'include': [{'valueSet': [f'{base}-{item}']} for item in imports] or [{'system': SIMPLE_URL}]}}
+
+        found = [simple_full(), value_set('0')]
+        below = ['0', '0']
+        for level in range(1, levels + 1):
+            found += [value_set(f'{level}a', *below), value_set(f'{level}b', *below)]
+            below = [f'{level}a', f'{level}b']
+        return found + [value_set('top', *below)], f'{base}-top'
+
+    def test_each_value_set_is_checked_and_listed_once(self):
+        resources, top = self.resources()
+        checked = []
+        original = TxContext.refuse_supplements
+
+        def counted(context, value_set=None, systems=()):
+            checked.append(getattr(value_set, 'url', None))
+            return original(context, value_set, systems)
+
+        with patch.object(TxContext, 'refuse_supplements', counted):
+            answer = run([('url', top)], resources)
+        self.assertEqual(sorted(codes(answer['expansion']['contains'])),
+                         ['code1', 'code2', 'code2a', 'code2aI', 'code2aII', 'code2b', 'code3'])
+        self.assertEqual(len(checked), len(set(checked)))  # each value set once
+        self.assertEqual(len(parameter(answer, 'used-valueset')), 25)  # 0, and a and b on each of 12 levels

@@ -206,14 +206,16 @@ def include_concepts(version, include, provider, resolver, limit=None):  # pylin
 class StoredCodeSystemProvider(api.CodeSystemProvider):  # pylint: disable=too-many-public-methods
     """One stored source version (a Source row, released or HEAD), as the engine reads a code system."""
 
-    def __init__(self, version, resolver=None, url=None):
+    def __init__(self, version, resolver=None, url=None, deadline=None):
         self.repository_version, self.resolver, self.url = version, resolver, url
-        self.deadline = time.monotonic() + settings.FHIR_TX_TIME_LIMIT_MS / 1000
+        own = time.monotonic() + settings.FHIR_TX_TIME_LIMIT_MS / 1000
+        self.deadline = own if deadline is None else min(own, deadline)
 
     def timed(self, concepts):
         """
-        The concepts, within the request's time (FHIR_TX_TIME_LIMIT_MS from when the provider was made): a walk that
-        reads many and selects few can't outrun the engine's deadline, which it checks only on what it's handed.
+        The concepts, within the request's time (its deadline, at most FHIR_TX_TIME_LIMIT_MS from when the provider
+        was made): a walk that reads many and selects few can't outrun the engine's deadline, which it checks only on
+        what it's handed.
         """
         for concept in concepts:
             if time.monotonic() > self.deadline:
@@ -376,7 +378,9 @@ def code_system_versions(stored, url):
     found = stored.resolve('CodeSystem', url, None) if url else None
     if found is None:
         return []
-    listed = {item['url']: item['versions'] for item in code_systems(stored.resolver)}
+    if stored.catalog is None:  # read once a request, however many code systems it names
+        stored.catalog = {item['url']: item['versions'] for item in code_systems(stored.resolver)}
+    listed = stored.catalog
     # the url as named, else as the resolver served it: its repository's canonical, then its release's
     names = [url, found.repository_canonical_url, found.canonical_url]
     return next((listed[name] for name in names if name and name in listed), [])
@@ -437,6 +441,14 @@ class StoredValueSet(api.ValueSetProvider):
             Expansion.objects.filter(uri=version.expansion_uri).first()
         return expander
 
+    def code_systems(self):
+        """Each code system and release its stored expansion reports members in (system|version), as stored $expand's
+        used-codesystem lists them; none without a stored expansion."""
+        if not self.collection_version.expansion_uri:
+            return []
+        expander = self.expander(served=False)
+        return expander.used() if expander.expansion is not None else []
+
     def systems_for_code(self, code):
         """The code systems of its members with this code, named as its stored expansion names them (the release
         each member is reported in)."""
@@ -457,7 +469,7 @@ class StoredValueSet(api.ValueSetProvider):
         if not found:
             return []
         concept, release = found
-        provider = StoredCodeSystemProvider(release_of(concept, release), self.resolver, system)
+        provider = StoredCodeSystemProvider(release_of(concept, release), self.resolver, system, self.context.deadline)
         return [(provider, provider.own(concept), release)]
 
     def expansion(self, params, limit):
@@ -491,15 +503,15 @@ def expansion_entry(member):
     return {**entry, **({'designation': designations} if designations else {})}
 
 
-def stored_code_system_provider(version, resolver, url):
+def stored_code_system_provider(version, resolver, url, deadline=None):
     """
-    The provider of a stored code system the engine names, or None, which leaves it to the stored path: a supplement
-    (which is never a code system to validate in or expand), and one named by its OCL path, which the stored path
-    accepts and the engine takes for a relative url.
+    The provider of a stored code system the engine names, bounded by the request's deadline, or None, which leaves it
+    to the stored path: a supplement (which is never a code system to validate in or expand), and one named by its OCL
+    path, which the stored path accepts and the engine takes for a relative url.
     """
     if version.is_supplement or not is_absolute_url(url):
         return None
-    return StoredCodeSystemProvider(version, resolver, url)
+    return StoredCodeSystemProvider(version, resolver, url, deadline)
 
 
 def install():

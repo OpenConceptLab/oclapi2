@@ -114,15 +114,24 @@ def words(text):
     return [word.lower() for word in WORD.findall(text or '')]
 
 
-def sources(compose):
-    """Every include and exclude of a carried value set's compose and of the carried value sets it imports, however
-    deep (a stored import's are the stored path's)."""
-    pending = [compose]
+def composes(compose):
+    """A carried value set's compose and those of the carried value sets it imports, however deep, each once however
+    many routes reach it (a stored import's are the stored path's)."""
+    pending, seen = [compose], set()
     while pending:
         current = pending.pop(0)
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        pending += [item for item in current.imported if isinstance(item, ValueSetCompose)]
+
+
+def sources(compose):
+    """Every include and exclude of a carried value set's compose and of the carried value sets it imports (composes)."""
+    for current in composes(compose):
         yield from current.includes
         yield from current.excludes
-        pending += [item for item in current.imported if isinstance(item, ValueSetCompose)]
 
 
 def canonical_of(source):
@@ -133,13 +142,12 @@ def canonical_of(source):
 
 def refuse_supplements(context, compose):
     """A supplement a carried value set, or one it imports, would use is refused (context.refuse_supplements): a stored
-    import's are the stored path's."""
-    context.refuse_supplements(compose.resource, [canonical_of(source) for source in [*compose.includes,
-                                                                                      *compose.excludes]
-                                                  if source.system])
-    for imported in compose.imported:
-        if isinstance(imported, ValueSetCompose):
-            refuse_supplements(context, imported)
+    import's are the stored path's. Each value set is checked once, within the request's time."""
+    for current in composes(compose):
+        context.check_time()
+        context.refuse_supplements(current.resource, [canonical_of(source) for source in [*current.includes,
+                                                                                          *current.excludes]
+                                                      if source.system])
 
 
 class TextFilter:  # pylint: disable=too-few-public-methods
@@ -671,6 +679,7 @@ def expand(parameters, context):
     """The expanded value set, R5-shaped; a StoredRepository for a url naming a value set OCL stores."""
     value_set = target_value_set(parameters, context)
     if isinstance(value_set, StoredRepository):
+        context.refuse_stored_supplements(value_set)
         return value_set
     if not value_set.data.get('compose') and value_set.data.get('expansion'):
         raise messages.issue('error', 'not-supported', 'not-supported', 'expand_no_definition',
