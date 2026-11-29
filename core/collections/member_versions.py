@@ -27,8 +27,11 @@ expansion that already keeps versions apart. Until then, an exclusion removes th
 - A value set that a reference with a system names (an intersection) holds a candidate concept in a version when its
   own members include that concept in that version; or when one of its includes of that source that can be evaluated
   in that version selects it there and its exclusions leave it; and, when none of its includes of that source can be
-  evaluated in that version, when it has that concept at all. A reference with value sets and no system takes the
-  first one's members, each in its version, that the others hold there.
+  evaluated in that version, when it has that concept at all. It also holds, by code, a candidate whose code it has
+  as a member in another copy of that code system version that the public can view: a source version with the same
+  canonical URL and version, as FHIR names a code by (system, version, code), codes compared as FHIR spells them. A
+  code system a request carries beside a stored one is loaded as such a copy, its concepts new rows. A reference with
+  value sets and no system takes the first one's members, each in its version, that the others hold there.
 - A value set whose expansion was built without these rules holds each member in the versions it recorded for its
   source that contain that concept version. A reference with value sets is always evaluated: what was saved for it
   held them by concept version.
@@ -41,7 +44,7 @@ expansion that already keeps versions apart. Until then, an exclusion removes th
 from functools import reduce
 from operator import or_
 
-from django.db.models import Q, F
+from django.db.models import Exists, F, OuterRef, Q
 from django.utils.functional import cached_property
 
 from core.common.constants import HEAD
@@ -50,6 +53,16 @@ from core.common.versions import is_wildcard, matches, order_key
 
 VERSIONS_MATCH = 'versionsMatch'
 MEMBERSHIP_BATCH_SIZE = 5000
+
+
+def fhir_spelling(code):
+    """A stored code as FHIR's operations spell it, decoded as core.fhir.ops.concepts.fhir_code decodes it"""
+    return decode_string(code, plus=False)
+
+
+def holdable(codes):
+    """The codes PostgreSQL can hold: none with a NUL, which a decoded %00 gives"""
+    return [code for code in codes if '\x00' not in code]
 
 
 def versions_match(parameters):
@@ -241,6 +254,12 @@ class MemberVersions:
             self.heads[key] = Source.objects.filter(repository_q(version), version=HEAD).values_list(
                 'id', flat=True).first()
         return self.heads[key]
+
+    def canonical_url(self, version):
+        """The canonical URL of the code system `version` is a version of: its own, else its HEAD's"""
+        from core.sources.models import Source
+        return version.canonical_url or Source.objects.filter(id=self.head_id(version)).values_list(
+            'canonical_url', flat=True).first()
 
     def forced(self, reference):
         rules = self.version_rules
@@ -464,6 +483,7 @@ class ImportedValueSet:
         self.member_versions, self.collection_version, self.expansion = member_versions, collection_version, expansion
         self.versions_match = versions_match(expansion.parameters)
         self.keeps_versions_apart = bool(expansion.versions_apart)
+        self.by_code = {}  # version id: held_by_code's Q
 
     @cached_property
     def recorded_ids(self):
@@ -555,23 +575,68 @@ class ImportedValueSet:
         return can_be_at(reference, version)
 
     def held_at(self, version, candidates):
-        """The candidates (concepts in `version`) it holds there. One that leads back to a value set being evaluated
-        again holds there only its own members in that version"""
+        """The candidates (concepts in `version`) it holds there, and those it holds by code (held_by_code). One that
+        leads back to a value set being evaluated again holds there only its own members in that version"""
         replaying = self.member_versions.replaying
         if self.collection_version.id in replaying:
-            return candidates.filter(concepts_q([self.members_at(version)]))
-        replaying.add(self.collection_version.id)
-        try:
-            return self.held_at_version(version, candidates)
-        finally:
-            replaying.discard(self.collection_version.id)
+            held = concepts_q([self.members_at(version)])
+        else:
+            replaying.add(self.collection_version.id)
+            try:
+                held = self.held_at_version(version)
+            finally:
+                replaying.discard(self.collection_version.id)
+        return candidates.filter(held | self.held_by_code(version))
 
-    def held_at_version(self, version, candidates):
+    def held_by_code(self, version):
+        """
+        A Q for the concepts of `version` whose code it has as a member in another copy of that code system version:
+        a source version with the same canonical URL and version (never HEAD, which names no version), active, with an
+        active HEAD, and both public, since who may view a private one depends on a caller the evaluation doesn't know.
+        FHIR names a code by (system, version, code), and the copy's concepts are other rows. Codes compare as FHIR's
+        operations spell them (fhir_spelling: OCL may store one percent-encoded); a member row deleted since doesn't
+        count. Worked out once a version a build, however many references ask.
+        """
+        if version.id not in self.by_code:
+            self.by_code[version.id] = self.code_matches(version)
+        return self.by_code[version.id]
+
+    def code_matches(self, version):
+        from core.concepts.models import Concept
+        from core.sources.models import Source
+        canonical_url = self.member_versions.canonical_url
+        if version.version == HEAD or not canonical_url(version):
+            return Q(pk__in=[])
+        public_head = Source.objects.filter(
+            Q(organization_id=OuterRef('organization_id')) | Q(user_id=OuterRef('user_id')),
+            mnemonic=OuterRef('mnemonic'), version=HEAD, is_active=True, retired=False,
+            public_access__in=Source.PUBLIC_ACCESS_VALUES)
+        copies = Source.objects.filter(Source.get_viewable_versions_criteria(None), Exists(public_head), id__in=[
+            other.id for other in self.versions if other.id != version.id and other.version == version.version and
+            canonical_url(other) == canonical_url(version)])
+        if not copies:
+            return Q(pk__in=[])
+        members = Concept.objects.filter(
+            reduce(or_, (Q(id__in=self.members_at(copy).values('id')) for copy in copies)), is_active=True)
+        as_written = members.exclude(mnemonic__contains='%')  # spelled as FHIR spells them
+        spelled = {fhir_spelling(code) for code in members.filter(mnemonic__contains='%').values_list(
+            'mnemonic', flat=True)}
+        encoded = {  # the codes of the version's source OCL stores percent-encoded, any row of it, as FHIR spells them
+            concept_id: fhir_spelling(code) for concept_id, code in Concept.objects.filter(
+                parent_id=self.member_versions.head_id(version), mnemonic__contains='%').values_list('id', 'mnemonic')}
+        found = spelled | set(as_written.filter(mnemonic__in=holdable(encoded.values())).values_list(
+            'mnemonic', flat=True))
+        return (~Q(mnemonic__contains='%') & (Q(mnemonic__in=as_written.values('mnemonic')) | Q(
+            mnemonic__in=holdable(spelled)))) | Q(id__in=[concept_id for concept_id, code in encoded.items()
+                                                       if code in found])
+
+    def held_at_version(self, version):
+        """A Q for the concepts of `version` it holds there, by its members and includes"""
         head_id = self.member_versions.head_id(version)
         includes = [reference for reference, source in self.references[0] if source == head_id]
         able = [reference for reference in includes if self.can_be(reference, version)]
         if not able:  # none can be at that version: all of them count
-            return candidates.filter(versioned_object_id__in=self.expansion.concepts.values('versioned_object_id'))
+            return Q(versioned_object_id__in=self.expansion.concepts.values('versioned_object_id'))
         held = [self.members_at(version)]
         codes = {}  # creator id: (a reference of theirs, the codes of their plain code references), read in one query
         for reference in able:
@@ -587,7 +652,7 @@ class ImportedValueSet:
                 if version.is_head:
                     concepts = concepts.filter(id=F('versioned_object_id'))
                 held.append(self.leaving(concepts, version, head_id))
-        return candidates.filter(concepts_q(held))
+        return concepts_q(held)
 
     def evaluated(self, reference, version):
         """What one of its references selects in `version`, its own value sets read as this module reads them"""

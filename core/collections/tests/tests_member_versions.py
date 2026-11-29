@@ -14,12 +14,15 @@ from rest_framework.test import APIClient
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, VERSION_EXPANSION_LATEST
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.health import ExpansionHealth, RELEASE, AMBIGUOUS
-from core.collections.member_versions import VERSIONS_MATCH, can_be_at, stated_version, newest_first, versions_match
+from core.collections.member_versions import VERSIONS_MATCH, ImportedValueSet, MemberVersions, can_be_at, \
+    stated_version, newest_first, versions_match
 from core.collections.models import CollectionReference, ConceptMembership, Expansion, ExpansionParameters
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
+from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
+from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.toggles.models import Toggle
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
@@ -298,6 +301,119 @@ class ValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
         self.reference(version='2.0.0')
         self.reference(system=None, valueset=[VALUE_SET], code='code1', include=False)
         self.assertEqual(self.members(ON), ALL - {('code1', '1.0.0'), ('code1', '2.0.0')})
+
+
+class CopyFirst(ExpansionEvaluation):
+    """Resolves the code system's canonical URL to a copy of it first, as a request-time evaluation resolves a code
+    system the request carries"""
+
+    def __init__(self, copy):
+        super().__init__(fhir_rules=True)
+        self.copy = copy
+
+    def resolve(self, klass, url, namespace=None, version=None):
+        url = self.copy.uri if klass is Source and url == CODE_SYSTEM else url
+        return super().resolve(klass, url, namespace, version)
+
+
+class CopiesTest(MemberVersionsTestMixin, OCLTestCase):
+    """
+    A copy of the code system: another source with its canonical URL and a 1.0.0 of its own (code1, code3, code5 and
+    A&B), as a code system a request carries is loaded beside the stored one, which here also has A&B, stored
+    percent-encoded. An include of the copy intersected with a value set of the stored 1.0.0 holds the codes both have,
+    by (system, version, code).
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.encoded = ConceptFactory(parent=self.source, mnemonic='A%26B').get_latest_version()
+        self.encoded.sources.add(self.v1)
+        self.copy = OrganizationSourceFactory(canonical_url=CODE_SYSTEM)
+        self.copy_v1 = OrganizationSourceFactory(
+            mnemonic=self.copy.mnemonic, organization=self.copy.organization, version='1.0.0', released=True,
+            canonical_url=CODE_SYSTEM)
+        for code in ('code1', 'code3', 'code5', 'A&B'):
+            ConceptFactory(parent=self.copy, mnemonic=code).get_latest_version().sources.add(self.copy_v1)
+        self.value_set({'version': '1.0.0'})
+
+    def copy_members(self, evaluation):
+        expansion = self.build(evaluation)
+        return set(ConceptMembership.objects.filter(
+            expansion_id=expansion.id, source_version=self.copy_v1).values_list('concept__mnemonic', flat=True))
+
+    def test_the_value_set_resolving_to_the_copy_too(self):
+        """As a request carrying the code system resolves both the include and the value set's own include to it"""
+        self.reference(version='1.0.0', valueset=[VALUE_SET])
+        self.assertEqual(self.copy_members(CopyFirst(self.copy)), {'code1', 'code3', 'A&B'})
+
+    def test_the_copy_named_by_its_path(self):
+        self.reference(system=self.copy.uri, version='1.0.0', valueset=[VALUE_SET])
+        self.assertEqual(self.copy_members(ON), {'code1', 'code3', 'A&B'})
+        self.build(OFF)  # without the rules a concept version must be the same
+        self.assertEqual(self.concepts(), set())
+
+    def test_a_copy_the_public_cannot_view_is_not_read(self):
+        Source.objects.filter(mnemonic=self.source.mnemonic, organization=self.source.organization).update(
+            public_access=ACCESS_TYPE_NONE)
+        self.reference(system=self.copy.uri, version='1.0.0', valueset=[VALUE_SET])
+        self.assertEqual(self.copy_members(ON), set())
+
+    def test_a_copy_whose_owner_is_deactivated_is_not_read(self):
+        Source.objects.filter(mnemonic=self.source.mnemonic, organization=self.source.organization).update(
+            is_active=False)
+        self.reference(system=self.copy.uri, version='1.0.0', valueset=[VALUE_SET])
+        self.assertEqual(self.copy_members(ON), set())
+
+    def test_a_member_row_deleted_since_does_not_count(self):
+        Concept.objects.filter(id=self.rows['code1'].id).update(is_active=False)
+        self.reference(system=self.copy.uri, version='1.0.0', valueset=[VALUE_SET])
+        self.assertEqual(self.copy_members(ON), {'code3', 'A&B'})
+
+    def test_codes_compare_as_fhir_spells_them(self):
+        """A+B stored as written is A+B encoded, and with a lowercase escape too; A%2526B is the code A%26B, not A&B"""
+        self.encoded.sources.remove(self.v1)
+        for code in ('A+B', 'C%2BD', 'A%2526B'):
+            ConceptFactory(parent=self.source, mnemonic=code).get_latest_version().sources.add(self.v1)
+        for code in ('A%2BB', 'C%2bD', 'A%26B'):
+            ConceptFactory(parent=self.copy, mnemonic=code).get_latest_version().sources.add(self.copy_v1)
+        self.value_set({'version': '1.0.0'}, url='http://example.org/ValueSet/spelled')
+        self.reference(system=self.copy.uri, version='1.0.0', valueset=['http://example.org/ValueSet/spelled'])
+        self.assertEqual(self.copy_members(ON), {'code1', 'code3', 'A%2BB', 'C%2bD'})
+
+    def test_a_candidate_row_its_release_does_not_list(self):
+        """A HEAD row, as an extensional value set's member is, is matched by code too"""
+        head = ConceptFactory(parent=self.copy, mnemonic='A%2BB')
+        head.get_latest_version().sources.add(self.copy_v1)
+        ConceptFactory(parent=self.source, mnemonic='A+B').get_latest_version().sources.add(self.v1)
+        value_set = self.value_set({'version': '1.0.0'}, url='http://example.org/ValueSet/head')
+        imported = ImportedValueSet(MemberVersions(self.expansion, ON, []), value_set, value_set.expansion)
+        self.assertEqual(list(imported.held_at(self.copy_v1, Concept.objects.filter(id=head.id))), [head])
+
+    def test_a_version_s_codes_are_read_once_a_build(self):
+        self.collection.references.all().delete()
+        for code in ('code1', 'code3', 'code5'):
+            self.reference(system=self.copy.uri, version='1.0.0', code=code, valueset=[VALUE_SET])
+        with patch.object(ImportedValueSet, 'code_matches', autospec=True, side_effect=ImportedValueSet.code_matches) \
+                as code_matches:
+            self.assertEqual(self.copy_members(ON), {'code1', 'code3'})
+        self.assertEqual(code_matches.call_count, 1)
+
+    def test_a_member_code_that_decodes_to_no_code_postgresql_holds(self):
+        ConceptFactory(parent=self.source, mnemonic='A%00B').get_latest_version().sources.add(self.v1)
+        self.value_set({'version': '1.0.0'}, url='http://example.org/ValueSet/nul')
+        self.reference(system=self.copy.uri, version='1.0.0', valueset=['http://example.org/ValueSet/nul'])
+        self.assertEqual(self.copy_members(ON), {'code1', 'code3', 'A&B'})
+
+    def test_another_version_is_not_a_copy(self):
+        Source.objects.filter(id=self.copy_v1.id).update(version='2.0.0')
+        self.reference(system=self.copy.uri, version='2.0.0', valueset=[VALUE_SET])
+        self.assertEqual(self.copy_members(ON), set())
+
+    def test_another_code_system_is_not_a_copy(self):
+        Source.objects.filter(mnemonic=self.copy.mnemonic, organization=self.copy.organization).update(
+            canonical_url='http://example.org/CodeSystem/other')
+        self.reference(system=self.copy.uri, version='1.0.0', valueset=[VALUE_SET])
+        self.assertEqual(self.copy_members(ON), set())
 
 
 class MoreValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
