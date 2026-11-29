@@ -2022,10 +2022,9 @@ class CollectionReferenceTest(OCLTestCase):
                 unfiltered, _ = CollectionReference(system=system, created_by=release.created_by).get_concepts()
                 concepts, _ = CollectionReference(
                     system=system, created_by=release.created_by, filter=self.SEARCH_URL_OPTIONS).get_concepts()
-                self.assertEqual(
-                    sorted(concepts.values_list('id', flat=True)), sorted(release.concepts.values_list('id', flat=True)))
-                self.assertEqual(
-                    sorted(concepts.values_list('id', flat=True)), sorted(unfiltered.values_list('id', flat=True)))
+                ids = sorted(concepts.values_list('id', flat=True))
+                self.assertEqual(ids, sorted(release.concepts.values_list('id', flat=True)))
+                self.assertEqual(ids, sorted(unfiltered.values_list('id', flat=True)))
 
     def test_get_mappings_search_options_without_q_select_the_whole_version(self):
         source = OrganizationSourceFactory()
@@ -2114,10 +2113,35 @@ class CollectionReferenceTest(OCLTestCase):
             from_concept=concept, to_concept=target, to_concept_code=target.mnemonic, parent=source, map_type='SAME-AS')
         ConceptDocument().update([concept])
 
-        reference = CollectionReference(
-            system=source.uri, created_by=source.created_by, filter=[{'property': 'q', 'value': "AB'12", 'op': '='}])
+        def select(q, *options):
+            reference = CollectionReference(
+                system=source.uri, created_by=source.created_by,
+                filter=[{'property': 'q', 'value': q, 'op': '='}, *options])
+            return list(reference.get_concepts()[0].values_list('id', flat=True))
 
-        self.assertEqual(list(reference.get_concepts()[0].values_list('id', flat=True)), [concept.id])
+        self.assertEqual(select("AB'12"), [concept.id])
+        self.assertEqual(select('"AB\'12"'), [])
+        # from a search URL: read as the search reads it, quotes dropped (AB12 isn't the code)
+        self.assertEqual(select("AB'12", *self.SEARCH_URL_OPTIONS), [])
+
+    def test_get_concepts_q_from_a_search_url_reads_its_text_as_the_search_does(self):
+        source = OrganizationSourceFactory()
+        concept = ConceptFactory(parent=source, mnemonic='c1', names=1, names__name='Alpha')
+        target = ConceptFactory(parent=OrganizationSourceFactory(), mnemonic='MAPCODE9')
+        MappingFactory(
+            from_concept=concept, to_concept=target, to_concept_code=target.mnemonic, parent=source, map_type='SAME-AS')
+        ConceptDocument().update([concept])
+
+        def select(*options):
+            reference = CollectionReference(
+                system=source.uri, created_by=source.created_by,
+                filter=[{'property': 'q', 'value': ' "MAPCODE9" ', 'op': '='}, *options])
+            return list(reference.get_concepts()[0].values_list('id', flat=True))
+
+        self.assertEqual(select(), [])  # a q alone is matched as it is
+        for options in (self.SEARCH_URL_OPTIONS, self.snake_cased(self.SEARCH_URL_OPTIONS)):
+            with self.subTest(options=options):
+                self.assertEqual(select(*options), [concept.id])
 
     @staticmethod
     def released_source_with_concepts():

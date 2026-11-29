@@ -1194,8 +1194,12 @@ class CollectionReference(models.Model):
         """What a `q` value matches, with the filter's search options applied as the search API applies them: exact
         matches, or wildcard matches too when excludeWildcard is false, or fuzzy matches too when excludeFuzzy is
         false (a reference matches exactly unless its filter says otherwise); searchMapCodes false leaves out map
-        codes. Wildcard and fuzzy matches read the text as the search API reads its own: trimmed, quotes dropped"""
+        codes. A filter with search options came from a search URL, so its text is read as the search API reads its
+        own (trimmed, quotes dropped), as are wildcard and fuzzy matches; a `q` alone is matched as it is"""
         text = str(val).strip().replace('"', '').replace("'", '')
+        has_options = any(
+            self.get_search_modifier(filter_def.get('property'))
+            for filter_def in self.filter or [])  # pylint:disable=not-an-iterable
         include_wildcard = self.has_param_in_filter(EXCLUDE_WILDCARD_SEARCH_PARAM, FALSEY)
         include_fuzzy = self.has_param_in_filter(EXCLUDE_FUZZY_SEARCH_PARAM, FALSEY)
         exclude_search_map_codes = self.has_param_in_filter(SEARCH_MAP_CODES_PARAM, FALSEY)
@@ -1206,8 +1210,8 @@ class CollectionReference(models.Model):
             return _fields
 
         criteria = [CustomESSearch.get_exact_match_criterion(
-            val, document.get_match_phrase_attrs(), clean_fields(document.get_exact_match_attrs())
-        )]
+            text if has_options else val, document.get_match_phrase_attrs(),
+            clean_fields(document.get_exact_match_attrs()))]
         if include_wildcard:
             criteria.append(CustomESSearch.get_wildcard_match_criterion(
                 CustomESSearch.get_search_string(text), clean_fields(document.get_wildcard_search_attrs())))
