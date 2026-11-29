@@ -22,7 +22,7 @@ is validated against. install() puts them in the engine (StoredContent's hooks).
 import time
 
 from django.conf import settings
-from django.db.models import F, Q
+from django.db.models import Exists, F, OuterRef, Q
 
 from core.collections.constants import SOURCE_TO_CONCEPTS
 from core.common.constants import ALL
@@ -442,13 +442,17 @@ class StoredValueSet(api.ValueSetProvider):
         return expander
 
     def holds_system(self, url):
-        """Whether its stored expansion has a member of the code system with this canonical, its repository's or one
-        of its releases' (one query; any release counts)."""
+        """Whether its stored expansion has a member of the code system with this canonical, its repository's or that
+        of a release holding it that the caller is shown (one query; any release counts)."""
         if not self.collection_version.expansion_uri:
             return False
         expander = self.expander(served=False)
-        return expander.expansion is not None and expander.members().filter(
-            Q(parent__canonical_url=url) | Q(sources__canonical_url=url)).exists()
+        if expander.expansion is None:
+            return False
+        shown = Concept.sources.through.objects.filter(
+            concept_id=OuterRef('id'), source__canonical_url=url,
+            source_id__in=self.resolver.viewable_rows(Source).values('id'))
+        return expander.members().filter(Q(parent__canonical_url=url) | Exists(shown)).exists()
 
     def systems_for_code(self, code):
         """The code systems of its members with this code, named as its stored expansion names them (the release

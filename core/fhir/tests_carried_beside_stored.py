@@ -23,7 +23,7 @@ from core.fhir.parameters import FhirParameters
 from core.fhir.resolve import FhirResolver
 from core.fhir.stored import StoredValueSet
 from core.sources.models import Source
-from core.fhir.tests_ops_hierarchy import HierarchyCorpusMixin, OTHER, SIMPLE, head_concept, release
+from core.fhir.tests_ops_hierarchy import HierarchyCorpusMixin, OTHER, PRIVATE, SIMPLE, head_concept, release
 from core.fhir.tests_search import collection, source
 
 STORED_VS = 'http://example.org/fhir/ValueSet/stored-two'
@@ -226,8 +226,10 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertTrue(engine_translate.stored_mappings_answer(self.context(), request, []))
         unknown = Request([], True, 'http://example.org/fhir/CodeSystem/unknown', None, None)
         self.assertFalse(engine_translate.stored_mappings_answer(self.context(), unknown, []))
-        scoped = Request([], True, SIMPLE, CARRIED_VS, None)  # a scope of the request's own: only the engine reads it
+        scoped = Request([], True, SIMPLE, CARRIED_VS, None)  # a scope OCL doesn't store: only the engine reads it
         self.assertFalse(engine_translate.stored_mappings_answer(self.context(), scoped, []))
+        stored_scope = Request([], True, SIMPLE, STORED_VS, None)  # one OCL stores, which its own $translate reads
+        self.assertTrue(engine_translate.stored_mappings_answer(self.context(), stored_scope, []))
 
     def test_the_engine_s_queries_keep_to_the_request_s_deadline(self):
         parameters = FhirParameters([('url', CARRIED_VS), ('tx-resource', {
@@ -243,6 +245,8 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
         with self.assertNumQueries(2):  # its stored expansion, then whether a member is of the code system
             self.assertTrue(provider.holds_system(SIMPLE))
         self.assertFalse(provider.holds_system(OTHER))
+        self.v2_rows['code2'].sources.add(self.private_v1)  # a private release holding a member: not the caller's
+        self.assertFalse(provider.holds_system(PRIVATE))
         renamed = 'http://example.org/fhir/CodeSystem/simple-renamed'
         Source.objects.filter(id=self.v2.id).update(canonical_url=renamed)  # the release its members are reported in
         self.assertTrue(provider.holds_system(renamed))

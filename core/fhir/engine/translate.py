@@ -455,9 +455,10 @@ def translate(parameters, context):
 
 def stored_mappings_answer(context, request, in_play):
     """Whether OCL's own mappings could answer the request: the concepts' code systems are stored, or the one asked
-    for is (in reverse, the stored mappings are read from it); and the request sets no scope of its own, which only
-    the engine reads."""
-    if request.source_scope or request.target_scope:
+    for is (in reverse, the stored mappings are read from it); and any scope the request sets is a value set OCL
+    stores, which the stored path reads too (one the request carries, only the engine reads)."""
+    if any(scope and not isinstance(context.value_set(*canonical_parts(scope)), StoredRepository)
+           for scope in (request.source_scope, request.target_scope)):
         return False
     if in_play and all(item.row is not None for item in in_play):
         return True
