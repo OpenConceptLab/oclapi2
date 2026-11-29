@@ -284,11 +284,20 @@ class ValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
         self.assertEqual(self.members(ON), ALL)
 
     def test_an_exclusion_of_a_value_set(self):
+        """In each version, what the value set holds there: its code2 from 1.0.0 holds 2.0.0's code2 too, as no include
+        of it can be at 2.0.0"""
         self.value_set({'version': '1.0.0', 'code': 'code2'})
         self.reference(version='1.0.0')
         self.reference(version='2.0.0')
         self.reference(system=None, valueset=[VALUE_SET], include=False)
-        self.assertEqual(self.members(ON), ALL - {('code2', '1.0.0')})
+        self.assertEqual(self.members(ON), ALL - {('code2', '1.0.0'), ('code2', '2.0.0')})
+
+    def test_an_exclusion_of_a_value_set_and_a_code(self):
+        self.value_set({'version': '1.0.0'})
+        self.reference(version='1.0.0')
+        self.reference(version='2.0.0')
+        self.reference(system=None, valueset=[VALUE_SET], code='code1', include=False)
+        self.assertEqual(self.members(ON), ALL - {('code1', '1.0.0'), ('code1', '2.0.0')})
 
 
 class MoreValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
@@ -933,3 +942,51 @@ class TransitionsTest(MemberVersionsTestMixin, OCLTestCase):
         codes = [member['code'] for member in found['contains']]
         self.assertEqual(sorted(codes), ['code1', 'code2', 'code3', 'code4'])
         self.assertEqual(found['total'], 4)
+
+
+class FinalCheckTest(MemberVersionsTestMixin, OCLTestCase):
+    """Cases the review loop's final check raised"""
+
+    def test_a_build_that_reads_saved_results_and_then_meets_a_second_version(self):
+        """An auto-generated expansion that recorded 1.0.0 (its code isn't there) is given a code from 2.0.0 with the
+        toggle on: rebuilt under the rules, not left with nothing to record"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.expansion.mnemonic = self.expansion.auto_generated_mnemonic
+        self.expansion.save()
+        self.expansion.add_references([self.reference(version='1.0.0', code='code4')], index=False)
+        self.assertEqual(self.concepts(), set())
+        self.expansion.add_references([self.reference(version='2.0.0', code='code4')], index=False)
+        self.assertEqual(set(ConceptMembership.objects.filter(expansion_id=self.expansion.id).values_list(
+            'concept__mnemonic', 'source_version__version')), {('code4', '2.0.0')})
+
+    def test_all_expressions_deleted_without_the_rules(self):
+        """Nothing touches the memberships, and it no longer keeps versions apart: a later build under the rules
+        never brings the deleted members back"""
+        self.reference(version='1.0.0')
+        self.reference(version='2.0.0')
+        self.build(ON)
+        self.expansion.delete_expressions('*')
+        self.assertIsNone(Expansion.objects.get(id=self.expansion.id).versions_apart)
+        self.assertTrue(ConceptMembership.objects.filter(expansion_id=self.expansion.id).exists())
+        CollectionReference.objects.filter(collection=self.collection).delete()
+        self.expansion.add_references([self.reference(version='2.0.0', code='code4')], index=False, evaluation=ON)
+        self.assertEqual(self.concepts(), {self.rows['code4'].id})
+
+    def test_an_import_s_exclusion_of_a_value_set_and_a_code(self):
+        """B's 1.x include, read again at 1.0.0, loses only the code its exclusion of A names"""
+        self.release('1.2.0', self.rows['code1'], self.code2_v2)
+        a_url = 'http://example.org/ValueSet/a'
+        self.value_set({'version': '1.0.0'}, url=a_url)
+        self.value_set({'version': '1.x'}, {'system': None, 'valueset': [a_url], 'code': 'code1', 'include': False})
+        self.reference(version='1.0.0', valueset=[VALUE_SET])
+        self.assertEqual(self.members(ON), {('code2', '1.0.0'), ('code3', '1.0.0')})
+
+    def test_a_rebuild_for_new_rules_reads_only_the_references_it_was_given(self):
+        """As the re-add after a reference is removed gives them: the removed one isn't read again"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        first, second = self.reference(version='1.0.0'), self.reference(version='2.0.0')
+        self.reference(version='2.0.0', code='code4', include=False)  # still in the collection, not given
+        self.build(OFF)
+        self.expansion.add_references([first, second], index=False, is_adding_all=True, attempt_reevaluate=False)
+        self.assertEqual(set(ConceptMembership.objects.filter(expansion_id=self.expansion.id).values_list(
+            'concept__mnemonic', 'source_version__version')), ALL)

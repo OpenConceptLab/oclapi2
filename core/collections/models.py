@@ -2279,8 +2279,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if concept_ids:
                 concepts_filters = {'id__in': concept_ids}
                 self.concepts.clear()
-                if self.versions_apart and ExpansionEvaluation().fhir_rules:
-                    ConceptMembership.objects.filter(expansion_id=self.id).delete()
+                if self.versions_apart:
+                    self.forget_memberships(lambda: ConceptMembership.objects.filter(expansion_id=self.id).delete())
             if mapping_ids:
                 mappings_filters = {'id__in': mapping_ids}
                 self.mappings.clear()
@@ -2290,9 +2290,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if concept_expressions:
                 concepts_filters = {'uri__in': concept_expressions}
                 self.concepts.set(self.concepts.exclude(**concepts_filters))
-                if self.versions_apart and ExpansionEvaluation().fhir_rules:
-                    ConceptMembership.objects.filter(
-                        expansion_id=self.id, concept__uri__in=concept_expressions).delete()
+                if self.versions_apart:
+                    self.forget_memberships(lambda: ConceptMembership.objects.filter(
+                        expansion_id=self.id, concept__uri__in=concept_expressions).delete())
             if mapping_expressions:
                 mappings_filters = {'uri__in': mapping_expressions}
                 self.mappings.set(self.mappings.exclude(**mappings_filters))
@@ -2305,6 +2305,16 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if mappings_filters:
                 CollectionReference.on_commit_when_locked(lambda: batch_index_resources.apply_async(
                     ('mapping', mappings_filters), queue='indexing', permanent=False))
+
+    def forget_memberships(self, delete):
+        """Members taken out of an expansion that keeps versions apart: their memberships deleted (`delete`) under
+        FHIR's rules; without them nothing touches its memberships, and it no longer keeps versions apart, so the next
+        build under the rules clears them"""
+        if ExpansionEvaluation().fhir_rules:
+            delete()
+        else:
+            self.versions_apart = None
+            Expansion.objects.filter(id=self.id).update(versions_apart=None)
 
     @staticmethod
     def get_system_version_namespace(owner_url):
@@ -2442,6 +2452,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             # saved results don't say which version selected what (and one with value sets held them by concept
             # version): evaluated again, with the expansion's parameters
             should_reevaluate = True
+        kept.reevaluating = should_reevaluate
         system_versions = ExpansionParameters.get_system_version(self.parameters)
         if should_reevaluate and system_versions:
             namespace = owner_namespace
@@ -2731,8 +2742,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         else:
             self.dedupe_resources()
         if kept.rebuild:
-            # the rules changed for it: an add would keep what the other rules made. Rebuilt, with its version locks
-            self.seed_children(index=index, force_reevaluate=True, evaluation=evaluation, keep_locks=True)
+            # the rules changed for it: an add would keep what the other rules made. Rebuilt, with its version locks,
+            # from the references it was given when they're all of them
+            self.seed_children(index=index, force_reevaluate=True, evaluation=evaluation, keep_locks=True,
+                               references=[*include_refs, *exclude_refs] if is_adding_all else None)
             return
         if force_reevaluate and is_adding_all:
             # rebuilt without the deleted locks, so it no longer stands on them; cleared only once that's done
@@ -2938,7 +2951,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if len(batch) < cls.REPLACE_HEAD_ROWS_BATCH_SIZE:
                 break
 
-    def seed_children(self, index=True, force_reevaluate=False, evaluation=None, keep_locks=False):
+    def seed_children(  # pylint: disable=too-many-arguments
+            self, index=True, force_reevaluate=False, evaluation=None, keep_locks=False, references=None):
+        """Builds it from its collection version's references (or those given)"""
         version = self.collection_version
         is_request_time = bool(evaluation and evaluation.is_request_time)
         index = index and not is_request_time
@@ -2950,9 +2965,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         swap_head = force_reevaluate and not version.is_head and bool(self.built_with)
         previous_concept_ids = set(self.concepts.values_list('id', flat=True)) if swap_head and index else set()
         previous_mapping_ids = set(self.mappings.values_list('id', flat=True)) if swap_head and index else set()
-        references = version.references
+        references = version.references if references is None else references
         if swap_head:
-            references = list(references.all())
+            references = list(references.all() if isinstance(references, models.Manager) else references)
             for reference in references:
                 reference._async = True  # pylint: disable=protected-access
         self.add_references(

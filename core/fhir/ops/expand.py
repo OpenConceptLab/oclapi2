@@ -383,9 +383,8 @@ class Expander:
             concept_id__in=self.members().values('id'), source_version_id__in=self.live_releases().values('id'))
         unselected = ~Q(id__in=memberships.exclude(source_version__version=HEAD).values('concept_id')) & ~Q(
             versioned_object_id__in=shown.values('concept__versioned_object_id'))
-        newer = Concept.objects.filter(
-            unselected, expansion_set=self.expansion.id, versioned_object_id=OuterRef('versioned_object_id'),
-            id__gt=OuterRef('id'))
+        newer = self.members().filter(
+            unselected, versioned_object_id=OuterRef('versioned_object_id'), id__gt=OuterRef('id'))
         return shown.filter(concept_id__in=members.values('id')).values_list(
             'concept_id', 'source_version_id').union(
             members.filter(unselected).exclude(Exists(newer)).annotate(  # one a concept, its newest version

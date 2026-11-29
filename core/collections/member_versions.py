@@ -166,6 +166,7 @@ class MemberVersions:
         self.on = None
         # an add under rules other than those it was built under: Expansion.add_references rebuilds it
         self.rebuild = False
+        self.reevaluating = True  # whether the build evaluates its references (Expansion.add_references says)
         self.replaying = set()  # the value set versions whose includes are being evaluated again (ImportedValueSet)
         self.versions_match = versions_match(expansion.parameters)
         self.met = None  # source: the ids of the versions references were evaluated in, and those it recorded
@@ -189,9 +190,12 @@ class MemberVersions:
         if self.on:
             if self.from_scratch or not expansion.versions_apart:  # none kept from before, or left from before
                 self.memberships.delete()
+            else:  # none of a concept no longer a member
+                self.memberships.exclude(concept_id__in=expansion.concepts.values('id')).delete()
             if not expansion.versions_apart:
-                # what it held was kept by concept version, so an add can't tell which version selected it: rebuilt
-                self.rebuild = not self.from_scratch and expansion.concepts.exists()
+                # what it held was kept by concept version, so an add can't tell which version selected it; and one
+                # that started reading saved results has nothing to record: rebuilt
+                self.rebuild = not self.from_scratch and (not self.reevaluating or expansion.concepts.exists())
                 self.set_versions_apart(True)
             captured, self.captured = self.captured, []
             still = set(expansion.concepts.filter(
@@ -304,20 +308,21 @@ class MemberVersions:
         evaluated in. The concepts no longer members (a queryset), or False when it selected nothing
         """
         from core.concepts.models import Concept
-        if not (reference.system and not reference.resource_version):
-            # what it selected decides; one with a system can still hold concepts at another version
+        if reference.resource_version:
+            # what it selected decides: those concept versions, in every version (but its own, versionsMatch false)
             selection = [(version, concepts) for version, concepts in selection if concepts.exists()]
-        if not selection:
-            return False
-        if reference.resource_version:  # those concept versions, in every version (but its own, versionsMatch false)
+            if not selection:
+                return False
             doomed = reduce(or_, (
                 Q(concept_id__in=concepts.values('id'), **(
                     {'source_version_id': version.id} if self.versions_match == 'false' else {}))
                 for version, concepts in selection))
-        elif not reference.system:  # by concept in each version, as any exclusion
-            doomed = reduce(or_, (
-                Q(source_version_id=version.id) & concepts_q([concepts], 'concept__versioned_object_id')
-                for version, concepts in selection))
+        elif not reference.system:  # in each version, what every value set it names holds there, as it selects
+            if not self.imported(reference) or reference.unapplied_valuesets:
+                return False
+            doomed = self.removed_by_value_sets(reference)
+        elif not selection:  # one with a system can hold concepts at another version than its own
+            return False
         else:
             doomed = self.removed_by(reference, selection)
         memberships = self.memberships
@@ -350,6 +355,29 @@ class MemberVersions:
                 held = list(own.values())
             doomed |= Q(source_version_id=version.id) & concepts_q(held, 'concept__versioned_object_id')
         return doomed
+
+    def removed_by_value_sets(self, reference):
+        """The memberships an exclusion with value sets and no system removes (a Q): in each version they're in, those
+        every value set it names holds there"""
+        from core.concepts.models import Concept
+        from core.sources.models import Source
+        memberships, doomed = self.memberships, Q(pk__in=[])
+        for version in Source.objects.filter(id__in=memberships.values('source_version_id')):
+            held = self.held_by_value_sets(reference, version, Concept.objects.filter(
+                id__in=memberships.filter(source_version_id=version.id).values('concept_id')))
+            doomed |= Q(source_version_id=version.id) & concepts_q([held], 'concept__versioned_object_id')
+        return doomed
+
+    def held_by_value_sets(self, reference, version, candidates):
+        """Of the candidates (concepts in `version`), those every value set a reference with no system names holds
+        there, as it selects them (its code, its filter)"""
+        for value_set in self.imported(reference):
+            candidates = value_set.held_at(version, candidates)
+        if reference.code:
+            candidates = candidates.filter(mnemonic=decode_string(reference.code))
+        if reference.should_apply_filter():
+            candidates = reference._apply_filters(candidates, candidates.model)  # pylint: disable=protected-access
+        return candidates
 
     def exclude_found(self, results, batch):
         """Code references a CodeReferenceBatch evaluated, each taken away as an exclusion: the ids of the concepts no
@@ -585,11 +613,8 @@ class ImportedValueSet:
             else:
                 removed = self.evaluated(exclusion, own)
             concepts = concepts.exclude(versioned_object_id__in=removed.values('versioned_object_id'))
-        for exclusion in self.references[2]:  # of value sets alone: what each of them holds in `version`
-            imported = self.member_versions.imported(exclusion)
-            if imported and not exclusion.unapplied_valuesets:
-                removed = concepts
-                for value_set in imported:
-                    removed = value_set.held_at(version, removed)
-                concepts = concepts.exclude(id__in=removed.values('id'))
+        for exclusion in self.references[2]:  # of value sets alone: what all of them hold in `version`, as it selects
+            if self.member_versions.imported(exclusion) and not exclusion.unapplied_valuesets:
+                removed = self.member_versions.held_by_value_sets(exclusion, version, concepts)
+                concepts = concepts.exclude(versioned_object_id__in=removed.values('versioned_object_id'))
         return concepts
