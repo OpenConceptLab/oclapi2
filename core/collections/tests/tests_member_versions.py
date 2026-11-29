@@ -18,6 +18,7 @@ from core.collections.member_versions import VERSIONS_MATCH, ImportedValueSet, M
     stated_version, newest_first, versions_match
 from core.collections.models import CollectionReference, ConceptMembership, Expansion, ExpansionParameters
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
+from core.collections.tests.tests_version_rules import HoldersEvaluation
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
@@ -388,6 +389,18 @@ class CopiesTest(MemberVersionsTestMixin, OCLTestCase):
         value_set = self.value_set({'version': '1.0.0'}, url='http://example.org/ValueSet/head')
         imported = ImportedValueSet(MemberVersions(self.expansion, ON, []), value_set, value_set.expansion)
         self.assertEqual(list(imported.held_at(self.copy_v1, Concept.objects.filter(id=head.id))), [head])
+
+    def test_an_import_s_reference_its_force_sends_to_the_copy(self):
+        """Its force-system-version names a version only the copy has: the reference is the copy's"""
+        OrganizationSourceFactory(
+            mnemonic=self.copy.mnemonic, organization=self.copy.organization, version='3.0.0', released=True,
+            canonical_url=CODE_SYSTEM)
+        holders = HoldersEvaluation()
+        value_set = self.value_set(
+            {}, url='http://example.org/ValueSet/forced', evaluation=holders,
+            **{'force-system-version': f'{CODE_SYSTEM}|3.0.0'})
+        imported = ImportedValueSet(MemberVersions(self.expansion, holders, []), value_set, value_set.expansion)
+        self.assertEqual([head_id for _, head_id in imported.references[0]], [self.copy.id])
 
     def test_a_version_s_codes_are_read_once_a_build(self):
         self.collection.references.all().delete()

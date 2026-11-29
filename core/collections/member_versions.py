@@ -263,8 +263,8 @@ class MemberVersions:
 
     def forced(self, reference):
         rules = self.version_rules
-        return bool(rules and rules.force and rules.applies_to(reference) and rules.repository_of(
-            reference) in rules.force)
+        return bool(rules and rules.force and rules.applies_to(reference) and rules.force.find(
+            *rules.keys_of(reference)))
 
     # --- recording ---
     def capture(self, versions, concepts_updated):
@@ -522,8 +522,9 @@ class ImportedValueSet:
     def references(self):
         """
         (include references, exclusions) to a code system, each with the source its system resolves to (the id of its
-        HEAD); and its exclusions of value sets alone. Read as its expansion evaluated them: under the build's
-        evaluation, its value set locks and its default-valueset-version; each system written alike resolved once
+        HEAD), or that its own force-system-version sends it to; and its exclusions of value sets alone. Read as its
+        expansion evaluated them: under the build's evaluation, its value set locks and its default-valueset-version;
+        each system written alike resolved once
         """
         from core.collections.models import CollectionReference, Expansion
         resolved, includes, exclusions, value_set_exclusions = {}, [], [], []
@@ -545,9 +546,11 @@ class ImportedValueSet:
                 if not reference.include and reference.valueset:
                     value_set_exclusions.append(reference)
                 continue
-            key = (reference.system, reference.version, reference.resolution_namespace)
+            key = (
+                reference.system, reference.version, reference.resolution_namespace, bool(reference.resource_version))
             if key not in resolved:
-                version = reference.resolve_expression_system_version
+                rule = self.forced(reference)
+                version = rule.version if rule is not None else reference.resolve_expression_system_version
                 resolved[key] = self.member_versions.head_id(version) if version else None
             if resolved[key]:
                 (includes if reference.include else exclusions).append((reference, resolved[key]))
@@ -564,7 +567,7 @@ class ImportedValueSet:
         rules = self.rules
         if not rules or not rules.force or not rules.applies_to(reference):
             return None
-        return rules.force.get(rules.repository_of(reference))
+        return rules.force.find(*rules.keys_of(reference))
 
     def can_be(self, reference, version):
         """Whether one of its references can be evaluated in `version`: as can_be_at, or, when its own
