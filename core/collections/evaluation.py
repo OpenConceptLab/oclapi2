@@ -83,13 +83,36 @@ class ExpansionEvaluation:
     """
     is_request_time = False
     deadline = None  # time.monotonic() by which a request-time evaluation ends
+    # the collection versions being evaluated under it, outermost first, as one's imports are (core.collections.imports)
+    import_chain = ()
 
     def __init__(self, fhir_rules=None, resolution=None):
         self._fhir_rules = fhir_rules
         self.resolution = resolution
+        self.built = {}  # expansion id: the version parameters it was built under at request time under this
+        self.imports = {}  # (collection version id, parameters): an import evaluated at request time under this
+
+    def has_own(self, klass, url):  # pylint: disable=unused-argument
+        """
+        Whether it resolves `url`, for a repository of `klass`, to content of its own ahead of OCL's stored content:
+        none here; a subclass's own (a canonical a request carries). A stored expansion that used a repository at that
+        URL, or couldn't resolve it, is evaluated again rather than read when imported (core.collections.imports).
+        """
+        return False
 
     @contextmanager
-    def at_request_time(self, seconds):
+    def importing(self, chain):
+        """While an import is evaluated under it: `chain`, the collection version ids being evaluated, outermost first,
+        the import last, so an import leading back to one of them loops"""
+        outer = self.import_chain
+        self.import_chain = tuple(chain)
+        try:
+            yield
+        finally:
+            self.import_chain = outer
+
+    @contextmanager
+    def at_request_time(self, seconds=None):
         """
         Open for one request: in a transaction rolled back when it closes, so nothing it writes is kept, with side
         effects refused (core.side_effects: tasks, cache and search index writes, and on_commit hooks, which the
@@ -97,10 +120,16 @@ class ExpansionEvaluation:
         the time left (SET LOCAL statement_timeout, which the rollback undoes), loops check it (check_deadline), and
         so does closing. Running out raises EvaluationTooCostly, once rolled back. Expansions evaluated under it are
         built at once, unindexed, with no write-back, health marks or tasks. It doesn't open (EvaluationUnavailable)
-        once a link table's sequence reaches LINK_SEQUENCE_LIMIT.
+        once a link table's sequence reaches LINK_SEQUENCE_LIMIT. With no `seconds` it has no deadline of its own, as
+        when an expansion built outside a request evaluates an import (core.collections.imports): one it opens within
+        still applies.
         """
         outer = current_deadline()  # one this opens within: its own can't end later
-        self.deadline = time.monotonic() + seconds if outer is None else min(time.monotonic() + seconds, outer)
+        built, imports = dict(self.built), dict(self.imports)  # what it builds while open is gone once it closes
+        if seconds is None:
+            self.deadline = outer
+        else:
+            self.deadline = time.monotonic() + seconds if outer is None else min(time.monotonic() + seconds, outer)
         try:
             with transaction.atomic(), refusing_side_effects(lambda: self.deadline), \
                     connection.execute_wrapper(self.within_deadline), refusing_on_commit():
@@ -124,11 +153,14 @@ class ExpansionEvaluation:
             raise EvaluationTooCostly() from ex
         finally:
             self.deadline = None
+            self.built, self.imports = built, imports
 
     def within_deadline(self, execute, sql, params, many, context):
-        """An execute wrapper: the statement may take only the time left. Not a savepoint's rollback or release, nor
-        a statement in a failed transaction, which takes nothing else until rolled back: they run as they are"""
-        if (isinstance(sql, str) and sql.startswith(('ROLLBACK TO SAVEPOINT', 'RELEASE SAVEPOINT'))) or \
+        """An execute wrapper: the statement may take only the time left. With no deadline, nor a savepoint's
+        rollback or release, nor a statement in a failed transaction, which takes nothing else until rolled back: they
+        run as they are"""
+        if self.deadline is None or (
+                isinstance(sql, str) and sql.startswith(('ROLLBACK TO SAVEPOINT', 'RELEASE SAVEPOINT'))) or \
                 context['connection'].connection.info.transaction_status == TRANSACTION_STATUS_INERROR:
             return execute(sql, params, many, context)
         left = math.ceil((self.deadline - time.monotonic()) * 1000)

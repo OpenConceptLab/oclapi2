@@ -10,7 +10,7 @@ from django.utils import timezone
 from django.utils.functional import cached_property
 
 from core.collections.constants import REFERENCE_VALUESET_NOT_EXPANDED, UNRESOLVED_FILTER_TYPE, \
-    VERSION_CHECK_FAILED_TYPE
+    VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP
 from core.common.constants import HEAD
 from core.common.utils import drop_version
 
@@ -515,7 +515,7 @@ class ExpansionHealth:
         add(UNRESOLVED_REFERENCES, len([
             entry for entry in unresolved if entry.get('type') not in (
                 SYSTEM_VERSION_PARAMETER_TYPE, UNRESOLVED_FILTER_TYPE, VERSION_CHECK_FAILED_TYPE) and
-            not self.is_counted_as_without_expansion(entry)]))
+            entry.get('reason') != REFERENCE_VALUESET_LOOP and not self.is_counted_as_without_expansion(entry)]))
         # OCL couldn't evaluate these, so they are counted apart from references that resolved to nothing
         add('filter_not_applied', len([entry for entry in unresolved if entry.get('type') == UNRESOLVED_FILTER_TYPE]))
         add(VALUE_SET_WITHOUT_EXPANSION, **self.get_value_set_without_expansion())
@@ -524,6 +524,8 @@ class ExpansionHealth:
         # a version check-system-version doesn't name: only under the version rules FHIR's evaluations follow
         add('version_check_failed', len(
             [entry for entry in unresolved if entry.get('type') == VERSION_CHECK_FAILED_TYPE]))
+        # a value set that leads back to one it's evaluated within: only under the rules FHIR's evaluations follow
+        add('value_set_loop', len([entry for entry in unresolved if entry.get('reason') == REFERENCE_VALUESET_LOOP]))
         for member_class, code in MEMBER_REASONS:
             count = sum(member_counts[resource_type][member_class] for resource_type in RESOURCE_TYPES)
             if member_class in (MISMATCH, AMBIGUOUS):
