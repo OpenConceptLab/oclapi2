@@ -27,6 +27,7 @@ from core.collections.constants import (
     REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_NOT_SAVED_VALUESET_NOT_FOUND_FMT,
     REFERENCE_NOT_SAVED_VALUESET_NOT_EXPANDED_FMT, REFERENCE_FILTER_NOT_APPLIED, UNRESOLVED_FILTER_TYPE,
     EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS)
+from core.collections.evaluation import ExpansionEvaluation
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
 from core.collections.parsers import CollectionReferenceParser
 from core.collections.translators import CollectionReferenceTranslator
@@ -798,6 +799,7 @@ class CollectionReference(models.Model):
     _concepts = None
     _mappings = None
     _valueset_locks = None
+    _evaluation = None
     # set when an expansion evaluates it as an include: why it added nothing, if so
     unresolved_reason = None
     original_expression = None
@@ -1367,10 +1369,24 @@ class CollectionReference(models.Model):
     def resolve_expression_system_version(self):
         if self.system:
             from core.sources.models import Source
-            version, _ = Source.resolve_reference_expression(self.system, self.resolution_namespace, self.version)
+            url, version = ExpansionEvaluation.split_version(self.system, self.version)
+            version, _ = self.evaluation.resolve(Source, url, self.resolution_namespace, version)
             if version.id:
                 return version
         return None
+
+    @property
+    def evaluation(self):
+        """The ExpansionEvaluation it's evaluated under: the one an expansion set, else the default"""
+        if self._evaluation is None:
+            self._evaluation = ExpansionEvaluation()
+        return self._evaluation
+
+    def set_evaluation(self, evaluation):
+        """The evaluation an expansion evaluates it under (None: the default again). What it resolved before is
+        forgotten, so it resolves under this one"""
+        self._evaluation = evaluation
+        self.clear_resolution_cache()
 
     @property
     def is_resource_versioned(self):
@@ -1546,7 +1562,8 @@ class CollectionReference(models.Model):
     def resolve_valueset_version(self, valueset):
         """A value set named without a version resolves to its locked version, if any: the locks of the expansion
         being built when set_valueset_locks gave them, else those of the collection's default expansion"""
-        version, _ = Collection.resolve_reference_expression(valueset, self.resolution_namespace)
+        url, named_version = ExpansionEvaluation.split_version(valueset)
+        version, _ = self.evaluation.resolve(Collection, url, self.resolution_namespace, named_version)
         if version.id and self.collection_id and not self.is_explicit_valueset(valueset):
             locked_versions = self.collection.locked_collection_versions if self._valueset_locks is None else \
                 self._valueset_locks
@@ -2162,13 +2179,16 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         return owner_url if Toggle.get(URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE) else None
 
     @staticmethod
-    def resolve_system_version_entries(value, namespace=None):
-        """Each system-version entry with the repo version it resolves to (one without an id when unresolved)."""
+    def resolve_system_version_entries(value, namespace=None, evaluation=None):
+        """Each system-version entry with the repo version it resolves to (one without an id when unresolved), under
+        the evaluation, if given"""
         from core.sources.models import Source
-        return [
-            (entry, Source.resolve_reference_expression(entry, namespace)[0])
-            for entry in compact([entry.strip() for entry in (value or '').split(',')])
-        ]
+        evaluation = evaluation or ExpansionEvaluation()
+        entries = []
+        for entry in compact([entry.strip() for entry in (value or '').split(',')]):
+            url, version = ExpansionEvaluation.split_version(entry)
+            entries.append((entry, evaluation.resolve(Source, url, namespace, version)[0]))
+        return entries
 
     @classmethod
     def get_system_version_entry_repos(cls, value, namespace=None):
@@ -2201,7 +2221,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         }
 
     def add_references(  # pylint: disable=too-many-locals,too-many-statements,too-many-branches,too-many-arguments
-            self, references, index=True, is_adding_all=False, attempt_reevaluate=True, force_reevaluate=False):
+            self, references, index=True, is_adding_all=False, attempt_reevaluate=True, force_reevaluate=False,
+            evaluation=None):
+        """`evaluation`, an ExpansionEvaluation, is what its references and parameters resolve under while it
+        evaluates them. Without one, each resolves under its own default, as before"""
         include_refs, exclude_refs = self.to_ref_list_separated(references)
         explicit_valueset_versions = []
         explicit_system_versions = []
@@ -2249,6 +2272,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         should_write_back = use_any_lock and self.is_default
         valueset_locks = None
         valueset_locked_refs = []
+        evaluated_refs = []
         if use_any_lock:
             # this expansion's own value set locks, not the default expansion's
             valueset_locks = list(self.evaluated_collection_versions.filter(is_active=True).order_by('-id')) \
@@ -2271,7 +2295,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         if should_reevaluate and system_versions:
             namespace = self.get_system_version_namespace(self.collection_version.parent_url)
             evaluated_entry_keys.add((self.SYSTEM_VERSION_UNRESOLVED_TYPE,))
-            for _system, version in self.resolve_system_version_entries(system_versions, namespace):
+            for _system, version in self.resolve_system_version_entries(system_versions, namespace, evaluation):
                 # unresolved is None here too, as a reference resolving the same URL itself would get
                 _system_version_cache[f"{namespace or 'NONE'}-{_system}-NONE"] = version if version.id else None
                 if version.id:
@@ -2302,6 +2326,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             nonlocal evaluated_valueset_versions
             nonlocal unresolved_repo_versions
             evaluated_entry_keys.update(self.get_unresolved_entry_keys_of(ref, should_reevaluate))
+            if evaluation is not None:
+                ref.set_evaluation(evaluation)
+                evaluated_refs.append(ref)
             if valueset_locks is not None:
                 ref.set_valueset_locks(valueset_locks)
                 valueset_locked_refs.append(ref)
@@ -2438,6 +2465,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             for reference in valueset_locked_refs:
                 # so the caller's references resolve as they did before
                 reference.set_valueset_locks(None)
+            for reference in evaluated_refs:
+                reference.set_evaluation(None)
         CollectionReference.objects.filter(id__in=resolved_ref_ids).update(last_resolved_at=timezone.now())
         CollectionReference.objects.filter(id__in=unresolved_ref_ids).update(last_resolved_at=None)
         self.explicit_collection_versions.add(*compact(explicit_valueset_versions))
@@ -2581,7 +2610,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if len(batch) < cls.REPLACE_HEAD_ROWS_BATCH_SIZE:
                 break
 
-    def seed_children(self, index=True, force_reevaluate=False):
+    def seed_children(self, index=True, force_reevaluate=False, evaluation=None):
         version = self.collection_version
         if force_reevaluate:
             # whatever the toggle, so a row stored current before isn't left so; the build computes it once it ends
@@ -2600,7 +2629,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             references=references,
             index=index and not swap_head,
             is_adding_all=True,
-            force_reevaluate=force_reevaluate
+            force_reevaluate=force_reevaluate,
+            evaluation=evaluation
         )
         if swap_head:
             # the version's references follow its default expansion
