@@ -3196,6 +3196,10 @@ class ConceptTest(OCLTestCase):
             sorted(child.cascade(repo_version=collection, reverse=True)['concepts'].values_list('id', flat=True)),
             sorted([child.id, parent.id]))
 
+        Concept.objects.filter(id=child.id).update(is_active=False)  # a deleted root's links don't count either
+        child.refresh_from_db()
+        self.assertEqual(list(child.cascade(repo_version=collection, reverse=True)['concepts']), [child])
+
     def test_cascade_in_a_collection_leaves_out_a_deleted_member(self):
         source = OrganizationSourceFactory()
         parent, child = ConceptFactory(parent=source), ConceptFactory(parent=source)

@@ -1587,7 +1587,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
             linking_rows = own_rows.values('id')
             if as_at_head:  # each row's links as get_hierarchy_ids reads them, this concept's own row's too
                 parts = []
-                for rows in (own_rows, Concept.objects.filter(id=self.id)):
+                for rows in (own_rows, Concept.objects.filter(id=self.id, is_active=True)):
                     parts += [rows.values('id'), rows.filter(is_latest_version=True).values('versioned_object_id'),
                               rows.filter(id=F('versioned_object_id')).annotate(latest_id=Subquery(
                                   self.newest_latest_version_id('versioned_object_id'))).values('latest_id')]
