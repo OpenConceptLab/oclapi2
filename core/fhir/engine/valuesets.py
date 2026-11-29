@@ -5,9 +5,10 @@ A value set's compose, resolved for one request: what $validate-code asks one co
   core.fhir.engine.context), then its enumerated concepts (with the value set's own display, designations and
   extensions for each) or its filters, all of which apply; and the value sets it imports, carried, built in, stored, or
   contained (#id, inside the value set that contains them). A code system and imports in one include intersect, as
-  FHIR defines; includes add up, two versions of a code system kept apart; excludes take away a code whatever
-  version included it. The value set's versionsMatch expansion parameter changes both, as the IG's overload cases
-  have it: true merges each code's versions into the newest, false keeps an exclude to its own version. An include
+  FHIR defines; includes add up, two versions of a code system kept apart; excludes take away (a whole version's
+  codes whatever version included them, codes or filters in a stated version from that version only). The value
+  set's versionsMatch expansion parameter changes both, as the IG's overload cases have it: true merges each code's
+  versions into the newest, false keeps every exclude to its own version. An include
   of a wildcard version holds a coding at the coding's own version when the wildcard names it.
 - compose.inactive false leaves inactive codes out. The request's own inputs (activeOnly, the text filter, paging,
   nesting) are the operations'.
@@ -112,7 +113,8 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
         for path, element in [(self.path, self.data), *(
                 (f'{self.path}.filter[{index}]', item) for index, item in enumerate(self.filters))]:
             for extension in element.get('modifierExtension') or []:
-                raise refused('VALUESET_MODIFIER_EXTENSION_UNKNOWN', path, url=extension.get('url'))
+                raise messages.issue('error', 'business-rule', 'vs-invalid', 'VALUESET_MODIFIER_EXTENSION_UNKNOWN',
+                                     expression=path, url=extension.get('url'))
         for index, item in enumerate(self.filters):
             if not item.get('value'):
                 raise refused('UNABLE_TO_HANDLE_SYSTEM_FILTER_WITH_NO_VALUE', f'{self.path}.filter[{index}]',
@@ -183,10 +185,13 @@ class ConceptSource:  # pylint: disable=too-many-instance-attributes
 
     def removes(self, member):
         """
-        Whether this exclude takes a member away: a code it holds, whatever version included it, unless the value set
-        says versionsMatch false (the IG's overload cases), when only from its own version.
+        Whether this exclude takes a member away, as the IG's overload cases have it: an exclude of a whole version
+        removes the codes it holds whatever version included them; one that names codes or filters in a version it
+        states removes them from that version only, and with versionsMatch false every exclude keeps to its version.
         """
-        if self.system and self.compose.versions_match == 'false' and member.version != self.version:
+        scoped = self.compose.versions_match == 'false' or (
+            self.version_stated and self.kind in ('concept', 'filter') and self.compose.versions_match != 'true')
+        if self.system and scoped and member.version != self.version:
             return False
         return bool(self.holds(member.system, member.code, member.version)[0])
 

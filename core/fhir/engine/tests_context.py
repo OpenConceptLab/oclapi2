@@ -151,6 +151,17 @@ class CodeSystemTest(unittest.TestCase):
         ctx.code_system(VERSION)
         self.assertEqual(ctx.rules_used, [('system-version', f'{VERSION}|1.0.0')])
 
+    def test_a_check_is_used_only_when_it_picks(self):
+        """vs-expand-v-n-check-request echoes check-system-version; vs-expand-v1-check, where it only agrees with
+        the version stated, doesn't."""
+        rule = ('check-system-version', f'{VERSION}|1.0.x')
+        picked = context(*TWO_VERSIONS, rule)
+        picked.code_system(VERSION)
+        self.assertEqual(picked.rules_used, [rule])
+        agreed = context(*TWO_VERSIONS, rule)
+        agreed.code_system(VERSION, '1.0.0')
+        self.assertEqual(agreed.rules_used, [])
+
     def test_an_unknown_code_system(self):
         found = context(*TWO_VERSIONS).code_system('http://example.org/unknown')
         self.assertEqual((found.reason, found.unknown_system, found.provider, found.known_versions),

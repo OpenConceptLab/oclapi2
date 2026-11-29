@@ -10,7 +10,8 @@ resolving a canonical for it.
   check-system-version's version, when nothing else names one; else the newest (by the code system's
   versionAlgorithm). check-system-version that disagrees with the version chosen is reported on the resolution
   (CodeSystemResolution.check) for the operation to report where it applies, not raised.
-  The rules that changed or checked a version are listed (rules_used), for $expand to echo.
+  The rules that picked a version are listed (rules_used), for $expand to echo; a check that only agreed with a
+  version stated isn't.
 - A code system that can't be used says why (unknown, an unknown version with the versions known, a supplement,
   content not-present or example) and CodeSystemResolution.issue() words it. A stored one the engine has no provider
   for, and a stored value set or concept map, come back as a StoredRepository: the stored path answers for it.
@@ -217,11 +218,9 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
             return given.check[url], 'check'
         return None, 'newest'
 
-    def note_rules(self, url, how, rules):
+    def note_rules(self, url, how):
         given = self.params.version_rules
-        used = {'default': ['default'], 'forced': ['force']}.get(how, [])
-        used += ['check'] if rules and url in given.check else []
-        for kind in used:
+        for kind in {'default': ['default'], 'forced': ['force'], 'check': ['check']}.get(how, []):
             entry = (given.name(kind), given.given(kind, url))
             if entry not in self.rules_used:
                 self.rules_used.append(entry)
@@ -245,7 +244,7 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
         resource = next((item for item in matching if item.version == newest), matching[0])
         result = CodeSystemResolution(url, stated, spec=spec, how=how, version=resource.version, known_versions=known,
                                       resource=resource, check=self.disagreement(url, resource.version, rules))
-        self.note_rules(url, how, rules)
+        self.note_rules(url, how)
         if resource.is_supplement:
             result.reason = 'supplement'
         elif resource.get('content') in NOT_PROCESSED:
@@ -270,7 +269,7 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
                                       provider=self.providers[key], check=self.disagreement(url, version, rules))
         if result.provider is None:
             result.stored = StoredRepository(row, url, version)
-        self.note_rules(url, how, rules)
+        self.note_rules(url, how)
         return result
 
     def disagreement(self, url, version, rules):

@@ -135,13 +135,24 @@ class VersionsTest(unittest.TestCase):
         self.assertEqual([member.version for member in found.members], ['1.0.0', '1.2.0'])
         self.assertEqual(compose.used_code_systems, [f'{VERSION}|1.0.0', f'{VERSION}|1.2.0'])
 
-    def test_an_exclude_removes_a_code_whatever_version_included_it(self):
+    def test_an_exclude_of_a_whole_version_removes_its_codes_whatever_version_included_them(self):
         """overload-exclude: include 2.0.0, exclude 1.0.0 removes the codes 1.0.0 has from the 2.0.0 include."""
+        newer = ig_fixtures.version_code_system('1.2.0')
+        newer['concept'].append({'code': 'code3', 'display': 'Display 3 (1.2)'})
         compose = compose_of(value_set('ex', {'include': [{'system': VERSION, 'version': '1.2.0'}],
-                                              'exclude': [{'system': VERSION, 'version': '1.0.0',
-                                                           'concept': [{'code': 'code1'}]}]}))
-        self.assertEqual(walked(compose), ['code2'])
-        self.assertEqual((held(compose, 'code1', VERSION), held(compose, 'code2', VERSION)), (False, True))
+                                              'exclude': [{'system': VERSION, 'version': '1.0.0'}]}),
+                             items=[('tx-resource', ig_fixtures.version_code_system('1.0.0')), ('tx-resource', newer)],
+                             base=False)
+        self.assertEqual(walked(compose), ['code3'])
+        self.assertEqual((held(compose, 'code1', VERSION), held(compose, 'code3', VERSION)), (False, True))
+
+    def test_an_exclude_of_codes_in_a_version_keeps_to_it(self):
+        """expand-exclude-enum: an exclude of 1.0.0 naming code2 removes code2 from 1.0.0 only."""
+        compose = compose_of(value_set('ex-enum', {
+            'include': [{'system': VERSION, 'version': '1.0.0'}, {'system': VERSION, 'version': '1.2.0'}],
+            'exclude': [{'system': VERSION, 'version': '1.0.0', 'concept': [{'code': 'code2'}]}]}))
+        self.assertEqual([(member.version, member.code) for member in compose.walk()],
+                         [('1.0.0', 'code1'), ('1.2.0', 'code1'), ('1.2.0', 'code2')])
 
     def test_versions_match_false_keeps_an_exclude_to_its_version(self):
         """overload-exclude-versioned."""
@@ -326,9 +337,10 @@ class ErrorsTest(unittest.TestCase):
 
     def test_a_modifier_extension_not_understood(self):
         url = 'http://hl7.org/fhir/test/StructureDefinition/unknown-filter-modifier'
-        self.assert_refused(value_set('modifier', {'include': [{'system': SIMPLE, 'filter': [
+        issue = self.assert_refused(value_set('modifier', {'include': [{'system': SIMPLE, 'filter': [
             {'modifierExtension': [{'url': url, 'valueBoolean': True}], 'property': 'concept', 'op': 'is-a',
              'value': 'code2'}]}]}), 'VALUESET_MODIFIER_EXTENSION_UNKNOWN', 'ValueSet.compose.include[0].filter[0]')
+        self.assertEqual(issue.code, 'business-rule')
 
     def test_a_filter_not_understood(self):
         self.assert_refused(value_set('unknown-filter', {'include': [{'system': SIMPLE, 'filter': [
