@@ -392,7 +392,8 @@ class ExpandCases(OpsCorpusMixin):
         hidden = source(self.ciel_org, 'CIEL', 'v3', released=True, canonical_url=CIEL, public_access=ACCESS_TYPE_NONE)
         row = ConceptFactory(parent=self.ciel, mnemonic='117053', version='r3', versioned_object=self.infectious,
                              names=[name('Release-only display', preferred=True)])
-        row.sources.set([hidden])
+        deleted = source(self.ciel_org, 'CIEL', 'v4', released=True, canonical_url=CIEL, is_active=False)
+        row.sources.set([hidden, deleted])  # a deleted public release holding it too shows nothing
         expansion = self.fevers_v1.expansion
         expansion.concepts.add(row)
         callers = [('anonymous', None), ('outsider', self.outsider), ('moh-member', self.moh_member),
@@ -409,13 +410,16 @@ class ExpandCases(OpsCorpusMixin):
         self.assert_same_when_missing(answers, self.sent(requests))
 
     def test_a_row_no_version_holds_stays_with_its_code_system(self):
-        """An older row of a concept that no version holds any more (OCL keeps it for the value sets that took it) is
-        a member wherever its code system is shown, as before"""
+        """An older row of a concept that no version holds any more, or only a deleted one (OCL keeps it for the value
+        sets that took it), is a member wherever its code system is shown, as before"""
         row = ConceptFactory(parent=self.ciel, mnemonic='117053', version='older', versioned_object=self.infectious,
                              names=[name('Older display', preferred=True)])
-        row.sources.clear()
         self.fevers_v1.expansion.concepts.add(row)
-        self.assertIn('Older display', str(self.expansion(self.expand(url=FEVERS))['contains']))
+        deleted = source(self.ciel_org, 'CIEL', 'v4', released=True, canonical_url=CIEL, is_active=False)
+        for holders in ([], [deleted]):
+            with self.subTest(holders=holders):
+                row.sources.set(holders)
+                self.assertIn('Older display', str(self.expansion(self.expand(url=FEVERS))['contains']))
 
     def test_a_value_set_the_caller_is_not_shown_answers_as_a_missing_one(self):
         url = 'https://example.org/hidden'

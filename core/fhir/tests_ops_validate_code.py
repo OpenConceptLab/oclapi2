@@ -6,6 +6,8 @@ code, wrong display, inactive, not in the value set); value set membership from 
 expansion; a value set that doesn't resolve is a 422 OperationOutcome; whatever the caller isn't shown answers as
 missing; a fixed number of queries. OpenConceptLab/ocl_online#451.
 """
+import re
+
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 
@@ -427,9 +429,15 @@ class ValidateCodeCases(OpsCorpusMixin):
         row = ConceptFactory(parent=self.ciel, mnemonic='117054', version='r3', versioned_object=public,
                              names=[name('Release-only display', preferred=True)])
         row.sources.set([hidden])
-        missing = self.validate_in(url=FEVERS, system=CIEL, code='117054').content
+
+        def answered():  # the answer, and the statements run, ids aside
+            with CaptureQueriesContext(connection) as context:
+                content = self.validate_in(url=FEVERS, system=CIEL, code='117054').content
+            return content, [re.sub(r'\b\d+\b', 'N', query['sql']) for query in context.captured_queries]
+
+        missing = answered()
         self.fevers_v1.expansion.concepts.add(row)
-        self.assertEqual(self.validate_in(url=FEVERS, system=CIEL, code='117054').content, missing)
+        self.assertEqual(answered(), missing)
         self.assertTrue(self.answer(self.validate_in(
             base='/orgs/Acme', user=self.admin, url=FEVERS, system=CIEL, code='117054'))['result'])
 
