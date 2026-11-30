@@ -260,12 +260,15 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(self.unresolved(), [])
 
     def test_a_version_the_check_does_not_name_is_a_failed_check(self):
-        """The IG's vs-expand-v2-check: an include of 1.2.0 with a check for 1.0.x"""
+        """The IG's vs-expand-v2-check: an include of 1.2.0 with a check for 1.0.x. The entry names the version used
+        by its id too, as another repository may hold a version with the same URL and label; its readers are given
+        the entry without it"""
         reference = self.reference(system=CODE_SYSTEM, version='1.2.0')
         self.assertEqual(self.expand(ON, **self.CHECK), {'code1', 'code2', 'code3'})
-        self.assertEqual(self.unresolved(), [{
-            'url': reference.expression, 'namespace': None, 'system': CODE_SYSTEM, 'version': '1.2.0',
-            'check': '1.0.x', 'type': VERSION_CHECK_FAILED_TYPE}])
+        entry = {'url': reference.expression, 'namespace': None, 'system': CODE_SYSTEM, 'version': '1.2.0',
+                 'check': '1.0.x', 'type': VERSION_CHECK_FAILED_TYPE}
+        self.assertEqual(self.unresolved(), [{**entry, 'version_id': self.v120.id}])
+        self.assertEqual(self.expansion.get_unresolved_repo_versions_for(None), [entry])
 
         self.collection.references.update(version='1.0.0')
         self.expand(ON)
