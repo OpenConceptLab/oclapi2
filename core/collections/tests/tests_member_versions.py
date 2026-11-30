@@ -481,55 +481,61 @@ class MoreValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
         self.assertIn(('code4', 'HEAD'), self.members(ON))
 
     def unrecorded_rows(self):
-        """A row of code4 only release 3.0.0 holds (not HEAD), and an older row of code3 only a draft holds"""
+        """Rows no version HEAD's source recorded holds: of code4 only release 3.0.0 holds, of code3 only a draft
+        holds, of code2 none holds"""
         release_only = ConceptFactory(parent=self.source, mnemonic='code4', version='r3',
                                       versioned_object=self.heads['code4'])
         release_only.sources.set([self.release('3.0.0')])
-        orphan = ConceptFactory(parent=self.source, mnemonic='code3', version='old',
-                                versioned_object=self.heads['code3'])
-        orphan.sources.set([OrganizationSourceFactory(
+        draft_only = ConceptFactory(parent=self.source, mnemonic='code3', version='old',
+                                    versioned_object=self.heads['code3'])
+        draft_only.sources.set([OrganizationSourceFactory(
             mnemonic=self.source.mnemonic, organization=self.source.organization, version='4.0.0-draft',
             released=False, canonical_url=CODE_SYSTEM)])
-        return release_only, orphan
+        orphan = ConceptFactory(parent=self.source, mnemonic='code2', version='older',
+                                versioned_object=self.heads['code2'])
+        orphan.sources.clear()
+        return release_only, draft_only, orphan
 
     def test_an_import_built_without_the_rules_holding_a_row_only_a_release_holds(self):
         """Its member that no version it recorded contains and that only a release holds is that release's member, not
-        HEAD's; one no live release holds (only a draft) is HEAD's"""
+        HEAD's; one only a draft holds is the draft's; one none holds is HEAD's"""
         collection = self.value_set({'version': '1.0.0'}, evaluation=OFF)
-        release_only, orphan = self.unrecorded_rows()
-        collection.expansion.concepts.add(release_only, orphan)
+        release_only, draft_only, orphan = self.unrecorded_rows()
+        collection.expansion.concepts.add(release_only, draft_only, orphan)
         self.reference(system=None, valueset=[VALUE_SET])
         members = self.members(ON)
         self.assertIn(('code4', '3.0.0'), members)
         self.assertNotIn(('code4', 'HEAD'), members)
-        self.assertIn(('code3', 'HEAD'), members)
+        self.assertIn(('code3', '4.0.0-draft'), members)
+        self.assertIn(('code2', 'HEAD'), members)
 
     def test_at_request_time_an_import_s_member_in_a_release_the_caller_cannot_view_is_left_out(self):
         """Read by an evaluation answering a caller who can't view the release that alone holds a member's row, the
         member is left out with that release, as a reference to it finds nothing there; a build outside a request
         keeps it"""
         collection = self.value_set({'version': '1.0.0'}, evaluation=OFF)
-        release_only, _ = self.unrecorded_rows()
-        Source.objects.filter(id=release_only.sources.get().id).update(public_access=ACCESS_TYPE_NONE)
-        collection.expansion.concepts.add(release_only)
+        release_only, draft_only, _ = self.unrecorded_rows()
+        for row in (release_only, draft_only):  # a release and a draft the caller can't view
+            Source.objects.filter(id=row.sources.get().id).update(public_access=ACCESS_TYPE_NONE)
+        collection.expansion.concepts.add(release_only, draft_only)
         self.reference(system=None, valueset=[VALUE_SET])
-        self.assertIn(('code4', '3.0.0'), self.members(ON))
+        self.assertTrue({('code4', '3.0.0'), ('code3', '4.0.0-draft')} <= self.members(ON))
         evaluation = ExpansionEvaluation(fhir_rules=True)
         with evaluation.at_request_time(30):
             expansion = Expansion.build_at_request_time(self.collection, evaluation)
             members = set(ConceptMembership.objects.filter(expansion_id=expansion.id).values_list(
                 'concept__mnemonic', 'source_version__version'))
-        self.assertNotIn(('code4', '3.0.0'), members)
+        self.assertFalse({('code4', '3.0.0'), ('code3', '4.0.0-draft'), ('code4', 'HEAD')} & members)
         self.assertIn(('code1', '1.0.0'), members)
 
     def test_legacy_memberships_place_unrecorded_rows_by_who_holds_them(self):
-        release_only, orphan = self.unrecorded_rows()
+        release_only, draft_only, orphan = self.unrecorded_rows()
         expansion = ExpansionFactory(collection_version=self.collection, mnemonic='legacy')
-        expansion.concepts.add(self.rows['code1'], release_only, orphan)
+        expansion.concepts.add(self.rows['code1'], release_only, draft_only, orphan)
         expansion.explicit_source_versions.add(self.v1)
         self.assertEqual(legacy_memberships(expansion), {
             (self.rows['code1'].id, self.v1.id), (release_only.id, release_only.sources.get().id),
-            (orphan.id, self.source.id)})
+            (draft_only.id, draft_only.sources.get().id), (orphan.id, self.source.id)})
         # a comparison with an expansion that keeps versions apart names the release
         self.reference(version='1.0.0')
         self.build(ON)

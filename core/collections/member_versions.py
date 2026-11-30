@@ -33,8 +33,8 @@ expansion that already keeps versions apart. Until then, an exclusion removes th
   code system a request carries beside a stored one is loaded as such a copy, its concepts new rows. A reference with
   value sets and no system takes the first one's members, each in its version, that the others hold there.
 - A value set whose expansion was built without these rules holds each member in the versions it recorded for its
-  source that contain that concept version; one none of them holds, in its source's HEAD when HEAD holds it or no
-  live release does, else in each live release that holds it (unrecorded_placements). A reference with value sets is
+  source that contain that concept version; one none of them holds, by who holds it (unrecorded_placements): its
+  source's HEAD, else each live release, else each draft or retired release, else HEAD. A reference with value sets is
   always evaluated: what was saved for it held them by concept version.
 - Readers (health, comparison, FHIR's $expand) take a member with no membership left (its source version was
   deleted) as one whose version isn't known.
@@ -154,18 +154,22 @@ def unrecorded_placements(members, recorded_ids):
     """
     For the concept members (a queryset) of an expansion that doesn't keep versions apart that no version it recorded
     holds: (those in their source's HEAD, (concept id, source version id) links for the others). A member is in its
-    source's HEAD when HEAD holds it, or no live release does (released, active, not retired: an older row OCL keeps
-    for what took it, or one only a draft or retired version holds); else in each live release that holds it, as a row
-    only a release holds is that release's, not HEAD's.
+    source's HEAD when HEAD holds it; else in each live release (released, active, not retired) that holds it, as a
+    row only a release holds is that release's, not HEAD's; else in each active version that holds it (a draft or a
+    retired release); else, when none does (an older row OCL keeps for what took it), in its source's HEAD.
     """
     from core.concepts.models import Concept
     links = Concept.sources.through.objects
-    live = links.filter(source__is_active=True, source__released=True, source__retired=False).exclude(
-        source__version=HEAD)
+    active = links.filter(source__is_active=True).exclude(source__version=HEAD)
+    live = Q(source__released=True, source__retired=False)
     unrecorded = members.exclude(sources__id__in=recorded_ids) if recorded_ids else members
     at_head = Exists(links.filter(concept_id=OuterRef('id'), source_id=OuterRef('parent_id'))) | ~Exists(
-        live.filter(concept_id=OuterRef('id')))
-    return unrecorded.filter(at_head), live.filter(concept_id__in=unrecorded.exclude(at_head).values('id'))
+        active.filter(concept_id=OuterRef('id')))
+    elsewhere = unrecorded.exclude(at_head)
+    in_live = Exists(active.filter(live, concept_id=OuterRef('id')))
+    return unrecorded.filter(at_head), active.filter(
+        Q(live, concept_id__in=elsewhere.filter(in_live).values('id')) |
+        Q(concept_id__in=elsewhere.exclude(in_live).values('id')))
 
 
 def legacy_memberships(expansion):
