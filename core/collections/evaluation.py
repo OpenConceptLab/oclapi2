@@ -110,6 +110,7 @@ class ExpansionEvaluation:
     is_request_time = False
     deadline = None  # time.monotonic() by which a request-time evaluation ends
     codes = None
+    _folded = None  # its codes in lower case, while narrowed
     answers_caller = False  # while open at request time for its caller (at_request_time's for_caller)
     # the collection versions being evaluated under it, outermost first, as one's imports are (core.collections.imports)
     import_chain = ()
@@ -259,12 +260,18 @@ class ExpansionEvaluation:
         to compare codes (a reference to one code, to value sets alone, what a cascade reaches, an exclusion), it keeps
         any case, so it may keep a member whose code differs only in case: the caller matches the case it means.
         """
-        outer = self.codes
+        outer = self.codes, self._folded
         self.codes = None if codes is None else set(codes)
+        self._folded = None if codes is None else {code.lower() for code in self.codes}
         try:
             yield self
         finally:
-            self.codes = outer
+            self.codes, self._folded = outer
+
+    def keeps_code(self, code):
+        """Whether a reference to one code (decoded) is kept as it's narrowed (narrowed_to): it isn't narrowed, or the
+        code is one of its codes, in any case"""
+        return self.codes is None or code.lower() in self._folded
 
     def check_own(self, expansion):
         """At request time it evaluates only expansions built under it: a stored one's rows would be locked, and its
@@ -398,10 +405,9 @@ class CodeReferenceBatch:
         return self.viewable[key]
 
     def narrowed_out(self, code):
-        """Whether its evaluation is narrowed to codes (ExpansionEvaluation.narrowed_to) a code (decoded) isn't one of,
-        in any case: a reference to it then selects nothing, as one whose selection is narrowed to them would"""
-        codes = self.evaluation.codes if self.evaluation is not None else None
-        return codes is not None and code.lower() not in {narrowed.lower() for narrowed in codes}
+        """Whether its evaluation is narrowed away from a code (decoded; ExpansionEvaluation.keeps_code): a reference to
+        it then selects nothing, as one whose selection is narrowed would"""
+        return self.evaluation is not None and not self.evaluation.keeps_code(code)
 
     def evaluate(self):
         """[(reference, its source versions, the ids of the concepts it finds)], in the order added"""
@@ -422,7 +428,7 @@ class CodeReferenceBatch:
                 self.search_folded(version, {
                     code for code in self.searched[version.id] - folded if (version.id, code) not in self.found})
         return [
-            (reference, versions, set() if self.narrowed_out(decode_string(reference.code)) else {
+            (reference, versions, {
                 self.found[key] for key in ((version.id, decode_string(reference.code)) for version in versions)
                 if key in self.found and self.viewable[(key[0], reference.evaluation.viewer_id(reference))]})
             for reference, versions in self.references]

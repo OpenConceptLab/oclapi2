@@ -1401,11 +1401,9 @@ class CollectionReference(models.Model):
 
     @property
     def is_narrowed_away(self):
-        """Whether its evaluation is narrowed to codes (ExpansionEvaluation.narrowed_to) that its own code isn't one of,
-        in any case: it then selects nothing, and isn't unresolved for that"""
-        codes = self.evaluation.codes
-        return codes is not None and bool(self.code) and not self.is_mapping and \
-            decode_string(self.code).lower() not in {code.lower() for code in codes}
+        """Whether its evaluation is narrowed away from its own code (ExpansionEvaluation.keeps_code): it then selects
+        nothing, and isn't unresolved for that"""
+        return bool(self.code) and not self.is_mapping and not self.evaluation.keeps_code(decode_string(self.code))
 
     def filter_by_code(self, concept_queryset, system_version):
         """Its concepts with its code: exactly, else, as ignores_code_case says, ignoring case"""
