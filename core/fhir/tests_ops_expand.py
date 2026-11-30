@@ -385,6 +385,43 @@ class ExpandCases(OpsCorpusMixin):
         expansion.evaluated_source_versions.remove(self.hiv_v1)
         self.assert_same_when_missing(hidden, self.sent(requests))
 
+    def test_a_row_only_a_release_the_caller_is_not_shown_holds_leaves_no_trace(self):
+        """A public code system's release the caller isn't shown holds a row of one of its concepts that no other
+        version holds, with content of its own: an expansion with it answers byte for byte, and with the same
+        statements, as one without it, wherever the base doesn't show that release; an owner base shows it to those who
+        may view it"""
+        hidden = source(self.ciel_org, 'CIEL', 'v3', released=True, canonical_url=CIEL, public_access=ACCESS_TYPE_NONE)
+        row = ConceptFactory(parent=self.ciel, mnemonic='117053', version='r3', versioned_object=self.infectious,
+                             names=[name('Release-only display', preferred=True)])
+        deleted = source(self.ciel_org, 'CIEL', 'v4', released=True, canonical_url=CIEL, is_active=False)
+        row.sources.set([hidden, deleted])  # a deleted public release holding it too shows nothing
+        expansion = self.fevers_v1.expansion
+        expansion.concepts.add(row)
+        callers = [('anonymous', None), ('outsider', self.outsider), ('moh-member', self.moh_member),
+                   ('staff', self.admin)]
+        inputs = ({}, {'count': '1', 'offset': '1'}, {'filter': 'release-only'}, {'count': '0'},
+                  {'includeDesignations': 'true'})
+        requests = [('GET', '/fhir/ValueSet/$expand', {'url': FEVERS, **params}, callers) for params in inputs] + [
+            ('GET', '/orgs/Acme/ValueSet/$expand', {'url': FEVERS, **params}, callers[:2]) for params in inputs]
+        shown = self.expansion(self.expand('/orgs/Acme', self.admin, url=FEVERS))
+        self.assertIn('Release-only display', str(shown['contains']))
+        answers = self.sent(requests)
+        self.assertNotIn(b'Release-only', b''.join(answer[1] for answer in answers.values()))
+        expansion.concepts.remove(row)
+        self.assert_same_when_missing(answers, self.sent(requests))
+
+    def test_a_row_no_version_holds_stays_with_its_code_system(self):
+        """An older row of a concept that no version holds any more, or only a deleted one (OCL keeps it for the value
+        sets that took it), is a member wherever its code system is shown, as before"""
+        row = ConceptFactory(parent=self.ciel, mnemonic='117053', version='older', versioned_object=self.infectious,
+                             names=[name('Older display', preferred=True)])
+        self.fevers_v1.expansion.concepts.add(row)
+        deleted = source(self.ciel_org, 'CIEL', 'v4', released=True, canonical_url=CIEL, is_active=False)
+        for holders in ([], [deleted]):
+            with self.subTest(holders=holders):
+                row.sources.set(holders)
+                self.assertIn('Older display', str(self.expansion(self.expand(url=FEVERS))['contains']))
+
     def test_a_value_set_the_caller_is_not_shown_answers_as_a_missing_one(self):
         url = 'https://example.org/hidden'
         private = collection(self.moh, 'hidden', 'v1', released=True, canonical_url=url, public_access=ACCESS_TYPE_NONE)
