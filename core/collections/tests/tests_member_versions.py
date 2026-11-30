@@ -509,6 +509,26 @@ class MoreValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
         self.assertIn(('code3', '4.0.0-draft'), members)
         self.assertIn(('code2', 'HEAD'), members)
 
+    def test_an_unrecorded_member_a_live_release_and_a_newer_draft_hold_is_the_live_release_s(self):
+        """A row of code1 that HEAD has since moved on from, held by a live release and a newer public draft that its
+        expansion recorded neither of, is the live release's member only, so versionsMatch keeps it there"""
+        shared = ConceptFactory(parent=self.source, mnemonic='code1', version='r5',
+                                versioned_object=self.heads['code1'])
+        live = self.release('5.0.0')
+        draft = OrganizationSourceFactory(
+            mnemonic=self.source.mnemonic, organization=self.source.organization, version='6.0.0-draft',
+            released=False, canonical_url=CODE_SYSTEM)
+        shared.sources.set([live, draft])
+        legacy = ExpansionFactory(collection_version=self.collection, mnemonic='legacy')
+        legacy.concepts.add(shared)
+        self.assertEqual(legacy_memberships(legacy), {(shared.id, live.id)})
+        collection = self.value_set({'code': 'code2'}, evaluation=OFF)
+        collection.expansion.concepts.add(shared)
+        self.reference(system=None, valueset=[VALUE_SET])
+        members = self.members(ON, **{VERSIONS_MATCH: 'true'})
+        self.assertIn(('code1', '5.0.0'), members)
+        self.assertNotIn(('code1', '6.0.0-draft'), members)
+
     def test_at_request_time_an_import_s_member_in_a_release_the_caller_cannot_view_is_left_out(self):
         """Read by an evaluation answering a caller who can't view the release that alone holds a member's row, the
         member is left out with that release, as a reference to it finds nothing there; a build outside a request
