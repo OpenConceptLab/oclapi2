@@ -45,18 +45,6 @@ class CarryingEvaluation(ExpansionEvaluation):
         return url in self.urls
 
 
-class ExpandingEvaluation(ExpansionEvaluation):
-    """FHIR's rules, with a default expansion of its own for a value set version, as a request that builds a value set
-    it carries has"""
-
-    def __init__(self, version, expansion):
-        super().__init__(fhir_rules=True)
-        self.version, self.expansion = version, expansion
-
-    def default_expansion(self, version):
-        return self.expansion if version.id == self.version.id else super().default_expansion(version)
-
-
 class ImportsTestMixin(VersionRulesTestMixin):
     def setUp(self):
         super().setUp()
@@ -525,16 +513,6 @@ class ReadAsItIsTest(ImportsTestMixin, OCLTestCase):
                 self.assertEqual(self.expansion.unresolved_repo_versions, [{
                     'url': VALUE_SET, 'namespace': None, 'type': 'reference.valueset',
                     'reason': 'valueset_not_expanded'}])
-
-    def test_one_the_evaluation_has_a_default_expansion_of_its_own_for(self):
-        """What the import reads, though no default expansion is stored"""
-        value_set = self.imported()
-        own = ExpansionFactory(collection_version=value_set, mnemonic='own')
-        own.concepts.add(self.concepts['code2'].get_latest_version())
-        value_set.expansion_uri = None
-        value_set.save()
-        self.import_reference()
-        self.assertEqual(self.build(ExpandingEvaluation(value_set, own)), {'code2'})
 
 
 class VersionsApartTest(ImportsTestMixin, OCLTestCase):

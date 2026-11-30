@@ -100,14 +100,6 @@ class ExpansionEvaluation:
         """
         return False
 
-    def default_expansion(self, version):
-        """
-        The default expansion an import of a value set version reads (core.collections.imports), or None: its stored
-        one here; a subclass's own for a version of content of its own it builds while evaluating an import that
-        reaches it.
-        """
-        return version.expansion if version.expansion_uri else None
-
     @contextmanager
     def importing(self, chain):
         """While an import is evaluated under it: `chain`, the collection version ids being evaluated, outermost first,
