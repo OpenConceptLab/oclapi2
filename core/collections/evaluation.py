@@ -97,9 +97,13 @@ class ExpansionEvaluation:
     can view, not what the reference's creator can. None, or an anonymous user: public content only.
 
     at_request_time() opens it for one request.
+
+    codes: None, or the codes (decoded, as OCL stores them) every reference evaluated under it is narrowed to, while
+    narrowed_to() sets them.
     """
     is_request_time = False
     deadline = None  # time.monotonic() by which a request-time evaluation ends
+    codes = None
     answers_caller = False  # while open at request time for its caller (at_request_time's for_caller)
     # the collection versions being evaluated under it, outermost first, as one's imports are (core.collections.imports)
     import_chain = ()
@@ -236,6 +240,21 @@ class ExpansionEvaluation:
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise EvaluationTooCostly()
 
+    @contextmanager
+    def narrowed_to(self, codes):  # (None: not narrowed)
+        """
+        While open, each reference evaluated under it selects only its concepts with one of these codes, as if what it
+        selects were then narrowed to them (CollectionReference.narrow_to_evaluation_codes; CodeReferenceBatch for a
+        reference to one code), so asking whether a few codes are members never reads or writes the whole of a source.
+        Codes are kept in any case where the source may ignore it: the caller matches the case it means.
+        """
+        outer = self.codes
+        self.codes = None if codes is None else set(codes)
+        try:
+            yield self
+        finally:
+            self.codes = outer
+
     def check_own(self, expansion):
         """At request time it evaluates only expansions built under it: a stored one's rows would be locked, and its
         members cleared, until it rolls back"""
@@ -345,10 +364,12 @@ class CodeReferenceBatch:
 
     def told_codes(self, version, systems):
         """The codes it was told of that may resolve to the version: of references naming its repository by its
-        OCL path or canonical URL, or as `systems` do. Another source's are left out"""
+        OCL path or canonical URL, or as `systems` do. Another source's are left out, and any its evaluation is
+        narrowed away from (narrowed_out)"""
         keys = {self.repository_key(system) for system in systems}
         keys |= {self.repository_key(version.uri), version.canonical_url}
-        return set().union(*(self.codes.get(key, ()) for key in keys if key))
+        return {code for code in set().union(*(self.codes.get(key, ()) for key in keys if key))
+                if not self.narrowed_out(code)}
 
     def add(self, reference, system_versions):
         self.references.append((reference, system_versions))
@@ -365,12 +386,18 @@ class CodeReferenceBatch:
             self.viewable[key] = reference.evaluation.can_view(version, reference)
         return self.viewable[key]
 
+    def narrowed_out(self, code):
+        """Whether its evaluation is narrowed to codes (ExpansionEvaluation.narrowed_to) a code (decoded) isn't one of,
+        in any case: a reference to it then selects nothing, as one whose selection is narrowed to them would"""
+        codes = self.evaluation.codes if self.evaluation is not None else None
+        return codes is not None and code.lower() not in {narrowed.lower() for narrowed in codes}
+
     def evaluate(self):
         """[(reference, its source versions, the ids of the concepts it finds)], in the order added"""
         needed = {}
         for reference, versions in self.references:
             for version in versions:
-                if self.can_view(version, reference):
+                if self.can_view(version, reference) and not self.narrowed_out(decode_string(reference.code)):
                     _, codes, systems = needed.setdefault(version.id, (version, set(), set()))
                     codes.add(decode_string(reference.code))
                     systems.add(reference.system)
@@ -384,7 +411,7 @@ class CodeReferenceBatch:
                 self.search_folded(version, {
                     code for code in self.searched[version.id] - folded if (version.id, code) not in self.found})
         return [
-            (reference, versions, {
+            (reference, versions, set() if self.narrowed_out(decode_string(reference.code)) else {
                 self.found[key] for key in ((version.id, decode_string(reference.code)) for version in versions)
                 if key in self.found and self.viewable[(key[0], reference.evaluation.viewer_id(reference))]})
             for reference, versions in self.references]

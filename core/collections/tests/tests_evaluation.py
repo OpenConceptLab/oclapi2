@@ -1046,3 +1046,71 @@ class LinkSequenceCheckTest(OCLTestCase):
                 self.assertRaisesMessage(EvaluationUnavailable, 'concepts_sources'):
             with ExpansionEvaluation().at_request_time(seconds=30):
                 raise AssertionError('never opened')
+
+
+class NarrowedEvaluationTest(OCLTestCase):
+    """An evaluation narrowed to some codes: each reference selects only its concepts with those codes"""
+
+    def setUp(self):
+        super().setUp()
+        self.source = OrganizationSourceFactory()
+        for code, concept_class in (('c1', 'Drug'), ('c2', 'Drug'), ('c3', 'Test'), ('c4', 'Drug')):
+            ConceptFactory(parent=self.source, mnemonic=code, concept_class=concept_class)
+        self.collection = OrganizationCollectionFactory()
+
+    def reference(self, **kwargs):
+        CollectionReference(
+            collection=self.collection, system=self.source.uri, expression=self.source.uri, **kwargs).save()
+
+    def members(self, codes=None, fhir_rules=True):
+        with ExpansionEvaluation(fhir_rules=fhir_rules).at_request_time(seconds=30) as evaluation:
+            with evaluation.narrowed_to(codes):
+                expansion = Expansion.build_at_request_time(self.collection, evaluation)
+                found = set(expansion.concepts.values_list('mnemonic', flat=True))
+            self.assertIsNone(evaluation.codes)
+        return found
+
+    def test_a_whole_source_and_a_filter_select_only_the_codes_asked_about(self):
+        self.reference()
+        self.assertEqual(self.members(), {'c1', 'c2', 'c3', 'c4'})
+        self.assertEqual(self.members({'c3', 'missing'}), {'c3'})
+        self.collection.references.all().delete()
+        self.reference(filter=[{'property': 'concept_class', 'op': '=', 'value': 'Drug'}])
+        self.assertEqual(self.members(), {'c1', 'c2', 'c4'})
+        self.assertEqual(self.members({'c2', 'c3'}), {'c2'})
+
+    def test_exclusions_and_code_references_apply_as_without_narrowing(self):
+        self.reference()
+        self.reference(code='c2', include=False)
+        self.reference(filter=[{'property': 'concept_class', 'op': '=', 'value': 'Test'}], include=False)
+        self.assertEqual(self.members(), {'c1', 'c4'})
+        self.assertEqual(self.members({'c1', 'c2', 'c3'}), {'c1'})
+        self.collection.references.all().delete()
+        for code in ('c3', 'c4'):
+            self.reference(code=code)
+        self.assertEqual(self.members(), {'c3', 'c4'})
+        self.assertEqual(self.members({'c4'}), {'c4'})  # a reference to another code selects nothing
+        self.assertEqual(self.members({'C4'}), {'c4'})  # kept in any case: the caller matches the case it means
+        self.assertEqual(self.members({'c1'}), set())
+
+    def test_codes_ignore_case_where_the_rules_and_the_source_say_so(self):
+        self.reference()
+        self.assertEqual(self.members({'C1'}), set())
+        Source.objects.filter(id=self.source.id).update(case_sensitive=False)
+        self.assertEqual(self.members({'C1'}), {'c1'})
+        self.assertEqual(self.members({'C1'}, fhir_rules=False), set())
+
+    def test_a_reference_to_value_sets_alone_is_narrowed_ignoring_case(self):
+        """Its concepts may come from several sources, so no source says how to compare codes: the narrowing keeps
+        any case, and what it's narrowed for matches exactly"""
+        concept = Concept.objects.get(parent=self.source, mnemonic='c1', id=F('versioned_object_id'))
+        other = OrganizationCollectionFactory(organization=self.source.organization)
+        release = OrganizationCollectionFactory(
+            mnemonic=other.mnemonic, organization=other.organization, version='v1', released=True)
+        expansion = ExpansionFactory(collection_version=release, mnemonic='e1')
+        release.expansion_uri = expansion.uri
+        release.save()
+        expansion.concepts.add(concept)
+        CollectionReference(collection=self.collection, expression=release.uri, valueset=[release.uri]).save()
+        self.assertEqual(self.members({'C1'}), {'c1'})
+        self.assertEqual(self.members({'c2'}), set())

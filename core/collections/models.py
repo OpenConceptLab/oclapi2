@@ -1039,6 +1039,7 @@ class CollectionReference(models.Model):
         if concept_queryset is None:
             return Concept.objects.none(), mapping_queryset
 
+        concept_queryset = self.narrow_to_evaluation_codes(concept_queryset, system_version)
         if self.code:
             concept_queryset = self.filter_by_code(concept_queryset, system_version)
             if self.resource_version:
@@ -1374,6 +1375,17 @@ class CollectionReference(models.Model):
         """Under FHIR's rules, a concept's code is matched ignoring case in a source that says it isn't case-sensitive
         (when it has no exact match)"""
         return not self.is_mapping and self.evaluation.fhir_rules and database_filters.codes_ignore_case(version)
+
+    def narrow_to_evaluation_codes(self, concept_queryset, system_version):
+        """The concepts with one of the codes its evaluation is narrowed to (ExpansionEvaluation.narrowed_to), ignoring
+        case as ignores_code_case says, or, with no source version to say (a reference to value sets alone, whose
+        concepts may come from several), ignoring it; all of them when it isn't narrowed"""
+        codes = self.evaluation.codes
+        if codes is None:
+            return concept_queryset
+        if system_version is None or self.ignores_code_case(system_version):
+            return concept_queryset.filter(In(Lower('mnemonic'), {code.lower() for code in codes}))
+        return concept_queryset.filter(mnemonic__in=codes)
 
     def filter_by_code(self, concept_queryset, system_version):
         """Its concepts with its code: exactly, else, as ignores_code_case says, ignoring case"""
