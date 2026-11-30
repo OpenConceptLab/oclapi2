@@ -282,6 +282,23 @@ class ValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
         self.reference(version='1.0.0', valueset=[VALUE_SET])
         self.assertEqual(self.members(ON), {('code2', '1.0.0'), ('code3', '1.0.0')})
 
+    def test_an_import_s_code_in_another_case_where_the_source_ignores_case(self):
+        """Its unversioned CODE3 expands at 2.0.0, which hasn't code3, but can be at 1.0.0, which has it: in a source
+        that isn't case-sensitive the code matches there ignoring case, as a code reference matches it"""
+        self.source.__class__.objects.filter(id=self.source.id).update(case_sensitive=False)
+        self.value_set({'code': 'CODE3'})
+        self.reference(version='1.0.0', valueset=[VALUE_SET])
+        self.assertEqual(self.members(ON), {('code3', '1.0.0')})
+
+    def test_an_import_s_code_held_as_given_where_the_source_ignores_case(self):
+        """Where the version holds the code as it's given, that's the concept it is, not one in another case, as a code
+        reference finds it"""
+        self.source.__class__.objects.filter(id=self.source.id).update(case_sensitive=False)
+        ConceptFactory(parent=self.source, mnemonic='CODE3').get_latest_version().sources.add(self.v1)
+        self.value_set({'code': 'CODE3'})
+        self.reference(version='1.0.0', valueset=[VALUE_SET])
+        self.assertEqual(self.members(ON), {('CODE3', '1.0.0')})
+
     def test_value_sets_without_a_system(self):
         self.value_set({'version': '1.0.0'}, {'version': '2.0.0'})
         self.reference(system=None, valueset=[VALUE_SET])

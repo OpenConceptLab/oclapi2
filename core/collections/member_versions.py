@@ -46,6 +46,8 @@ from functools import reduce
 from operator import or_
 
 from django.db.models import Exists, F, OuterRef, Q
+from django.db.models.functions import Lower
+from django.db.models.lookups import In
 from django.utils.functional import cached_property
 
 from core.common.constants import HEAD
@@ -701,11 +703,23 @@ class ImportedValueSet:
                 held.append(self.leaving(self.evaluated(reference, version), version, head_id))
         for reference, viewer_codes in codes.values():
             if reference.evaluation.can_view(version, reference):
-                concepts = version.concepts.filter(mnemonic__in=viewer_codes)
+                concepts = version.concepts.filter(self.with_codes(version, viewer_codes))
                 if version.is_head:
                     concepts = concepts.filter(id=F('versioned_object_id'))
                 held.append(self.leaving(concepts, version, head_id))
         return concepts_q(held)
+
+    @staticmethod
+    def with_codes(version, codes):
+        """A Q for the concepts of `version` with these codes (decoded), as a reference to one code finds it there
+        (CodeReferenceBatch): exactly, or in a source that ignores case, in any case for a code with no exact match"""
+        from core.collections.filters import codes_ignore_case
+        exact = Q(mnemonic__in=codes)
+        if not codes_ignore_case(version):
+            return exact
+        matched = set(version.concepts.filter(exact).values_list('mnemonic', flat=True))
+        folded = {code.lower() for code in codes if code not in matched}
+        return exact | In(Lower('mnemonic'), folded) if folded else exact
 
     def evaluated(self, reference, version):
         """What one of its references selects in `version`, its own value sets read as this module reads them"""
