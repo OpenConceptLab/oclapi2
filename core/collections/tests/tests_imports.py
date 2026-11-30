@@ -300,6 +300,18 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
             expansion = Expansion.build_at_request_time(self.collection, evaluation, system_version)
             self.assertEqual(expansion.concepts.count(), 0)
 
+    def test_a_request_time_build_keeps_a_lock_its_caller_cannot_view(self):
+        """Its lock is a release the caller can't view: that's the release its reference is evaluated in, answered as
+        not found, never the newer one the caller can view. The lock stays recorded, so what replays its references
+        later keeps it too; FHIR leaves out what its caller isn't shown when it answers"""
+        Source.objects.filter(id=self.v100.id).update(public_access=ACCESS_TYPE_NONE)
+        evaluation = on()
+        with evaluation.at_request_time(30):
+            built = Expansion.build_at_request_time(
+                self.value_set_version, evaluation, {}, locks_of=self.value_set_version.expansion)
+            self.assertEqual(set(built.concepts.values_list('mnemonic', flat=True)), set())
+            self.assertIn(self.v100.id, set(built.evaluated_source_versions.values_list('id', flat=True)))
+
     def test_at_request_time_the_import_lasts_as_long_as_the_evaluation(self):
         evaluation = on()
         expansions = Expansion.objects.count()
