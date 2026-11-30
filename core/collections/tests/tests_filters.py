@@ -11,6 +11,7 @@ from core.collections.filters import compile_regex, FilterRegexError, value_text
 from core.collections.models import CollectionReference, Collection
 from core.collections.parsers import CollectionReferenceExpressionStringParser
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
+from core.collections.tests.tests import search_options_toggle
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
 from core.concepts.documents import ConceptDocument
@@ -414,10 +415,23 @@ class DatabaseFilterTest(OCLTestCase):
             self.assertEqual(self.codes(*filters), [], filters)
             self.assertEqual(reference.unapplied_filters, [{'property': filters[0][0], 'op': filters[0][1]}])
 
-    def test_search_modifiers_and_pasted_parameters_are_set_aside(self):
-        self.assertEqual(
-            self.codes(('concept', '=', 'A1'), ('exactMatch', '=', 'on'), ('exclude_wildcard', '=', 'true'),
-                       ('page', '=', '2'), ('verbose', '=', 'true')), ['A1'])
+    def test_search_options_and_pasted_parameters_are_set_aside_with_the_search_options_toggle(self):
+        with search_options_toggle(True):  # off: FilterParityTest
+            self.assertEqual(
+                self.codes(('concept', '=', 'A1'), ('exactMatch', '=', 'on'), ('exclude_wildcard', '=', 'true'),
+                           ('page', '=', '2'), ('verbose', '=', 'true')), ['A1'])
+
+    def test_search_options_errors_are_those_without_fhir_rules(self):
+        for prop, op, value in (
+                ('excludeWildcard', 'regex', 'x'), ('exclude_fuzzy', 'regex', 'x'), ('page', 'regex', 'x'),
+                ('excludeWildcard', 'in', ' , '), ('ExactMatch', '=', 'true')):
+            for is_on in (False, True):
+                with self.subTest(prop=prop, op=op, is_on=is_on), search_options_toggle(is_on):
+                    errors = self.reference([(prop, op, value)], self.source, fhir_rules=False).get_filter_errors()
+                    reference = self.reference([(prop, op, value)], self.source)
+                    self.assertEqual(reference.get_filter_errors(), [' '.join(errors)] if errors else [])
+                    if errors:
+                        self.assertEqual(reference.get_concepts()[0].count(), 0)
 
     def test_switched_off_every_new_op_is_refused_as_before(self):
         for op, value in (('not-in', 'x'), ('exists', 'true'), ('regex', 'x.*'), *(
@@ -639,6 +653,36 @@ class FilterParityTest(OCLTestCase):
                 reference = DatabaseFilterTest.reference(filters, source, fhir_rules=fhir_rules)
                 members[fhir_rules] = sorted(reference.get_concepts()[0].values_list('mnemonic', flat=True))
             self.assertEqual(members[True], members[False], filters)
+
+    def test_search_options_follow_the_search_options_toggle_as_without_fhir_rules(self):
+        source, concepts = source_with_concepts()
+        ConceptDocument().update(list(concepts.values()))
+        options = [('excludeWildcard', '=', 'true'), ('excludeFuzzy', '=', 'true'), ('includeSearchMeta', '=', 'true')]
+        snake_options = [('exclude_wildcard', '=', 'true'), ('exclude_fuzzy', '=', 'true'),
+                         ('include_search_meta', '=', 'true')]
+        for filters, expected_off, expected_on in (
+                (options, [], ALL_CODES), (snake_options, [], ALL_CODES), ([('exactMatch', '=', 'on')], [], ALL_CODES),
+                ([('exact_match', '=', 'on')], ALL_CODES, ALL_CODES),
+                ([('verbose', '=', 'true')], ALL_CODES, ALL_CODES),
+                ([('page', '=', '2')], ALL_CODES, ALL_CODES), ([('ExactMatch', '=', 'true')], ALL_CODES, []),
+                ([('retired', '=', 'false'), *options], [], ['A1', 'D4', 'E5', 'c3']),
+                ([('q', '=', 'Alpha'), *options], [], ['A1']), ([('q', '=', 'Alpha'), *snake_options], [], ['A1']),
+                ([('q', '=', 'Alpha'), ('verbose', '=', 'true')], ['A1'], ['A1']),
+                ([('q', '=', '1'), ('excludeWildcard', '=', 'false')], [], ['A1']),
+                ([('q', '=', 'Alpah'), ('exclude_fuzzy', '=', 'false')], [], ['A1']),
+                ([('q', '=', ' "Alpha" '), ('includeSearchMeta', '=', 'true')], [], ['A1']),
+        ):
+            for is_on, expected in ((False, expected_off), (True, expected_on)):
+                for fhir_rules in (False, True):
+                    with self.subTest(filters=filters, is_on=is_on, fhir_rules=fhir_rules), search_options_toggle(
+                            is_on):
+                        reference = DatabaseFilterTest.reference(filters, source, fhir_rules=fhir_rules)
+                        self.assertEqual(
+                            sorted(reference.get_concepts()[0].values_list('mnemonic', flat=True)), expected)
+        with search_options_toggle(False):  # fields the index doesn't have, beside one matched in the database
+            reference = DatabaseFilterTest.reference(
+                [('concept', '=', 'A1'), ('exactMatch', '=', 'on'), ('exclude_wildcard', '=', 'true')], source)
+            self.assertEqual(reference.get_concepts()[0].count(), 0)
 
     def test_a_declared_q_is_a_text_search(self):
         source = OrganizationSourceFactory(properties=[{'code': 'q'}])

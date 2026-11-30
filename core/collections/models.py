@@ -1272,8 +1272,6 @@ class CollectionReference(models.Model):
     SEARCH_MODIFIER_FILTER_PROPERTIES = (
         'exactMatch', EXCLUDE_WILDCARD_SEARCH_PARAM, EXCLUDE_FUZZY_SEARCH_PARAM, SEARCH_MAP_CODES_PARAM,
         INCLUDE_SEARCH_META_PARAM, VERBOSE_PARAM)
-    # the same, in snake case, with exact_match: what get_database_filter_property sets aside
-    SEARCH_MODIFIERS = {'exact_match', *map(to_snake_case, SEARCH_MODIFIER_FILTER_PROPERTIES)}
 
     # a pasted search URL's parameters that aren't filters (paging, sorting, what each result shows): set aside
     NON_FILTER_SEARCH_PARAMS = (
@@ -1292,6 +1290,11 @@ class CollectionReference(models.Model):
         return any(
             self.get_search_modifier(filter_def.get('property'))
             for filter_def in self.filter or [])  # pylint:disable=not-an-iterable
+
+    def is_search_option_property(self, prop):
+        """A property OCL's own filters read as a search option: one get_search_modifier names, or exact_match in
+        any case"""
+        return bool(prop) and bool(self.get_search_modifier(prop) or to_snake_case(prop) == 'exact_match')
 
     def ignores_code_case(self, version):
         """Under FHIR's rules, a concept's code is matched ignoring case in a source that says it isn't case-sensitive
@@ -1349,9 +1352,13 @@ class CollectionReference(models.Model):
         and search parameters are named, but q"""
         prop, operator, value = filter_def.get('property'), filter_def.get('op'), filter_def.get('value')
         is_declared = self.is_declared_filter_property(prop, self.get_declared_filter_properties(versions))
-        if not is_declared and (prop in self.NON_FILTER_SEARCH_PARAMS or (
-                prop and to_snake_case(prop) in self.SEARCH_MODIFIERS)):
-            return None, None
+        if not is_declared and (prop in self.NON_FILTER_SEARCH_PARAMS or self.is_search_option_property(prop)):
+            # a search option or a pasted parameter: read as without FHIR's rules, REFERENCE_SEARCH_OPTIONS_TOGGLE and
+            # all, so a field it's matched as goes through the search index (_apply_database_filters)
+            index_prop = self.get_index_filter_clause_property(filter_def)
+            if index_prop is False:
+                return prop, ' '.join(self.get_index_filter_errors(filter_def))
+            return index_prop, None
         if not is_declared and prop and prop not in Concept.es_fields and to_snake_case(prop) in {
                 *Concept.es_fields, *database_filters.DATABASE_FIELDS}:
             prop = to_snake_case(prop)
@@ -1423,23 +1430,28 @@ class CollectionReference(models.Model):
         if self.filters_in_database:
             return compact([
                 self.get_database_filter_property(filter_def)[1] for filter_def in self.filter])  # pylint: disable=not-an-iterable
+        return [
+            error for filter_def in self.filter  # pylint: disable=not-an-iterable
+            for error in self.get_index_filter_errors(filter_def)]
+
+    def get_index_filter_errors(self, filter_def):
+        """Why a filter entry get_index_filter_clause_property can't apply can't be applied; none if it can"""
+        if self.get_index_filter_clause_property(filter_def) is not False:
+            return []
         errors = []
-        for filter_def in self.filter:  # pylint: disable=not-an-iterable
-            if self.get_filter_clause_property(filter_def) is not False:
-                continue
-            prop, operator = filter_def.get('property'), filter_def.get('op')
-            is_known_property = prop and (
-                prop.startswith('extras.') or prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES or
-                prop in self.get_allowed_filter_properties() or
-                prop in self.get_allowed_filter_properties_but_need_case_switch())
-            if not is_known_property:
-                errors.append(f"Filter property '{prop}' is not supported.")
-            if operator not in self.ALLOWED_FILTER_OPS:
-                errors.append(
-                    f"Filter op '{operator}' is not supported for property '{prop}'. "
-                    f"Use one of: {', '.join(self.ALLOWED_FILTER_OPS)}.")
-            elif is_known_property:
-                errors.append(f"Filter op 'in' for property '{prop}' has no values.")
+        prop, operator = filter_def.get('property'), filter_def.get('op')
+        is_known_property = prop and (
+            prop.startswith('extras.') or prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES or
+            prop in self.get_allowed_filter_properties() or
+            prop in self.get_allowed_filter_properties_but_need_case_switch())
+        if not is_known_property:
+            errors.append(f"Filter property '{prop}' is not supported.")
+        if operator not in self.ALLOWED_FILTER_OPS:
+            errors.append(
+                f"Filter op '{operator}' is not supported for property '{prop}'. "
+                f"Use one of: {', '.join(self.ALLOWED_FILTER_OPS)}.")
+        elif is_known_property:
+            errors.append(f"Filter op 'in' for property '{prop}' has no values.")
         return errors
 
     def get_filter_values(self, filter_def):
@@ -1451,7 +1463,8 @@ class CollectionReference(models.Model):
             return compact([str(val).strip() for val in values])
         return [value]
 
-    def _apply_filters(self, queryset, resource_klass, system_version=None):
+    def _apply_filters(  # pylint: disable=too-many-locals,too-many-return-statements
+            self, queryset, resource_klass, system_version=None):
         if self.filters_in_database:
             return self._apply_database_filters(queryset, system_version)
         if self.filter:
@@ -1512,7 +1525,8 @@ class CollectionReference(models.Model):
             if prop is None:
                 continue
             is_declared = self.is_declared_filter_property(prop, declared)
-            if not is_declared and self.is_search_filter_property(prop):
+            if not is_declared and (self.is_search_filter_property(prop) or self.is_search_option_property(
+                    filter_def['property'])):  # a search option matched as a field, as without FHIR's rules
                 search_entries.append((prop, self.get_filter_values(filter_def)))
             elif filter_def['op'] in database_filters.HIERARCHY_OPS and not walk_version:
                 return Concept.objects.none()
