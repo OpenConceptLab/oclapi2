@@ -1,0 +1,502 @@
+"""
+ValueSet $validate-code's membership as OCL's evaluation answers it in the request's workspace
+(core.fhir.workspace.membership): one code at a time, each include evaluated by OCL and narrowed to the code, with what
+OCL can't say left open.
+"""
+from unittest import mock
+
+from core.collections.tests.factories import ExpansionFactory
+from core.common.tests import OCLTestCase
+from core.fhir.engine import operations
+from core.fhir.engine.operations import EngineError
+from core.fhir.engine.tests_validate import CS_INACTIVE, CS_SIMPLE, INACTIVE, SIMPLE, TEST, coding, kinds, request, \
+    run, value_set
+from core.fhir.engine.validate import validate_code_system, validate_value_set
+from core.fhir.outcomes import NotSupportedError
+from core.fhir.resolve import FhirResolver
+from core.fhir.tests_search import collection
+from core.fhir.workspace.tests import carried as carried_resources, release, set_toggle
+from core.fhir.workspace.workspace import Workspace
+from core.sources.models import Source
+from core.sources.tests.factories import OrganizationSourceFactory
+from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
+
+STORED = 'http://example.org/fhir/CodeSystem/stored'
+UNKNOWN = 'http://example.org/fhir/CodeSystem/unknown'
+
+
+def validate(resources, *inputs):
+    return run(validate_value_set, resources, *inputs)
+
+
+def validate_with_stored(resources, *inputs):
+    """validate(), for a caller who sees what OCL stores publicly."""
+    return run(validate_value_set, resources, *inputs, resolver=FhirResolver({}, None))
+
+
+class StoredContentMixin:
+    def setUp(self):
+        super().setUp()
+        set_toggle(URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE, False)  # as in production
+
+
+STORED_VS = 'http://example.org/fhir/ValueSet/stored'
+
+
+def stored_value_set():
+    """A released source of c1 to c3 (STORED, version 1.0), and a released collection (STORED_VS, v1) whose stored
+    expansion holds c1 and c2"""
+    source = release(STORED, ['c1', 'c2', 'c3'])
+    collection(source.organization, 'stored', canonical_url=STORED_VS)
+    version = collection(source.organization, 'stored', 'v1', released=True, canonical_url=STORED_VS)
+    expansion = ExpansionFactory(mnemonic='autoexpand-v1', collection_version=version)
+    expansion.concepts.add(*Source.objects.get(canonical_url=STORED, version='1.0').concepts.filter(
+        mnemonic__in=['c1', 'c2']))
+    version.expansion_uri = expansion.uri
+    version.save()
+
+
+def both_codings(*codes):
+    return {'coding': [coding(STORED, code) for code in codes]}
+
+
+class NarrowedMembershipTest(StoredContentMixin, OCLTestCase):
+    def test_one_code_is_checked_without_evaluating_the_rest_of_a_stored_source(self):
+        release(STORED, [f'c{index}' for index in range(12)])
+        carried = value_set('all-stored', {'system': STORED})
+        built = []
+        original = Workspace.evaluate
+
+        def evaluate(workspace, *args, **kwargs):
+            expansion = original(workspace, *args, **kwargs)
+            built.append(sorted(expansion.concepts.values_list('mnemonic', flat=True)))
+            return expansion
+        with mock.patch.object(Workspace, 'evaluate', evaluate):
+            answer = validate_with_stored([carried], ('url', carried['url']), ('coding', coding(STORED, 'c7')))
+        self.assertTrue(answer['result'], answer)
+        self.assertEqual(answer['version'], '1.0')
+        self.assertTrue(built)
+        self.assertTrue(all(members in ([], ['c7']) for members in built), built)
+        self.assertIn(['c7'], built)
+
+    def test_an_include_states_a_wildcard_the_coding_s_version_matches(self):
+        older = {**CS_SIMPLE, 'version': '1.0.0'}
+        newer = {**CS_SIMPLE, 'version': '1.2.0', 'concept': [item for item in CS_SIMPLE['concept']
+                                                             if item['code'] != 'code1']}
+        carried = value_set('wildcard', {'system': SIMPLE, 'version': '1.x.x'})
+        answer = validate([older, newer, carried], ('url', carried['url']),
+                          ('coding', coding(SIMPLE, 'code1', version='1.0.0')))
+        self.assertEqual((answer['result'], answer['version']), (True, '1.0.0'))
+        answer = validate([older, newer, carried], ('url', carried['url']), ('coding', coding(SIMPLE, 'code1')))
+        self.assertFalse(answer['result'])  # the include is at 1.2.0, which hasn't code1
+
+
+class OpenMembershipTest(OCLTestCase):
+    def test_an_exclusion_that_cannot_be_read_leaves_a_member_open(self):
+        whole = value_set('exclude-unread', {'system': SIMPLE}, exclude=[{'system': SIMPLE, 'version': '9.9'}])
+        answer = validate([CS_SIMPLE, whole], ('url', whole['url']), ('coding', coding(SIMPLE, 'code1')))
+        self.assertFalse(answer['result'])
+        self.assertEqual(answer.get('x-caused-by-unknown-system'), f'{SIMPLE}|9.9')
+
+    def test_an_exclusion_of_codes_in_a_version_it_states_keeps_to_that_version(self):
+        listed = value_set('exclude-listed', {'system': SIMPLE}, exclude=[
+            {'system': SIMPLE, 'version': '9.9', 'concept': [{'code': 'code1'}]}])
+        answer = validate([CS_SIMPLE, listed], ('url', listed['url']), ('coding', coding(SIMPLE, 'code1')))
+        self.assertTrue(answer['result'], answer)
+        other = value_set('exclude-other', {'system': SIMPLE}, exclude=[{'system': UNKNOWN}])
+        answer = validate([CS_SIMPLE, other], ('url', other['url']), ('coding', coding(SIMPLE, 'code1')))
+        self.assertTrue(answer['result'], answer)  # an exclusion of another code system can't take it away
+
+    def test_a_code_an_exclusion_takes_away_is_out_beside_an_include_that_cannot_be_read(self):
+        carried = value_set('excluded', {'system': SIMPLE}, {'system': UNKNOWN},
+                            exclude=[{'system': SIMPLE, 'concept': [{'code': 'code1'}]}])
+        answer = validate([CS_SIMPLE, carried], ('url', carried['url']), ('coding', coding(SIMPLE, 'code1')))
+        self.assertFalse(answer['result'])
+        self.assertIn(('error', 'not-in-vs', 'None_of_the_provided_codes_are_in_the_value_set_one', ('Coding.code',)),
+                      kinds(answer))
+        self.assertNotIn('x-caused-by-unknown-system', answer)
+
+    def test_an_import_that_does_not_hold_the_code_settles_what_a_fragment_leaves_open(self):
+        fragment = {**CS_SIMPLE, 'content': 'fragment'}
+        narrow = value_set('narrow', {'system': SIMPLE, 'concept': [{'code': 'code1'}]})
+        both = value_set('fragment-and-narrow', {'system': SIMPLE, 'valueSet': [narrow['url']]})
+        alone = value_set('fragment-alone', {'system': SIMPLE})
+        answer = validate([fragment, narrow, both, alone], ('url', alone['url']), ('coding', coding(SIMPLE, 'other')))
+        self.assertTrue(answer['result'])  # a fragment can't say it hasn't the code
+        self.assertIn(('warning', 'invalid-code', 'UNKNOWN_CODE_IN_FRAGMENT', ('Coding.code',)), kinds(answer))
+        answer = validate([fragment, narrow, both, alone], ('url', both['url']), ('coding', coding(SIMPLE, 'other')))
+        self.assertFalse(answer['result'])
+
+
+class DefinitionRefusedTest(StoredContentMixin, OCLTestCase):
+    def assert_refused(self, resources, include, tx_type, wording):
+        carried = value_set('refused', include)
+        with self.assertRaises(EngineError) as raised:
+            run(validate_value_set, [*resources, carried], ('url', carried['url']), ('coding', coding(SIMPLE, 'code1')),
+                resolver=FhirResolver({}, None))
+        issue = raised.exception.issue
+        self.assertEqual(issue.tx_issue_type, tx_type)
+        self.assertIn(wording, issue.message)
+        self.assertEqual(issue.expression, ['ValueSet.compose.include[0].filter[0]'])
+        return issue
+
+    def test_a_filter_a_carried_code_system_cannot_apply_is_the_definition_s_error(self):
+        self.assert_refused([CS_SIMPLE], {'system': SIMPLE, 'filter': [{'property': 'none-such', 'op': '=',
+                                                                       'value': 'x'}]},
+                            'vs-invalid', "'none-such = x'")
+        refused = self.assert_refused([CS_SIMPLE], {'system': SIMPLE, 'filter': [{'property': 'code', 'op': 'regex',
+                                                                                 'value': '('}]},
+                                      'vs-invalid', "'code regex ('")
+        self.assertIn('missing )', refused.message)
+
+    def test_a_filter_a_stored_code_system_cannot_apply_is_the_definition_s_error_too(self):
+        release(STORED, ['c1'])
+        self.assert_refused([], {'system': STORED, 'filter': [{'property': 'none-such', 'op': '=', 'value': 'x'}]},
+                            'vs-invalid', "'none-such = x'")
+
+class StoredValueSetMembershipTest(StoredContentMixin, OCLTestCase):
+    """A value set OCL stores, read through its stored expansion: imported by a carried one, or the target of a
+    CodeableConcept of several codings."""
+
+    def setUp(self):
+        super().setUp()
+        stored_value_set()
+        self.url = STORED_VS
+
+    def test_a_carried_value_set_importing_it(self):
+        carried = value_set('imports-stored', {'valueSet': [self.url]})
+        for code, held in (('c1', True), ('c3', False)):
+            with self.subTest(code):
+                answer = validate_with_stored([carried], ('url', carried['url']), ('coding', coding(STORED, code)))
+                self.assertIs(answer['result'], held, answer)
+
+    def test_several_codings_against_it(self):
+        answer = validate_with_stored([CS_SIMPLE], ('url', self.url), ('codeableConcept', {'coding': [
+            coding(STORED, 'c3'), coding(STORED, 'c2')]}))
+        self.assertTrue(answer['result'], answer)
+        self.assertEqual(answer['code'], 'c2')
+
+
+class WorkspaceOffTest(StoredContentMixin, OCLTestCase):
+    """With FHIR_WORKSPACE_TOGGLE off, a request that carries content is refused, and one about stored content alone
+    is answered as before."""
+    def test_validation_with_carried_content_is_not_supported_while_off(self):
+        with mock.patch('core.fhir.workspace.workspace.workspace_on', return_value=False), \
+                self.assertRaises(NotSupportedError):
+            operations.run(validate_value_set, request(
+                [CS_SIMPLE, value_set('off', {'system': SIMPLE})], ('url', f'{TEST}/ValueSet/off'),
+                ('coding', coding(SIMPLE, 'code1'))), FhirResolver({}, None))
+
+    def test_stored_content_alone_is_validated_while_off(self):
+        stored_value_set()
+        with mock.patch('core.fhir.workspace.workspace.workspace_on', return_value=False), \
+                mock.patch('core.fhir.engine.operations.workspace_on', return_value=False):
+            on_value_set = operations.run(validate_value_set, request(
+                [], ('url', STORED_VS), ('codeableConcept', both_codings('c3', 'c2'))), FhirResolver({}, None))
+            on_code_system = operations.run(validate_code_system, request(
+                [], ('url', STORED), ('codeableConcept', both_codings('c3', 'c1'))), FhirResolver({}, None))
+        self.assertIn({'name': 'result', 'valueBoolean': True}, on_value_set['parameters'])
+        self.assertIn({'name': 'result', 'valueBoolean': True}, on_code_system['parameters'])
+
+
+class ImportedMembershipTest(StoredContentMixin, OCLTestCase):
+    """A value set imported by an include is asked about the one code, as its own membership answers it"""
+
+    def test_an_import_is_asked_about_the_code_not_built_whole(self):
+        release(STORED, [f'c{index}' for index in range(12)])
+        inner = value_set('inner-stored', {'system': STORED})
+        outer = value_set('outer-stored', {'valueSet': [inner['url']]}, exclude=[
+            {'system': STORED, 'concept': [{'code': 'c3'}]}])
+        with mock.patch.object(Workspace, 'build', wraps=Workspace.build, autospec=True) as built:
+            answer = validate_with_stored([inner, outer], ('url', outer['url']), ('coding', coding(STORED, 'c7')))
+            self.assertTrue(answer['result'], answer)
+            answer = validate_with_stored([inner, outer], ('url', outer['url']), ('coding', coding(STORED, 'c3')))
+            self.assertFalse(answer['result'], answer)  # the outer value set's exclusion takes it away
+        self.assertEqual(built.call_count, 0)
+
+    def test_an_imported_wildcard_include_holds_a_coding_at_its_own_version(self):
+        older = {**CS_SIMPLE, 'version': '1.0.0'}
+        newer = {**CS_SIMPLE, 'version': '1.2.0', 'concept': [item for item in CS_SIMPLE['concept']
+                                                             if item['code'] != 'code1']}
+        inner = value_set('inner-wildcard', {'system': SIMPLE, 'version': '1.x.x'})
+        outer = value_set('outer-wildcard', {'valueSet': [inner['url']]}, exclude=[
+            {'system': SIMPLE, 'version': '1.0.0', 'concept': [{'code': 'code2'}]}])
+        answer = validate([older, newer, inner, outer], ('url', outer['url']),
+                          ('coding', coding(SIMPLE, 'code1', version='1.0.0')))
+        self.assertEqual((answer['result'], answer['version']), (True, '1.0.0'))
+
+    def test_an_import_of_a_case_insensitive_code_system_matches_any_case(self):
+        insensitive = {**CS_SIMPLE, 'caseSensitive': False}
+        child = value_set('child-case', {'system': SIMPLE})
+        parent = value_set('parent-case', {'valueSet': [child['url']]})
+        answer = validate([insensitive, child, parent], ('url', parent['url']), ('coding', coding(SIMPLE, 'CODE1')))
+        self.assertTrue(answer['result'], answer)
+        self.assertEqual(answer.get('normalized-code'), 'code1')
+
+
+class MemberReadTest(StoredContentMixin, OCLTestCase):
+    """A member is read from the row OCL's evaluation selected, with what the value set says of it there"""
+
+    def test_a_stored_code_found_ignoring_case_is_read_from_its_row(self):
+        release(STORED, ['AbC'])
+        Source.objects.filter(canonical_url=STORED).update(case_sensitive=False)
+        carried = value_set('stored-case', {'system': STORED})
+        answer = validate_with_stored([carried], ('url', carried['url']), ('coding', coding(STORED, 'ABC')))
+        self.assertTrue(answer['result'], answer)
+        self.assertEqual(answer['code'], 'ABC')
+        self.assertEqual(answer.get('normalized-code'), 'AbC')
+
+    def test_two_includes_of_a_code_keep_what_each_says_of_it(self):
+        listed = {'system': SIMPLE, 'concept': [{'code': 'code1', 'display': 'Code one, as the value set says'}]}
+        carried = value_set('two-includes', listed, {'system': SIMPLE})
+        answer = validate([CS_SIMPLE, carried], ('url', carried['url']),
+                          ('coding', coding(SIMPLE, 'code1', 'Code one, as the value set says')))
+        self.assertTrue(answer['result'], answer)
+        self.assertNotIn('invalid-display', [kind[1] for kind in kinds(answer)])
+
+    def test_versions_match_keeps_the_newest_version_of_a_code(self):
+        older = {**CS_SIMPLE, 'version': '1.0.0'}
+        newer = {**CS_SIMPLE, 'version': '2.0.0'}
+        carried = value_set('versions-match', {'system': SIMPLE, 'version': '1.0.0'},
+                            {'system': SIMPLE, 'version': '2.0.0'}, extension=[{
+                                'url': 'http://hl7.org/fhir/StructureDefinition/valueset-expansion-parameter',
+                                'extension': [{'url': 'name', 'valueCode': 'versionsMatch'},
+                                              {'url': 'value', 'valueBoolean': True}]}])
+        answer = validate([older, newer, carried], ('url', carried['url']), ('coding', coding(SIMPLE, 'code1')))
+        self.assertEqual((answer['result'], answer['version']), (True, '2.0.0'))
+
+    def test_a_listed_code_is_matched_as_the_release_that_supplied_it_compares_codes(self):
+        older = {**CS_SIMPLE, 'version': '1.0.0', 'caseSensitive': False}
+        newer = {**CS_SIMPLE, 'version': '1.2.0', 'caseSensitive': True}
+        carried = value_set('listed-case', {'system': SIMPLE, 'version': '1.x.x', 'concept': [
+            {'code': 'CODE1', 'display': 'Listed display'}]})
+        answer = validate([older, newer, carried], ('url', carried['url']),
+                          ('coding', coding(SIMPLE, 'code1', 'Listed display', version='1.0.0')))
+        self.assertTrue(answer['result'], answer)
+        self.assertNotIn('invalid-display', [kind[1] for kind in kinds(answer)])
+
+
+class AlternateVersionFilterTest(OCLTestCase):
+    def test_a_filter_is_checked_at_the_version_a_coding_names(self):
+        older = {**CS_SIMPLE, 'version': '1.0.0', 'property': []}
+        newer = {**CS_SIMPLE, 'version': '1.2.0', 'property': [{'code': 'flavour', 'type': 'string'}]}
+        carried = value_set('alternate-filter', {'system': SIMPLE, 'version': '1.x.x', 'filter': [
+            {'property': 'flavour', 'op': '=', 'value': 'x'}]})
+        with self.assertRaises(EngineError) as raised:
+            validate([older, newer, carried], ('url', carried['url']),
+                     ('coding', coding(SIMPLE, 'code1', version='1.0.0')))
+        self.assertEqual(raised.exception.issue.tx_issue_type, 'vs-invalid')
+        self.assertEqual(raised.exception.issue.expression, ['ValueSet.compose.include[0].filter[0]'])
+
+
+class SearchFilterTest(OCLTestCase):
+    def test_an_exclusion_only_the_search_index_could_apply_is_not_supported(self):
+        carried = value_set('exclude-search', {'system': SIMPLE}, exclude=[
+            {'system': SIMPLE, 'filter': [{'property': 'q', 'op': '=', 'value': 'Display'}]}])
+        with self.assertRaises(NotSupportedError):
+            validate([CS_SIMPLE, carried], ('url', carried['url']), ('coding', coding(SIMPLE, 'code1')))
+
+
+class UnicodeCaseTest(OCLTestCase):
+    def test_a_code_system_that_is_not_case_sensitive_folds_case_as_unicode_does(self):
+        carried = {**CS_SIMPLE, 'caseSensitive': False, 'concept': [{'code': 'Straße', 'display': 'Street'}]}
+        answer = run(validate_code_system, [carried], ('url', SIMPLE), ('code', 'STRASSE'))
+        self.assertTrue(answer['result'], answer)
+        self.assertEqual(answer.get('normalized-code'), 'Straße')
+
+
+class ReviewPassTwoTest(StoredContentMixin, OCLTestCase):
+    """Membership checks one code without building what the value set imports or lists whole, and keeps each
+    candidate's own answer"""
+
+    @staticmethod
+    def concept_counts(method):
+        counts, original = [], getattr(Workspace, method)
+
+        def counted(workspace, *args, **kwargs):
+            expansion = original(workspace, *args, **kwargs)
+            counts.append(expansion.concepts.count())
+            return expansion
+        return counts, mock.patch.object(Workspace, method, counted)
+
+    def test_an_exclusion_s_import_is_built_for_the_code_alone(self):
+        release(STORED, [f'c{index}' for index in range(12)])
+        inner = value_set('excluded-inner', {'system': STORED})
+        outer = value_set('excluding-outer', {'system': STORED, 'concept': [{'code': 'c7'}, {'code': 'c8'}]},
+                          exclude=[{'valueSet': [inner['url']]}])
+        built, patched = self.concept_counts('build')
+        with patched:
+            answer = validate_with_stored([inner, outer], ('url', outer['url']), ('coding', coding(STORED, 'c7')))
+        self.assertFalse(answer['result'], answer)
+        self.assertTrue(built)
+        self.assertTrue(all(count <= 1 for count in built), built)
+
+    def test_a_long_listing_writes_only_the_code_asked_about(self):
+        release(STORED, [f'c{index}' for index in range(12)])
+        carried = value_set('long-listing', {'system': STORED, 'concept': [
+            {'code': f'c{index}'} for index in range(12)]})
+        evaluated, patched = self.concept_counts('evaluate')
+        with patched:
+            answer = validate_with_stored([carried], ('url', carried['url']), ('coding', coding(STORED, 'c7')))
+        self.assertTrue(answer['result'], answer)
+        self.assertTrue(all(count <= 1 for count in evaluated), evaluated)
+
+    def test_an_importing_value_set_leaves_inactive_codes_out_by_its_own_rule(self):
+        child = value_set('child-inactive', {'system': INACTIVE})
+        parent = value_set('parent-active-only', {'valueSet': [child['url']]})
+        parent['compose']['inactive'] = False
+        resources = [CS_INACTIVE, child, parent]
+        answer = validate(resources, ('url', parent['url']), ('coding', coding(INACTIVE, 'codeInactive')))
+        self.assertFalse(answer['result'], answer)
+        answer = validate(resources, ('url', parent['url']), ('coding', coding(INACTIVE, 'codeActive')))
+        self.assertTrue(answer['result'], answer)
+
+    def test_each_imported_candidate_is_excluded_or_kept_at_its_own_version(self):
+        first, second = {**CS_SIMPLE, 'version': '1'}, {**CS_SIMPLE, 'version': '2'}
+        child = value_set('child-two-versions', {'system': SIMPLE, 'version': '1'}, {'system': SIMPLE, 'version': '2'})
+        parent = value_set('parent-excludes-one', {'valueSet': [child['url']]}, exclude=[
+            {'system': SIMPLE, 'version': '1', 'concept': [{'code': 'code1'}]}])
+        answer = validate([first, second, child, parent], ('url', parent['url']), ('coding', coding(SIMPLE, 'code1')))
+        self.assertEqual((answer['result'], answer['version']), (True, '2'))
+
+    def test_a_value_set_finds_a_code_as_unicode_folds_case(self):
+        carried_system = {**CS_SIMPLE, 'caseSensitive': False, 'concept': [{'code': 'Straße', 'display': 'Street'}]}
+        carried = value_set('unicode-case', {'system': SIMPLE})
+        answer = validate([carried_system, carried], ('url', carried['url']), ('coding', coding(SIMPLE, 'STRASSE')))
+        self.assertTrue(answer['result'], answer)
+
+    def test_a_release_listed_under_another_canonical_is_still_the_one_resolved(self):
+        release(STORED, ['c1'])
+        Source.objects.filter(canonical_url=STORED, version='1.0').update(
+            canonical_url='http://example.org/fhir/CodeSystem/renamed')
+        carried = value_set('renamed-release', {'system': STORED, 'version': '1.0'})
+        answer = validate_with_stored([carried], ('url', carried['url']), ('coding', coding(STORED, 'c1')))
+        self.assertTrue(answer['result'], answer)
+
+    def test_a_fragment_exclusion_that_has_not_the_code_leaves_the_answer_open(self):
+        complete, fragment = {**CS_SIMPLE, 'version': '1'}, {**CS_SIMPLE, 'version': '2', 'content': 'fragment',
+                                                             'concept': [CS_SIMPLE['concept'][1]]}
+        carried = value_set('fragment-exclusion', {'system': SIMPLE, 'version': '1'}, exclude=[
+            {'system': SIMPLE, 'version': '2'}])
+        answer = validate([complete, fragment, carried], ('url', carried['url']), ('coding', coding(SIMPLE, 'code1')))
+        self.assertFalse(answer['result'], answer)
+        self.assertNotIn('issues', answer)
+
+    def test_built_in_code_systems_answer_stored_only_requests_while_off(self):
+        gender = 'http://hl7.org/fhir/administrative-gender'
+        with mock.patch('core.fhir.workspace.workspace.workspace_on', return_value=False), \
+                mock.patch('core.fhir.engine.operations.workspace_on', return_value=False):
+            answer = operations.run(validate_code_system, request([], ('url', gender), ('codeableConcept', {
+                'coding': [{'system': gender, 'code': 'male'}, {'system': gender, 'code': 'female'}]})),
+                FhirResolver({}, None))
+        self.assertIn({'name': 'result', 'valueBoolean': True}, answer['parameters'])
+
+
+class ReviewPassThreeTest(StoredContentMixin, OCLTestCase):
+    def test_a_member_is_in_the_release_ocl_used(self):
+        head = release(STORED, ['c1'], version='1')
+        second = OrganizationSourceFactory(
+            mnemonic=head.mnemonic, organization=head.organization, version='2', released=True,
+            canonical_url=STORED, public_access=head.public_access)
+        for concept in Source.objects.get(canonical_url=STORED, version='1').concepts.all():
+            concept.sources.add(second)
+        carried = value_set('forced-by-path', {'system': STORED, 'version': '2'})
+        answer = validate_with_stored([carried], ('url', carried['url']), ('coding', coding(STORED, 'c1')),
+                                      ('force-system-version', f'{head.uri}|1'),
+                                      ('check-system-version', f'{STORED}|2'))
+        self.assertEqual(answer['version'], '1', answer)
+        self.assertIn(('error', 'version-error', 'VALUESET_VERSION_CHECK', ('Coding.version',)), kinds(answer))
+
+    def test_an_exclusion_s_open_import_leaves_the_member_open(self):
+        complete, fragment = {**CS_SIMPLE, 'version': '1'}, {**CS_SIMPLE, 'version': '2', 'content': 'fragment',
+                                                             'concept': [CS_SIMPLE['concept'][1]]}
+        child = value_set('fragment-child', {'system': SIMPLE, 'version': '2'})
+        parent = value_set('excludes-open-child', {'system': SIMPLE, 'version': '1'}, exclude=[
+            {'valueSet': [child['url']]}])
+        answer = validate([complete, fragment, child, parent], ('url', parent['url']),
+                          ('coding', coding(SIMPLE, 'code1')))
+        self.assertFalse(answer['result'], answer)
+
+    def test_an_import_that_omits_the_code_settles_an_exclusion_a_fragment_leaves_open(self):
+        complete, fragment = {**CS_SIMPLE, 'version': '1'}, {**CS_SIMPLE, 'version': '2', 'content': 'fragment',
+                                                             'concept': [CS_SIMPLE['concept'][1]]}
+        narrow = value_set('omits-code1', {'system': SIMPLE, 'version': '1', 'concept': [{'code': 'code2'}]})
+        parent = value_set('excludes-settled', {'system': SIMPLE, 'version': '1'}, exclude=[
+            {'system': SIMPLE, 'version': '2', 'valueSet': [narrow['url']]}])
+        answer = validate([complete, fragment, narrow, parent], ('url', parent['url']),
+                          ('coding', coding(SIMPLE, 'code1')))
+        self.assertTrue(answer['result'], answer)
+
+    def test_an_imported_member_of_a_release_under_another_canonical_survives_an_unrelated_exclusion(self):
+        release(STORED, ['c1'])
+        Source.objects.filter(canonical_url=STORED, version='1.0').update(
+            canonical_url='http://example.org/fhir/CodeSystem/renamed')
+        child = value_set('renamed-child', {'system': STORED, 'version': '1.0'})
+        parent = value_set('renamed-parent', {'valueSet': [child['url']]}, exclude=[
+            {'system': UNKNOWN, 'concept': [{'code': 'x'}]}])
+        answer = validate_with_stored([child, parent], ('url', parent['url']), ('coding', coding(STORED, 'c1')))
+        self.assertTrue(answer['result'], answer)
+
+    def test_an_exclusion_s_filter_is_checked_in_the_member_s_release(self):
+        older = {**CS_SIMPLE, 'version': '1', 'property': []}
+        newer = {**CS_SIMPLE, 'version': '2', 'property': [{'code': 'flavour', 'type': 'string'}]}
+        carried = value_set('exclusion-filter-release', {'system': SIMPLE, 'version': '1'}, exclude=[
+            {'system': SIMPLE, 'filter': [{'property': 'flavour', 'op': '=', 'value': 'x'}]}])
+        with self.assertRaises(EngineError) as raised:
+            validate([older, newer, carried], ('url', carried['url']), ('coding', coding(SIMPLE, 'code1')))
+        self.assertEqual(raised.exception.issue.tx_issue_type, 'vs-invalid')
+        self.assertEqual(raised.exception.issue.expression, ['ValueSet.compose.exclude[0].filter[0]'])
+
+
+VERSIONS_MATCH_FALSE = [{'url': 'http://hl7.org/fhir/StructureDefinition/valueset-expansion-parameter', 'extension': [
+    {'url': 'name', 'valueCode': 'versionsMatch'}, {'url': 'value', 'valueBoolean': False}]}]
+OTHER = f'{TEST}/CodeSystem/other'
+
+
+class ReviewFinalCheckTest(OCLTestCase):
+    @staticmethod
+    def releases():
+        """S|1 without the property `flavour`, S|2 declaring it"""
+        return ({**CS_SIMPLE, 'version': '1', 'property': []},
+                {**CS_SIMPLE, 'version': '2', 'property': [{'code': 'flavour', 'type': 'string'}]})
+
+    def test_an_exclusion_keeping_to_its_own_release_is_checked_there_only(self):
+        carried = value_set('kept-to-release', {'system': SIMPLE, 'version': '1'}, exclude=[
+            {'system': SIMPLE, 'filter': [{'property': 'flavour', 'op': '=', 'value': 'x'}]}],
+            extension=VERSIONS_MATCH_FALSE)
+        answer = validate([*self.releases(), carried], ('url', carried['url']), ('coding', coding(SIMPLE, 'code1')))
+        self.assertTrue(answer['result'], answer)
+
+    def test_an_exclusion_of_another_code_system_never_asks_its_imports(self):
+        other = {**CS_SIMPLE, 'url': OTHER}
+        child = value_set('child-filtered', {'system': SIMPLE, 'filter': [
+            {'property': 'flavour', 'op': '=', 'value': 'x'}]})
+        parent = value_set('excludes-other-system', {'system': SIMPLE, 'version': '1'}, exclude=[
+            {'system': OTHER, 'valueSet': [child['url']]}])
+        answer = validate([*self.releases(), other, child, parent], ('url', parent['url']),
+                          ('coding', coding(SIMPLE, 'code1')))
+        self.assertTrue(answer['result'], answer)
+
+    def test_imports_are_asked_until_one_does_not_hold_the_code(self):
+        fragment = {**CS_SIMPLE, 'version': '1', 'content': 'fragment', 'property': [],
+                    'concept': [CS_SIMPLE['concept'][1]]}
+        newer = {**CS_SIMPLE, 'version': '2', 'property': [{'code': 'flavour', 'type': 'string'}]}
+        other = {**CS_SIMPLE, 'url': OTHER}
+        elsewhere = value_set('other-codes', {'system': OTHER})
+        filtered = value_set('filtered-codes', {'system': SIMPLE, 'filter': [
+            {'property': 'flavour', 'op': '=', 'value': 'x'}]})
+        carried = value_set('fragment-and-imports', {'system': SIMPLE, 'version': '1',
+                                                     'valueSet': [elsewhere['url'], filtered['url']]})
+        answer = validate([fragment, newer, other, elsewhere, filtered, carried], ('url', carried['url']),
+                          ('coding', coding(SIMPLE, 'code1', version='1')))
+        self.assertFalse(answer['result'], answer)
+
+    def test_workspace_holds_a_code_in_a_release_only_when_that_release_has_it(self):
+        first = {**CS_SIMPLE, 'version': '1', 'concept': [{'code': 'a', 'display': 'A'}]}
+        second = {**CS_SIMPLE, 'version': '2', 'concept': [{'code': 'b', 'display': 'B'}]}
+        carried = value_set('two-releases', {'system': SIMPLE, 'version': '1'}, {'system': SIMPLE, 'version': '2'})
+        with Workspace(carried_resources(first, second, carried), FhirResolver({}, None), seconds=30).open() as space:
+            expansion = space.expand(next(item for item in space.resources.all('ValueSet')))
+            self.assertTrue(space.holds(expansion, SIMPLE, 'a', '1'))
+            self.assertFalse(space.holds(expansion, SIMPLE, 'a', '2'))
+            self.assertTrue(space.holds(expansion, SIMPLE, 'a'))

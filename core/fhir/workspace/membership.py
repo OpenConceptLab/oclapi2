@@ -1,0 +1,503 @@
+"""
+Whether a value set holds a code, as OCL's own evaluation answers it over the request's workspace
+(core.fhir.workspace): what ValueSet $validate-code and $translate's scope check ask, one code at a time.
+
+- The value set's definition is read as core.fhir.engine.definition reads it: its includes and excludes, the code
+  system version each names as the workspace resolves it, the value sets it imports, and the IG's checks of it. Each
+  include is then evaluated on its own by OCL's expansion model (Expansion.add_references, under the workspace's
+  evaluation and the request's version parameters), narrowed to the code asked about (ExpansionEvaluation
+  .narrowed_to), with the value set's exclusions applied as OCL applies them: the code is a member when one include's
+  evaluation holds it. A value set reached by several routes is prepared once for the request.
+- With a coding's own version, an include of its code system that can be at that version (it states that version or
+  a wildcard matching it; or states none, isn't forced, and the code system has that version) is evaluated at it, and
+  when one can, only those count, as the IG's version cases have it: an include of 1.x.x holds a 1.0.0 coding at 1.0.0.
+- Where OCL can't say, the answer is open (None), not a no: an include whose code system or version doesn't resolve,
+  or whose content is not present, unless what it lists leaves the code out; a fragment that doesn't have the code,
+  unless an import of the same include doesn't hold it; an import that can't be found, or is itself open; an
+  exclusion of the code whose code system doesn't resolve (one that lists codes or filters in a version it states
+  keeps to that version, as the exclusion itself would).
+- A filter OCL can't apply to the version an include is evaluated in is refused before anything is evaluated, as the
+  definition's error (vs-invalid: a regex that can't run, a property the code system doesn't have;
+  core.fhir.engine.definition.filter_refusal).
+- A value set OCL stores (StoredMembership) is read through its stored expansion, as the stored $validate-code reads
+  it (core.fhir.ops.validate_code.member).
+"""
+from collections import namedtuple
+
+from core.collections.models import Collection
+from core.common.versions import is_wildcard, matches as version_matches, order_key
+from core.fhir.engine import messages
+from core.fhir.engine.context import StoredRepository
+from core.fhir.engine.definition import DefinitionReader, StoredImport, ValueSetInfo, code_system_resolution, \
+    filter_refusal, has_code, unique
+from core.fhir.parameters import Coding
+from core.fhir.stored import StoredCodeSystemProvider, StoredValueSet, release_of, value_set_status
+from core.fhir.workspace.readers import readers_of
+from core.fhir.workspace.workspace import stored_forms
+
+# system, version, code; provider and concept (the code system's reader and its concept: None for a stored import's
+# member without one); vs_concept, the value set's own entry for it when enumerated; source, the include (its
+# `resolution`) it came from; row, the MemberRow OCL's evaluation selected (None for a stored import's member)
+Member = namedtuple('Member', 'system version code provider concept vs_concept source row', defaults=(None,))
+Membership = namedtuple('Membership', 'result members unknown')
+# An include at a version: `at`, the version it's evaluated at (None: as the version rules choose), its resolution, and
+# the Include itself
+At = namedtuple('At', 'at resolution include')
+
+
+def is_newer(version, than, algorithm=None):
+    """Whether `version` is newer than `than`, by the one order_key that orders both"""
+    key = order_key([version, than], algorithm)
+    return key(version) > key(than)
+
+
+class Include:  # pylint: disable=too-many-instance-attributes
+    """One include (or exclude) of a carried value set (a definition Part), evaluated by OCL for one code at a time."""
+
+    def __init__(self, membership, part):
+        self.membership, self.part = membership, part
+        self.system, self.stated, self.concepts, self.filters = \
+            part.system, part.version_stated, part.concepts, part.filters
+        self.resolutions, self.evaluations = {None: part.resolution}, {}
+        refusal = filter_refusal(membership.workspace, part)
+        if refusal is not None:  # a filter OCL can't apply to the version it's evaluated in
+            raise refusal
+        self.imports = [membership.membership_for(imported) for imported in part.imports]
+
+    @property
+    def workspace(self):
+        return self.membership.workspace
+
+    @property
+    def context(self):
+        return self.membership.context
+
+    # --- its code system ---
+    def resolution(self, at=None):
+        """Its code system's resolution (a CodeSystemResolution), at `at` when given (a coding's own version), else as
+        the version rules choose; None for an include of value sets alone."""
+        if not self.system:
+            return None
+        if at not in self.resolutions:
+            self.resolutions[at] = code_system_resolution(self.context, self.workspace, self.system, at, rules=False)
+        return self.resolutions[at]
+
+    def can_be(self, version):
+        """Whether it can be at a coding's own version: it is that version; or its wildcard, or (stating none, and not
+        forced) the versions known, include it."""
+        resolution = self.resolution()
+        if resolution is None or not version:
+            return False
+        if version == resolution.version:
+            return True
+        if resolution.how == 'forced':
+            return False
+        if self.stated:
+            return is_wildcard(self.stated) and version_matches(self.stated, version)
+        return version in resolution.known_versions
+
+    def at(self, version):
+        """Itself at a coding's own version when it can be at it, and its code system has it; else as the rules
+        choose (an At)."""
+        default = self.resolution()
+        if not self.can_be(version) or version == default.version:
+            return At(None, default, self)
+        alternate = self.resolution(version)
+        if alternate.provider is None:
+            return At(None, default, self)
+        refusal = filter_refusal(self.workspace, self.part, alternate)
+        if refusal is not None:  # a filter OCL can't apply to that version
+            raise refusal
+        return At(version, alternate, self)
+
+    # --- what it holds ---
+    def lists(self, code, provider=None):
+        """Whether its listing (if any) could name the code: as its code system compares codes; with that code system
+        unread, a code it lists in another case may be it."""
+        if not self.concepts:
+            return True
+        named = [item.get('code') for item in self.concepts if isinstance(item.get('code'), str)]
+        if code in named:
+            return True
+        fold = provider is None or not provider.is_case_sensitive()
+        return fold and code.casefold() in {item.casefold() for item in named}
+
+    def evaluated(self, key, item, at, codes, exclusions):  # pylint: disable=too-many-arguments
+        """The expansion of an include (as a compose gives it: `item`) of its code system alone, at `at`, narrowed to
+        `codes`, and with the value set's exclusions unless exclusions is False: once a request for `key`."""
+        key = (*key, at, exclusions)
+        if key not in self.evaluations:
+            references = self.workspace.item_references(self.membership.loaded, item, at_version=at, imports=False)
+            self.evaluations[key] = self.workspace.evaluate(self.membership.loaded, references, codes, exclusions)
+        return self.evaluations[key]
+
+    def held(self, source, code, exclusions=True):
+        """The MemberRow of the code in what its code system part selects (at source.at), after the value set's
+        exclusions unless exclusions is False; None when it's not there. The code is looked for in the forms OCL may
+        store it in, and, in a carried code system that isn't case-sensitive, as its reader spells it (Unicode folds
+        case, which a database comparison doesn't)."""
+        exclusions = exclusions and bool(self.membership.excludes)
+        codes = set(stored_forms(code))
+        provider = source.resolution.provider
+        if self.workspace.carried_resource(source.resolution.source_version) is not None and \
+                not provider.is_case_sensitive() and (concept := provider.locate(code)) is not None:
+            codes.add(provider.code(concept))
+        expansion = self.evaluated(('include', code), self.part.data, source.at, codes, exclusions)
+        return self.workspace.held_row(expansion, self.system, code, source.resolution.version,
+                                       source.resolution.source_version.id)
+
+    def member(self, source, row):
+        """A member read from the row OCL's evaluation selected (core.fhir.workspace.readers)."""
+        found = readers_of(self.workspace, self.context.deadline).members([row])
+        provider, concept = (found[0].provider, found[0].concept) if found else (source.resolution.provider, None)
+        code = provider.code(concept) if concept is not None else row.code
+        # in the release OCL's evaluation used, which a version parameter naming the repository otherwise than the
+        # include does may make another than the include's own resolution
+        return Member(self.system, row.version, code, provider, concept, self.entry_for(code, provider), source, row)
+
+    def entry_for(self, code, provider):
+        """The value set's own entry for a code it lists, matched as the release that supplied the member compares
+        codes (its provider), or None."""
+        fold = not provider.is_case_sensitive()
+        return next((item for item in self.concepts if item.get('code') == code or (
+            fold and isinstance(item.get('code'), str) and item['code'].casefold() == code.casefold())), None)
+
+    def holds(self, system, code, version=None):  # pylint: disable=too-many-return-statements
+        """
+        (its members with this code, the resolutions that kept the answer open, whether an import did, whether the
+        value set's exclusions took the code away). Its code system part is OCL's evaluation of it, narrowed to the
+        code; each value set it imports is asked about the code (an intersection, as FHIR defines it); then the
+        exclusions, as OCL applies them.
+        """
+        if not self.system:
+            return self.imported_holds(system, code, version)
+        if system != self.system:
+            return [], [], False, False
+        source = self.at(version)
+        resolution, provider = source.resolution, source.resolution.provider
+        if provider is None:  # can't be read: open, unless its listing settles it, or an import does
+            unknown = [resolution] if self.lists(code) else []
+            return [], [] if unknown and self.import_settles(system, code, version) else unknown, False, False
+        row = self.held(source, code, exclusions=False)
+        if row is None:  # a fragment can't say it hasn't the code, unless an import of the include does
+            fragment = provider.content_mode() == 'fragment' and self.lists(code, provider) and \
+                not has_code(self.workspace, resolution.source_version, code, provider)
+            if fragment and not self.import_settles(system, code, version):
+                return [], [resolution], False, False
+            return [], [], False, False
+        if self.imports:
+            found, still_open, unknown = self.imports_say(system, code, version)
+            if found is False:
+                return [], [], False, False
+            if still_open:
+                return [], unknown, True, False
+        row = self.held(source, code)
+        if row is None:
+            return [], [], False, True
+        return [self.member(source, row)], [], False, False
+
+    def imports_say(self, system, code, version):
+        """(False when an import doesn't hold the code, else the first import's members when all hold it; whether one
+        leaves it open; the resolutions that do)."""
+        still_open, unknown, members = False, {}, None
+        for imported in self.imports:
+            self.context.check_time()
+            found = imported.matches(system, code, version) if imported is not None else None
+            if found is not None and found.result is False:
+                return False, False, []
+            if found is None or found.result is None:
+                still_open = True
+                unknown.update((id(item), item) for item in (found.unknown if found else []))
+            elif members is None:
+                members = found.members
+        return (members if not still_open else None), still_open, list(unknown.values())
+
+    def import_answers(self, system, code, version):
+        """Each import's answer for the code (True, False, or None: open, or not found), as they're asked"""
+        return (imported.matches(system, code, version).result if imported is not None else None
+                for imported in self.imports)
+
+    def import_settles(self, system, code, version):
+        """Whether an import of the same include doesn't hold the code (which settles what its code system leaves
+        open): the imports are asked until one doesn't."""
+        return any(answer is False for answer in self.import_answers(system, code, version))
+
+    def imported_holds(self, system, code, version):
+        """An include of value sets alone: what they all hold (each member keeping its own include), unless the value
+        set's exclusions take it away, as OCL applies them to the member's code in the member's version."""
+        found, still_open, unknown = self.imports_say(system, code, version)
+        if found is False:
+            return [], [], False, False
+        if still_open:
+            return [], unknown, True, False
+        members = [member if member.source else member._replace(source=At(None, None, self)) for member in found or []
+                   if not self.membership.left_out(member)]
+        kept = [member for member in members if not self.membership.excludes or self.candidate_kept(member)]
+        return kept, [], False, bool(members) and not kept
+
+    def candidate_kept(self, member):
+        """Whether the value set's exclusions, as OCL applies them, leave a member found through an import: OCL's
+        evaluation of a reference to that code in that version, with the exclusions."""
+        item = {'system': member.system, 'concept': [{'code': member.code}]}
+        if member.version:
+            item['version'] = member.version
+        expansion = self.evaluated(('candidate', member.system, member.version, member.code), item, None,
+                                   set(stored_forms(member.code)), True)
+        return self.workspace.held_row(expansion, member.system, member.code, member.version,
+                                       member.row.source_version_id if member.row is not None else None) is not None
+
+    def may_remove(self, member):
+        """
+        As an exclude: whether it may take a member away though it can't say (else OCL's exclusion decides, or it
+        can't). Its code system part can't say when its code system can't be read, or is a fragment that hasn't the
+        code, and it lists the code (if it lists any); a value set it imports can't when its own answer is open. As
+        FHIR intersects them, any part that doesn't hold the code settles it: it doesn't remove it. One that lists
+        codes or filters in a version it states keeps to that version (with the value set's versionsMatch false, every
+        exclude does), as the exclusion itself would.
+        """
+        if self.system:
+            resolution = self.resolution()
+            if resolution.system != member.system or self.scoped_away(member, resolution):
+                return False
+        answers = []
+        for answer in self.import_answers(member.system, member.code, member.version):
+            if answer is False:  # it doesn't hold the code: no import after it can change that
+                return False
+            answers.append(answer)
+        if not self.system:
+            return None in answers
+        provider = resolution.provider
+        if provider is None or (provider.content_mode() == 'fragment' and not has_code(
+                self.workspace, resolution.source_version, member.code, provider)):
+            return self.lists(member.code, provider)
+        # its code system part can be read: open only if an import is, and that part selects the code
+        return None in answers and self.held(self.at(member.version), member.code, exclusions=False) is not None
+
+    def scoped_away(self, member, resolution):
+        """Whether, as an exclude, it keeps to a version it states that isn't the member's"""
+        versions_match = self.membership.definition.versions_match
+        scoped = versions_match == 'false' or (
+            bool(self.stated) and bool(self.concepts or self.filters) and versions_match != 'true')
+        return scoped and member.version != resolution.version
+
+    def check_filters_at(self, member):
+        """As an exclude OCL applies to a member's release (one stating no version, or of a version it doesn't keep
+        to): its filters are checked in that release too, as they are in its own (filter_refusal)."""
+        if not self.filters or not self.system or self.system != member.system or self.stated or \
+                self.membership.definition.versions_match == 'false':  # (then it keeps to its own release)
+            return
+        resolution = self.resolution()
+        if member.version is None or member.version == resolution.version:
+            return
+        alternate = self.resolution(member.version)
+        refusal = filter_refusal(self.workspace, self.part, alternate) if alternate.provider is not None else None
+        if refusal is not None:
+            raise refusal
+
+
+class ValueSetMembership:
+    """A carried (or built-in) value set's definition (a core.fhir.engine.definition.Definition), answering membership
+    through the request's workspace."""
+
+    def __init__(self, context, workspace, definition):
+        self.context, self.workspace, self.definition = context, workspace, definition
+        self.resource, self.data, self.url, self.version = \
+            definition.resource, definition.data, definition.url, definition.version
+        self.memo = {}
+        self.loaded = workspace.version_loaded(definition.resource)
+        self.includes = [Include(self, part) for part in definition.includes]
+        self.excludes = [Include(self, part) for part in definition.excludes]
+
+    def membership_for(self, imported):
+        """The membership of a value set an include imports (a Definition or a StoredImport), or None."""
+        if imported is None:
+            return None
+        if isinstance(imported, StoredImport):
+            self.workspace.import_of(self.loaded, imported.row)  # refuses a loop, as OCL's evaluation finds it
+            return StoredMembership(self.context, imported.row, imported.url)
+        return prepared(self.context, self.workspace, imported)
+
+    @property
+    def canonical(self):
+        return self.definition.canonical
+
+    # --- what it holds ---
+    def matches(self, system, code, version=None):
+        """
+        Membership of one code (a Membership), worked out once per request for each value set, however many routes
+        reach it. With a coding's own version, the includes of its code system that can be at that version are read at
+        it, and only they count; when none can, every include counts.
+        """
+        key = (system, code, version)
+        if key not in self.memo:
+            self.context.check_time()
+            self.memo[key] = self.membership(system, code, version)
+        return self.memo[key]
+
+    def includes_for(self, system, version):
+        if version and any(include.system == system and include.can_be(version) for include in self.includes):
+            return [include for include in self.includes if include.system != system or include.can_be(version)]
+        return self.includes
+
+    def membership(self, system, code, version):
+        members, unknown, still_open, excluded = {}, {}, False, False
+        for include in self.includes_for(system, version):
+            found, kept_open, imported_open, taken = include.holds(system, code, version)
+            # the same member reached by several routes counts once; through two includes, twice (each with what the
+            # value set says of it there)
+            members.update((member_key(item), item) for item in found)
+            unknown.update((id(item), item) for item in kept_open)
+            still_open, excluded = still_open or imported_open, excluded or taken
+        members, unknown = self.merged(list(members.values())), list(unknown.values())
+        if members:
+            return self.after_exclusions(members, unknown)
+        if excluded:  # a member the exclusions took away is out, whatever else is open
+            return Membership(False, [], unknown)
+        return Membership(None if unknown or still_open else False, [], unknown)
+
+    def after_exclusions(self, members, unknown):
+        """The Membership of members OCL's exclusions left: open where an exclusion can't say whether it takes each
+        away (with the code systems it couldn't read among the unknown), after its filters are checked in each
+        member's release."""
+        for exclude in self.excludes:
+            for member in members:
+                exclude.check_filters_at(member)
+        remaining = [member for member in members if not any(exclude.may_remove(member) for exclude in self.excludes)]
+        if remaining:
+            return Membership(True, remaining, unknown)
+        unread = unique(resolution for exclude in self.excludes if (resolution := exclude.resolution()) is not None
+                        and resolution.provider is None and any(exclude.may_remove(member) for member in members))
+        return Membership(None, members, unknown + unread)
+
+    def merged(self, members):
+        """With the value set's versionsMatch true, each code of a code system once, in the newest version that has
+        it (by the code system's version algorithm)."""
+        if self.definition.versions_match != 'true':
+            return members
+        kept = {}
+        for member in members:
+            key = (member.system, member.code)
+            algorithm = self.context.version_algorithm(member.system)
+            if key not in kept or is_newer(member.version or '', kept[key].version or '', algorithm):
+                kept[key] = member
+        return list(kept.values())
+
+    def left_out(self, member):
+        """Whether the value set's own rule compose.inactive false leaves a member found through an import out"""
+        if not self.definition.inactive_left_out:
+            return False
+        if member.provider is not None and member.concept is not None:
+            return member.provider.is_inactive(member.concept)
+        return bool((member.vs_concept or {}).get('inactive'))
+
+    def systems_for_code(self, code):
+        """The code systems in which the value set holds the code (to infer a coding's system). One it includes that
+        the request doesn't know stops inference (a 4xx, as the IG has it)."""
+        key = ('systems_for_code', code)
+        if key not in self.memo:
+            self.context.check_time()
+            systems = []
+            for include in self.includes:
+                resolution = include.resolution()
+                if resolution is not None and resolution.unknown_system:
+                    raise messages.issue('error', 'not-found', 'not-found',
+                                         'UNABLE_TO_INFER_CODESYSTEM_UNKNOWN_SYSTEM', system=include.system)
+                if include.system:
+                    systems.append(include.system)
+                for imported in include.imports:
+                    if imported is not None:
+                        systems += imported.systems_for_code(code)
+            self.memo[key] = [system for system in unique(systems) if self.matches(system, code).result]
+        return self.memo[key]
+
+    # --- what it reports: its definition's ---
+    @property
+    def issues(self):
+        return self.definition.issues
+
+    @property
+    def value_sets(self):
+        return self.definition.value_sets
+
+    def reachable(self):
+        """This value set's definition and those it imports, however deep (Definition.reachable)."""
+        return self.definition.reachable()
+
+
+class StoredMembership:
+    """A value set OCL stores (a collection version), through its stored expansion as the stored $validate-code reads
+    it: imported by a carried one, or a CodeableConcept's several codings checked against it."""
+    resource, data, issues = None, {}, ()
+
+    def __init__(self, context, collection_version, url):
+        self.context, self.collection_version = context, collection_version
+        self.provider = StoredValueSet(StoredRepository(collection_version, url), context)
+        self.url, self.version = self.provider.url(), self.provider.version()
+        self.value_sets = [ValueSetInfo(
+            self.url, self.version, value_set_status(collection_version), bool(collection_version.experimental), None)]
+
+    def matches(self, system, code, version=None):
+        from core.fhir.ops.validate_code import member  # pylint: disable=import-outside-toplevel
+        found = member(self.collection_version, Coding(system, code, version, None, None),
+                       self.context.stored.resolver)
+        if not found:
+            return Membership(False, [], [])
+        concept, release = found
+        provider = StoredCodeSystemProvider(release_of(concept, release), self.context.stored.resolver, system,
+                                            self.context.deadline)
+        return Membership(True, [Member(system, release, code, provider, provider.own(concept), None, None)], [])
+
+    def systems_for_code(self, code):
+        return self.provider.systems_for_code(code)
+
+    @staticmethod
+    def reachable():
+        return iter(())
+
+
+def member_key(member):
+    """What makes two members one: the same code in the same version, from the same include at the same version"""
+    source = member.source
+    return (member.system, member.version, member.code, id(source.include) if source else None,
+            source.at if source else None)
+
+
+def definitions_of(context, workspace):
+    """The request's DefinitionReader (core.fhir.engine.definition), one a workspace"""
+    if getattr(workspace, 'definitions', None) is None:
+        workspace.definitions = DefinitionReader(context, workspace)
+    return workspace.definitions
+
+
+def prepared(context, workspace, definition):
+    """The membership of a carried value set's definition, prepared once a request"""
+    memberships = workspace.__dict__.setdefault('memberships', {})
+    if definition.key not in memberships:
+        memberships[definition.key] = ValueSetMembership(context, workspace, definition)
+    return memberships[definition.key]
+
+
+def membership_of(context, workspace, target):
+    """What codes are checked against: a carried (or built-in) value set (a TxResource), or one OCL stores (a
+    StoredRepository), through its stored expansion."""
+    if isinstance(target, StoredRepository):
+        return StoredMembership(context, target.repository_version, target.url)
+    return prepared(context, workspace, definitions_of(context, workspace).read(target))
+
+
+def target_value_set(context, workspace):
+    """
+    The value set validated against: the inline valueSet, else the one url (and valueSetVersion, else
+    default-valueset-version) names, as the workspace resolves it: a carried (or built-in) value set (a TxResource), or
+    a StoredRepository for one OCL stores. One that isn't found is a 404.
+    """
+    params = context.params
+    if params.value_set is not None:
+        return context.resources.inline_value_set
+    url, _, piped = (params.url or '').partition('|')
+    version = params.value_set_version or piped or params.default_value_set_versions.get(url) or None
+    found = workspace.resolve(Collection, url, version) if url else None
+    if found is None:
+        raise messages.issue('error', 'not-found', 'not-found', 'Unable_to_resolve_value_Set_', http_status=404,
+                             value_set=f'{url}|{version}' if version else url)
+    return workspace.carried_resource(found) or StoredRepository(found, url, version)

@@ -8,14 +8,15 @@ import re
 from unittest.mock import patch
 
 from core.common.tests import OCLTestCase
-from core.fhir.engine import expand
+from core.fhir.engine import expand, operations, validate
 from core.fhir.engine.context import TxContext
 from core.fhir.engine.ig_fixtures import (
     deprecated_cs, deprecating_vs, draft_cs, fragment_cs, fragment_vs, overload_1, overload_2, overload_all,
     overload_all_merged, search_all, search_cs, search_filter, simple_active, simple_all, simple_enumerated,
-    simple_full, simple_isa, withdrawn_vs, engine_context)
+    simple_full, simple_isa, withdrawn_vs, engine_context, NothingStored)
 from core.fhir.engine.outcome import Issue
 from core.fhir.parameters import FhirParameters
+from core.fhir.workspace.membership import ValueSetMembership
 from core.fhir.workspace.workspace import Workspace
 
 SIMPLE_URL = 'http://hl7.org/fhir/test/CodeSystem/simple'
@@ -647,6 +648,25 @@ class SharedImportsTest(OCLTestCase):
                          ['code1', 'code2', 'code2a', 'code2aI', 'code2aII', 'code2b', 'code3'])
         self.assertEqual(len(checked), len(set(checked)))  # each value set once
         self.assertEqual(len(parameter(answer, 'used-valueset')), 25)  # 0, and a and b on each of 12 levels
+
+    def test_inferring_a_code_s_system_reads_each_value_set_once(self):
+        resources, top = self.resources()
+        inferred = []
+        original = ValueSetMembership.systems_for_code
+
+        def counted(membership, code):
+            if ('systems_for_code', code) not in membership.memo:  # worked out, not read from the memo
+                inferred.append(membership.canonical)
+            return original(membership, code)
+
+        parameters = FhirParameters([('tx-resource', resource) for resource in resources] + [
+            ('url', top), ('code', 'code1'), ('inferSystem', True)])
+        with patch.object(ValueSetMembership, 'systems_for_code', counted), \
+                patch('core.fhir.engine.operations.workspace_on', return_value=True):  # carried content on
+            answer = operations.run(validate.validate_value_set, parameters, NothingStored())
+        self.assertIn({'name': 'result', 'valueBoolean': True}, answer['parameters'])
+        self.assertTrue(inferred)
+        self.assertEqual(len(inferred), len(set(inferred)))  # each value set once
 
     def test_a_billion_routes_build_each_value_set_once(self):
         """OCL's build reads each imported value set once (core.fhir.workspace), however many routes lead to it"""
