@@ -50,6 +50,7 @@ from core.common.tasks import update_collection_active_concepts_count
 from core.common.tasks import update_collection_active_mappings_count
 from core.common.tasks import update_source_active_concepts_count, update_source_active_mappings_count, \
     update_active_count
+from core.common.search import CustomESSearch
 from core.common.tests import OCLTestCase, OCLAPITestCase, OCLAPITransactionTestCase
 from core.common.utils import to_owner_uri, get_falsy_values, drop_version, get_export_key_pattern, \
     to_snake_case, es_to_pks
@@ -1888,6 +1889,15 @@ class CollectionReferenceTest(OCLTestCase):
             for toggle, expected in ((False, field), (True, None)):
                 with self.subTest(prop=prop, toggle=toggle), search_options_toggle(toggle):
                     self.assertEqual(reference.get_filter_clause_property({'property': prop, 'op': '='}), expected)
+        # another spelling of exactMatch: set aside as before; with the toggle on, only the two spellings count
+        for toggle, expected in ((False, None), (True, False)):
+            with self.subTest(prop='ExactMatch', toggle=toggle), search_options_toggle(toggle):
+                self.assertEqual(reference.get_filter_clause_property({'property': 'ExactMatch', 'op': '='}), expected)
+        odd = CollectionReference(
+            system='/orgs/MyOrg/sources/MySource/', filter=[{'property': 'ExactMatch', 'value': 'true', 'op': '='}])
+        with search_options_toggle():
+            self.assertEqual(odd.get_filter_errors(), ["Filter property 'ExactMatch' is not supported."])
+            self.assertEqual(odd.unapplied_filters, [{'property': 'ExactMatch', 'op': '='}])
 
     def test_get_filter_errors(self):
         reference = CollectionReference(reference_type='concepts', filter=[
@@ -2187,6 +2197,31 @@ class CollectionReferenceTest(OCLTestCase):
         self.assertEqual(select(quoted_q, verbose), [])
         with search_options_toggle():
             self.assertEqual(select(quoted_q, verbose), [concept.id])
+        # `q`'s matches as master builds them: an option read in its search API spelling only, the matches AND-ed
+        exact = CustomESSearch.get_exact_match_criterion(
+            'MAPCODE9', ConceptDocument.get_match_phrase_attrs(), ConceptDocument.get_exact_match_attrs())
+        wildcard = CustomESSearch.get_wildcard_match_criterion('MAPCODE9', ConceptDocument.get_wildcard_search_attrs())
+        for prop, expected in (('exclude_wildcard', exact), ('excludeWildcard', exact & wildcard)):
+            with self.subTest(prop=prop):
+                reference = CollectionReference(filter=[
+                    {'property': 'q', 'value': 'MAPCODE9', 'op': '='}, {'property': prop, 'value': 'false', 'op': '='}])
+                criterion = reference._get_search_criterion(  # pylint: disable=protected-access
+                    'MAPCODE9', ConceptDocument)
+                self.assertEqual(criterion.to_dict(), expected.to_dict())
+
+    def test_get_concepts_a_filter_without_search_options_never_reads_the_toggle(self):
+        source = OrganizationSourceFactory()
+        concept = ConceptFactory(parent=source)
+        ConceptDocument().update([concept])
+
+        with patch.object(CollectionReference, 'is_search_options_on') as is_on:
+            for filters in ([{'property': 'page', 'value': '2', 'op': '='}],
+                            [{'property': 'q', 'value': concept.mnemonic, 'op': '='}]):
+                with self.subTest(filters=filters):
+                    reference = CollectionReference(system=source.uri, created_by=source.created_by, filter=filters)
+                    self.assertEqual(list(reference.get_concepts()[0].values_list('id', flat=True)), [concept.id])
+                    self.assertEqual(reference.translation, reference.translation)
+        is_on.assert_not_called()
 
     @patch('core.common.tasks.export_collection')
     def test_search_options_alone_in_an_expansion_by_the_toggle(self, _):
@@ -2223,7 +2258,8 @@ class CollectionReferenceTest(OCLTestCase):
         self.assertEqual(
             [env for env in ('dev', 'qa', 'demo', 'staging', 'who_staging', 'production') if fields[env]], [])
         self.assertFalse(CollectionReference.is_search_options_on())
-        Toggle.objects.filter(name=REFERENCE_SEARCH_OPTIONS_TOGGLE).update(dev=True)
+        Toggle.objects.filter(name=REFERENCE_SEARCH_OPTIONS_TOGGLE).update(
+            dev=True, qa=True, demo=True, staging=True, who_staging=True, production=True)
         self.assertTrue(CollectionReference.is_search_options_on())
 
     @staticmethod

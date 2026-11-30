@@ -1195,13 +1195,12 @@ class CollectionReference(models.Model):
         """What a `q` value matches, with the filter's search options applied as the search API applies them: exact
         matches, or wildcard matches too when excludeWildcard is false, or fuzzy matches too when excludeFuzzy is
         false (a reference matches exactly unless its filter says otherwise); searchMapCodes false leaves out map
-        codes. With REFERENCE_SEARCH_OPTIONS_TOGGLE on, a filter with search options came from a search URL, so its
-        text is read as the search API reads its own (trimmed, quotes dropped); wildcard and fuzzy matches always
-        read it so. A `q` alone, or any `q` with the toggle off, is matched as it is"""
+        codes. A filter with search options came from a search URL, so its text is read as the search API reads its
+        own (trimmed, quotes dropped), as are wildcard and fuzzy matches; a `q` alone is matched as it is. With
+        REFERENCE_SEARCH_OPTIONS_TOGGLE off, or no search option, as before"""
+        if not (self.has_search_option() and self.is_search_options_on()):
+            return self._get_search_criterion_as_before(val, document)
         text = str(val).strip().replace('"', '').replace("'", '')
-        has_options = any(
-            self.get_search_modifier(filter_def.get('property'))
-            for filter_def in self.filter or []) and self.is_search_options_on()  # pylint:disable=not-an-iterable
         include_wildcard = self.has_param_in_filter(EXCLUDE_WILDCARD_SEARCH_PARAM, FALSEY)
         include_fuzzy = self.has_param_in_filter(EXCLUDE_FUZZY_SEARCH_PARAM, FALSEY)
         exclude_search_map_codes = self.has_param_in_filter(SEARCH_MAP_CODES_PARAM, FALSEY)
@@ -1212,8 +1211,7 @@ class CollectionReference(models.Model):
             return _fields
 
         criteria = [CustomESSearch.get_exact_match_criterion(
-            text if has_options else val, document.get_match_phrase_attrs(),
-            clean_fields(document.get_exact_match_attrs()))]
+            text, document.get_match_phrase_attrs(), clean_fields(document.get_exact_match_attrs()))]
         if include_wildcard:
             criteria.append(CustomESSearch.get_wildcard_match_criterion(
                 CustomESSearch.get_search_string(text), clean_fields(document.get_wildcard_search_attrs())))
@@ -1223,6 +1221,36 @@ class CollectionReference(models.Model):
         criterion = None
         for _criterion in compact(criteria):
             criterion = _criterion if criterion is None else criterion | _criterion
+        return criterion
+
+    def _get_search_criterion_as_before(self, val, document):
+        """_get_search_criterion with REFERENCE_SEARCH_OPTIONS_TOGGLE off: an option read in the search API's spelling
+        (any case), the text as it is, the matches AND-ed"""
+        def has_param(param):
+            return any(
+                filter_def['property'].lower() == param.lower() and filter_def['value'] in FALSEY
+                for filter_def in self.filter)  # pylint:disable=not-an-iterable
+
+        include_wildcard = has_param(EXCLUDE_WILDCARD_SEARCH_PARAM)
+        include_fuzzy = has_param(EXCLUDE_FUZZY_SEARCH_PARAM)
+        exclude_search_map_codes = has_param(SEARCH_MAP_CODES_PARAM)
+
+        def clean_fields(_fields):
+            if exclude_search_map_codes:
+                return {key: value for key, value in _fields.items() if not key.endswith('map_codes')}
+            return _fields
+
+        criteria = [CustomESSearch.get_exact_match_criterion(
+            val, document.get_match_phrase_attrs(), clean_fields(document.get_exact_match_attrs())
+        )]
+        if include_wildcard:
+            criteria.append(
+                CustomESSearch.get_wildcard_match_criterion(val, clean_fields(document.get_wildcard_search_attrs())))
+        if include_fuzzy:
+            criteria.append(CustomESSearch.get_fuzzy_match_criterion(val, document.get_fuzzy_search_attrs(), 10000, 2))
+        criterion = None
+        for _criterion in compact(criteria):
+            criterion = _criterion if criterion is None else criterion & _criterion
         return criterion
 
     # a pasted search URL's search options: with REFERENCE_SEARCH_OPTIONS_TOGGLE on, they change how `q` matches, or
@@ -1244,6 +1272,12 @@ class CollectionReference(models.Model):
         return next((modifier for modifier in cls.SEARCH_MODIFIER_FILTER_PROPERTIES
                      if prop in (modifier, to_snake_case(modifier))), None)
 
+    def has_search_option(self):
+        """Whether any filter entry names a search option, in either spelling"""
+        return any(
+            self.get_search_modifier(filter_def.get('property'))
+            for filter_def in self.filter or [])  # pylint:disable=not-an-iterable
+
     def get_filter_clause_property(self, filter_def):
         """The property a filter entry matches on; None for a search modifier (exact_match, verbose and the like) or
         a parameter set aside; False for one that can't be applied: a property not allowed, or an op not allowed.
@@ -1257,6 +1291,8 @@ class CollectionReference(models.Model):
             return None
         is_modifier = bool(prop) and (
             to_snake_case(prop) == 'exact_match' or prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES)
+        if is_modifier and not self.get_search_modifier(prop) and self.is_search_options_on():
+            return False  # another spelling of exactMatch (ExactMatch): only the two spellings count
         if is_modifier or not prop or (
                 not prop.startswith('extras.') and prop not in self.get_allowed_filter_properties()):
             if prop and prop in self.get_allowed_filter_properties_but_need_case_switch():
@@ -1323,7 +1359,7 @@ class CollectionReference(models.Model):
                     is_searched = True
             if has_unapplied:
                 return resource_klass.objects.none()  # an entry it can't apply never leaves the others to widen it
-            if not is_searched and self.is_search_options_on():
+            if not is_searched and self.has_search_option() and self.is_search_options_on():
                 return queryset  # search options alone: all it has, as with no filter, indexed or not
             for ids in id_batches(queryset, 500):
                 # iterating on queryset because ES has max_clause limit default to 1024
