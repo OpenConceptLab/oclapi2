@@ -372,6 +372,22 @@ class ReadAsItIsTest(ImportsTestMixin, OCLTestCase):
         self.assertEqual(
             self.build(on(), **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2', 'code3'})
 
+    def test_a_version_recorded_both_as_named_and_as_chosen_is_one(self):
+        self.value_set(
+            VALUE_SET, [{'system': CODE_SYSTEM}, {'system': CODE_SYSTEM, 'version': '1.0.0'}], ['code1'],
+            explicit=[self.v100], evaluated=[self.v100])
+        self.import_reference()
+        self.assertEqual(self.build(on(), **{'check-system-version': f'{CODE_SYSTEM}|1.0.x'}), {'code1'})
+
+    def test_one_whose_own_force_system_version_may_have_moved_a_reference_is_evaluated_again(self):
+        value_set = self.imported()
+        expansion = value_set.expansion
+        expansion.parameters = {'force-system-version': f'{CODE_SYSTEM}|1.0.0'}
+        expansion.save()
+        self.import_reference()
+        self.assertEqual(self.build(on()), {'code1'})
+        self.assertEqual(self.build(on(), **{'check-system-version': f'{CODE_SYSTEM}|1.0.x'}), {'code1', 'code2'})
+
     def test_one_using_a_url_the_evaluation_has_content_of_its_own_for_is_evaluated_again(self):
         self.imported()
         self.import_reference()
