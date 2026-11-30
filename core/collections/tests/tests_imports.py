@@ -346,6 +346,17 @@ class ReadAsItIsTest(ImportsTestMixin, OCLTestCase):
         self.assertEqual(self.build(on()), {'code1', 'code2', 'code3'})
         self.assertEqual(self.build(off()), {'code1'})
 
+    def test_one_that_kept_two_versions_of_a_source_apart_is_read_as_it_is(self):
+        value_set = self.value_set(
+            VALUE_SET, [{'system': CODE_SYSTEM, 'version': '1.0.0'}, {'system': CODE_SYSTEM, 'version': '1.2.0'}],
+            ['code1'], explicit=[self.v100, self.v120])
+        stored = value_set.expansion
+        Expansion.objects.filter(id=stored.id).update(versions_apart=True)
+        ConceptMembership.objects.create(
+            expansion=stored, concept=self.concepts['code1'].get_latest_version(), source_version=self.v100)
+        self.import_reference()
+        self.assertEqual(self.build(on()), {'code1'})
+
     def test_one_using_a_url_the_evaluation_has_content_of_its_own_for_is_evaluated_again(self):
         self.imported()
         self.import_reference()
@@ -759,7 +770,44 @@ class NamespacedEvaluation(ExpansionEvaluation):
         return super().resolve(klass, url, namespace, version)
 
 
+class VersionedNamespacedEvaluation(ExpansionEvaluation):
+    """FHIR's rules, with a canonical URL naming, by namespace and version, the repo versions given"""
+
+    def __init__(self, url, versions):
+        super().__init__(fhir_rules=True)
+        self.url, self.versions = url, versions  # {(namespace, version or None): repo version}
+
+    def resolve(self, klass, url, namespace=None, version=None):
+        if url == self.url:
+            return self.versions.get((namespace, version)) or klass(), None
+        return super().resolve(klass, url, namespace, version)
+
+
 class NamespacesTest(ImportsTestMixin, OCLTestCase):
+    def test_a_reference_in_its_own_namespace_is_ruled_as_it_names_its_code_system(self):
+        """The canonical URL names repository A where the import's reference reads it, B where the importer does: the
+        importer's check for A's 2.0, by its OCL path, is the one that reaches the reference pinning A's 1.0"""
+        canonical = 'http://example.org/CodeSystem/shared'
+        first = OrganizationSourceFactory(organization=self.organization, canonical_url=canonical)
+        first_10, first_20 = (OrganizationSourceFactory(
+            mnemonic=first.mnemonic, organization=self.organization, version=version, released=True,
+            canonical_url=canonical) for version in ('1.0', '2.0'))
+        second = OrganizationSourceFactory(canonical_url=canonical)
+        second_10 = OrganizationSourceFactory(
+            mnemonic=second.mnemonic, organization=second.organization, version='1.0', released=True,
+            canonical_url=canonical)
+        evaluation = VersionedNamespacedEvaluation(canonical, {
+            ('a', None): first, ('a', '1.0'): first_10, ('a', '2.0'): first_20,
+            ('b', None): second, ('b', '1.0'): second_10})
+        value_set = self.value_set(VALUE_SET, [{'system': canonical, 'version': '1.0', 'namespace': 'a'}], ['code1'],
+                                   explicit=[first_10])
+        imports = ValueSetImports(evaluation, self.collection, {
+            'check-system-version': f'{canonical}|1.0,{first.uri}|2.0'})
+        imports.__dict__['namespace'] = 'b'
+        imports.root._namespaces[value_set.id] = 'b'  # pylint: disable=protected-access
+        self.assertFalse(imports.versions_hold(value_set, value_set.expansion))
+
+
     def test_parameters_name_in_an_imports_namespace_the_repository_they_name_in_the_importers(self):
         other = OrganizationSourceFactory(canonical_url=CODE_SYSTEM)
         evaluation = NamespacedEvaluation({CODE_SYSTEM: {'a': self.source, 'b': other}})

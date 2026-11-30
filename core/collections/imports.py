@@ -16,7 +16,7 @@ import. Without those rules a value set reference reads the imported version's d
       expansion built before OCL told the two apart recorded both as named;
   (2) nothing it recorded as unresolved is something the evaluation can now resolve: a URL it has content of its own
       for, or a repository a version parameter names;
-  (3) it used one version of each source;
+  (3) it kept versions apart (core.collections.member_versions), or used one version of each source;
   (4) it read no other value set. An expansion records which value set versions it read, not what they held then, so
       nothing about what it took from them, however deep (the versions they used, their loops), can be checked: such
       an expansion is always evaluated again, from what those value sets hold now.
@@ -350,7 +350,8 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
     def is_stable(self, version, stored):
         """Whether a version's default expansion may be read as it is: (1) to (4) in the module's list"""
         return not stored.recorded_explicit_collection_versions and not stored.recorded_evaluated_collection_versions \
-            and self.uses_one_version_per_source(stored) and not self.uses_own_url(version, stored) and \
+            and (stored.versions_apart or self.uses_one_version_per_source(stored)) and \
+            not self.uses_own_url(version, stored) and \
             self.versions_hold(version, stored) and not self.resolves_now(stored)
 
     @staticmethod
@@ -380,43 +381,37 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         return repository, canonical_key(url, repository)
 
     def versions_hold(self, version, stored):
-        """(1): each source version its default expansion used, as the version parameters leave it"""
-        from core.sources.models import Source
+        """(1): for each of the version's references to a code system, the version the version parameters now give it,
+        as an evaluation of them would (VersionRules.rule_for, by the reference's own keys), is one its default
+        expansion used, and check-system-version names each it used of that code system"""
+        from core.collections.models import CollectionReference
         rules = self.rules
-        if rules is None:
+        if rules is None or not (rules.force or rules.system_version or rules.check):
             return True
+        used = list(stored.recorded_source_versions)
         namespace = self.namespace_of(version)
-        chosen = self.chosen_keys(version) if rules.system_version or rules.check else set()
-        for used in stored.recorded_source_versions:
-            keys = (repository_key(used), self.keys_of(Source, used.canonical_url, namespace)[1])
-            if not self.source_holds(rules, keys, used, bool(chosen & set(keys))):
+        for system, reference_version, resource_version, reference_namespace in version.references.exclude(
+                system=None).values_list('system', 'version', 'resource_version', 'namespace').distinct():
+            reference = CollectionReference(
+                system=system, version=reference_version, resource_version=resource_version,
+                namespace=reference_namespace)
+            reference.set_evaluation(self.evaluation)
+            reference.__dict__['resolution_namespace'] = reference_namespace or namespace
+            if rules.applies_to(reference) and not self.reference_holds(rules, reference, used):
                 return False
         return True
 
-    def chosen_keys(self, version):
-        """The keys of the code systems the version's references name without a version"""
-        from core.collections.models import CollectionReference
-        from core.sources.models import Source
-        namespace = self.namespace_of(version)
-        named = {
-            (system, reference_namespace or namespace)
-            for system, reference_version, resource_version, reference_namespace in version.references.exclude(
-                system=None).values_list('system', 'version', 'resource_version', 'namespace').distinct()
-            if CollectionReference(
-                system=system, version=reference_version, resource_version=resource_version).is_versionless_expression
-        }
-        return {key for system, system_namespace in named for key in self.keys_of(Source, system, system_namespace)
-                if key}
-
     @staticmethod
-    def source_holds(rules, keys, version, chosen):
-        """Whether the version parameters leave a source version an expansion used, named by `keys`, as it is:
-        force-system-version gives it, check-system-version names it, and for one it chose (`chosen`),
-        system-version, else check-system-version, gives it"""
-        check = rules.check.find(*keys)
-        given = rules.force.find(*keys) or ((rules.system_version.find(*keys) or check) if chosen else None)
-        return (not given or (given.version is not None and given.version.id == version.id)) and (
-            not check or bool(check.spec and matches(check.spec, version.version)))
+    def reference_holds(rules, reference, used):
+        """Whether the version the rules give a reference is one of the source versions `used`, and its
+        check-system-version names each of them in its code system"""
+        rule = rules.rule_for(reference)
+        if rule and (rule.version is None or rule.version.id not in {used_version.id for used_version in used}):
+            return False
+        check = rules.check.find(*rules.keys_of(reference))
+        repository = reference.system_repository if check else None
+        return not check or not any(repository_key(used_version) == repository and not (
+            check.spec and matches(check.spec, used_version.version)) for used_version in used)
 
     def resolves_now(self, expansion):
         """(2): whether something it recorded as unresolved is what the evaluation's own content or a version
