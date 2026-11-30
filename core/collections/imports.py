@@ -41,8 +41,8 @@ import json
 from django.utils.functional import cached_property
 
 from core.collections.constants import VERSION_CHECK_FAILED_TYPE
-from core.collections.version_rules import DEFAULT_VALUESET_VERSION, PARAMETERS, VersionRules, entries_of, \
-    repository_key, repository_of
+from core.collections.version_rules import DEFAULT_VALUESET_VERSION, PARAMETERS, VersionRules, canonical_key, \
+    entries_of, repository_key, repository_of
 from core.common.utils import split_canonical
 from core.common.versions import matches
 
@@ -373,17 +373,28 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
                  for entry in entries]
         return any(self.evaluation.has_own(klass, split_canonical(url)[0]) for klass, url in urls)
 
+    def keys_of(self, klass, url, namespace):
+        """What a URL read in `namespace` names a repository by in the version parameters, as
+        VersionRules.keys_of names a reference's code system: its repository, and its canonical URL if it is one"""
+        repository = repository_of(klass, url, namespace, self.evaluation) if url else None
+        return repository, canonical_key(url, repository)
+
     def versions_hold(self, version, stored):
         """(1): each source version its default expansion used, as the version parameters leave it"""
+        from core.sources.models import Source
         rules = self.rules
         if rules is None:
             return True
-        chosen = self.chosen_repositories(version) if rules.system_version or rules.check else set()
-        return all(
-            self.source_holds(rules, used, repository_key(used) in chosen) for used in stored.recorded_source_versions)
+        namespace = self.namespace_of(version)
+        chosen = self.chosen_keys(version) if rules.system_version or rules.check else set()
+        for used in stored.recorded_source_versions:
+            keys = (repository_key(used), self.keys_of(Source, used.canonical_url, namespace)[1])
+            if not self.source_holds(rules, keys, used, bool(chosen & set(keys))):
+                return False
+        return True
 
-    def chosen_repositories(self, version):
-        """The keys of the repositories the version's references name without a version"""
+    def chosen_keys(self, version):
+        """The keys of the code systems the version's references name without a version"""
         from core.collections.models import CollectionReference
         from core.sources.models import Source
         namespace = self.namespace_of(version)
@@ -394,16 +405,16 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
             if CollectionReference(
                 system=system, version=reference_version, resource_version=resource_version).is_versionless_expression
         }
-        return {repository_of(Source, system, system_namespace, self.evaluation) for system, system_namespace in named}
+        return {key for system, system_namespace in named for key in self.keys_of(Source, system, system_namespace)
+                if key}
 
     @staticmethod
-    def source_holds(rules, version, chosen):
-        """Whether the version parameters leave a source version an expansion used as it is: force-system-version
-        gives it, check-system-version names it, and for one it chose (`chosen`), system-version, else
-        check-system-version, gives it"""
-        key = repository_key(version)
-        check = rules.check.get(key)
-        given = rules.force.get(key) or ((rules.system_version.get(key) or check) if chosen else None)
+    def source_holds(rules, keys, version, chosen):
+        """Whether the version parameters leave a source version an expansion used, named by `keys`, as it is:
+        force-system-version gives it, check-system-version names it, and for one it chose (`chosen`),
+        system-version, else check-system-version, gives it"""
+        check = rules.check.find(*keys)
+        given = rules.force.find(*keys) or ((rules.system_version.find(*keys) or check) if chosen else None)
         return (not given or (given.version is not None and given.version.id == version.id)) and (
             not check or bool(check.spec and matches(check.spec, version.version)))
 
@@ -423,8 +434,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
             if rules is None:
                 continue
             named = [rules.force, rules.system_version, rules.check] if klass is Source else [rules.value_set_versions]
-            if any(named) and repository_of(klass, url, entry.get('namespace'), self.evaluation) in set().union(
-                    *(set(given) for given in named)):
+            if any(named) and any(given.find(*self.keys_of(klass, url, entry.get('namespace'))) for given in named):
                 return True
         return False
 
@@ -452,10 +462,10 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         if rules is None:
             return False
         is_value_set = entry.get('type') == 'reference.valueset'
-        key = repository_of(
-            Collection if is_value_set else Source, entry.get('url') or '', entry.get('namespace'), self.evaluation)
+        keys = self.keys_of(Collection if is_value_set else Source, entry.get('url'), entry.get('namespace'))
         named = [rules.value_set_versions] if is_value_set else [rules.force, rules.system_version, rules.check]
-        return any(key in rules_of and rules_of[key].entry == parameter for rules_of in named)
+        rules_found = [rules_of.find(*keys) for rules_of in named]
+        return any(rule and rule.entry == parameter for rule in rules_found)
 
     def entries_of(self, reference):
         """What evaluating a reference's imports again found that this expansion's version parameters caused (a failed
@@ -472,9 +482,8 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
                     continue
                 if entry.get('type') == VERSION_CHECK_FAILED_TYPE:
                     # this expansion's own check, for the repository the entry's reference used
-                    rule = self.rules.check.get(repository_of(
-                        Source, entry.get('system') or '', entry.get('namespace'), self.evaluation)) if self.rules \
-                        else None
+                    rule = self.rules.check.find(*self.keys_of(Source, entry.get('system'), entry.get('namespace'))) \
+                        if self.rules else None
                     if not rule or rule.spec != entry.get('check'):
                         continue
                     propagated = entry
