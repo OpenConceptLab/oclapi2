@@ -9,7 +9,7 @@ from mock import patch, Mock
 
 import core.settings
 from core.common.cache import RedisCache, RefusingWrites
-from core.common.models import BatchIndexRun
+from core.common.models import BatchIndexRun, CelerySignalProcessor
 from core.common.tasks import delete_s3_objects, delete_organization, handle_save, handle_m2m_changed
 from core.concepts.documents import ConceptDocument
 from core.side_effects import SideEffectRefused, refusing_side_effects, refuse, is_search_read, \
@@ -96,6 +96,27 @@ class BulkIndexGuardTest(SimpleTestCase):
                     task(*args)
         registry.update.assert_not_called()
         registry.delete_related.assert_not_called()
+
+    @override_settings(TEST_MODE=False, ES_SYNC=True)
+    def test_the_signal_processor_skips_quietly_while_refusing(self):
+        """What's saved under the guard is rolled back: no index task per saved row, and no error logged for each"""
+        class Indexed:  # pylint: disable=too-few-public-methods
+            app_name, model_name, id, should_index = 'concepts', 'concept', 1, True
+
+        processor = CelerySignalProcessor(Mock())
+        with patch('core.common.models.registry') as registry, \
+                patch('core.common.models.handle_save') as save_task, \
+                patch('core.common.models.handle_m2m_changed') as m2m_task, \
+                patch('core.common.models.on_commit_reaching_write') as on_commit, \
+                patch('core.side_effects.logger') as logger:
+            registry.get_models.return_value = {Indexed}
+            with refusing_side_effects():
+                processor.handle_save(None, Indexed())
+                processor.handle_m2m_changed(None, Indexed(), 'post_add')
+            for called in (save_task.apply_async, m2m_task.apply_async, on_commit, logger.error):
+                called.assert_not_called()
+            processor.handle_m2m_changed(None, Indexed(), 'post_add')  # outside the guard: queued
+        m2m_task.apply_async.assert_called_once()
 
 
 class RefusingLocMemCache(RefusingWrites, LocMemCache):

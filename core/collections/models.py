@@ -7,7 +7,7 @@ from celery_once import AlreadyQueued
 from dirtyfields import DirtyFieldsMixin
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
-from django.core.exceptions import ValidationError
+from django.core.exceptions import ValidationError, PermissionDenied
 from django.db import models, transaction, OperationalError
 from django.db.models import UniqueConstraint, F, QuerySet, Max, Exists, OuterRef
 from django.db.models.functions import Coalesce
@@ -1026,7 +1026,7 @@ class CollectionReference(models.Model):
             return None
         key = (repo_version.__class__.__name__, repo_version.id)
         if key not in viewable_by_version:
-            viewable_by_version[key] = repo_version.can_view_all_content(self.created_by)
+            viewable_by_version[key] = self.evaluation.can_view(repo_version, self)
         return repo_version if viewable_by_version[key] else None
 
     def get_mappings(self, system_version=None):
@@ -1166,9 +1166,9 @@ class CollectionReference(models.Model):
                     cascade_params[attr] = get(self.cascade, attr)
             omit_if_exists_in = cascade_params.get('omit_if_exists_in')
             if omit_if_exists_in:
-                # a repo the reference's creator can't view is ignored, as if the expression didn't resolve
+                # a repo its viewer can't view is ignored, as if the expression didn't resolve
                 repo, _ = ConceptContainerModel.resolve_expression_to_version(omit_if_exists_in)
-                if get(repo, 'id') and not repo.has_view_access(self.created_by):
+                if get(repo, 'id') and not repo.has_view_access(self.viewer):
                     cascade_params.pop('omit_if_exists_in')
             map_types = get(self.cascade, 'map_types', None)
             exclude_map_types = get(self.cascade, 'exclude_map_types', None)
@@ -1311,12 +1311,12 @@ class CollectionReference(models.Model):
 
         return queryset
 
-    # returns intersection of system and valueset resources considering creator permissions
+    # returns intersection of system and valueset resources considering its viewer's permissions
     def get_resource_queryset_from_system_and_valueset(self, resource_relation, system_version=None):
         system_version = system_version or self.resolve_system_version
         valueset_versions = self.resolve_valueset_versions
         queryset = None
-        if system_version and system_version.can_view_all_content(self.created_by):
+        if system_version and self.evaluation.can_view(system_version, self):
             queryset = get(system_version, resource_relation).filter()
             if system_version.is_head and not self.resource_version:
                 queryset = queryset.filter(
@@ -1397,6 +1397,11 @@ class CollectionReference(models.Model):
         if self._evaluation is None:
             self._evaluation = ExpansionEvaluation()
         return self._evaluation
+
+    @property
+    def viewer(self):
+        """Who what it finds must be viewable by: its creator, or the caller of a request-time evaluation"""
+        return self.evaluation.viewer(self)
 
     def set_evaluation(self, evaluation):
         """The evaluation an expansion evaluates it under (None: the default again). What it resolved before is
@@ -1551,7 +1556,7 @@ class CollectionReference(models.Model):
     @cached_property
     def viewable_valueset_version_ids(self):
         return {
-            version.id for version in self.resolve_valueset_versions if version.can_view_all_content(self.created_by)}
+            version.id for version in self.resolve_valueset_versions if self.evaluation.can_view(version, self)}
 
     @cached_property
     def valueset_expansions(self):
@@ -1630,7 +1635,7 @@ class CollectionReference(models.Model):
             # with the toggle off, classified as before
             to_add = explicit if self.is_explicit_valueset(
                 valueset, self.is_expansion_locked_repo_version_on()) else evaluated
-            if version.id:
+            if version.id and not self.evaluation.hides(version):  # one it hides is unapplied, as not found
                 to_add.append(version)
             if valueset in unapplied:
                 entry = {'url': valueset, 'namespace': self.resolution_namespace, 'type': 'reference.valueset'}
@@ -2260,6 +2265,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         evaluates them. Without one, each resolves under its own default, as before. One open at request time
         indexes nothing and writes nothing back to the references or to health"""
         is_request_time = bool(evaluation and evaluation.is_request_time)
+        if is_request_time:
+            evaluation.check_own(self)
         index = index and not is_request_time
         include_refs, exclude_refs = self.to_ref_list_separated(references)
         explicit_valueset_versions = []
@@ -2338,12 +2345,14 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             namespace = owner_namespace
             evaluated_entry_keys.add((self.SYSTEM_VERSION_UNRESOLVED_TYPE,))
             for _system, version in self.resolve_system_version_entries(system_versions, namespace, build_evaluation):
+                # one an evaluation hides is answered as one not found
+                found = version if version.id and not (evaluation and evaluation.hides(version)) else None
                 # unresolved is None here too, as a reference resolving the same URL itself would get
-                _system_version_cache[f"{namespace or 'NONE'}-{_system}-NONE"] = version if version.id else None
-                if version.id:
-                    include_system_versions.append(version)
+                _system_version_cache[f"{namespace or 'NONE'}-{_system}-NONE"] = found
+                if found:
+                    include_system_versions.append(found)
                     system_versions_held_apart = system_versions_held_apart or held_apart(
-                        _system, version, namespace, build_evaluation)
+                        _system, found, namespace, build_evaluation)
                 else:
                     unresolved_system_versions.append({'url': _system, 'type': self.SYSTEM_VERSION_UNRESOLVED_TYPE})
         # the version parameters as FHIR's rules apply them: None without those rules, or without a parameter they
@@ -2448,7 +2457,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     )
             if ref_system_versions:
                 ref_system_versions = list(set(ref_system_versions))
-            if version_rules:
+            if evaluation and ref.system and ref_system_versions and all(map(evaluation.hides, ref_system_versions)):
+                # at request time, versions its caller can't view are answered as not found
+                ref_system_versions = []
+                unresolved_repo_versions.append({
+                    'url': ref.system, 'namespace': ref.resolution_namespace, 'version': ref.version,
+                    'type': 'reference.system'})
+            elif evaluation:
+                ref_system_versions = [version for version in ref_system_versions if not evaluation.hides(version)]
+            if version_rules:  # checked against the versions it uses, once those it may not view are left out
                 unresolved_repo_versions += version_rules.failed_checks(ref, ref_system_versions)
 
             _concepts = Concept.objects.none()
@@ -2511,8 +2528,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             return should_reevaluate and ref.is_plain_code_reference
 
         # told every code it will be given, so each source version is searched once, whatever runs they come in
-        code_batch = CodeReferenceBatch(
-            decode_string(ref.code) for ref in [*include_refs, *exclude_refs] if defers(ref))
+        code_batch = CodeReferenceBatch(ref for ref in [*include_refs, *exclude_refs] if defers(ref))
 
         def apply_code_batch(include):
             """The run of code references deferred so far, applied together: before any other reference, which may
@@ -2931,15 +2947,19 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     @classmethod
     def build_at_request_time(cls, collection_version, evaluation, parameters=None):
         """A new expansion of the collection version, built now under the evaluation, which must be open at request
-        time (ExpansionEvaluation.at_request_time): unindexed, with no write-back, health marks or tasks, and gone
-        once the evaluation closes"""
+        time (ExpansionEvaluation.at_request_time): unindexed, with no write-back, health marks or tasks, in what the
+        evaluation's caller can view, and gone once the evaluation closes. Refused for a version the evaluation may
+        not build (ExpansionEvaluation.can_build), which its caller should have answered as not found"""
         if not evaluation.is_request_time:
             raise ValueError('An expansion is built at request time only under an evaluation open at request time')
+        if not evaluation.can_build(collection_version):
+            raise PermissionDenied()
         expansion = cls(
             collection_version=collection_version, parameters=parameters or {}, mnemonic=generate_temp_version(),
             created_by=collection_version.updated_by, updated_by=collection_version.updated_by)
         expansion.clean()
         expansion.save()
+        evaluation.own_expansion_ids.add(expansion.id)
         expansion.seed_children(index=False, evaluation=evaluation)
         return expansion
 
