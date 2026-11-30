@@ -27,7 +27,7 @@ from core.collections.constants import (
     REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_NOT_SAVED_VALUESET_NOT_FOUND_FMT,
     REFERENCE_NOT_SAVED_VALUESET_NOT_EXPANDED_FMT, REFERENCE_FILTER_NOT_APPLIED, UNRESOLVED_FILTER_TYPE,
     EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS,
-    VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT)
+    VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT, UNRESOLVED_ENTRY_IDS)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
 from core.collections.imports import ValueSetImports, version_parameters, PROPAGATED_TYPES
 from core.collections.version_rules import DEFAULT_VALUESET_VERSION, VersionRules, canonical_key, held_apart, \
@@ -3337,7 +3337,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def get_unresolved_repo_versions_for(self, user):
         """The unresolved entries as `user` may read them: why a value set couldn't be applied only when they can
-        view it, else it answers as one not found"""
+        view it, else it answers as one not found. Ids OCL records for its own checks (UNRESOLVED_ENTRY_IDS) are left
+        out"""
         entries = []
         recorded = None
         for entry in self.unresolved_repo_versions or []:
@@ -3354,7 +3355,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 versions = self.get_valueset_entry_versions(entry.get('url'), entry.get('namespace'), recorded)
                 if not versions or not all(_version.has_view_access(user) for _version in versions):
                     entry = {key: value for key, value in entry.items() if key != 'reason'}
-            entries.append(entry)
+            entries.append({key: value for key, value in entry.items() if key not in UNRESOLVED_ENTRY_IDS})
         return entries
 
     def get_recorded_collection_versions(self):
