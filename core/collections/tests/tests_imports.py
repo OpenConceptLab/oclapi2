@@ -141,6 +141,10 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
         self.assertEqual(entries[0]['type'], VERSION_CHECK_FAILED_TYPE)
         self.assertEqual(entries[0]['via'], VALUE_SET)
         self.assertEqual(entries[0]['version'], '1.0.0')
+        self.assertEqual(entries[0]['version_id'], self.v100.id)  # the version the import used, by its id
+        read, = self.expansion.get_unresolved_repo_versions_for(None)
+        self.assertEqual(read, {key: value for key, value in entries[0].items()
+                                if key not in ('version_id', 'via_versions')})
         health = ExpansionHealth(self.expansion).compute()
         self.assertIn('version_check_failed', [reason['code'] for reason in health['reasons']])
 

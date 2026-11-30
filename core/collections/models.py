@@ -3347,8 +3347,6 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 route = list(Collection.objects.filter(id__in=ids))
                 if not ids or len(route) != len(ids) or not all(_version.has_view_access(user) for _version in route):
                     entry = {'type': entry.get('type'), 'via': entry['via']}
-                else:
-                    entry = {key: value for key, value in entry.items() if key != 'via_versions'}
             elif entry.get('reason') and entry.get('type') == 'reference.valueset':
                 if recorded is None:
                     recorded = self.get_recorded_collection_versions()
