@@ -34,9 +34,8 @@ expansion that already keeps versions apart. Until then, an exclusion removes th
   value sets and no system takes the first one's members, each in its version, that the others hold there.
 - A value set whose expansion was built without these rules holds each member in the versions it recorded for its
   source that contain that concept version; one none of them holds, in its source's HEAD when HEAD holds it or no
-  active version does (an older row OCL keeps for what took it), else in each active version that holds it
-  (unrecorded_placements). A reference with value sets is always evaluated: what was saved for it held them by concept
-  version.
+  live release does, else in each live release that holds it (unrecorded_placements). A reference with value sets is
+  always evaluated: what was saved for it held them by concept version.
 - Readers (health, comparison, FHIR's $expand) take a member with no membership left (its source version was
   deleted) as one whose version isn't known.
 - An add to an expansion built under other rules (the switch turned on or off since) rebuilds it, keeping the versions
@@ -155,16 +154,18 @@ def unrecorded_placements(members, recorded_ids):
     """
     For the concept members (a queryset) of an expansion that doesn't keep versions apart that no version it recorded
     holds: (those in their source's HEAD, (concept id, source version id) links for the others). A member is in its
-    source's HEAD when HEAD holds it, or no active version does (an older row OCL keeps for what took it); else in each
-    active version that holds it, as a row only a release holds is that release's, not HEAD's.
+    source's HEAD when HEAD holds it, or no live release does (released, active, not retired: an older row OCL keeps
+    for what took it, or one only a draft or retired version holds); else in each live release that holds it, as a row
+    only a release holds is that release's, not HEAD's.
     """
     from core.concepts.models import Concept
     links = Concept.sources.through.objects
+    live = links.filter(source__is_active=True, source__released=True, source__retired=False).exclude(
+        source__version=HEAD)
     unrecorded = members.exclude(sources__id__in=recorded_ids) if recorded_ids else members
     at_head = Exists(links.filter(concept_id=OuterRef('id'), source_id=OuterRef('parent_id'))) | ~Exists(
-        links.filter(concept_id=OuterRef('id'), source__is_active=True))
-    return unrecorded.filter(at_head), links.filter(
-        concept_id__in=unrecorded.exclude(at_head).values('id'), source__is_active=True)
+        live.filter(concept_id=OuterRef('id')))
+    return unrecorded.filter(at_head), live.filter(concept_id__in=unrecorded.exclude(at_head).values('id'))
 
 
 def legacy_memberships(expansion):
