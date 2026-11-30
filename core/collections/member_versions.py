@@ -33,8 +33,10 @@ expansion that already keeps versions apart. Until then, an exclusion removes th
   code system a request carries beside a stored one is loaded as such a copy, its concepts new rows. A reference with
   value sets and no system takes the first one's members, each in its version, that the others hold there.
 - A value set whose expansion was built without these rules holds each member in the versions it recorded for its
-  source that contain that concept version. A reference with value sets is always evaluated: what was saved for it
-  held them by concept version.
+  source that contain that concept version; one none of them holds, in its source's HEAD when HEAD holds it or no
+  active version does (an older row OCL keeps for what took it), else in each active version that holds it
+  (unrecorded_placements). A reference with value sets is always evaluated: what was saved for it held them by concept
+  version.
 - Readers (health, comparison, FHIR's $expand) take a member with no membership left (its source version was
   deleted) as one whose version isn't known.
 - An add to an expansion built under other rules (the switch turned on or off since) rebuilds it, keeping the versions
@@ -149,20 +151,35 @@ def rank_versions(versions):
             for index, version in enumerate(newest_first(of_source))}
 
 
+def unrecorded_placements(members, recorded_ids):
+    """
+    For the concept members (a queryset) of an expansion that doesn't keep versions apart that no version it recorded
+    holds: (those in their source's HEAD, (concept id, source version id) links for the others). A member is in its
+    source's HEAD when HEAD holds it, or no active version does (an older row OCL keeps for what took it); else in each
+    active version that holds it, as a row only a release holds is that release's, not HEAD's.
+    """
+    from core.concepts.models import Concept
+    links = Concept.sources.through.objects
+    unrecorded = members.exclude(sources__id__in=recorded_ids) if recorded_ids else members
+    at_head = Exists(links.filter(concept_id=OuterRef('id'), source_id=OuterRef('parent_id'))) | ~Exists(
+        links.filter(concept_id=OuterRef('id'), source__is_active=True))
+    return unrecorded.filter(at_head), links.filter(
+        concept_id__in=unrecorded.exclude(at_head).values('id'), source__is_active=True)
+
+
 def legacy_memberships(expansion):
     """(concept id, source version id) for each concept member of an expansion that doesn't keep versions apart: in the
-    versions it recorded for the concept's source that contain that concept version, else at its source's HEAD"""
+    versions it recorded for the concept's source that contain that concept version, else where
+    unrecorded_placements puts it"""
     from core.concepts.models import Concept
-    members = dict(expansion.concepts.values_list('id', 'parent_id'))
-    if not members:
-        return set()
+    members = expansion.concepts
     recorded = set(expansion.explicit_source_versions.values_list('id', flat=True)) | set(
         expansion.evaluated_source_versions.values_list('id', flat=True))
     pairs = set(Concept.sources.through.objects.filter(
-        source_id__in=recorded, concept_id__in=expansion.concepts.values('id')).values_list(
+        source_id__in=recorded, concept_id__in=members.values('id')).values_list(
         'concept_id', 'source_id')) if recorded else set()
-    held = {concept_id for concept_id, _ in pairs}
-    return pairs | {(concept_id, parent_id) for concept_id, parent_id in members.items() if concept_id not in held}
+    at_head, elsewhere = unrecorded_placements(members, recorded)
+    return pairs | set(at_head.values_list('id', 'parent_id')) | set(elsewhere.values_list('concept_id', 'source_id'))
 
 
 class MemberVersions:
@@ -513,9 +530,10 @@ class ImportedValueSet:
         if self.keeps_versions_apart:
             return list(Source.objects.filter(id__in=self.membership_ids('source_version_id')).order_by('id'))
         members = self.expansion.concepts
+        at_head, elsewhere = unrecorded_placements(members, self.recorded_ids)
         return list(Source.objects.filter(
-            Q(id__in=self.recorded_ids, concepts__in=members.values('id')) |
-            Q(id__in=members.exclude(sources__id__in=self.recorded_ids).values('parent_id'))).distinct().order_by('id'))
+            Q(id__in=self.recorded_ids, concepts__in=members.values('id')) | Q(id__in=at_head.values('parent_id')) |
+            Q(id__in=elsewhere.values('source_id'))).distinct().order_by('id'))
 
     def members_at(self, version):
         """Its concept members in `version` (legacy_memberships' versions for an expansion built without the rules)"""
@@ -525,9 +543,11 @@ class ImportedValueSet:
         members = self.expansion.concepts
         found = Q(id__in=members.filter(sources__id=version.id).values('id')) if version.id in self.recorded_ids \
             else Q(pk__in=[])
+        at_head, elsewhere = unrecorded_placements(members, self.recorded_ids)
         if version.version == HEAD:
-            found |= Q(id__in=members.filter(parent_id=version.id).exclude(
-                sources__id__in=self.recorded_ids).values('id'))
+            found |= Q(id__in=at_head.filter(parent_id=version.id).values('id'))
+        else:
+            found |= Q(id__in=elsewhere.filter(source_id=version.id).values('concept_id'))
         return Concept.objects.filter(found)
 
     @cached_property
