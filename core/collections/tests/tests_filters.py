@@ -11,6 +11,7 @@ from core.collections.filters import compile_regex, FilterRegexError, value_text
 from core.collections.models import CollectionReference, Collection
 from core.collections.parsers import CollectionReferenceExpressionStringParser
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
+from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
@@ -236,6 +237,19 @@ class DatabaseFilterTest(OCLTestCase):
         reference.filter_versions = [release]
         self.assertEqual(reference.unapplied_filters, [])  # reported as applied: it applies in the release
         self.assertEqual(reference.get_concepts()[0].count(), 0)  # but HEAD, which doesn't declare it, matches none
+
+    def test_what_a_private_source_declares_is_read_again_under_each_evaluation(self):
+        """A reference given another evaluation forgets the properties it read under the last: at request time each
+        reads only what its caller can view then"""
+        source = OrganizationSourceFactory(properties=[{'code': 'units'}], public_access=ACCESS_TYPE_NONE)
+        member = UserProfileFactory()
+        source.organization.members.add(member)
+        reference = self.reference([('units', '=', 'mg')], source)
+        for declared in ({'units'}, set()):
+            with ExpansionEvaluation(fhir_rules=True, caller=member).at_request_time(seconds=30) as evaluation:
+                reference.set_evaluation(evaluation)
+                self.assertEqual(reference.get_declared_filter_properties([source]), declared)
+            source.organization.members.remove(member)
 
     def test_an_invalid_filter_saved_unchecked_selects_nothing(self):
         reference = CollectionReference(

@@ -1804,7 +1804,7 @@ class CollectionReference(models.Model):
 
     def clear_resolution_cache(self):
         for attr in ('resolution_namespace', 'resolve_system_version', 'resolve_expression_system_version',
-                     *self.VALUESET_RESOLUTION_CACHE):
+                     '_declared_filter_properties', *self.VALUESET_RESOLUTION_CACHE):
             self.__dict__.pop(attr, None)
 
     @cached_property
