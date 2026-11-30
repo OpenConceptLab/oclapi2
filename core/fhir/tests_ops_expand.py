@@ -17,7 +17,7 @@ from lxml import etree
 from mock.mock import patch
 from rest_framework.test import APIClient
 
-from core.collections.models import Collection, CollectionReference, Expansion
+from core.collections.models import Collection, CollectionReference, ConceptMembership, Expansion
 from core.collections.tests.factories import ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase, OCLAPITransactionTestCase
@@ -410,6 +410,28 @@ class ExpandCases(OpsCorpusMixin):
         expansion.concepts.remove(row)
         self.assert_same_when_missing(answers, self.sent(requests))
 
+    def test_a_member_kept_apart_at_head_and_in_a_hidden_release_is_head_s(self):
+        """In an expansion that keeps versions apart, a row selected at HEAD and in a release the caller isn't shown is
+        listed once, as one HEAD alone selected; one only that release selected leaves no trace"""
+        hidden = source(self.ciel_org, 'CIEL', 'v3', released=True, canonical_url=CIEL, public_access=ACCESS_TYPE_NONE)
+        row = ConceptFactory(parent=self.ciel, mnemonic='117057', sources=[self.ciel_v2, hidden],
+                             names=[name('Kept apart', preferred=True)])
+        expansion = self.fevers_v1.expansion
+        Expansion.objects.filter(id=expansion.id).update(versions_apart=True)
+        expansion.concepts.add(row)
+        ConceptMembership.objects.create(expansion=expansion, concept=row, source_version=hidden)
+
+        def codes():
+            return [item['code'] for item in self.expansion(self.expand(url=FEVERS))['contains']].count('117057')
+
+        self.assertEqual(codes(), 0)
+        ConceptMembership.objects.create(expansion=expansion, concept=row, source_version=self.ciel)
+        self.assertEqual(codes(), 1)
+        deleted = source(self.ciel_org, 'CIEL', 'v4', released=True, canonical_url=CIEL, is_active=False)
+        row.sources.add(deleted)
+        ConceptMembership.objects.create(expansion=expansion, concept=row, source_version=deleted)
+        self.assertEqual(codes(), 1)  # a deleted public release that selected it too changes nothing
+
     def test_a_row_no_version_holds_stays_with_its_code_system(self):
         """An older row of a concept that no version holds any more, or only a deleted one (OCL keeps it for the value
         sets that took it), is a member wherever its code system is shown, as before"""
@@ -495,8 +517,7 @@ class ExpandCases(OpsCorpusMixin):
             response = self.expand(**({'url': FEVERS} if expression != 'url' else {}), **params)
             self.assert_outcome(response, 400, 'invalid', 'invalid-data')
             self.assertEqual(response.data['issue'][0]['expression'], [expression], params)
-        for parameter in ({'name': 'valueSet', 'resource': {'resourceType': 'ValueSet', 'status': 'active'}},
-                          {'name': 'context', 'valueUri': 'http://example.org/context'}):
+        for parameter in ({'name': 'context', 'valueUri': 'http://example.org/context'},):
             response = self.post_expand([{'name': 'url', 'valueUri': FEVERS}, parameter])
             self.assert_outcome(response, 400, 'not-supported', 'not-supported')
             self.assertEqual(response.data['issue'][0]['expression'], [parameter['name']])

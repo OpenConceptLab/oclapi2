@@ -9,10 +9,13 @@ The FHIR R4 wire form of the version-neutral (R5-shaped) answers core.fhir.ops b
   issues as an OperationOutcome.
 - $translate: result, message, and each match's equivalence (a ConceptMap relationship as R4's equivalence), concept
   and source.
+- $expand: the stored expansion of a value set version (expansion_value_set), or the engine's expansion of a value set
+  the request carries (engine_value_set), its R5 elements as the IG's cross-version extensions (core.fhir.engine.r4).
 """
 from core.concept_maps.constants import (
     EQUIVALENT, NOT_RELATED_TO, RELATED_TO, SOURCE_IS_BROADER, SOURCE_IS_NARROWER)
 from core.fhir.constants import FHIR_RELEASE
+from core.fhir.engine.r4 import value_set_r4
 from core.fhir.xml import prune
 
 # R5 relationship -> R4 equivalence, as HL7's R4/R5 ConceptMap conversion maps them: the target is wider than a source
@@ -248,3 +251,8 @@ def expansion_value_set(resource, answer):
         )) for member in answer['contains']],
     }
     return {**resource, 'expansion': present(expansion.items())}
+
+
+def engine_value_set(value_set):
+    """The engine's $expand answer (core.fhir.engine.expand: an R5-shaped ValueSet) as an R4 ValueSet."""
+    return value_set_r4(value_set)

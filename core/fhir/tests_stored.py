@@ -10,7 +10,7 @@ from django.test import override_settings
 
 from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
-from core.concepts.tests.factories import ConceptFactory
+from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
 from core.fhir.engine import api
 from core.fhir.engine.context import StoredContent
 from core.fhir.resolve import FhirResolver
@@ -131,6 +131,19 @@ class StoredProviderTest(HierarchyCorpusMixin, OCLTestCase):
                                    versioned_object=self.v1_rows['code2a'].versioned_object, sources=[self.v1])
         duplicate.sources.remove(self.simple)
         self.assertEqual(sorted(codes(provider, provider.iterate_all())), sorted(self.v1_rows))
+
+    def test_a_preferred_name_ranks_first_for_its_language(self):
+        """An untyped synonym in French doesn't outrank the preferred French name."""
+        row = self.v1_rows['code1']
+        ConceptNameFactory(concept=row, name='Synonyme 1', locale='fr', type=None)
+        ConceptNameFactory(concept=row, name='Affichage 1', locale='fr', locale_preferred=True, type='Fully-Specified')
+        value_set = {'resourceType': 'ValueSet', 'url': VS, 'version': '1', 'status': 'active',
+                     'compose': {'include': [{'system': SIMPLE, 'version': 'v1', 'concept': [{'code': 'code1'}]}]}}
+        response = self.client_for().post('/fhir/ValueSet/$expand', {'resourceType': 'Parameters', 'parameter': [
+            {'name': 'url', 'valueUri': VS}, {'name': 'tx-resource', 'resource': value_set},
+            {'name': 'displayLanguage', 'valueCode': 'fr'}]}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['expansion']['contains'][0]['display'], 'Affichage 1')
 
     def test_a_member_s_release(self):
         """The source version member() reports a member in, else its repository's HEAD."""

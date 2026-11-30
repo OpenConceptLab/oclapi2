@@ -56,7 +56,10 @@ class ValueSetExpandView(FhirOperationView):
     operation = staticmethod(expand)
 
     def adapter(self, answer):
-        """The answer as an R4 ValueSet: the value set version as a read shows it, with the expansion."""
+        """The answer as an R4 ValueSet: the value set version as a read shows it, with the expansion (the engine's
+        expansion, of a value set the request carries, as the engine made it)."""
+        if 'engine_value_set' in answer:
+            return r4.engine_value_set(answer['engine_value_set'])
         resource = ValueSetExpansionSerializer(
             answer['value_set'], context={'opaque_ids': namespace_of(self.kwargs) is None,
                                           'fhir_resolver': self.get_fhir_resolver()}).data

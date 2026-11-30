@@ -577,16 +577,18 @@ def page_size(query):
     return settings.FHIR_SEARCH_MAX_COUNT if count is None else min(count, settings.FHIR_SEARCH_MAX_COUNT)
 
 
-def within_search_timeout(build, too_costly=SEARCH_TOO_COSTLY):
+def within_search_timeout(build, too_costly=SEARCH_TOO_COSTLY, deadline=None):
     """
-    build() within FHIR_SEARCH_TIMEOUT_MS in all: each query it runs may take only the time the search has left, so a
-    search of several queries is bounded as a whole. A query the database cancels, or one with no time left, makes the
-    answer too costly (422), saying `too_costly`: the search's wording by default (an operation passes its own).
-    Inside a transaction (tests) the timeout would outlive the search, so it isn't set there.
+    build() within FHIR_SEARCH_TIMEOUT_MS in all (or by `deadline`, a time.monotonic() one): each query it runs may
+    take only the time the search has left, so a search of several queries is bounded as a whole. A query the database
+    cancels, or one with no time left, makes the answer too costly (422), saying `too_costly`: the search's wording by
+    default (an operation passes its own). Inside a transaction (tests) the timeout would outlive the search, so it
+    isn't set there.
     """
     if connection.vendor != 'postgresql' or connection.in_atomic_block:
         return build()
-    deadline = time.monotonic() + settings.FHIR_SEARCH_TIMEOUT_MS / 1000
+    if deadline is None:
+        deadline = time.monotonic() + settings.FHIR_SEARCH_TIMEOUT_MS / 1000
 
     def within_time_left(execute, sql, params, many, context):
         left = math.ceil((deadline - time.monotonic()) * 1000)
