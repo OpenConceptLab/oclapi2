@@ -263,6 +263,25 @@ class DatabaseFilterTest(OCLTestCase):
         self.assertEqual(reference.unapplied_filters, [])  # reported as applied: it applies in the release
         self.assertEqual(reference.get_concepts()[0].count(), 0)  # but HEAD, which doesn't declare it, matches none
 
+    def test_a_filter_is_reported_unapplied_in_a_version_evaluated_that_doesn_t_declare_it(self):
+        """As the filter reads it: what each version it's evaluated in declares, alone"""
+        source = OrganizationSourceFactory()
+        concept = ConceptFactory(parent=source, mnemonic='x', extras={'severity': 'high'})
+        declares, silent = (OrganizationSourceFactory(
+            mnemonic=source.mnemonic, organization=source.organization, version=version, properties=properties)
+            for version, properties in (('v1', [{'code': 'severity'}]), ('v2', [])))
+        for release in (declares, silent):
+            release.concepts.add(concept.get_latest_version())
+        reference = self.reference([('severity', '=', 'high')], source, version='v1')
+        unapplied = [{'property': 'severity', 'op': '='}]
+        self.assertEqual(reference.get_concepts(silent)[0].count(), 0)
+        for filter_versions, expected in (([silent], unapplied), ([declares], []), ([declares, silent], unapplied)):
+            reference.filter_versions = filter_versions
+            self.assertEqual(reference.unapplied_filters, expected, filter_versions)
+        reference = self.reference([('severity', '=', 'high')], source, version='v1', fhir_rules=False)
+        reference.filter_versions = [silent]
+        self.assertEqual(reference.unapplied_filters, unapplied)  # not a field OCL's own filters know
+
     def test_what_a_private_source_declares_is_read_again_under_each_evaluation(self):
         """A reference given another evaluation forgets the properties it read under the last: at request time each
         reads only what its caller can view then"""

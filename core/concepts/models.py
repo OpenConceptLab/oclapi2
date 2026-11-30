@@ -1592,10 +1592,10 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         whichever row the link names. Children: the version's rows that link to any row of this concept. Parents:
         those the version's rows of this concept link to; in the version views (no `members`, a source version's
         concepts), those its first row links to. `members`: the concepts the cascade walks. With as_at_head (a
-        collection's expansion, which can hold HEAD rows), each member's links are those get_hierarchy_ids reads for
-        it: a latest version also has its HEAD's, and a HEAD its latest version's; a reverse cascade also reads this
-        concept's own row, which can come from another expansion. Each set of rows is a union, not an OR, so each part
-        is read through its index.
+        collection's expansion, which can hold HEAD rows), each member's links are those get_level_hierarchy_ids reads
+        for it: a latest version also has its HEAD's, and a HEAD its latest version's; a reverse cascade also reads
+        this concept's own row, which can come from another expansion. Each set of rows is a union, not an OR, so each
+        part is read through its index.
         """
         if members is None:
             members = repo_version.concepts.all()

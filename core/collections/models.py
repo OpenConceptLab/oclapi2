@@ -1709,13 +1709,17 @@ class CollectionReference(models.Model):
 
     @property
     def unapplied_filters(self):
-        """[{property, op}] of the filter entries OCL can't apply, for a reference whose filter applies"""
+        """[{property, op}] of the filter entries OCL can't apply, for a reference whose filter applies. Under FHIR's
+        rules, one it can't apply in any version it's evaluated in (filter_versions, else its own), each read alone,
+        as _apply_database_filters reads what a version declares"""
         if not self.should_apply_filter() or not self.is_valid_filter():
             return []
+        each_version = [[version] for version in self.filter_versions or [
+            self.resolve_system_version]] if self.filters_in_database else [None]
         return [
             {'property': filter_def.get('property'), 'op': filter_def.get('op')}
             for filter_def in self.filter  # pylint: disable=not-an-iterable
-            if self.get_filter_clause_property(filter_def) is False
+            if any(self.get_filter_clause_property(filter_def, versions) is False for versions in each_version)
         ]
 
     def to_unresolved_filter(self):
