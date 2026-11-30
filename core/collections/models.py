@@ -601,10 +601,13 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             references = list(self.references.all())
             for reference in references:
                 reference._async = True  # pylint: disable=protected-access
-            if lock and head_expansion and any(reference.names_wildcard_version for reference in references) and \
-                    ExpansionEvaluation().fhir_rules:
-                # under FHIR's rules, its wildcard references keep the versions HEAD's picked (add_references)
-                expansion.explicit_source_versions.set(head_expansion.explicit_source_versions.filter(is_active=True))
+            wildcard_references = [reference for reference in references if reference.names_wildcard_version]
+            if lock and head_expansion and wildcard_references and ExpansionEvaluation().fhir_rules:
+                # under FHIR's rules, its wildcard references keep the versions HEAD's picked (add_references): those
+                # alone, not every version HEAD's expansion records
+                held = list(head_expansion.explicit_source_versions.filter(is_active=True))
+                expansion.explicit_source_versions.set(set(filter(None, (
+                    reference.get_kept_wildcard_version(held) for reference in wildcard_references))))
             expansion.add_references(references, index=False, force_reevaluate=True)
             self.replace_head_resources(expansion)
         return expansion
