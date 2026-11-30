@@ -95,6 +95,7 @@ class ExpansionEvaluation:
     """
     is_request_time = False
     deadline = None  # time.monotonic() by which a request-time evaluation ends
+    answers_caller = False  # while open at request time for its caller (at_request_time's for_caller)
 
     def __init__(self, fhir_rules=None, resolution=None, caller=None):
         self._fhir_rules = fhir_rules
@@ -104,7 +105,7 @@ class ExpansionEvaluation:
         self.viewable = {}  # (version class, version id, viewer id): what can_view answered while it's open
 
     @contextmanager
-    def at_request_time(self, seconds):
+    def at_request_time(self, seconds, for_caller=True):
         """
         Open for one request: in a transaction rolled back when it closes, so nothing it writes is kept, with side
         effects refused (core.side_effects: tasks, cache and search index writes, and on_commit hooks, which the
@@ -113,9 +114,13 @@ class ExpansionEvaluation:
         check it (check_deadline), and so does closing. Running out raises EvaluationTooCostly, once rolled back. It
         evaluates only expansions built under it (Expansion.build_at_request_time), at once, unindexed, with no
         write-back, health marks or tasks, and in what its caller can view. It doesn't open (EvaluationUnavailable)
-        once a link table's sequence reaches LINK_SEQUENCE_LIMIT, or can't be read.
+        once a link table's sequence reaches LINK_SEQUENCE_LIMIT, or can't be read. Not `for_caller`, it answers no
+        caller, as when an expansion built outside a request evaluates in it only so that nothing is kept: what each
+        reference finds is what its creator can view, as outside a request, and nothing is hidden or refused for the
+        caller.
         """
         outer = current_deadline()  # one this opens within: its own can't end later
+        outer_answers = self.answers_caller
         self.deadline = time.monotonic() + seconds if outer is None else min(time.monotonic() + seconds, outer)
         try:
             with transaction.atomic(), refusing_side_effects(lambda: self.deadline), \
@@ -129,12 +134,12 @@ class ExpansionEvaluation:
                     raise EvaluationUnavailable(
                         f"Link sequences near their 32-bit limit, or unreadable: {', '.join(near_limit)}")
                 self.check_deadline()
-                self.is_request_time = True
+                self.is_request_time, self.answers_caller = True, for_caller
                 try:
                     yield self
                     self.check_deadline()
                 finally:
-                    self.is_request_time = False
+                    self.is_request_time, self.answers_caller = False, outer_answers
                     transaction.set_rollback(True)
         except OperationalError as ex:
             if getattr(ex.__cause__, 'pgcode', None) != errorcodes.QUERY_CANCELED:
@@ -204,8 +209,8 @@ class ExpansionEvaluation:
                 'At request time only an expansion built under the evaluation is evaluated (build_at_request_time)')
 
     def viewer(self, reference):
-        """Who what a reference finds must be viewable by: its creator, or at request time the caller"""
-        return self.caller if self.is_request_time else reference.created_by
+        """Who what a reference finds must be viewable by: its creator, or at request time for its caller the caller"""
+        return self.caller if self.answers_caller else reference.created_by
 
     def can_view(self, version, reference=None):
         """Whether what's found in a repo version may reach whom it answers: the reference's viewer (viewer()), or
@@ -220,17 +225,18 @@ class ExpansionEvaluation:
 
     def can_build(self, collection_version):
         """Whether a collection version may be built at request time: its caller can view it, as the API's views
-        ask (has_view_access). A subclass with content of its own can let its own value sets through"""
-        return collection_version.has_view_access(self.caller)
+        ask (has_view_access); with no caller to answer (at_request_time's for_caller), any its references reached as
+        their creators view them. A subclass with content of its own can let its own value sets through"""
+        return not self.answers_caller or collection_version.has_view_access(self.caller)
 
     def hides(self, version):
         """At request time, whether a version the caller can't view is answered as one not found: it gives nothing,
         and the expansion records it as unresolved, not as a version it was evaluated in"""
-        return self.is_request_time and bool(getattr(version, 'id', None)) and not self.can_view(version)
+        return self.answers_caller and bool(getattr(version, 'id', None)) and not self.can_view(version)
 
     def viewer_id(self, reference):
         """viewer()'s id, None for anonymous, without loading a creator"""
-        return getattr(self.caller, 'id', None) if self.is_request_time else reference.created_by_id
+        return getattr(self.caller, 'id', None) if self.answers_caller else reference.created_by_id
 
     @cached_property
     def fhir_rules(self):

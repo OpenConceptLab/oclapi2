@@ -544,6 +544,24 @@ class RequestTimeVisibilityTest(OCLTestCase):
         members, versions = self.build()
         self.assertEqual((members, versions & {private_v2.id}), (set(), set()))
 
+    def test_opened_for_no_caller_it_views_as_each_reference_s_creator(self):
+        """Opened only so that nothing is kept (for_caller False), as an expansion built outside a request may: each
+        reference finds what its creator can view, nothing is hidden, and a collection no caller could view is built"""
+        parameters = {'system-version': self.v1.uri}
+        private_collection = OrganizationCollectionFactory(public_access=ACCESS_TYPE_NONE)
+        other_row = ConceptFactory(parent=self.private, mnemonic='q').get_latest_version()
+        other_row.sources.add(self.v1)
+        CollectionReference(  # by someone who can't view the private source: each creator is asked apart
+            collection=self.collection, system=self.private.uri, expression=self.private.uri, code='q',
+            created_by=UserProfileFactory()).save()
+        with ExpansionEvaluation().at_request_time(seconds=30, for_caller=False) as evaluation:
+            expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
+            self.assertEqual(set(expansion.concepts.values_list('id', flat=True)), {self.v1_row.id})
+            self.assertIn(self.v1, expansion.explicit_source_versions.all() | expansion.evaluated_source_versions.all())
+            Expansion.build_at_request_time(private_collection, evaluation)
+        self.assertFalse(evaluation.answers_caller)
+        self.assertEqual(self.build(parameters=parameters)[0], set())  # for a caller, as before
+
     def test_a_collection_the_caller_can_t_view_isn_t_built(self):
         private_collection = OrganizationCollectionFactory(public_access=ACCESS_TYPE_NONE)
         with ExpansionEvaluation().at_request_time(seconds=30) as evaluation, self.assertRaises(PermissionDenied):
