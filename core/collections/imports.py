@@ -41,6 +41,7 @@ import json
 from django.utils.functional import cached_property
 
 from core.collections.constants import VERSION_CHECK_FAILED_TYPE
+from core.collections.evaluation import narrowing_of
 from core.collections.version_rules import DEFAULT_VALUESET_VERSION, FORCE_SYSTEM_VERSION, PARAMETERS, VersionRules, \
     canonical_key, entries_of, repository_key, repository_of
 from core.common.utils import split_canonical
@@ -337,7 +338,8 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
             built_with = self.evaluation.built.get(stored.id) if stored else None
             if stored is None or not self.evaluates:
                 self.read[version.id] = stored
-            elif built_with is not None and built_with == self.signature:  # a carried one, built for the request
+            elif built_with is not None and built_with == (self.signature, narrowing_of(self.evaluation)):
+                # a carried one, built for the request under the same parameters and narrowing
                 self.read[version.id] = stored
                 self.reporting_ids.add(version.id)
             elif built_with is None and self.is_stable(version, stored):
@@ -452,9 +454,8 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         stored = self.default_expansion(version)
         parameters = self.parameters_for(version)
         if self.evaluation.is_request_time:
-            codes = self.evaluation.codes  # what it holds, narrowed to them (ExpansionEvaluation.narrowed_to)
-            key = (version.id, json.dumps(parameters, sort_keys=True, default=str),
-                   None if codes is None else frozenset(codes))
+            # what it holds, narrowed to the codes its evaluation is (ExpansionEvaluation.narrowed_to)
+            key = (version.id, json.dumps(parameters, sort_keys=True, default=str), narrowing_of(self.evaluation))
             if key not in self.evaluation.imports:  # not again for another expansion of this evaluation
                 with self.evaluation.importing((*self.chain, version.id)):
                     self.evaluation.imports[key] = Expansion.build_at_request_time(

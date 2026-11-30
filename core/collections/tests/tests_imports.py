@@ -367,6 +367,22 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
                 self.collection, evaluation, {'system-version': f'{CODE_SYSTEM}|1.0.0'})
             self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'code1', 'code2'})
 
+    def test_one_built_under_another_narrowing_is_evaluated_again(self):
+        """A carried value set's expansion built narrowed to code2 isn't what its importer, narrowed to code3, reads"""
+        evaluation = on()
+        parameters = {'system-version': f'{CODE_SYSTEM}|1.2.0'}
+        with evaluation.at_request_time(30):
+            with evaluation.narrowed_to({'code2'}):
+                built = Expansion.build_at_request_time(self.value_set_version, evaluation, parameters)
+            self.assertEqual(set(built.concepts.values_list('mnemonic', flat=True)), {'code2'})
+            Collection.objects.filter(id=self.value_set_version.id).update(expansion_uri=built.uri)
+            with evaluation.narrowed_to({'code3'}):
+                expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
+            self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'code3'})
+            with evaluation.narrowed_to({'code2'}):
+                expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
+            self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'code2'})
+
 
 class ReadAsItIsTest(ImportsTestMixin, OCLTestCase):
     """The other conditions for reading an import's default expansion as it is"""

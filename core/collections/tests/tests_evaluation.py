@@ -15,7 +15,7 @@ from mock import patch, PropertyMock, Mock
 from psycopg2 import sql as psycopg2_sql
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, REFERENCE_FOUND_NOTHING, \
-    REFERENCE_EXCLUDED_BY_PARAMETERS
+    REFERENCE_EXCLUDED_BY_PARAMETERS, RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE
 from core.collections.evaluation import ExpansionEvaluation, EvaluationTooCostly, EvaluationUnavailable, \
     LINK_SEQUENCE_TABLES, link_sequence_usage, STATEMENT_TIMEOUT_MARGIN
 from core.collections.models import CollectionReference, Expansion, Collection, ExpansionTextFilterParameter
@@ -1114,3 +1114,29 @@ class NarrowedEvaluationTest(OCLTestCase):
         CollectionReference(collection=self.collection, expression=release.uri, valueset=[release.uri]).save()
         self.assertEqual(self.members({'C1'}), {'c1'})
         self.assertEqual(self.members({'c2'}), set())
+
+    def test_a_cascade_starts_from_all_it_selects_and_what_it_reaches_is_narrowed(self):
+        """A reference to c1 that cascades to the concept its mapping reaches (c2): narrowed to c2, it still starts from
+        c1, and what it reaches is narrowed"""
+        c1, c2 = (Concept.objects.get(parent=self.source, mnemonic=code, id=F('versioned_object_id')) for code in
+                  ('c1', 'c2'))
+        MappingFactory(from_concept=c1, to_concept=c2, parent=self.source)
+        self.reference(code='c1', cascade='sourcetoconcepts')
+        self.assertEqual(self.members(), {'c1', 'c2'})
+        self.assertEqual(self.members({'c2'}), {'c2'})
+        self.assertEqual(self.members({'c1'}), {'c1'})
+
+    def test_a_pinned_concept_version_narrowed_away_selects_nothing_and_is_not_unresolved(self):
+        """Narrowed away, a reference to a concept version selects nothing, as it would were its selection narrowed:
+        not a version its source doesn't hold, whose saved concepts would be read instead"""
+        Toggle.objects.update_or_create(
+            name=RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE, defaults={'dev': True, 'is_active': True})
+        c1 = Concept.objects.get(parent=self.source, mnemonic='c1', id=F('versioned_object_id'))
+        self.reference(code='c1', resource_version=c1.get_latest_version().version)
+        for codes, members in (({'c2'}, set()), ({'c1'}, {'c1'}), (None, {'c1'})):
+            with self.subTest(codes=codes):
+                with ExpansionEvaluation(fhir_rules=True).at_request_time(seconds=30) as evaluation:
+                    with evaluation.narrowed_to(codes):
+                        expansion = Expansion.build_at_request_time(self.collection, evaluation)
+                        self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), members)
+                        self.assertEqual(expansion.unresolved_repo_versions or [], [])

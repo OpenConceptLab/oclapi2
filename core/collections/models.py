@@ -31,7 +31,7 @@ from core.collections.constants import (
     EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS,
     VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT, UNRESOLVED_ENTRY_IDS,
     REFERENCE_SEARCH_OPTIONS_TOGGLE)
-from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
+from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch, narrowing_of
 from core.collections.imports import ValueSetImports, version_parameters, PROPAGATED_TYPES
 from core.collections.version_rules import DEFAULT_VALUESET_VERSION, FORCE_SYSTEM_VERSION, VersionRules, \
     canonical_key, entries_of, held_apart, repository_key, repository_of
@@ -1039,7 +1039,8 @@ class CollectionReference(models.Model):
         if concept_queryset is None:
             return Concept.objects.none(), mapping_queryset
 
-        concept_queryset = self.narrow_to_evaluation_codes(concept_queryset, system_version)
+        if not self.cascade:  # a cascade starts from all the reference selects: what it reaches is narrowed below
+            concept_queryset = self.narrow_to_evaluation_codes(concept_queryset, system_version)
         if self.code:
             concept_queryset = self.filter_by_code(concept_queryset, system_version)
             if self.resource_version:
@@ -1052,6 +1053,8 @@ class CollectionReference(models.Model):
         if self.cascade:
             concept_queryset, mapping_queryset = self._apply_cascade(
                 concept_queryset, mapping_queryset, system_version, valueset_versions)
+            # what it reaches may be in other sources, so no one source says how to compare codes
+            concept_queryset = self.narrow_to_evaluation_codes(concept_queryset, None)
         if self.transform:
             concept_queryset, mapping_queryset = self._apply_transform(
                 concept_queryset, mapping_queryset, system_version)
@@ -1378,14 +1381,22 @@ class CollectionReference(models.Model):
 
     def narrow_to_evaluation_codes(self, concept_queryset, system_version):
         """The concepts with one of the codes its evaluation is narrowed to (ExpansionEvaluation.narrowed_to), ignoring
-        case as ignores_code_case says, or, with no source version to say (a reference to value sets alone, whose
-        concepts may come from several), ignoring it; all of them when it isn't narrowed"""
+        case as ignores_code_case says, or, with no source version to say (a reference to value sets alone, or what a
+        cascade reaches, whose concepts may come from several), ignoring it; all of them when it isn't narrowed"""
         codes = self.evaluation.codes
         if codes is None:
             return concept_queryset
         if system_version is None or self.ignores_code_case(system_version):
             return concept_queryset.filter(In(Lower('mnemonic'), {code.lower() for code in codes}))
         return concept_queryset.filter(mnemonic__in=codes)
+
+    @property
+    def is_narrowed_away(self):
+        """Whether its evaluation is narrowed to codes (ExpansionEvaluation.narrowed_to) that its own code isn't one of,
+        in any case: it then selects nothing, and isn't unresolved for that"""
+        codes = self.evaluation.codes
+        return codes is not None and bool(self.code) and not self.is_mapping and \
+            decode_string(self.code).lower() not in {code.lower() for code in codes}
 
     def filter_by_code(self, concept_queryset, system_version):
         """Its concepts with its code: exactly, else, as ignores_code_case says, ignoring case"""
@@ -3098,7 +3109,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                         _mappings = _mappings.union(__mappings)
                     _mappings = Mapping.objects.filter(id__in=_mappings.values_list('id', flat=True))
                 if resolve_by_resource_version and ref.is_resource_versioned and not ref.unapplied_valuesets and \
-                        not (_mappings if ref.is_mapping else _concepts).exists():
+                        not ref.is_narrowed_away and not (_mappings if ref.is_mapping else _concepts).exists():
                     unresolved_repo_versions.append(ref.to_unresolved_resource_version())
                     ref.unresolved_reason = REFERENCE_VERSION_NOT_HELD
                     return ref.concepts.filter(), ref.mappings.filter()
@@ -3676,8 +3687,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         if locks_of:
             expansion.evaluated_source_versions.set(locks_of.evaluated_source_versions.all())
             expansion.evaluated_collection_versions.set(locks_of.evaluated_collection_versions.all())
-        # so an import of the version reads it as it is when its importer is evaluated under the same parameters
-        evaluation.built[expansion.id] = json.dumps(version_parameters(expansion.parameters), sort_keys=True)
+        # so an import of the version reads it as it is when its importer is evaluated under the same parameters,
+        # narrowed to the same codes (ExpansionEvaluation.narrowed_to)
+        evaluation.built[expansion.id] = (json.dumps(version_parameters(expansion.parameters), sort_keys=True),
+                                          narrowing_of(evaluation))
         evaluation.own_expansion_ids.add(expansion.id)
         expansion.seed_children(index=False, evaluation=evaluation)
         return expansion

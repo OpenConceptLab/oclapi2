@@ -81,6 +81,11 @@ def refusing_on_commit():
             wrapper.on_commit = outer
 
 
+def narrowing_of(evaluation):
+    """The codes an evaluation is narrowed to (ExpansionEvaluation.narrowed_to), as a key: None when it isn't"""
+    return None if evaluation.codes is None else frozenset(evaluation.codes)
+
+
 class ExpansionEvaluation:
     """
     How one expansion is evaluated. A caller that passes none gets this default, which evaluates as OCL always has.
@@ -114,7 +119,8 @@ class ExpansionEvaluation:
         self.caller = caller if getattr(caller, 'is_authenticated', False) else None
         self.own_expansion_ids = set()  # those built under it at request time (Expansion.build_at_request_time)
         self.viewable = {}  # (version class, version id, viewer id): what can_view answered while it's open
-        self.built = {}  # expansion id: the version parameters it was built under at request time under this
+        # expansion id: (the version parameters, the codes it's narrowed to) it was built under at request time under it
+        self.built = {}
         # (collection version id, parameters, the codes it's narrowed to): an import evaluated at request time under it
         self.imports = {}
 
@@ -247,7 +253,9 @@ class ExpansionEvaluation:
         While open, each reference evaluated under it selects only its concepts with one of these codes, as if what it
         selects were then narrowed to them (CollectionReference.narrow_to_evaluation_codes; CodeReferenceBatch for a
         reference to one code), so asking whether a few codes are members never reads or writes the whole of a source.
-        Codes are kept in any case where the source may ignore it: the caller matches the case it means.
+        It never leaves out a member whose code is one of them as the reference compares codes. Where no one source says
+        how to compare them (a reference to one code, to value sets alone, or what a cascade reaches), it keeps any
+        case, so it may keep a member whose code differs only in case: the caller matches the case it means.
         """
         outer = self.codes
         self.codes = None if codes is None else set(codes)
