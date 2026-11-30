@@ -103,8 +103,9 @@ class ExpansionEvaluation:
 
     at_request_time() opens it for one request.
 
-    codes: None, or the codes (decoded, as OCL stores them) every reference evaluated under it is narrowed to, while
-    narrowed_to() sets them.
+    codes: None, or the codes every reference evaluated under it is narrowed to, while narrowed_to() sets them. They're
+    compared with concepts' codes as OCL stores them (a reference's own code decoded), so a caller with a code spelled
+    otherwise gives each form OCL may store it in (FHIR's: core.fhir.ops.concepts.stored_codes).
     """
     is_request_time = False
     deadline = None  # time.monotonic() by which a request-time evaluation ends
