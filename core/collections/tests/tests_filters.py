@@ -419,53 +419,6 @@ class DatabaseFilterTest(OCLTestCase):
             self.codes(('concept', '=', 'A1'), ('exactMatch', '=', 'on'), ('exclude_wildcard', '=', 'true'),
                        ('page', '=', '2'), ('verbose', '=', 'true')), ['A1'])
 
-    def test_search_options_alone_select_what_no_filter_selects(self):
-        unfiltered = sorted(CollectionReference(
-            system=self.source.uri, version='HEAD', created_by=self.source.created_by).get_concepts()[0].values_list(
-                'mnemonic', flat=True))
-        self.assertEqual(unfiltered, ALL_CODES)
-        for prop in ('excludeWildcard', 'exclude_wildcard', 'includeSearchMeta', 'include_search_meta', 'exactMatch',
-                     'searchMapCodes', 'search_map_codes', 'verbose', 'page'):
-            for fhir_rules in (True, False):
-                with self.subTest(prop=prop, fhir_rules=fhir_rules):
-                    self.assertEqual(self.codes((prop, '=', 'true'), fhir_rules=fhir_rules), ALL_CODES)
-        self.assertEqual(
-            self.codes(('excludeFuzzy', '=', 'true'), ('concept_class', 'in', 'Test')), ['D4', 'E5'])
-
-    def test_search_options_alone_in_a_release_select_what_no_filter_selects(self):
-        source = OrganizationSourceFactory()
-        concept = ConceptFactory(parent=source, mnemonic='X1')
-        release = OrganizationSourceFactory(
-            mnemonic=source.mnemonic, organization=source.organization, version='v1', released=True)
-        release.concepts.add(concept.get_latest_version())
-        for fhir_rules in (True, False):
-            with self.subTest(fhir_rules=fhir_rules), patch.object(
-                    CollectionReference, 'is_intensional_resource_versions_on', return_value=False):
-                ids = {}
-                for filters in ([], [('includeSearchMeta', '=', 'true')]):
-                    reference = self.reference(filters, source, fhir_rules=fhir_rules, version=None)
-                    ids[bool(filters)] = sorted(reference.get_concepts()[0].values_list('id', flat=True))
-                self.assertEqual(ids[True], [concept.get_latest_version().id])
-                self.assertEqual(ids[True], ids[False])
-
-    def test_search_options_ops_are_checked_as_without_fhir_rules(self):
-        for prop in ('excludeWildcard', 'exclude_fuzzy'):
-            for fhir_rules in (True, False):
-                with self.subTest(prop=prop, fhir_rules=fhir_rules):
-                    reference = self.reference([(prop, 'regex', 'x')], self.source, fhir_rules=fhir_rules)
-                    self.assertEqual(reference.get_filter_errors(), [
-                        f"Filter op 'regex' is not supported for property '{prop}'. Use one of: =, in."])
-                    self.assertEqual(reference.get_concepts()[0].count(), 0)
-        for fhir_rules in (True, False):  # a pasted parameter, likewise
-            reference = self.reference([('page', 'regex', 'x')], self.source, fhir_rules=fhir_rules)
-            self.assertIn(
-                "Filter op 'regex' is not supported for property 'page'. Use one of: =, in.",
-                reference.get_filter_errors())
-            self.assertEqual(reference.get_concepts()[0].count(), 0)
-        self.assertEqual(self.reference([('excludeWildcard', 'in', ' , ')], self.source).get_filter_errors(), [
-            "Filter op 'in' for property 'excludeWildcard' has no values."])
-        self.assertEqual(self.codes(('exclude__wildcard', '=', 'true')), [])  # not an option's spelling
-
     def test_switched_off_every_new_op_is_refused_as_before(self):
         for op, value in (('not-in', 'x'), ('exists', 'true'), ('regex', 'x.*'), *(
                 (hierarchy_op, 'A1') for hierarchy_op in HIERARCHY_OPS)):
@@ -686,27 +639,6 @@ class FilterParityTest(OCLTestCase):
                 reference = DatabaseFilterTest.reference(filters, source, fhir_rules=fhir_rules)
                 members[fhir_rules] = sorted(reference.get_concepts()[0].values_list('mnemonic', flat=True))
             self.assertEqual(members[True], members[False], filters)
-
-    def test_search_options_apply_to_q_as_without_fhir_rules(self):
-        source, concepts = source_with_concepts()
-        ConceptDocument().update(list(concepts.values()))
-        options = [('excludeWildcard', '=', 'true'), ('excludeFuzzy', '=', 'true'), ('includeSearchMeta', '=', 'true')]
-        snake_options = [('exclude_wildcard', '=', 'true'), ('exclude_fuzzy', '=', 'true'),
-                         ('include_search_meta', '=', 'true')]
-        for filters, expected in (
-                (options, ALL_CODES), (snake_options, ALL_CODES),
-                ([('retired', '=', 'false'), *options], ['A1', 'D4', 'E5', 'c3']),
-                ([('q', '=', 'Alpha'), *options], ['A1']), ([('q', '=', 'Alpha'), *snake_options], ['A1']),
-                ([('q', '=', '1')], []), ([('q', '=', '1'), ('excludeWildcard', '=', 'false')], ['A1']),
-                ([('q', '=', 'Alpah')], []), ([('q', '=', 'Alpah'), ('exclude_fuzzy', '=', 'false')], ['A1']),
-                ([('q', '=', 'Alpah'), ('excludeFuzzy', 'in', 'false,true')], []),
-                ([('q', '=', ' "Alpha" '), ('includeSearchMeta', '=', 'true')], ['A1']),
-        ):
-            for fhir_rules in (False, True):
-                with self.subTest(filters=filters, fhir_rules=fhir_rules):
-                    reference = DatabaseFilterTest.reference(filters, source, fhir_rules=fhir_rules)
-                    self.assertEqual(
-                        sorted(reference.get_concepts()[0].values_list('mnemonic', flat=True)), expected)
 
     def test_a_declared_q_is_a_text_search(self):
         source = OrganizationSourceFactory(properties=[{'code': 'q'}])

@@ -1188,34 +1188,20 @@ class CollectionReference(models.Model):
         return cascade_params
 
     def has_param_in_filter(self, param, expected_values):
-        """Whether the filter sets the search option `param`, in either spelling, to one of `expected_values`: its last
-        value, as the search API reads a repeated parameter"""
-        modifier = self.get_search_modifier(param)
-        if not modifier:
-            return False
-        values = [
-            value for filter_def in self.filter or []  # pylint:disable=not-an-iterable
-            if self.get_search_modifier(filter_def.get('property')) == modifier
-            for value in self.get_filter_values(filter_def)]
-        return bool(values) and values[-1] in expected_values
+        return bool(next(
+            (filter_def for filter_def in self.filter if  # pylint:disable=not-an-iterable
+             filter_def['property'].lower() == param and filter_def['value'] in expected_values),
+            False
+        ))
 
     def _apply_search(self, search, val, document):
         criterion = self._get_search_criterion(val, document)
         return search.query(criterion) if criterion is not None else search
 
     def _get_search_criterion(self, val, document):
-        """What a `q` value matches, with the filter's search options applied as the search API applies them: exact
-        matches, or wildcard matches too when excludeWildcard is false, or fuzzy matches too when excludeFuzzy is
-        false (a reference matches exactly unless its filter says otherwise); searchMapCodes false leaves out map
-        codes. A filter with search options came from a search URL, so its text is read as the search API reads its
-        own (trimmed, quotes dropped), as are wildcard and fuzzy matches; a `q` alone is matched as it is"""
-        text = str(val).strip().replace('"', '').replace("'", '')
-        has_options = any(
-            self.get_search_modifier(filter_def.get('property'))
-            for filter_def in self.filter or [])  # pylint:disable=not-an-iterable
-        include_wildcard = self.has_param_in_filter(EXCLUDE_WILDCARD_SEARCH_PARAM, FALSEY)
-        include_fuzzy = self.has_param_in_filter(EXCLUDE_FUZZY_SEARCH_PARAM, FALSEY)
-        exclude_search_map_codes = self.has_param_in_filter(SEARCH_MAP_CODES_PARAM, FALSEY)
+        include_wildcard = self.has_param_in_filter(EXCLUDE_WILDCARD_SEARCH_PARAM.lower(), FALSEY)
+        include_fuzzy = self.has_param_in_filter(EXCLUDE_FUZZY_SEARCH_PARAM.lower(), FALSEY)
+        exclude_search_map_codes = self.has_param_in_filter(SEARCH_MAP_CODES_PARAM.lower(), FALSEY)
 
         def clean_fields(_fields):
             if exclude_search_map_codes:
@@ -1223,37 +1209,28 @@ class CollectionReference(models.Model):
             return _fields
 
         criteria = [CustomESSearch.get_exact_match_criterion(
-            text if has_options else val, document.get_match_phrase_attrs(),
-            clean_fields(document.get_exact_match_attrs()))]
+            val, document.get_match_phrase_attrs(), clean_fields(document.get_exact_match_attrs())
+        )]
         if include_wildcard:
-            criteria.append(CustomESSearch.get_wildcard_match_criterion(
-                CustomESSearch.get_search_string(text), clean_fields(document.get_wildcard_search_attrs())))
+            criteria.append(
+                CustomESSearch.get_wildcard_match_criterion(val, clean_fields(document.get_wildcard_search_attrs())))
         if include_fuzzy:
-            criteria.append(CustomESSearch.get_fuzzy_match_criterion(
-                CustomESSearch.get_search_string(text, decode=False), document.get_fuzzy_search_attrs(), 10000, 2))
+            criteria.append(CustomESSearch.get_fuzzy_match_criterion(val, document.get_fuzzy_search_attrs(), 10000, 2))
         criterion = None
         for _criterion in compact(criteria):
-            criterion = _criterion if criterion is None else criterion | _criterion
+            criterion = _criterion if criterion is None else criterion & _criterion
         return criterion
 
-    # a pasted search URL's search options: they change how `q` matches, or what each result shows, never which
-    # field a filter matches, so a filter of search options alone selects everything the reference's system or
-    # value set has, as that search with no `q` lists it
     SEARCH_MODIFIER_FILTER_PROPERTIES = (
-        'exactMatch', EXCLUDE_WILDCARD_SEARCH_PARAM, EXCLUDE_FUZZY_SEARCH_PARAM, SEARCH_MAP_CODES_PARAM,
-        INCLUDE_SEARCH_META_PARAM, VERBOSE_PARAM)
+        EXCLUDE_WILDCARD_SEARCH_PARAM, EXCLUDE_FUZZY_SEARCH_PARAM, SEARCH_MAP_CODES_PARAM, INCLUDE_SEARCH_META_PARAM,
+        VERBOSE_PARAM)
+    # the same, in snake case, with exact_match: what get_database_filter_property sets aside
+    SEARCH_MODIFIERS = {'exact_match', *map(to_snake_case, SEARCH_MODIFIER_FILTER_PROPERTIES)}
 
     # a pasted search URL's parameters that aren't filters (paging, sorting, what each result shows): set aside
     NON_FILTER_SEARCH_PARAMS = (
         'page', LIMIT_PARAM, OFFSET_PARAM, 'sortAsc', 'sortDesc', FACETS_ONLY, BRIEF_PARAM, RAW_PARAM,
         INCLUDE_RETIRED_PARAM, INCLUDE_MAPPINGS_PARAM, INCLUDE_INVERSE_MAPPINGS_PARAM, INCLUDE_EXTRAS_PARAM)
-
-    @classmethod
-    def get_search_modifier(cls, prop):
-        """The search option a filter property names, as the search API spells it or snake_cased (excludeWildcard,
-        exclude_wildcard: older references store some so), else None"""
-        return next((modifier for modifier in cls.SEARCH_MODIFIER_FILTER_PROPERTIES
-                     if prop in (modifier, to_snake_case(modifier))), None)
 
     def ignores_code_case(self, version):
         """Under FHIR's rules, a concept's code is matched ignoring case in a source that says it isn't case-sensitive
@@ -1311,17 +1288,19 @@ class CollectionReference(models.Model):
         and search parameters are named, but q"""
         prop, operator, value = filter_def.get('property'), filter_def.get('op'), filter_def.get('value')
         is_declared = self.is_declared_filter_property(prop, self.get_declared_filter_properties(versions))
-        is_set_aside = not is_declared and (prop in self.NON_FILTER_SEARCH_PARAMS or self.get_search_modifier(prop))
+        if not is_declared and (prop in self.NON_FILTER_SEARCH_PARAMS or (
+                prop and to_snake_case(prop) in self.SEARCH_MODIFIERS)):
+            return None, None
         if not is_declared and prop and prop not in Concept.es_fields and to_snake_case(prop) in {
                 *Concept.es_fields, *database_filters.DATABASE_FIELDS}:
             prop = to_snake_case(prop)
-        if is_set_aside or (not is_declared and self.is_search_filter_property(prop)):  # as without FHIR's rules
+        if not is_declared and self.is_search_filter_property(prop):  # as the search index has always applied them
             if operator not in self.ALLOWED_FILTER_OPS:
                 return prop, (f"Filter op '{operator}' is not supported for property '{prop}'. "
                               f"Use one of: {', '.join(self.ALLOWED_FILTER_OPS)}.")
             if not self.get_filter_values(filter_def):
                 return prop, f"Filter op 'in' for property '{prop}' has no values."
-            return (None if is_set_aside else prop), None
+            return prop, None
         if prop in database_filters.CODE_PROPERTIES:
             allowed = database_filters.CODE_OPS
         elif is_declared or (prop and database_filters.is_property(prop)):
@@ -1343,9 +1322,8 @@ class CollectionReference(models.Model):
         return prop, None
 
     def get_filter_clause_property(self, filter_def, versions=None):
-        """The property a filter entry matches on; None for a search option (excludeWildcard, exact_match and the
-        like, applied to `q`) or a parameter set aside; False for one that can't be applied: a property not
-        allowed, or an op not allowed"""
+        """The property a filter entry matches on; None for a search modifier (exact_match, verbose and the like) or
+        a parameter set aside; False for one that can't be applied: a property not allowed, or an op not allowed"""
         if self.filters_in_database:
             prop, error = self.get_database_filter_property(filter_def, versions)
             return False if error else prop
@@ -1353,13 +1331,17 @@ class CollectionReference(models.Model):
         if filter_def.get('op') not in self.ALLOWED_FILTER_OPS or (
                 filter_def.get('op') == self.OPERATOR_IN and not self.get_filter_values(filter_def)):
             return False
-        if prop in self.NON_FILTER_SEARCH_PARAMS or self.get_search_modifier(prop):
+        if prop in self.NON_FILTER_SEARCH_PARAMS:
             return None
-        if prop and (prop.startswith('extras.') or prop in self.get_allowed_filter_properties()):
-            return prop
-        if prop and prop in self.get_allowed_filter_properties_but_need_case_switch():
-            return to_snake_case(prop)
-        return False
+        is_modifier = bool(prop) and (
+            to_snake_case(prop) == 'exact_match' or prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES)
+        if is_modifier or not prop or (
+                not prop.startswith('extras.') and prop not in self.get_allowed_filter_properties()):
+            if prop and prop in self.get_allowed_filter_properties_but_need_case_switch():
+                prop = to_snake_case(prop)
+            else:
+                return None if is_modifier else False
+        return prop
 
     def get_filter_errors(self):
         """Why each filter entry that can't be applied can't be, for a reference being saved. A reference to a
@@ -1375,7 +1357,7 @@ class CollectionReference(models.Model):
                 continue
             prop, operator = filter_def.get('property'), filter_def.get('op')
             is_known_property = prop and (
-                prop.startswith('extras.') or self.get_search_modifier(prop) or
+                prop.startswith('extras.') or prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES or
                 prop in self.get_allowed_filter_properties() or
                 prop in self.get_allowed_filter_properties_but_need_case_switch())
             if not is_known_property:
@@ -1397,17 +1379,14 @@ class CollectionReference(models.Model):
             return compact([str(val).strip() for val in values])
         return [value]
 
-    def _apply_filters(  # pylint: disable=too-many-locals,too-many-return-statements
-            self, queryset, resource_klass, system_version=None):
-        if self.filters_in_database:  # search options alone: all it has, as with no filter, as below
-            return queryset if self.sets_every_entry_aside(system_version) else self._apply_database_filters(
-                queryset, system_version)
+    def _apply_filters(self, queryset, resource_klass, system_version=None):
+        if self.filters_in_database:
+            return self._apply_database_filters(queryset, system_version)
         if self.filter:
             pks = []
             document = resource_klass.get_search_document()
             search = document.search()
             has_unapplied = False
-            is_searched = False
             for filter_def in self.filter:  # pylint: disable=not-an-iterable
                 prop = self.get_filter_clause_property(filter_def)
                 if not prop:
@@ -1418,16 +1397,12 @@ class CollectionReference(models.Model):
                     criteria = compact([self._get_search_criterion(val, document) for val in values])
                     if criteria:
                         search = search.query(Q('bool', should=criteria, minimum_should_match=1))
-                        is_searched = True
                 else:
                     field = prop if prop.startswith('extras.') else to_snake_case(prop)
                     search = search.filter(Q('bool', should=[
                         Q('match', **{field: val}) for val in values], minimum_should_match=1))
-                    is_searched = True
             if has_unapplied:
                 return resource_klass.objects.none()  # an entry it can't apply never leaves the others to widen it
-            if not is_searched:
-                return queryset  # search options alone: all it has, as with no filter, indexed or not
             for ids in id_batches(queryset, 500):
                 # iterating on queryset because ES has max_clause limit default to 1024
                 pks += es_to_pks(es_id_in(search, ids).params(request_timeout=ES_REQUEST_TIMEOUT_ASYNC), len(ids))
@@ -1441,14 +1416,6 @@ class CollectionReference(models.Model):
             return resource_klass.objects.none()
 
         return queryset
-
-    def sets_every_entry_aside(self, system_version):
-        """Under FHIR's rules, whether every entry of a valid filter is a search option or a pasted parameter, set
-        aside in the version evaluated, as _apply_database_filters reads it"""
-        versions = [system_version or self.resolve_system_version]
-        return self.is_valid_filter() and all(
-            self.get_filter_clause_property(filter_def, versions) is None
-            for filter_def in self.filter)  # pylint: disable=not-an-iterable
 
     def _apply_database_filters(self, queryset, system_version):
         """_apply_filters under FHIR's rules: each entry matched in the database (core.collections.filters), but a
@@ -1934,7 +1901,7 @@ class CollectionReference(models.Model):
         return all(map(self.__is_valid_filter_schema, self.filter))
 
     def get_allowed_filter_properties(self):
-        common = ['q']
+        common = ['q', 'exact_match', 'exclude_wildcard', 'exclude_fuzzy', 'search_map_codes', 'include_search_meta']
         if self.is_concept:
             common = [*Concept.es_fields.keys(), *common]
         elif self.is_mapping:

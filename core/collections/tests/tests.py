@@ -50,8 +50,7 @@ from core.common.tasks import update_collection_active_mappings_count
 from core.common.tasks import update_source_active_concepts_count, update_source_active_mappings_count, \
     update_active_count
 from core.common.tests import OCLTestCase, OCLAPITestCase, OCLAPITransactionTestCase
-from core.common.utils import to_owner_uri, get_falsy_values, drop_version, get_export_key_pattern, \
-    to_snake_case
+from core.common.utils import to_owner_uri, get_falsy_values, drop_version, get_export_key_pattern
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept, HierarchicalConcepts
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, release_with_a_link_to_an_older_row
@@ -1855,19 +1854,6 @@ class CollectionReferenceTest(OCLTestCase):
                 ({'property': 'extras.nested', 'op': '='}, 'extras.nested'),
                 ({'property': 'q', 'op': 'in', 'value': 'a,b'}, 'q'),
                 ({'property': 'exact_match', 'op': '='}, None),
-                ({'property': 'exactMatch', 'op': '='}, None),
-                ({'property': 'excludeWildcard', 'op': '='}, None),
-                ({'property': 'exclude_wildcard', 'op': '='}, None),
-                ({'property': 'excludeFuzzy', 'op': '='}, None),
-                ({'property': 'exclude_fuzzy', 'op': '='}, None),
-                ({'property': 'includeSearchMeta', 'op': '='}, None),
-                ({'property': 'include_search_meta', 'op': '='}, None),
-                ({'property': 'searchMapCodes', 'op': '='}, None),
-                ({'property': 'search_map_codes', 'op': '='}, None),
-                ({'property': 'excludeWildcard', 'op': 'is-a'}, False),
-                ({'property': 'exclude__wildcard', 'op': '='}, False),
-                ({'property': 'excludewildcard', 'op': '='}, False),
-                ({'property': 'ExcludeFuzzy', 'op': '='}, False),
                 ({'property': 'verbose', 'op': '='}, None),
                 ({'property': 'verbose', 'op': 'regex'}, False),
                 ({'property': 'exact_match', 'op': 'is-a'}, False),
@@ -1887,8 +1873,6 @@ class CollectionReferenceTest(OCLTestCase):
             {'property': 'conceptclass', 'value': 'Diagnosis', 'op': '='},
             {'property': 'datatype', 'value': 'N/A', 'op': 'is-a'},
             {'property': 'excludeFuzzy', 'value': 'false', 'op': '='},
-            {'property': 'exclude_wildcard', 'value': 'true', 'op': '='},
-            {'property': 'includeSearchMeta', 'value': 'true', 'op': 'is-a'},
             {'property': 'concept', 'value': 'x', 'op': 'is-a'},
             {'property': 'external_id', 'value': ' , ', 'op': 'in'},
         ])
@@ -1896,7 +1880,6 @@ class CollectionReferenceTest(OCLTestCase):
         self.assertEqual(reference.get_filter_errors(), [
             "Filter property 'conceptclass' is not supported.",
             "Filter op 'is-a' is not supported for property 'datatype'. Use one of: =, in.",
-            "Filter op 'is-a' is not supported for property 'includeSearchMeta'. Use one of: =, in.",
             "Filter property 'concept' is not supported.",
             "Filter op 'is-a' is not supported for property 'concept'. Use one of: =, in.",
             "Filter op 'in' for property 'external_id' has no values.",
@@ -1967,181 +1950,6 @@ class CollectionReferenceTest(OCLTestCase):
         mappings = reference.get_mappings()
 
         self.assertEqual(list(mappings.values_list('id', flat=True)), [mapping.id])
-
-    # what a pasted search URL's options look like, as a search with no text lists everything
-    SEARCH_URL_OPTIONS = [
-        {'property': 'excludeWildcard', 'value': 'true', 'op': '='},
-        {'property': 'excludeFuzzy', 'value': 'true', 'op': '='},
-        {'property': 'includeSearchMeta', 'value': 'true', 'op': '='},
-    ]
-
-    @staticmethod
-    def snake_cased(filters):
-        return [{**filter_def, 'property': to_snake_case(filter_def['property'])} for filter_def in filters]
-
-    def test_get_concepts_search_options_without_q_select_the_whole_version(self):
-        source = OrganizationSourceFactory()
-        concepts = [ConceptFactory(parent=source), ConceptFactory(parent=source, concept_class='Procedure')]
-        retired = ConceptFactory(parent=source, retired=True)
-        ConceptDocument().update([*concepts, retired])
-        everything = [*concepts, retired]
-
-        def select(filters):
-            reference = CollectionReference(system=source.uri, created_by=source.created_by, filter=filters)
-            return sorted(reference.get_concepts()[0].values_list('id', flat=True))
-
-        unindexed = ConceptFactory(parent=source)
-        with patch('core.collections.models.es_to_pks') as es_to_pks:  # all it has, indexed or not
-            self.assertEqual(
-                select(self.SEARCH_URL_OPTIONS), sorted(c.id for c in [*everything, unindexed]))
-        es_to_pks.assert_not_called()
-        everything.append(unindexed)
-
-        for prop in (
-                'excludeWildcard', 'exclude_wildcard', 'excludeFuzzy', 'exclude_fuzzy', 'includeSearchMeta',
-                'include_search_meta', 'searchMapCodes', 'search_map_codes', 'exactMatch', 'exact_match', 'verbose'):
-            for value in ('true', 'false'):
-                with self.subTest(prop=prop, value=value):
-                    self.assertEqual(
-                        select([{'property': prop, 'value': value, 'op': '='}]), sorted(c.id for c in everything))
-        for filters in (self.SEARCH_URL_OPTIONS, self.snake_cased(self.SEARCH_URL_OPTIONS)):
-            with self.subTest(filters=filters):
-                self.assertEqual(select(filters), sorted(c.id for c in everything))
-                self.assertEqual(
-                    select([*filters, {'property': 'retired', 'value': 'false', 'op': '='}]),
-                    sorted(c.id for c in concepts))
-                self.assertEqual(
-                    select([*filters, {'property': 'conceptClass', 'value': 'Procedure', 'op': '='}]),
-                    [concepts[1].id])
-
-    def test_get_concepts_search_options_without_q_select_what_no_filter_selects(self):
-        source, release, _, _ = self.released_source_with_concepts()
-        for system, toggle in ((source.uri, True), (release.uri, True), (release.uri, False)):
-            with self.subTest(system=system, toggle=toggle), patch.object(
-                    CollectionReference, 'is_intensional_resource_versions_on', return_value=toggle):
-                unfiltered, _ = CollectionReference(system=system, created_by=release.created_by).get_concepts()
-                concepts, _ = CollectionReference(
-                    system=system, created_by=release.created_by, filter=self.SEARCH_URL_OPTIONS).get_concepts()
-                ids = sorted(concepts.values_list('id', flat=True))
-                self.assertEqual(ids, sorted(release.concepts.values_list('id', flat=True)))
-                self.assertEqual(ids, sorted(unfiltered.values_list('id', flat=True)))
-
-    def test_get_mappings_search_options_without_q_select_the_whole_version(self):
-        source = OrganizationSourceFactory()
-        concept1 = ConceptFactory(parent=source)
-        concept2 = ConceptFactory(parent=source)
-        mappings = [
-            MappingFactory(from_concept=concept1, to_concept=concept2, parent=source, map_type=map_type)
-            for map_type in ('SAME-AS', 'NARROWER-THAN')]
-        MappingDocument().update(mappings)
-
-        for filters in (self.SEARCH_URL_OPTIONS, self.snake_cased(self.SEARCH_URL_OPTIONS)):
-            with self.subTest(filters=filters):
-                reference = CollectionReference(
-                    system=source.uri, created_by=source.created_by, reference_type='mappings', filter=filters)
-                self.assertEqual(
-                    sorted(reference.get_mappings().values_list('id', flat=True)), sorted(m.id for m in mappings))
-
-    def test_get_concepts_q_applies_search_options_as_the_search_does(self):
-        source = OrganizationSourceFactory()
-        named = ConceptFactory(parent=source, mnemonic='c1', names=1, names__name='12345')
-        coded = ConceptFactory(parent=source, mnemonic='xyz12345', names=1, names__name='Alpha')
-        headache = ConceptFactory(parent=source, mnemonic='c3', names=1, names__name='Headache')
-        ConceptDocument().update([named, coded, headache])
-
-        def select(q, *options):
-            reference = CollectionReference(
-                system=source.uri, created_by=source.created_by,
-                filter=[{'property': 'q', 'value': q, 'op': '='}, *options])
-            return sorted(reference.get_concepts()[0].values_list('id', flat=True))
-
-        def option(prop, value):
-            return {'property': prop, 'value': value, 'op': '='}
-
-        for options in ([], self.SEARCH_URL_OPTIONS, self.snake_cased(self.SEARCH_URL_OPTIONS)):
-            with self.subTest(options=options):
-                self.assertEqual(select('12345', *options), [named.id])  # exact matches only
-                self.assertEqual(select('Headache', *options), [headache.id])
-                self.assertEqual(select('Headacke', *options), [])
-        for prop in ('excludeWildcard', 'exclude_wildcard'):
-            with self.subTest(prop=prop):  # or-ed with the exact matches, as the search API does
-                self.assertEqual(select('12345', option(prop, 'false')), sorted([named.id, coded.id]))
-                self.assertEqual(select(' "12345" ', option(prop, 'false')), sorted([named.id, coded.id]))
-        self.assertEqual(select('"Headacke"', option('excludeFuzzy', 'false')), [headache.id])
-        for prop in ('excludeFuzzy', 'exclude_fuzzy'):
-            with self.subTest(prop=prop):
-                self.assertEqual(select('Headacke', option(prop, 'false')), [headache.id])
-                self.assertEqual(select('HEADACKE', option(prop, 'false')), [headache.id])
-                self.assertEqual(select('12345', option(prop, 'false')), [named.id])
-        # a repeated parameter, as a pasted URL's is parsed: its last value
-        self.assertEqual(
-            select('Headacke', {'property': 'excludeFuzzy', 'value': 'true,false', 'op': 'in'}), [headache.id])
-        self.assertEqual(select('Headacke', {'property': 'excludeFuzzy', 'value': 'false,true', 'op': 'in'}), [])
-        parser = CollectionReferenceExpressionStringParser(expression=(
-            f'{source.uri}concepts/?q=Headacke&excludeWildcard=true&excludeFuzzy=true&excludeFuzzy=false'
-            '&includeSearchMeta=true'))
-        parser.parse()
-        reference = CollectionReference(
-            system=source.uri, created_by=source.created_by, filter=parser.to_reference_structure()[0]['filter'])
-        self.assertEqual(list(reference.get_concepts()[0].values_list('id', flat=True)), [headache.id])
-
-    def test_get_concepts_q_with_search_map_codes_false_leaves_out_map_codes(self):
-        source = OrganizationSourceFactory()
-        concept = ConceptFactory(parent=source, mnemonic='c1', names=1, names__name='Alpha')
-        target = ConceptFactory(parent=OrganizationSourceFactory(), mnemonic='MAPCODE9')
-        MappingFactory(
-            from_concept=concept, to_concept=target, to_concept_code=target.mnemonic, parent=source, map_type='SAME-AS')
-        ConceptDocument().update([concept])
-
-        def select(*options):
-            reference = CollectionReference(
-                system=source.uri, created_by=source.created_by,
-                filter=[{'property': 'q', 'value': 'MAPCODE9', 'op': '='}, *options])
-            return list(reference.get_concepts()[0].values_list('id', flat=True))
-
-        self.assertEqual(select(), [concept.id])
-        self.assertEqual(select({'property': 'searchMapCodes', 'value': 'true', 'op': '='}), [concept.id])
-        for prop in ('searchMapCodes', 'search_map_codes'):
-            with self.subTest(prop=prop):
-                self.assertEqual(select({'property': prop, 'value': 'false', 'op': '='}), [])
-
-    def test_get_concepts_q_alone_matches_its_text_as_it_is(self):
-        source = OrganizationSourceFactory()
-        concept = ConceptFactory(parent=source, mnemonic='c1', names=1, names__name='Alpha')
-        target = ConceptFactory(parent=OrganizationSourceFactory(), mnemonic="AB'12")
-        MappingFactory(
-            from_concept=concept, to_concept=target, to_concept_code=target.mnemonic, parent=source, map_type='SAME-AS')
-        ConceptDocument().update([concept])
-
-        def select(q, *options):
-            reference = CollectionReference(
-                system=source.uri, created_by=source.created_by,
-                filter=[{'property': 'q', 'value': q, 'op': '='}, *options])
-            return list(reference.get_concepts()[0].values_list('id', flat=True))
-
-        self.assertEqual(select("AB'12"), [concept.id])
-        self.assertEqual(select('"AB\'12"'), [])
-        # from a search URL: read as the search reads it, quotes dropped (AB12 isn't the code)
-        self.assertEqual(select("AB'12", *self.SEARCH_URL_OPTIONS), [])
-
-    def test_get_concepts_q_from_a_search_url_reads_its_text_as_the_search_does(self):
-        source = OrganizationSourceFactory()
-        concept = ConceptFactory(parent=source, mnemonic='c1', names=1, names__name='Alpha')
-        target = ConceptFactory(parent=OrganizationSourceFactory(), mnemonic='MAPCODE9')
-        MappingFactory(
-            from_concept=concept, to_concept=target, to_concept_code=target.mnemonic, parent=source, map_type='SAME-AS')
-        ConceptDocument().update([concept])
-
-        def select(*options):
-            reference = CollectionReference(
-                system=source.uri, created_by=source.created_by,
-                filter=[{'property': 'q', 'value': ' "MAPCODE9" ', 'op': '='}, *options])
-            return list(reference.get_concepts()[0].values_list('id', flat=True))
-
-        self.assertEqual(select(), [])  # a q alone is matched as it is
-        for options in (self.SEARCH_URL_OPTIONS, self.snake_cased(self.SEARCH_URL_OPTIONS)):
-            with self.subTest(options=options):
-                self.assertEqual(select(*options), [concept.id])
 
     @staticmethod
     def released_source_with_concepts():
@@ -2320,10 +2128,8 @@ class CollectionReferenceTest(OCLTestCase):
 
     def test_has_param_in_filter(self):
         reference = CollectionReference(filter=[{'property': 'excludeWildcard', 'value': 'false', 'op': '='}])
-        self.assertTrue(reference.has_param_in_filter('excludeWildcard', get_falsy_values()))
-        self.assertFalse(reference.has_param_in_filter('excludeFuzzy', get_falsy_values()))
-        self.assertFalse(reference.has_param_in_filter('excludeWildcard', ['true']))
-        self.assertFalse(reference.has_param_in_filter('q', get_falsy_values()))
+        self.assertTrue(reference.has_param_in_filter('excludewildcard', get_falsy_values()))
+        self.assertFalse(reference.has_param_in_filter('excludefuzzy', get_falsy_values()))
 
     def test_apply_search_wildcard_and_fuzzy(self):
         reference = CollectionReference(
@@ -2643,7 +2449,7 @@ class CollectionReferenceTest(OCLTestCase):
         props = list(
             CollectionReference(reference_type='concepts').get_allowed_filter_properties_but_need_case_switch())
         self.assertIn('conceptClass', props)
-        self.assertNotIn('excludeWildcard', props)
+        self.assertIn('excludeWildcard', props)
 
     def test_get_related_uris(self):
         source = OrganizationSourceFactory()
