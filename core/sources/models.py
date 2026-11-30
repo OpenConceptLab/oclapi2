@@ -8,7 +8,7 @@ from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
-from django.db.models import UniqueConstraint, F, Max, Count, Q, OuterRef, Subquery, Exists
+from django.db.models import UniqueConstraint, F, Max, Count, Q, OuterRef, Subquery, Exists, Case, When
 from django.db.models.functions import Cast
 from django.utils import timezone
 from pydash import get, compact
@@ -1302,9 +1302,11 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 max_results=None if resource_budget is None else resource_budget + 1,
                 max_results_strict=resource_budget is not None,
             )
-            # one row of each concept: a version can hold two rows of one, and each is cloned from its HEAD
+            # one row of each concept: a version can hold two rows of one, and each is cloned from its HEAD. The
+            # root's own row first, so its equivalency mapping points at the row asked for
             concepts = Concept.objects.filter(id__in=result['concepts'].order_by(
-                'versioned_object_id', 'id').distinct('versioned_object_id').values('id'))
+                'versioned_object_id', Case(When(id=concept_to_clone.id, then=0), default=1), 'id'
+            ).distinct('versioned_object_id').values('id'))
             mappings = result['mappings']
             stopped = result.get('truncated', False)  # the walk's early returns don't say
         if resource_budget is not None:

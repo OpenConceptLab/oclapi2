@@ -1351,7 +1351,15 @@ class CollectionVersionConceptsView(CollectionBaseView, ListWithHeadersMixin):
 
 
 class CollectionVersionResourceRetrieveView(CollectionBaseView):
+    _expansion = None
+
     def get_expansion(self):
+        """The expansion the URL names, else the version's default one: looked up and checked once per request"""
+        if self._expansion is None:
+            self._expansion = self.find_expansion()
+        return self._expansion
+
+    def find_expansion(self):
         instance = get_object_or_404(self.get_base_queryset())
         self.check_object_permissions(self.request, instance)
         if 'expansion' in self.kwargs:
