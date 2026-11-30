@@ -101,6 +101,7 @@ class ExpansionEvaluation:
         self.resolution = resolution
         self.caller = caller if getattr(caller, 'is_authenticated', False) else None
         self.own_expansion_ids = set()  # those built under it at request time (Expansion.build_at_request_time)
+        self.viewable = {}  # (version class, version id, viewer id): what can_view answered
 
     @contextmanager
     def at_request_time(self, seconds):
@@ -179,9 +180,15 @@ class ExpansionEvaluation:
 
     @staticmethod
     def set_statement_timeout(wrapper, milliseconds):
+        """SET LOCAL statement_timeout to `milliseconds`, or keep a shorter one in effect (set around it, by an
+        enclosing search or the server), in one statement: never longer"""
         with wrapper.connection.cursor() as cursor:  # the driver's own cursor, past the wrappers
-            cursor.execute('SET LOCAL statement_timeout = %s', [milliseconds])
-        wrapper.evaluation_statement_timeout = milliseconds / 1000
+            cursor.execute(
+                "SELECT set_config('statement_timeout', applied::text, true), applied FROM ("
+                "SELECT CASE WHEN setting::bigint > 0 THEN LEAST(%s, setting::bigint) ELSE %s END AS applied "
+                "FROM pg_settings WHERE name = 'statement_timeout') AS in_effect", [milliseconds, milliseconds])
+            applied = cursor.fetchone()[1]
+        wrapper.evaluation_statement_timeout = applied / 1000
 
     def check_deadline(self):
         if self.deadline is not None and time.monotonic() >= self.deadline:
@@ -200,8 +207,14 @@ class ExpansionEvaluation:
 
     def can_view(self, version, reference=None):
         """Whether what's found in a repo version may reach whom it answers: the reference's viewer (viewer()), or
-        with none the caller. A subclass with content of its own can let its own versions through"""
-        return version.can_view_all_content(self.caller if reference is None else self.viewer(reference))
+        with none the caller, read once per version and viewer. A subclass with content of its own can let its own
+        versions through"""
+        viewer_id = getattr(self.caller, 'id', None) if reference is None else self.viewer_id(reference)
+        key = (type(version).__name__, version.id, viewer_id)
+        if key not in self.viewable:
+            self.viewable[key] = version.can_view_all_content(
+                self.caller if reference is None else self.viewer(reference))
+        return self.viewable[key]
 
     def hides(self, version):
         """At request time, whether a version the caller can't view is answered as one not found: it gives nothing,

@@ -398,6 +398,16 @@ class RequestTimeEvaluationTest(OCLTestCase):
             Expansion.objects.count()
             self.assertLessEqual(to_ms(statement_timeout()), 1000)
 
+    def test_a_shorter_timeout_set_around_it_is_kept(self):
+        def short_timeout(execute, sql, params, many, context):  # an enclosing search with 200 ms left
+            with context['connection'].connection.cursor() as cursor:
+                cursor.execute('SET LOCAL statement_timeout = 200')
+            return execute(sql, params, many, context)
+
+        with connection.execute_wrapper(short_timeout), ExpansionEvaluation().at_request_time(seconds=30):
+            Expansion.objects.count()
+            self.assertEqual(to_ms(statement_timeout()), 200)
+
     def test_a_savepoint_rollback_has_the_timeout_set_again(self):
         """Rolling back a savepoint undoes a SET LOCAL made in it: the next statement doesn't rely on it"""
         with ExpansionEvaluation().at_request_time(seconds=30) as evaluation:
@@ -521,6 +531,25 @@ class RequestTimeVisibilityTest(OCLTestCase):
         private_collection = OrganizationCollectionFactory(public_access=ACCESS_TYPE_NONE)
         with ExpansionEvaluation().at_request_time(seconds=30) as evaluation, self.assertRaises(PermissionDenied):
             Expansion.build_at_request_time(private_collection, evaluation)
+
+    def test_an_evaluation_with_content_of_its_own_lets_its_own_versions_through(self):
+        """Content an evaluation loads for its request, in an organization the caller can't view, reaches the caller
+        when the evaluation says it may (can_view): its value sets are built, and their references find its concepts"""
+        owner = self.private.organization
+
+        class OwnContent(ExpansionEvaluation):
+            def can_view(self, version, reference=None):
+                return version.organization_id == owner.id or super().can_view(version, reference)
+
+        own_collection = OrganizationCollectionFactory(organization=owner, public_access=ACCESS_TYPE_NONE)
+        CollectionReference(
+            collection=own_collection, system=self.private.uri, expression=self.private.uri, code='p').save()
+        with OwnContent().at_request_time(seconds=30) as evaluation:
+            members = set(Expansion.build_at_request_time(own_collection, evaluation).concepts.values_list(
+                'id', flat=True))
+        self.assertEqual(Concept.objects.filter(id__in=members).get().mnemonic, 'p')
+        with ExpansionEvaluation().at_request_time(seconds=30) as evaluation, self.assertRaises(PermissionDenied):
+            Expansion.build_at_request_time(own_collection, evaluation)
 
 
 class EvaluationRulesPerRequestTest(OCLAPITestCase):
@@ -783,6 +812,25 @@ class CodeReferenceBatchTest(OCLTestCase):
                 expansion.seed_children(index=False)
             self.assertEqual(expansion.concepts.count(), count)
             counts.append(len([query for query in queries.captured_queries if '"users_userprofile"' in query['sql']]))
+        self.assertEqual(counts[0], counts[1])
+
+    def test_a_request_time_build_runs_as_many_queries_for_ten_or_forty_code_references_to_a_release(self):
+        """Whether the caller can view the release is read once, not per reference"""
+        source = OrganizationSourceFactory()
+        release = OrganizationSourceFactory(
+            mnemonic=source.mnemonic, organization=source.organization, version='r1', released=True)
+        counts = []
+        for count in (10, 40):
+            collection = OrganizationCollectionFactory()
+            for index in range(count):
+                ConceptFactory(parent=source, mnemonic=f'r{count}-{index}').get_latest_version().sources.add(release)
+                CollectionReference(
+                    collection=collection, system=source.uri, expression=source.uri, code=f'r{count}-{index}',
+                    version='r1').save()
+            with ExpansionEvaluation().at_request_time(seconds=30) as evaluation, \
+                    CaptureQueriesContext(connection) as queries:
+                self.assertEqual(Expansion.build_at_request_time(collection, evaluation).concepts.count(), count)
+            counts.append(len(queries.captured_queries))
         self.assertEqual(counts[0], counts[1])
 
     def test_a_request_time_build_runs_as_many_queries_for_ten_or_forty_code_references(self):

@@ -2884,11 +2884,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     def build_at_request_time(cls, collection_version, evaluation, parameters=None):
         """A new expansion of the collection version, built now under the evaluation, which must be open at request
         time (ExpansionEvaluation.at_request_time): unindexed, with no write-back, health marks or tasks, in what the
-        evaluation's caller can view, and gone once the evaluation closes. Refused for a version the caller can't
-        view, which the caller should have answered as not found"""
+        evaluation's caller can view, and gone once the evaluation closes. Refused for a version the evaluation can't
+        view (ExpansionEvaluation.can_view), which its caller should have answered as not found"""
         if not evaluation.is_request_time:
             raise ValueError('An expansion is built at request time only under an evaluation open at request time')
-        if not collection_version.has_view_access(evaluation.caller):
+        if not evaluation.can_view(collection_version):
             raise PermissionDenied()
         expansion = cls(
             collection_version=collection_version, parameters=parameters or {}, mnemonic=generate_temp_version(),
