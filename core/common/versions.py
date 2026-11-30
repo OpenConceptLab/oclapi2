@@ -7,8 +7,9 @@ Version strings: which versions a version names, and which of several versions i
   it, 1 doesn't name 1.0.0 or 1.2.0. No version names every version.
 - The newest is by a version algorithm (FHIR's version-algorithm codes): semver (semver.org 2.0.0, pre-releases before
   their release, build metadata ignored), integer, date (ISO 8601: year, month, day), alpha (as text) and natural
-  (runs of digits compared as numbers). Without one, or with one a version doesn't fit, semver when both versions are
-  semver, else natural.
+  (runs of digits compared as numbers). Versions that don't all fit it are ordered as semver when they all are, else
+  natural (order_key). A repository that declares no algorithm doesn't use this order: its newest release is the most
+  recently created (VersionedModel.get_newest_released_version).
 """
 import re
 
@@ -63,16 +64,6 @@ KEYS = {  # each algorithm's sort key, None for a version it doesn't fit
 }
 
 
-def sign(left, right):
-    return (left > right) - (left < right)
-
-
-def compare(left, right, algorithm=None):
-    """-1, 0 or 1 as `left` is older than, as new as, or newer than `right`."""
-    key = order_key([left, right], algorithm)
-    return sign(key(left), key(right))
-
-
 def order_key(versions, algorithm=None):
     """
     The one sort key that orders these versions, oldest first: the algorithm's when every one fits it, else semver's
@@ -88,8 +79,3 @@ def newest(versions, algorithm=None):
     """The newest of the versions (None left out) by their order_key, or None; of two as new, the first."""
     known = [version for version in versions if version is not None]
     return max(known, key=order_key(known, algorithm)) if known else None
-
-
-def pick(spec, versions, algorithm=None):
-    """The newest version `spec` names, or None."""
-    return newest([version for version in versions if matches(spec, version)], algorithm)

@@ -30,9 +30,10 @@ from core.collections.constants import (
     VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT, UNRESOLVED_ENTRY_IDS)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
 from core.collections.imports import ValueSetImports, version_parameters, PROPAGATED_TYPES
-from core.collections.version_rules import DEFAULT_VALUESET_VERSION, VersionRules, canonical_key, held_apart, \
-    repository_key, repository_of
+from core.collections.version_rules import DEFAULT_VALUESET_VERSION, FORCE_SYSTEM_VERSION, VersionRules, \
+    canonical_key, entries_of, held_apart, repository_key, repository_of
 from core.collections.member_versions import MemberVersions, VERSIONS_MATCH
+from core.common.versions import is_wildcard, matches, newest
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
 from core.collections.parsers import CollectionReferenceParser
 from core.collections.translators import CollectionReferenceTranslator
@@ -608,6 +609,8 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             system_versions = head_expansion.get_locked_system_version_parameter() if lock and head_expansion else None
             if system_versions:
                 parameters[ExpansionParameters.INCLUDE_SYSTEM] = system_versions
+            if lock and head_expansion:
+                parameters = head_expansion.pin_wildcard_parameters(parameters)
             expansion = Expansion(
                 mnemonic=mnemonic, collection_version=self, parameters=parameters,
                 built_with=VERSION_EXPANSION_LOCK if lock else VERSION_EXPANSION_LATEST,
@@ -628,6 +631,13 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             references = list(self.references.all())
             for reference in references:
                 reference._async = True  # pylint: disable=protected-access
+            wildcard_references = [reference for reference in references if reference.names_wildcard_version]
+            if lock and head_expansion and wildcard_references and ExpansionEvaluation().fhir_rules:
+                # under FHIR's rules, its wildcard references keep the versions HEAD's picked (add_references): those
+                # alone, not every version HEAD's expansion records
+                held = list(head_expansion.explicit_source_versions.filter(is_active=True))
+                expansion.explicit_source_versions.set(set(filter(None, (
+                    reference.get_kept_wildcard_version(held) for reference in wildcard_references))))
             expansion.add_references(references, index=False, force_reevaluate=True)
             self.replace_head_resources(expansion)
         return expansion
@@ -1458,6 +1468,31 @@ class CollectionReference(models.Model):
             return None
         from core.sources.models import Source
         return repository_of(Source, self.system, self.resolution_namespace, self.evaluation)
+
+    @property
+    def names_wildcard_version(self):
+        """Whether it names its code system's version by a wildcard (core.common.versions), which only FHIR's rules
+        read as naming versions"""
+        _, version = ExpansionEvaluation.split_version(self.system, self.version)
+        return bool(self.system) and not self.resource_version and is_wildcard(decode_string(version or ''))
+
+    def get_kept_wildcard_version(self, versions):
+        """Of `versions`, those an expansion built with lock keeps for its wildcard references, in its code system: one
+        named exactly as its wildcard is written, as the resolver finds a version by its name, else the newest release
+        its wildcard names (by the declared version algorithm, else the most recently created); None if none. A version
+        named so after the lock was built isn't one it keeps"""
+        _, spec = ExpansionEvaluation.split_version(self.system, self.version)
+        spec, repository = decode_string(spec or ''), self.system_repository
+        held = [version for version in versions if repository_key(version) == repository]
+        exact = next((version for version in held if version.version == spec), None)
+        if exact:
+            return exact
+        named = [version for version in held if version.released and matches(spec, version.version)]
+        algorithm = named[0].declared_version_algorithm if named else None
+        if algorithm:
+            chosen = newest([version.version for version in named], algorithm)
+            return next(version for version in named if version.version == chosen)
+        return max(named, key=lambda version: (version.created_at, version.id)) if named else None
 
     @property
     def evaluation(self):
@@ -2457,6 +2492,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         index_concepts = index_mappings = []
         previous_concept_ids = previous_mapping_ids = set()
 
+        # built with lock, the versions its wildcard references picked (HEAD's, copied when it was created), kept
+        # through a rebuild as value set locks are, so under FHIR's rules a rebuild gives the same members
+        wildcard_picks = list(self.explicit_source_versions.filter(is_active=True)) if (
+            self.built_with == VERSION_EXPANSION_LOCK and any(
+                ref.names_wildcard_version for ref in [*include_refs, *exclude_refs])) else []
         kept_valueset_locks = None
         if force_reevaluate and is_adding_all:
             if self.built_with == VERSION_EXPANSION_LOCK:
@@ -2542,11 +2582,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         for version in include_system_versions:
             for key in (repository_key(version), drop_version(version.uri)):
                 versions_by.setdefault(key, set()).add(version.id)
-        system_version_differs = bool(unresolved_system_versions) or system_versions_held_apart or any(
-            len(ids) > 1 for ids in versions_by.values())
-        version_rules = VersionRules.of(self, build_evaluation, system_version_differs) if should_reevaluate else None
+        # built with lock, its system-version is the lock: an entry that no longer resolves (its version deleted)
+        # leaves references to their default under the rules too, as without them
+        is_lock_built = self.built_with == VERSION_EXPANSION_LOCK
+        system_version_differs = (bool(unresolved_system_versions) and not is_lock_built) or \
+            system_versions_held_apart or any(len(ids) > 1 for ids in versions_by.values())
+        version_rules = VersionRules.of(
+            self, build_evaluation, system_version_differs, is_lock=is_lock_built) if should_reevaluate else None
         value_set_versions = version_rules.value_set_versions if version_rules else None
-        if not version_rules:  # under the rules, one counts only where it decides a reference's version
+        if not version_rules or is_lock_built:  # under the rules, one counts where it decides a reference's version
             unresolved_repo_versions += unresolved_system_versions
         kept.version_rules = version_rules
         # while kept is on: (version, concepts) for each version the last reference get_ref_results took selected in;
@@ -2627,6 +2671,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                         'type': 'reference.system', 'parameter': rule.entry
                     })
 
+            if should_use_ref_system_version and wildcard_picks and ref.names_wildcard_version and \
+                    build_evaluation.fhir_rules:
+                kept_pick = ref.get_kept_wildcard_version(wildcard_picks)
+                if kept_pick:
+                    ref_system_versions.append(kept_pick)
+                    should_use_ref_system_version = False
             if should_use_ref_system_version:
                 _system_version = get_ref_system_version(ref)
                 if ref.is_versionless_expression and _system_version:
@@ -2953,6 +3003,46 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             self.index_concepts(concepts)
         if mappings:
             self.index_mappings(mappings)
+
+    def pin_wildcard_parameters(self, parameters):
+        """
+        A new version's `parameters`, copied from this (HEAD's) expansion, with each wildcard entry of system-version,
+        force-system-version and default-valueset-version swapped for the version this expansion used for its
+        repository, so an expansion built with lock gives the same members on a rebuild. check-system-version
+        stays as written: it checks, and the system-version entry the lock writes decides before it. Only under FHIR's
+        rules, where a wildcard names versions, which is asked only when an entry has one.
+        """
+        from core.sources.models import Source
+        namespace = self.get_system_version_namespace(self.collection_version.parent_url)
+        pinned = dict(parameters)
+        evaluation = None
+        for key, value in parameters.items():
+            name = key.replace(' ', '') if isinstance(key, str) else key
+            entries = entries_of(value)
+            if name not in (ExpansionParameters.INCLUDE_SYSTEM, FORCE_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION) or \
+                    not any(is_wildcard(decode_string(split_canonical(entry)[1] or '')) for entry in entries):
+                continue
+            evaluation = evaluation or ExpansionEvaluation()
+            if not evaluation.fhir_rules:
+                return parameters
+            klass, used = (Collection, self.evaluated_collection_versions) if name == DEFAULT_VALUESET_VERSION else (
+                Source, self.evaluated_source_versions)
+            used = list(used.filter(is_active=True).order_by('-id'))
+            pinned[key] = ','.join(self.pin_entry(entry, klass, used, namespace, evaluation) for entry in entries)
+        return pinned
+
+    @staticmethod
+    def pin_entry(entry, klass, used, namespace, evaluation):  # pylint: disable=too-many-arguments
+        """A parameter entry naming a wildcard as the version of `used` (the versions an expansion used) in its
+        repository that the wildcard names; as it is when it names none"""
+        url, spec = split_canonical(entry)
+        spec = decode_string(spec or '')
+        if not is_wildcard(spec):
+            return entry
+        repository = repository_of(klass, url, namespace, evaluation)
+        version = next((version for version in used if repository_key(version) == repository and matches(
+            spec, version.version)), None)
+        return f"{url}|{encode_string(version.version, safe='')}" if version else entry  # read back decoded
 
     def get_locked_system_version_parameter(self):
         """This expansion's system-version, plus each source it locked that the parameter doesn't name yet.
@@ -3377,14 +3467,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """Each recorded repo version a rebuild would move, with what its repository resolves to now. With a reader's
         ValueSetViewAccess, a value set's only when they can view both versions"""
         diff = {}
-        kept_ids = self.get_repo_version_ids_a_rebuild_keeps()
+        evaluation = ExpansionEvaluation()  # what a rebuild given no evaluation follows
+        kept_ids = self.get_repo_version_ids_a_rebuild_keeps(evaluation)
 
         def update_diffs(rel):
             for version in get(self, rel).filter():
                 if version.url in diff or version.id in kept_ids[rel]:
                     continue
                 repo_url = drop_version(version.url)
-                resolved, _ = ConceptContainerModel.resolve_reference_expression(repo_url)
+                resolved, _ = evaluation.resolve(ConceptContainerModel, repo_url)
                 # a repository that no longer resolves is answered as an unsaved one, with no URL
                 if resolved and resolved.id and resolved.url != version.url:
                     if access and 'collection' in rel and not (access.can_view(version) and access.can_view(resolved)):
@@ -3396,14 +3487,19 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
         return diff
 
-    def get_repo_version_ids_a_rebuild_keeps(self):  # pylint: disable=too-many-locals,too-many-branches
+    def get_repo_version_ids_a_rebuild_keeps(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+            self, evaluation=None):
         """By relation, the recorded versions a rebuild records again: those references or system-version name, the
-        release a concept or mapping version picks, and a lock-built expansion's value set locks"""
+        release a concept or mapping version picks, and a lock-built expansion's value set locks. Resolved as a rebuild
+        under `evaluation` resolves them (by default, one given none): under FHIR's rules, wildcards and a declared
+        version algorithm, with the versions the version parameters decide, and the versions a lock-built
+        expansion's wildcard references keep"""
         from core.sources.models import Source
+        evaluation = evaluation or ExpansionEvaluation()
         default_namespace = self.get_system_version_namespace(self.collection_version.parent_url)
         system_versions = [
             version for _, version in self.resolve_system_version_entries(
-                get(self.parameters, ExpansionParameters.INCLUDE_SYSTEM), default_namespace) if version.id
+                get(self.parameters, ExpansionParameters.INCLUDE_SYSTEM), default_namespace, evaluation) if version.id
         ]
         kept = {
             'explicit_source_versions': set(),
@@ -3413,12 +3509,20 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 self.evaluated_collection_versions.filter(is_active=True).values_list('id', flat=True)
             ) if self.built_with == VERSION_EXPANSION_LOCK else set(),
         }
+        # under the rules, the version parameters decide each reference's version (rule_for), and give value sets
+        # named without one theirs
+        version_rules = VersionRules.of(self, evaluation, system_version_differs=True)
+        if version_rules:
+            kept['evaluated_source_versions'] = set()
+            kept['evaluated_collection_versions'].update(
+                rule.version.id for rule in version_rules.value_set_versions.values() if rule.version)
+        wildcard_picks = None  # a lock-built expansion's, read when a wildcard reference needs them
         resolved = {}
 
         def resolve(klass, url, namespace, version=None):
             key = (klass, url, namespace, version)
             if key not in resolved:
-                repo_version = klass.resolve_reference_expression(url, namespace, version)[0]
+                repo_version = evaluation.resolve(klass, url, namespace, version)[0]
                 resolved[key] = repo_version if repo_version.id else None
             return resolved[key]
 
@@ -3452,7 +3556,19 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 if latest:
                     resource_versioned.setdefault(latest.id, (latest, []))[1].append(reference)
                 continue
+            if version_rules or (reference.names_wildcard_version and evaluation.fhir_rules):
+                reference.set_evaluation(evaluation)  # read as a rebuild reads it, in its namespace
+                reference.__dict__['resolution_namespace'] = namespace
+            rule = version_rules.rule_for(reference) if version_rules else None
+            if rule:  # a parameter decides its version, recorded as evaluated
+                if rule.version:
+                    kept['evaluated_source_versions'].add(rule.version.id)
+                continue
             version = resolve(Source, reference.system, namespace, reference.version or None)
+            if self.built_with == VERSION_EXPANSION_LOCK and reference.names_wildcard_version and evaluation.fhir_rules:
+                if wildcard_picks is None:
+                    wildcard_picks = list(self.explicit_source_versions.filter(is_active=True))
+                version = reference.get_kept_wildcard_version(wildcard_picks) or version
             if not version:
                 continue
             if not reference.is_versionless_expression:
@@ -3660,6 +3776,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             through = getattr(cls, f'evaluated_{kind}_versions').through
             expansion_ids = list(through.objects.filter(**{f'{kind}_id': version.id}).values_list(
                 'expansion_id', flat=True).distinct())
+            if kind == 'source':
+                expansion_ids += cls.get_kept_wildcard_pick_holders(version, expansion_ids)
             if expansion_ids:
                 plan.append((expansion_ids, {
                     'url': version.uri, 'repo_url': drop_version(version.uri), 'version': version.version,
@@ -3667,6 +3785,16 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     # health names it only where it was visible, as the version is gone by the time anyone asks
                     'public': version.is_publicly_viewable}))
         return plan
+
+    @classmethod
+    def get_kept_wildcard_pick_holders(cls, version, known_ids):
+        """Under FHIR's rules, the expansions built with lock that keep a source version as their wildcard references'
+        pick (add_references) besides those `known_ids` already name: a lock too. The toggle is read only
+        when there are some. An exact reference to it is counted as well"""
+        holders = list(cls.explicit_source_versions.through.objects.filter(
+            source_id=version.id, expansion__built_with=VERSION_EXPANSION_LOCK).exclude(
+            expansion_id__in=known_ids).values_list('expansion_id', flat=True).distinct())
+        return holders if holders and ExpansionEvaluation().fhir_rules else []
 
     @classmethod
     def record_deleted_locks(cls, plan):
