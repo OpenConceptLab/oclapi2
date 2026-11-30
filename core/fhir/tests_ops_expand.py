@@ -582,6 +582,52 @@ class ExpandCases(OpsCorpusMixin):
         self.fevers_v1.save()
         self.assert_outcome(self.expand(url=FEVERS), 422, 'invalid', 'vs-invalid')
 
+    def test_a_value_set_that_could_not_be_applied_is_named_as_one_only_where_the_base_shows_it(self):
+        """
+        An expansion that couldn't apply a value set with no default expansion says so only to a caller the request's
+        base shows that value set (core.fhir.resolve's viewable_rows): at /fhir/ a public one, to anyone; at an owner
+        base also a private one, to those who may view it by their own rights. To anyone else the 422 is the one for a
+        value set that doesn't exist, byte for byte, whatever their access to it elsewhere (an owner's member, staff).
+        """
+        expansion = self.fevers_v1.expansion
+        hidden = collection(self.moh, 'unexpanded', public_access=ACCESS_TYPE_NONE)
+        public = collection(self.moh, 'unexpanded-public')
+        not_expanded = ['error|processing|vs-invalid||OCL_VS_EXP_IMPORT_NOT_EXPANDED']
+        everyone = [('anonymous', None), ('outsider', self.outsider), ('moh-member', self.moh_member),
+                    ('staff', self.admin)]
+
+        def records(value_set_uri):
+            expansion.unresolved_repo_versions = [
+                {'url': value_set_uri, 'namespace': None, 'type': 'reference.valueset',
+                 'reason': 'valueset_not_expanded'}]
+            expansion.save()
+
+        records(public.uri)
+        for base in ('/fhir', '/orgs/Acme'):
+            for who, user in everyone:
+                self.assertEqual(issues_of(self.expand(base=base, user=user, url=FEVERS)), not_expanded, (base, who))
+        records(hidden.uri)
+        for who, user in everyone[2:]:
+            self.assertEqual(issues_of(self.expand(base='/orgs/Acme', user=user, url=FEVERS)), not_expanded, who)
+        requests = [('GET', '/fhir/ValueSet/$expand', {'url': FEVERS}, everyone),
+                    ('GET', f'/fhir/ValueSet/{self.fevers_v1.id}/$expand', {}, everyone),
+                    ('GET', '/orgs/Acme/ValueSet/$expand', {'url': FEVERS}, everyone[:2])]
+        shown_hidden = self.sent(requests)
+        self.assertEqual(
+            json.loads(shown_hidden[('GET', '/fhir/ValueSet/$expand', json.dumps({'url': FEVERS}), 'moh-member')][1])[
+                'issue'][0]['details']['text'], f"Unable to find included value set '{hidden.uri}'")
+        Collection.objects.filter(id=hidden.id).delete()
+        self.assert_same_when_missing(shown_hidden, self.sent(requests), bytes_only=lambda key: True)
+        # a public value set whose release the expansion recorded is private: that release decides
+        release = collection(self.moh, 'unexpanded-public', 'v1', released=True, public_access=ACCESS_TYPE_NONE)
+        expansion.evaluated_collection_versions.add(release)
+        records(public.uri)
+        for base, callers, expected in (('/fhir', everyone, ['error|not-found|not-found||VS_EXP_IMPORT_UNK']),
+                                        ('/orgs/Acme', everyone[:2], ['error|not-found|not-found||VS_EXP_IMPORT_UNK']),
+                                        ('/orgs/Acme', everyone[2:], not_expanded)):
+            for who, user in callers:
+                self.assertEqual(issues_of(self.expand(base=base, user=user, url=FEVERS)), expected, (base, who))
+
     def test_a_post_never_persists(self):
         expansions = list(Expansion.objects.values_list('id', 'parameters'))
         members = self.fevers_v1.expansion.concepts.count()

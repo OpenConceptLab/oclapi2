@@ -11,7 +11,9 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
   a GET does. A version without one, or whose expansion is still being computed, can't be expanded (422); so can't one
   whose references named a code system, value set, or pinned version of a concept or mapping OCL didn't hold when it
   was computed (422 not-found, as FHIR answers a value set that draws on an unknown code system, naming what wasn't
-  found), because its stored expansion is incomplete.
+  found), because its stored expansion is incomplete. One that names a value set it couldn't apply, as it has no default
+  expansion, says so only to a caller the base shows that value set; to anyone else it is the 422 for a value set not
+  found, so only those it's shown can tell it from one that is missing.
 - Members: the expansion's concepts (not deleted) whose code system the caller is shown (core.fhir.resolve's
   viewable_rows), as ValueSet $validate-code counts them. A member of a code system the caller isn't shown leaves no
   trace: not in contains, total or used-codesystem, and no other statement runs.
@@ -48,7 +50,7 @@ from django.db.models.lookups import Regex
 
 from core.collections.constants import UNRESOLVED_RESOURCE_VERSION_TYPE, REFERENCE_VALUESET_NOT_EXPANDED, \
     UNRESOLVED_FILTER_TYPE
-from core.collections.models import Expansion
+from core.collections.models import Collection, Expansion
 from core.collections.utils import is_mapping
 from core.common.constants import HEAD
 from core.common.serializers import IdentifierSerializer
@@ -224,8 +226,11 @@ def expand(parameters, resolver, instance_id=None):
         lambda: Expander(parameters, inputs, resolver, instance_id).answer(), EXPANSION_TOO_COSTLY)
 
 
-def stored_expansion(value_set, user=None):
-    """The value set version's default stored expansion, when it is one that can be served; else the 422 why not."""
+def stored_expansion(value_set, resolver):
+    """
+    The value set version's default stored expansion, when it is one that can be served; else the 422 why not, as the
+    request's base (the resolver's) shows it to its caller.
+    """
     name = f'{value_set.canonical_url or value_set.uri}|{value_set.version}'
     expansion = Expansion.objects.filter(uri=value_set.expansion_uri).only(
         'id', 'uri', 'created_at', 'is_processing', 'unresolved_repo_versions').first() if \
@@ -237,8 +242,25 @@ def stored_expansion(value_set, user=None):
     if expansion.is_processing:
         raise outcomes.ProcessingError(f'The expansion of the value set {name} is being computed: try again shortly.')
     if expansion.unresolved_repo_versions:
-        raise unresolved(expansion.get_unresolved_repo_versions_for(user)[0], value_set)
+        raise unresolved(as_shown(expansion.get_unresolved_repo_versions_for(resolver.user)[0], expansion, resolver),
+                         value_set)
     return expansion
+
+
+def as_shown(entry, expansion, resolver):
+    """
+    An unresolved entry of the expansion, as OCL gives it to the caller (Expansion.get_unresolved_repo_versions_for),
+    as the request's base shows it: why a value set couldn't be applied only when the base shows the caller each
+    version of it the entry names (resolver.viewable_rows); else the entry without its reason, which answers as a value
+    set not found. At /fhir/ that is a public value set only, whatever the caller's access to a private one elsewhere.
+    """
+    if entry.get('type') != 'reference.valueset' or not entry.get('reason'):
+        return entry
+    ids = {version.id for version in Expansion.get_valueset_entry_versions(
+        entry.get('url'), entry.get('namespace'), expansion.get_recorded_collection_versions())}
+    if ids and resolver.viewable_rows(Collection).filter(id__in=ids).count() == len(ids):
+        return entry
+    return {key: value for key, value in entry.items() if key != 'reason'}
 
 
 def unresolved(reference, value_set):
@@ -286,7 +308,7 @@ class Expander:
     def __init__(self, parameters, inputs, resolver, instance_id):
         self.inputs = inputs
         self.value_set = value_set_version(parameters, resolver, instance_id)
-        self.expansion = stored_expansion(self.value_set, resolver.user)
+        self.expansion = stored_expansion(self.value_set, resolver)
         self.resolver = resolver
 
     def members(self):
