@@ -253,9 +253,10 @@ class ExpansionEvaluation:
         While open, each reference evaluated under it selects only its concepts with one of these codes, as if what it
         selects were then narrowed to them (CollectionReference.narrow_to_evaluation_codes; CodeReferenceBatch for a
         reference to one code), so asking whether a few codes are members never reads or writes the whole of a source.
-        It never leaves out a member whose code is one of them as the reference compares codes. Where no one source says
-        how to compare them (a reference to one code, to value sets alone, or what a cascade reaches), it keeps any
-        case, so it may keep a member whose code differs only in case: the caller matches the case it means.
+        It never leaves out a member whose code is one of them as the reference compares codes. A reference with a
+        cascade is evaluated whole, its value sets too, and what it reaches is narrowed. Where no one source says how
+        to compare codes (a reference to one code, to value sets alone, what a cascade reaches, an exclusion), it keeps
+        any case, so it may keep a member whose code differs only in case: the caller matches the case it means.
         """
         outer = self.codes
         self.codes = None if codes is None else set(codes)

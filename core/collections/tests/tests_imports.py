@@ -7,6 +7,8 @@ it always has. The code system is the HL7 Terminology Ecosystem IG's version cas
 adds code3. The imported value set includes the whole code system, and its stored expansion holds code1 only, so what
 an outer expansion holds tells whether it was read (code1) or evaluated again.
 """
+from unittest.mock import patch
+
 from core.collections.constants import (
     EXPANSION_FHIR_RULES_TOGGLE, REFERENCE_VALUESET_LOOP, VERSION_CHECK_FAILED_TYPE, VERSION_EXPANSION_LOCK)
 from core.collections.evaluation import ExpansionEvaluation
@@ -18,6 +20,7 @@ from core.collections.tests.tests_version_rules import VersionRulesTestMixin, CO
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
 from core.concepts.tests.factories import ConceptFactory
+from core.mappings.tests.factories import MappingFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.users.models import UserProfile
@@ -382,6 +385,36 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
             with evaluation.narrowed_to({'code2'}):
                 expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
             self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'code2'})
+
+
+
+class NarrowedCascadeTest(ImportsTestMixin, OCLTestCase):
+    def test_a_cascade_through_an_import_evaluated_again_starts_from_all_it_holds(self):
+        """The import, stale, is evaluated again under system-version 1.2.0, where it holds code1. The reference selects
+        code1 through it and cascades to code3, which code1's mapping reaches. Narrowed to code3, the import is still
+        evaluated whole for the cascade, so code3 is reached"""
+        self.value_set(VALUE_SET, [{'system': CODE_SYSTEM, 'code': 'code1'}], ['code1'], evaluated=[self.v100])
+        mapping = MappingFactory(from_concept=self.concepts['code1'], to_concept=self.concepts['code3'],
+                                 parent=self.source)
+        mapping.get_latest_version().sources.add(self.v120)
+        self.import_reference(system=CODE_SYSTEM, cascade='sourcetoconcepts')
+        evaluation = on()
+        parameters = {'system-version': f'{CODE_SYSTEM}|1.2.0'}
+        narrowings = []
+        original = ValueSetImports.evaluate
+
+        def evaluate(imports, version):
+            narrowings.append(imports.evaluation.codes)
+            return original(imports, version)
+
+        with evaluation.at_request_time(30), patch.object(ValueSetImports, 'evaluate', evaluate):
+            for codes, members in ((None, {'code1', 'code3'}), ({'code3'}, {'code3'}), ({'code1'}, {'code1'})):
+                with self.subTest(codes=codes):
+                    with evaluation.narrowed_to(codes):
+                        expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
+                    self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), members)
+        self.assertTrue(narrowings)
+        self.assertEqual(narrowings, [None] * len(narrowings))  # the import, read for the cascade, is never narrowed
 
 
 class ReadAsItIsTest(ImportsTestMixin, OCLTestCase):

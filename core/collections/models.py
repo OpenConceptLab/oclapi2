@@ -1031,6 +1031,12 @@ class CollectionReference(models.Model):
             self._fetched = True
 
     def get_concepts(self, system_version=None):
+        if self.cascade and self.evaluation.codes is not None:
+            # a cascade starts from all the reference selects, through its value sets too: evaluated as if not
+            # narrowed, then what it reaches is narrowed, in any case, since it may reach other sources
+            with self.evaluation.narrowed_to(None):
+                concept_queryset, mapping_queryset = self.get_concepts(system_version)
+            return self.narrow_to_evaluation_codes(concept_queryset, None), mapping_queryset
         system_version = system_version or self.resolve_system_version
         concept_queryset = self.get_resource_queryset_from_system_and_valueset('concepts', system_version)
         valueset_versions = self.resolve_valueset_versions
@@ -1039,22 +1045,22 @@ class CollectionReference(models.Model):
         if concept_queryset is None:
             return Concept.objects.none(), mapping_queryset
 
-        if not self.cascade:  # a cascade starts from all the reference selects: what it reaches is narrowed below
-            concept_queryset = self.narrow_to_evaluation_codes(concept_queryset, system_version)
-        if self.code:
+        if self.is_narrowed_away:
+            return Concept.objects.none(), mapping_queryset
+        if self.code:  # not narrowed away: kept, in any case (ExpansionEvaluation.narrowed_to)
             concept_queryset = self.filter_by_code(concept_queryset, system_version)
             if self.resource_version:
                 concept_queryset = concept_queryset.filter(version=self.resource_version)
             elif concept_queryset.count() > 1:
                 concept_queryset = Concept.objects.filter(id=concept_queryset.order_by('-id').first().id)
+        else:
+            concept_queryset = self.narrow_to_evaluation_codes(concept_queryset, system_version)
 
         if self.should_apply_filter():
             concept_queryset = self._apply_filters(concept_queryset, Concept, system_version)
         if self.cascade:
             concept_queryset, mapping_queryset = self._apply_cascade(
                 concept_queryset, mapping_queryset, system_version, valueset_versions)
-            # what it reaches may be in other sources, so no one source says how to compare codes
-            concept_queryset = self.narrow_to_evaluation_codes(concept_queryset, None)
         if self.transform:
             concept_queryset, mapping_queryset = self._apply_transform(
                 concept_queryset, mapping_queryset, system_version)
@@ -1380,13 +1386,16 @@ class CollectionReference(models.Model):
         return not self.is_mapping and self.evaluation.fhir_rules and database_filters.codes_ignore_case(version)
 
     def narrow_to_evaluation_codes(self, concept_queryset, system_version):
-        """The concepts with one of the codes its evaluation is narrowed to (ExpansionEvaluation.narrowed_to), ignoring
-        case as ignores_code_case says, or, with no source version to say (a reference to value sets alone, or what a
-        cascade reaches, whose concepts may come from several), ignoring it; all of them when it isn't narrowed"""
+        """
+        The concepts with one of the codes its evaluation is narrowed to (ExpansionEvaluation.narrowed_to); all of them
+        when it isn't narrowed. Ignoring case as ignores_code_case says, else in any case: with no source version to
+        say (a reference to value sets alone, or what a cascade reaches, whose concepts may come from several), and for
+        an exclusion, which may remove a member another version of its source kept ignoring case.
+        """
         codes = self.evaluation.codes
         if codes is None:
             return concept_queryset
-        if system_version is None or self.ignores_code_case(system_version):
+        if system_version is None or not self.include or self.ignores_code_case(system_version):
             return concept_queryset.filter(In(Lower('mnemonic'), {code.lower() for code in codes}))
         return concept_queryset.filter(mnemonic__in=codes)
 
@@ -1973,12 +1982,14 @@ class CollectionReference(models.Model):
     @cached_property
     def valueset_expansions(self):
         """{value set version id: its default expansion} for those the reference's creator can view. Under FHIR's
-        rules, what the expansion evaluating it reads for each that doesn't loop (core.collections.imports)"""
+        rules, what the expansion evaluating it reads for each that doesn't loop (core.collections.imports): for a
+        reference with a cascade, as if its evaluation weren't narrowed, since the cascade starts from all it selects"""
         if self._imports is not None:
-            return {
-                version.id: self._imports.expansion_of(version) for version in self.resolve_valueset_versions
-                if version.id in self.viewable_valueset_version_ids and not self._imports.leads_back(version)
-            }
+            with self.evaluation.narrowed_to(None) if self.cascade else nullcontext():
+                return {
+                    version.id: self._imports.expansion_of(version) for version in self.resolve_valueset_versions
+                    if version.id in self.viewable_valueset_version_ids and not self._imports.leads_back(version)
+                }
         return {
             version.id: version.expansion for version in self.resolve_valueset_versions
             if version.expansion_uri and version.id in self.viewable_valueset_version_ids

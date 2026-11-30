@@ -1140,3 +1140,29 @@ class NarrowedEvaluationTest(OCLTestCase):
                         expansion = Expansion.build_at_request_time(self.collection, evaluation)
                         self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), members)
                         self.assertEqual(expansion.unresolved_repo_versions or [], [])
+
+    def test_a_pinned_concept_version_in_another_case_is_not_narrowed_away(self):
+        """Narrowed to C1 in a case-sensitive source, a reference to a version of c1 is kept, in any case, for the
+        caller to match the case it means: not recorded as a version its source doesn't hold"""
+        Toggle.objects.update_or_create(
+            name=RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE, defaults={'dev': True, 'is_active': True})
+        c1 = Concept.objects.get(parent=self.source, mnemonic='c1', id=F('versioned_object_id'))
+        self.reference(code='c1', resource_version=c1.get_latest_version().version)
+        with ExpansionEvaluation(fhir_rules=True).at_request_time(seconds=30) as evaluation:
+            with evaluation.narrowed_to({'C1'}):
+                expansion = Expansion.build_at_request_time(self.collection, evaluation)
+                self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'c1'})
+                self.assertEqual(expansion.unresolved_repo_versions or [], [])
+
+    def test_an_exclusion_is_narrowed_in_any_case(self):
+        """HEAD ignores case and its release v1 doesn't: the whole of v1 excluded removes c1 from HEAD's members, and
+        still does narrowed to C1, which HEAD's include keeps"""
+        Source.objects.filter(id=self.source.id).update(case_sensitive=False)
+        release = OrganizationSourceFactory(
+            mnemonic=self.source.mnemonic, organization=self.source.organization, version='v1', case_sensitive=True)
+        Concept.objects.get(parent=self.source, mnemonic='c1', id=F('versioned_object_id')).get_latest_version() \
+            .sources.add(release)
+        self.reference()
+        self.reference(version='v1', include=False)
+        self.assertEqual(self.members(), {'c2', 'c3', 'c4'})
+        self.assertEqual(self.members({'C1'}), set())
