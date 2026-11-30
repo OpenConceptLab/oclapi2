@@ -77,10 +77,12 @@ def held_apart(entry, version, namespace, evaluation):
 
 class VersionRule:
     """One parameter entry: the version it names (`spec`, decoded as the resolver reads it; perhaps a wildcard), the
-    repo version that resolves to (None when none does) and its place among its parameter's entries"""
+    repo version that resolves to (None when none does) and its place among its parameter's entries. `falls_back`: a
+    lock whose version is gone, which leaves a reference to OCL's default, as without the rules"""
 
-    def __init__(self, entry, spec, version, index=0):
+    def __init__(self, entry, spec, version, index=0, falls_back=False):  # pylint: disable=too-many-arguments
         self.entry, self.spec, self.version, self.index = entry, spec, version, index
+        self.falls_back = falls_back
 
 
 class Rules(dict):
@@ -146,13 +148,13 @@ class VersionRules:
             version, _ = self.evaluation.resolve(klass, url, self.namespace, spec)
             if self.evaluation.hides(version):  # at request time, one its caller can't view is one not found
                 version = klass()
-            if name == SYSTEM_VERSION and self.is_lock and not version.id:
-                continue  # a lock whose version is gone: references fall back, as without the rules
             alone = repository_of(klass, url, self.namespace, self.evaluation) if (
                 is_canonical_uri(url) or not version.id) else None
             repository = repository_key(version) if version.id else alone
             spec = decode_string(spec) if spec else (version.version if version.id else None)
-            rule = VersionRule(entry, spec, version if version.id else None, index)
+            # a lock whose version is gone: it still decides before check-system-version, by falling back
+            rule = VersionRule(entry, spec, version if version.id else None, index, falls_back=(
+                name == SYSTEM_VERSION and self.is_lock and not version.id))
             for key in filter(None, (repository, canonical_key(url, alone))):
                 rules.setdefault(key, rule)
         return rules
@@ -185,7 +187,8 @@ class VersionRules:
         forced = self.force.find(*keys)
         if forced or not reference.is_versionless_expression:
             return forced
-        return self.system_version.find(*keys) or self.check.find(*keys)
+        rule = self.system_version.find(*keys) or self.check.find(*keys)
+        return None if rule and rule.falls_back else rule
 
     def failed_checks(self, reference, versions):
         """
