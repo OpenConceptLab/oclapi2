@@ -605,6 +605,13 @@ FHIR_EXPAND_MAX_COUNT = int(os.environ.get('FHIR_EXPAND_MAX_COUNT', 1000))
 FHIR_TRANSLATE_MATCH_LIMIT = int(os.environ.get('FHIR_TRANSLATE_MATCH_LIMIT', 1000))
 FHIR_LOOKUP_RELATED_LIMIT = int(os.environ.get('FHIR_LOOKUP_RELATED_LIMIT', 1000))
 FHIR_SUBSUMES_HIERARCHY_LIMIT = int(os.environ.get('FHIR_SUBSUMES_HIERARCHY_LIMIT', 1000))
+# The request-scoped terminology engine (core.fhir.engine), the same for every caller: the terminology resources one
+# request may carry (tx-resource), the code system concepts across them, the codes one expansion may hold, and its time
+FHIR_TX_RESOURCE_LIMIT = int(os.environ.get('FHIR_TX_RESOURCE_LIMIT', 100))
+FHIR_TX_CONCEPT_LIMIT = int(os.environ.get('FHIR_TX_CONCEPT_LIMIT', 10000))
+FHIR_TX_EXPANSION_LIMIT = int(os.environ.get('FHIR_TX_EXPANSION_LIMIT', 10000))
+FHIR_TX_TIME_LIMIT_MS = int(os.environ.get('FHIR_TX_TIME_LIMIT_MS', 10000))
+FHIR_TX_BATCH_LIMIT = int(os.environ.get('FHIR_TX_BATCH_LIMIT', 1000))  # validations in one $batch-validate-code
 # most concepts a reference's hierarchy filter (is-a and the like) walks before it's too costly; one evaluated in the
 # background has no limit
 REFERENCE_HIERARCHY_FILTER_LIMIT = int(os.environ.get('REFERENCE_HIERARCHY_FILTER_LIMIT', 100000))
