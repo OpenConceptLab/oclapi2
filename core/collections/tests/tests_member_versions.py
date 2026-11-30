@@ -15,7 +15,7 @@ from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, VERSION_EXPA
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.health import ExpansionHealth, RELEASE, AMBIGUOUS
 from core.collections.member_versions import VERSIONS_MATCH, ImportedValueSet, MemberVersions, can_be_at, \
-    stated_version, newest_first, versions_match
+    stated_version, newest_first, versions_match, legacy_memberships
 from core.collections.models import CollectionReference, ConceptMembership, Expansion, ExpansionParameters
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.collections.tests.tests_version_rules import HoldersEvaluation
@@ -479,6 +479,42 @@ class MoreValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
         collection.expansion.concepts.add(self.rows['code4'])
         self.reference(system=None, valueset=[VALUE_SET])
         self.assertIn(('code4', 'HEAD'), self.members(ON))
+
+    def unrecorded_rows(self):
+        """A row of code4 only release 3.0.0 holds (not HEAD), and an older row of code3 no version holds"""
+        release_only = ConceptFactory(parent=self.source, mnemonic='code4', version='r3',
+                                      versioned_object=self.heads['code4'])
+        release_only.sources.set([self.release('3.0.0')])
+        orphan = ConceptFactory(parent=self.source, mnemonic='code3', version='old',
+                                versioned_object=self.heads['code3'])
+        orphan.sources.clear()
+        return release_only, orphan
+
+    def test_an_import_built_without_the_rules_holding_a_row_only_a_release_holds(self):
+        """Its member that no version it recorded contains and that only a release holds is that release's member, not
+        HEAD's; one no active version holds is HEAD's"""
+        collection = self.value_set({'version': '1.0.0'}, evaluation=OFF)
+        release_only, orphan = self.unrecorded_rows()
+        collection.expansion.concepts.add(release_only, orphan)
+        self.reference(system=None, valueset=[VALUE_SET])
+        members = self.members(ON)
+        self.assertIn(('code4', '3.0.0'), members)
+        self.assertNotIn(('code4', 'HEAD'), members)
+        self.assertIn(('code3', 'HEAD'), members)
+
+    def test_legacy_memberships_place_unrecorded_rows_by_who_holds_them(self):
+        release_only, orphan = self.unrecorded_rows()
+        expansion = ExpansionFactory(collection_version=self.collection, mnemonic='legacy')
+        expansion.concepts.add(self.rows['code1'], release_only, orphan)
+        expansion.explicit_source_versions.add(self.v1)
+        self.assertEqual(legacy_memberships(expansion), {
+            (self.rows['code1'].id, self.v1.id), (release_only.id, release_only.sources.get().id),
+            (orphan.id, self.source.id)})
+        # a comparison with an expansion that keeps versions apart names the release
+        self.reference(version='1.0.0')
+        self.build(ON)
+        self.assertIn({'concept': self.heads['code4'].uri, 'version': '3.0.0'},
+                      Expansion.compare(expansion, self.expansion)['concept_versions']['removed'])
 
 
 class SavedResultsTest(MemberVersionsTestMixin, OCLTestCase):
