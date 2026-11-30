@@ -25,7 +25,7 @@ import re2
 from django.conf import settings
 from django.db.models import Q, Exists, OuterRef, Subquery, Case, When, Value, IntegerField, F, Func, BooleanField, \
     CharField, JSONField
-from django.db.models.functions import Lower
+from django.db.models.functions import Lower, Coalesce
 from django.db.models.lookups import In, Exact
 
 from core.collections.evaluation import EvaluationTooCostly
@@ -288,9 +288,11 @@ class DatabaseFilter:
         key = self.extras_key
         has_key = Q(extras__has_key=key)
         if self.op == OP_EXISTS:  # a text that isn't empty
-            # the key as text whatever it looks like: a key transform reads a numeric one as a list index
-            value_type = Func(Func(F('extras'), Value(key, output_field=CharField()), function='jsonb_extract_path',
-                                   output_field=JSONField()), function='jsonb_typeof', output_field=CharField())
+            # the key as text whatever it looks like: a key transform reads a numeric one as a list index. 'null' when
+            # there's none to read (extras that are a list, not an object), so no condition on it is unknown
+            value_type = Coalesce(Func(Func(
+                F('extras'), Value(key, output_field=CharField()), function='jsonb_extract_path',
+                output_field=JSONField()), function='jsonb_typeof', output_field=CharField()), Value('null'))
             text = Func(F('extras'), Value(key, output_field=CharField()), function='jsonb_extract_path_text',
                         output_field=CharField())
             found = has_key & ~Q(Exact(value_type, 'null')) & ~(Q(Exact(value_type, 'string')) & Q(Exact(text, '')))
