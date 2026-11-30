@@ -1525,9 +1525,11 @@ class CollectionReference(models.Model):
                 return Concept.objects.none()  # an entry it can't apply never leaves the others to widen it
             if prop is None:
                 continue
-            is_declared = self.is_declared_filter_property(prop, declared)
-            if not is_declared and (self.is_search_filter_property(prop) or self.is_search_option_property(
-                    filter_def['property'])):  # a search option matched as a field, as without FHIR's rules
+            # a search option matched as a field, as without FHIR's rules, whatever its field is named
+            is_option = self.is_search_option_property(filter_def['property']) and not \
+                self.is_declared_filter_property(filter_def['property'], declared)
+            is_declared = not is_option and self.is_declared_filter_property(prop, declared)
+            if is_option or (not is_declared and self.is_search_filter_property(prop)):
                 search_entries.append((prop, self.get_filter_values(filter_def)))
             elif filter_def['op'] in database_filters.HIERARCHY_OPS and not walk_version:
                 return Concept.objects.none()

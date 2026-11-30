@@ -127,8 +127,15 @@ class DatabaseFilterTest(OCLTestCase):
                 self.assertEqual(self.codes(('concept', op, value), source=source), expected)
         insensitive = OrganizationSourceFactory(case_sensitive=False)
         ConceptFactory(parent=insensitive, mnemonic='ND53.Y%26XK70')
+        ConceptFactory(parent=insensitive, mnemonic='CAF%C3%89')  # an escape outside ASCII differs by case
         self.assertEqual(self.codes(('code', '=', 'nd53.y&xk70'), source=insensitive), ['ND53.Y%26XK70'])
         self.assertEqual(self.codes(('code', 'is-a', 'nd53.y&xk70'), source=insensitive), ['ND53.Y%26XK70'])
+        self.assertEqual(self.codes(('code', 'in', 'café'), source=insensitive), ['CAF%C3%89'])
+        self.assertEqual(self.codes(('code', 'is-a', 'Café'), source=insensitive), ['CAF%C3%89'])
+        lower = OrganizationSourceFactory()  # an import keeps a code given encoded as it is
+        ConceptFactory(parent=lower, mnemonic='1%2b1')
+        for op in ('=', 'is-a', 'regex'):
+            self.assertEqual(self.codes(('code', op, '1+1' if op != 'regex' else '1\\+1'), source=lower), ['1%2b1'])
 
     def test_keyword_fields_as_the_index_matches_them(self):
         self.assertEqual(self.codes(('concept_class', '=', 'DIAGNOSIS')), ['A1', 'c3'])  # case ignored
@@ -432,6 +439,24 @@ class DatabaseFilterTest(OCLTestCase):
                     self.assertEqual(self.codes(('extras.CLASS', op, value), source=source), expected)
                     self.assertEqual(sorted(read), sorted(concept.id for concept in expected_read))
                     self.assertNotIn(plain.id, read)
+
+    def test_each_filter_adds_its_own_conditions_to_the_query_and_no_more(self):
+        """Filters on extras and the display are conditions on the concepts, not subqueries of what the filters before
+        them selected, so the query grows with the number of filters, not twice over for each"""
+        def query_size(count):
+            filters = [*((f'extras.k{index}', '=', 'v') for index in range(count)),
+                       *(('display', '=', f'd{index}') for index in range(count))]
+            return len(str(self.reference(filters, self.source).get_concepts()[0].query))
+        self.assertLess(query_size(6), 3 * query_size(3))
+
+    def test_an_extras_key_that_looks_like_a_number(self):
+        source = OrganizationSourceFactory()
+        ConceptFactory(parent=source, mnemonic='present', extras={'123': 'yes', '7': ''})
+        ConceptFactory(parent=source, mnemonic='absent', extras={})
+        self.assertEqual(self.codes(('extras.123', 'exists', 'true'), source=source), ['present'])
+        self.assertEqual(self.codes(('extras.123', 'exists', 'false'), source=source), ['absent'])
+        self.assertEqual(self.codes(('extras.7', 'exists', 'true'), source=source), [])  # '' is no value
+        self.assertEqual(self.codes(('extras.123', '=', 'yes'), source=source), ['present'])
 
     def test_descendent_leaf_through_a_cycle_back_to_the_root(self):
         source = OrganizationSourceFactory()
@@ -754,6 +779,20 @@ class FilterParityTest(OCLTestCase):
             reference = DatabaseFilterTest.reference(
                 [('concept', '=', 'A1'), ('exactMatch', '=', 'on'), ('exclude_wildcard', '=', 'true')], source)
             self.assertEqual(reference.get_concepts()[0].count(), 0)
+
+    def test_a_search_option_whose_field_a_source_declares_is_still_an_option(self):
+        """excludeWildcard is matched as the field exclude_wildcard without the toggle, through the index, though the
+        source declares a property named so"""
+        source = OrganizationSourceFactory(properties=[{'code': 'exclude_wildcard'}])
+        concept = ConceptFactory(parent=source, mnemonic='x', extras={'exclude_wildcard': 'true'})
+        ConceptDocument().update([concept])
+        with search_options_toggle(False):
+            for fhir_rules in (False, True):
+                reference = DatabaseFilterTest.reference(
+                    [('excludeWildcard', '=', 'true')], source, fhir_rules=fhir_rules)
+                self.assertEqual(reference.get_concepts()[0].count(), 0, fhir_rules)
+            reference = DatabaseFilterTest.reference([('exclude_wildcard', '=', 'true')], source)
+            self.assertEqual(reference.get_concepts()[0].count(), 1)  # named as declared, it's the declared one
 
     def test_a_declared_q_is_a_text_search(self):
         source = OrganizationSourceFactory(properties=[{'code': 'q'}])

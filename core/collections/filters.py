@@ -24,10 +24,9 @@ from urllib.parse import quote
 import re2
 from django.conf import settings
 from django.db.models import Q, Exists, OuterRef, Subquery, Case, When, Value, IntegerField, F, Func, BooleanField, \
-    CharField
-from django.db.models.fields.json import KeyTransform, KeyTextTransform
+    CharField, JSONField
 from django.db.models.functions import Lower
-from django.db.models.lookups import In
+from django.db.models.lookups import In, Exact
 
 from core.collections.evaluation import EvaluationTooCostly
 from core.common.constants import ALL
@@ -64,6 +63,7 @@ BOOLEAN_FIELDS = ('retired', 'is_latest_version')  # true or false, as the index
 # a declared property with no extras value of its own reads the concept's, as Concept.properties does
 DECLARED_FALLBACK_FIELDS = {
     'concept_class': 'concept_class', 'class': 'concept_class', 'conceptclass': 'concept_class', 'datatype': 'datatype'}
+PERCENT_ESCAPE = re.compile(r'%[0-9A-F]{2}')
 JSON_NUMBER = re.compile(r'-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?')
 PAGE_SIZE = 5000
 
@@ -87,12 +87,19 @@ def fhir_spelling(code):
     return decode_string(code, plus=False)
 
 
-def stored_forms(code):
+def stored_forms(code, ignore_case=False):
     """The forms OCL stores a code in that FHIR spells as `code` (fhir_spelling): percent-encoded as OCL encodes
-    reserved characters (as core.fhir.ops.concepts.stored_codes), and as it is, unless it reads as percent-encoded
-    (stored ND53.Y%26XK70 is FHIR's ND53.Y&XK70, not ND53.Y%26XK70)"""
-    forms = [quote(code, safe=''), quote(code)]
-    return list(dict.fromkeys([code, *forms] if fhir_spelling(code) == code else forms))
+    reserved characters (as core.fhir.ops.concepts.stored_codes), its escapes in upper or lower case (an import keeps
+    a code it's given encoded as it is), and as it is, unless it reads as percent-encoded (stored ND53.Y%26XK70 is
+    FHIR's ND53.Y&XK70, not ND53.Y%26XK70). `ignore_case`: of the code in lower and upper case too, as a character
+    outside ASCII has another escape in each"""
+    forms = []
+    for spelling in dict.fromkeys([code, code.lower(), code.upper()] if ignore_case else [code]):
+        for encoded in (quote(spelling, safe=''), quote(spelling)):
+            forms += [encoded, PERCENT_ESCAPE.sub(lambda escape: escape.group().lower(), encoded)]
+        if fhir_spelling(spelling) == spelling:
+            forms.insert(0, spelling)
+    return list(dict.fromkeys(forms))
 
 
 def listed(value):
@@ -234,9 +241,8 @@ class DatabaseFilter:
         names = ConceptName.objects.filter(concept_id=OuterRef('id'), retired=False)
         if self.op == OP_EXISTS:
             return queryset.filter(Exists(names)) if self.value == 'true' else queryset.exclude(Exists(names))
-        selected = queryset.filter(Exists(names.filter(name__in=self.values))).annotate(
-            display=display_expression()).filter(display__in=self.values).values('id')
-        return queryset.exclude(id__in=selected) if self.op == OP_NOT_IN else queryset.filter(id__in=selected)
+        selected = Q(Exists(names.filter(name__in=self.values))) & Q(In(display_expression(), self.values))
+        return queryset.exclude(selected) if self.op == OP_NOT_IN else queryset.filter(selected)
 
     def apply_match(self, queryset):
         """=, in, not-in or exists on any other property"""
@@ -259,10 +265,11 @@ class DatabaseFilter:
         compared as the index compares it (ignoring case).
         """
         key = self.extras_key
-        candidates, unsettled, meets = self.extras_candidates(queryset.filter(extras__has_key=key))
-        failed = [concept_id for concept_id, extras in self.paged(unsettled, 'extras') if not meets(
+        selected, unsettled, meets = self.extras_criteria()
+        failed = [concept_id for concept_id, extras in self.paged(queryset.filter(unsettled), 'extras') if not meets(
             value_texts(extras[key]))]
-        selected = Q(id__in=candidates.exclude(id__in=failed).values('id'))
+        if failed:
+            selected &= ~Q(id__in=failed)
         no_key = Q(extras__isnull=True) | ~Q(extras__has_key=key)
         if self.fallback_field and self.op == OP_EXISTS:
             own = ~Q(**{self.fallback_field: ''})
@@ -274,16 +281,20 @@ class DatabaseFilter:
             return queryset.filter((~no_key & ~selected) | (no_key & ~own))
         return queryset.filter(selected | (no_key & own))
 
-    def extras_candidates(self, has_key):
-        """(the concepts the database finds, those of them it can't settle, what their texts must meet) for
-        apply_extras, of `has_key`, the concepts with a value under the key"""
+    def extras_criteria(self):
+        """(a Q for the concepts the database finds with a value under the key that meets the op, a Q for those of them
+        it can't settle, what their texts must meet) for apply_extras. Plain conditions, not subqueries of the
+        queryset, so each filter adds its own and nothing more"""
         key = self.extras_key
+        has_key = Q(extras__has_key=key)
         if self.op == OP_EXISTS:  # a text that isn't empty
-            typed = has_key.annotate(
-                extras_type=Func(KeyTransform(key, 'extras'), function='jsonb_typeof', output_field=CharField()),
-                extras_text=KeyTextTransform(key, 'extras'))
-            return (typed.exclude(extras_type='null').exclude(extras_type='string', extras_text=''),
-                    typed.filter(extras_type__in=('array', 'object')), any)
+            # the key as text whatever it looks like: a key transform reads a numeric one as a list index
+            value_type = Func(Func(F('extras'), Value(key, output_field=CharField()), function='jsonb_extract_path',
+                                   output_field=JSONField()), function='jsonb_typeof', output_field=CharField())
+            text = Func(F('extras'), Value(key, output_field=CharField()), function='jsonb_extract_path_text',
+                        output_field=CharField())
+            found = has_key & ~Q(Exact(value_type, 'null')) & ~(Q(Exact(value_type, 'string')) & Q(Exact(text, '')))
+            return found, has_key & Q(In(value_type, ['array', 'object'])), any
         exact, coded = Q(pk__in=[]), Q(pk__in=[])
         for text in self.values:
             exact_forms, coded_forms = json_candidates(text)
@@ -291,13 +302,13 @@ class DatabaseFilter:
                 exact |= Q(extras__contains={key: form})
             for form in coded_forms:
                 coded |= Q(extras__contains={key: form})
-        return has_key.filter(exact | coded), has_key.filter(coded).exclude(exact), set(self.values).intersection
+        return has_key & (exact | coded), has_key & coded & ~exact, set(self.values).intersection
 
     def match_criterion(self):
         """A Q for the concepts with any of the values"""
         values = self.values
         if self.prop in CODE_PROPERTIES:  # as FHIR spells it, as a regex reads it
-            forms = [form for code in values for form in stored_forms(code)]
+            forms = [form for code in values for form in stored_forms(code, self.ignores_case)]
             return Q(In(Lower('mnemonic'), [form.lower() for form in forms])) if self.ignores_case else Q(
                 mnemonic__in=forms)
         field, ignore_case = DATABASE_FIELDS[self.prop]
@@ -402,11 +413,11 @@ class DatabaseFilter:
             concepts = self.version.concepts.filter(is_active=True)
             if self.version.is_head:
                 concepts = concepts.filter(id=F('versioned_object_id'))
-        forms = stored_forms(self.value)  # the code as FHIR spells it, as a regex reads it
-        root = concepts.filter(mnemonic__in=forms).order_by('-id').first()
+        root = concepts.filter(mnemonic__in=stored_forms(self.value)).order_by('-id').first()  # as a regex reads it
         if root or not self.ignores_case:
             return root
-        return concepts.filter(In(Lower('mnemonic'), [form.lower() for form in forms])).order_by('-id').first()
+        return concepts.filter(In(Lower('mnemonic'), [
+            form.lower() for form in stored_forms(self.value, ignore_case=True)])).order_by('-id').first()
 
     def walk(self, root):
         """The concepts the walk from the root reaches, the root's own included, as $cascade answers them. At request
