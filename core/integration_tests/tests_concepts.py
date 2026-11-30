@@ -25,6 +25,7 @@ from core.capacity.constants import HEADER_DECISION
 from core.capacity.limiter import RedisLanes
 from core.sources.models import CloneLimitExceeded
 from core.collections.models import CollectionReference
+from core.collections.views import CollectionVersionResourceRetrieveView
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
 from core.common.constants import ACCESS_TYPE_NONE, OPENMRS_VALIDATION_SCHEMA
 from core.common.mixins import FACETS_CACHE_SUFFIX
@@ -2386,7 +2387,11 @@ class ConceptCascadeViewTest(OCLAPITestCase):
             self.assertEqual(response.status_code, 200, response.data)
             return sorted(entry['url'] for entry in response.data['entry'])
 
-        self.assertEqual(urls('expansions/named/'), sorted([parent.uri, child.uri, target.uri, mapping.uri]))
+        find_expansion = CollectionVersionResourceRetrieveView.find_expansion
+        with patch.object(CollectionVersionResourceRetrieveView, 'find_expansion', autospec=True,
+                          side_effect=find_expansion) as found:
+            self.assertEqual(urls('expansions/named/'), sorted([parent.uri, child.uri, target.uri, mapping.uri]))
+        found.assert_called_once()  # the version looked up and checked once per request
         self.assertEqual(urls(''), [parent.uri])  # the default expansion holds neither the child nor the mapping
         self.assertEqual(self.client.get(
             f'{collection.uri}expansions/unknown/concepts/{parent.mnemonic}/$cascade/').status_code, 404)

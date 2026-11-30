@@ -1627,11 +1627,17 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         links = HierarchicalConcepts.objects.filter(parent__versioned_object_id__in=versioned_object_ids)
         linking_rows = links.values('child_id')
         if as_at_head:  # the rows whose links these are, as get_level_hierarchy_ids reads them
+            # a HEAD row's are its newest active latest version's: a link whose child row is an active latest version
+            # with no newer one (two with one created_at both count). A join and NOT EXISTS, which reads the latest
+            # versions only, not a subquery per link: a wide LOINC parent has links from every row of each child.
+            newer_latest = Concept.objects.filter(
+                versioned_object_id=OuterRef('child__versioned_object_id'), is_latest_version=True, is_active=True,
+                created_at__gt=OuterRef('child__created_at'))
             linking_rows = linking_rows.union(
                 Concept.objects.filter(is_latest_version=True, versioned_object_id__in=links.filter(
                     child_id=F('child__versioned_object_id')).values('child_id')).values('id'),
-                links.filter(child_id=Subquery(Concept.newest_latest_version_id('child__versioned_object_id'))).values(
-                    'child__versioned_object_id'),
+                links.filter(child__is_latest_version=True, child__is_active=True).filter(
+                    ~Exists(newer_latest)).values('child__versioned_object_id'),
                 all=True)
         return members.filter(id__in=linking_rows)
 
