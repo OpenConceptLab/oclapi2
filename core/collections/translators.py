@@ -86,9 +86,7 @@ class CollectionReferenceTranslator:
             __count = 0
             # with the search options toggle on, a search option (excludeWildcard and the like) only changes how `q`
             # matches, so it isn't described as a match of its own
-            skips_options = any(
-                self.reference.get_search_modifier(filter_def['property']) for filter_def in self.reference.filter
-            ) and self.reference.is_search_options_on()
+            skips_options = self.reference.has_search_option() and self.reference.is_search_options_on()
             for filter_def in self.reference.filter:
                 if skips_options and self.reference.get_search_modifier(filter_def['property']):
                     continue

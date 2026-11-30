@@ -2220,7 +2220,7 @@ class CollectionReferenceTest(OCLTestCase):
                 with self.subTest(filters=filters):
                     reference = CollectionReference(system=source.uri, created_by=source.created_by, filter=filters)
                     self.assertEqual(list(reference.get_concepts()[0].values_list('id', flat=True)), [concept.id])
-                    self.assertEqual(reference.translation, reference.translation)
+                    self.assertTrue(reference.translation.startswith('Include latest concepts from'))
         is_on.assert_not_called()
 
     @patch('core.common.tasks.export_collection')
