@@ -440,6 +440,19 @@ class DefaultValueSetVersionTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(self.expand(ON, **{'default-valueset-version': f'{VALUE_SET}|3.0.0'}), set())
         self.assertEqual(self.unresolved(), [{'url': VALUE_SET, 'namespace': None, 'type': 'reference.valueset'}])
 
+    def test_a_wildcard_one_is_pinned_to_the_version_head_used_when_a_version_is_built_with_lock(self):
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        self.assertEqual(self.expand(ON, **{'default-valueset-version': f'{VALUE_SET}|1.x'}), {'code1'})
+        self.value_set_release('1.1.0', 'code3')  # newer, and named by 1.x
+        version = OrganizationCollectionFactory(
+            mnemonic=self.collection.mnemonic, organization=self.collection.organization, version='v1')
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        version.seed_from_head_expansion(lock=True, index=False)
+        expansion = Expansion.objects.get(collection_version=version)
+        self.assertEqual(expansion.parameters['default-valueset-version'], f'{VALUE_SET}|1.0.0')
+        self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'code1'})
+
     def test_it_applies_to_the_value_set_whatever_url_the_reference_names_it_by(self):
         self.collection.references.update(valueset=[self.value_set.uri])
         self.assertEqual(self.expand(ON), {'code2'})
@@ -489,6 +502,71 @@ class DefaultValueSetVersionTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(ExpansionParameters.get_unsupported_keys(parameters), [])
         self.assertEqual(ExpansionParametersValidationMixin.validate_parameters(parameters), parameters)
         self.assertEqual(ExpansionParameters.get_unsupported_keys({'nope': 1}), ['nope'])
+
+
+class LockTest(VersionRulesTestMixin, OCLTestCase):
+    """A collection version built with lock gives the same members on a rebuild under the rules too (LOCK-6): its
+    wildcards, in references and in parameters, keep the versions HEAD's expansion used, whatever is released later"""
+    EVERY_CODE = {'code1', 'code2', 'code3'}
+
+    def setUp(self):
+        super().setUp()
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+
+    def lock(self):
+        """A new collection version of HEAD, built with lock under the rules"""
+        version = OrganizationCollectionFactory(
+            mnemonic=self.collection.mnemonic, organization=self.collection.organization, version='v1')
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        version.seed_from_head_expansion(lock=True, index=False)
+        return version, Expansion.objects.get(collection_version=version)
+
+    @staticmethod
+    def members(expansion):
+        return set(expansion.concepts.values_list('mnemonic', flat=True))
+
+    def rebuild(self, version, expansion):
+        expansion.add_references(version.references.all(), index=False, is_adding_all=True, force_reevaluate=True)
+        return self.members(expansion)
+
+    def test_a_wildcard_reference_keeps_the_version_head_picked(self):
+        self.reference(system=CODE_SYSTEM, version='1.x')
+        self.assertEqual(self.expand(ON), self.EVERY_CODE)
+        self.release('1.3.0', 'code1')  # a newer release the wildcard names, before the lock and after HEAD's build
+        version, expansion = self.lock()
+        self.assertEqual(self.members(expansion), self.EVERY_CODE)
+        self.release('1.4.0', 'code1')  # and another after it
+        self.assertEqual(self.rebuild(version, expansion), self.EVERY_CODE)
+        self.assertEqual(set(expansion.explicit_source_versions.values_list('version', flat=True)), {'1.2.0'})
+        self.assertEqual(self.expand(ON), {'code1'})  # HEAD, not built with lock, takes the newest
+
+    def assert_pinned(self, parameter, entry, expected):
+        self.reference(system=CODE_SYSTEM)
+        check = {'check-system-version': f'{CODE_SYSTEM}|1.x'}
+        self.assertEqual(self.expand(ON, **{parameter: entry}, **check), self.EVERY_CODE)
+        self.release('1.3.0', 'code1')  # newer, and named by 1.x
+        version, expansion = self.lock()
+        self.assertEqual(expansion.parameters[parameter], expected)
+        self.assertEqual(expansion.parameters['check-system-version'], f'{CODE_SYSTEM}|1.x')  # a check, as written
+        self.assertEqual(self.members(expansion), self.EVERY_CODE)
+        self.release('1.4.0', 'code1')
+        self.assertEqual(self.rebuild(version, expansion), self.EVERY_CODE)
+
+    def test_a_wildcard_system_version_is_pinned_to_the_version_head_used(self):
+        self.assert_pinned('system-version', f'{CODE_SYSTEM}|1.x', f'{CODE_SYSTEM}|1.2.0')
+
+    def test_a_wildcard_force_system_version_is_pinned_to_the_version_head_used(self):
+        self.assert_pinned('force-system-version', f'{self.source.uri}|1.x', f'{self.source.uri}|1.2.0')
+
+    def test_a_wildcard_parameter_without_the_rules_is_copied_as_written(self):
+        self.reference(system=CODE_SYSTEM)
+        self.expand(OFF, **{'system-version': f'{CODE_SYSTEM}|1.x'})
+        version = OrganizationCollectionFactory(
+            mnemonic=self.collection.mnemonic, organization=self.collection.organization, version='v1')
+        version.seed_from_head_expansion(lock=True, index=False)
+        expansion = Expansion.objects.get(collection_version=version)
+        self.assertTrue(expansion.parameters['system-version'].startswith(f'{CODE_SYSTEM}|1.x'))
 
 
 class ReleasesOnly(ReferenceResolution):

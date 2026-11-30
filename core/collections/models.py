@@ -29,8 +29,9 @@ from core.collections.constants import (
     EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS,
     VERSION_CHECK_FAILED_TYPE, UNRESOLVED_ENTRY_IDS)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
-from core.collections.version_rules import DEFAULT_VALUESET_VERSION, VersionRules, canonical_key, held_apart, \
-    repository_key, repository_of
+from core.collections.version_rules import DEFAULT_VALUESET_VERSION, FORCE_SYSTEM_VERSION, VersionRules, \
+    canonical_key, entries_of, held_apart, repository_key, repository_of
+from core.common.versions import is_wildcard, matches, newest
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
 from core.collections.parsers import CollectionReferenceParser
 from core.collections.translators import CollectionReferenceTranslator
@@ -578,6 +579,8 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             system_versions = head_expansion.get_locked_system_version_parameter() if lock and head_expansion else None
             if system_versions:
                 parameters[ExpansionParameters.INCLUDE_SYSTEM] = system_versions
+            if lock and head_expansion:
+                parameters = head_expansion.pin_wildcard_parameters(parameters)
             expansion = Expansion(
                 mnemonic=mnemonic, collection_version=self, parameters=parameters,
                 built_with=VERSION_EXPANSION_LOCK if lock else VERSION_EXPANSION_LATEST,
@@ -598,6 +601,11 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             references = list(self.references.all())
             for reference in references:
                 reference._async = True  # pylint: disable=protected-access
+            if lock and head_expansion and any(reference.names_wildcard_version for reference in references) and \
+                    ExpansionEvaluation().fhir_rules:
+                # under FHIR's rules, its wildcard references keep the versions HEAD's picked (add_references)
+                expansion.explicit_source_versions.set(
+                    head_expansion.explicit_source_versions.filter(is_active=True, released=True))
             expansion.add_references(references, index=False, force_reevaluate=True)
             self.replace_head_resources(expansion)
         return expansion
@@ -1390,6 +1398,26 @@ class CollectionReference(models.Model):
             return None
         from core.sources.models import Source
         return repository_of(Source, self.system, self.resolution_namespace, self.evaluation)
+
+    @property
+    def names_wildcard_version(self):
+        """Whether it names its code system's version by a wildcard (core.common.versions), which only FHIR's rules
+        read as naming versions"""
+        _, version = ExpansionEvaluation.split_version(self.system, self.version)
+        return bool(self.system) and not self.resource_version and is_wildcard(decode_string(version or ''))
+
+    def get_kept_wildcard_version(self, versions):
+        """Of `versions`, those an expansion built with lock keeps for its wildcard references, the newest its wildcard
+        names in its code system (by the declared version algorithm, else the most recently created); None if none"""
+        _, spec = ExpansionEvaluation.split_version(self.system, self.version)
+        spec, repository = decode_string(spec or ''), self.system_repository
+        named = [version for version in versions if repository_key(version) == repository and matches(
+            spec, version.version)]
+        algorithm = named[0].declared_version_algorithm if named else None
+        if algorithm:
+            chosen = newest([version.version for version in named], algorithm)
+            return next(version for version in named if version.version == chosen)
+        return max(named, key=lambda version: (version.created_at, version.id)) if named else None
 
     @property
     def evaluation(self):
@@ -2289,6 +2317,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         index_concepts = index_mappings = []
         previous_concept_ids = previous_mapping_ids = set()
 
+        # built with lock, the versions its wildcard references picked (HEAD's, copied when it was created), kept
+        # through a rebuild as value set locks are, so under FHIR's rules a rebuild gives the same members (LOCK-6)
+        wildcard_picks = list(self.explicit_source_versions.filter(is_active=True, released=True)) if (
+            self.built_with == VERSION_EXPANSION_LOCK and any(
+                ref.names_wildcard_version for ref in [*include_refs, *exclude_refs])) else []
         kept_valueset_locks = None
         if force_reevaluate and is_adding_all:
             if self.built_with == VERSION_EXPANSION_LOCK:
@@ -2432,6 +2465,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                         'type': 'reference.system', 'parameter': rule.entry
                     })
 
+            if should_use_ref_system_version and wildcard_picks and ref.names_wildcard_version and \
+                    build_evaluation.fhir_rules:
+                kept = ref.get_kept_wildcard_version(wildcard_picks)
+                if kept:
+                    ref_system_versions.append(kept)
+                    should_use_ref_system_version = False
             if should_use_ref_system_version:
                 _system_version = get_ref_system_version(ref)
                 if ref.is_versionless_expression and _system_version:
@@ -2715,6 +2754,46 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             self.index_concepts(concepts)
         if mappings:
             self.index_mappings(mappings)
+
+    def pin_wildcard_parameters(self, parameters):
+        """
+        A new version's `parameters`, copied from this (HEAD's) expansion, with each wildcard entry of system-version,
+        force-system-version and default-valueset-version swapped for the version this expansion used for its
+        repository, so an expansion built with lock gives the same members on a rebuild (LOCK-6). check-system-version
+        stays as written: it checks, and the system-version entry the lock writes decides before it. Only under FHIR's
+        rules, where a wildcard names versions, which is asked only when an entry has one.
+        """
+        from core.sources.models import Source
+        namespace = self.get_system_version_namespace(self.collection_version.parent_url)
+        pinned = dict(parameters)
+        evaluation = None
+        for key, value in parameters.items():
+            name = key.replace(' ', '') if isinstance(key, str) else key
+            entries = entries_of(value)
+            if name not in (ExpansionParameters.INCLUDE_SYSTEM, FORCE_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION) or \
+                    not any(is_wildcard(decode_string(split_canonical(entry)[1] or '')) for entry in entries):
+                continue
+            evaluation = evaluation or ExpansionEvaluation()
+            if not evaluation.fhir_rules:
+                return parameters
+            klass, used = (Collection, self.evaluated_collection_versions) if name == DEFAULT_VALUESET_VERSION else (
+                Source, self.evaluated_source_versions)
+            used = list(used.filter(is_active=True).order_by('-id'))
+            pinned[key] = ','.join(self.pin_entry(entry, klass, used, namespace, evaluation) for entry in entries)
+        return pinned
+
+    @staticmethod
+    def pin_entry(entry, klass, used, namespace, evaluation):  # pylint: disable=too-many-arguments
+        """A parameter entry naming a wildcard as the version of `used` (the versions an expansion used) in its
+        repository that the wildcard names; as it is when it names none"""
+        url, spec = split_canonical(entry)
+        spec = decode_string(spec or '')
+        if not is_wildcard(spec):
+            return entry
+        repository = repository_of(klass, url, namespace, evaluation)
+        version = next((version for version in used if repository_key(version) == repository and matches(
+            spec, version.version)), None)
+        return f'{url}|{version.version}' if version else entry
 
     def get_locked_system_version_parameter(self):
         """This expansion's system-version, plus each source it locked that the parameter doesn't name yet.
