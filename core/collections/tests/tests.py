@@ -7722,6 +7722,41 @@ class CollectionReferenceTranslatorTest(OCLTestCase):
             'Include latest latest version of concept "c1" from MyOrg/MySource'
         )
 
+    def test_translate_search_options(self):
+        reference = CollectionReference(
+            expression='/orgs/MyOrg/sources/MySource/concepts/',
+            system='/orgs/MyOrg/sources/MySource/',
+            reference_type='concepts',
+            filter=[
+                {'property': 'q', 'value': 'foo', 'op': '='},
+                {'property': 'excludeWildcard', 'value': 'true', 'op': '='},
+                {'property': 'exclude_fuzzy', 'value': 'true', 'op': '='},
+                {'property': 'conceptClass', 'value': 'Diagnosis', 'op': '='},
+            ]
+        )
+        options_only = CollectionReference(
+            expression='/orgs/MyOrg/sources/MySource/concepts/',
+            system='/orgs/MyOrg/sources/MySource/',
+            reference_type='concepts',
+            filter=[
+                {'property': 'excludeWildcard', 'value': 'true', 'op': '='},
+                {'property': 'includeSearchMeta', 'value': 'true', 'op': '='},
+            ]
+        )
+        with search_options_toggle(False):  # as before: matched as fields
+            self.assertEqual(
+                reference.translation,
+                'Include latest concepts from MyOrg/MySource containing "foo" & having excludeWildcard equal to '
+                '"true" & having exclude_fuzzy equal to "true" & having conceptClass equal to "Diagnosis"'
+            )
+        with search_options_toggle():  # search options only change how `q` matches
+            self.assertEqual(
+                reference.translation,
+                'Include latest concepts from MyOrg/MySource containing "foo" & having conceptClass equal to '
+                '"Diagnosis"'
+            )
+            self.assertEqual(options_only.translation, 'Include latest concepts from MyOrg/MySource')
+
     def test_translate_filter_multiple_ampersand_joins(self):
         reference = CollectionReference(
             expression='/orgs/MyOrg/sources/MySource/concepts/',

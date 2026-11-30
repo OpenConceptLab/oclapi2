@@ -84,7 +84,14 @@ class CollectionReferenceTranslator:
                 __count += 1
         if self.reference.filter:
             __count = 0
+            # with the search options toggle on, a search option (excludeWildcard and the like) only changes how `q`
+            # matches, so it isn't described as a match of its own
+            skips_options = any(
+                self.reference.get_search_modifier(filter_def['property']) for filter_def in self.reference.filter
+            ) and self.reference.is_search_options_on()
             for filter_def in self.reference.filter:
+                if skips_options and self.reference.get_search_modifier(filter_def['property']):
+                    continue
                 if filter_def['property'] == 'q' and filter_def['value']:
                     if __count > 0:
                         english += '& '
