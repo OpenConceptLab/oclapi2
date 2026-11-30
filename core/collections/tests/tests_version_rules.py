@@ -301,7 +301,7 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
 
     def test_on_a_lock_built_expansion_a_deleted_locked_version_falls_back_as_without_the_rules(self):
         """Its system-version is the lock: an entry that no longer resolves (its version deleted) leaves the reference
-        to its default, as without the rules, so a rebuild keeps members (LOCK-5)"""
+        to its default, as without the rules, so a rebuild keeps members"""
         self.reference(system=CODE_SYSTEM)
         self.expansion.built_with = VERSION_EXPANSION_LOCK
         self.expansion.save()
@@ -573,7 +573,7 @@ class RebuildDiffTest(VersionRulesTestMixin, OCLTestCase):
 
 
 class LockTest(VersionRulesTestMixin, OCLTestCase):
-    """A collection version built with lock gives the same members on a rebuild under the rules too (LOCK-6): its
+    """A collection version built with lock gives the same members on a rebuild under the rules too: its
     wildcards, in references and in parameters, keep the versions HEAD's expansion used, whatever is released later"""
     EVERY_CODE = {'code1', 'code2', 'code3'}
 

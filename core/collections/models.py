@@ -2321,7 +2321,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         previous_concept_ids = previous_mapping_ids = set()
 
         # built with lock, the versions its wildcard references picked (HEAD's, copied when it was created), kept
-        # through a rebuild as value set locks are, so under FHIR's rules a rebuild gives the same members (LOCK-6)
+        # through a rebuild as value set locks are, so under FHIR's rules a rebuild gives the same members
         wildcard_picks = list(self.explicit_source_versions.filter(is_active=True, released=True)) if (
             self.built_with == VERSION_EXPANSION_LOCK and any(
                 ref.names_wildcard_version for ref in [*include_refs, *exclude_refs])) else []
@@ -2401,7 +2401,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             for key in (repository_key(version), drop_version(version.uri)):
                 versions_by.setdefault(key, set()).add(version.id)
         # built with lock, its system-version is the lock: an entry that no longer resolves (its version deleted)
-        # leaves references to their default under the rules too, as without them (LOCK-5)
+        # leaves references to their default under the rules too, as without them
         is_lock_built = self.built_with == VERSION_EXPANSION_LOCK
         system_version_differs = (bool(unresolved_system_versions) and not is_lock_built) or \
             system_versions_held_apart or any(len(ids) > 1 for ids in versions_by.values())
@@ -2470,9 +2470,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
             if should_use_ref_system_version and wildcard_picks and ref.names_wildcard_version and \
                     build_evaluation.fhir_rules:
-                kept = ref.get_kept_wildcard_version(wildcard_picks)
-                if kept:
-                    ref_system_versions.append(kept)
+                kept_pick = ref.get_kept_wildcard_version(wildcard_picks)
+                if kept_pick:
+                    ref_system_versions.append(kept_pick)
                     should_use_ref_system_version = False
             if should_use_ref_system_version:
                 _system_version = get_ref_system_version(ref)
@@ -2762,7 +2762,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """
         A new version's `parameters`, copied from this (HEAD's) expansion, with each wildcard entry of system-version,
         force-system-version and default-valueset-version swapped for the version this expansion used for its
-        repository, so an expansion built with lock gives the same members on a rebuild (LOCK-6). check-system-version
+        repository, so an expansion built with lock gives the same members on a rebuild. check-system-version
         stays as written: it checks, and the system-version entry the lock writes decides before it. Only under FHIR's
         rules, where a wildcard names versions, which is asked only when an entry has one.
         """
