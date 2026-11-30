@@ -465,9 +465,12 @@ class MemberVersions:
 
     def import_versions(self, reference):
         """The source versions a reference with value sets and no system is evaluated in: those the first value set
-        has members in"""
+        has members in, but one its evaluation answers as not found (ExpansionEvaluation.hides: at request time, one the
+        caller can't view), as a reference to a code system finds nothing there"""
         imported = self.imported(reference)
-        return imported[0].versions if imported and not reference.unapplied_valuesets else []
+        if not imported or reference.unapplied_valuesets:
+            return []
+        return [version for version in imported[0].versions if not reference.evaluation.hides(version)]
 
     def candidates(self, reference, system_version, member_version):
         """
