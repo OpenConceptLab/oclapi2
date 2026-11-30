@@ -161,10 +161,21 @@ class ExpansionEvaluation:
         left = self.deadline - time.monotonic()
         if left <= 0:
             raise EvaluationTooCostly()
-        timeout = getattr(wrapper, 'evaluation_statement_timeout', None)
+        timeout = getattr(wrapper, 'evaluation_statement_timeout', None) if self.knows_last_timeout(wrapper) else None
         if timeout is None or timeout > left + STATEMENT_TIMEOUT_MARGIN:
             self.set_statement_timeout(wrapper, math.ceil(left * 1000))
         return execute(sql, params, many, context)
+
+    def knows_last_timeout(self, wrapper):
+        """Whether every execute wrapper that runs before this one is an evaluation's, which records the timeout it
+        sets. Another (FHIR's search timeout, say) may set one of its own before each statement"""
+        for outer in wrapper.execute_wrappers:
+            owner = getattr(outer, '__self__', None)
+            if owner is self:
+                return True
+            if not isinstance(owner, ExpansionEvaluation):
+                return False
+        return False
 
     @staticmethod
     def set_statement_timeout(wrapper, milliseconds):
@@ -187,6 +198,16 @@ class ExpansionEvaluation:
         """Who what a reference finds must be viewable by: its creator, or at request time the caller"""
         return self.caller if self.is_request_time else reference.created_by
 
+    def can_view(self, version, reference=None):
+        """Whether what's found in a repo version may reach whom it answers: the reference's viewer (viewer()), or
+        with none the caller. A subclass with content of its own can let its own versions through"""
+        return version.can_view_all_content(self.caller if reference is None else self.viewer(reference))
+
+    def hides(self, version):
+        """At request time, whether a version the caller can't view is answered as one not found: it gives nothing,
+        and the expansion records it as unresolved, not as a version it was evaluated in"""
+        return self.is_request_time and bool(getattr(version, 'id', None)) and not self.can_view(version)
+
     def viewer_id(self, reference):
         """viewer()'s id, None for anonymous, without loading a creator"""
         return getattr(self.caller, 'id', None) if self.is_request_time else reference.created_by_id
@@ -202,13 +223,9 @@ class ExpansionEvaluation:
         (repo version, registry entry) for what a reference, a value set or a system-version entry names, with the
         version apart from the URL (split_version). A subclass with content of its own answers for it here, before
         the shared resolver, which with the URL registry on answers a canonical with no registry entry as unresolved
-        without asking its resolution. At request time, a version the caller can't view resolves as one not found, so
-        nothing about it reaches them.
+        without asking its resolution. What a version found here may give is decided apart (can_view, hides).
         """
-        resolved, entry = klass.resolve_reference_expression(url, namespace, version, resolution=self.resolution)
-        if self.is_request_time and resolved.id and not resolved.can_view_all_content(self.caller):
-            return klass.resolve_repo(None, version, resolved.is_fqdn, resolved.resolution_url, self.resolution), entry
-        return resolved, entry
+        return klass.resolve_reference_expression(url, namespace, version, resolution=self.resolution)
 
     @staticmethod
     def split_version(url, version=None):
@@ -269,7 +286,7 @@ class CodeReferenceBatch:
     def can_view(self, version, reference):
         key = (version.id, reference.evaluation.viewer_id(reference))
         if key not in self.viewable:
-            self.viewable[key] = version.can_view_all_content(reference.viewer)
+            self.viewable[key] = reference.evaluation.can_view(version, reference)
         return self.viewable[key]
 
     def evaluate(self):

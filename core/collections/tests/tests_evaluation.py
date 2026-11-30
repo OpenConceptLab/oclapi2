@@ -20,7 +20,7 @@ from core.collections.evaluation import ExpansionEvaluation, EvaluationTooCostly
     LINK_SEQUENCE_TABLES, link_sequence_usage, STATEMENT_TIMEOUT_MARGIN
 from core.collections.models import CollectionReference, Expansion, Collection, ExpansionTextFilterParameter
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
-from core.common.constants import ACCESS_TYPE_NONE
+from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
 from core.common.tasks import delete_s3_objects
 from core.common.tests import OCLTestCase, OCLAPITestCase
 from core.common.tests_side_effects import REFUSING_LOCMEM
@@ -388,6 +388,16 @@ class RequestTimeEvaluationTest(OCLTestCase):
                 self.assertLessEqual(to_ms(statement_timeout()), 1000)
             self.assertGreater(to_ms(statement_timeout()), 1000)  # the outer one's again
 
+    def test_a_wrapper_outside_it_that_sets_its_own_timeout_doesn_t_outlast_it(self):
+        def long_timeout(execute, sql, params, many, context):  # as FHIR's search timeout does, before each statement
+            with context['connection'].connection.cursor() as cursor:
+                cursor.execute('SET LOCAL statement_timeout = 60000')
+            return execute(sql, params, many, context)
+
+        with connection.execute_wrapper(long_timeout), ExpansionEvaluation().at_request_time(seconds=1):
+            Expansion.objects.count()
+            self.assertLessEqual(to_ms(statement_timeout()), 1000)
+
     def test_a_savepoint_rollback_has_the_timeout_set_again(self):
         """Rolling back a savepoint undoes a SET LOCAL made in it: the next statement doesn't rely on it"""
         with ExpansionEvaluation().at_request_time(seconds=30) as evaluation:
@@ -482,6 +492,30 @@ class RequestTimeVisibilityTest(OCLTestCase):
         expansion = ExpansionFactory(collection_version=self.collection, parameters={'system-version': self.v1.uri})
         expansion.seed_children(index=False)
         self.assertEqual(set(expansion.concepts.values_list('id', flat=True)), {self.v1_row.id})
+
+    def test_a_newer_private_release_leaves_a_public_one_in_system_version_to_apply(self):
+        """A public source whose latest release is private: the reference names the source, system-version its
+        public release, which applies as it would for the creator. Without it, the private release answers as one
+        not found"""
+        source = OrganizationSourceFactory()
+        concept = ConceptFactory(parent=source, mnemonic='q')
+        public_v1, private_v2 = (
+            OrganizationSourceFactory(
+                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True,
+                public_access=access)
+            for version, access in (('v1', ACCESS_TYPE_VIEW), ('v2', ACCESS_TYPE_NONE)))
+        row = concept.get_latest_version()
+        row.sources.add(public_v1, private_v2)
+        self.collection.references.all().delete()
+        CollectionReference(
+            collection=self.collection, system=source.uri, expression=source.uri, code='q',
+            created_by=self.member).save()
+
+        members, versions = self.build(parameters={'system-version': public_v1.uri})
+        self.assertEqual(members, {row.id})
+        self.assertNotIn(private_v2.id, versions)
+        members, versions = self.build()
+        self.assertEqual((members, versions & {private_v2.id}), (set(), set()))
 
     def test_a_collection_the_caller_can_t_view_isn_t_built(self):
         private_collection = OrganizationCollectionFactory(public_access=ACCESS_TYPE_NONE)

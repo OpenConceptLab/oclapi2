@@ -1022,7 +1022,7 @@ class CollectionReference(models.Model):
             return None
         key = (repo_version.__class__.__name__, repo_version.id)
         if key not in viewable_by_version:
-            viewable_by_version[key] = repo_version.can_view_all_content(self.viewer)
+            viewable_by_version[key] = self.evaluation.can_view(repo_version, self)
         return repo_version if viewable_by_version[key] else None
 
     def get_mappings(self, system_version=None):
@@ -1312,7 +1312,7 @@ class CollectionReference(models.Model):
         system_version = system_version or self.resolve_system_version
         valueset_versions = self.resolve_valueset_versions
         queryset = None
-        if system_version and system_version.can_view_all_content(self.viewer):
+        if system_version and self.evaluation.can_view(system_version, self):
             queryset = get(system_version, resource_relation).filter()
             if system_version.is_head and not self.resource_version:
                 queryset = queryset.filter(
@@ -1540,7 +1540,7 @@ class CollectionReference(models.Model):
     @cached_property
     def viewable_valueset_version_ids(self):
         return {
-            version.id for version in self.resolve_valueset_versions if version.can_view_all_content(self.viewer)}
+            version.id for version in self.resolve_valueset_versions if self.evaluation.can_view(version, self)}
 
     @cached_property
     def valueset_expansions(self):
@@ -1610,7 +1610,7 @@ class CollectionReference(models.Model):
             # with the toggle off, classified as before
             to_add = explicit if self.is_explicit_valueset(
                 valueset, self.is_expansion_locked_repo_version_on()) else evaluated
-            if version.id:
+            if version.id and not self.evaluation.hides(version):  # one it hides is unapplied, as not found
                 to_add.append(version)
             if valueset in unapplied:
                 entry = {'url': valueset, 'namespace': self.resolution_namespace, 'type': 'reference.valueset'}
@@ -2316,10 +2316,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             namespace = owner_namespace
             evaluated_entry_keys.add((self.SYSTEM_VERSION_UNRESOLVED_TYPE,))
             for _system, version in self.resolve_system_version_entries(system_versions, namespace, evaluation):
+                # one an evaluation hides is answered as one not found
+                found = version if version.id and not (evaluation and evaluation.hides(version)) else None
                 # unresolved is None here too, as a reference resolving the same URL itself would get
-                _system_version_cache[f"{namespace or 'NONE'}-{_system}-NONE"] = version if version.id else None
-                if version.id:
-                    include_system_versions.append(version)
+                _system_version_cache[f"{namespace or 'NONE'}-{_system}-NONE"] = found
+                if found:
+                    include_system_versions.append(found)
                 else:
                     unresolved_repo_versions.append({'url': _system, 'type': self.SYSTEM_VERSION_UNRESOLVED_TYPE})
 
@@ -2396,6 +2398,14 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     )
             if ref_system_versions:
                 ref_system_versions = list(set(ref_system_versions))
+            if evaluation and ref.system and ref_system_versions and all(map(evaluation.hides, ref_system_versions)):
+                # at request time, versions its caller can't view are answered as not found
+                ref_system_versions = []
+                unresolved_repo_versions.append({
+                    'url': ref.system, 'namespace': ref.resolution_namespace, 'version': ref.version,
+                    'type': 'reference.system'})
+            elif evaluation:
+                ref_system_versions = [version for version in ref_system_versions if not evaluation.hides(version)]
 
             _concepts = Concept.objects.none()
             _mappings = Mapping.objects.none()
