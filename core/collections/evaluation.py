@@ -101,7 +101,7 @@ class ExpansionEvaluation:
         self.resolution = resolution
         self.caller = caller if getattr(caller, 'is_authenticated', False) else None
         self.own_expansion_ids = set()  # those built under it at request time (Expansion.build_at_request_time)
-        self.viewable = {}  # (version class, version id, viewer id): what can_view answered
+        self.viewable = {}  # (version class, version id, viewer id): what can_view answered while it's open
 
     @contextmanager
     def at_request_time(self, seconds):
@@ -121,6 +121,7 @@ class ExpansionEvaluation:
             with transaction.atomic(), refusing_side_effects(lambda: self.deadline), \
                     connection.execute_wrapper(self.within_deadline), refusing_on_commit():
                 connection.evaluation_statement_timeout = None  # none set by an evaluation in this block yet
+                self.viewable = {}  # read again for each request: access can change between them
                 near_limit = sorted(
                     table for table, used in link_sequence_usage().items()
                     if used is None or used >= LINK_SEQUENCE_LIMIT)
@@ -215,6 +216,11 @@ class ExpansionEvaluation:
             self.viewable[key] = version.can_view_all_content(
                 self.caller if reference is None else self.viewer(reference))
         return self.viewable[key]
+
+    def can_build(self, collection_version):
+        """Whether a collection version may be built at request time: its caller can view it, as the API's views
+        ask (has_view_access). A subclass with content of its own can let its own value sets through"""
+        return collection_version.has_view_access(self.caller)
 
     def hides(self, version):
         """At request time, whether a version the caller can't view is answered as one not found: it gives nothing,

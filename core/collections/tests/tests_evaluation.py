@@ -205,6 +205,8 @@ class RequestTimeEvaluationTest(OCLTestCase):
 
     def setUp(self):
         super().setUp()
+        with connection.cursor() as cursor:  # a known timeout in effect: none, whatever the server's own default
+            cursor.execute('SET LOCAL statement_timeout = 0')
         self.source = OrganizationSourceFactory()
         self.c1 = ConceptFactory(parent=self.source, mnemonic='c1')
         self.c2 = ConceptFactory(parent=self.source, mnemonic='c2')
@@ -398,6 +400,12 @@ class RequestTimeEvaluationTest(OCLTestCase):
             Expansion.objects.count()
             self.assertLessEqual(to_ms(statement_timeout()), 1000)
 
+    def test_a_shorter_timeout_in_effect_when_it_opens_is_kept(self):
+        with connection.cursor() as cursor:  # as a server or role default would be
+            cursor.execute('SET LOCAL statement_timeout = 5000')
+        with ExpansionEvaluation().at_request_time(seconds=30):
+            self.assertEqual(to_ms(statement_timeout()), 5000)
+
     def test_a_shorter_timeout_set_around_it_is_kept(self):
         def short_timeout(execute, sql, params, many, context):  # an enclosing search with 200 ms left
             with context['connection'].connection.cursor() as cursor:
@@ -532,6 +540,18 @@ class RequestTimeVisibilityTest(OCLTestCase):
         with ExpansionEvaluation().at_request_time(seconds=30) as evaluation, self.assertRaises(PermissionDenied):
             Expansion.build_at_request_time(private_collection, evaluation)
 
+    def test_what_the_caller_may_view_is_read_again_each_time_it_opens(self):
+        """Access can change between two requests an evaluation answers"""
+        evaluation = ExpansionEvaluation(caller=self.member)
+        self.assertNotEqual(self.build_with(evaluation), set())
+        self.private.organization.members.remove(self.member)
+        self.assertEqual(self.build_with(evaluation), set())
+
+    def build_with(self, evaluation):
+        with evaluation.at_request_time(seconds=30):
+            return set(Expansion.build_at_request_time(self.collection, evaluation).concepts.values_list(
+                'id', flat=True))
+
     def test_an_evaluation_with_content_of_its_own_lets_its_own_versions_through(self):
         """Content an evaluation loads for its request, in an organization the caller can't view, reaches the caller
         when the evaluation says it may (can_view): its value sets are built, and their references find its concepts"""
@@ -540,6 +560,9 @@ class RequestTimeVisibilityTest(OCLTestCase):
         class OwnContent(ExpansionEvaluation):
             def can_view(self, version, reference=None):
                 return version.organization_id == owner.id or super().can_view(version, reference)
+
+            def can_build(self, collection_version):
+                return collection_version.organization_id == owner.id or super().can_build(collection_version)
 
         own_collection = OrganizationCollectionFactory(organization=owner, public_access=ACCESS_TYPE_NONE)
         CollectionReference(
