@@ -8,7 +8,7 @@ from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
-from django.db.models import UniqueConstraint, F, Max, Count, Q, OuterRef, Subquery, Exists
+from django.db.models import UniqueConstraint, F, Max, Count, Q, OuterRef, Subquery, Exists, Case, When
 from django.db.models.functions import Cast
 from django.utils import timezone
 from pydash import get, compact
@@ -119,6 +119,11 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     case_sensitive = models.BooleanField(null=True, blank=True, default=None)
     compositional = models.BooleanField(null=True, blank=True, default=None)
     version_needed = models.BooleanField(null=True, blank=True, default=None)
+    # the version algorithm that ranks its versions (core.common.versions: semver, integer, date, alpha, natural);
+    # empty: by when they were created. Read only by an expansion evaluation under FHIR's rules. Nothing writes it
+    # yet: the FHIR CodeSystem write will (from a code system's versionAlgorithm), then an API field, and each checks it
+    # is one of those codes. Until then a value that isn't one ranks as no algorithm a version fits does (order_key)
+    version_algorithm = models.TextField(null=True, blank=True)
     hierarchy_root = models.ForeignKey('concepts.Concept', null=True, blank=True, on_delete=models.SET_NULL)
     # what a version was seeded from, recorded once at creation; on HEAD, what an import last re-seeded it from
     seeded_from = models.JSONField(null=True, blank=True)
@@ -300,6 +305,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         self.case_sensitive = head.case_sensitive
         self.compositional = head.compositional
         self.version_needed = head.version_needed
+        self.version_algorithm = head.version_algorithm
 
     @property
     def is_seeded_from_import(self):
@@ -486,6 +492,11 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     @property
     def is_supplement(self):
         return self.content_type == CONTENT_TYPE_SUPPLEMENT
+
+    @property
+    def declared_version_algorithm(self):
+        head = self.head
+        return (head.version_algorithm if head else self.version_algorithm) or None
 
     def clean(self):
         self.hierarchy_meaning = self.hierarchy_meaning or None
@@ -1302,9 +1313,11 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 max_results=None if resource_budget is None else resource_budget + 1,
                 max_results_strict=resource_budget is not None,
             )
-            # one row of each concept: a version can hold two rows of one, and each is cloned from its HEAD
+            # one row of each concept: a version can hold two rows of one, and each is cloned from its HEAD. The
+            # root's own row first, so its equivalency mapping points at the row asked for
             concepts = Concept.objects.filter(id__in=result['concepts'].order_by(
-                'versioned_object_id', 'id').distinct('versioned_object_id').values('id'))
+                'versioned_object_id', Case(When(id=concept_to_clone.id, then=0), default=1), 'id'
+            ).distinct('versioned_object_id').values('id'))
             mappings = result['mappings']
             stopped = result.get('truncated', False)  # the walk's early returns don't say
         if resource_budget is not None:

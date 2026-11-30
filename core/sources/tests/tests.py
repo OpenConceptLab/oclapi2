@@ -2117,6 +2117,25 @@ class SourceTest(OCLTestCase):
 
         self.assertEqual(sorted(concept.display_name for concept in added_concepts), ['parent', 'top'])
 
+    def test_clone_with_cascade_keeps_the_row_asked_for_when_a_release_holds_two_rows_of_it(self):
+        """The walk reaches the release's other row of the root's concept (here through a mapping back to it): the
+        clone keeps the root's own row, and its equivalency mapping points at the row the user asked to clone."""
+        source, release, rows = release_with_a_link_to_an_older_row()
+        top = rows['top']
+        newer_top = ConceptFactory(
+            parent=source, mnemonic='top', version='v2.dup', versioned_object=top.versioned_object,
+            is_latest_version=False, sources=[release])
+        self.assertLess(top.id, newer_top.id)
+        release.mappings.add(MappingFactory(from_concept=newer_top, to_concept=top, parent=source, map_type='Q-AND-A'))
+        target = OrganizationSourceFactory(mnemonic='target')
+
+        target.clone_with_cascade(
+            concept_to_clone=newer_top, user=target.created_by, repo_version=release, cascade_hierarchy=False,
+            equivalency_map_types='SAME-AS')
+
+        equivalencies = target.mappings_set.filter(map_type='SAME-AS')  # its HEAD row and its version
+        self.assertEqual(set(equivalencies.values_list('to_concept_id', flat=True)), {newer_top.id})
+
     def test_clone_with_cascade_refuses_a_walk_its_budget_stopped_even_with_rows_of_one_concept(self):
         """A release holding two rows of a parent: the walk stops at the budget on rows, before the grandparent, so
         the clone is refused rather than cloned in part."""

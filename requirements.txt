@@ -49,6 +49,7 @@ pydantic==2.10.6
 minio==7.2.9
 sentence-transformers==5.4.0
 elastic-transport==8.17
+google-re2==1.1.20251105 # reference regex filters (core.collections.filters): linear time, so no pattern can hang
 litellm==1.84.0
 strawberry-graphql==0.315.7
 strawberry-graphql-django==0.80.0

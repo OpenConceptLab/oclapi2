@@ -3151,6 +3151,22 @@ class ConceptTest(OCLTestCase):
         for version in (HEAD, 'v1'):
             self.assert_cascade_reaches_every_row(self.collection_holding(heads.values(), version), heads)
 
+    def test_cascade_up_in_a_release_reads_the_release_s_rows_only_not_the_root_s_head(self):
+        """A release's hierarchy is its own rows' links: a parent link only the root's HEAD row has is no part of it,
+        even when the root is the latest version. At the source's HEAD, the HEAD's link still counts."""
+        source = OrganizationSourceFactory()
+        child, parent = ConceptFactory(parent=source), ConceptFactory(parent=source)
+        child_latest, parent_latest = child.get_latest_version(), parent.get_latest_version()
+        self.assertTrue(child_latest.is_latest_version)
+        release = OrganizationSourceFactory(version='v1', mnemonic=source.mnemonic, organization=source.organization)
+        release.concepts.add(child_latest, parent_latest)
+        child.parent_concepts.add(parent_latest)  # on the HEAD row only
+
+        self.assertEqual(list(child_latest.cascade(repo_version=release, reverse=True)['concepts']), [child_latest])
+        self.assertEqual(
+            sorted(child.cascade(repo_version=source, reverse=True)['concepts'].values_list('id', flat=True)),
+            sorted([child.id, parent.id]))
+
     def test_cascade_in_a_release_leaves_out_a_deleted_row(self):
         """The links of a deleted row a release holds are no part of its hierarchy, nor is the row."""
         _, release, rows = release_with_a_link_to_an_older_row()
@@ -3234,6 +3250,19 @@ class ConceptTest(OCLTestCase):
 
         self.assertEqual(list(new_parent.cascade(repo_version=collection)['concepts']), [new_parent])
         self.assertEqual(old_parent.cascade(repo_version=collection)['concepts'].count(), 2)
+
+    def test_collection_child_step_runs_no_subquery_per_link(self):
+        """A wide parent has a link from every row of each child: the step finds a HEAD member's newest latest version
+        with a join and NOT EXISTS, never with an ORDER BY ... LIMIT 1 subquery run once per link."""
+        source = OrganizationSourceFactory()
+        parent, child = ConceptFactory(parent=source), ConceptFactory(parent=source)
+        collection = self.collection_holding([parent, child])
+
+        step = parent.get_hierarchy_queryset('child_concepts', collection, {'expansion_set': collection.expansion})
+
+        sql = str(step.query)
+        self.assertIn('NOT EXISTS', sql)
+        self.assertNotIn('ORDER BY', sql)
 
     def assert_cascade_reaches_every_row(self, repo_version, rows):
         every_row = {row.id for row in rows.values()}
@@ -3336,7 +3365,7 @@ class ConceptTest(OCLTestCase):
         collection = OrganizationCollectionFactory()
         concept = ConceptFactory()
 
-        result = concept.cascaded_resources_reverse_for_collection_version(collection)
+        result = concept.get_cascaded_resources(repo_version=collection, is_collection=True, reverse=True)
 
         self.assertEqual(list(result['concepts'].values_list('id', flat=True)), [concept.id])
 

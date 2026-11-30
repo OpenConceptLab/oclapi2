@@ -18,6 +18,7 @@ from celery_once import AlreadyQueued
 from colour_runner.django_runner import ColourRunnerMixin
 from django.conf import settings
 from django.contrib.auth.models import AnonymousUser, Group
+from django.core.cache.backends.dummy import DummyCache
 from django.core.files.base import File
 from django.core.management import call_command, CommandError
 from django.db import connection, transaction
@@ -37,6 +38,7 @@ from rest_framework.test import APITestCase, APITransactionTestCase
 from core.collections.models import CollectionReference, Expansion
 from core.collections.tests.factories import ExpansionFactory, OrganizationCollectionFactory, \
     UserCollectionFactory
+from core.common.cache import RefusingWrites
 from core.common.checksums import VersionCompareMixin, ChecksumDiff
 from core.common.constants import HEAD
 from core.common.es import ESScript
@@ -150,8 +152,12 @@ class SetupTestEnvironment:
         guard_es_requests(record=TEST_ES == 'record')
     if settings.ENV == 'ci':
         # No redis service available on CI; use a no-op cache so cache reads/writes are harmless no-ops
-        # instead of raising connection errors.
-        settings.CACHES = {'default': {'BACKEND': 'django.core.cache.backends.dummy.DummyCache'}}
+        # instead of raising connection errors. Its writes are refused at request time, as the deployed cache's are.
+        settings.CACHES = {'default': {'BACKEND': 'core.common.tests.RefusingDummyCache'}}
+
+
+class RefusingDummyCache(RefusingWrites, DummyCache):
+    """The no-op test cache, with the deployed cache's guard (core.common.cache)"""
 
 
 class BaseTestCase(SetupTestEnvironment):

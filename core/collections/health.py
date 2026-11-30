@@ -1,13 +1,16 @@
 """Expansion health: the class of each member, and the expansion's state, reasons and counts.
 
 A member is judged against the repo version each of its references resolved to, from what the
-expansion already recorded. Nothing is resolved anew and no member changes.
+expansion already recorded. Nothing is resolved anew and no member changes. A member of an expansion
+that keeps two versions of one source apart is judged by the references that resolved to a version
+it's a member in (get_selecting_references).
 """
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 from django.utils.functional import cached_property
 
-from core.collections.constants import REFERENCE_VALUESET_NOT_EXPANDED, UNRESOLVED_FILTER_TYPE
+from core.collections.constants import REFERENCE_VALUESET_NOT_EXPANDED, UNRESOLVED_FILTER_TYPE, \
+    VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP
 from core.common.constants import HEAD
 from core.common.utils import drop_version
 
@@ -60,6 +63,8 @@ class ExpansionHealth:
         self._pinned_versions = {}
         self._repo_versions = {}
         self._system_version_cache, self._valueset_version_cache = {}, {}
+        # {concept id: ids of the source versions it's a member in}, for the members classify judges last
+        self.member_versions = {}
 
     @cached_property
     def references(self):
@@ -392,9 +397,11 @@ class ExpansionHealth:
             self.get_pinned_member_ids(member_rows, attributions))
         released_or_head_ids = self.get_released_or_head_member_ids(
             resource_type, self.get_unheld_member_ids(member_rows, attributions, containments))
+        self.member_versions = self.get_member_versions(resource_type, member_ids)
         classes = {}
         for member in member_rows:
-            reference_ids = sorted(attributions.get(member[1], set()))
+            reference_ids = self.get_selecting_references(
+                sorted(attributions.get(member[1], set())), self.member_versions.get(member[0]))
             judgements = set()
             for reference_id in reference_ids:
                 member_class, holder_keys = self.judge(member, reference_id, containments, released_or_head_ids)
@@ -410,6 +417,32 @@ class ExpansionHealth:
                 member_class = judgements.pop()
             classes[member[0]] = (member_class, reference_ids, member[0] == member[1])
         return classes
+
+    def get_member_versions(self, resource_type, member_ids=None):
+        """{concept id: ids of the source versions it's a member in}, for an expansion that keeps two versions of one
+        source apart (core.collections.member_versions); {} for any other"""
+        from core.collections.models import ConceptMembership
+        if resource_type != 'concepts' or not self.expansion.versions_apart:
+            return {}
+        memberships = ConceptMembership.objects.filter(expansion_id=self.expansion.id)
+        if member_ids is not None:
+            memberships = memberships.filter(concept_id__in=member_ids)
+        versions = {}
+        for concept_id, version_id in memberships.values_list('concept_id', 'source_version_id'):
+            versions.setdefault(concept_id, set()).add(version_id)
+        return versions
+
+    def get_selecting_references(self, reference_ids, version_ids):
+        """Of the references a member is attributed to, those that resolved to a version it's a member in, when it
+        records its versions and some did: a member a reference took from the older version it names is judged by
+        that reference, not by one that resolved to a newer version without it"""
+        if not version_ids:
+            return reference_ids
+        selecting = [
+            reference_id for reference_id in reference_ids if any(
+                self.version_key(version) == ('source', version_id)
+                for version in self._resolved.get(reference_id, []) for version_id in version_ids)]
+        return selecting or reference_ids
 
     def get_repository_versions(self):
         """{repository URL: ({ids of its recorded versions}, came from an unversioned reference)}"""
@@ -481,13 +514,18 @@ class ExpansionHealth:
         # one no reference matches any more (its namespace changed) is still unresolved
         add(UNRESOLVED_REFERENCES, len([
             entry for entry in unresolved if entry.get('type') not in (
-                SYSTEM_VERSION_PARAMETER_TYPE, UNRESOLVED_FILTER_TYPE) and
-            not self.is_counted_as_without_expansion(entry)]))
+                SYSTEM_VERSION_PARAMETER_TYPE, UNRESOLVED_FILTER_TYPE, VERSION_CHECK_FAILED_TYPE) and
+            entry.get('reason') != REFERENCE_VALUESET_LOOP and not self.is_counted_as_without_expansion(entry)]))
         # OCL couldn't evaluate these, so they are counted apart from references that resolved to nothing
         add('filter_not_applied', len([entry for entry in unresolved if entry.get('type') == UNRESOLVED_FILTER_TYPE]))
         add(VALUE_SET_WITHOUT_EXPANSION, **self.get_value_set_without_expansion())
         add('system_version_unresolved', len(
             [entry for entry in unresolved if entry.get('type') == SYSTEM_VERSION_PARAMETER_TYPE]))
+        # a version check-system-version doesn't name: only under the version rules FHIR's evaluations follow
+        add('version_check_failed', len(
+            [entry for entry in unresolved if entry.get('type') == VERSION_CHECK_FAILED_TYPE]))
+        # a value set that leads back to one it's evaluated within: only under the rules FHIR's evaluations follow
+        add('value_set_loop', len([entry for entry in unresolved if entry.get('reason') == REFERENCE_VALUESET_LOOP]))
         for member_class, code in MEMBER_REASONS:
             count = sum(member_counts[resource_type][member_class] for resource_type in RESOURCE_TYPES)
             if member_class in (MISMATCH, AMBIGUOUS):

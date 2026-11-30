@@ -34,6 +34,9 @@ REFERENCE_VERSION_NOT_HELD = 'resource_version_not_held'
 # a value set the reference names can't narrow it: not found (or not viewable by its creator), or never expanded
 REFERENCE_VALUESET_NOT_FOUND = 'valueset_not_found'
 REFERENCE_VALUESET_NOT_EXPANDED = 'valueset_not_expanded'
+# under FHIR's rules: evaluating the value set leads back to one being evaluated, or to itself
+# (core.collections.imports)
+REFERENCE_VALUESET_LOOP = 'valueset_loop'
 # its filter names a property or op OCL can't apply, so OCL couldn't evaluate it: not one that matched nothing
 REFERENCE_FILTER_NOT_APPLIED = 'filter_not_applied'
 # stable codes the add-references response gives each unresolved reference, its message being a fallback
@@ -45,6 +48,7 @@ UNRESOLVED_REASON_CODES = {
     REFERENCE_FILTER_NOT_APPLIED: 'filter_not_applied',
     REFERENCE_VALUESET_NOT_FOUND: 'repository_not_found',
     REFERENCE_VALUESET_NOT_EXPANDED: 'valueset_not_expanded',
+    REFERENCE_VALUESET_LOOP: 'valueset_loop',
 }
 UNRESOLVED_FILTER_TYPE = 'reference.filter'
 REFERENCE_FILTER_NOT_APPLIED_FMT = 'The reference is saved in collection {}, but it adds nothing: its filter could ' \
@@ -57,6 +61,10 @@ REFERENCE_NOT_SAVED_VALUESET_NOT_EXPANDED_FMT = 'The reference is not saved in c
                                                'nothing, as value set {} has no default expansion'
 REFERENCE_VALUESET_NOT_EXPANDED_FMT = 'The reference is saved in collection {}, but it adds nothing: value set {} ' \
                                       'has no default expansion'
+REFERENCE_VALUESET_LOOP_FMT = 'The reference is saved in collection {}, but it adds nothing: value set {} leads back ' \
+                              'to a value set it is evaluated within, or to itself, directly or through others'
+REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT = 'The reference is not saved in collection {}: value set {} leads back to ' \
+                                        'this collection version, directly or through others'
 
 DELETE_FAILURE = 'Could not delete Collection.'
 DELETE_SUCCESS = 'Successfully deleted Collection.'
@@ -76,9 +84,19 @@ REFERENCE_TYPE_CHOICES = (
 
 RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE = 'RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE'
 UNRESOLVED_RESOURCE_VERSION_TYPE = 'reference.resource_version'
+# a version a reference used that its expansion's check-system-version doesn't name
+VERSION_CHECK_FAILED_TYPE = 'reference.version_check'
+# ids of the repo versions an unresolved entry names, recorded for OCL's own checks and not given to its readers: the
+# version a failed check used, and the value set versions an entry came through
+UNRESOLVED_ENTRY_IDS = ('version_id', 'via_versions')
 INTENSIONAL_REFERENCE_RESOURCE_VERSIONS_TOGGLE = 'INTENSIONAL_REFERENCE_RESOURCE_VERSIONS_TOGGLE'
 EXPANSION_LOCKED_REPO_VERSION_TOGGLE = 'EXPANSION_LOCKED_REPO_VERSION_TOGGLE'
 EXPANSION_HEALTH_TOGGLE = 'EXPANSION_HEALTH_TOGGLE'
+# expansions an API request builds follow the rules FHIR's terminology operations need; FHIR's own always do
+EXPANSION_FHIR_RULES_TOGGLE = 'EXPANSION_FHIR_RULES_TOGGLE'
+# a reference's search options (excludeWildcard and the like, in either spelling) apply to its `q` and never match as
+# fields, and options alone select what no filter selects; off, they're matched as fields, as before
+REFERENCE_SEARCH_OPTIONS_TOGGLE = 'REFERENCE_SEARCH_OPTIONS_TOGGLE'
 EXPANSION_HEALTH_DEBOUNCE_SECONDS = 60
 # a repo version's fields that expansion health reads
 HEALTH_RELEVANT_VERSION_FIELDS = {'released', 'retired', 'is_active', 'public_access', 'expansion_uri'}

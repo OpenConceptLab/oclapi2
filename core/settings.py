@@ -19,6 +19,7 @@ from redis.exceptions import ConnectionError  # pylint: disable=redefined-builti
 from redis.retry import Retry
 
 from core import __version__
+from core.side_effects import RefusingTransport
 
 # Build paths inside the project like this: os.path.join(BASE_DIR, ...)
 
@@ -298,6 +299,8 @@ ELASTICSEARCH_DSL = {
         'sniffer_timeout': 60,
         'sniff_timeout': 10,
         'max_retries': 3,
+        # refuses writes while a request-time evaluation is open
+        'transport_class': RefusingTransport,
         'retry_on_timeout': True,
     },
 }
@@ -477,7 +480,8 @@ if REDIS_SENTINELS:
 
 CACHES = {
     'default': {
-        'BACKEND': 'django_redis.cache.RedisCache',
+        # django_redis's, refusing writes while a request-time evaluation is open
+        'BACKEND': 'core.common.cache.RedisCache',
         'LOCATION': f'redis://{REDIS_SENTINELS_MASTER}/{REDIS_DB}' if REDIS_SENTINELS else REDIS_URL,
         'OPTIONS': OPTIONS
     }
@@ -601,6 +605,9 @@ FHIR_EXPAND_MAX_COUNT = int(os.environ.get('FHIR_EXPAND_MAX_COUNT', 1000))
 FHIR_TRANSLATE_MATCH_LIMIT = int(os.environ.get('FHIR_TRANSLATE_MATCH_LIMIT', 1000))
 FHIR_LOOKUP_RELATED_LIMIT = int(os.environ.get('FHIR_LOOKUP_RELATED_LIMIT', 1000))
 FHIR_SUBSUMES_HIERARCHY_LIMIT = int(os.environ.get('FHIR_SUBSUMES_HIERARCHY_LIMIT', 1000))
+# most concepts a reference's hierarchy filter (is-a and the like) walks before it's too costly; one evaluated in the
+# background has no limit
+REFERENCE_HIERARCHY_FILTER_LIMIT = int(os.environ.get('REFERENCE_HIERARCHY_FILTER_LIMIT', 100000))
 # A request taking this long or longer writes a `slow_request` line to the API log (SlowRequestLogMiddleware); 0 turns
 # it off
 SLOW_REQUEST_LOG_MS = int(os.environ.get('SLOW_REQUEST_LOG_MS', 2000))
