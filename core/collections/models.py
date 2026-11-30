@@ -313,7 +313,8 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         errors = {}
         for structure in parser.to_reference_structure():
             reference = CollectionReference(
-                **{**structure, 'valueset': parser.get_formatted_valueset(structure.get('valueset'))})
+                **{**structure, 'valueset': parser.get_formatted_valueset(structure.get('valueset'))}).default_to(
+                    parser.evaluation)
             if collection is not None:
                 reference.collection = collection
             filter_errors = reference.get_filter_errors()
@@ -1110,7 +1111,7 @@ class CollectionReference(models.Model):
                 system=self.system,
                 namespace=self.namespace,
                 version=repo_version
-            ))
+            ).default_to(self.evaluation))  # one default shared with the reference it comes from
         return references
 
     def generate_references(self):
@@ -1644,6 +1645,13 @@ class CollectionReference(models.Model):
         forgotten, so it resolves under this one"""
         self._evaluation = evaluation
         self.clear_resolution_cache()
+
+    def default_to(self, evaluation):
+        """Evaluated under `evaluation` if it has none yet: the one default a build or a request shares among the
+        references it evaluates without one of their own, so OCL's toggle is read once for all of them"""
+        if self._evaluation is None:
+            self._evaluation = evaluation
+        return self
 
     @property
     def is_plain_code_reference(self):
@@ -2775,10 +2783,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         def defers(ref):
             return should_reevaluate and ref.is_plain_code_reference
 
+        # without an evaluation, its references and its code batch share one default, as each would read OCL's toggle
+        default_evaluation = evaluation or ExpansionEvaluation()
+        for ref in [*include_refs, *exclude_refs]:
+            ref.default_to(default_evaluation)
         # told every code it will be given, so each source version is searched once, whatever runs they come in
         code_batch = CodeReferenceBatch(
-            (ref for ref in [*include_refs, *exclude_refs] if defers(ref)),
-            evaluation=evaluation or ExpansionEvaluation())
+            (ref for ref in [*include_refs, *exclude_refs] if defers(ref)), evaluation=default_evaluation)
 
         def apply_code_batch(include):
             """The run of code references deferred so far, applied together: before any other reference, which may

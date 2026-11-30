@@ -721,3 +721,39 @@ class FilterParityTest(OCLTestCase):
         report = ExpansionDryRun([EXPANSION_FHIR_RULES_TOGGLE], base_env='development').rebuild_against_stored(
             expansion)
         self.assertEqual(report['concepts'], {'added': 0, 'removed': 0, 'changed': 0})
+
+
+@tag('es')
+class SwitchReadTest(OCLTestCase):
+    """With FHIR's rules off, OCL's toggle for them is read once a build or a request, not once a reference"""
+
+    @staticmethod
+    def switch_reads(action):
+        reads = []
+        read = Toggle.get
+        with patch.object(Toggle, 'get', side_effect=lambda name: reads.append(name) or read(name)):
+            action()
+        return reads.count(EXPANSION_FHIR_RULES_TOGGLE)
+
+    def test_a_build_and_adding_references_read_the_switch_as_often_for_one_reference_as_for_many(self):
+        source, concepts = source_with_concepts()
+        ConceptDocument().update(list(concepts.values()))
+        expressions = [
+            f'{source.uri}concepts/A1/', f'{source.uri}concepts/D4/', f'{source.uri}concepts/?conceptClass=Test',
+            f'{source.uri}concepts/?retired=false']
+
+        def reads(expressions_added):
+            """(the switch's reads adding the references, rebuilding the expansion from them)"""
+            collection = OrganizationCollectionFactory()
+            expansion = ExpansionFactory(collection_version=collection)
+            collection.expansion_uri = expansion.uri
+            collection.save()
+            added = self.switch_reads(lambda: collection.add_expressions(
+                {'expressions': expressions_added}, collection.created_by, cascade='sourcetoconcepts'))
+            references = list(CollectionReference.objects.filter(collection=collection))
+            self.assertEqual(len(references), len(expressions_added))
+            expansion = Collection.objects.get(id=collection.id).expansion
+            return added, self.switch_reads(lambda: expansion.add_references(references, force_reevaluate=True))
+
+        self.assertEqual(reads(expressions[:1]), reads(expressions))
+        self.assertEqual(reads(expressions[:1])[1], 1)
