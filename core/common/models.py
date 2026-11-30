@@ -847,8 +847,9 @@ class ReferenceResolution:
         """The repository's version named, else its latest release, else itself; None when no version is so named."""
         if version:
             version = decode_string(version)
-            if is_wildcard(version) and self.version_rules:
-                return repository.get_newest_released_version(version)
+            if is_wildcard(version) and self.version_rules:  # one named exactly so first; else the wildcard's newest
+                return repository.versions.filter(version=version).first() or \
+                    repository.get_newest_released_version(version)
             return repository.versions.filter(version=version).first()
         if repository.is_head:
             if repository.declared_version_algorithm and self.version_rules:

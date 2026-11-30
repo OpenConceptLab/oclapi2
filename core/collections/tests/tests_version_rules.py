@@ -104,6 +104,13 @@ class WildcardTest(VersionRulesTestMixin, OCLTestCase):
                     self.unresolved(), [{'url': CODE_SYSTEM, 'namespace': None, 'version': '1.x.x',
                                          'type': 'reference.system'}])
 
+    def test_a_version_named_like_a_wildcard_is_found_by_its_name(self):
+        """Before the wildcard's newest, released or not"""
+        self.release('1.x', 'code1', released=False)
+        self.reference(system=CODE_SYSTEM, version='1.x')
+        self.assertEqual(self.expand(ON), {'code1'})
+        self.assertEqual(self.explicit(), {'1.x'})
+
     def test_a_partial_version_is_not_a_wildcard(self):
         """The IG's version-w-bad case: version 1 names neither 1.0.0 nor 1.2.0"""
         self.reference(system=CODE_SYSTEM, version='1')
