@@ -38,7 +38,7 @@ from core.common.utils import reverse_resource, reverse_resource_version, parse_
 from core.common.utils import to_owner_uri, chunks
 from core.common.constants import VERSION_UNCOPYABLE_EXTRAS, SERIALIZATION_RETRY_ATTEMPTS, REINDEX_CHUNK_SIZE
 from core.settings import DEFAULT_LOCALE
-from core.side_effects import refuse
+from core.side_effects import refuse, is_refusing
 from . import ERRBIT_LOGGER
 from .checksums import ChecksumModel
 from .constants import (
@@ -2210,7 +2210,11 @@ def on_commit_reaching_write(instance, send):
 
 
 class CelerySignalProcessor(RealTimeSignalProcessor):
+    """Indexes what's saved, once committed. Not while side effects are refused (core.side_effects): what a
+    request-time evaluation saves is rolled back, so it's skipped quietly, not refused row by row"""
     def handle_save(self, sender, instance, **kwargs):
+        if is_refusing():
+            return
         if settings.ES_SYNC and instance.__class__ in registry.get_models() and instance.should_index:
             if get(settings, 'TEST_MODE', False):
                 handle_save(instance.app_name, instance.model_name, instance.id)
@@ -2220,6 +2224,8 @@ class CelerySignalProcessor(RealTimeSignalProcessor):
                     instance, lambda: handle_save.apply_async(args, queue='indexing', permanent=False))
 
     def handle_m2m_changed(self, sender, instance, action, **kwargs):
+        if is_refusing():
+            return
         if settings.ES_SYNC and instance.__class__ in registry.get_models() and instance.should_index:
             if get(settings, 'TEST_MODE', False):
                 handle_m2m_changed(instance.app_name, instance.model_name, instance.id, action)
