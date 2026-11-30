@@ -151,14 +151,15 @@ class ExpansionEvaluation:
         set again only once the time left has dropped that far below the one last set on the connection (by this
         evaluation or one open within it), or the time left is shorter. A savepoint's rollback, which can undo the
         last SET LOCAL, has it set again at the next statement. Not a savepoint's rollback or release, nor a statement
-        in a failed transaction, which takes nothing else until rolled back: they run as they are.
+        in a failed transaction, which takes nothing else until rolled back, nor any while it has no deadline: they run
+        as they are.
         """
         wrapper = context['connection']
         if isinstance(sql, str) and sql.startswith(('ROLLBACK TO SAVEPOINT', 'RELEASE SAVEPOINT')):
             if sql.startswith('ROLLBACK'):
                 wrapper.evaluation_statement_timeout = None
             return execute(sql, params, many, context)
-        if wrapper.connection.info.transaction_status == TRANSACTION_STATUS_INERROR:
+        if self.deadline is None or wrapper.connection.info.transaction_status == TRANSACTION_STATUS_INERROR:
             return execute(sql, params, many, context)
         left = self.deadline - time.monotonic()
         if left <= 0:

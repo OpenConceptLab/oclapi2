@@ -436,6 +436,15 @@ class RequestTimeEvaluationTest(OCLTestCase):
             evaluation.deadline = time.monotonic()
             Expansion.objects.count()
 
+    def test_with_no_deadline_a_statement_runs_as_it_is(self):
+        """An evaluation with no deadline (one opened within none, with no time of its own) sets no timeout and
+        cancels nothing"""
+        with ExpansionEvaluation().at_request_time(seconds=30) as evaluation:
+            in_effect = statement_timeout()
+            evaluation.deadline = None
+            Expansion.objects.count()
+            self.assertEqual(statement_timeout(), in_effect)
+
     def test_add_references_checks_the_deadline_per_reference(self):
         with ExpansionEvaluation().at_request_time(seconds=30) as evaluation:
             with patch.object(evaluation, 'check_deadline', side_effect=EvaluationTooCostly) as check, \
