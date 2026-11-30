@@ -176,7 +176,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
     def default_expansion(self, version):
         defaults = self.root._defaults  # pylint: disable=protected-access
         if version.id not in defaults:
-            defaults[version.id] = version.expansion if version.expansion_uri else None
+            defaults[version.id] = self.evaluation.default_expansion(version)
         return defaults[version.id]
 
     # --- the parameters an import is evaluated under ---
