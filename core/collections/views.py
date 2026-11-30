@@ -30,7 +30,8 @@ from core.collections.constants import (
     REFERENCE_NAMED_VERSION_NOT_HELD_FMT, REFERENCE_EXCLUDED_BY_PARAMETERS_FMT, REFERENCE_EXCLUDED_BY_PARAMETERS,
     REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_VALUESET_NOT_FOUND_FMT,
     REFERENCE_VALUESET_NOT_EXPANDED_FMT, REFERENCE_FILTER_NOT_APPLIED, REFERENCE_FILTER_NOT_APPLIED_FMT,
-    REFERENCE_ADDED_AFTER_RELEASE_FMT, UNRESOLVED_NOT_IN_RELEASE, UNRESOLVED_NOT_FOUND, UNRESOLVED_REASON_CODES)
+    REFERENCE_ADDED_AFTER_RELEASE_FMT, UNRESOLVED_NOT_IN_RELEASE, UNRESOLVED_NOT_FOUND, UNRESOLVED_REASON_CODES,
+    REFERENCE_VALUESET_LOOP, REFERENCE_VALUESET_LOOP_FMT)
 from core.collections.documents import CollectionDocument
 from core.collections.health import ValueSetViewAccess
 from core.collections.models import Collection, CollectionReference, Expansion, ExpansionParameters
@@ -527,10 +528,10 @@ class CollectionReferencesView(
             raise Http400()
         return data, cascade, transform
 
-    def check_filters(self, data, cascade, transform):
+    def check_filters(self, data, cascade, transform, collection=None):
         """Before anything is queued: a filter that can't be applied is a 400, never saved to match everything"""
         try:
-            errors = Collection.get_reference_filter_errors(data, self.request.user, cascade, transform)
+            errors = Collection.get_reference_filter_errors(data, self.request.user, cascade, transform, collection)
         except Exception:  # pylint: disable=broad-except
             errors = None  # data the parser can't read is answered by adding it, as before
         if errors:
@@ -539,7 +540,7 @@ class CollectionReferencesView(
     def update(self, request, *args, **kwargs):  # pylint: disable=too-many-locals,unused-argument # Fixme: Sny
         collection = self.get_object()
         data, cascade, transform = self.get_data()
-        self.check_filters(data, cascade, transform)
+        self.check_filters(data, cascade, transform, collection)
         task_args = (self.request.user.id, data, collection.id, cascade, transform)
 
         result = self.perform_task(add_references, task_args, queue='default')
@@ -623,12 +624,14 @@ class CollectionReferencesView(
                 item['repo_versions'] = []
                 item['message'] = REFERENCE_FILTER_NOT_APPLIED_FMT.format(collection.name, ', '.join(
                     f"property '{entry['property']}' op '{entry['op']}'" for entry in reference.unapplied_filters))
-            elif reason in (REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED):
+            elif reason in (REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_VALUESET_LOOP):
                 item['repo_versions'] = [
                     valueset for valueset, _reason in reference.unapplied_valuesets if _reason == reason
                 ] or list(reference.valueset or [])
-                message_format = REFERENCE_VALUESET_NOT_FOUND_FMT if reason == REFERENCE_VALUESET_NOT_FOUND else \
-                    REFERENCE_VALUESET_NOT_EXPANDED_FMT
+                message_format = {
+                    REFERENCE_VALUESET_NOT_FOUND: REFERENCE_VALUESET_NOT_FOUND_FMT,
+                    REFERENCE_VALUESET_LOOP: REFERENCE_VALUESET_LOOP_FMT,
+                }.get(reason, REFERENCE_VALUESET_NOT_EXPANDED_FMT)
                 item['message'] = message_format.format(collection.name, ', '.join(item['repo_versions']))
             else:
                 item['repo_versions'] = reference.get_evaluated_repo_version_urls(
@@ -1351,7 +1354,15 @@ class CollectionVersionConceptsView(CollectionBaseView, ListWithHeadersMixin):
 
 
 class CollectionVersionResourceRetrieveView(CollectionBaseView):
+    _expansion = None
+
     def get_expansion(self):
+        """The expansion the URL names, else the version's default one: looked up and checked once per request"""
+        if self._expansion is None:
+            self._expansion = self.find_expansion()
+        return self._expansion
+
+    def find_expansion(self):
         instance = get_object_or_404(self.get_base_queryset())
         self.check_object_permissions(self.request, instance)
         if 'expansion' in self.kwargs:
@@ -1395,6 +1406,10 @@ class CollectionVersionConceptRetrieveView(CollectionVersionResourceRetrieveView
 class CollectionVersionConceptCascadeView(ConceptCascadeView, CollectionVersionConceptRetrieveView):
     def get_object(self, queryset=None):
         return CollectionVersionConceptRetrieveView.get_object(self, queryset)
+
+    def get_cascade_expansion(self):
+        """The expansion the URL names (404 when the version has none of that name); else None, its default one."""
+        return self.get_expansion() if 'expansion' in self.kwargs else None
 
 
 class CollectionVersionConceptMappingsView(CollectionVersionConceptRetrieveView, ListWithHeadersMixin):

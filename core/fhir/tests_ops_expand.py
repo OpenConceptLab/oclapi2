@@ -34,6 +34,7 @@ from core.url_registry.tests_resolution import set_registry_toggle
 UNKNOWN_VALUE_SET = 'http://example.org/ocl-fhir-conformance/unknown-valueset'
 PINNED = 'https://example.org/fhir/ValueSet/pinned'
 DRAFTS = 'https://example.org/fhir/ValueSet/drafts'
+MOVED = 'https://example.org/fhir/ValueSet/moved'
 DRAFT_ONLY = 'http://example.org/fhir/CodeSystem/head-only'
 INFECTIOUS = {'system': CIEL, 'version': 'v2', 'code': '117053', 'display': 'Infectious enteritis'}
 RETIRED = {'system': CIEL, 'version': 'v2', 'code': '103', 'display': 'HIV antibody', 'inactive': True}
@@ -384,6 +385,43 @@ class ExpandCases(OpsCorpusMixin):
         expansion.evaluated_source_versions.remove(self.hiv_v1)
         self.assert_same_when_missing(hidden, self.sent(requests))
 
+    def test_a_row_only_a_release_the_caller_is_not_shown_holds_leaves_no_trace(self):
+        """A public code system's release the caller isn't shown holds a row of one of its concepts that no other
+        version holds, with content of its own: an expansion with it answers byte for byte, and with the same
+        statements, as one without it, wherever the base doesn't show that release; an owner base shows it to those who
+        may view it"""
+        hidden = source(self.ciel_org, 'CIEL', 'v3', released=True, canonical_url=CIEL, public_access=ACCESS_TYPE_NONE)
+        row = ConceptFactory(parent=self.ciel, mnemonic='117053', version='r3', versioned_object=self.infectious,
+                             names=[name('Release-only display', preferred=True)])
+        deleted = source(self.ciel_org, 'CIEL', 'v4', released=True, canonical_url=CIEL, is_active=False)
+        row.sources.set([hidden, deleted])  # a deleted public release holding it too shows nothing
+        expansion = self.fevers_v1.expansion
+        expansion.concepts.add(row)
+        callers = [('anonymous', None), ('outsider', self.outsider), ('moh-member', self.moh_member),
+                   ('staff', self.admin)]
+        inputs = ({}, {'count': '1', 'offset': '1'}, {'filter': 'release-only'}, {'count': '0'},
+                  {'includeDesignations': 'true'})
+        requests = [('GET', '/fhir/ValueSet/$expand', {'url': FEVERS, **params}, callers) for params in inputs] + [
+            ('GET', '/orgs/Acme/ValueSet/$expand', {'url': FEVERS, **params}, callers[:2]) for params in inputs]
+        shown = self.expansion(self.expand('/orgs/Acme', self.admin, url=FEVERS))
+        self.assertIn('Release-only display', str(shown['contains']))
+        answers = self.sent(requests)
+        self.assertNotIn(b'Release-only', b''.join(answer[1] for answer in answers.values()))
+        expansion.concepts.remove(row)
+        self.assert_same_when_missing(answers, self.sent(requests))
+
+    def test_a_row_no_version_holds_stays_with_its_code_system(self):
+        """An older row of a concept that no version holds any more, or only a deleted one (OCL keeps it for the value
+        sets that took it), is a member wherever its code system is shown, as before"""
+        row = ConceptFactory(parent=self.ciel, mnemonic='117053', version='older', versioned_object=self.infectious,
+                             names=[name('Older display', preferred=True)])
+        self.fevers_v1.expansion.concepts.add(row)
+        deleted = source(self.ciel_org, 'CIEL', 'v4', released=True, canonical_url=CIEL, is_active=False)
+        for holders in ([], [deleted]):
+            with self.subTest(holders=holders):
+                row.sources.set(holders)
+                self.assertIn('Older display', str(self.expansion(self.expand(url=FEVERS))['contains']))
+
     def test_a_value_set_the_caller_is_not_shown_answers_as_a_missing_one(self):
         url = 'https://example.org/hidden'
         private = collection(self.moh, 'hidden', 'v1', released=True, canonical_url=url, public_access=ACCESS_TYPE_NONE)
@@ -507,6 +545,7 @@ class ExpandCases(OpsCorpusMixin):
                          ['error|not-found|not-found||VS_EXP_IMPORT_UNK_PINNED'])
         # one that exists but has no default expansion is named as one that couldn't be applied, not one not found
         unexpanded = collection(OrganizationFactory(), 'unexpanded')
+        expansion.evaluated_collection_versions.add(unexpanded)  # as the build records the version it resolved
         expansion.unresolved_repo_versions = [
             {'url': unexpanded.uri, 'type': 'reference.valueset', 'reason': 'valueset_not_expanded'}]
         expansion.save()
@@ -543,6 +582,7 @@ class ExpandCases(OpsCorpusMixin):
         def pinned(expression, version=None):  # as an expansion records a pinned reference it couldn't resolve
             return CollectionReference(expression=expression, resource_version=version).to_unresolved_resource_version()
 
+        source(self.acme, 'CS')  # the code system the version's pinned references name, public
         # the version's own reference decides, as it did for the expansion: a mapping whose expression doesn't say so
         typed = CollectionReference.objects.create(
             collection=self.fevers_v1, expression='https://example.org/map/1/10', reference_type='mappings',
@@ -581,6 +621,118 @@ class ExpandCases(OpsCorpusMixin):
         self.fevers_v1.expansion_uri = None
         self.fevers_v1.save()
         self.assert_outcome(self.expand(url=FEVERS), 422, 'invalid', 'vs-invalid')
+
+    def test_a_value_set_that_could_not_be_applied_is_named_as_one_only_where_the_base_shows_it(self):
+        """
+        An expansion that couldn't apply a value set with no default expansion says so only to a caller the request's
+        base shows each version of it the expansion recorded (core.fhir.resolve's viewable_rows): at /fhir/ a public
+        one, to anyone; at an owner base also a private one, to those who may view it by their own rights. To anyone
+        else the 422 is the one for a value set that doesn't exist, byte for byte, whatever their access to it
+        elsewhere (an owner's member, staff).
+        """
+        expansion = self.fevers_v1.expansion
+        hidden = collection(self.moh, 'unexpanded', public_access=ACCESS_TYPE_NONE)
+        public = collection(self.moh, 'unexpanded-public')
+        not_expanded = ['error|processing|vs-invalid||OCL_VS_EXP_IMPORT_NOT_EXPANDED']
+        not_found = ['error|not-found|not-found||VS_EXP_IMPORT_UNK']
+        everyone = [('anonymous', None), ('outsider', self.outsider), ('moh-member', self.moh_member),
+                    ('staff', self.admin)]
+
+        def records(url, *versions):  # as the build records it: the entry, and the version it resolved
+            expansion.evaluated_collection_versions.add(*versions)
+            expansion.unresolved_repo_versions = [
+                {'url': url, 'namespace': None, 'type': 'reference.valueset', 'reason': 'valueset_not_expanded'}]
+            expansion.save()
+
+        def answers(*cases):
+            for base, callers, expected in cases:
+                for who, user in callers:
+                    self.assertEqual(issues_of(self.expand(base=base, user=user, url=FEVERS)), expected, (base, who))
+
+        records(public.uri, public)
+        answers(('/fhir', everyone, not_expanded), ('/orgs/Acme', everyone, not_expanded))
+        records(hidden.uri, hidden)
+        answers(('/orgs/Acme', everyone[2:], not_expanded))
+        requests = [('GET', '/fhir/ValueSet/$expand', {'url': FEVERS}, everyone),
+                    ('GET', f'/fhir/ValueSet/{self.fevers_v1.id}/$expand', {}, everyone),
+                    ('GET', '/orgs/Acme/ValueSet/$expand', {'url': FEVERS}, everyone[:2])]
+        shown_hidden = self.sent(requests)
+        self.assertEqual(
+            json.loads(shown_hidden[('GET', '/fhir/ValueSet/$expand', json.dumps({'url': FEVERS}), 'moh-member')][1])[
+                'issue'][0]['details']['text'], f"Unable to find included value set '{hidden.uri}'")
+        Collection.objects.filter(id=hidden.id).delete()
+        self.assert_same_when_missing(shown_hidden, self.sent(requests), bytes_only=lambda key: True)
+        # a public value set whose release the expansion recorded is private: that release decides
+        expansion.evaluated_collection_versions.clear()
+        release = collection(self.moh, 'unexpanded-public', 'v1', released=True, public_access=ACCESS_TYPE_NONE)
+        records(public.uri, release)
+        answers(('/fhir', everyone, not_found), ('/orgs/Acme', everyone[:2], not_found),
+                ('/orgs/Acme', everyone[2:], not_expanded))
+        # a URL that now names a value set the expansion recorded no version of (as when a canonical URL comes to name
+        # another repository) names nothing the build found: not found
+        expansion.evaluated_collection_versions.clear()
+        records(collection(self.acme, 'elsewhere').uri)
+        answers(('/fhir', everyone, not_found), ('/orgs/Acme', everyone, not_found))
+        # a URL naming a public version is answered by that version alone, beside a private one recorded for another
+        # reference
+        named = collection(self.moh, 'unexpanded-public', 'v0', released=True)
+        records(named.uri, named, release)
+        answers(('/fhir', everyone[2:], not_expanded), ('/orgs/Acme', everyone[2:], not_expanded))
+        # a canonical URL that has come to name a public value set, recorded for another reference, still answers for
+        # the private one the expansion recorded with that canonical URL, though only its value set's HEAD carries it
+        expansion.evaluated_collection_versions.clear()
+        now_named = collection(self.acme, 'moved', canonical_url=MOVED)
+        collection(self.moh, 'moved', canonical_url=MOVED, public_access=ACCESS_TYPE_NONE)
+        self.register(MOVED, self.acme)
+        moved = collection(self.moh, 'moved', 'v1', released=True, public_access=ACCESS_TYPE_NONE)
+        Collection.objects.filter(id=moved.id).update(canonical_url=None)
+        records(MOVED, now_named, moved)
+        answers(('/fhir', everyone, not_found), ('/orgs/Acme', everyone[:2], not_found),
+                ('/orgs/Acme', everyone[2:], not_expanded))
+
+    def test_a_reference_to_a_code_system_the_base_does_not_show_answers_as_one_to_a_missing_code_system(self):
+        """
+        A pinned concept or mapping, or a filter, that the expansion couldn't resolve, of a reference to a code system
+        the base doesn't show the caller (MOH's private one, at /fhir/ to anyone), is the 422 for that code system not
+        found, byte for byte as when it doesn't exist: the build records the code system first then. To those the base
+        shows it (at an owner base, MOH's members and staff), the entry is named as it is.
+        """
+        expansion = self.fevers_v1.expansion
+        system = self.hiv.uri
+        everyone = [('anonymous', None), ('outsider', self.outsider), ('moh-member', self.moh_member),
+                    ('staff', self.admin)]
+        pinned = CollectionReference.objects.create(
+            collection=self.fevers_v1, expression=f'{system}concepts/P1/99/', system=system, code='P1',
+            resource_version='99')
+        filtered = CollectionReference.objects.create(
+            collection=self.fevers_v1, expression=f'{system}concepts/?concept=P1', system=system,
+            filter=[{'property': 'concept', 'op': 'is-a', 'value': 'P1'}])
+        # two of the version's references with one expression: the one whose code system is hidden decides
+        shared = 'https://example.org/pinned/P1/7'
+        for include in (True, False):  # the include's code system public, the exclude's hidden
+            CollectionReference.objects.create(
+                collection=self.fevers_v1, expression=shared, system=self.ciel.uri if include else system, code='P1',
+                resource_version='7', include=include)
+        requests = [('GET', '/fhir/ValueSet/$expand', {'url': FEVERS}, everyone),
+                    ('GET', '/orgs/Acme/ValueSet/$expand', {'url': FEVERS}, everyone[:2])]
+        missing_system = {'url': system, 'namespace': None, 'version': None, 'type': 'reference.system'}
+        for entry, named in ((pinned.to_unresolved_resource_version(), 'OCL_UNKNOWN_CONCEPT_VERSION_EXP'),
+                             (filtered.to_unresolved_filter(), 'OCL_VS_EXP_FILTER_NOT_APPLIED'),
+                             ({'url': shared, 'namespace': None, 'version': '7',
+                               'type': 'reference.resource_version'}, 'OCL_UNKNOWN_CONCEPT_VERSION_EXP')):
+            with self.subTest(entry['type']):
+                expansion.unresolved_repo_versions = [entry]
+                expansion.save()
+                hidden = self.sent(requests)
+                self.assertIn(f"CodeSystem '{system}' could not be found", json.loads(hidden[(
+                    'GET', '/fhir/ValueSet/$expand', json.dumps({'url': FEVERS}), 'staff')][1])['issue'][0]['details'][
+                        'text'])
+                for who, user in everyone[2:]:
+                    self.assertTrue(issues_of(self.expand(base='/orgs/Acme', user=user, url=FEVERS))[0].endswith(
+                        named), who)
+                expansion.unresolved_repo_versions = [missing_system, entry]
+                expansion.save()
+                self.assert_same_when_missing(hidden, self.sent(requests), bytes_only=lambda key: True)
 
     def test_a_post_never_persists(self):
         expansions = list(Expansion.objects.values_list('id', 'parameters'))

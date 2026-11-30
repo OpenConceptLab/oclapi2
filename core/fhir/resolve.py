@@ -313,6 +313,21 @@ class FhirResolver:
         shown = self.shown_q()
         return model.objects.filter(shown, with_head(model, shown))
 
+    def shown_concepts(self):
+        """
+        The condition, on a concept row (an expansion's member, say), that the base shows it to the caller: its code
+        system is shown (viewable_rows: its HEAD), and an active version of it the base shows holds the row, unless
+        no active version holds it (an older row OCL keeps for what took it), which goes with its code system. So a row
+        only versions the caller isn't shown hold (a private release of a public code system) leaves no trace. HEAD,
+        which holds nearly every row, is asked first: one probe of the (concept, source) index for most rows.
+        """
+        shown = self.viewable_rows(Source).filter(is_active=True)
+        held = Source.concepts.through.objects.filter(concept_id=OuterRef('id'))
+        return Exists(shown.filter(id=OuterRef('parent_id'))) & (
+            Exists(held.filter(source_id=OuterRef('parent_id'))) |
+            Exists(held.filter(Exists(shown.filter(id=OuterRef('source_id'))))) |
+            ~Exists(held.filter(source__is_active=True)))
+
     def visible_versions(self, resource_type):
         """
         The queryset form of is_visible and has_release, for search: the active released versions, never HEAD, that the

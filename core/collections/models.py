@@ -1,5 +1,6 @@
 import json
 import logging
+from collections import Counter
 import time
 from contextlib import nullcontext
 
@@ -7,10 +8,11 @@ from celery_once import AlreadyQueued
 from dirtyfields import DirtyFieldsMixin
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
-from django.core.exceptions import ValidationError
+from django.core.exceptions import ValidationError, PermissionDenied
 from django.db import models, transaction, OperationalError
 from django.db.models import UniqueConstraint, F, QuerySet, Max, Exists, OuterRef
-from django.db.models.functions import Coalesce
+from django.db.models.functions import Coalesce, Lower
+from django.db.models.lookups import In
 from django.utils import timezone
 from django.utils.functional import cached_property
 from elasticsearch_dsl import Q
@@ -26,12 +28,21 @@ from core.collections.constants import (
     VERSION_EXPANSION_LATEST, REFERENCE_FOUND_NOTHING, REFERENCE_VERSION_NOT_HELD, REFERENCE_EXCLUDED_BY_PARAMETERS,
     REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_NOT_SAVED_VALUESET_NOT_FOUND_FMT,
     REFERENCE_NOT_SAVED_VALUESET_NOT_EXPANDED_FMT, REFERENCE_FILTER_NOT_APPLIED, UNRESOLVED_FILTER_TYPE,
-    EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS)
+    EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS,
+    VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT, UNRESOLVED_ENTRY_IDS,
+    REFERENCE_SEARCH_OPTIONS_TOGGLE)
+from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch, narrowing_of
+from core.collections.imports import ValueSetImports, version_parameters, PROPAGATED_TYPES
+from core.collections.version_rules import DEFAULT_VALUESET_VERSION, FORCE_SYSTEM_VERSION, VersionRules, \
+    canonical_key, entries_of, held_apart, repository_key, repository_of
+from core.collections import filters as database_filters
+from core.collections.member_versions import MemberVersions, VERSIONS_MATCH
+from core.common.versions import is_wildcard, matches, newest
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
 from core.collections.parsers import CollectionReferenceParser
 from core.collections.translators import CollectionReferenceTranslator
 from core.collections.utils import is_concept, is_mapping
-from core.common.checksums import VersionCompareMixin
+from core.common.checksums import VersionCompareMixin, ChecksumDiff
 from core.common.constants import (
     ES_REQUEST_TIMEOUT, ES_REQUEST_TIMEOUT_ASYNC, HEAD, ALL, EXCLUDE_WILDCARD_SEARCH_PARAM, EXCLUDE_FUZZY_SEARCH_PARAM,
     SEARCH_MAP_CODES_PARAM, INCLUDE_SEARCH_META_PARAM, VERBOSE_PARAM, NAMESPACE_INVALID_CHAR_REGEX, LIMIT_PARAM,
@@ -299,19 +310,51 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             self.name, ', '.join(valueset for valueset, _reason in reference.unapplied_valuesets if _reason == reason))
 
     @staticmethod
-    def get_reference_filter_errors(data, user=None, cascade=False, transform=False):
-        """{expression: {'filter': [why]}} for each reference to add whose filter names a property or op it can't
-        apply. Parsed only: nothing resolves or is saved"""
+    def get_reference_filter_errors(data, user=None, cascade=False, transform=False, collection=None):  # pylint: disable=too-many-arguments
+        """{expression: {'filter': [why]}} for each reference to add to the collection whose filter names a property
+        or op it can't apply. Nothing is saved; under FHIR's rules, a reference's source is resolved, as the
+        collection would resolve it, to read the properties it declares"""
         parser = CollectionReferenceParser(data, transform, cascade, user)
         parser.parse()
         errors = {}
         for structure in parser.to_reference_structure():
             reference = CollectionReference(
-                **{**structure, 'valueset': parser.get_formatted_valueset(structure.get('valueset'))})
+                **{**structure, 'valueset': parser.get_formatted_valueset(structure.get('valueset'))}).default_to(
+                    parser.evaluation)
+            if collection is not None:
+                reference.collection = collection
             filter_errors = reference.get_filter_errors()
             if filter_errors:
                 errors[reference.expression or reference.build_expression()] = {'filter': filter_errors}
         return errors
+
+    def get_import_loop_errors(self, reference):
+        """
+        Under FHIR's rules (OCL's toggle decides for the API), a reference with a value set whose evaluation leads back
+        to this collection version, directly or through others, isn't saved (core.collections.imports): [why], else
+        None. Its value sets resolve as this version's default expansion would evaluate it.
+        """
+        if not reference.valueset:
+            return None
+        evaluation = ExpansionEvaluation()
+        if not evaluation.fhir_rules:
+            return None
+        expansion = self.expansion if self.expansion_uri else None
+        imports = ValueSetImports(evaluation, self, expansion.parameters if expansion else {})
+        locks = list(expansion.evaluated_collection_versions.filter(is_active=True).order_by('-id')) if (
+            expansion and expansion.built_with) else None
+        reference.set_evaluation(evaluation)
+        reference.set_valueset_locks(locks, imports.rules.value_set_versions if imports.rules else None)
+        try:
+            looping = [
+                valueset for valueset, version in reference.resolved_valuesets
+                if version.id in reference.viewable_valueset_version_ids and imports.leads_to(version, self.id)]
+        finally:
+            reference.set_valueset_locks(None)
+            reference.set_evaluation(None)
+        if not looping:
+            return None
+        return [REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT.format(self.name, ', '.join(looping))]
 
     def add_references(self, references, user=None, _async=False):
         errors = {}
@@ -337,7 +380,7 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             reference.created_by = user
             reference._async = _async  # pylint: disable=protected-access
             try:
-                reference_errors = self.validate(reference)
+                reference_errors = self.validate(reference) or self.get_import_loop_errors(reference)
                 if reference_errors:
                     errors[reference.expression] = reference_errors
                     continue
@@ -574,6 +617,8 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             system_versions = head_expansion.get_locked_system_version_parameter() if lock and head_expansion else None
             if system_versions:
                 parameters[ExpansionParameters.INCLUDE_SYSTEM] = system_versions
+            if lock and head_expansion:
+                parameters = head_expansion.pin_wildcard_parameters(parameters)
             expansion = Expansion(
                 mnemonic=mnemonic, collection_version=self, parameters=parameters,
                 built_with=VERSION_EXPANSION_LOCK if lock else VERSION_EXPANSION_LATEST,
@@ -594,6 +639,13 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             references = list(self.references.all())
             for reference in references:
                 reference._async = True  # pylint: disable=protected-access
+            wildcard_references = [reference for reference in references if reference.names_wildcard_version]
+            if lock and head_expansion and wildcard_references and ExpansionEvaluation().fhir_rules:
+                # under FHIR's rules, its wildcard references keep the versions HEAD's picked (add_references): those
+                # alone, not every version HEAD's expansion records
+                held = list(head_expansion.explicit_source_versions.filter(is_active=True))
+                expansion.explicit_source_versions.set(set(filter(None, (
+                    reference.get_kept_wildcard_version(held) for reference in wildcard_references))))
             expansion.add_references(references, index=False, force_reevaluate=True)
             self.replace_head_resources(expansion)
         return expansion
@@ -607,6 +659,8 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                     through.objects.filter(reference__collection_id=self.id), 'reference', field, klass)
             through = getattr(Expansion, f'{field}s').through
             Expansion.replace_head_rows(through.objects.filter(expansion_id=expansion.id), 'expansion', field, klass)
+        if expansion.versions_apart:
+            Expansion.replace_head_memberships(expansion)
 
     @property
     def active_references(self):
@@ -787,17 +841,47 @@ class ReferencedMapping(models.Model):
     mapping = models.ForeignKey('mappings.Mapping', on_delete=models.CASCADE)
 
 
+class ConceptMembership(models.Model):
+    """
+    A concept member of an expansion as one version of its own source selected it (core.collections.member_versions).
+    Only a build that follows FHIR's rules records these, so a concept version two releases share is a member of each
+    one it was included from. The database deletes a row with its expansion, concept or source version (the foreign
+    keys cascade there, so a delete through Django never reads this table).
+    """
+    class Meta:
+        db_table = 'collection_expansions_concept_memberships'
+        constraints = [UniqueConstraint(
+            fields=['expansion', 'concept', 'source_version'], name='expansion_concept_membership_unique')]
+
+    id = models.BigAutoField(primary_key=True)
+    expansion = models.ForeignKey(
+        'collections.Expansion', on_delete=models.DO_NOTHING, db_constraint=False, db_index=False,
+        related_name='concept_memberships')
+    concept = models.ForeignKey(
+        'concepts.Concept', on_delete=models.DO_NOTHING, db_constraint=False, related_name='expansion_memberships')
+    source_version = models.ForeignKey(
+        'sources.Source', on_delete=models.DO_NOTHING, db_constraint=False, related_name='+')
+
+
 class CollectionReference(models.Model):
     class Meta:
         db_table = 'collection_references'
 
     OPERATOR_EQUAL = '='
     OPERATOR_IN = 'in'
+    OPERATOR_NOT_IN = 'not-in'
     ALLOWED_FILTER_OPS = [OPERATOR_EQUAL, OPERATOR_IN]
 
     _concepts = None
     _mappings = None
     _valueset_locks = None
+    _value_set_versions = None
+    _imports = None  # core.collections.imports.ValueSetImports, while an expansion evaluates it under FHIR's rules
+    _evaluation = None
+    # while a build that keeps versions apart evaluates it, that build's MemberVersions
+    # (core.collections.member_versions), and, for one with value sets and no system, the version it's evaluated in
+    _member_versions = None
+    _member_version = None
     # set when an expansion evaluates it as an include: why it added nothing, if so
     unresolved_reason = None
     original_expression = None
@@ -883,8 +967,12 @@ class CollectionReference(models.Model):
             **kwargs,
         )
 
-    def build_expression(self):
+    def build_expression(self):  # pylint: disable=too-many-branches
         if self.expression:
+            if self.filter and self.evaluation.fhir_rules and self.is_valid_filter() and \
+                    not self.expression_agrees_with_filter():
+                # a supplied expression whose filter isn't its own (a copied one, changed): its path, with its filter
+                return self.expression.split('?')[0] + '?' + (self.filter_to_querystring() or '')
             return self.expression
 
         expression = ''
@@ -943,6 +1031,12 @@ class CollectionReference(models.Model):
             self._fetched = True
 
     def get_concepts(self, system_version=None):
+        if self.cascade and self.evaluation.codes is not None:
+            # a cascade starts from all the reference selects, through its value sets too: evaluated as if not
+            # narrowed, then what it reaches is narrowed, in any case, since it may reach other sources
+            with self.evaluation.narrowed_to(None):
+                concept_queryset, mapping_queryset = self.get_concepts(system_version)
+            return self.narrow_to_evaluation_codes(concept_queryset, None), mapping_queryset
         system_version = system_version or self.resolve_system_version
         concept_queryset = self.get_resource_queryset_from_system_and_valueset('concepts', system_version)
         valueset_versions = self.resolve_valueset_versions
@@ -951,15 +1045,19 @@ class CollectionReference(models.Model):
         if concept_queryset is None:
             return Concept.objects.none(), mapping_queryset
 
-        if self.code:
-            concept_queryset = concept_queryset.filter(mnemonic=decode_string(self.code))
+        if self.is_narrowed_away:
+            return Concept.objects.none(), mapping_queryset
+        if self.code:  # not narrowed away: kept, in any case (ExpansionEvaluation.narrowed_to)
+            concept_queryset = self.filter_by_code(concept_queryset, system_version)
             if self.resource_version:
                 concept_queryset = concept_queryset.filter(version=self.resource_version)
             elif concept_queryset.count() > 1:
                 concept_queryset = Concept.objects.filter(id=concept_queryset.order_by('-id').first().id)
+        else:
+            concept_queryset = self.narrow_to_evaluation_codes(concept_queryset, system_version)
 
         if self.should_apply_filter():
-            concept_queryset = self._apply_filters(concept_queryset, Concept)
+            concept_queryset = self._apply_filters(concept_queryset, Concept, system_version)
         if self.cascade:
             concept_queryset, mapping_queryset = self._apply_cascade(
                 concept_queryset, mapping_queryset, system_version, valueset_versions)
@@ -1020,7 +1118,7 @@ class CollectionReference(models.Model):
             return None
         key = (repo_version.__class__.__name__, repo_version.id)
         if key not in viewable_by_version:
-            viewable_by_version[key] = repo_version.can_view_all_content(self.created_by)
+            viewable_by_version[key] = self.evaluation.can_view(repo_version, self)
         return repo_version if viewable_by_version[key] else None
 
     def get_mappings(self, system_version=None):
@@ -1096,7 +1194,7 @@ class CollectionReference(models.Model):
                 system=self.system,
                 namespace=self.namespace,
                 version=repo_version
-            ))
+            ).default_to(self.evaluation))  # one default shared with the reference it comes from
         return references
 
     def generate_references(self):
@@ -1160,9 +1258,9 @@ class CollectionReference(models.Model):
                     cascade_params[attr] = get(self.cascade, attr)
             omit_if_exists_in = cascade_params.get('omit_if_exists_in')
             if omit_if_exists_in:
-                # a repo the reference's creator can't view is ignored, as if the expression didn't resolve
+                # a repo its viewer can't view is ignored, as if the expression didn't resolve
                 repo, _ = ConceptContainerModel.resolve_expression_to_version(omit_if_exists_in)
-                if get(repo, 'id') and not repo.has_view_access(self.created_by):
+                if get(repo, 'id') and not repo.has_view_access(self.viewer):
                     cascade_params.pop('omit_if_exists_in')
             map_types = get(self.cascade, 'map_types', None)
             exclude_map_types = get(self.cascade, 'exclude_map_types', None)
@@ -1175,20 +1273,64 @@ class CollectionReference(models.Model):
         return cascade_params
 
     def has_param_in_filter(self, param, expected_values):
-        return bool(next(
-            (filter_def for filter_def in self.filter if  # pylint:disable=not-an-iterable
-             filter_def['property'].lower() == param and filter_def['value'] in expected_values),
-            False
-        ))
+        """Whether the filter sets the search option `param`, in either spelling, to one of `expected_values`: its last
+        value, as the search API reads a repeated parameter"""
+        modifier = self.get_search_modifier(param)
+        if not modifier:
+            return False
+        values = [
+            value for filter_def in self.filter or []  # pylint:disable=not-an-iterable
+            if self.get_search_modifier(filter_def.get('property')) == modifier
+            for value in self.get_filter_values(filter_def)]
+        return bool(values) and values[-1] in expected_values
 
     def _apply_search(self, search, val, document):
         criterion = self._get_search_criterion(val, document)
         return search.query(criterion) if criterion is not None else search
 
     def _get_search_criterion(self, val, document):
-        include_wildcard = self.has_param_in_filter(EXCLUDE_WILDCARD_SEARCH_PARAM.lower(), FALSEY)
-        include_fuzzy = self.has_param_in_filter(EXCLUDE_FUZZY_SEARCH_PARAM.lower(), FALSEY)
-        exclude_search_map_codes = self.has_param_in_filter(SEARCH_MAP_CODES_PARAM.lower(), FALSEY)
+        """What a `q` value matches, with the filter's search options applied as the search API applies them: exact
+        matches, or wildcard matches too when excludeWildcard is false, or fuzzy matches too when excludeFuzzy is
+        false (a reference matches exactly unless its filter says otherwise); searchMapCodes false leaves out map
+        codes. A filter with search options came from a search URL, so its text is read as the search API reads its
+        own (trimmed, quotes dropped), as are wildcard and fuzzy matches; a `q` alone is matched as it is. With
+        REFERENCE_SEARCH_OPTIONS_TOGGLE off, or no search option, as before"""
+        if not (self.has_search_option() and self.is_search_options_on()):
+            return self._get_search_criterion_as_before(val, document)
+        text = str(val).strip().replace('"', '').replace("'", '')
+        include_wildcard = self.has_param_in_filter(EXCLUDE_WILDCARD_SEARCH_PARAM, FALSEY)
+        include_fuzzy = self.has_param_in_filter(EXCLUDE_FUZZY_SEARCH_PARAM, FALSEY)
+        exclude_search_map_codes = self.has_param_in_filter(SEARCH_MAP_CODES_PARAM, FALSEY)
+
+        def clean_fields(_fields):
+            if exclude_search_map_codes:
+                return {key: value for key, value in _fields.items() if not key.endswith('map_codes')}
+            return _fields
+
+        criteria = [CustomESSearch.get_exact_match_criterion(
+            text, document.get_match_phrase_attrs(), clean_fields(document.get_exact_match_attrs()))]
+        if include_wildcard:
+            criteria.append(CustomESSearch.get_wildcard_match_criterion(
+                CustomESSearch.get_search_string(text), clean_fields(document.get_wildcard_search_attrs())))
+        if include_fuzzy:
+            criteria.append(CustomESSearch.get_fuzzy_match_criterion(
+                CustomESSearch.get_search_string(text, decode=False), document.get_fuzzy_search_attrs(), 10000, 2))
+        criterion = None
+        for _criterion in compact(criteria):
+            criterion = _criterion if criterion is None else criterion | _criterion
+        return criterion
+
+    def _get_search_criterion_as_before(self, val, document):
+        """_get_search_criterion with REFERENCE_SEARCH_OPTIONS_TOGGLE off: an option read in the search API's spelling
+        (any case), the text as it is, the matches AND-ed"""
+        def has_param(param):
+            return any(
+                filter_def['property'].lower() == param.lower() and filter_def['value'] in FALSEY
+                for filter_def in self.filter)  # pylint:disable=not-an-iterable
+
+        include_wildcard = has_param(EXCLUDE_WILDCARD_SEARCH_PARAM)
+        include_fuzzy = has_param(EXCLUDE_FUZZY_SEARCH_PARAM)
+        exclude_search_map_codes = has_param(SEARCH_MAP_CODES_PARAM)
 
         def clean_fields(_fields):
             if exclude_search_map_codes:
@@ -1208,26 +1350,174 @@ class CollectionReference(models.Model):
             criterion = _criterion if criterion is None else criterion & _criterion
         return criterion
 
+    # a pasted search URL's search options: with REFERENCE_SEARCH_OPTIONS_TOGGLE on, they change how `q` matches, or
+    # what each result shows, never which field a filter matches, so a filter of search options alone selects what a
+    # reference with no filter selects, retired content included, as references did before Jul 2025
     SEARCH_MODIFIER_FILTER_PROPERTIES = (
-        EXCLUDE_WILDCARD_SEARCH_PARAM, EXCLUDE_FUZZY_SEARCH_PARAM, SEARCH_MAP_CODES_PARAM, INCLUDE_SEARCH_META_PARAM,
-        VERBOSE_PARAM)
+        'exactMatch', EXCLUDE_WILDCARD_SEARCH_PARAM, EXCLUDE_FUZZY_SEARCH_PARAM, SEARCH_MAP_CODES_PARAM,
+        INCLUDE_SEARCH_META_PARAM, VERBOSE_PARAM)
 
     # a pasted search URL's parameters that aren't filters (paging, sorting, what each result shows): set aside
     NON_FILTER_SEARCH_PARAMS = (
         'page', LIMIT_PARAM, OFFSET_PARAM, 'sortAsc', 'sortDesc', FACETS_ONLY, BRIEF_PARAM, RAW_PARAM,
         INCLUDE_RETIRED_PARAM, INCLUDE_MAPPINGS_PARAM, INCLUDE_INVERSE_MAPPINGS_PARAM, INCLUDE_EXTRAS_PARAM)
 
-    def get_filter_clause_property(self, filter_def):
-        """The property a filter entry matches on; None for a search modifier (exact_match, verbose and the like) or
-        a parameter set aside; False for one that can't be applied: a property not allowed, or an op not allowed"""
+    @classmethod
+    def get_search_modifier(cls, prop):
+        """The search option a filter property names, as the search API spells it or snake_cased (excludeWildcard,
+        exclude_wildcard: older references store some so), else None"""
+        return next((modifier for modifier in cls.SEARCH_MODIFIER_FILTER_PROPERTIES
+                     if prop in (modifier, to_snake_case(modifier))), None)
+
+    def has_search_option(self):
+        """Whether any filter entry names a search option, in either spelling"""
+        return any(
+            self.get_search_modifier(filter_def.get('property'))
+            for filter_def in self.filter or [])  # pylint:disable=not-an-iterable
+
+    def is_search_option_property(self, prop):
+        """A property OCL's own filters read as a search option: one get_search_modifier names, or exact_match in
+        any case"""
+        return bool(prop) and bool(self.get_search_modifier(prop) or to_snake_case(prop) == 'exact_match')
+
+    def ignores_code_case(self, version):
+        """Under FHIR's rules, a concept's code is matched ignoring case in a source that says it isn't case-sensitive
+        (when it has no exact match)"""
+        return not self.is_mapping and self.evaluation.fhir_rules and database_filters.codes_ignore_case(version)
+
+    def narrow_to_evaluation_codes(self, concept_queryset, system_version):
+        """
+        The concepts with one of the codes its evaluation is narrowed to (ExpansionEvaluation.narrowed_to); all of them
+        when it isn't narrowed. Ignoring case as ignores_code_case says, else in any case: with no source version to
+        say (a reference to value sets alone, or what a cascade reaches, whose concepts may come from several), and for
+        an exclusion, which may remove a member another version of its source kept ignoring case.
+        """
+        codes = self.evaluation.codes
+        if codes is None:
+            return concept_queryset
+        if system_version is None or not self.include or self.ignores_code_case(system_version):
+            return concept_queryset.filter(In(Lower('mnemonic'), {code.lower() for code in codes}))
+        return concept_queryset.filter(mnemonic__in=codes)
+
+    @property
+    def is_narrowed_away(self):
+        """Whether its evaluation is narrowed away from its own code (ExpansionEvaluation.keeps_code): it then selects
+        nothing, and isn't unresolved for that"""
+        return bool(self.code) and not self.is_mapping and not self.evaluation.keeps_code(decode_string(self.code))
+
+    def filter_by_code(self, concept_queryset, system_version):
+        """Its concepts with its code: exactly, else, as ignores_code_case says, ignoring case"""
+        code = decode_string(self.code)
+        matched = concept_queryset.filter(mnemonic=code)
+        if self.ignores_code_case(system_version) and not matched.exists():
+            return concept_queryset.filter(mnemonic__iexact=code)
+        return matched
+
+    @property
+    def filters_in_database(self):
+        """Its filter entries are matched in the database (core.collections.filters), as FHIR's rules need: on a
+        reference to concepts evaluated under them. Otherwise through the search index, as OCL always has"""
+        return bool(self.filter) and self.is_concept and self.evaluation.fhir_rules
+
+    def is_search_filter_property(self, prop):
+        """A property matched through the search index even under FHIR's rules: a text search, or a field of the
+        index's own (a text or relation field) that isn't matched in the database"""
+        return prop == 'q' or (prop in Concept.es_fields and prop not in database_filters.DATABASE_FIELDS)
+
+    # the repo versions it's evaluated in, besides its own resolution, as an expansion evaluates it: whether a filter
+    # names a property the source declares is read in these too
+    filter_versions = ()
+
+    def get_declared_filter_properties(self, versions=None):
+        """The codes of the properties the sources of `versions` declare, those its viewer can view; by default, of
+        its own version and the versions it's evaluated in (filter_versions), as reported"""
+        if versions is None:
+            versions = [self.resolve_system_version, *self.filter_versions]
+        cache = self.__dict__.setdefault('_declared_filter_properties', {})
+        declared = set()
+        for version in versions:
+            if version is not None:
+                key = (version.id, self.evaluation.viewer_id(self))
+                if key not in cache:
+                    cache[key] = database_filters.declared_properties(
+                        version) if self.evaluation.can_view(version, self) else set()
+                declared |= cache[key]
+        return declared
+
+    @staticmethod
+    def is_declared_filter_property(prop, declared):
+        """A property filtered as declared: one the source declares, but q (a search) and a concept's code"""
+        return bool(prop) and prop != 'q' and prop not in database_filters.CODE_PROPERTIES and prop in declared
+
+    def get_database_filter_property(  # pylint: disable=too-many-return-statements,too-many-branches
+            self, filter_def, versions=None):
+        """get_filter_clause_property under FHIR's rules: (the property, why it can't be applied). A property the
+        source of `versions` declares (get_declared_filter_properties) is read as declared, whatever OCL's own fields
+        and search parameters are named, but q"""
+        prop, operator, value = filter_def.get('property'), filter_def.get('op'), filter_def.get('value')
+        is_declared = self.is_declared_filter_property(prop, self.get_declared_filter_properties(versions))
+        if not is_declared and (prop in self.NON_FILTER_SEARCH_PARAMS or self.is_search_option_property(prop)):
+            # a search option or a pasted parameter: read as without FHIR's rules, REFERENCE_SEARCH_OPTIONS_TOGGLE and
+            # all, so a field it's matched as goes through the search index (_apply_database_filters)
+            index_prop = self.get_index_filter_clause_property(filter_def)
+            if index_prop is False:
+                return prop, ' '.join(self.get_index_filter_errors(filter_def))
+            return index_prop, None
+        if not is_declared and prop and prop not in Concept.es_fields and to_snake_case(prop) in {
+                *Concept.es_fields, *database_filters.DATABASE_FIELDS}:
+            prop = to_snake_case(prop)
+        if not is_declared and self.is_search_filter_property(prop):  # as the search index has always applied them
+            if operator not in self.ALLOWED_FILTER_OPS:
+                return prop, (f"Filter op '{operator}' is not supported for property '{prop}'. "
+                              f"Use one of: {', '.join(self.ALLOWED_FILTER_OPS)}.")
+            if not self.get_filter_values(filter_def):
+                return prop, f"Filter op 'in' for property '{prop}' has no values."
+            return prop, None
+        if prop in database_filters.CODE_PROPERTIES:
+            allowed = database_filters.CODE_OPS
+        elif is_declared or (prop and database_filters.is_property(prop)):
+            allowed = database_filters.PROPERTY_OPS
+        else:
+            return prop, f"Filter property '{prop}' is not supported."
+        if operator not in allowed:
+            return prop, (
+                f"Filter op '{operator}' is not supported for property '{prop}'. Use one of: {', '.join(allowed)}.")
+        if not self.get_filter_values(filter_def) or not value:
+            return prop, f"Filter op '{operator}' for property '{prop}' has no value."
+        if operator == database_filters.OP_EXISTS and value not in database_filters.BOOLEAN_TEXTS:
+            return prop, f"Filter op 'exists' for property '{prop}' takes true or false, not '{value}'."
+        if operator == database_filters.OP_REGEX:
+            try:
+                database_filters.compile_regex(value)
+            except database_filters.FilterRegexError as error:
+                return prop, f"Filter regex '{value}' for property '{prop}' can't be run: {error}."
+        return prop, None
+
+    def get_filter_clause_property(self, filter_def, versions=None):
+        """The property a filter entry matches on; None for a search option (exact_match, verbose and the like) or
+        a parameter set aside; False for one that can't be applied: a property not allowed, or an op not allowed.
+        Under FHIR's rules, as get_database_filter_property reads it, else as get_index_filter_clause_property"""
+        if self.filters_in_database:
+            prop, error = self.get_database_filter_property(filter_def, versions)
+            return False if error else prop
+        return self.get_index_filter_clause_property(filter_def)
+
+    def get_index_filter_clause_property(self, filter_def):
+        """get_filter_clause_property through the search index, as OCL always has:
+        the property a filter entry matches on; None for a search modifier (exact_match, verbose and the like) or
+        a parameter set aside; False for one that can't be applied: a property not allowed, or an op not allowed.
+        With REFERENCE_SEARCH_OPTIONS_TOGGLE on, every search option is set aside, in either spelling (applied to
+        `q`); with it off, excludeWildcard and the like are matched as fields, as before"""
         prop = filter_def.get('property')
         if filter_def.get('op') not in self.ALLOWED_FILTER_OPS or (
                 filter_def.get('op') == self.OPERATOR_IN and not self.get_filter_values(filter_def)):
             return False
-        if prop in self.NON_FILTER_SEARCH_PARAMS:
+        if prop in self.NON_FILTER_SEARCH_PARAMS or (self.get_search_modifier(prop) and self.is_search_options_on()):
             return None
         is_modifier = bool(prop) and (
             to_snake_case(prop) == 'exact_match' or prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES)
+        if is_modifier and not self.get_search_modifier(prop) and self.is_search_options_on():
+            return False  # another spelling of exactMatch (ExactMatch): only the two spellings count
         if is_modifier or not prop or (
                 not prop.startswith('extras.') and prop not in self.get_allowed_filter_properties()):
             if prop and prop in self.get_allowed_filter_properties_but_need_case_switch():
@@ -1241,40 +1531,52 @@ class CollectionReference(models.Model):
         code never applies its filter, so it has none"""
         if not self.should_apply_filter() or not self.is_valid_filter():
             return []
+        if self.filters_in_database:
+            return compact([
+                self.get_database_filter_property(filter_def)[1] for filter_def in self.filter])  # pylint: disable=not-an-iterable
+        return [
+            error for filter_def in self.filter  # pylint: disable=not-an-iterable
+            for error in self.get_index_filter_errors(filter_def)]
+
+    def get_index_filter_errors(self, filter_def):
+        """Why a filter entry get_index_filter_clause_property can't apply can't be applied; none if it can"""
+        if self.get_index_filter_clause_property(filter_def) is not False:
+            return []
         errors = []
-        for filter_def in self.filter:  # pylint: disable=not-an-iterable
-            if self.get_filter_clause_property(filter_def) is not False:
-                continue
-            prop, operator = filter_def.get('property'), filter_def.get('op')
-            is_known_property = prop and (
-                prop.startswith('extras.') or prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES or
-                prop in self.get_allowed_filter_properties() or
-                prop in self.get_allowed_filter_properties_but_need_case_switch())
-            if not is_known_property:
-                errors.append(f"Filter property '{prop}' is not supported.")
-            if operator not in self.ALLOWED_FILTER_OPS:
-                errors.append(
-                    f"Filter op '{operator}' is not supported for property '{prop}'. "
-                    f"Use one of: {', '.join(self.ALLOWED_FILTER_OPS)}.")
-            elif is_known_property:
-                errors.append(f"Filter op 'in' for property '{prop}' has no values.")
+        prop, operator = filter_def.get('property'), filter_def.get('op')
+        is_known_property = prop and (
+            prop.startswith('extras.') or prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES or
+            prop in self.get_allowed_filter_properties() or
+            prop in self.get_allowed_filter_properties_but_need_case_switch())
+        if not is_known_property:
+            errors.append(f"Filter property '{prop}' is not supported.")
+        if operator not in self.ALLOWED_FILTER_OPS:
+            errors.append(
+                f"Filter op '{operator}' is not supported for property '{prop}'. "
+                f"Use one of: {', '.join(self.ALLOWED_FILTER_OPS)}.")
+        elif is_known_property:
+            errors.append(f"Filter op 'in' for property '{prop}' has no values.")
         return errors
 
     def get_filter_values(self, filter_def):
         value = filter_def.get('value')
-        if filter_def.get('op') == self.OPERATOR_IN:
+        if filter_def.get('op') in (self.OPERATOR_IN, self.OPERATOR_NOT_IN):
             if value is None:
                 return []
             values = value if isinstance(value, list) else str(value).split(',')
             return compact([str(val).strip() for val in values])
         return [value]
 
-    def _apply_filters(self, queryset, resource_klass):
+    def _apply_filters(  # pylint: disable=too-many-locals,too-many-return-statements
+            self, queryset, resource_klass, system_version=None):
+        if self.filters_in_database:
+            return self._apply_database_filters(queryset, system_version)
         if self.filter:
             pks = []
             document = resource_klass.get_search_document()
             search = document.search()
             has_unapplied = False
+            is_searched = False
             for filter_def in self.filter:  # pylint: disable=not-an-iterable
                 prop = self.get_filter_clause_property(filter_def)
                 if not prop:
@@ -1285,12 +1587,16 @@ class CollectionReference(models.Model):
                     criteria = compact([self._get_search_criterion(val, document) for val in values])
                     if criteria:
                         search = search.query(Q('bool', should=criteria, minimum_should_match=1))
+                        is_searched = True
                 else:
                     field = prop if prop.startswith('extras.') else to_snake_case(prop)
                     search = search.filter(Q('bool', should=[
                         Q('match', **{field: val}) for val in values], minimum_should_match=1))
+                    is_searched = True
             if has_unapplied:
                 return resource_klass.objects.none()  # an entry it can't apply never leaves the others to widen it
+            if not is_searched and self.has_search_option() and self.is_search_options_on():
+                return queryset  # search options alone: all it has, as with no filter, indexed or not
             for ids in id_batches(queryset, 500):
                 # iterating on queryset because ES has max_clause limit default to 1024
                 pks += es_to_pks(es_id_in(search, ids).params(request_timeout=ES_REQUEST_TIMEOUT_ASYNC), len(ids))
@@ -1305,17 +1611,78 @@ class CollectionReference(models.Model):
 
         return queryset
 
-    # returns intersection of system and valueset resources considering creator permissions
+    def _apply_database_filters(self, queryset, system_version):
+        """_apply_filters under FHIR's rules: each entry matched in the database (core.collections.filters), but a
+        text search and the index's own fields, which go through the search index as before. A hierarchy is walked
+        in the version evaluated, if its viewer can view it, else in the first value set it names"""
+        if not self.is_valid_filter():
+            return Concept.objects.none()  # a filter saved without its schema checked selects nothing
+        walk_version = system_version if system_version and self.evaluation.can_view(
+            system_version, self) else get(self.resolve_valueset_versions, '0')
+        versions = [system_version or self.resolve_system_version]  # what the version evaluated declares, alone
+        declared = self.get_declared_filter_properties(versions)
+        search_entries = []
+        for filter_def in self.filter:  # pylint: disable=not-an-iterable
+            prop = self.get_filter_clause_property(filter_def, versions)
+            if prop is False:
+                return Concept.objects.none()  # an entry it can't apply never leaves the others to widen it
+            if prop is None:
+                continue
+            # a search option matched as a field, as without FHIR's rules, whatever its field is named
+            is_option = self.is_search_option_property(filter_def['property']) and not \
+                self.is_declared_filter_property(filter_def['property'], declared)
+            is_declared = not is_option and self.is_declared_filter_property(prop, declared)
+            if is_option or (not is_declared and self.is_search_filter_property(prop)):
+                search_entries.append((prop, self.get_filter_values(filter_def)))
+            elif filter_def['op'] in database_filters.HIERARCHY_OPS and not walk_version:
+                return Concept.objects.none()
+            else:
+                queryset = database_filters.DatabaseFilter(
+                    prop, filter_def['op'], filter_def['value'], self, walk_version,
+                    declared=is_declared).apply(queryset)
+        ids = self._search_ids(queryset, search_entries) if search_entries else queryset.values('id')
+        if self.version or self.valueset or self.is_static_transform or self.is_intensional_resource_versions_on():
+            return Concept.objects.filter(id__in=ids)
+        return Concept.objects.filter(id__in=Concept.objects.filter(id__in=ids).values('versioned_object_id'))
+
+    def _search_ids(self, queryset, search_entries):
+        """The ids of the queryset's concepts the search index finds for the (property, values) entries, a text search
+        or a match on one of its fields, as _apply_filters searches it"""
+        document = Concept.get_search_document()
+        search = document.search()
+        for prop, values in search_entries:
+            if prop == 'q':
+                criteria = compact([self._get_search_criterion(val, document) for val in values])
+                if criteria:
+                    search = search.query(Q('bool', should=criteria, minimum_should_match=1))
+            else:
+                search = search.filter(Q('bool', should=[
+                    Q('match', **{prop: val}) for val in values], minimum_should_match=1))
+        ids = []
+        for batch in id_batches(queryset, 500):
+            ids += es_to_pks(es_id_in(search, batch).params(request_timeout=ES_REQUEST_TIMEOUT_ASYNC), len(batch))
+        return ids
+
+    # returns intersection of system and valueset resources considering its viewer's permissions
+    def get_system_queryset(self, resource_relation, system_version):
+        """What it selects from in its system's version, if its viewer can view that version; else None"""
+        if not system_version or not self.evaluation.can_view(system_version, self):
+            return None
+        queryset = get(system_version, resource_relation).filter()
+        if system_version.is_head and not self.resource_version:
+            queryset = queryset.filter(
+                is_latest_version=True
+            ) if self.is_static_transform else queryset.filter(id=F('versioned_object_id'))
+        return queryset
+
     def get_resource_queryset_from_system_and_valueset(self, resource_relation, system_version=None):
         system_version = system_version or self.resolve_system_version
+        if self._member_versions is not None and self.valueset and resource_relation == 'concepts' and (
+                system_version or self._member_version):
+            # value sets hold concepts in a version, under FHIR's rules (core.collections.member_versions)
+            return self._member_versions.candidates(self, system_version, self._member_version)
         valueset_versions = self.resolve_valueset_versions
-        queryset = None
-        if system_version and system_version.can_view_all_content(self.created_by):
-            queryset = get(system_version, resource_relation).filter()
-            if system_version.is_head and not self.resource_version:
-                queryset = queryset.filter(
-                    is_latest_version=True
-                ) if self.is_static_transform else queryset.filter(id=F('versioned_object_id'))
+        queryset = self.get_system_queryset(resource_relation, system_version)
 
         if self.unapplied_valuesets:
             return None  # a value set that can't narrow the reference never widens it to the whole system
@@ -1367,10 +1734,81 @@ class CollectionReference(models.Model):
     def resolve_expression_system_version(self):
         if self.system:
             from core.sources.models import Source
-            version, _ = Source.resolve_reference_expression(self.system, self.resolution_namespace, self.version)
+            url, version = ExpansionEvaluation.split_version(self.system, self.version)
+            version, _ = self.evaluation.resolve(Source, url, self.resolution_namespace, version)
             if version.id:
                 return version
         return None
+
+    @property
+    def system_repository(self):
+        """The repository its system names, whatever version it asks for (version_rules.repository_key; None when
+        there's none): what an expansion's version parameters apply by"""
+        version = self.resolve_expression_system_version
+        if version:
+            return repository_key(version)
+        if not self.system:
+            return None
+        from core.sources.models import Source
+        return repository_of(Source, self.system, self.resolution_namespace, self.evaluation)
+
+    @property
+    def names_wildcard_version(self):
+        """Whether it names its code system's version by a wildcard (core.common.versions), which only FHIR's rules
+        read as naming versions"""
+        _, version = ExpansionEvaluation.split_version(self.system, self.version)
+        return bool(self.system) and not self.resource_version and is_wildcard(decode_string(version or ''))
+
+    def get_kept_wildcard_version(self, versions):
+        """Of `versions`, those an expansion built with lock keeps for its wildcard references, in its code system: one
+        named exactly as its wildcard is written, as the resolver finds a version by its name, else the newest release
+        its wildcard names (by the declared version algorithm, else the most recently created); None if none. A version
+        named so after the lock was built isn't one it keeps"""
+        _, spec = ExpansionEvaluation.split_version(self.system, self.version)
+        spec, repository = decode_string(spec or ''), self.system_repository
+        held = [version for version in versions if repository_key(version) == repository]
+        exact = next((version for version in held if version.version == spec), None)
+        if exact:
+            return exact
+        named = [version for version in held if version.released and matches(spec, version.version)]
+        algorithm = named[0].declared_version_algorithm if named else None
+        if algorithm:
+            chosen = newest([version.version for version in named], algorithm)
+            return next(version for version in named if version.version == chosen)
+        return max(named, key=lambda version: (version.created_at, version.id)) if named else None
+
+    @property
+    def evaluation(self):
+        """The ExpansionEvaluation it's evaluated under: the one an expansion set, else the default"""
+        if self._evaluation is None:
+            self._evaluation = ExpansionEvaluation()
+        return self._evaluation
+
+    @property
+    def viewer(self):
+        """Who what it finds must be viewable by: its creator, or the caller of a request-time evaluation"""
+        return self.evaluation.viewer(self)
+
+    def set_evaluation(self, evaluation):
+        """The evaluation an expansion evaluates it under (None: the default again). What it resolved before is
+        forgotten, so it resolves under this one"""
+        self._evaluation = evaluation
+        self.clear_resolution_cache()
+
+    def default_to(self, evaluation):
+        """Evaluated under `evaluation` if it has none yet: the one default a build or a request shares among the
+        references it evaluates without one of their own, so OCL's toggle is read once for all of them"""
+        if self._evaluation is None:
+            self._evaluation = evaluation
+        return self
+
+    @property
+    def is_plain_code_reference(self):
+        """A reference to one concept by its code in a system, with nothing else to apply (no concept version,
+        cascade, transform or value set): an expansion evaluates these together (CodeReferenceBatch)"""
+        return bool(
+            self.system and self.code and not self.resource_version and not self.cascade and not self.transform and
+            not self.valueset and not self.is_mapping)
 
     @property
     def is_resource_versioned(self):
@@ -1383,6 +1821,10 @@ class CollectionReference(models.Model):
     @staticmethod
     def is_expansion_locked_repo_version_on():
         return bool(Toggle.get(EXPANSION_LOCKED_REPO_VERSION_TOGGLE))
+
+    @staticmethod
+    def is_search_options_on():
+        return bool(Toggle.get(REFERENCE_SEARCH_OPTIONS_TOGGLE))
 
     @classmethod
     def atomic_when_locked(cls):
@@ -1418,13 +1860,17 @@ class CollectionReference(models.Model):
 
     @property
     def unapplied_filters(self):
-        """[{property, op}] of the filter entries OCL can't apply, for a reference whose filter applies"""
+        """[{property, op}] of the filter entries OCL can't apply, for a reference whose filter applies. Under FHIR's
+        rules, one it can't apply in any version it's evaluated in (filter_versions, else its own), each read alone,
+        as _apply_database_filters reads what a version declares"""
         if not self.should_apply_filter() or not self.is_valid_filter():
             return []
+        each_version = [[version] for version in self.filter_versions or [
+            self.resolve_system_version]] if self.filters_in_database else [None]
         return [
             {'property': filter_def.get('property'), 'op': filter_def.get('op')}
             for filter_def in self.filter  # pylint: disable=not-an-iterable
-            if self.get_filter_clause_property(filter_def) is False
+            if any(self.get_filter_clause_property(filter_def, versions) is False for versions in each_version)
         ]
 
     def to_unresolved_filter(self):
@@ -1449,32 +1895,45 @@ class CollectionReference(models.Model):
     def get_repo_versions_with_resource_version(self, repo_version):
         relation = MAPPING_REFERENCE_TYPE if self.is_mapping else CONCEPT_REFERENCE_TYPE
         _, code, resource_version = self.resource_version_key
+        code_lookup = 'mnemonic__iexact' if self.ignores_code_case(repo_version) else 'mnemonic'
         return repo_version.active_versions.filter(
-            **{f'{relation}__mnemonic': code, f'{relation}__version': resource_version}).distinct()
+            **{f'{relation}__{code_lookup}': code, f'{relation}__version': resource_version}).distinct()
 
     @staticmethod
-    def get_repo_versions_holding_resource_versions(references, repo_version):
-        """Per resource_version_key, the active versions of repo_version's repository holding it, newest first"""
+    def get_repo_versions_holding_resource_versions(  # pylint: disable=too-many-locals
+            references, repo_version, fhir_rules=None):
+        """Per resource_version_key, the active versions of repo_version's repository holding it, newest first.
+        `fhir_rules`: the rules the expansion evaluates under, if it says (else the first concept reference's)"""
         versions = list(repo_version.active_versions)
         version_ids = [version.id for version in versions]
         keys = {reference.resource_version_key for reference in references}
+        # concepts' codes as ignores_code_case says (the references are evaluated under one evaluation)
+        if fhir_rules is None:
+            concept_reference = next((reference for reference in references if not reference.is_mapping), None)
+            fold = bool(concept_reference) and concept_reference.ignores_code_case(repo_version)
+        else:
+            fold = fhir_rules and database_filters.codes_ignore_case(repo_version)
         holder_ids = {}
         for of_mappings, klass in ((False, Concept), (True, Mapping)):
-            pairs = {
-                (code, resource_version) for key_of_mappings, code, resource_version in keys
-                if key_of_mappings == of_mappings
-            }
+            ignore_case = fold and not of_mappings
+            pairs = {}  # (code as matched, resource version): the keys asking for it
+            for key_of_mappings, code, resource_version in keys:
+                if bool(key_of_mappings) == of_mappings:
+                    pairs.setdefault((code.lower() if ignore_case else code, resource_version), []).append(
+                        (key_of_mappings, code, resource_version))
             if not pairs:
                 continue
             resource = 'mapping' if of_mappings else 'concept'
-            rows = klass.sources.through.objects.filter(**{
-                'source_id__in': version_ids,
-                f'{resource}__mnemonic__in': {code for code, _ in pairs},
-                f'{resource}__version__in': {resource_version for _, resource_version in pairs},
-            }).values_list(f'{resource}__mnemonic', f'{resource}__version', 'source_id')
+            codes = {code for code, _ in pairs}
+            rows = klass.sources.through.objects.filter(
+                In(Lower(f'{resource}__mnemonic'), codes) if ignore_case else models.Q(**{
+                    f'{resource}__mnemonic__in': codes}),
+                source_id__in=version_ids,
+                **{f'{resource}__version__in': {resource_version for _, resource_version in pairs}},
+            ).values_list(f'{resource}__mnemonic', f'{resource}__version', 'source_id')
             for code, resource_version, source_id in rows:
-                if (code, resource_version) in pairs:
-                    holder_ids.setdefault((of_mappings, code, resource_version), set()).add(source_id)
+                for key in pairs.get((code.lower() if ignore_case else code, resource_version), []):
+                    holder_ids.setdefault(key, set()).add(source_id)
         return {key: [version for version in versions if version.id in ids] for key, ids in holder_ids.items()}
 
     def find_repo_version_with_resource_version(self, repo_version, locked_versions=None, holding_versions=None):
@@ -1509,13 +1968,26 @@ class CollectionReference(models.Model):
         return [version for _, version in self.resolved_valuesets if version.id]
 
     @cached_property
+    def valueset_parameter_misses(self):
+        """{value set: the default-valueset-version entry that gave it a version that doesn't exist}"""
+        return {}
+
+    @cached_property
     def viewable_valueset_version_ids(self):
         return {
-            version.id for version in self.resolve_valueset_versions if version.can_view_all_content(self.created_by)}
+            version.id for version in self.resolve_valueset_versions if self.evaluation.can_view(version, self)}
 
     @cached_property
     def valueset_expansions(self):
-        """{value set version id: its default expansion} for those the reference's creator can view"""
+        """{value set version id: its default expansion} for those the reference's creator can view. Under FHIR's
+        rules, what the expansion evaluating it reads for each that doesn't loop (core.collections.imports): for a
+        reference with a cascade, as if its evaluation weren't narrowed, since the cascade starts from all it selects"""
+        if self._imports is not None:
+            with self.evaluation.narrowed_to(None) if self.cascade else nullcontext():
+                return {
+                    version.id: self._imports.expansion_of(version) for version in self.resolve_valueset_versions
+                    if version.id in self.viewable_valueset_version_ids and not self._imports.leads_back(version)
+                }
         return {
             version.id: version.expansion for version in self.resolve_valueset_versions
             if version.expansion_uri and version.id in self.viewable_valueset_version_ids
@@ -1529,6 +2001,8 @@ class CollectionReference(models.Model):
         for valueset, version in self.resolved_valuesets:
             if not version.id or version.id not in self.viewable_valueset_version_ids:
                 unapplied.append((valueset, REFERENCE_VALUESET_NOT_FOUND))
+            elif self._imports is not None and self._imports.leads_back(version):
+                unapplied.append((valueset, REFERENCE_VALUESET_LOOP))
             elif not self.valueset_expansions.get(version.id):
                 unapplied.append((valueset, REFERENCE_VALUESET_NOT_EXPANDED))
         return unapplied
@@ -1544,10 +2018,20 @@ class CollectionReference(models.Model):
         return bool(version) or is_versioned_uri(url if url.endswith('/') else url + '/')
 
     def resolve_valueset_version(self, valueset):
-        """A value set named without a version resolves to its locked version, if any: the locks of the expansion
-        being built when set_valueset_locks gave them, else those of the collection's default expansion"""
-        version, _ = Collection.resolve_reference_expression(valueset, self.resolution_namespace)
-        if version.id and self.collection_id and not self.is_explicit_valueset(valueset):
+        """A value set named without a version resolves to the version the expansion being built gives its repository
+        (default-valueset-version, when set_valueset_locks gave them), else to its locked version, if any: the locks of
+        that expansion when set_valueset_locks gave them, else those of the collection's default expansion"""
+        url, named_version = ExpansionEvaluation.split_version(valueset)
+        version, _ = self.evaluation.resolve(Collection, url, self.resolution_namespace, named_version)
+        is_explicit = self.is_explicit_valueset(valueset)
+        if not is_explicit and self._value_set_versions:  # by its canonical URL even when that names no version
+            alone = repository_key(version) if version.id else None  # what the URL names here without a version
+            given = self._value_set_versions.find(alone, canonical_key(url, alone))
+            if given:  # the version given, or none when it doesn't exist: never the lock
+                if not given.version:
+                    self.valueset_parameter_misses[valueset] = given.entry
+                return given.version or Collection()
+        if version.id and self.collection_id and not is_explicit:
             locked_versions = self.collection.locked_collection_versions if self._valueset_locks is None else \
                 self._valueset_locks
             return next((
@@ -1555,19 +2039,29 @@ class CollectionReference(models.Model):
             ), version)
         return version
 
-    def set_valueset_locks(self, locked_versions):
-        """Value set versions locked by the expansion this reference is evaluated for"""
+    @property
+    def value_set_imports(self):
+        """How it reads the value sets it imports while an expansion evaluates it under FHIR's rules, else None"""
+        return self._imports
+
+    def set_valueset_locks(self, locked_versions, value_set_versions=None, imports=None):
+        """Value set versions locked by the expansion this reference is evaluated for (None: those of the
+        collection's default expansion), the versions it gives value sets (version_rules.Rules), and how it reads the
+        value sets it imports under FHIR's rules (core.collections.imports.ValueSetImports; None: their default
+        expansions)"""
         self._valueset_locks = locked_versions
+        self._value_set_versions = value_set_versions
+        self._imports = imports
         for attr in self.VALUESET_RESOLUTION_CACHE:
             self.__dict__.pop(attr, None)
 
     VALUESET_RESOLUTION_CACHE = (
         'resolved_valuesets', 'resolve_valueset_versions', 'resolve_valueset_versions_with_unresolved',
-        'viewable_valueset_version_ids', 'valueset_expansions', 'unapplied_valuesets')
+        'viewable_valueset_version_ids', 'valueset_expansions', 'unapplied_valuesets', 'valueset_parameter_misses')
 
     def clear_resolution_cache(self):
         for attr in ('resolution_namespace', 'resolve_system_version', 'resolve_expression_system_version',
-                     *self.VALUESET_RESOLUTION_CACHE):
+                     '_declared_filter_properties', *self.VALUESET_RESOLUTION_CACHE):
             self.__dict__.pop(attr, None)
 
     @cached_property
@@ -1580,12 +2074,14 @@ class CollectionReference(models.Model):
             # with the toggle off, classified as before
             to_add = explicit if self.is_explicit_valueset(
                 valueset, self.is_expansion_locked_repo_version_on()) else evaluated
-            if version.id:
+            if version.id and not self.evaluation.hides(version):  # one it hides is unapplied, as not found
                 to_add.append(version)
             if valueset in unapplied:
                 entry = {'url': valueset, 'namespace': self.resolution_namespace, 'type': 'reference.valueset'}
-                if unapplied[valueset] == REFERENCE_VALUESET_NOT_EXPANDED:
-                    entry['reason'] = REFERENCE_VALUESET_NOT_EXPANDED  # it exists: not answered as one not found
+                if unapplied[valueset] in (REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_VALUESET_LOOP):
+                    entry['reason'] = unapplied[valueset]  # it exists: not answered as one not found
+                if valueset in self.valueset_parameter_misses:  # as a reference.system entry names its parameter
+                    entry['parameter'] = self.valueset_parameter_misses[valueset]
                 unresolved.append(entry)
         return explicit, evaluated, unresolved
 
@@ -1611,6 +2107,34 @@ class CollectionReference(models.Model):
         if self.expression is None:
             self.expression = self.build_expression()
 
+    EXPRESSION_EQUAL_TOKEN = 'eq'  # an = clause written as property:eq=value (filter_to_querystring)
+    # {token: op} of the ops an expression writes as property:token=value
+    EXPRESSION_FILTER_TOKENS = {
+        **{op: op for op in {*database_filters.PROPERTY_OPS, *database_filters.CODE_OPS} - {OPERATOR_EQUAL}},
+        EXPRESSION_EQUAL_TOKEN: OPERATOR_EQUAL}
+
+    def expression_agrees_with_filter(self):
+        """Its expression's query string reads (under FHIR's rules) as its structured filter"""
+        from core.collections.parsers import CollectionReferenceExpressionStringParser
+
+        def clauses(filter_defs):  # an in of one value is an =; a list's values in any order
+            return sorted(
+                (filter_def.get('property'), self.OPERATOR_EQUAL if filter_def.get('op') == self.OPERATOR_IN and len(
+                    self.get_filter_values(filter_def)) == 1 else filter_def.get('op'),
+                 ','.join(sorted(self.get_filter_values(filter_def))) if filter_def.get('op') in (
+                     self.OPERATOR_IN, self.OPERATOR_NOT_IN) else filter_def.get('value'))
+                for filter_def in filter_defs or [])
+
+        _, separator, querystring = self.expression.partition('?')
+        read = CollectionReferenceExpressionStringParser.read_filter_with_ops(querystring) if separator else []
+        return clauses(read) == clauses(self.filter)
+
+    @classmethod
+    def reads_as_filter_op(cls, prop):
+        """A property name the parser would read as property:op (extras.label:regex), so written with its own op"""
+        name, _, token = (prop or '').rpartition(':')
+        return bool(name) and token in cls.EXPRESSION_FILTER_TOKENS
+
     # only what splits or changes a value as the parser reads it; spaces stay, so earlier expressions still match
     FILTER_VALUE_ESCAPES = (('%', '%25'), ('&', '%26'), ('=', '%3D'), ('#', '%23'), ('+', '%2B'), ('?', '%3F'))
 
@@ -1627,14 +2151,26 @@ class CollectionReference(models.Model):
         filters = compact(self.filter)
         if filters:
             queries = []
+            clauses = Counter(filter_def.get('property') for filter_def in filters)
             for filter_def in filters:  # pylint: disable=not-an-iterable
-                if filter_def.get('op') == self.OPERATOR_IN:  # repeated, as the parser reads an in back
+                operator = filter_def.get('op')
+                # under FHIR's rules a property name is escaped as a value is, so one with & or = reads back whole
+                prop = self.quote_filter_value(filter_def['property']) if self.evaluation.fhir_rules else \
+                    filter_def['property']
+                if self.evaluation.fhir_rules and (
+                        operator not in self.ALLOWED_FILTER_OPS or clauses[filter_def.get('property')] > 1 or
+                        self.reads_as_filter_op(filter_def.get('property'))):
+                    # as property:op, one clause each, so p=v and p not-in v are two expressions, and two clauses on
+                    # one property aren't one (the parser reads p=v&p=w as one in); = as eq
+                    token = self.EXPRESSION_EQUAL_TOKEN if operator == self.OPERATOR_EQUAL else operator
+                    queries.append(f'{prop}:{token}={self.quote_filter_value(filter_def.get("value"))}')
+                    continue
+                if operator == self.OPERATOR_IN:  # repeated, as the parser reads an in back
                     queries += [
-                        f'{filter_def["property"]}={self.quote_filter_value(value)}'
-                        for value in self.get_filter_values(filter_def)]
+                        f'{prop}={self.quote_filter_value(value)}' for value in self.get_filter_values(filter_def)]
                     continue
                 value = ','.join(filter_def['value']) if isinstance(filter_def['value'], list) else filter_def['value']
-                queries.append(f'{filter_def["property"]}={self.quote_filter_value(value)}')
+                queries.append(f'{prop}={self.quote_filter_value(value)}')
             return '&'.join(queries)
         return None
 
@@ -1911,7 +2447,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     HEALTH_FIELDS = ('health', 'health_is_current', 'health_revision', 'health_checked_at')
     # the locked repo versions deleted since it was built, recorded at delete time: the delete drops the lock itself
     deleted_locked_repo_versions = ArrayField(models.JSONField(), default=list, null=True, blank=True)
-    SEPARATELY_WRITTEN_FIELDS = (*HEALTH_FIELDS, 'deleted_locked_repo_versions')
+    # True when its concept members are recorded by the source version that selected each (ConceptMembership), as a
+    # build under FHIR's rules records them (core.collections.member_versions); null otherwise
+    versions_apart = models.BooleanField(null=True, blank=True)
+    SEPARATELY_WRITTEN_FIELDS = (*HEALTH_FIELDS, 'deleted_locked_repo_versions', 'versions_apart')
 
     @property
     def is_head(self):
@@ -1960,6 +2499,58 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def get_mappings_queryset(self):
         return self.mappings.filter()
+
+    @classmethod
+    def compare(cls, version1, version2, verbosity=0):
+        return cls.with_concept_versions(super().compare(version1, version2, verbosity), version1, version2)
+
+    @classmethod
+    def changelog(cls, version1, version2, verbosity=0):
+        return cls.with_concept_versions(super().changelog(version1, version2, verbosity), version1, version2)
+
+    @classmethod
+    def get_checksum_map(cls, version, resource):
+        """As VersionCompareMixin's, one entry a concept, by code. An expansion that keeps two versions of one source
+        apart (core.collections.member_versions) can hold two versions of a concept: the newest is compared, and its
+        versions are compared apart (with_concept_versions)"""
+        if resource != 'concepts' or not version.versions_apart:
+            return super().get_checksum_map(version, resource)
+        return ChecksumDiff.build_map(version.concepts.order_by('versioned_object_id', '-id').distinct(
+            'versioned_object_id').only('mnemonic', 'checksums', 'retired'))
+
+    def get_concept_versions(self):
+        """{(the URL of a concept, the id of a source version it's a member in, or None when that isn't known)}: its
+        memberships, or, built without FHIR's rules, the versions it recorded that contain each member"""
+        from core.collections.member_versions import legacy_memberships
+        members = dict(self.concepts.values_list('id', 'versioned_object__uri'))
+        pairs = set(ConceptMembership.objects.filter(
+            expansion_id=self.id, concept_id__in=list(members)).values_list('concept_id', 'source_version_id')) \
+            if self.versions_apart else legacy_memberships(self)
+        held = {concept_id for concept_id, _ in pairs}
+        return {(members[concept_id], version_id) for concept_id, version_id in pairs} | {
+            (uri, None) for concept_id, uri in members.items() if concept_id not in held}
+
+    @staticmethod
+    def with_concept_versions(result, version1, version2):
+        """
+        A comparison of two expansions, one of which keeps versions apart, also lists in concept_versions the
+        (concept, version) memberships each has that the other hasn't: each as its concept's URL and the version, which
+        is named only when it's a public release
+        """
+        if not (version1.versions_apart or version2.versions_apart):
+            return result
+        from core.sources.models import Source
+        before, after = version1.get_concept_versions(), version2.get_concept_versions()
+        labels = dict(Source.objects.filter(
+            Source.get_viewable_versions_criteria(None),
+            id__in={version_id for _, version_id in before | after if version_id}).values_list('id', 'version'))
+
+        def entries(pairs):
+            named = {(uri, labels.get(version_id)) for uri, version_id in pairs}
+            return [{'concept': uri, 'version': version}
+                    for uri, version in sorted(named, key=lambda entry: (entry[0], entry[1] or ''))]
+        result['concept_versions'] = {'removed': entries(before - after), 'added': entries(after - before)}
+        return result
 
     def get_member_counts(self):
         """Its summary: how many of its concepts and of its mappings are active (not retired), and retired."""
@@ -2114,6 +2705,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
         process(self.concepts, 'concept', concept_ids)
         process(self.mappings, 'mapping', mapping_ids)
+        if self.versions_apart and concept_ids and ExpansionEvaluation().fhir_rules:
+            # their memberships go with them, and the re-add records them again. Without the rules the re-add rebuilds
+            # it as OCL builds, and nothing touches its memberships
+            ConceptMembership.objects.filter(expansion_id=self.id, concept_id__in=set(concept_ids)).delete()
 
         if bool(concept_ids or mapping_ids):
             if is_test_mode:
@@ -2134,6 +2729,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if concept_ids:
                 concepts_filters = {'id__in': concept_ids}
                 self.concepts.clear()
+                if self.versions_apart:
+                    self.forget_memberships(lambda: ConceptMembership.objects.filter(expansion_id=self.id).delete())
             if mapping_ids:
                 mappings_filters = {'id__in': mapping_ids}
                 self.mappings.clear()
@@ -2143,6 +2740,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if concept_expressions:
                 concepts_filters = {'uri__in': concept_expressions}
                 self.concepts.set(self.concepts.exclude(**concepts_filters))
+                if self.versions_apart:
+                    self.forget_memberships(lambda: ConceptMembership.objects.filter(
+                        expansion_id=self.id, concept__uri__in=concept_expressions).delete())
             if mapping_expressions:
                 mappings_filters = {'uri__in': mapping_expressions}
                 self.mappings.set(self.mappings.exclude(**mappings_filters))
@@ -2156,19 +2756,32 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 CollectionReference.on_commit_when_locked(lambda: batch_index_resources.apply_async(
                     ('mapping', mappings_filters), queue='indexing', permanent=False))
 
+    def forget_memberships(self, delete):
+        """Members taken out of an expansion that keeps versions apart: their memberships deleted (`delete`) under
+        FHIR's rules; without them nothing touches its memberships, and it no longer keeps versions apart, so the next
+        build under the rules clears them"""
+        if ExpansionEvaluation().fhir_rules:
+            delete()
+        else:
+            self.versions_apart = None
+            Expansion.objects.filter(id=self.id).update(versions_apart=None)
+
     @staticmethod
     def get_system_version_namespace(owner_url):
         # without the URL registries a namespace would limit canonical URLs to the owner's repositories
         return owner_url if Toggle.get(URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE) else None
 
     @staticmethod
-    def resolve_system_version_entries(value, namespace=None):
-        """Each system-version entry with the repo version it resolves to (one without an id when unresolved)."""
+    def resolve_system_version_entries(value, namespace=None, evaluation=None):
+        """Each system-version entry with the repo version it resolves to (one without an id when unresolved), under
+        the evaluation, if given"""
         from core.sources.models import Source
-        return [
-            (entry, Source.resolve_reference_expression(entry, namespace)[0])
-            for entry in compact([entry.strip() for entry in (value or '').split(',')])
-        ]
+        evaluation = evaluation or ExpansionEvaluation()
+        entries = []
+        for entry in compact([entry.strip() for entry in (value or '').split(',')]):
+            url, version = ExpansionEvaluation.split_version(entry)
+            entries.append((entry, evaluation.resolve(Source, url, namespace, version)[0]))
+        return entries
 
     @classmethod
     def get_system_version_entry_repos(cls, value, namespace=None):
@@ -2201,7 +2814,16 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         }
 
     def add_references(  # pylint: disable=too-many-locals,too-many-statements,too-many-branches,too-many-arguments
-            self, references, index=True, is_adding_all=False, attempt_reevaluate=True, force_reevaluate=False):
+            self, references, index=True, is_adding_all=False, attempt_reevaluate=True, force_reevaluate=False,
+            evaluation=None, keep_locks=False):
+        """`evaluation`, an ExpansionEvaluation, is what its references and parameters resolve under while it
+        evaluates them. Without one, each resolves under its own default, as before. One open at request time
+        indexes nothing and writes nothing back to the references or to health. `keep_locks`: rebuilt from scratch,
+        it keeps the versions it evaluated, as an add would"""
+        is_request_time = bool(evaluation and evaluation.is_request_time)
+        if is_request_time:
+            evaluation.check_own(self)
+        index = index and not is_request_time
         include_refs, exclude_refs = self.to_ref_list_separated(references)
         explicit_valueset_versions = []
         explicit_system_versions = []
@@ -2223,6 +2845,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         index_concepts = index_mappings = []
         previous_concept_ids = previous_mapping_ids = set()
 
+        # built with lock, the versions its wildcard references picked (HEAD's, copied when it was created), kept
+        # through a rebuild as value set locks are, so under FHIR's rules a rebuild gives the same members
+        wildcard_picks = list(self.explicit_source_versions.filter(is_active=True)) if (
+            self.built_with == VERSION_EXPANSION_LOCK and any(
+                ref.names_wildcard_version for ref in [*include_refs, *exclude_refs])) else []
         kept_valueset_locks = None
         if force_reevaluate and is_adding_all:
             if self.built_with == VERSION_EXPANSION_LOCK:
@@ -2235,8 +2862,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             self.mappings.clear()
             self.explicit_collection_versions.clear()
             self.explicit_source_versions.clear()
-            self.evaluated_collection_versions.clear()
-            self.evaluated_source_versions.clear()
+            if not keep_locks:
+                self.evaluated_collection_versions.clear()
+                self.evaluated_source_versions.clear()
             self.unresolved_repo_versions = []
 
         # attempt_reevaluate is False for delete reference(s)
@@ -2246,9 +2874,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         # one built with lock or latest keeps evaluating as it was built, whatever the toggle is now
         use_any_lock = CollectionReference.is_expansion_locked_repo_version_on() or bool(self.built_with)
         lock_filters = {} if use_any_lock else {'released': True, 'retired': False}
-        should_write_back = use_any_lock and self.is_default
+        should_write_back = use_any_lock and self.is_default and not is_request_time
         valueset_locks = None
         valueset_locked_refs = []
+        evaluated_refs = []
+        member_refs = []  # those a build that keeps versions apart evaluated
         if use_any_lock:
             # this expansion's own value set locks, not the default expansion's
             valueset_locks = list(self.evaluated_collection_versions.filter(is_active=True).order_by('-id')) \
@@ -2266,18 +2896,73 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         ] if resolve_by_resource_version else []
         _holding_versions_cache = {}
 
+        # the namespace its own references and system-version resolve in, read once: a toggle read per reference
+        owner_namespace = self.get_system_version_namespace(self.collection_version.parent_url)
         include_system_versions = []
+        unresolved_system_versions = []
+        system_versions_held_apart = False
+        # one evaluation for the build's own questions, so OCL's toggle is read once at most
+        build_evaluation = evaluation or ExpansionEvaluation()
+        # under FHIR's rules, the source version that selected each concept member (core.collections.member_versions)
+        kept = MemberVersions(
+            self, build_evaluation, [*include_refs, *exclude_refs], from_scratch=force_reevaluate and is_adding_all)
+        if kept.on and not should_reevaluate:
+            # saved results don't say which version selected what (and one with value sets held them by concept
+            # version): evaluated again, with the expansion's parameters
+            should_reevaluate = True
+        kept.reevaluating = should_reevaluate
         system_versions = ExpansionParameters.get_system_version(self.parameters)
         if should_reevaluate and system_versions:
-            namespace = self.get_system_version_namespace(self.collection_version.parent_url)
+            namespace = owner_namespace
             evaluated_entry_keys.add((self.SYSTEM_VERSION_UNRESOLVED_TYPE,))
-            for _system, version in self.resolve_system_version_entries(system_versions, namespace):
+            for _system, version in self.resolve_system_version_entries(system_versions, namespace, build_evaluation):
+                # one an evaluation hides is answered as one not found
+                found = version if version.id and not (evaluation and evaluation.hides(version)) else None
                 # unresolved is None here too, as a reference resolving the same URL itself would get
-                _system_version_cache[f"{namespace or 'NONE'}-{_system}-NONE"] = version if version.id else None
-                if version.id:
-                    include_system_versions.append(version)
+                _system_version_cache[f"{namespace or 'NONE'}-{_system}-NONE"] = found
+                if found:
+                    include_system_versions.append(found)
+                    system_versions_held_apart = system_versions_held_apart or held_apart(
+                        _system, found, namespace, build_evaluation)
                 else:
-                    unresolved_repo_versions.append({'url': _system, 'type': self.SYSTEM_VERSION_UNRESOLVED_TYPE})
+                    unresolved_system_versions.append({'url': _system, 'type': self.SYSTEM_VERSION_UNRESOLVED_TYPE})
+        # the version parameters as FHIR's rules apply them: None without those rules, or without a parameter they
+        # apply differently. system-version differs only when an entry doesn't resolve, or when two resolve to
+        # different versions of one code system, or to versions the path below runs together, as it matches entries
+        # to references by URL without version, or when one naming a canonical URL resolves to another repository
+        # with it than a reference to the URL resolves to (held_apart)
+        versions_by = {}
+        for version in include_system_versions:
+            for key in (repository_key(version), drop_version(version.uri)):
+                versions_by.setdefault(key, set()).add(version.id)
+        # built with lock, its system-version is the lock: an entry that no longer resolves (its version deleted)
+        # leaves references to their default under the rules too, as without them
+        is_lock_built = self.built_with == VERSION_EXPANSION_LOCK
+        system_version_differs = (bool(unresolved_system_versions) and not is_lock_built) or \
+            system_versions_held_apart or any(len(ids) > 1 for ids in versions_by.values())
+        version_rules = VersionRules.of(
+            self, build_evaluation, system_version_differs, is_lock=is_lock_built) if should_reevaluate else None
+        value_set_versions = version_rules.value_set_versions if version_rules else None
+        if not version_rules or is_lock_built:  # under the rules, one counts where it decides a reference's version
+            unresolved_repo_versions += unresolved_system_versions
+        kept.version_rules = version_rules
+        # while kept is on: (version, concepts) for each version the last reference get_ref_results took selected in;
+        # and the versions it was evaluated in
+        selection = []
+        evaluated_in = []
+        # how its value set references read their imports under FHIR's rules, made when one asks: one that reuses
+        # saved results checks only for loops
+        imports = None
+
+        def get_imports(ref):
+            nonlocal imports
+            if not ref.valueset:
+                return None
+            if imports is None:
+                imports = ValueSetImports(
+                    build_evaluation, self.collection_version, self.parameters, evaluates=should_reevaluate) if \
+                    build_evaluation.fhir_rules else False
+            return imports or None
 
         def get_ref_system_version(ref):
             if ref.system:
@@ -2288,7 +2973,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 if _version and resolve_by_resource_version and ref.can_resolve_to_repo_version_with_resource_version:
                     if _version.id not in _holding_versions_cache:
                         _holding_versions_cache[_version.id] = \
-                            CollectionReference.get_repo_versions_holding_resource_versions(pinned_refs, _version)
+                            CollectionReference.get_repo_versions_holding_resource_versions(
+                                pinned_refs, _version, code_batch.fhir_rules)
                     return ref.find_repo_version_with_resource_version(
                         _version, [*evaluated_system_versions, *locked_system_versions],
                         _holding_versions_cache[_version.id]) or _version
@@ -2302,21 +2988,49 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             nonlocal evaluated_valueset_versions
             nonlocal unresolved_repo_versions
             evaluated_entry_keys.update(self.get_unresolved_entry_keys_of(ref, should_reevaluate))
-            if valueset_locks is not None:
-                ref.set_valueset_locks(valueset_locks)
+            if evaluation is not None:
+                evaluation.check_deadline()
+                ref.set_evaluation(evaluation)
+                evaluated_refs.append(ref)
+            if not ref.namespace and ref.collection_id == self.collection_version_id:
+                ref.__dict__.setdefault('resolution_namespace', owner_namespace)
+            ref_imports = get_imports(ref)
+            if valueset_locks is not None or value_set_versions or ref_imports:
+                ref.set_valueset_locks(valueset_locks, value_set_versions, ref_imports)
                 valueset_locked_refs.append(ref)
             _explicit_valueset_versions, _evaluated_valueset_versions, _unresolved_valueset_versions = (
                 ref.resolve_valueset_versions_with_unresolved)
             explicit_valueset_versions += _explicit_valueset_versions
             evaluated_valueset_versions += _evaluated_valueset_versions
             unresolved_repo_versions += _unresolved_valueset_versions
+            if ref_imports:  # what the expansion's version parameters caused in imports evaluated again
+                unresolved_repo_versions += ref_imports.entries_of(ref)
             ref_system_versions = []
             should_use_ref_system_version = True
-            for _system_version in include_system_versions:
-                if ref.can_compute_against_system_version(_system_version):
-                    ref_system_versions.append(_system_version)
-                    should_use_ref_system_version = False
+            # under FHIR's rules, the parameter that decides its version (core.collections.version_rules); naming no
+            # version that exists, it leaves the reference unresolved
+            rule = version_rules.rule_for(ref) if version_rules else None
+            if not version_rules:
+                for _system_version in include_system_versions:
+                    if ref.can_compute_against_system_version(_system_version):
+                        ref_system_versions.append(_system_version)
+                        should_use_ref_system_version = False
+            if rule:
+                should_use_ref_system_version = False
+                if rule.version:
+                    ref_system_versions.append(rule.version)
+                else:
+                    unresolved_repo_versions.append({
+                        'url': ref.system, 'namespace': ref.resolution_namespace, 'version': ref.version,
+                        'type': 'reference.system', 'parameter': rule.entry
+                    })
 
+            if should_use_ref_system_version and wildcard_picks and ref.names_wildcard_version and \
+                    build_evaluation.fhir_rules:
+                kept_pick = ref.get_kept_wildcard_version(wildcard_picks)
+                if kept_pick:
+                    ref_system_versions.append(kept_pick)
+                    should_use_ref_system_version = False
             if should_use_ref_system_version:
                 _system_version = get_ref_system_version(ref)
                 if ref.is_versionless_expression and _system_version:
@@ -2346,10 +3060,27 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     )
             if ref_system_versions:
                 ref_system_versions = list(set(ref_system_versions))
+            if evaluation and ref.system and ref_system_versions and all(map(evaluation.hides, ref_system_versions)):
+                # at request time, versions its caller can't view are answered as not found
+                ref_system_versions = []
+                unresolved_repo_versions.append({
+                    'url': ref.system, 'namespace': ref.resolution_namespace, 'version': ref.version,
+                    'type': 'reference.system'})
+            elif evaluation:
+                ref_system_versions = [version for version in ref_system_versions if not evaluation.hides(version)]
+            if version_rules:  # checked against the versions it uses, once those it may not view are left out
+                unresolved_repo_versions += version_rules.failed_checks(ref, ref_system_versions)
+            kept.meet(ref_system_versions)
+            selection.clear()
+            evaluated_in[:] = ref_system_versions
+            if kept.on:
+                ref._member_versions = kept  # pylint: disable=protected-access
+                member_refs.append(ref)
 
             _concepts = Concept.objects.none()
             _mappings = Mapping.objects.none()
 
+            ref.filter_versions = ref_system_versions
             unapplied_filters = ref.unapplied_filters
             if unapplied_filters:
                 unresolved_repo_versions.append(ref.to_unresolved_filter())
@@ -2357,21 +3088,37 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 ref.unresolved_reason = ref.unapplied_valuesets[0][1]
             elif unapplied_filters:
                 ref.unresolved_reason = REFERENCE_FILTER_NOT_APPLIED
-            if should_reevaluate:
+            if defers(ref):
+                code_batch.add(ref, ref_system_versions)  # evaluated with the run of them it's in
+                _concepts = None
+            elif should_reevaluate:
                 # with no system, a reference evaluates against the value sets it names
-                is_valueset_only = use_any_lock and not ref.system and bool(ref.valueset)
-                for _system_version in ([None] if is_valueset_only else ref_system_versions):
+                is_valueset_only = not ref.system and bool(ref.valueset) and (
+                    use_any_lock or build_evaluation.fhir_rules)
+                # keeping versions apart, one with no system is evaluated in each version its first value set has
+                # members in
+                member_versions = kept.import_versions(ref) if kept.on and is_valueset_only and \
+                    not ref.is_mapping else None
+                for _system_version in ([None] if is_valueset_only else ref_system_versions) \
+                        if member_versions is None else member_versions:
                     if ref.is_mapping:
                         _mappings = _mappings.union(ref.get_mappings(_system_version))
                     else:
-                        __concepts, __mappings = ref.get_concepts(_system_version)
+                        if member_versions is None:
+                            __concepts, __mappings = ref.get_concepts(_system_version)
+                        else:
+                            ref._member_version = _system_version  # pylint: disable=protected-access
+                            __concepts, __mappings = ref.get_concepts(None)
+                            ref._member_version = None  # pylint: disable=protected-access
+                        if kept.on:
+                            selection.append((_system_version, __concepts))
                         _concepts = Concept.objects.filter(
                             id__in=_concepts.union(__concepts).values_list('id', flat=True)
                         )
                         _mappings = _mappings.union(__mappings)
                     _mappings = Mapping.objects.filter(id__in=_mappings.values_list('id', flat=True))
                 if resolve_by_resource_version and ref.is_resource_versioned and not ref.unapplied_valuesets and \
-                        not (_mappings if ref.is_mapping else _concepts).exists():
+                        not ref.is_narrowed_away and not (_mappings if ref.is_mapping else _concepts).exists():
                     unresolved_repo_versions.append(ref.to_unresolved_resource_version())
                     ref.unresolved_reason = REFERENCE_VERSION_NOT_HELD
                     return ref.concepts.filter(), ref.mappings.filter()
@@ -2392,17 +3139,50 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                         not (_mappings if ref.is_mapping else _concepts).exists():
                     ref.unresolved_reason = REFERENCE_VERSION_NOT_HELD
 
-            if ref.is_versionless_expression:
+            # a version a parameter decided is the expansion's choice, not the reference's
+            if ref.is_versionless_expression or rule:
                 evaluated_system_versions += ref_system_versions
             else:
                 explicit_system_versions += ref_system_versions
             return _concepts, _mappings
 
+        def defers(ref):
+            return should_reevaluate and ref.is_plain_code_reference
+
+        # without an evaluation, its references and its code batch share the build's, as each would read OCL's toggle
+        for ref in [*include_refs, *exclude_refs]:
+            ref.default_to(build_evaluation)
+        # told every code it will be given, so each source version is searched once, whatever runs they come in
+        code_batch = CodeReferenceBatch(
+            (ref for ref in [*include_refs, *exclude_refs] if defers(ref)), evaluation=build_evaluation)
+
+        def apply_code_batch(include):
+            """The run of code references deferred so far, applied together: before any other reference, which may
+            read what's in the expansion by then, and once the last is evaluated"""
+            nonlocal index_concepts
+            resolved, unresolved, changed = self.__apply_code_references(
+                code_batch.take(), should_write_back, include, index, kept, code_batch)
+            resolved_ref_ids.extend(resolved)
+            unresolved_ref_ids.extend(unresolved)
+            if index and changed:
+                if include:
+                    index_concepts = [*index_concepts, *changed]
+                else:
+                    self.__index_excluded('concept', changed)
+
         try:
             for reference in include_refs:
                 reference.unresolved_reason = None
+                if not defers(reference):
+                    apply_code_batch(include=True)
                 concepts, mappings = get_ref_results(reference)
-                concepts_updated = self.__include_resources(self.concepts, concepts, True)
+                if concepts is None:
+                    continue  # in the code batch
+                if kept.on and not reference.is_mapping:
+                    concepts_updated = kept.include(selection, self.apply_parameters)
+                else:
+                    concepts_updated = self.__include_resources(self.concepts, concepts, True)
+                    kept.capture(evaluated_in, concepts_updated)
                 if index and concepts_updated is not False:
                     index_concepts = [*index_concepts, *concepts_updated.values_list('id', flat=True)]
                 mappings_updated = self.__include_resources(self.mappings, mappings, False)
@@ -2413,31 +3193,34 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     reference.unresolved_reason = REFERENCE_EXCLUDED_BY_PARAMETERS if found else REFERENCE_FOUND_NOTHING
                 if index and mappings_updated is not False:
                     index_mappings = [*index_mappings, *mappings_updated.values_list('id', flat=True)]
+            apply_code_batch(include=True)
 
             for reference in exclude_refs:
+                if not defers(reference):
+                    apply_code_batch(include=False)
                 concepts, mappings = get_ref_results(reference)
-                concepts_updated = self.__exclude_resources(reference, self.concepts, concepts, Concept)
+                if concepts is None:
+                    continue  # in the code batch
+                if kept.on and not reference.is_mapping:
+                    concepts_updated = kept.exclude(reference, selection)
+                else:
+                    concepts_updated = self.__exclude_resources(reference, self.concepts, concepts, Concept)
                 mappings_updated = self.__exclude_resources(reference, self.mappings, mappings, Mapping)
                 if index:
                     if concepts_updated is not False:
-                        filters = {
-                            'id__in': list(concepts_updated.values_list('id', flat=True))}
-                        if get(settings, 'TEST_MODE', False):
-                            batch_index_resources('concept', filters)
-                        else:
-                            batch_index_resources.apply_async(('concept', filters), queue='indexing', permanent=False)
+                        self.__index_excluded('concept', list(concepts_updated.values_list('id', flat=True)))
                     if mappings_updated is not False:
-                        filters = {
-                            'id__in': list(mappings_updated.values_list('id', flat=True))}
-                        if get(settings, 'TEST_MODE', False):
-                            batch_index_resources('mapping', filters)
-                        else:
-                            batch_index_resources.apply_async(('mapping', filters), queue='indexing', permanent=False)
+                        self.__index_excluded('mapping', list(mappings_updated.values_list('id', flat=True)))
+            apply_code_batch(include=False)
 
         finally:
             for reference in valueset_locked_refs:
                 # so the caller's references resolve as they did before
                 reference.set_valueset_locks(None)
+            for reference in evaluated_refs:
+                reference.set_evaluation(None)
+            for reference in member_refs:
+                reference._member_versions = None  # pylint: disable=protected-access
         CollectionReference.objects.filter(id__in=resolved_ref_ids).update(last_resolved_at=timezone.now())
         CollectionReference.objects.filter(id__in=unresolved_ref_ids).update(last_resolved_at=None)
         self.explicit_collection_versions.add(*compact(explicit_valueset_versions))
@@ -2453,9 +3236,20 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         if self.unresolved_repo_versions != stored_unresolved_repo_versions:
             # only this field: a whole-row save from a copy loaded during a build would restore is_processing
             self.save(update_fields=['unresolved_repo_versions', 'updated_at'])
-            # health counts these entries, and an add that accepted no reference doesn't mark it otherwise
-            Expansion.mark_health_not_current([self.id])
-        self.dedupe_resources()
+            if not is_request_time:
+                # health counts these entries, and an add that accepted no reference doesn't mark it otherwise
+                Expansion.mark_health_not_current([self.id])
+        if kept.on:
+            kept.dedupe()
+            self.__dedupe_mappings()
+        else:
+            self.dedupe_resources()
+        if kept.rebuild:
+            # the rules changed for it: an add would keep what the other rules made. Rebuilt, with its version locks,
+            # from the references it was given when they're all of them
+            self.seed_children(index=index, force_reevaluate=True, evaluation=evaluation, keep_locks=True,
+                               references=[*include_refs, *exclude_refs] if is_adding_all else None)
+            return
         if force_reevaluate and is_adding_all:
             # rebuilt without the deleted locks, so it no longer stands on them; cleared only once that's done
             self.deleted_locked_repo_versions = []
@@ -2493,6 +3287,56 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     def __dedupe_mappings(self):
         self.mappings.set(self.mappings.order_by('versioned_object_id', '-id').distinct('versioned_object_id'))
 
+    def __apply_code_references(  # pylint: disable=too-many-locals,too-many-arguments
+            self, results, should_write_back, include, index=False, kept=None, batch=None):
+        """Code references a CodeReferenceBatch (`batch`) evaluated, written back and included, or excluded, as each
+        would be on its own: (ids of those resolved, of those not, of the concepts to index: included, or excluded).
+        `kept`: the build's MemberVersions, which records each version's members, and takes exclusions when on"""
+        resolved, unresolved = [], []
+        for reference, versions, concept_ids in results:
+            if should_write_back and reference.id:
+                reference.concepts.set(concept_ids)
+                reference.mappings.set([])
+                (resolved if versions else unresolved).append(reference.id)
+        found = set().union(*(concept_ids for _, _, concept_ids in results))
+        if not include and kept and kept.on:  # each as an exclusion of what it names (core.collections.member_versions)
+            return resolved, unresolved, kept.exclude_found(results, batch)
+        if not include:  # every version of what they found goes
+            excluded = set(Concept.objects.filter(versioned_object_id__in=Concept.objects.filter(
+                id__in=found).values('versioned_object_id')).values_list('id', flat=True)) if found else set()
+            if excluded:
+                self.concepts.remove(*excluded)
+            return resolved, unresolved, excluded
+        # parameters that read what's in the expansion so far apply reference by reference, as they did
+        reads_members = ExpansionParameters(self.parameters).reads_members
+        to_index = set()
+        for run in [[result] for result in results] if reads_members else [results]:
+            found = set().union(*(concept_ids for _, _, concept_ids in run))
+            queryset = self.apply_parameters(Concept.objects.filter(id__in=found), True) if found else None
+            included = set(queryset.values_list('id', flat=True)) if found else set()
+            if included:
+                self.concepts.add(*included)
+            if kept and included:
+                kept.record_found(run, included, batch)
+            if index and reads_members and found:
+                # as one at a time, its query re-read once added: such a parameter can now exclude what it let in
+                to_index |= set(queryset.values_list('id', flat=True))
+            else:
+                to_index |= included
+            for reference, _, concept_ids in run:
+                if not reference.unresolved_reason and not concept_ids & included:
+                    reference.unresolved_reason = \
+                        REFERENCE_EXCLUDED_BY_PARAMETERS if concept_ids else REFERENCE_FOUND_NOTHING
+        return resolved, unresolved, to_index
+
+    @staticmethod
+    def __index_excluded(resource, ids):
+        filters = {'id__in': sorted(ids)}  # a list: the task's arguments are sent as JSON
+        if get(settings, 'TEST_MODE', False):
+            batch_index_resources(resource, filters)
+        else:
+            batch_index_resources.apply_async((resource, filters), queue='indexing', permanent=False)
+
     def __include_resources(self, rel, resources, is_concept_queryset):
         resources_updated = False
         if resources.exists():
@@ -2518,6 +3362,46 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             self.index_concepts(concepts)
         if mappings:
             self.index_mappings(mappings)
+
+    def pin_wildcard_parameters(self, parameters):
+        """
+        A new version's `parameters`, copied from this (HEAD's) expansion, with each wildcard entry of system-version,
+        force-system-version and default-valueset-version swapped for the version this expansion used for its
+        repository, so an expansion built with lock gives the same members on a rebuild. check-system-version
+        stays as written: it checks, and the system-version entry the lock writes decides before it. Only under FHIR's
+        rules, where a wildcard names versions, which is asked only when an entry has one.
+        """
+        from core.sources.models import Source
+        namespace = self.get_system_version_namespace(self.collection_version.parent_url)
+        pinned = dict(parameters)
+        evaluation = None
+        for key, value in parameters.items():
+            name = key.replace(' ', '') if isinstance(key, str) else key
+            entries = entries_of(value)
+            if name not in (ExpansionParameters.INCLUDE_SYSTEM, FORCE_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION) or \
+                    not any(is_wildcard(decode_string(split_canonical(entry)[1] or '')) for entry in entries):
+                continue
+            evaluation = evaluation or ExpansionEvaluation()
+            if not evaluation.fhir_rules:
+                return parameters
+            klass, used = (Collection, self.evaluated_collection_versions) if name == DEFAULT_VALUESET_VERSION else (
+                Source, self.evaluated_source_versions)
+            used = list(used.filter(is_active=True).order_by('-id'))
+            pinned[key] = ','.join(self.pin_entry(entry, klass, used, namespace, evaluation) for entry in entries)
+        return pinned
+
+    @staticmethod
+    def pin_entry(entry, klass, used, namespace, evaluation):  # pylint: disable=too-many-arguments
+        """A parameter entry naming a wildcard as the version of `used` (the versions an expansion used) in its
+        repository that the wildcard names; as it is when it names none"""
+        url, spec = split_canonical(entry)
+        spec = decode_string(spec or '')
+        if not is_wildcard(spec):
+            return entry
+        repository = repository_of(klass, url, namespace, evaluation)
+        version = next((version for version in used if repository_key(version) == repository and matches(
+            spec, version.version)), None)
+        return f"{url}|{encode_string(version.version, safe='')}" if version else entry  # read back decoded
 
     def get_locked_system_version_parameter(self):
         """This expansion's system-version, plus each source it locked that the parameter doesn't name yet.
@@ -2581,9 +3465,42 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if len(batch) < cls.REPLACE_HEAD_ROWS_BATCH_SIZE:
                 break
 
-    def seed_children(self, index=True, force_reevaluate=False):
+    @classmethod
+    def replace_head_memberships(cls, expansion):
+        """Its memberships of HEAD concepts point at each one's latest concept version, as replace_head_rows points its
+        members, in the same source version; one that version already holds goes"""
+        memberships = ConceptMembership.objects.filter(expansion_id=expansion.id)
+        last_id = 0
+        while True:
+            batch = list(memberships.filter(concept_id=F('concept__versioned_object_id'), id__gt=last_id).order_by(
+                'id').values_list('id', 'concept_id', 'source_version_id')[:cls.REPLACE_HEAD_ROWS_BATCH_SIZE])
+            if not batch:
+                break
+            last_id = batch[-1][0]
+            latest = cls.get_latest_version_ids(Concept, {head_id for _, head_id, _ in batch})
+            held = set(memberships.filter(concept_id__in=set(latest.values())).values_list(
+                'concept_id', 'source_version_id'))
+            duplicate_ids, updates = [], []
+            for row_id, head_id, version_id in batch:
+                if head_id not in latest:
+                    continue
+                if (latest[head_id], version_id) in held:
+                    duplicate_ids.append(row_id)
+                else:
+                    updates.append(ConceptMembership(id=row_id, concept_id=latest[head_id]))
+                    held.add((latest[head_id], version_id))
+            memberships.filter(id__in=duplicate_ids).delete()
+            ConceptMembership.objects.bulk_update(updates, ['concept'], batch_size=1000)
+            if len(batch) < cls.REPLACE_HEAD_ROWS_BATCH_SIZE:
+                break
+
+    def seed_children(  # pylint: disable=too-many-arguments
+            self, index=True, force_reevaluate=False, evaluation=None, keep_locks=False, references=None):
+        """Builds it from its collection version's references (or those given)"""
         version = self.collection_version
-        if force_reevaluate:
+        is_request_time = bool(evaluation and evaluation.is_request_time)
+        index = index and not is_request_time
+        if force_reevaluate and not is_request_time:
             # whatever the toggle, so a row stored current before isn't left so; the build computes it once it ends
             Expansion.mark_health_not_current([self.id])
         # one built with lock or latest is rebuilt as it was built, whatever the toggle or default expansion is now:
@@ -2591,20 +3508,22 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         swap_head = force_reevaluate and not version.is_head and bool(self.built_with)
         previous_concept_ids = set(self.concepts.values_list('id', flat=True)) if swap_head and index else set()
         previous_mapping_ids = set(self.mappings.values_list('id', flat=True)) if swap_head and index else set()
-        references = version.references
+        references = version.references if references is None else references
         if swap_head:
-            references = list(references.all())
+            references = list(references.all() if isinstance(references, models.Manager) else references)
             for reference in references:
                 reference._async = True  # pylint: disable=protected-access
         self.add_references(
             references=references,
             index=index and not swap_head,
             is_adding_all=True,
-            force_reevaluate=force_reevaluate
+            force_reevaluate=force_reevaluate,
+            evaluation=evaluation,
+            keep_locks=keep_locks
         )
         if swap_head:
             # the version's references follow its default expansion
-            version.replace_head_resources(self, references=self.is_default)
+            version.replace_head_resources(self, references=self.is_default and not is_request_time)
             if index:
                 concept_ids = set(self.concepts.values_list('id', flat=True))
                 mapping_ids = set(self.mappings.values_list('id', flat=True))
@@ -2615,6 +3534,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     @classmethod
     def get_unresolved_entry_key(cls, entry):
         entry_type = entry.get('type')
+        if entry.get('via'):  # met evaluating an import again: decided by the references naming that value set
+            return entry_type, 'via', entry['via'], (entry.get('via_path') or [[None, None]])[0][1]
         if entry_type == cls.SYSTEM_VERSION_UNRESOLVED_TYPE:
             return (entry_type,)
         if entry_type == 'reference.system':
@@ -2627,11 +3548,16 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     def get_unresolved_entry_keys_of(reference, is_reevaluating):
         """The unresolved entry keys a reference's evaluation decides, whether it resolves them or not"""
         keys = {('reference.valueset', valueset) for valueset in reference.valueset or []}
+        if is_reevaluating:
+            keys.update(
+                (entry_type, 'via', valueset, reference.resolution_namespace) for valueset in reference.valueset or []
+                for entry_type in PROPAGATED_TYPES)
         keys.add((UNRESOLVED_FILTER_TYPE, reference.expression, reference.include))
         if reference.system:
             keys.add(('reference.system', reference.system, reference.version or None))
         if is_reevaluating:
             keys.add((UNRESOLVED_RESOURCE_VERSION_TYPE, reference.expression))
+            keys.add((VERSION_CHECK_FAILED_TYPE, reference.expression))
         return keys
 
     @classmethod
@@ -2677,6 +3603,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 named_systems.add((system, version or None))
 
         def is_named(entry):
+            if entry.get('via'):  # met evaluating that value set again
+                return entry['via'] in named
             # a system entry records the version it named, so two references to one system at two versions differ
             if entry.get('type') == 'reference.system':
                 return (entry.get('url'), entry.get('version') or None) in named_systems
@@ -2745,6 +3673,35 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             seed_children_to_expansion.apply_async(
                 (expansion.id, index), queue=task.queue, task_id=task.id, persist_args=True)
 
+        return expansion
+
+    @classmethod
+    def build_at_request_time(cls, collection_version, evaluation, parameters=None, locks_of=None):
+        """A new expansion of the collection version, built now under the evaluation, which must be open at request
+        time (ExpansionEvaluation.at_request_time): unindexed, with no write-back, health marks or tasks, in what the
+        evaluation's caller can view, and gone once the evaluation closes. Refused for a version the evaluation may
+        not build (ExpansionEvaluation.can_build), which its caller should have answered as not found. `locks_of`: an
+        expansion whose locks it starts from, as its own (what it chose for references naming no version, and how it
+        was built)"""
+        if not evaluation.is_request_time:
+            raise ValueError('An expansion is built at request time only under an evaluation open at request time')
+        if not evaluation.can_build(collection_version):
+            raise PermissionDenied()
+        expansion = cls(
+            collection_version=collection_version, parameters=parameters or {}, mnemonic=generate_temp_version(),
+            created_by=collection_version.updated_by, updated_by=collection_version.updated_by,
+            built_with=locks_of.built_with if locks_of else None)
+        expansion.clean()
+        expansion.save()
+        if locks_of:
+            expansion.evaluated_source_versions.set(locks_of.evaluated_source_versions.all())
+            expansion.evaluated_collection_versions.set(locks_of.evaluated_collection_versions.all())
+        # so an import of the version reads it as it is when its importer is evaluated under the same parameters,
+        # narrowed to the same codes (ExpansionEvaluation.narrowed_to)
+        evaluation.built[expansion.id] = (json.dumps(version_parameters(expansion.parameters), sort_keys=True),
+                                          narrowing_of(evaluation))
+        evaluation.own_expansion_ids.add(expansion.id)
+        expansion.seed_children(index=False, evaluation=evaluation)
         return expansion
 
     def get_mappings_for_concept(self, concept, include_indirect=False):
@@ -2831,17 +3788,23 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def get_unresolved_repo_versions_for(self, user):
         """The unresolved entries as `user` may read them: why a value set couldn't be applied only when they can
-        view it, else it answers as one not found"""
+        view it, else it answers as one not found. Ids OCL records for its own checks (UNRESOLVED_ENTRY_IDS) are left
+        out"""
         entries = []
         recorded = None
         for entry in self.unresolved_repo_versions or []:
-            if entry.get('reason') and entry.get('type') == 'reference.valueset':
+            if entry.get('via'):  # met evaluating value sets again: what it is only to a reader who can view them all
+                ids = set(entry.get('via_versions') or [])
+                route = list(Collection.objects.filter(id__in=ids))
+                if not ids or len(route) != len(ids) or not all(_version.has_view_access(user) for _version in route):
+                    entry = {'type': entry.get('type'), 'via': entry['via']}
+            elif entry.get('reason') and entry.get('type') == 'reference.valueset':
                 if recorded is None:
                     recorded = self.get_recorded_collection_versions()
                 versions = self.get_valueset_entry_versions(entry.get('url'), entry.get('namespace'), recorded)
                 if not versions or not all(_version.has_view_access(user) for _version in versions):
                     entry = {key: value for key, value in entry.items() if key != 'reason'}
-            entries.append(entry)
+            entries.append({key: value for key, value in entry.items() if key not in UNRESOLVED_ENTRY_IDS})
         return entries
 
     def get_recorded_collection_versions(self):
@@ -2865,14 +3828,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """Each recorded repo version a rebuild would move, with what its repository resolves to now. With a reader's
         ValueSetViewAccess, a value set's only when they can view both versions"""
         diff = {}
-        kept_ids = self.get_repo_version_ids_a_rebuild_keeps()
+        evaluation = ExpansionEvaluation()  # what a rebuild given no evaluation follows
+        kept_ids = self.get_repo_version_ids_a_rebuild_keeps(evaluation)
 
         def update_diffs(rel):
             for version in get(self, rel).filter():
                 if version.url in diff or version.id in kept_ids[rel]:
                     continue
                 repo_url = drop_version(version.url)
-                resolved, _ = ConceptContainerModel.resolve_reference_expression(repo_url)
+                resolved, _ = evaluation.resolve(ConceptContainerModel, repo_url)
                 # a repository that no longer resolves is answered as an unsaved one, with no URL
                 if resolved and resolved.id and resolved.url != version.url:
                     if access and 'collection' in rel and not (access.can_view(version) and access.can_view(resolved)):
@@ -2884,14 +3848,19 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
         return diff
 
-    def get_repo_version_ids_a_rebuild_keeps(self):  # pylint: disable=too-many-locals,too-many-branches
+    def get_repo_version_ids_a_rebuild_keeps(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+            self, evaluation=None):
         """By relation, the recorded versions a rebuild records again: those references or system-version name, the
-        release a concept or mapping version picks, and a lock-built expansion's value set locks"""
+        release a concept or mapping version picks, and a lock-built expansion's value set locks. Resolved as a rebuild
+        under `evaluation` resolves them (by default, one given none): under FHIR's rules, wildcards and a declared
+        version algorithm, with the versions the version parameters decide, and the versions a lock-built
+        expansion's wildcard references keep"""
         from core.sources.models import Source
+        evaluation = evaluation or ExpansionEvaluation()
         default_namespace = self.get_system_version_namespace(self.collection_version.parent_url)
         system_versions = [
             version for _, version in self.resolve_system_version_entries(
-                get(self.parameters, ExpansionParameters.INCLUDE_SYSTEM), default_namespace) if version.id
+                get(self.parameters, ExpansionParameters.INCLUDE_SYSTEM), default_namespace, evaluation) if version.id
         ]
         kept = {
             'explicit_source_versions': set(),
@@ -2901,12 +3870,20 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 self.evaluated_collection_versions.filter(is_active=True).values_list('id', flat=True)
             ) if self.built_with == VERSION_EXPANSION_LOCK else set(),
         }
+        # under the rules, the version parameters decide each reference's version (rule_for), and give value sets
+        # named without one theirs
+        version_rules = VersionRules.of(self, evaluation, system_version_differs=True)
+        if version_rules:
+            kept['evaluated_source_versions'] = set()
+            kept['evaluated_collection_versions'].update(
+                rule.version.id for rule in version_rules.value_set_versions.values() if rule.version)
+        wildcard_picks = None  # a lock-built expansion's, read when a wildcard reference needs them
         resolved = {}
 
         def resolve(klass, url, namespace, version=None):
             key = (klass, url, namespace, version)
             if key not in resolved:
-                repo_version = klass.resolve_reference_expression(url, namespace, version)[0]
+                repo_version = evaluation.resolve(klass, url, namespace, version)[0]
                 resolved[key] = repo_version if repo_version.id else None
             return resolved[key]
 
@@ -2940,7 +3917,19 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 if latest:
                     resource_versioned.setdefault(latest.id, (latest, []))[1].append(reference)
                 continue
+            if version_rules or (reference.names_wildcard_version and evaluation.fhir_rules):
+                reference.set_evaluation(evaluation)  # read as a rebuild reads it, in its namespace
+                reference.__dict__['resolution_namespace'] = namespace
+            rule = version_rules.rule_for(reference) if version_rules else None
+            if rule:  # a parameter decides its version, recorded as evaluated
+                if rule.version:
+                    kept['evaluated_source_versions'].add(rule.version.id)
+                continue
             version = resolve(Source, reference.system, namespace, reference.version or None)
+            if self.built_with == VERSION_EXPANSION_LOCK and reference.names_wildcard_version and evaluation.fhir_rules:
+                if wildcard_picks is None:
+                    wildcard_picks = list(self.explicit_source_versions.filter(is_active=True))
+                version = reference.get_kept_wildcard_version(wildcard_picks) or version
             if not version:
                 continue
             if not reference.is_versionless_expression:
@@ -2970,8 +3959,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         return {'expansion': self.uri, 'seconds': seconds, **self.diff_rebuild_snapshots(before, after)}
 
     def get_rebuild_snapshot(self):
-        return {
-            'concepts': dict(self.concepts.values_list('versioned_object_id', 'uri')),
+        """Its members, one per concept (the newest version of it), the versions it recorded and what it couldn't
+        resolve; and, when it keeps two versions of one source apart, each concept's (source version, concept version)
+        memberships"""
+        snapshot = {
+            'concepts': dict(self.concepts.order_by('id').values_list('versioned_object_id', 'uri')),
             'mappings': dict(self.mappings.values_list('versioned_object_id', 'uri')),
             **{
                 relation: sorted(get(self, relation).values_list('uri', flat=True))
@@ -2979,11 +3971,20 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             },
             'unresolved_repo_versions': list(self.unresolved_repo_versions or []),
         }
+        if self.versions_apart:
+            versions = {}
+            for versioned_object_id, version_uri, uri in ConceptMembership.objects.filter(
+                    expansion_id=self.id).values_list('concept__versioned_object_id', 'source_version__uri',
+                                                      'concept__uri'):
+                versions.setdefault(versioned_object_id, []).append([version_uri, uri])
+            snapshot['concept_versions'] = {key: sorted(entries) for key, entries in versions.items()}
+        return snapshot
 
     def diff_rebuild_snapshots(self, before, after):
         diff = {'references': {}, 'unattributed': []}
-        for resource_type in ('concepts', 'mappings'):
-            changes = self.diff_members(before[resource_type], after[resource_type])
+        apart = 'concept_versions' in before or 'concept_versions' in after
+        for resource_type in ('concepts', 'mappings', *(['concept_versions'] if apart else [])):
+            changes = self.diff_members(before.get(resource_type, {}), after.get(resource_type, {}))
             references = self.get_references_by_versioned_object(resource_type, list(changes))
             for versioned_object_id, change in changes.items():
                 change = {'type': resource_type, **change}
@@ -3013,7 +4014,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def get_references_by_versioned_object(self, resource_type, versioned_object_ids):
         """Expressions of this collection version's references whose resolved resources hold each versioned object"""
-        resource = 'concept' if resource_type == 'concepts' else 'mapping'
+        resource = 'mapping' if resource_type == 'mappings' else 'concept'
         through = ReferencedConcept if resource == 'concept' else ReferencedMapping
         rows = through.objects.filter(
             reference__collection_id=self.collection_version_id,
@@ -3136,6 +4137,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             through = getattr(cls, f'evaluated_{kind}_versions').through
             expansion_ids = list(through.objects.filter(**{f'{kind}_id': version.id}).values_list(
                 'expansion_id', flat=True).distinct())
+            if kind == 'source':
+                expansion_ids += cls.get_kept_wildcard_pick_holders(version, expansion_ids)
             if expansion_ids:
                 plan.append((expansion_ids, {
                     'url': version.uri, 'repo_url': drop_version(version.uri), 'version': version.version,
@@ -3143,6 +4146,16 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     # health names it only where it was visible, as the version is gone by the time anyone asks
                     'public': version.is_publicly_viewable}))
         return plan
+
+    @classmethod
+    def get_kept_wildcard_pick_holders(cls, version, known_ids):
+        """Under FHIR's rules, the expansions built with lock that keep a source version as their wildcard references'
+        pick (add_references) besides those `known_ids` already name: a lock too. The toggle is read only
+        when there are some. An exact reference to it is counted as well"""
+        holders = list(cls.explicit_source_versions.through.objects.filter(
+            source_id=version.id, expansion__built_with=VERSION_EXPANSION_LOCK).exclude(
+            expansion_id__in=known_ids).values_list('expansion_id', flat=True).distinct())
+        return holders if holders and ExpansionEvaluation().fhir_rules else []
 
     @classmethod
     def record_deleted_locks(cls, plan):
@@ -3266,6 +4279,8 @@ class ExpansionParameters:
     DATE = 'date'
     # the keys an expansion stores by default; any other key is rejected on create
     SUPPORTED = tuple(default_expansion_parameters())
+    # keys only FHIR's rules apply (core.collections.version_rules), so accepted only under them
+    FHIR_RULES_ONLY = (DEFAULT_VALUESET_VERSION, VERSIONS_MATCH)
 
     def __init__(self, parameters, is_concept_queryset=True):
         self.parameters = parameters or {}
@@ -3273,6 +4288,13 @@ class ExpansionParameters:
         self.before_filters = {}
         self.is_concept_queryset = is_concept_queryset
         self.to_parameter_classes()
+
+    @property
+    def reads_members(self):
+        """Whether applying them reads expansions' members: exclude-system and date match by membership in the value
+        sets they name, which can include the expansion being built"""
+        parameters = self.normalize_keys(self.parameters)
+        return bool(get(parameters, self.EXCLUDE_SYSTEM) or get(parameters, self.DATE))
 
     @staticmethod
     def normalize_keys(parameters):
@@ -3289,9 +4311,14 @@ class ExpansionParameters:
 
     @classmethod
     def get_unsupported_keys(cls, parameters):
+        """The keys no expansion stores; one only FHIR's rules apply unless the default evaluation follows them, which
+        is asked only when such a key is given"""
         if not isinstance(parameters, dict):
             return []
-        return [key for key in parameters if key not in cls.SUPPORTED]
+        unsupported = [key for key in parameters if key not in cls.SUPPORTED]
+        if set(unsupported) & set(cls.FHIR_RULES_ONLY) and ExpansionEvaluation().fhir_rules:
+            unsupported = [key for key in unsupported if key not in cls.FHIR_RULES_ONLY]
+        return unsupported
 
     @classmethod
     def get_system_version(cls, parameters):

@@ -4,7 +4,7 @@ from .celery import app as celery_app
 
 __all__ = ('celery_app',)
 
-API_VERSION = '2.3.278'
+API_VERSION = '2.3.279'
 API_BUILD = 'dev'
 # When this build was made: set_build_version.sh stamps it as the image is built (None in a checkout)
 API_BUILD_DATE = None
