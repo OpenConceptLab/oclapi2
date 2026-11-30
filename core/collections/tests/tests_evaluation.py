@@ -2,19 +2,22 @@ import json
 import time
 from contextlib import nullcontext
 
+from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
+from django.core.exceptions import PermissionDenied
 from django.db import connection, transaction, IntegrityError
+from django.db.models import F
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from elastic_transport import Transport, ConnectionTimeout
 from elasticsearch_dsl.connections import connections as connections_es
-from mock import patch, PropertyMock
+from mock import patch, PropertyMock, Mock
 from psycopg2 import sql as psycopg2_sql
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, REFERENCE_FOUND_NOTHING, \
     REFERENCE_EXCLUDED_BY_PARAMETERS
 from core.collections.evaluation import ExpansionEvaluation, EvaluationTooCostly, EvaluationUnavailable, \
-    LINK_SEQUENCE_TABLES, link_sequence_usage
+    LINK_SEQUENCE_TABLES, link_sequence_usage, STATEMENT_TIMEOUT_MARGIN
 from core.collections.models import CollectionReference, Expansion, Collection, ExpansionTextFilterParameter
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
 from core.common.constants import ACCESS_TYPE_NONE
@@ -236,23 +239,25 @@ class RequestTimeEvaluationTest(OCLTestCase):
         with self.assertRaises(ValueError):
             Expansion.build_at_request_time(self.collection, ExpansionEvaluation())
 
-    def test_rebuilding_a_default_expansion_writes_nothing_back_and_marks_no_health(self):
-        reference = self.collection.references.get(code='c2', include=True)
-        resolved_at = CollectionReference.objects.get(id=reference.id).last_resolved_at
-        reference.concepts.clear()
-        revision = Expansion.objects.get(id=self.expansion.id).health_revision
-
-        with ExpansionEvaluation().at_request_time(seconds=30) as evaluation, \
-                patch.object(Expansion, 'index_resources') as index_resources, \
-                patch.object(Expansion, 'full_index_resources') as full_index_resources:
+    def test_a_stored_expansion_is_not_evaluated_at_request_time(self):
+        """Its rows would be locked, and its members cleared, until the rollback: refused before anything is written"""
+        with ExpansionEvaluation().at_request_time(seconds=30) as evaluation:
             expansion = Expansion.objects.get(id=self.expansion.id)
-            expansion.seed_children(index=True, force_reevaluate=True, evaluation=evaluation)
+            with CaptureQueriesContext(connection) as queries:
+                with self.assertRaisesMessage(ValueError, 'build_at_request_time'):
+                    expansion.seed_children(index=True, force_reevaluate=True, evaluation=evaluation)
+                with self.assertRaisesMessage(ValueError, 'build_at_request_time'):
+                    expansion.add_references(
+                        list(self.collection.references.all()), is_adding_all=True, force_reevaluate=True,
+                        evaluation=evaluation)
             self.assertEqual(set(expansion.concepts.values_list('id', flat=True)), self.members)
-            self.assertEqual(reference.concepts.count(), 0)
-            self.assertEqual(CollectionReference.objects.get(id=reference.id).last_resolved_at, resolved_at)
-            self.assertEqual(Expansion.objects.get(id=self.expansion.id).health_revision, revision)
-        index_resources.assert_not_called()
-        full_index_resources.assert_not_called()
+        self.assertEqual(
+            [query['sql'] for query in queries.captured_queries
+             if query['sql'].startswith(('INSERT', 'UPDATE', 'DELETE')) or 'FOR UPDATE' in query['sql']], [])
+        with ExpansionEvaluation().at_request_time(seconds=30) as evaluation:  # its own, built under it
+            self.assertEqual(
+                set(Expansion.build_at_request_time(self.collection, evaluation).concepts.values_list(
+                    'id', flat=True)), self.members)
 
     def test_side_effects_are_refused_only_while_it_is_open(self):
         with override_settings(CACHES=REFUSING_LOCMEM):
@@ -357,20 +362,40 @@ class RequestTimeEvaluationTest(OCLTestCase):
                 connections_es.get_connection().search(index='concepts', body={})
 
     def test_each_statement_gets_the_time_left(self):
-        def statement_timeout():
-            with connection.cursor() as cursor:
-                cursor.execute("SELECT current_setting('statement_timeout')")
-                return cursor.fetchone()[0]
-
         outside = statement_timeout()
         with ExpansionEvaluation().at_request_time(seconds=30):
             first = statement_timeout()
-            time.sleep(0.05)
+            time.sleep(STATEMENT_TIMEOUT_MARGIN + 0.05)
             second = statement_timeout()
         self.assertTrue(first.endswith('ms') or first.endswith('s'), first)
         self.assertLessEqual(to_ms(first), 30000)
         self.assertLess(to_ms(second), to_ms(first))
         self.assertEqual(statement_timeout(), outside)
+
+    def test_the_timeout_is_set_again_only_once_the_time_left_drops_by_the_margin(self):
+        counted = Mock(wraps=ExpansionEvaluation.set_statement_timeout)
+        with patch.object(ExpansionEvaluation, 'set_statement_timeout', staticmethod(counted)), \
+                ExpansionEvaluation().at_request_time(seconds=30) as evaluation:
+            self.assertEqual(counted.call_count, 1)  # by the sequence check's statement
+            for _ in range(5):
+                Expansion.objects.count()
+            self.assertEqual(counted.call_count, 1)
+            evaluation.deadline -= STATEMENT_TIMEOUT_MARGIN * 2  # as if that much time had passed
+            Expansion.objects.count()
+            self.assertEqual(counted.call_count, 2)
+            with ExpansionEvaluation().at_request_time(seconds=1):  # a shorter one within it sets its own
+                Expansion.objects.count()
+                self.assertLessEqual(to_ms(statement_timeout()), 1000)
+            self.assertGreater(to_ms(statement_timeout()), 1000)  # the outer one's again
+
+    def test_a_savepoint_rollback_has_the_timeout_set_again(self):
+        """Rolling back a savepoint undoes a SET LOCAL made in it: the next statement doesn't rely on it"""
+        with ExpansionEvaluation().at_request_time(seconds=30) as evaluation:
+            with transaction.atomic():
+                evaluation.deadline -= 10  # set again in the savepoint: about 20 s
+                Expansion.objects.count()
+                transaction.set_rollback(True)  # back to about 30 s
+            self.assertLessEqual(to_ms(statement_timeout()), 20000)
 
     def test_a_statement_past_the_deadline_is_cancelled_as_too_costly(self):
         with self.assertRaises(EvaluationTooCostly), ExpansionEvaluation().at_request_time(seconds=0.3):
@@ -405,6 +430,63 @@ class RequestTimeEvaluationTest(OCLTestCase):
 
 def to_ms(value):
     return float(value[:-2]) if value.endswith('ms') else float(value[:-1]) * 1000
+
+
+def statement_timeout():
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT current_setting('statement_timeout')")
+        return cursor.fetchone()[0]
+
+
+class RequestTimeVisibilityTest(OCLTestCase):
+    """At request time, what references resolve to and find is what the caller can view, not what their creator can"""
+
+    def setUp(self):
+        super().setUp()
+        self.private = OrganizationSourceFactory(public_access=ACCESS_TYPE_NONE)
+        self.member = UserProfileFactory()
+        self.private.organization.members.add(self.member)
+        concept = ConceptFactory(parent=self.private, mnemonic='p')
+        self.v1 = OrganizationSourceFactory(
+            mnemonic=self.private.mnemonic, organization=self.private.organization, version='v1',
+            public_access=ACCESS_TYPE_NONE)
+        self.v1_row = concept.get_latest_version()
+        self.v1_row.sources.add(self.v1)
+        self.collection = OrganizationCollectionFactory()  # public, its references made by a member
+        for kwargs in ({'code': 'p'}, {'code': 'p', 'cascade': 'sourcetoconcepts'}):
+            CollectionReference(
+                collection=self.collection, system=self.private.uri, expression=self.private.uri,
+                created_by=self.member, **kwargs).save()
+
+    def build(self, caller=None, parameters=None):
+        """(members, the ids of the versions it recorded) of a request-time build for the caller"""
+        with ExpansionEvaluation(caller=caller).at_request_time(seconds=30) as evaluation:
+            expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
+            return set(expansion.concepts.values_list('id', flat=True)), {
+                version.id for relation in Expansion.REPO_VERSION_RELATIONS
+                for version in getattr(expansion, relation).all()}
+
+    def test_a_private_version_in_system_version_reaches_only_a_caller_who_can_view_it(self):
+        parameters = {'system-version': self.v1.uri}
+        for caller in (None, AnonymousUser(), UserProfileFactory()):
+            members, versions = self.build(caller, parameters)
+            self.assertEqual(members, set(), caller)
+            self.assertEqual(versions & {self.private.id, self.v1.id}, set(), caller)
+        self.assertEqual(self.build(self.member, parameters)[0], {self.v1_row.id})
+
+    def test_a_private_head_reaches_only_a_caller_who_can_view_it(self):
+        self.assertEqual(self.build()[0], set())
+        self.assertNotEqual(self.build(self.member)[0], set())
+
+    def test_a_stored_build_still_reads_as_each_reference_s_creator(self):
+        expansion = ExpansionFactory(collection_version=self.collection, parameters={'system-version': self.v1.uri})
+        expansion.seed_children(index=False)
+        self.assertEqual(set(expansion.concepts.values_list('id', flat=True)), {self.v1_row.id})
+
+    def test_a_collection_the_caller_can_t_view_isn_t_built(self):
+        private_collection = OrganizationCollectionFactory(public_access=ACCESS_TYPE_NONE)
+        with ExpansionEvaluation().at_request_time(seconds=30) as evaluation, self.assertRaises(PermissionDenied):
+            Expansion.build_at_request_time(private_collection, evaluation)
 
 
 class EvaluationRulesPerRequestTest(OCLAPITestCase):
@@ -505,8 +587,12 @@ class CodeReferenceBatchTest(OCLTestCase):
         self.collection.expansion_uri = self.expansion.uri
         self.collection.save()
 
-    def snapshot(self, batched, parameters=None):
-        """What a rebuild of the default expansion makes and records, rolled back"""
+    def snapshot(self, batched, parameters=None, added=()):
+        """
+        What a rebuild of the default expansion makes and records, rolled back. With `added` (references' fields),
+        what adding those to it afterwards makes, as PUT .../references/ does: is_adding_all=False, the collection's
+        exclusions evaluated again with them
+        """
         one_at_a_time = patch.object(
             CollectionReference, 'is_plain_code_reference', new_callable=PropertyMock, return_value=False)
         with transaction.atomic(), (nullcontext() if batched else one_at_a_time), \
@@ -517,7 +603,16 @@ class CodeReferenceBatchTest(OCLTestCase):
             expansion.parameters = parameters or {}
             references = list(self.collection.references.order_by('id'))
             expansion.add_references(references, index=True, is_adding_all=True, force_reevaluate=True)
-            stored = {ref.id: ref for ref in CollectionReference.objects.filter(collection=self.collection)}
+            labels = {}  # the references added: by position, as each snapshot adds its own
+            if added:
+                index_resources.reset_mock()
+                index_excluded.reset_mock()
+                references = [self.reference(**kwargs) for kwargs in added]
+                labels = {ref.id: f'added {position}' for position, ref in enumerate(references)}
+                expansion.add_references(references)
+            stored = {
+                labels.get(ref.id, ref.id): ref
+                for ref in CollectionReference.objects.filter(collection=self.collection)}
             snapshot = {
                 'concepts': sorted(expansion.concepts.values_list('id', flat=True)),
                 'mappings': sorted(expansion.mappings.values_list('id', flat=True)),
@@ -525,11 +620,11 @@ class CodeReferenceBatchTest(OCLTestCase):
                 'versions': {
                     relation: sorted(getattr(expansion, relation).values_list('id', flat=True))
                     for relation in Expansion.REPO_VERSION_RELATIONS},
-                'reasons': [(ref.id, ref.unresolved_reason) for ref in references],
+                'reasons': [(labels.get(ref.id, ref.id), ref.unresolved_reason) for ref in references],
                 'written_back': [
-                    (ref.id, sorted(stored[ref.id].concepts.values_list('id', flat=True)),
-                     sorted(stored[ref.id].mappings.values_list('id', flat=True)),
-                     stored[ref.id].last_resolved_at is None) for ref in references],
+                    (label, sorted(ref.concepts.values_list('id', flat=True)),
+                     sorted(ref.mappings.values_list('id', flat=True)), ref.last_resolved_at is None)
+                    for label, ref in sorted(stored.items(), key=lambda item: str(item[0]))],
                 'indexed': [[sorted(ids) for ids in call.args] for call in index_resources.call_args_list],
                 'indexed_excluded': sorted({
                     (call.args[0], concept_id) for call in index_excluded.call_args_list
@@ -538,9 +633,16 @@ class CodeReferenceBatchTest(OCLTestCase):
             transaction.set_rollback(True)
         return snapshot
 
-    def assert_same_either_way(self, parameters=None):
-        batched = self.snapshot(True, parameters)
-        self.assertEqual(batched, self.snapshot(False, parameters))
+    def reference(self, **kwargs):
+        kwargs = {'system': self.source.uri, **kwargs}
+        reference = CollectionReference(
+            collection=self.collection, expression=kwargs['system'], created_by=self.user, **kwargs)
+        reference.save()
+        return reference
+
+    def assert_same_either_way(self, parameters=None, added=()):
+        batched = self.snapshot(True, parameters, added)
+        self.assertEqual(batched, self.snapshot(False, parameters, added))
         return batched
 
     def test_the_same_expansion(self):
@@ -584,6 +686,22 @@ class CodeReferenceBatchTest(OCLTestCase):
         self.assertIn('concept', [resource for resource, _ in queued])
         self.assertTrue(all(isinstance(filters['id__in'], list) for _, filters in queued))
 
+    def test_the_same_expansion_when_code_references_are_added_to_it(self):
+        """PUT .../references/ on a built expansion: new code references, with the collection's code exclusions and
+        its cascade exclusion (of c) evaluated again"""
+        added = (
+            {'code': 'a', 'version': 'v2'}, {'code': 'b', 'version': 'v1'}, {'code': 'c', 'version': 'v2'},
+            {'code': 'c', 'system': self.S_URL}, {'code': 'd', 'version': 'v1'}, {'code': 'missing-too'},
+            {'code': 'a%2Bb'})
+        snapshot = self.assert_same_either_way(added=added)
+        members = set(Concept.objects.filter(id__in=snapshot['concepts']).values_list('mnemonic', 'version'))
+        self.assertIn(('a', 'a2'), members)  # added
+        self.assertFalse({code for code, _ in members} & {'b', 'c', 'd'})  # excluded again
+        self.assertIn(REFERENCE_FOUND_NOTHING, dict(snapshot['reasons']).values())
+
+    def test_the_same_expansion_when_code_references_are_added_under_system_version(self):
+        self.assert_same_either_way({'system-version': f'{self.S_URL}|v1'}, added=({'code': 'a'}, {'code': 'c'}))
+
     def test_the_same_expansion_when_not_written_back(self):
         self.collection.expansion_uri = None
         self.collection.save()
@@ -601,6 +719,37 @@ class CodeReferenceBatchTest(OCLTestCase):
         self.assertEqual(len(lookups), 3, lookups)
         self.assertEqual(one_by_one, [])
         self.assertTrue(snapshot['indexed_excluded'])
+
+    def test_each_version_is_searched_only_for_its_own_source_s_codes(self):
+        other = OrganizationSourceFactory()
+        ConceptFactory(parent=other, mnemonic='o')
+        self.reference(system=other.uri, code='o')
+        with CaptureQueriesContext(connection) as queries:
+            snapshot = self.snapshot(True)
+        lookups = [query['sql'] for query in queries.captured_queries if '"concepts"."mnemonic" IN' in query['sql']]
+        others = [sql for sql in lookups if f'"concepts_sources"."source_id" = {other.id}' in sql]
+        self.assertEqual(len(others), 1, lookups)
+        self.assertNotIn("'a'", others[0])
+        self.assertEqual([sql for sql in lookups if "'o'" in sql], others)
+        self.assertIn(Concept.objects.get(parent=other, mnemonic='o', id=F('versioned_object_id')).id,
+                      snapshot['concepts'])
+
+    def test_a_stored_build_reads_a_creator_once_for_ten_or_forty_of_their_code_references(self):
+        source = OrganizationSourceFactory()
+        counts = []
+        for count in (10, 40):
+            collection = OrganizationCollectionFactory()
+            for index in range(count):
+                ConceptFactory(parent=source, mnemonic=f'u{count}-{index}')
+                CollectionReference(
+                    collection=collection, system=source.uri, expression=source.uri, code=f'u{count}-{index}',
+                    created_by=self.user).save()
+            expansion = ExpansionFactory(collection_version=collection)
+            with CaptureQueriesContext(connection) as queries:
+                expansion.seed_children(index=False)
+            self.assertEqual(expansion.concepts.count(), count)
+            counts.append(len([query for query in queries.captured_queries if '"users_userprofile"' in query['sql']]))
+        self.assertEqual(counts[0], counts[1])
 
     def test_a_request_time_build_runs_as_many_queries_for_ten_or_forty_code_references(self):
         source = OrganizationSourceFactory()
@@ -662,6 +811,30 @@ class LinkSequenceCheckTest(OCLTestCase):
                 "SELECT table_name FROM information_schema.columns WHERE column_name = 'id' AND data_type = 'integer' "
                 "AND table_name = ANY(%s)", [list(written)])
             self.assertEqual({row[0] for row in cursor.fetchall()} - set(LINK_SEQUENCE_TABLES), set())
+
+    def test_a_sequence_never_used_counts_as_none_used(self):
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE evaluation_unused_links (id serial PRIMARY KEY)')
+        with patch('core.collections.evaluation.LINK_SEQUENCE_TABLES', ('evaluation_unused_links',)):
+            self.assertEqual(link_sequence_usage(), {'evaluation_unused_links': 0})
+
+    def test_a_sequence_this_role_can_t_read_counts_as_unknown(self):
+        """Its last value is hidden too: not 0% used"""
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE ROLE evaluation_no_sequences NOLOGIN')
+            cursor.execute('SET ROLE evaluation_no_sequences')
+            try:
+                usage = link_sequence_usage()
+            finally:
+                cursor.execute('RESET ROLE')
+        self.assertEqual(set(usage), set(LINK_SEQUENCE_TABLES))
+        self.assertEqual(set(usage.values()), {None})
+
+    def test_no_request_time_evaluation_opens_when_a_sequence_can_t_be_read(self):
+        with patch('core.collections.evaluation.link_sequence_usage', return_value={'concepts_sources': None}), \
+                self.assertRaisesMessage(EvaluationUnavailable, 'concepts_sources'):
+            with ExpansionEvaluation().at_request_time(seconds=30):
+                raise AssertionError('never opened')
 
     def test_no_request_time_evaluation_opens_near_the_limit(self):
         with patch('core.collections.evaluation.link_sequence_usage', return_value={'concepts_sources': 0.91}), \

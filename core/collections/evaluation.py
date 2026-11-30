@@ -10,7 +10,7 @@ from psycopg2 import errorcodes
 from psycopg2.extensions import TRANSACTION_STATUS_INERROR
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE
-from core.common.utils import is_canonical_uri, decode_string
+from core.common.utils import is_canonical_uri, decode_string, drop_version
 from core.side_effects import refusing_side_effects, refuse, DeadlineExceeded, current_deadline
 from core.toggles.models import Toggle
 
@@ -30,20 +30,32 @@ LINK_SEQUENCE_TABLES = (
     'collection_expansions_mappings', 'collections_referencedconcept', 'collections_referencedmapping',
     'collection_expansions_explicit_source_versions', 'collection_expansions_evaluated_source_versions',
     'collection_expansions_explicit_collection_versions', 'collection_expansions_evaluated_collection_versions')
-# the share of a 32-bit id range at which request-time evaluations stop, leaving the rest to OCL's own writes
+# the share of a 32-bit id range at which request-time evaluations stop, leaving the rest to OCL's own writes. The
+# check limits how far they go, not how fast: each uses as many ids as it writes rows. Bigint ids on these tables
+# would make it unneeded.
 LINK_SEQUENCE_LIMIT = 0.9
 INT32_MAX = 2 ** 31 - 1
+# how much longer than the time left a statement may be allowed: the statement timeout is set again only once the
+# time left has dropped this far below the timeout last set, not before every statement
+STATEMENT_TIMEOUT_MARGIN = 0.25  # seconds
 
 
 def link_sequence_usage():
-    """{link table: the share of its 32-bit id range its sequence has used}, for LINK_SEQUENCE_TABLES"""
+    """
+    {link table: the share of its 32-bit id range its sequence has used}, for LINK_SEQUENCE_TABLES. A sequence never
+    used has no last value: none used. None when this role may not read the sequence, which also hides its last
+    value: unknown, so no request-time evaluation opens.
+    """
     with connection.cursor() as cursor:
         cursor.execute(
-            'SELECT tables.name, COALESCE(sequences.last_value, 0), LEAST(sequences.max_value, %s) '
+            'SELECT tables.name, sequences.last_value, LEAST(sequences.max_value, %s), '
+            "has_sequence_privilege(pg_get_serial_sequence(tables.name, 'id'), 'USAGE, SELECT') "
             'FROM unnest(%s::text[]) AS tables(name) JOIN pg_sequences sequences '
             "ON sequences.schemaname || '.' || sequences.sequencename = pg_get_serial_sequence(tables.name, 'id')",
             [INT32_MAX, list(LINK_SEQUENCE_TABLES)])
-        return {table: last_value / max_value for table, last_value, max_value in cursor.fetchall()}
+        return {
+            table: (last_value or 0) / max_value if readable else None
+            for table, last_value, max_value, readable in cursor.fetchall()}
 
 
 @contextmanager
@@ -76,14 +88,19 @@ class ExpansionEvaluation:
 
     resolution: the ReferenceResolution stored repositories resolve under; None for the default rules.
 
+    caller: the user a request-time evaluation answers. What it resolves and what each reference finds is what they
+    can view, not what the reference's creator can. None, or an anonymous user: public content only.
+
     at_request_time() opens it for one request.
     """
     is_request_time = False
     deadline = None  # time.monotonic() by which a request-time evaluation ends
 
-    def __init__(self, fhir_rules=None, resolution=None):
+    def __init__(self, fhir_rules=None, resolution=None, caller=None):
         self._fhir_rules = fhir_rules
         self.resolution = resolution
+        self.caller = caller if getattr(caller, 'is_authenticated', False) else None
+        self.own_expansion_ids = set()  # those built under it at request time (Expansion.build_at_request_time)
 
     @contextmanager
     def at_request_time(self, seconds):
@@ -91,20 +108,24 @@ class ExpansionEvaluation:
         Open for one request: in a transaction rolled back when it closes, so nothing it writes is kept, with side
         effects refused (core.side_effects: tasks, cache and search index writes, and on_commit hooks, which the
         rollback would drop anyway) and one deadline, `seconds` from now, for all of it. Each statement may take only
-        the time left (SET LOCAL statement_timeout, which the rollback undoes), loops check it (check_deadline), and
-        so does closing. Running out raises EvaluationTooCostly, once rolled back. Expansions evaluated under it are
-        built at once, unindexed, with no write-back, health marks or tasks. It doesn't open (EvaluationUnavailable)
-        once a link table's sequence reaches LINK_SEQUENCE_LIMIT.
+        the time left, within STATEMENT_TIMEOUT_MARGIN (SET LOCAL statement_timeout, which the rollback undoes), loops
+        check it (check_deadline), and so does closing. Running out raises EvaluationTooCostly, once rolled back. It
+        evaluates only expansions built under it (Expansion.build_at_request_time), at once, unindexed, with no
+        write-back, health marks or tasks, and in what its caller can view. It doesn't open (EvaluationUnavailable)
+        once a link table's sequence reaches LINK_SEQUENCE_LIMIT, or can't be read.
         """
         outer = current_deadline()  # one this opens within: its own can't end later
         self.deadline = time.monotonic() + seconds if outer is None else min(time.monotonic() + seconds, outer)
         try:
             with transaction.atomic(), refusing_side_effects(lambda: self.deadline), \
                     connection.execute_wrapper(self.within_deadline), refusing_on_commit():
+                connection.evaluation_statement_timeout = None  # none set by an evaluation in this block yet
                 near_limit = sorted(
-                    table for table, used in link_sequence_usage().items() if used >= LINK_SEQUENCE_LIMIT)
+                    table for table, used in link_sequence_usage().items()
+                    if used is None or used >= LINK_SEQUENCE_LIMIT)
                 if near_limit:
-                    raise EvaluationUnavailable(f"Link sequences near their 32-bit limit: {', '.join(near_limit)}")
+                    raise EvaluationUnavailable(
+                        f"Link sequences near their 32-bit limit, or unreadable: {', '.join(near_limit)}")
                 self.check_deadline()
                 self.is_request_time = True
                 try:
@@ -123,21 +144,52 @@ class ExpansionEvaluation:
             self.deadline = None
 
     def within_deadline(self, execute, sql, params, many, context):
-        """An execute wrapper: the statement may take only the time left. Not a savepoint's rollback or release, nor
-        a statement in a failed transaction, which takes nothing else until rolled back: they run as they are"""
-        if (isinstance(sql, str) and sql.startswith(('ROLLBACK TO SAVEPOINT', 'RELEASE SAVEPOINT'))) or \
-                context['connection'].connection.info.transaction_status == TRANSACTION_STATUS_INERROR:
+        """
+        An execute wrapper: the statement may take only the time left, within STATEMENT_TIMEOUT_MARGIN. The timeout is
+        set again only once the time left has dropped that far below the one last set on the connection (by this
+        evaluation or one open within it), or the time left is shorter. A savepoint's rollback, which can undo the
+        last SET LOCAL, has it set again at the next statement. Not a savepoint's rollback or release, nor a statement
+        in a failed transaction, which takes nothing else until rolled back: they run as they are.
+        """
+        wrapper = context['connection']
+        if isinstance(sql, str) and sql.startswith(('ROLLBACK TO SAVEPOINT', 'RELEASE SAVEPOINT')):
+            if sql.startswith('ROLLBACK'):
+                wrapper.evaluation_statement_timeout = None
             return execute(sql, params, many, context)
-        left = math.ceil((self.deadline - time.monotonic()) * 1000)
+        if wrapper.connection.info.transaction_status == TRANSACTION_STATUS_INERROR:
+            return execute(sql, params, many, context)
+        left = self.deadline - time.monotonic()
         if left <= 0:
             raise EvaluationTooCostly()
-        with context['connection'].connection.cursor() as cursor:  # the driver's own cursor, past the wrappers
-            cursor.execute('SET LOCAL statement_timeout = %s', [left])
+        timeout = getattr(wrapper, 'evaluation_statement_timeout', None)
+        if timeout is None or timeout > left + STATEMENT_TIMEOUT_MARGIN:
+            self.set_statement_timeout(wrapper, math.ceil(left * 1000))
         return execute(sql, params, many, context)
+
+    @staticmethod
+    def set_statement_timeout(wrapper, milliseconds):
+        with wrapper.connection.cursor() as cursor:  # the driver's own cursor, past the wrappers
+            cursor.execute('SET LOCAL statement_timeout = %s', [milliseconds])
+        wrapper.evaluation_statement_timeout = milliseconds / 1000
 
     def check_deadline(self):
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise EvaluationTooCostly()
+
+    def check_own(self, expansion):
+        """At request time it evaluates only expansions built under it: a stored one's rows would be locked, and its
+        members cleared, until it rolls back"""
+        if self.is_request_time and expansion.id not in self.own_expansion_ids:
+            raise ValueError(
+                'At request time only an expansion built under the evaluation is evaluated (build_at_request_time)')
+
+    def viewer(self, reference):
+        """Who what a reference finds must be viewable by: its creator, or at request time the caller"""
+        return self.caller if self.is_request_time else reference.created_by
+
+    def viewer_id(self, reference):
+        """viewer()'s id, None for anonymous, without loading a creator"""
+        return getattr(self.caller, 'id', None) if self.is_request_time else reference.created_by_id
 
     @cached_property
     def fhir_rules(self):
@@ -150,9 +202,13 @@ class ExpansionEvaluation:
         (repo version, registry entry) for what a reference, a value set or a system-version entry names, with the
         version apart from the URL (split_version). A subclass with content of its own answers for it here, before
         the shared resolver, which with the URL registry on answers a canonical with no registry entry as unresolved
-        without asking its resolution.
+        without asking its resolution. At request time, a version the caller can't view resolves as one not found, so
+        nothing about it reaches them.
         """
-        return klass.resolve_reference_expression(url, namespace, version, resolution=self.resolution)
+        resolved, entry = klass.resolve_reference_expression(url, namespace, version, resolution=self.resolution)
+        if self.is_request_time and resolved.id and not resolved.can_view_all_content(self.caller):
+            return klass.resolve_repo(None, version, resolved.is_fqdn, resolved.resolution_url, self.resolution), entry
+        return resolved, entry
 
     @staticmethod
     def split_version(url, version=None):
@@ -171,16 +227,35 @@ class CodeReferenceBatch:
     References to one concept by its code (CollectionReference.is_plain_code_reference), evaluated together: each
     source version they're evaluated in is searched once, for every code it was told of, and each reference finds what
     it would on its own (in a version, the concept with that code, the newest if the version holds more than one; in
-    HEAD, the concept itself), in the versions its creator can view. Expansion.add_references takes a run of them
-    before any other reference and includes them as it would one at a time; later runs reuse what was found.
+    HEAD, the concept itself), in the versions its viewer (CollectionReference.viewer) can view.
+    Expansion.add_references takes a run of them before any other reference and includes them as it would one at a
+    time; later runs reuse what was found.
     """
 
-    def __init__(self, codes=()):
-        self.codes = set(codes)  # the codes of every reference it may be given, decoded
+    def __init__(self, references=()):
+        # the codes of every reference it may be given, decoded, by the repository its system names (repository_key)
+        self.codes = {}
+        for reference in references:
+            self.codes.setdefault(self.repository_key(reference.system), set()).add(decode_string(reference.code))
         self.references = []  # (reference, the source versions it's evaluated in), in order
-        self.viewable = {}  # (version id, creator id): whether the creator can view all of the version
+        self.viewable = {}  # (version id, viewer id): whether the viewer can view all of the version
         self.searched = {}  # version id: the codes it was searched for
         self.found = {}  # (version id, code): the concept it finds
+
+    @staticmethod
+    def repository_key(url):
+        """The repository a reference's system, or a version's URL, names as written: with no version"""
+        url, _ = ExpansionEvaluation.split_version(url)
+        if not url or is_canonical_uri(url):
+            return url
+        return drop_version(url if url.endswith('/') else url + '/')
+
+    def told_codes(self, version, systems):
+        """The codes it was told of that may resolve to the version: of references naming its repository by its
+        OCL path or canonical URL, or as `systems` do. Another source's are left out"""
+        keys = {self.repository_key(system) for system in systems}
+        keys |= {self.repository_key(version.uri), version.canonical_url}
+        return set().union(*(self.codes.get(key, ()) for key in keys if key))
 
     def add(self, reference, system_versions):
         self.references.append((reference, system_versions))
@@ -192,9 +267,9 @@ class CodeReferenceBatch:
         return results
 
     def can_view(self, version, reference):
-        key = (version.id, reference.created_by_id)
+        key = (version.id, reference.evaluation.viewer_id(reference))
         if key not in self.viewable:
-            self.viewable[key] = version.can_view_all_content(reference.created_by)
+            self.viewable[key] = version.can_view_all_content(reference.viewer)
         return self.viewable[key]
 
     def evaluate(self):
@@ -203,15 +278,17 @@ class CodeReferenceBatch:
         for reference, versions in self.references:
             for version in versions:
                 if self.can_view(version, reference):
-                    needed.setdefault(version.id, (version, set()))[1].add(decode_string(reference.code))
-        for version, codes in needed.values():
+                    _, codes, systems = needed.setdefault(version.id, (version, set(), set()))
+                    codes.add(decode_string(reference.code))
+                    systems.add(reference.system)
+        for version, codes, systems in needed.values():
             searched = self.searched.setdefault(version.id, set())
             if codes - searched:
-                self.search(version, (codes | self.codes) - searched)
+                self.search(version, (codes | self.told_codes(version, systems)) - searched)
         return [
             (reference, versions, {
                 self.found[key] for key in ((version.id, decode_string(reference.code)) for version in versions)
-                if key in self.found and self.viewable[(key[0], reference.created_by_id)]})
+                if key in self.found and self.viewable[(key[0], reference.evaluation.viewer_id(reference))]})
             for reference, versions in self.references]
 
     def search(self, version, codes):
