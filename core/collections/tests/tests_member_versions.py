@@ -502,6 +502,24 @@ class MoreValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
         self.assertNotIn(('code4', 'HEAD'), members)
         self.assertIn(('code3', 'HEAD'), members)
 
+    def test_at_request_time_an_import_s_member_in_a_release_the_caller_cannot_view_is_left_out(self):
+        """Read by an evaluation answering a caller who can't view the release that alone holds a member's row, the
+        member is left out with that release, as a reference to it finds nothing there; a build outside a request
+        keeps it"""
+        collection = self.value_set({'version': '1.0.0'}, evaluation=OFF)
+        release_only, _ = self.unrecorded_rows()
+        Source.objects.filter(id=release_only.sources.get().id).update(public_access=ACCESS_TYPE_NONE)
+        collection.expansion.concepts.add(release_only)
+        self.reference(system=None, valueset=[VALUE_SET])
+        self.assertIn(('code4', '3.0.0'), self.members(ON))
+        evaluation = ExpansionEvaluation(fhir_rules=True)
+        with evaluation.at_request_time(30):
+            expansion = Expansion.build_at_request_time(self.collection, evaluation)
+            members = set(ConceptMembership.objects.filter(expansion_id=expansion.id).values_list(
+                'concept__mnemonic', 'source_version__version'))
+        self.assertNotIn(('code4', '3.0.0'), members)
+        self.assertIn(('code1', '1.0.0'), members)
+
     def test_legacy_memberships_place_unrecorded_rows_by_who_holds_them(self):
         release_only, orphan = self.unrecorded_rows()
         expansion = ExpansionFactory(collection_version=self.collection, mnemonic='legacy')
