@@ -650,17 +650,18 @@ class ImportedValueSet:
         if not able:  # none can be at that version: all of them count
             return Q(versioned_object_id__in=self.expansion.concepts.values('versioned_object_id'))
         held = [self.members_at(version)]
-        codes = {}  # creator id: (a reference of theirs, the codes of their plain code references), read in one query
+        codes = {}  # viewer id: (a reference they view for, the codes of those plain code references), one query each
         for reference in able:
             if stated_version(reference) == version.version or self.forced(reference):
                 continue  # its members in that version are its own
             if reference.is_plain_code_reference:
-                codes.setdefault(reference.created_by_id, (reference, set()))[1].add(decode_string(reference.code))
+                codes.setdefault(reference.evaluation.viewer_id(reference), (reference, set()))[1].add(
+                    decode_string(reference.code))
             else:
                 held.append(self.leaving(self.evaluated(reference, version), version, head_id))
-        for reference, creator_codes in codes.values():
-            if version.can_view_all_content(reference.created_by):
-                concepts = version.concepts.filter(mnemonic__in=creator_codes)
+        for reference, viewer_codes in codes.values():
+            if reference.evaluation.can_view(version, reference):
+                concepts = version.concepts.filter(mnemonic__in=viewer_codes)
                 if version.is_head:
                     concepts = concepts.filter(id=F('versioned_object_id'))
                 held.append(self.leaving(concepts, version, head_id))

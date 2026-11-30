@@ -140,6 +140,8 @@ class VersionRules:
         for index, entry in enumerate(self.parameters[name]):
             url, spec = split_canonical(entry)  # a canonical URL or an OCL path, |version
             version, _ = self.evaluation.resolve(klass, url, self.namespace, spec)
+            if self.evaluation.hides(version):  # at request time, one its caller can't view is one not found
+                version = klass()
             alone = repository_of(klass, url, self.namespace, self.evaluation) if (
                 is_canonical_uri(url) or not version.id) else None
             repository = repository_key(version) if version.id else alone
