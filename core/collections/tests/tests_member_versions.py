@@ -545,7 +545,7 @@ class MoreValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
             expansion = Expansion.build_at_request_time(self.collection, evaluation)
             members = set(ConceptMembership.objects.filter(expansion_id=expansion.id).values_list(
                 'concept__mnemonic', 'source_version__version'))
-        self.assertFalse({('code4', '3.0.0'), ('code3', '4.0.0-draft'), ('code4', 'HEAD')} & members)
+        self.assertFalse({('code4', '3.0.0'), ('code3', '4.0.0-draft'), ('code4', 'HEAD'), ('code3', 'HEAD')} & members)
         self.assertIn(('code1', '1.0.0'), members)
 
     def test_legacy_memberships_place_unrecorded_rows_by_who_holds_them(self):
