@@ -330,6 +330,15 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
             self.assertEqual(len(evaluation.imports), 1)  # evaluated once for both
         self.assertEqual(Expansion.objects.count(), expansions)
 
+    def test_a_build_evaluates_a_private_import_again_as_its_importer_s_creator_views_it(self):
+        """Not at request time: the import, private, is evaluated again in a rollback that answers no caller, so its
+        importing reference's creator, a member of its organization, is who views what it finds"""
+        creator = UserProfileFactory()
+        self.organization.members.add(creator)
+        Collection.objects.filter(id=self.value_set_version.id).update(public_access=ACCESS_TYPE_NONE)
+        CollectionReference.objects.filter(collection=self.collection).update(created_by=creator)
+        self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2', 'code3'})
+
     def test_at_request_time_an_import_is_kept_for_the_codes_it_is_narrowed_to(self):
         """One evaluated narrowed to some codes isn't what an expansion narrowed to others, or to none, reads"""
         evaluation = on()
