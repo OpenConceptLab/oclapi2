@@ -17,6 +17,7 @@ from urllib.parse import quote, unquote
 from django.db.models import F, Q
 
 from core.common.constants import HEAD
+from core.common.serializers import IdentifierSerializer
 from core.common.fhir_helpers import bcp47, language_key, to_ocl_path
 from core.common.utils import to_parent_uri
 from core.concepts.models import Concept
@@ -172,3 +173,29 @@ def designations(concept):
     """Each of the concept's names as a designation: its language tag, its OCL name type as `use`, and its text."""
     return [{'language': bcp47(name.locale), 'use': {'code': name.type} if name.type else None, 'value': name.name}
             for name in concept.names.all()]
+
+
+def stored_member(concept, system, version, language=None, with_designations=False):
+    """
+    A member of a code system OCL stores as an expansion lists it, whichever $expand found it (core.fhir.ops.expand's
+    of a stored value set, or core.fhir.engine.expand's over OCL's evaluation): its code system and the version it's
+    reported in, its code as FHIR spells it, its display (in `language` when it has a preferred name in it), inactive
+    when retired, and with_designations, its names as designations.
+    """
+    return {
+        'system': system, 'version': version, 'code': fhir_code(concept.mnemonic),
+        'display': display_of(concept, language), 'inactive': concept.retired or None,
+        'designations': designations(concept) if with_designations else None,
+    }
+
+
+def code_system(canonical_url, uri, release=None):
+    """
+    (system, version) of a member of the repository with this canonical URL and OCL path, reported in `release`
+    ({version, url}, or None): the release's own canonical URL, else the repository's, else its OCL path as a
+    CodeSystem (/orgs/{org}/CodeSystem/{id}/), as a read names the release; and the release's version. Stored $expand
+    and $expand of a carried value set name a stored member so.
+    """
+    release = release or {}
+    system = release.get('url') or canonical_url or IdentifierSerializer.convert_ocl_uri_to_fhir_url(uri, 'CodeSystem')
+    return system, release.get('version')
