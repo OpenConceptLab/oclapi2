@@ -642,13 +642,14 @@ class ExpandCases(OpsCorpusMixin):
         records(named.uri, named, release)
         answers(('/fhir', everyone[2:], not_expanded), ('/orgs/Acme', everyone[2:], not_expanded))
         # a canonical URL that has come to name a public value set, recorded for another reference, still answers for
-        # the private one the expansion recorded with that canonical URL
+        # the private one the expansion recorded with that canonical URL, though only its value set's HEAD carries it
         expansion.evaluated_collection_versions.clear()
         now_named = collection(self.acme, 'moved', canonical_url=MOVED)
         collection(self.moh, 'moved', canonical_url=MOVED, public_access=ACCESS_TYPE_NONE)
         self.register(MOVED, self.acme)
-        records(MOVED, now_named, collection(self.moh, 'moved', 'v1', released=True, canonical_url=MOVED,
-                                             public_access=ACCESS_TYPE_NONE))
+        moved = collection(self.moh, 'moved', 'v1', released=True, public_access=ACCESS_TYPE_NONE)
+        Collection.objects.filter(id=moved.id).update(canonical_url=None)
+        records(MOVED, now_named, moved)
         answers(('/fhir', everyone, not_found), ('/orgs/Acme', everyone[:2], not_found),
                 ('/orgs/Acme', everyone[2:], not_expanded))
 
@@ -669,6 +670,18 @@ class ExpandCases(OpsCorpusMixin):
         filtered = CollectionReference.objects.create(
             collection=self.fevers_v1, expression=f'{system}concepts/?concept=P1', system=system,
             filter=[{'property': 'concept', 'op': 'is-a', 'value': 'P1'}])
+        # an include's filter of a public code system is named as it is, beside an exclude with its expression, of a
+        # hidden one, in another namespace
+        CollectionReference.objects.create(
+            collection=self.fevers_v1, expression='/concepts/?concept=117053', system=system, namespace=self.moh.uri,
+            filter=[{'property': 'concept', 'op': 'is-a', 'value': '117053'}], include=False)
+        expansion.unresolved_repo_versions = [CollectionReference.objects.create(
+            collection=self.fevers_v1, expression='/concepts/?concept=117053', system=self.ciel.uri,
+            namespace=self.ciel_org.uri, filter=[{'property': 'concept', 'op': 'is-a', 'value': '117053'}]
+        ).to_unresolved_filter()]
+        expansion.save()
+        self.assertEqual(issues_of(self.expand(user=self.admin, url=FEVERS)),
+                         ['error|processing|vs-invalid||OCL_VS_EXP_FILTER_NOT_APPLIED'])
         # two of the version's references with one expression: the one whose code system is hidden decides
         shared = 'https://example.org/pinned/P1/7'
         for include in (True, False):  # the include's code system public, the exclude's hidden

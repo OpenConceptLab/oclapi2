@@ -256,8 +256,9 @@ def as_shown(entry, expansion, value_set, resolver):
     - a value set that couldn't be applied keeps why only when the base shows the caller each version of it the
       expansion recorded that its URL may name (valueset_versions); else it answers as one not found;
     - a pinned concept or mapping, or a filter, of a reference whose code system (as it resolves now) the base doesn't
-      show the caller, for any of the version's references with that expression, answers as that code system not
-      found: the entry the expansion records first for a code system that doesn't exist.
+      show the caller, for any of the version's references the entry may be of (its expression, and the namespace and
+      include it records), answers as that code system not found: the entry the expansion records first for a code
+      system that doesn't exist.
     At /fhir/ only public content is shown, whatever the caller's access to private content elsewhere.
     """
     kind = entry.get('type')
@@ -266,8 +267,9 @@ def as_shown(entry, expansion, value_set, resolver):
         if not ids or resolver.viewable_rows(Collection).filter(id__in=ids).count() < len(ids):
             return {key: value for key, value in entry.items() if key != 'reason'}
     elif kind in (UNRESOLVED_RESOURCE_VERSION_TYPE, UNRESOLVED_FILTER_TYPE):
-        for reference in value_set.references.filter(expression=entry.get('url')).exclude(system=None).exclude(
-                system=''):
+        recorded = {field: entry[field] for field in ('namespace', 'include') if field in entry}
+        for reference in value_set.references.filter(expression=entry.get('url'), **recorded).exclude(
+                system=None).exclude(system=''):
             system = reference.resolve_expression_system_version
             if not (system and resolver.viewable_rows(Source).filter(id=system.id).exists()):
                 return {'url': reference.system, 'namespace': reference.resolution_namespace,
@@ -279,15 +281,19 @@ def valueset_versions(entry, expansion):
     """
     The value set versions the expansion recorded that an unresolved entry's URL may name: the one it resolves to now
     when it names a version, else each version of that value set; and, as a canonical URL may since have come to name
-    another value set, each with that canonical URL (and version, when it names one). None when it names none of them.
+    another value set, each with that canonical URL, its own or its value set's (and the version, when it names one).
+    None when it names none of them.
     """
     url = entry.get('url') or ''
     version, _ = Collection.resolve_reference_expression(url, entry.get('namespace'))
     named = CollectionReference.is_explicit_valueset(url)
     canonical, canonical_version = split_canonical(url) if is_canonical_uri(url) else (None, None)
+    heads = set(Collection.objects.filter(version=HEAD, canonical_url=canonical).values_list(
+        'uri', flat=True)) if canonical else set()
     return [recorded for recorded in expansion.get_recorded_collection_versions() if (version.id and (
         recorded.id == version.id or (not named and drop_version(recorded.uri) == drop_version(version.uri)))) or (
-            canonical and recorded.canonical_url == canonical and canonical_version in (None, recorded.version))]
+            canonical and (recorded.canonical_url == canonical or drop_version(recorded.uri) in heads) and
+            canonical_version in (None, recorded.version))]
 
 
 def unresolved(reference, value_set):
