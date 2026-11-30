@@ -712,14 +712,23 @@ class ImportedValueSet:
     @staticmethod
     def with_codes(version, codes):
         """A Q for the concepts of `version` with these codes (decoded), as a reference to one code finds it there
-        (CodeReferenceBatch): exactly, or in a source that ignores case, in any case for a code with no exact match"""
+        (CodeReferenceBatch): exactly, or in a source that ignores case, for a code with no exact match, the newest
+        concept whose code differs from it only in case"""
         from core.collections.filters import codes_ignore_case
         exact = Q(mnemonic__in=codes)
         if not codes_ignore_case(version):
             return exact
         matched = set(version.concepts.filter(exact).values_list('mnemonic', flat=True))
         folded = {code.lower() for code in codes if code not in matched}
-        return exact | In(Lower('mnemonic'), folded) if folded else exact
+        if not folded:
+            return exact
+        concepts = version.concepts.filter(In(Lower('mnemonic'), folded))
+        if version.is_head:
+            concepts = concepts.filter(id=F('versioned_object_id'))
+        newest = {}
+        for code, concept_id in concepts.values_list('mnemonic', 'id'):
+            newest[code.lower()] = max(concept_id, newest.get(code.lower(), concept_id))
+        return exact | Q(id__in=newest.values())
 
     def evaluated(self, reference, version):
         """What one of its references selects in `version`, its own value sets read as this module reads them"""

@@ -299,6 +299,15 @@ class ValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
         self.reference(version='1.0.0', valueset=[VALUE_SET])
         self.assertEqual(self.members(ON), {('CODE3', '1.0.0')})
 
+    def test_an_import_s_code_in_two_other_cases_is_the_newest_of_them(self):
+        """With no concept holding CODE3 as given, and two whose codes differ from it only in case, an import of CODE3
+        is the newer one, as a code reference finds it"""
+        self.source.__class__.objects.filter(id=self.source.id).update(case_sensitive=False)
+        ConceptFactory(parent=self.source, mnemonic='Code3').get_latest_version().sources.add(self.v1)
+        self.value_set({'code': 'CODE3'})
+        self.reference(version='1.0.0', valueset=[VALUE_SET])
+        self.assertEqual(self.members(ON), {('Code3', '1.0.0')})
+
     def test_value_sets_without_a_system(self):
         self.value_set({'version': '1.0.0'}, {'version': '2.0.0'})
         self.reference(system=None, valueset=[VALUE_SET])
