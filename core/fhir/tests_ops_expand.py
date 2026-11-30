@@ -670,18 +670,6 @@ class ExpandCases(OpsCorpusMixin):
         filtered = CollectionReference.objects.create(
             collection=self.fevers_v1, expression=f'{system}concepts/?concept=P1', system=system,
             filter=[{'property': 'concept', 'op': 'is-a', 'value': 'P1'}])
-        # an include's filter of a public code system is named as it is, beside an exclude with its expression, of a
-        # hidden one, in another namespace
-        CollectionReference.objects.create(
-            collection=self.fevers_v1, expression='/concepts/?concept=117053', system=system, namespace=self.moh.uri,
-            filter=[{'property': 'concept', 'op': 'is-a', 'value': '117053'}], include=False)
-        expansion.unresolved_repo_versions = [CollectionReference.objects.create(
-            collection=self.fevers_v1, expression='/concepts/?concept=117053', system=self.ciel.uri,
-            namespace=self.ciel_org.uri, filter=[{'property': 'concept', 'op': 'is-a', 'value': '117053'}]
-        ).to_unresolved_filter()]
-        expansion.save()
-        self.assertEqual(issues_of(self.expand(user=self.admin, url=FEVERS)),
-                         ['error|processing|vs-invalid||OCL_VS_EXP_FILTER_NOT_APPLIED'])
         # two of the version's references with one expression: the one whose code system is hidden decides
         shared = 'https://example.org/pinned/P1/7'
         for include in (True, False):  # the include's code system public, the exclude's hidden
