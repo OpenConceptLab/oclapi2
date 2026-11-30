@@ -9,7 +9,7 @@ from functools import partial
 
 from mock import patch
 
-from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, VERSION_CHECK_FAILED_TYPE
+from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, VERSION_CHECK_FAILED_TYPE, VERSION_EXPANSION_LOCK
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.health import ExpansionHealth
 from core.collections.models import CollectionReference, ExpansionParameters, Expansion
@@ -290,6 +290,25 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(self.expand(OFF), {'code1', 'code2', 'code3'})
         self.assertEqual(
             self.unresolved(), [{'url': f'{CODE_SYSTEM}|9.x', 'type': 'expansion.parameters.system-version'}])
+
+    def test_on_a_lock_built_expansion_a_deleted_locked_version_falls_back_as_without_the_rules(self):
+        """Its system-version is the lock: an entry that no longer resolves (its version deleted) leaves the reference
+        to its default, as without the rules, so a rebuild keeps members (LOCK-5)"""
+        self.reference(system=CODE_SYSTEM)
+        self.expansion.built_with = VERSION_EXPANSION_LOCK
+        self.expansion.save()
+        lock = {'system-version': f'{CODE_SYSTEM}|1.0.0'}
+        self.assertEqual(self.expand(ON, **lock), {'code1', 'code2'})
+        self.v100.delete()
+        for evaluation in (ON, OFF):
+            with self.subTest(fhir_rules=evaluation.fhir_rules):
+                self.assertEqual(self.expand(evaluation), {'code1', 'code2', 'code3'})
+                self.assertEqual(self.unresolved(), [
+                    {'url': f'{CODE_SYSTEM}|1.0.0', 'type': 'expansion.parameters.system-version'}])
+        # with another parameter the rules engage: the deleted lock still falls back
+        self.assertEqual(self.expand(ON, **{'check-system-version': f'{CODE_SYSTEM}|1.x'}), {'code1', 'code2', 'code3'})
+        self.assertEqual(self.unresolved(), [
+            {'url': f'{CODE_SYSTEM}|1.0.0', 'type': 'expansion.parameters.system-version'}])
 
     def test_two_system_version_entries_for_one_code_system_the_first_counts(self):
         self.reference(system=CODE_SYSTEM)

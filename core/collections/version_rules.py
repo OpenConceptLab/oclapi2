@@ -96,12 +96,15 @@ class Rules(dict):
 class VersionRules:
     """The version parameters an expansion applies, each {repository key: VersionRule}"""
 
-    def __init__(self, evaluation, namespace, parameters):
+    def __init__(self, evaluation, namespace, parameters, is_lock=False):  # pylint: disable=too-many-arguments
         self.evaluation, self.namespace, self.parameters = evaluation, namespace, parameters
+        # an expansion built with lock: its system-version is the lock, and an entry that doesn't resolve (a locked
+        # version deleted) decides no reference's version, as without the rules
+        self.is_lock = is_lock
         self.repositories = {}  # by what a reference names, so references to one code system resolve it once
 
     @classmethod
-    def of(cls, expansion, evaluation, system_version_differs=False):
+    def of(cls, expansion, evaluation, system_version_differs=False, is_lock=False):
         """
         The rules an expansion's parameters give under the evaluation, or None: when it gives none the rules apply
         differently (system-version only when `system_version_differs`: an entry doesn't resolve, or two name one
@@ -114,7 +117,8 @@ class VersionRules:
         differs = [name for name in PARAMETERS if name != SYSTEM_VERSION or system_version_differs]
         if not any(given[name] for name in differs) or not evaluation.fhir_rules:
             return None
-        return cls(evaluation, expansion.get_system_version_namespace(expansion.collection_version.parent_url), given)
+        return cls(
+            evaluation, expansion.get_system_version_namespace(expansion.collection_version.parent_url), given, is_lock)
 
     @cached_property
     def system_version(self):
@@ -142,6 +146,8 @@ class VersionRules:
             version, _ = self.evaluation.resolve(klass, url, self.namespace, spec)
             if self.evaluation.hides(version):  # at request time, one its caller can't view is one not found
                 version = klass()
+            if name == SYSTEM_VERSION and self.is_lock and not version.id:
+                continue  # a lock whose version is gone: references fall back, as without the rules
             alone = repository_of(klass, url, self.namespace, self.evaluation) if (
                 is_canonical_uri(url) or not version.id) else None
             repository = repository_key(version) if version.id else alone

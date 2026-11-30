@@ -2364,11 +2364,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         for version in include_system_versions:
             for key in (repository_key(version), drop_version(version.uri)):
                 versions_by.setdefault(key, set()).add(version.id)
-        system_version_differs = bool(unresolved_system_versions) or system_versions_held_apart or any(
-            len(ids) > 1 for ids in versions_by.values())
-        version_rules = VersionRules.of(self, build_evaluation, system_version_differs) if should_reevaluate else None
+        # built with lock, its system-version is the lock: an entry that no longer resolves (its version deleted)
+        # leaves references to their default under the rules too, as without them (LOCK-5)
+        is_lock_built = self.built_with == VERSION_EXPANSION_LOCK
+        system_version_differs = (bool(unresolved_system_versions) and not is_lock_built) or \
+            system_versions_held_apart or any(len(ids) > 1 for ids in versions_by.values())
+        version_rules = VersionRules.of(
+            self, build_evaluation, system_version_differs, is_lock=is_lock_built) if should_reevaluate else None
         value_set_versions = version_rules.value_set_versions if version_rules else None
-        if not version_rules:  # under the rules, one counts only where it decides a reference's version
+        if not version_rules or is_lock_built:  # under the rules, one counts where it decides a reference's version
             unresolved_repo_versions += unresolved_system_versions
 
         def get_ref_system_version(ref):
