@@ -641,6 +641,13 @@ class LockTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(self.members(expansion), {'code1', 'code2', 'code3'})
         self.assertEqual(self.rebuild(version, expansion), {'code1', 'code2', 'code3'})
 
+    def test_a_version_named_like_the_wildcard_after_the_lock_doesn_t_replace_its_pick(self):
+        self.reference(system=CODE_SYSTEM, version='1.x')
+        self.assertEqual(self.expand(ON), self.EVERY_CODE)
+        version, expansion = self.lock()
+        self.release('1.x', 'code1', released=False)
+        self.assertEqual(self.rebuild(version, expansion), self.EVERY_CODE)
+
     def test_a_kept_pick_deleted_is_a_deleted_lock(self):
         self.reference(system=CODE_SYSTEM, version='1.x')
         self.expand(ON)
