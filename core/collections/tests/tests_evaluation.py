@@ -540,6 +540,19 @@ class RequestTimeVisibilityTest(OCLTestCase):
         with ExpansionEvaluation().at_request_time(seconds=30) as evaluation, self.assertRaises(PermissionDenied):
             Expansion.build_at_request_time(private_collection, evaluation)
 
+    def test_a_legacy_collection_with_two_owners_is_built_only_as_its_api_views_allow(self):
+        """An old private row with both an organization and a user: its user, outside the organization, can't view it
+        through the API, so it isn't built for them either"""
+        user = UserProfileFactory()
+        legacy = OrganizationCollectionFactory(public_access=ACCESS_TYPE_NONE)
+        Collection.objects.filter(id=legacy.id).update(user=user)
+        legacy.refresh_from_db()
+        self.assertFalse(legacy.has_view_access(user))
+        self.assertTrue(legacy.can_view_all_content(user))
+        with ExpansionEvaluation(caller=user).at_request_time(seconds=30) as evaluation, \
+                self.assertRaises(PermissionDenied):
+            Expansion.build_at_request_time(legacy, evaluation)
+
     def test_what_the_caller_may_view_is_read_again_each_time_it_opens(self):
         """Access can change between two requests an evaluation answers"""
         evaluation = ExpansionEvaluation(caller=self.member)
