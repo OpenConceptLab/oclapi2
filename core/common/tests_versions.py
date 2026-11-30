@@ -5,7 +5,13 @@ several versions is the newest, by a version algorithm (semver per semver.org, i
 """
 from django.test import SimpleTestCase
 
-from core.common.versions import compare, is_wildcard, matches, newest, pick
+from core.common.versions import is_wildcard, matches, newest, order_key
+
+
+def compare(left, right, algorithm=None):
+    """-1, 0 or 1 as `left` is older than, as new as, or newer than `right`, by the order newest uses"""
+    key = order_key([left, right], algorithm)
+    return (key(left) > key(right)) - (key(left) < key(right))
 
 
 class MatchesTest(SimpleTestCase):
@@ -77,7 +83,7 @@ class CompareTest(SimpleTestCase):
         self.assertLess(compare('1.2', '1.10', 'an-expression'), 0)
 
 
-class NewestAndPickTest(SimpleTestCase):
+class NewestTest(SimpleTestCase):
     def test_newest(self):
         self.assertEqual(newest(['1.0.0', '1.2.0', '1.10.0']), '1.10.0')
         self.assertEqual(newest(['1.0.0', None, '0.1.0']), '1.0.0')
@@ -99,10 +105,13 @@ class NewestAndPickTest(SimpleTestCase):
         self.assertEqual(newest(['1', '\u00b2'], 'natural'), '\u00b2')
         self.assertEqual(newest(['2', '10'], 'natural'), '10')
 
-    def test_pick_the_newest_that_matches(self):
+    def test_the_newest_a_wildcard_names_by_a_declared_algorithm(self):
         known = ['1.0.0', '1.2.0', '2.4.0']
-        self.assertEqual(pick('1.x.x', known), '1.2.0')
-        self.assertEqual(pick('1.0.x', known), '1.0.0')
-        self.assertEqual(pick(None, known), '2.4.0')
-        self.assertEqual(pick('2.4.0', known), '2.4.0')
-        self.assertIsNone(pick('1', known))
+
+        def pick(spec):
+            return newest([version for version in known if matches(spec, version)], 'semver')
+        self.assertEqual(pick('1.x.x'), '1.2.0')
+        self.assertEqual(pick('1.0.x'), '1.0.0')
+        self.assertEqual(pick(None), '2.4.0')
+        self.assertEqual(pick('2.4.0'), '2.4.0')
+        self.assertIsNone(pick('1'))
