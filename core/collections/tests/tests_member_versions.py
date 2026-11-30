@@ -481,18 +481,20 @@ class MoreValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
         self.assertIn(('code4', 'HEAD'), self.members(ON))
 
     def unrecorded_rows(self):
-        """A row of code4 only release 3.0.0 holds (not HEAD), and an older row of code3 no version holds"""
+        """A row of code4 only release 3.0.0 holds (not HEAD), and an older row of code3 only a draft holds"""
         release_only = ConceptFactory(parent=self.source, mnemonic='code4', version='r3',
                                       versioned_object=self.heads['code4'])
         release_only.sources.set([self.release('3.0.0')])
         orphan = ConceptFactory(parent=self.source, mnemonic='code3', version='old',
                                 versioned_object=self.heads['code3'])
-        orphan.sources.clear()
+        orphan.sources.set([OrganizationSourceFactory(
+            mnemonic=self.source.mnemonic, organization=self.source.organization, version='4.0.0-draft',
+            released=False, canonical_url=CODE_SYSTEM)])
         return release_only, orphan
 
     def test_an_import_built_without_the_rules_holding_a_row_only_a_release_holds(self):
         """Its member that no version it recorded contains and that only a release holds is that release's member, not
-        HEAD's; one no active version holds is HEAD's"""
+        HEAD's; one no live release holds (only a draft) is HEAD's"""
         collection = self.value_set({'version': '1.0.0'}, evaluation=OFF)
         release_only, orphan = self.unrecorded_rows()
         collection.expansion.concepts.add(release_only, orphan)
