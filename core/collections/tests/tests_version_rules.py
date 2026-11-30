@@ -307,7 +307,8 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         self.expansion.save()
         lock = {'system-version': f'{CODE_SYSTEM}|1.0.0'}
         self.assertEqual(self.expand(ON, **lock), {'code1', 'code2'})
-        self.v100.delete()
+        with patch('core.common.models.delete_s3_objects'):
+            self.v100.delete()
         for evaluation in (ON, OFF):
             with self.subTest(fhir_rules=evaluation.fhir_rules):
                 self.assertEqual(self.expand(evaluation), {'code1', 'code2', 'code3'})
