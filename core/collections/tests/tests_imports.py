@@ -388,6 +388,13 @@ class ReadAsItIsTest(ImportsTestMixin, OCLTestCase):
         self.assertEqual(self.build(on()), {'code1'})
         self.assertEqual(self.build(on(), **{'check-system-version': f'{CODE_SYSTEM}|1.0.x'}), {'code1', 'code2'})
 
+    def test_its_own_force_system_version_for_another_code_system_changes_nothing(self):
+        stored = self.imported().expansion
+        stored.parameters = {'force-system-version': f'{OTHER_SYSTEM}|1.x'}
+        stored.save()
+        self.import_reference()
+        self.assertEqual(self.build(on(), **{'check-system-version': f'{CODE_SYSTEM}|1.0.x'}), {'code1'})
+
     def test_one_using_a_url_the_evaluation_has_content_of_its_own_for_is_evaluated_again(self):
         self.imported()
         self.import_reference()

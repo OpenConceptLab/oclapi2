@@ -388,11 +388,11 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         rules = self.rules
         if rules is None or not (rules.force or rules.system_version or rules.check):
             return True
-        # its own force-system-version may have taken a reference to another code system, which the versions it
-        # recorded don't tell
-        own_force = bool(version_parameters(stored.parameters)[FORCE_SYSTEM_VERSION])
-        used = list({used_version.id: used_version for used_version in stored.recorded_source_versions}.values())
         namespace = self.namespace_of(version)
+        # its own force-system-version, which may have taken a reference elsewhere, as its build applied it
+        own = version_parameters(stored.parameters)
+        own_rules = VersionRules(self.evaluation, namespace, own) if own[FORCE_SYSTEM_VERSION] else None
+        used = list({used_version.id: used_version for used_version in stored.recorded_source_versions}.values())
         for system, reference_version, resource_version, reference_namespace in version.references.exclude(
                 system=None).values_list('system', 'version', 'resource_version', 'namespace').distinct():
             reference = CollectionReference(
@@ -400,6 +400,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
                 namespace=reference_namespace)
             reference.set_evaluation(self.evaluation)
             reference.__dict__['resolution_namespace'] = reference_namespace or namespace
+            own_force = bool(own_rules and own_rules.force.find(*own_rules.keys_of(reference)))
             if rules.applies_to(reference) and not self.reference_holds(rules, reference, used, own_force):
                 return False
         return True
@@ -408,8 +409,8 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
     def reference_holds(rules, reference, used, own_force=False):
         """Whether a version parameter that applies to a reference leaves it as it was: the one source version `used`
         of its code system is the version the rules give it, and one check-system-version names. When it used none
-        or several (versions kept apart), or its expansion's own force-system-version may have taken it elsewhere
-        (`own_force`), which it used can't be told, so it doesn't hold"""
+        or several (versions kept apart), or its expansion's own force-system-version applies to it and may have taken
+        it elsewhere (`own_force`), which it used can't be told, so it doesn't hold"""
         rule = rules.rule_for(reference)
         check = rules.check.find(*rules.keys_of(reference))
         if not rule and not check:
