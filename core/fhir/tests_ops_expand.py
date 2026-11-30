@@ -34,6 +34,7 @@ from core.url_registry.tests_resolution import set_registry_toggle
 UNKNOWN_VALUE_SET = 'http://example.org/ocl-fhir-conformance/unknown-valueset'
 PINNED = 'https://example.org/fhir/ValueSet/pinned'
 DRAFTS = 'https://example.org/fhir/ValueSet/drafts'
+MOVED = 'https://example.org/fhir/ValueSet/moved'
 DRAFT_ONLY = 'http://example.org/fhir/CodeSystem/head-only'
 INFECTIOUS = {'system': CIEL, 'version': 'v2', 'code': '117053', 'display': 'Infectious enteritis'}
 RETIRED = {'system': CIEL, 'version': 'v2', 'code': '103', 'display': 'HIV antibody', 'inactive': True}
@@ -640,6 +641,16 @@ class ExpandCases(OpsCorpusMixin):
         named = collection(self.moh, 'unexpanded-public', 'v0', released=True)
         records(named.uri, named, release)
         answers(('/fhir', everyone[2:], not_expanded), ('/orgs/Acme', everyone[2:], not_expanded))
+        # a canonical URL that has come to name a public value set, recorded for another reference, still answers for
+        # the private one the expansion recorded with that canonical URL
+        expansion.evaluated_collection_versions.clear()
+        now_named = collection(self.acme, 'moved', canonical_url=MOVED)
+        collection(self.moh, 'moved', canonical_url=MOVED, public_access=ACCESS_TYPE_NONE)
+        self.register(MOVED, self.acme)
+        records(MOVED, now_named, collection(self.moh, 'moved', 'v1', released=True, canonical_url=MOVED,
+                                             public_access=ACCESS_TYPE_NONE))
+        answers(('/fhir', everyone, not_found), ('/orgs/Acme', everyone[:2], not_found),
+                ('/orgs/Acme', everyone[2:], not_expanded))
 
     def test_a_reference_to_a_code_system_the_base_does_not_show_answers_as_one_to_a_missing_code_system(self):
         """
@@ -658,11 +669,19 @@ class ExpandCases(OpsCorpusMixin):
         filtered = CollectionReference.objects.create(
             collection=self.fevers_v1, expression=f'{system}concepts/?concept=P1', system=system,
             filter=[{'property': 'concept', 'op': 'is-a', 'value': 'P1'}])
+        # two of the version's references with one expression: the one whose code system is hidden decides
+        shared = 'https://example.org/pinned/P1/7'
+        for include in (True, False):  # the include's code system public, the exclude's hidden
+            CollectionReference.objects.create(
+                collection=self.fevers_v1, expression=shared, system=self.ciel.uri if include else system, code='P1',
+                resource_version='7', include=include)
         requests = [('GET', '/fhir/ValueSet/$expand', {'url': FEVERS}, everyone),
                     ('GET', '/orgs/Acme/ValueSet/$expand', {'url': FEVERS}, everyone[:2])]
         missing_system = {'url': system, 'namespace': None, 'version': None, 'type': 'reference.system'}
         for entry, named in ((pinned.to_unresolved_resource_version(), 'OCL_UNKNOWN_CONCEPT_VERSION_EXP'),
-                             (filtered.to_unresolved_filter(), 'OCL_VS_EXP_FILTER_NOT_APPLIED')):
+                             (filtered.to_unresolved_filter(), 'OCL_VS_EXP_FILTER_NOT_APPLIED'),
+                             ({'url': shared, 'namespace': None, 'version': '7',
+                               'type': 'reference.resource_version'}, 'OCL_UNKNOWN_CONCEPT_VERSION_EXP')):
             with self.subTest(entry['type']):
                 expansion.unresolved_repo_versions = [entry]
                 expansion.save()
