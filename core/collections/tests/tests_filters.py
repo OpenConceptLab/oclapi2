@@ -7,7 +7,7 @@ from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, RESOURCE_VER
 from core.collections.dry_runs import ExpansionDryRun
 from core.collections.evaluation import ExpansionEvaluation, EvaluationTooCostly
 from core.collections.filters import compile_regex, FilterRegexError, value_texts, display_expression, HIERARCHY_OPS, \
-    fhir_spelling
+    fhir_spelling, DatabaseFilter
 from core.collections.models import CollectionReference, Collection
 from core.collections.parsers import CollectionReferenceExpressionStringParser
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
@@ -115,9 +115,11 @@ class DatabaseFilterTest(OCLTestCase):
         ConceptFactory(parent=source, mnemonic='50%')  # not percent-encoded: FHIR spells it as it is
         ConceptFactory(parent=source, mnemonic='child').parent_concepts.add(encoded)
         for op, value, expected in (
-                ('=', 'ND53.Y&XK70', ['ND53.Y%26XK70']), ('in', 'ND53.Y&XK70,1+1,a+b', ['1%2B1', 'ND53.Y%26XK70', 'a+b']),
+                ('=', 'ND53.Y&XK70', ['ND53.Y%26XK70']),
+                ('in', 'ND53.Y&XK70,1+1,a+b', ['1%2B1', 'ND53.Y%26XK70', 'a+b']),
                 ('not-in', 'ND53.Y&XK70,1+1', ['50%', 'a+b', 'child']), ('=', '50%', ['50%']),
-                ('=', 'ND53.Y%26XK70', []), ('not-in', 'ND53.Y%26XK70', ['1%2B1', '50%', 'ND53.Y%26XK70', 'a+b', 'child']),
+                ('=', 'ND53.Y%26XK70', []),
+                ('not-in', 'ND53.Y%26XK70', ['1%2B1', '50%', 'ND53.Y%26XK70', 'a+b', 'child']),
                 ('is-a', 'ND53.Y&XK70', ['ND53.Y%26XK70', 'child']), ('is-a', 'ND53.Y%26XK70', []),
                 ('is-not-a', 'ND53.Y&XK70', ['1%2B1', '50%', 'a+b']),
         ):
@@ -383,6 +385,34 @@ class DatabaseFilterTest(OCLTestCase):
         self.assertEqual(self.codes(('extras.blank', 'exists', 'true'), source=source), [])  # '' is no value
         self.assertEqual(self.codes(('extras.blank', 'exists', 'false'), source=source), [
             'blank', 'both', 'half', 'two', 'wrapped'])
+
+    def test_extras_are_matched_in_the_database_reading_only_what_containment_can_t_settle(self):
+        """The ids of a match stay in the database: only a Coding (= and in) or a list or an object (exists) is read,
+        to leave out one whose texts don't meet the op"""
+        source = OrganizationSourceFactory()
+        plain = ConceptFactory(parent=source, mnemonic='plain', extras={'CLASS': 'CHEM'})
+        coding = ConceptFactory(parent=source, mnemonic='coding', extras={'CLASS': {'code': 'CHEM'}})
+        both = ConceptFactory(parent=source, mnemonic='both', extras={'CLASS': {'code': 'CHEM', 'value': 'HEM'}})
+        listed_ = ConceptFactory(parent=source, mnemonic='listed', extras={'CLASS': ['CHEM']})
+        read = []
+        paged = DatabaseFilter.paged
+
+        def reading(database_filter, queryset, *fields):
+            for row in paged(database_filter, queryset, *fields):
+                read.append(row[0])
+                yield row
+
+        with patch.object(DatabaseFilter, 'paged', reading):
+            for op, value, expected, expected_read in (
+                    ('=', 'CHEM', ['coding', 'listed', 'plain'], [coding, both]),
+                    ('in', 'HEM', ['both'], []),  # its value, found by containment
+                    ('not-in', 'CHEM', ['both'], [coding, both]),
+                    ('exists', 'true', ['both', 'coding', 'listed', 'plain'], [coding, both, listed_])):
+                with self.subTest(op=op, value=value):
+                    read.clear()
+                    self.assertEqual(self.codes(('extras.CLASS', op, value), source=source), expected)
+                    self.assertEqual(sorted(read), sorted(concept.id for concept in expected_read))
+                    self.assertNotIn(plain.id, read)
 
     def test_descendent_leaf_through_a_cycle_back_to_the_root(self):
         source = OrganizationSourceFactory()

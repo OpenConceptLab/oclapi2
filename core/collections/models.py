@@ -1535,12 +1535,10 @@ class CollectionReference(models.Model):
                 queryset = database_filters.DatabaseFilter(
                     prop, filter_def['op'], filter_def['value'], self, walk_version,
                     declared=is_declared).apply(queryset)
-        ids = self._search_ids(queryset, search_entries) if search_entries else list(
-            queryset.values_list('id', flat=True))
+        ids = self._search_ids(queryset, search_entries) if search_entries else queryset.values('id')
         if self.version or self.valueset or self.is_static_transform or self.is_intensional_resource_versions_on():
             return Concept.objects.filter(id__in=ids)
-        return Concept.objects.filter(id__in=list(Concept.objects.filter(id__in=ids).values_list(
-            'versioned_object_id', flat=True)))
+        return Concept.objects.filter(id__in=Concept.objects.filter(id__in=ids).values('versioned_object_id'))
 
     def _search_ids(self, queryset, search_entries):
         """The ids of the queryset's concepts the search index finds for the (property, values) entries, a text search

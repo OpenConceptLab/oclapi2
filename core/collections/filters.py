@@ -23,7 +23,9 @@ from urllib.parse import quote
 
 import re2
 from django.conf import settings
-from django.db.models import Q, Exists, OuterRef, Subquery, Case, When, Value, IntegerField, F, Func, BooleanField
+from django.db.models import Q, Exists, OuterRef, Subquery, Case, When, Value, IntegerField, F, Func, BooleanField, \
+    CharField
+from django.db.models.fields.json import KeyTransform, KeyTextTransform
 from django.db.models.functions import Lower
 from django.db.models.lookups import In
 
@@ -86,9 +88,9 @@ def fhir_spelling(code):
 
 
 def stored_forms(code):
-    """The forms OCL stores a code in that FHIR spells as `code` (fhir_spelling): percent-encoded as OCL encodes reserved
-    characters (as core.fhir.ops.concepts.stored_codes), and as it is, unless it reads as percent-encoded (stored
-    ND53.Y%26XK70 is FHIR's ND53.Y&XK70, not ND53.Y%26XK70)"""
+    """The forms OCL stores a code in that FHIR spells as `code` (fhir_spelling): percent-encoded as OCL encodes
+    reserved characters (as core.fhir.ops.concepts.stored_codes), and as it is, unless it reads as percent-encoded
+    (stored ND53.Y%26XK70 is FHIR's ND53.Y&XK70, not ND53.Y%26XK70)"""
     forms = [quote(code, safe=''), quote(code)]
     return list(dict.fromkeys([code, *forms] if fhir_spelling(code) == code else forms))
 
@@ -138,9 +140,13 @@ def is_property(prop):
 
 
 def json_candidates(text):
-    """JSON an extras value contains whenever one of its texts (value_texts) is `text`, so a containment search on them
-    finds every such value (and some others, which value_texts then rules out)"""
-    items = [text, {'code': text}]
+    """
+    (exact, coded): JSON an extras value contains whenever one of its texts (value_texts) is `text`, so a containment
+    search on them finds every such value. One that contains an exact form has the text. One that contains only a
+    coded form (a Coding with the text as its code) has it unless that Coding also has a value, which value_texts reads
+    instead.
+    """
+    items = [text]
     if text in BOOLEAN_TEXTS:
         items.append(text == 'true')
     if JSON_NUMBER.fullmatch(text):
@@ -150,7 +156,10 @@ def json_candidates(text):
             number = None
         if number is not None and value_texts(number) == [text]:  # as JSON writes it: 2, not 2e0, 2.0 or 1e309
             items.append(number)
-    return [form for item in items for form in (item, [item], {'value': item}, {'value': [item]})]
+
+    def forms(item):  # as it is, in a list, wrapped in an object with a value
+        return [item, [item], {'value': item}, {'value': [item]}]
+    return [form for item in items for form in forms(item)], forms({'code': text})
 
 
 def codes_ignore_case(version):
@@ -241,25 +250,19 @@ class DatabaseFilter:
 
     def apply_extras(self, queryset):
         """
-        An op on an extras value, by value_texts: the concepts with a value under the key whose texts meet it, found
-        by a containment search (which the database can index) and then checked one by one. A concept with none under
-        the key has no value: not-in and exists false keep it. A declared class or datatype property with no extras
-        value has the concept's own, compared as the index compares it (ignoring case).
+        An op on an extras value, by value_texts: the concepts with a value under the key whose texts meet it, in the
+        database. For = and in, a containment search (which the database can index) finds them (json_candidates); for
+        exists, a value's JSON type does: a string that isn't empty, a number or a boolean. Only the values that
+        search can't settle are read and checked by value_texts (an object or a list for exists, a Coding for = and
+        in), and only those that fail are listed, to leave out. A concept with none under the key has no value: not-in
+        and exists false keep it. A declared class or datatype property with no extras value has the concept's own,
+        compared as the index compares it (ignoring case).
         """
         key = self.extras_key
-        has_key = queryset.filter(extras__has_key=key)
-        if self.op == OP_EXISTS:  # a text that isn't empty
-            meets, candidates = any, has_key
-        else:
-            wanted = set(self.values)
-            meets = wanted.intersection
-            contains = Q(pk__in=[])
-            for text in self.values:
-                for candidate in json_candidates(text):
-                    contains |= Q(extras__contains={key: candidate})
-            candidates = has_key.filter(contains)
-        selected = [
-            concept_id for concept_id, extras in self.paged(candidates, 'extras') if meets(value_texts(extras[key]))]
+        candidates, unsettled, meets = self.extras_candidates(queryset.filter(extras__has_key=key))
+        failed = [concept_id for concept_id, extras in self.paged(unsettled, 'extras') if not meets(
+            value_texts(extras[key]))]
+        selected = Q(id__in=candidates.exclude(id__in=failed).values('id'))
         no_key = Q(extras__isnull=True) | ~Q(extras__has_key=key)
         if self.fallback_field and self.op == OP_EXISTS:
             own = ~Q(**{self.fallback_field: ''})
@@ -268,8 +271,27 @@ class DatabaseFilter:
         else:
             own = Q(pk__in=[])  # no value of its own
         if self.op == OP_NOT_IN or (self.op == OP_EXISTS and self.value == 'false'):
-            return queryset.filter((~no_key & ~Q(id__in=selected)) | (no_key & ~own))
-        return queryset.filter(Q(id__in=selected) | (no_key & own))
+            return queryset.filter((~no_key & ~selected) | (no_key & ~own))
+        return queryset.filter(selected | (no_key & own))
+
+    def extras_candidates(self, has_key):
+        """(the concepts the database finds, those of them it can't settle, what their texts must meet) for
+        apply_extras, of `has_key`, the concepts with a value under the key"""
+        key = self.extras_key
+        if self.op == OP_EXISTS:  # a text that isn't empty
+            typed = has_key.annotate(
+                extras_type=Func(KeyTransform(key, 'extras'), function='jsonb_typeof', output_field=CharField()),
+                extras_text=KeyTextTransform(key, 'extras'))
+            return (typed.exclude(extras_type='null').exclude(extras_type='string', extras_text=''),
+                    typed.filter(extras_type__in=('array', 'object')), any)
+        exact, coded = Q(pk__in=[]), Q(pk__in=[])
+        for text in self.values:
+            exact_forms, coded_forms = json_candidates(text)
+            for form in exact_forms:
+                exact |= Q(extras__contains={key: form})
+            for form in coded_forms:
+                coded |= Q(extras__contains={key: form})
+        return has_key.filter(exact | coded), has_key.filter(coded).exclude(exact), set(self.values).intersection
 
     def match_criterion(self):
         """A Q for the concepts with any of the values"""
@@ -356,14 +378,14 @@ class DatabaseFilter:
             return queryset if self.op == 'is-not-a' else queryset.none()
         walked = self.walk(root)
         if self.op == 'descendent-leaf':  # a descendant's children are walked too, or are the root, in a cycle
-            walked -= set(Concept.get_level_hierarchy_queryset(
-                list(Concept.objects.filter(id__in=walked)), 'parent_concepts', self.version,
+            walked = walked.exclude(id__in=Concept.get_level_hierarchy_queryset(
+                list(walked), 'parent_concepts', self.version,
                 {'expansion_set': self.version.expansion} if self.version.is_collection else {'sources': self.version}
-            ).values_list('id', flat=True))
+            ).values('id'))
         if self.op in ('descendent-of', 'child-of', 'descendent-leaf'):
-            walked.discard(root.id)
+            walked = walked.exclude(id=root.id)
         # matched by concept: the reference's own rows of them (a transform reads HEAD's latest versions)
-        concepts = set(Concept.objects.filter(id__in=walked).values_list('versioned_object_id', flat=True))
+        concepts = walked.filter(versioned_object_id__isnull=False).values('versioned_object_id')
         if self.op == 'is-not-a':
             return queryset.exclude(versioned_object_id__in=concepts)
         return queryset.filter(versioned_object_id__in=concepts)
@@ -387,8 +409,9 @@ class DatabaseFilter:
         return concepts.filter(In(Lower('mnemonic'), [form.lower() for form in forms])).order_by('-id').first()
 
     def walk(self, root):
-        """The ids of the concepts the walk from the root reaches, the root's own included. At request time, one past
-        REFERENCE_HIERARCHY_FILTER_LIMIT concepts is too costly; otherwise (a build or an add) a walk is whole"""
+        """The concepts the walk from the root reaches, the root's own included, as $cascade answers them. At request
+        time, one past REFERENCE_HIERARCHY_FILTER_LIMIT concepts is too costly; otherwise (a build or an add) a walk is
+        whole"""
         limit = settings.REFERENCE_HIERARCHY_FILTER_LIMIT if self.reference.evaluation.is_request_time else None
         result = root.cascade(
             repo_version=self.version, source_mappings=False, source_to_concepts=True, cascade_mappings=False,
@@ -398,4 +421,4 @@ class DatabaseFilter:
         if result['truncated']:
             raise EvaluationTooCostly(
                 f"The filter '{self.prop} {self.op} {self.value}' selects more than {limit} concepts.")
-        return set(result['concepts'].values_list('id', flat=True))
+        return result['concepts']
