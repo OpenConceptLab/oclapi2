@@ -26,7 +26,8 @@ from core.collections.constants import (
     VERSION_EXPANSION_LATEST, REFERENCE_FOUND_NOTHING, REFERENCE_VERSION_NOT_HELD, REFERENCE_EXCLUDED_BY_PARAMETERS,
     REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_NOT_SAVED_VALUESET_NOT_FOUND_FMT,
     REFERENCE_NOT_SAVED_VALUESET_NOT_EXPANDED_FMT, REFERENCE_FILTER_NOT_APPLIED, UNRESOLVED_FILTER_TYPE,
-    EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS)
+    EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS,
+    REFERENCE_SEARCH_OPTIONS_TOGGLE)
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
 from core.collections.parsers import CollectionReferenceParser
 from core.collections.translators import CollectionReferenceTranslator
@@ -1194,12 +1195,13 @@ class CollectionReference(models.Model):
         """What a `q` value matches, with the filter's search options applied as the search API applies them: exact
         matches, or wildcard matches too when excludeWildcard is false, or fuzzy matches too when excludeFuzzy is
         false (a reference matches exactly unless its filter says otherwise); searchMapCodes false leaves out map
-        codes. A filter with search options came from a search URL, so its text is read as the search API reads its
-        own (trimmed, quotes dropped), as are wildcard and fuzzy matches; a `q` alone is matched as it is"""
+        codes. With REFERENCE_SEARCH_OPTIONS_TOGGLE on, a filter with search options came from a search URL, so its
+        text is read as the search API reads its own (trimmed, quotes dropped); wildcard and fuzzy matches always
+        read it so. A `q` alone, or any `q` with the toggle off, is matched as it is"""
         text = str(val).strip().replace('"', '').replace("'", '')
         has_options = any(
             self.get_search_modifier(filter_def.get('property'))
-            for filter_def in self.filter or [])  # pylint:disable=not-an-iterable
+            for filter_def in self.filter or []) and self.is_search_options_on()  # pylint:disable=not-an-iterable
         include_wildcard = self.has_param_in_filter(EXCLUDE_WILDCARD_SEARCH_PARAM, FALSEY)
         include_fuzzy = self.has_param_in_filter(EXCLUDE_FUZZY_SEARCH_PARAM, FALSEY)
         exclude_search_map_codes = self.has_param_in_filter(SEARCH_MAP_CODES_PARAM, FALSEY)
@@ -1223,9 +1225,9 @@ class CollectionReference(models.Model):
             criterion = _criterion if criterion is None else criterion | _criterion
         return criterion
 
-    # a pasted search URL's search options: they change how `q` matches, or what each result shows, never which
-    # field a filter matches, so a filter of search options alone selects everything the reference's system or
-    # value set has, as that search with no `q` lists it
+    # a pasted search URL's search options: with REFERENCE_SEARCH_OPTIONS_TOGGLE on, they change how `q` matches, or
+    # what each result shows, never which field a filter matches, so a filter of search options alone selects what a
+    # reference with no filter selects, retired content included, as references did before Jul 2025
     SEARCH_MODIFIER_FILTER_PROPERTIES = (
         'exactMatch', EXCLUDE_WILDCARD_SEARCH_PARAM, EXCLUDE_FUZZY_SEARCH_PARAM, SEARCH_MAP_CODES_PARAM,
         INCLUDE_SEARCH_META_PARAM, VERBOSE_PARAM)
@@ -1243,20 +1245,25 @@ class CollectionReference(models.Model):
                      if prop in (modifier, to_snake_case(modifier))), None)
 
     def get_filter_clause_property(self, filter_def):
-        """The property a filter entry matches on; None for a search option (excludeWildcard, exact_match and the
-        like, applied to `q`) or a parameter set aside; False for one that can't be applied: a property not
-        allowed, or an op not allowed"""
+        """The property a filter entry matches on; None for a search modifier (exact_match, verbose and the like) or
+        a parameter set aside; False for one that can't be applied: a property not allowed, or an op not allowed.
+        With REFERENCE_SEARCH_OPTIONS_TOGGLE on, every search option is set aside, in either spelling (applied to
+        `q`); with it off, excludeWildcard and the like are matched as fields, as before"""
         prop = filter_def.get('property')
         if filter_def.get('op') not in self.ALLOWED_FILTER_OPS or (
                 filter_def.get('op') == self.OPERATOR_IN and not self.get_filter_values(filter_def)):
             return False
-        if prop in self.NON_FILTER_SEARCH_PARAMS or self.get_search_modifier(prop):
+        if prop in self.NON_FILTER_SEARCH_PARAMS or (self.get_search_modifier(prop) and self.is_search_options_on()):
             return None
-        if prop and (prop.startswith('extras.') or prop in self.get_allowed_filter_properties()):
-            return prop
-        if prop and prop in self.get_allowed_filter_properties_but_need_case_switch():
-            return to_snake_case(prop)
-        return False
+        is_modifier = bool(prop) and (
+            to_snake_case(prop) == 'exact_match' or prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES)
+        if is_modifier or not prop or (
+                not prop.startswith('extras.') and prop not in self.get_allowed_filter_properties()):
+            if prop and prop in self.get_allowed_filter_properties_but_need_case_switch():
+                prop = to_snake_case(prop)
+            else:
+                return None if is_modifier else False
+        return prop
 
     def get_filter_errors(self):
         """Why each filter entry that can't be applied can't be, for a reference being saved. A reference to a
@@ -1269,7 +1276,7 @@ class CollectionReference(models.Model):
                 continue
             prop, operator = filter_def.get('property'), filter_def.get('op')
             is_known_property = prop and (
-                prop.startswith('extras.') or self.get_search_modifier(prop) or
+                prop.startswith('extras.') or prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES or
                 prop in self.get_allowed_filter_properties() or
                 prop in self.get_allowed_filter_properties_but_need_case_switch())
             if not is_known_property:
@@ -1316,7 +1323,7 @@ class CollectionReference(models.Model):
                     is_searched = True
             if has_unapplied:
                 return resource_klass.objects.none()  # an entry it can't apply never leaves the others to widen it
-            if not is_searched:
+            if not is_searched and self.is_search_options_on():
                 return queryset  # search options alone: all it has, as with no filter, indexed or not
             for ids in id_batches(queryset, 500):
                 # iterating on queryset because ES has max_clause limit default to 1024
@@ -1410,6 +1417,10 @@ class CollectionReference(models.Model):
     @staticmethod
     def is_expansion_locked_repo_version_on():
         return bool(Toggle.get(EXPANSION_LOCKED_REPO_VERSION_TOGGLE))
+
+    @staticmethod
+    def is_search_options_on():
+        return bool(Toggle.get(REFERENCE_SEARCH_OPTIONS_TOGGLE))
 
     @classmethod
     def atomic_when_locked(cls):
@@ -1684,7 +1695,7 @@ class CollectionReference(models.Model):
         return all(map(self.__is_valid_filter_schema, self.filter))
 
     def get_allowed_filter_properties(self):
-        common = ['q']
+        common = ['q', 'exact_match', 'exclude_wildcard', 'exclude_fuzzy', 'search_map_codes', 'include_search_meta']
         if self.is_concept:
             common = [*Concept.es_fields.keys(), *common]
         elif self.is_mapping:

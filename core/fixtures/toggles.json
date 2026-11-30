@@ -90,5 +90,19 @@
       "staging": true,
       "production": false
     }
+  },
+  {
+    "pk": 13,
+    "model": "toggles.toggle",
+    "fields": {
+      "is_active": true,
+      "name": "REFERENCE_SEARCH_OPTIONS_TOGGLE",
+      "dev": false,
+      "qa": false,
+      "demo": false,
+      "staging": false,
+      "who_staging": false,
+      "production": false
+    }
   }
 ]

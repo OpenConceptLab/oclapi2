@@ -24,6 +24,7 @@ from rest_framework.response import Response
 
 from core.collections.constants import SOURCE_TO_CONCEPTS, TRANSFORM_TO_RESOURCE_VERSIONS, TRANSFORM_TO_EXTENSIONAL, \
     EXPANSION_LOCKED_REPO_VERSION_TOGGLE, RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE, REFERENCE_FOUND_NOTHING, \
+    REFERENCE_SEARCH_OPTIONS_TOGGLE, \
     REFERENCE_VERSION_NOT_HELD, REFERENCE_EXCLUDED_BY_PARAMETERS, VERSION_EXPANSION_LOCK, VERSION_EXPANSION_LATEST, \
     REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_ALREADY_EXISTS, \
     REFERENCE_FILTER_NOT_APPLIED
@@ -51,7 +52,7 @@ from core.common.tasks import update_source_active_concepts_count, update_source
     update_active_count
 from core.common.tests import OCLTestCase, OCLAPITestCase, OCLAPITransactionTestCase
 from core.common.utils import to_owner_uri, get_falsy_values, drop_version, get_export_key_pattern, \
-    to_snake_case
+    to_snake_case, es_to_pks
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept, HierarchicalConcepts
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
@@ -945,6 +946,11 @@ class CollectionTest(OCLTestCase):
         self.assertEqual(version1.expansions.count(), 1)
         self.assertEqual(version1.expansion.mnemonic, 'autoexpand-seemr-Cv1')
         self.assertTrue(version1.expansion.is_auto_generated)
+
+
+def search_options_toggle(on=True):
+    """REFERENCE_SEARCH_OPTIONS_TOGGLE on (or off) for a test or a block"""
+    return patch.object(CollectionReference, 'is_search_options_on', staticmethod(lambda: on))
 
 
 @tag('es')
@@ -1855,15 +1861,6 @@ class CollectionReferenceTest(OCLTestCase):
                 ({'property': 'extras.nested', 'op': '='}, 'extras.nested'),
                 ({'property': 'q', 'op': 'in', 'value': 'a,b'}, 'q'),
                 ({'property': 'exact_match', 'op': '='}, None),
-                ({'property': 'exactMatch', 'op': '='}, None),
-                ({'property': 'excludeWildcard', 'op': '='}, None),
-                ({'property': 'exclude_wildcard', 'op': '='}, None),
-                ({'property': 'excludeFuzzy', 'op': '='}, None),
-                ({'property': 'exclude_fuzzy', 'op': '='}, None),
-                ({'property': 'includeSearchMeta', 'op': '='}, None),
-                ({'property': 'include_search_meta', 'op': '='}, None),
-                ({'property': 'searchMapCodes', 'op': '='}, None),
-                ({'property': 'search_map_codes', 'op': '='}, None),
                 ({'property': 'excludeWildcard', 'op': 'is-a'}, False),
                 ({'property': 'exclude__wildcard', 'op': '='}, False),
                 ({'property': 'excludewildcard', 'op': '='}, False),
@@ -1878,8 +1875,19 @@ class CollectionReferenceTest(OCLTestCase):
                 ({'property': 'concept_class', 'op': 'is-a'}, False),
                 ({'property': 'extras.nested', 'op': 'regex'}, False),
                 ({'property': 'concept_class', 'op': 'in', 'value': ''}, False)):
-            with self.subTest(filter_def=filter_def):
-                self.assertEqual(reference.get_filter_clause_property(filter_def), expected)
+            for toggle in (False, True):
+                with self.subTest(filter_def=filter_def, toggle=toggle), search_options_toggle(toggle):
+                    self.assertEqual(reference.get_filter_clause_property(filter_def), expected)
+        # search options: set aside with the toggle on; with it off, matched as fields, as before
+        for prop, field in (
+                ('exactMatch', 'exact_match'), ('excludeWildcard', 'exclude_wildcard'),
+                ('exclude_wildcard', 'exclude_wildcard'), ('excludeFuzzy', 'exclude_fuzzy'),
+                ('exclude_fuzzy', 'exclude_fuzzy'), ('includeSearchMeta', 'include_search_meta'),
+                ('include_search_meta', 'include_search_meta'), ('searchMapCodes', 'search_map_codes'),
+                ('search_map_codes', 'search_map_codes')):
+            for toggle, expected in ((False, field), (True, None)):
+                with self.subTest(prop=prop, toggle=toggle), search_options_toggle(toggle):
+                    self.assertEqual(reference.get_filter_clause_property({'property': prop, 'op': '='}), expected)
 
     def test_get_filter_errors(self):
         reference = CollectionReference(reference_type='concepts', filter=[
@@ -1893,14 +1901,16 @@ class CollectionReferenceTest(OCLTestCase):
             {'property': 'external_id', 'value': ' , ', 'op': 'in'},
         ])
 
-        self.assertEqual(reference.get_filter_errors(), [
-            "Filter property 'conceptclass' is not supported.",
-            "Filter op 'is-a' is not supported for property 'datatype'. Use one of: =, in.",
-            "Filter op 'is-a' is not supported for property 'includeSearchMeta'. Use one of: =, in.",
-            "Filter property 'concept' is not supported.",
-            "Filter op 'is-a' is not supported for property 'concept'. Use one of: =, in.",
-            "Filter op 'in' for property 'external_id' has no values.",
-        ])
+        for toggle in (False, True):
+            with self.subTest(toggle=toggle), search_options_toggle(toggle):
+                self.assertEqual(reference.get_filter_errors(), [
+                    "Filter property 'conceptclass' is not supported.",
+                    "Filter op 'is-a' is not supported for property 'datatype'. Use one of: =, in.",
+                    "Filter op 'is-a' is not supported for property 'includeSearchMeta'. Use one of: =, in.",
+                    "Filter property 'concept' is not supported.",
+                    "Filter op 'is-a' is not supported for property 'concept'. Use one of: =, in.",
+                    "Filter op 'in' for property 'external_id' has no values.",
+                ])
         self.assertEqual(CollectionReference(filter=None).get_filter_errors(), [])
         self.assertEqual(CollectionReference(filter=[
             {'property': 'q', 'value': 'x', 'op': '='}, {'property': 'page', 'value': '2', 'op': '='},
@@ -1968,7 +1978,7 @@ class CollectionReferenceTest(OCLTestCase):
 
         self.assertEqual(list(mappings.values_list('id', flat=True)), [mapping.id])
 
-    # what a pasted search URL's options look like, as a search with no text lists everything
+    # what a pasted search URL's options look like (TBv2's reference form adds its search's URL)
     SEARCH_URL_OPTIONS = [
         {'property': 'excludeWildcard', 'value': 'true', 'op': '='},
         {'property': 'excludeFuzzy', 'value': 'true', 'op': '='},
@@ -1979,6 +1989,7 @@ class CollectionReferenceTest(OCLTestCase):
     def snake_cased(filters):
         return [{**filter_def, 'property': to_snake_case(filter_def['property'])} for filter_def in filters]
 
+    @search_options_toggle()
     def test_get_concepts_search_options_without_q_select_the_whole_version(self):
         source = OrganizationSourceFactory()
         concepts = [ConceptFactory(parent=source), ConceptFactory(parent=source, concept_class='Procedure')]
@@ -1991,10 +2002,10 @@ class CollectionReferenceTest(OCLTestCase):
             return sorted(reference.get_concepts()[0].values_list('id', flat=True))
 
         unindexed = ConceptFactory(parent=source)
-        with patch('core.collections.models.es_to_pks') as es_to_pks:  # all it has, indexed or not
+        with patch('core.collections.models.es_to_pks') as searched:  # all it has, indexed or not
             self.assertEqual(
                 select(self.SEARCH_URL_OPTIONS), sorted(c.id for c in [*everything, unindexed]))
-        es_to_pks.assert_not_called()
+        searched.assert_not_called()
         everything.append(unindexed)
 
         for prop in (
@@ -2014,6 +2025,7 @@ class CollectionReferenceTest(OCLTestCase):
                     select([*filters, {'property': 'conceptClass', 'value': 'Procedure', 'op': '='}]),
                     [concepts[1].id])
 
+    @search_options_toggle()
     def test_get_concepts_search_options_without_q_select_what_no_filter_selects(self):
         source, release, _, _ = self.released_source_with_concepts()
         for system, toggle in ((source.uri, True), (release.uri, True), (release.uri, False)):
@@ -2026,6 +2038,7 @@ class CollectionReferenceTest(OCLTestCase):
                 self.assertEqual(ids, sorted(release.concepts.values_list('id', flat=True)))
                 self.assertEqual(ids, sorted(unfiltered.values_list('id', flat=True)))
 
+    @search_options_toggle()
     def test_get_mappings_search_options_without_q_select_the_whole_version(self):
         source = OrganizationSourceFactory()
         concept1 = ConceptFactory(parent=source)
@@ -2042,6 +2055,7 @@ class CollectionReferenceTest(OCLTestCase):
                 self.assertEqual(
                     sorted(reference.get_mappings().values_list('id', flat=True)), sorted(m.id for m in mappings))
 
+    @search_options_toggle()
     def test_get_concepts_q_applies_search_options_as_the_search_does(self):
         source = OrganizationSourceFactory()
         named = ConceptFactory(parent=source, mnemonic='c1', names=1, names__name='12345')
@@ -2085,6 +2099,7 @@ class CollectionReferenceTest(OCLTestCase):
             system=source.uri, created_by=source.created_by, filter=parser.to_reference_structure()[0]['filter'])
         self.assertEqual(list(reference.get_concepts()[0].values_list('id', flat=True)), [headache.id])
 
+    @search_options_toggle()
     def test_get_concepts_q_with_search_map_codes_false_leaves_out_map_codes(self):
         source = OrganizationSourceFactory()
         concept = ConceptFactory(parent=source, mnemonic='c1', names=1, names__name='Alpha')
@@ -2105,6 +2120,7 @@ class CollectionReferenceTest(OCLTestCase):
             with self.subTest(prop=prop):
                 self.assertEqual(select({'property': prop, 'value': 'false', 'op': '='}), [])
 
+    @search_options_toggle()
     def test_get_concepts_q_alone_matches_its_text_as_it_is(self):
         source = OrganizationSourceFactory()
         concept = ConceptFactory(parent=source, mnemonic='c1', names=1, names__name='Alpha')
@@ -2124,6 +2140,7 @@ class CollectionReferenceTest(OCLTestCase):
         # from a search URL: read as the search reads it, quotes dropped (AB12 isn't the code)
         self.assertEqual(select("AB'12", *self.SEARCH_URL_OPTIONS), [])
 
+    @search_options_toggle()
     def test_get_concepts_q_from_a_search_url_reads_its_text_as_the_search_does(self):
         source = OrganizationSourceFactory()
         concept = ConceptFactory(parent=source, mnemonic='c1', names=1, names__name='Alpha')
@@ -2142,6 +2159,72 @@ class CollectionReferenceTest(OCLTestCase):
         for options in (self.SEARCH_URL_OPTIONS, self.snake_cased(self.SEARCH_URL_OPTIONS)):
             with self.subTest(options=options):
                 self.assertEqual(select(*options), [concept.id])
+
+    @search_options_toggle(False)
+    def test_get_concepts_search_options_with_the_toggle_off_select_as_before(self):
+        source = OrganizationSourceFactory()
+        concept = ConceptFactory(parent=source, mnemonic='c1', names=1, names__name='Alpha')
+        target = ConceptFactory(parent=OrganizationSourceFactory(), mnemonic='MAPCODE9')
+        MappingFactory(
+            from_concept=concept, to_concept=target, to_concept_code=target.mnemonic, parent=source, map_type='SAME-AS')
+        ConceptDocument().update([concept])
+        verbose = {'property': 'verbose', 'value': 'true', 'op': '='}
+        quoted_q = {'property': 'q', 'value': ' "MAPCODE9" ', 'op': '='}
+
+        def select(*filters):
+            reference = CollectionReference(system=source.uri, created_by=source.created_by, filter=list(filters))
+            return list(reference.get_concepts()[0].values_list('id', flat=True))
+
+        # matched as fields the index doesn't have, so they select nothing, with a `q` or without
+        for options in (self.SEARCH_URL_OPTIONS, self.snake_cased(self.SEARCH_URL_OPTIONS)):
+            with self.subTest(options=options):
+                self.assertEqual(select(*options), [])
+                self.assertEqual(select({'property': 'q', 'value': 'MAPCODE9', 'op': '='}, *options), [])
+        # verbose is set aside, and the rest is still searched in the index; `q` is read as it is
+        with patch('core.collections.models.es_to_pks', wraps=es_to_pks) as searched:
+            self.assertEqual(select(verbose), [concept.id])
+        searched.assert_called()
+        self.assertEqual(select(quoted_q, verbose), [])
+        with search_options_toggle():
+            self.assertEqual(select(quoted_q, verbose), [concept.id])
+
+    @patch('core.common.tasks.export_collection')
+    def test_search_options_alone_in_an_expansion_by_the_toggle(self, _):
+        source = OrganizationSourceFactory()
+        active = ConceptFactory(parent=source)
+        retired = ConceptFactory(parent=source, retired=True)
+        ConceptDocument().update([active, retired])
+        head = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+        head.expansion_uri = expansion.uri
+        head.save()
+
+        def members():
+            return sorted(expansion.concepts.values_list('versioned_object_id', flat=True))
+
+        with search_options_toggle(False):
+            head.add_references([CollectionReference(
+                system=source.uri, reference_type='concepts', created_by=head.created_by,
+                filter=self.SEARCH_URL_OPTIONS)], head.created_by)
+        self.assertEqual(members(), [])  # as before: nothing
+        with search_options_toggle():
+            expansion.seed_children(index=False, force_reevaluate=True)
+        # a rebuild with the toggle on: the whole version, retired included, as references held before Jul 2025
+        self.assertEqual(members(), sorted([active.versioned_object_id, retired.versioned_object_id]))
+        with search_options_toggle(False):
+            expansion.seed_children(index=False, force_reevaluate=True)
+        self.assertEqual(members(), [])  # a rebuild with it off empties it, as on master
+
+    def test_search_options_toggle_is_off_everywhere(self):
+        with open('core/fixtures/toggles.json', encoding='utf-8') as file:
+            fields = next(
+                toggle['fields'] for toggle in json.load(file)
+                if toggle['fields']['name'] == REFERENCE_SEARCH_OPTIONS_TOGGLE)
+        self.assertEqual(
+            [env for env in ('dev', 'qa', 'demo', 'staging', 'who_staging', 'production') if fields[env]], [])
+        self.assertFalse(CollectionReference.is_search_options_on())
+        Toggle.objects.filter(name=REFERENCE_SEARCH_OPTIONS_TOGGLE).update(dev=True)
+        self.assertTrue(CollectionReference.is_search_options_on())
 
     @staticmethod
     def released_source_with_concepts():
@@ -2632,7 +2715,7 @@ class CollectionReferenceTest(OCLTestCase):
         props = list(
             CollectionReference(reference_type='concepts').get_allowed_filter_properties_but_need_case_switch())
         self.assertIn('conceptClass', props)
-        self.assertNotIn('excludeWildcard', props)
+        self.assertIn('excludeWildcard', props)
 
     def test_get_related_uris(self):
         source = OrganizationSourceFactory()
