@@ -458,9 +458,15 @@ class DatabaseFilterTest(OCLTestCase):
         self.assertEqual(self.codes(('extras.7', 'exists', 'true'), source=source), [])  # '' is no value
         self.assertEqual(self.codes(('extras.123', '=', 'yes'), source=source), ['present'])
         listed_ = ConceptFactory(parent=source, mnemonic='listed')
-        Concept.objects.filter(id=listed_.id).update(extras=['123'])  # not an object: no value under any key
+        Concept.objects.filter(id=listed_.id).update(extras=['123', '0'])  # not an object: no value under any key
         self.assertEqual(self.codes(('extras.123', 'exists', 'false'), source=source), ['absent', 'listed'])
         self.assertEqual(self.codes(('extras.123', 'not-in', 'yes'), source=source), ['absent', 'listed'])
+        self.assertEqual(self.codes(('extras.0', 'exists', 'true'), source=source), [])  # not the list's first item
+        declares = OrganizationSourceFactory(properties=[{'code': 'datatype'}])
+        own = ConceptFactory(parent=declares, mnemonic='own', datatype='Text')
+        Concept.objects.filter(id=own.id).update(extras=['datatype'])
+        self.assertEqual(self.codes(('datatype', 'exists', 'true'), source=declares), ['own'])  # the concept's own
+        self.assertEqual(self.codes(('datatype', 'exists', 'false'), source=declares), [])
 
     def test_descendent_leaf_through_a_cycle_back_to_the_root(self):
         source = OrganizationSourceFactory()

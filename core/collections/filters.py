@@ -270,7 +270,7 @@ class DatabaseFilter:
             value_texts(extras[key]))]
         if failed:
             selected &= ~Q(id__in=failed)
-        no_key = Q(extras__isnull=True) | ~Q(extras__has_key=key)
+        no_key = Q(extras__isnull=True) | ~self.key_criterion()
         if self.fallback_field and self.op == OP_EXISTS:
             own = ~Q(**{self.fallback_field: ''})
         elif self.fallback_field:
@@ -281,15 +281,20 @@ class DatabaseFilter:
             return queryset.filter((~no_key & ~selected) | (no_key & ~own))
         return queryset.filter(selected | (no_key & own))
 
+    def key_criterion(self):
+        """A Q for the concepts whose extras, an object, have the key (in Postgres a list's strings have it too)"""
+        return Q(extras__has_key=self.extras_key) & Q(Exact(
+            Func(F('extras'), function='jsonb_typeof', output_field=CharField()), 'object'))
+
     def extras_criteria(self):
         """(a Q for the concepts the database finds with a value under the key that meets the op, a Q for those of them
         it can't settle, what their texts must meet) for apply_extras. Plain conditions, not subqueries of the
         queryset, so each filter adds its own and nothing more"""
         key = self.extras_key
-        has_key = Q(extras__has_key=key)
+        has_key = self.key_criterion()
         if self.op == OP_EXISTS:  # a text that isn't empty
-            # the key as text whatever it looks like: a key transform reads a numeric one as a list index. 'null' when
-            # there's none to read (extras that are a list, not an object), so no condition on it is unknown
+            # the key as text whatever it looks like: a key transform reads a numeric one as a list index; 'null' when
+            # there's none to read, so no condition on it is unknown
             value_type = Coalesce(Func(Func(
                 F('extras'), Value(key, output_field=CharField()), function='jsonb_extract_path',
                 output_field=JSONField()), function='jsonb_typeof', output_field=CharField()), Value('null'))
