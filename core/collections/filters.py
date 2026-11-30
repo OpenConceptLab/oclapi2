@@ -14,11 +14,12 @@ fields stay on the index.
   concept, also its hierarchy (HIERARCHY_OPS), walked with $cascade: hierarchy only, through retired concepts,
   complete or too costly: at request time, a walk past REFERENCE_HIERARCHY_FILTER_LIMIT concepts raises
   EvaluationTooCostly.
-- Codes are matched ignoring case when the source says it isn't case-sensitive. A regex on codes matches a code as FHIR
-  spells it: OCL stores one with reserved characters percent-encoded (ICD-11's ND53.Y&XK70 as ND53.Y%26XK70).
+- Codes are matched ignoring case when the source says it isn't case-sensitive. Every op on codes compares a code as
+  FHIR spells it: OCL stores one with reserved characters percent-encoded (ICD-11's ND53.Y&XK70 as ND53.Y%26XK70).
 """
 import json
 import re
+from urllib.parse import quote
 
 import re2
 from django.conf import settings
@@ -82,6 +83,14 @@ def fhir_spelling(code):
     """A stored code as FHIR spells it, decoded as core.fhir.ops.concepts.fhir_code decodes it (percent-encoding only:
     a + stays a +)"""
     return decode_string(code, plus=False)
+
+
+def stored_forms(code):
+    """The forms OCL stores a code in that FHIR spells as `code` (fhir_spelling): percent-encoded as OCL encodes reserved
+    characters (as core.fhir.ops.concepts.stored_codes), and as it is, unless it reads as percent-encoded (stored
+    ND53.Y%26XK70 is FHIR's ND53.Y&XK70, not ND53.Y%26XK70)"""
+    forms = [quote(code, safe=''), quote(code)]
+    return list(dict.fromkeys([code, *forms] if fhir_spelling(code) == code else forms))
 
 
 def listed(value):
@@ -265,9 +274,10 @@ class DatabaseFilter:
     def match_criterion(self):
         """A Q for the concepts with any of the values"""
         values = self.values
-        if self.prop in CODE_PROPERTIES:
-            return Q(In(Lower('mnemonic'), [code.lower() for code in values])) if self.ignores_case else Q(
-                mnemonic__in=values)
+        if self.prop in CODE_PROPERTIES:  # as FHIR spells it, as a regex reads it
+            forms = [form for code in values for form in stored_forms(code)]
+            return Q(In(Lower('mnemonic'), [form.lower() for form in forms])) if self.ignores_case else Q(
+                mnemonic__in=forms)
         field, ignore_case = DATABASE_FIELDS[self.prop]
         if self.prop in BOOLEAN_FIELDS:
             wanted = {text == 'true' for text in values if text in BOOLEAN_TEXTS}
@@ -359,7 +369,8 @@ class DatabaseFilter:
         return queryset.filter(versioned_object_id__in=concepts)
 
     def find_root(self):
-        """The version's concept with the filter's code: the newest row, one with the code's own case first"""
+        """The version's concept with the filter's code, as FHIR spells it: the newest row, one with the code's own case
+        first"""
         if self.version.is_collection:
             expansion = self.version.expansion
             if not expansion:
@@ -369,10 +380,11 @@ class DatabaseFilter:
             concepts = self.version.concepts.filter(is_active=True)
             if self.version.is_head:
                 concepts = concepts.filter(id=F('versioned_object_id'))
-        root = concepts.filter(mnemonic=self.value).order_by('-id').first()
+        forms = stored_forms(self.value)  # the code as FHIR spells it, as a regex reads it
+        root = concepts.filter(mnemonic__in=forms).order_by('-id').first()
         if root or not self.ignores_case:
             return root
-        return concepts.filter(mnemonic__iexact=self.value).order_by('-id').first()
+        return concepts.filter(In(Lower('mnemonic'), [form.lower() for form in forms])).order_by('-id').first()
 
     def walk(self, root):
         """The ids of the concepts the walk from the root reaches, the root's own included. At request time, one past

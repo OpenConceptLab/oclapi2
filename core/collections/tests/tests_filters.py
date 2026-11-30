@@ -106,6 +106,28 @@ class DatabaseFilterTest(OCLTestCase):
         self.assertEqual(self.codes(('code', 'regex', '.*%.*'), source=source), [])
         self.assertEqual([fhir_spelling(code) for code in stored], [fhir_code(code) for code in stored])
 
+    def test_every_code_op_compares_the_code_as_fhir_spells_it(self):
+        """=, in, not-in and a hierarchy's root read a stored code as regex does: as FHIR spells it, decoded"""
+        source = OrganizationSourceFactory()
+        encoded = ConceptFactory(parent=source, mnemonic='ND53.Y%26XK70')
+        ConceptFactory(parent=source, mnemonic='1%2B1')
+        ConceptFactory(parent=source, mnemonic='a+b')
+        ConceptFactory(parent=source, mnemonic='50%')  # not percent-encoded: FHIR spells it as it is
+        ConceptFactory(parent=source, mnemonic='child').parent_concepts.add(encoded)
+        for op, value, expected in (
+                ('=', 'ND53.Y&XK70', ['ND53.Y%26XK70']), ('in', 'ND53.Y&XK70,1+1,a+b', ['1%2B1', 'ND53.Y%26XK70', 'a+b']),
+                ('not-in', 'ND53.Y&XK70,1+1', ['50%', 'a+b', 'child']), ('=', '50%', ['50%']),
+                ('=', 'ND53.Y%26XK70', []), ('not-in', 'ND53.Y%26XK70', ['1%2B1', '50%', 'ND53.Y%26XK70', 'a+b', 'child']),
+                ('is-a', 'ND53.Y&XK70', ['ND53.Y%26XK70', 'child']), ('is-a', 'ND53.Y%26XK70', []),
+                ('is-not-a', 'ND53.Y&XK70', ['1%2B1', '50%', 'a+b']),
+        ):
+            with self.subTest(op=op, value=value):
+                self.assertEqual(self.codes(('concept', op, value), source=source), expected)
+        insensitive = OrganizationSourceFactory(case_sensitive=False)
+        ConceptFactory(parent=insensitive, mnemonic='ND53.Y%26XK70')
+        self.assertEqual(self.codes(('code', '=', 'nd53.y&xk70'), source=insensitive), ['ND53.Y%26XK70'])
+        self.assertEqual(self.codes(('code', 'is-a', 'nd53.y&xk70'), source=insensitive), ['ND53.Y%26XK70'])
+
     def test_keyword_fields_as_the_index_matches_them(self):
         self.assertEqual(self.codes(('concept_class', '=', 'DIAGNOSIS')), ['A1', 'c3'])  # case ignored
         self.assertEqual(self.codes(('conceptClass', 'in', 'symptom,test')), ['B2', 'D4', 'E5'])
