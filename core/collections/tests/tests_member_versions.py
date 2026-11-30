@@ -243,7 +243,7 @@ class ExclusionsTest(MemberVersionsTestMixin, OCLTestCase):
         self.reference(version='1.0.0', filter=[{'property': 'concept_class', 'op': '=', 'value': 'Other'}],
                        include=False)
         with patch('core.collections.models.CollectionReference._apply_filters',
-                   lambda reference, queryset, _: queryset.filter(concept_class='Other')):
+                   lambda reference, queryset, *_: queryset.filter(concept_class='Other')):
             self.assertEqual(self.members(ON), ALL - {('code3', '1.0.0')})
 
     def test_an_exclusion_of_a_concept_version(self):
