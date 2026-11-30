@@ -357,6 +357,21 @@ class ReadAsItIsTest(ImportsTestMixin, OCLTestCase):
         self.import_reference()
         self.assertEqual(self.build(on()), {'code1'})
 
+    def test_one_that_kept_two_versions_apart_is_evaluated_again_when_a_parameter_moves_one(self):
+        """force-system-version names 1.2.0, which it recorded, but its reference to 1.0.0 moves to it too"""
+        value_set = self.value_set(
+            VALUE_SET, [{'system': CODE_SYSTEM, 'version': '1.0.0'}, {'system': CODE_SYSTEM, 'version': '1.2.0'}],
+            ['code1', 'code3'], explicit=[self.v100, self.v120])
+        stored = value_set.expansion
+        Expansion.objects.filter(id=stored.id).update(versions_apart=True)
+        for code, version in (('code1', self.v100), ('code3', self.v120)):
+            ConceptMembership.objects.create(
+                expansion=stored, concept=self.concepts[code].get_latest_version(), source_version=version)
+        self.import_reference()
+        self.assertEqual(self.build(on()), {'code1', 'code3'})
+        self.assertEqual(
+            self.build(on(), **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2', 'code3'})
+
     def test_one_using_a_url_the_evaluation_has_content_of_its_own_for_is_evaluated_again(self):
         self.imported()
         self.import_reference()

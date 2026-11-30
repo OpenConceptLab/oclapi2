@@ -403,15 +403,21 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
 
     @staticmethod
     def reference_holds(rules, reference, used):
-        """Whether the version the rules give a reference is one of the source versions `used`, and its
-        check-system-version names each of them in its code system"""
+        """Whether a version parameter that applies to a reference leaves it as it was: the one source version `used`
+        of its code system is the version the rules give it, and one check-system-version names. When it used none
+        or several (versions kept apart), which it used can't be told, so it doesn't hold"""
         rule = rules.rule_for(reference)
-        if rule and (rule.version is None or rule.version.id not in {used_version.id for used_version in used}):
-            return False
         check = rules.check.find(*rules.keys_of(reference))
-        repository = reference.system_repository if check else None
-        return not check or not any(repository_key(used_version) == repository and not (
-            check.spec and matches(check.spec, used_version.version)) for used_version in used)
+        if not rule and not check:
+            return True
+        repository = reference.system_repository
+        in_its_system = [used_version for used_version in used if repository_key(used_version) == repository]
+        if len(in_its_system) != 1:
+            return False
+        used_version = in_its_system[0]
+        if rule and (rule.version is None or rule.version.id != used_version.id):
+            return False
+        return not check or bool(check.spec and matches(check.spec, used_version.version))
 
     def resolves_now(self, expansion):
         """(2): whether something it recorded as unresolved is what the evaluation's own content or a version
