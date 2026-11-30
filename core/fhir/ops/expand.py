@@ -267,7 +267,7 @@ def as_shown(entry, expansion, value_set, resolver):
             return {key: value for key, value in entry.items() if key != 'reason'}
     elif kind in (UNRESOLVED_RESOURCE_VERSION_TYPE, UNRESOLVED_FILTER_TYPE):
         for reference in value_set.references.filter(expression=entry.get('url')).exclude(system=None).exclude(
-                system=''):
+                system='').order_by('-include', 'id'):  # as the expansion evaluates them: includes, then excludes
             system = reference.resolve_expression_system_version
             if not (system and resolver.viewable_rows(Source).filter(id=system.id).exists()):
                 return {'url': reference.system, 'namespace': reference.resolution_namespace,
