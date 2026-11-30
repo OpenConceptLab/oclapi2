@@ -17,7 +17,7 @@ from psycopg2 import sql as psycopg2_sql
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, REFERENCE_FOUND_NOTHING, \
     REFERENCE_EXCLUDED_BY_PARAMETERS, RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE
 from core.collections.evaluation import ExpansionEvaluation, EvaluationTooCostly, EvaluationUnavailable, \
-    LINK_SEQUENCE_TABLES, link_sequence_usage, STATEMENT_TIMEOUT_MARGIN
+    LINK_SEQUENCE_TABLES, link_sequence_usage, STATEMENT_TIMEOUT_MARGIN, CodeReferenceBatch
 from core.collections.models import CollectionReference, Expansion, Collection, ExpansionTextFilterParameter
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
@@ -1166,3 +1166,17 @@ class NarrowedEvaluationTest(OCLTestCase):
         self.reference(version='v1', include=False)
         self.assertEqual(self.members(), {'c2', 'c3', 'c4'})
         self.assertEqual(self.members({'C1'}), set())
+
+    def test_a_batch_evaluated_again_under_another_narrowing_finds_only_what_it_keeps(self):
+        """Evaluated narrowed to c2, then to c1, a batch gives the reference to c2 nothing the second time, though its
+        first search found the concept"""
+        evaluation = ExpansionEvaluation(fhir_rules=True)
+        reference = CollectionReference(
+            collection=self.collection, system=self.source.uri, expression=self.source.uri, code='c2')
+        reference.set_evaluation(evaluation)
+        batch = CodeReferenceBatch([reference], evaluation=evaluation)
+        batch.add(reference, [self.source])
+        with evaluation.narrowed_to({'c2'}):
+            self.assertEqual(len(batch.evaluate()[0][2]), 1)
+        with evaluation.narrowed_to({'c1'}):
+            self.assertEqual(batch.evaluate()[0][2], set())

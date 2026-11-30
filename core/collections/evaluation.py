@@ -427,8 +427,8 @@ class CodeReferenceBatch:
                 # every code it was searched for that has no exact match, at once
                 self.search_folded(version, {
                     code for code in self.searched[version.id] - folded if (version.id, code) not in self.found})
-        return [
-            (reference, versions, {
+        return [  # a code narrowed away finds nothing, though a search under another narrowing found it
+            (reference, versions, set() if self.narrowed_out(decode_string(reference.code)) else {
                 self.found[key] for key in ((version.id, decode_string(reference.code)) for version in versions)
                 if key in self.found and self.viewable[(key[0], reference.evaluation.viewer_id(reference))]})
             for reference, versions in self.references]
