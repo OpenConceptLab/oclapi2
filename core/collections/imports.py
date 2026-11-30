@@ -452,7 +452,9 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         stored = self.default_expansion(version)
         parameters = self.parameters_for(version)
         if self.evaluation.is_request_time:
-            key = (version.id, json.dumps(parameters, sort_keys=True, default=str))
+            codes = self.evaluation.codes  # what it holds, narrowed to them (ExpansionEvaluation.narrowed_to)
+            key = (version.id, json.dumps(parameters, sort_keys=True, default=str),
+                   None if codes is None else frozenset(codes))
             if key not in self.evaluation.imports:  # not again for another expansion of this evaluation
                 with self.evaluation.importing((*self.chain, version.id)):
                     self.evaluation.imports[key] = Expansion.build_at_request_time(

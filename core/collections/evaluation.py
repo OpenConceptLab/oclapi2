@@ -115,7 +115,8 @@ class ExpansionEvaluation:
         self.own_expansion_ids = set()  # those built under it at request time (Expansion.build_at_request_time)
         self.viewable = {}  # (version class, version id, viewer id): what can_view answered while it's open
         self.built = {}  # expansion id: the version parameters it was built under at request time under this
-        self.imports = {}  # (collection version id, parameters): an import evaluated at request time under this
+        # (collection version id, parameters, the codes it's narrowed to): an import evaluated at request time under it
+        self.imports = {}
 
     def has_own(self, klass, url):  # pylint: disable=unused-argument
         """

@@ -330,6 +330,18 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
             self.assertEqual(len(evaluation.imports), 1)  # evaluated once for both
         self.assertEqual(Expansion.objects.count(), expansions)
 
+    def test_at_request_time_an_import_is_kept_for_the_codes_it_is_narrowed_to(self):
+        """One evaluated narrowed to some codes isn't what an expansion narrowed to others, or to none, reads"""
+        evaluation = on()
+        parameters = {'system-version': f'{CODE_SYSTEM}|1.2.0'}
+        with evaluation.at_request_time(30):
+            for codes in ({'code2'}, {'code3'}, None):
+                with evaluation.narrowed_to(codes):
+                    expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
+                self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)),
+                                 codes or {'code1', 'code2', 'code3'})
+            self.assertEqual(len(evaluation.imports), 3)
+
     def test_one_built_under_the_evaluation_with_the_same_parameters_is_read(self):
         """A carried value set's expansion, built at request time under the request's parameters"""
         evaluation = on()
