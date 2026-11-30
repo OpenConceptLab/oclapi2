@@ -458,7 +458,8 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
                     self.evaluation.imports[key] = Expansion.build_at_request_time(
                         version, self.evaluation, parameters, locks_of=stored)
             return self.evaluation.imports[key]
-        with self.evaluation.at_request_time(), self.evaluation.importing((*self.chain, version.id)):
+        # nothing it evaluates is kept, and it's evaluated as the stored build is, for its references' creators
+        with self.evaluation.at_request_time(for_caller=False), self.evaluation.importing((*self.chain, version.id)):
             return EvaluatedImport(
                 Expansion.build_at_request_time(version, self.evaluation, parameters, locks_of=stored))
 

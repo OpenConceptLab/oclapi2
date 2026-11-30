@@ -12,10 +12,11 @@ from mock import patch
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, VERSION_CHECK_FAILED_TYPE
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.health import ExpansionHealth
-from core.collections.models import CollectionReference, ExpansionParameters
+from core.collections.models import CollectionReference, ExpansionParameters, Expansion
 from core.collections.serializers import ExpansionParametersValidationMixin
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.collections.version_rules import Rules, VersionRule, canonical_key, held_apart, repository_key
+from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
 from core.common.models import ReferenceResolution
 from core.common.tests import OCLTestCase
 from core.common.utils import is_canonical_uri
@@ -25,6 +26,7 @@ from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.toggles.models import Toggle
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
+from core.users.tests.factories import UserProfileFactory
 
 CODE_SYSTEM = 'http://example.org/CodeSystem/version'
 VALUE_SET = 'http://example.org/ValueSet/version'
@@ -485,8 +487,8 @@ class HoldersEvaluation(ExpansionEvaluation):
     named, the latest release, never HEAD; with one named (decision 9), when the repository the resolver picks holds no
     version so named, the lowest-id other repository with the canonical URL that does"""
 
-    def __init__(self):
-        super().__init__(fhir_rules=True, resolution=ReleasesOnly())
+    def __init__(self, caller=None):
+        super().__init__(fhir_rules=True, resolution=ReleasesOnly(), caller=caller)
 
     def resolve(self, klass, url, namespace=None, version=None):
         found, entry = super().resolve(klass, url, namespace, version)
@@ -634,3 +636,72 @@ class HoldersTest(VersionRulesTestMixin, OCLTestCase):
         self.reference(system=self.source.uri, valueset=[VALUE_SET])
         self.assertEqual(self.expand(self.holders), set())
         self.assertEqual(self.expand(self.holders, **{'default-valueset-version': f'{VALUE_SET}|2.0.0'}), {'code2'})
+
+
+class RequestTimeVersionRulesTest(VersionRulesTestMixin, OCLTestCase):
+    """At request time, a release the caller can't view is answered as one not found, whichever rule gave it"""
+
+    def setUp(self):
+        super().setUp()
+        self.v110 = self.release('1.1.0', 'code1', public_access=ACCESS_TYPE_NONE)
+        self.member = UserProfileFactory()
+        self.source.organization.members.add(self.member)
+
+    def build(self, caller=None, evaluation=None, **parameters):
+        """(codes, unresolved entries, versions recorded) of a request-time build for the caller"""
+        evaluation = evaluation or ExpansionEvaluation(fhir_rules=True, caller=caller)
+        with evaluation.at_request_time(seconds=30):
+            expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
+            return set(expansion.concepts.values_list('mnemonic', flat=True)), expansion.unresolved_repo_versions, {
+                version.id for relation in Expansion.REPO_VERSION_RELATIONS
+                for version in getattr(expansion, relation).all()}
+
+    def test_a_forced_release_the_caller_can_t_view_is_one_the_rule_names_that_doesn_t_exist(self):
+        self.reference(system=CODE_SYSTEM, version='1.2.0')
+        force = {'force-system-version': f'{CODE_SYSTEM}|1.1.0'}
+        codes, unresolved, versions = self.build(**force)
+        self.assertEqual(codes, set())
+        self.assertEqual(unresolved, [{
+            'url': CODE_SYSTEM, 'namespace': None, 'version': '1.2.0', 'type': 'reference.system',
+            'parameter': f'{CODE_SYSTEM}|1.1.0'}])
+        self.assertNotIn(self.v110.id, versions)
+        self.assertEqual(self.build(self.member, **force)[0], {'code1'})
+
+    def test_a_check_is_made_against_the_releases_the_caller_can_view(self):
+        """The release it can't view gives nothing and isn't named in a failed check"""
+        self.reference(system=CODE_SYSTEM, version='1.1.0')
+        check = {'check-system-version': f'{CODE_SYSTEM}|1.0.x'}
+        codes, unresolved, _ = self.build(**check)
+        self.assertEqual(codes, set())
+        self.assertEqual([entry['type'] for entry in unresolved], ['reference.system'])
+        codes, unresolved, _ = self.build(self.member, **check)
+        self.assertEqual(codes, {'code1'})
+        self.assertEqual(
+            [(entry['type'], entry['version']) for entry in unresolved], [(VERSION_CHECK_FAILED_TYPE, '1.1.0')])
+
+    def test_a_check_naming_no_version_never_names_a_release_the_caller_can_t_view(self):
+        """With no version, a check takes the release its URL names, here the newest, 1.1.0: for a caller who can't
+        view it, one not found, so the check names none"""
+        self.reference(system=CODE_SYSTEM, version='1.0.0')
+        check = {'check-system-version': CODE_SYSTEM}
+        self.assertEqual(self.build(**check)[:2], ({'code1', 'code2'}, []))
+        codes, unresolved, _ = self.build(self.member, **check)
+        self.assertEqual(codes, {'code1', 'code2'})
+        self.assertEqual([(entry['version'], entry['check']) for entry in unresolved], [('1.0.0', '1.1.0')])
+
+    def test_a_release_of_another_holder_the_caller_can_t_view_doesn_t_decide_whose_rule_it_is(self):
+        """Another repository with the canonical URL, whose 2.0.0 is private and 3.0.0 public. Forcing 2.0.0 by the
+        URL, resolved as FHIR resolves it, reaches that repository only for a caller who can view the release: for
+        one who can't, the rule names no version that exists, keyed as the URL alone names it, and a reference to
+        the other repository's 3.0.0 by its OCL path keeps it"""
+        other = OrganizationSourceFactory(canonical_url=CODE_SYSTEM)
+        for version, access, code in (('2.0.0', ACCESS_TYPE_NONE, 'code5'), ('3.0.0', ACCESS_TYPE_VIEW, 'code4')):
+            ConceptFactory(parent=other, mnemonic=code).get_latest_version().sources.add(OrganizationSourceFactory(
+                mnemonic=other.mnemonic, organization=other.organization, version=version, released=True,
+                canonical_url=CODE_SYSTEM, public_access=access))
+        viewer = UserProfileFactory()
+        other.organization.members.add(viewer)
+        self.reference(system=other.uri, version='3.0.0')
+        force = {'force-system-version': f'{CODE_SYSTEM}|2.0.0'}
+        self.assertEqual(self.build(evaluation=HoldersEvaluation(), **force)[0], {'code4'})
+        self.assertEqual(self.build(evaluation=HoldersEvaluation(caller=viewer), **force)[0], {'code5'})

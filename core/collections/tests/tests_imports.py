@@ -21,6 +21,7 @@ from core.concepts.tests.factories import ConceptFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.users.models import UserProfile
+from core.users.tests.factories import UserProfileFactory
 
 VALUE_SET = 'http://example.org/ValueSet/imported'
 OTHER_SYSTEM = 'http://example.org/CodeSystem/other'
@@ -282,6 +283,22 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
         CollectionReference.objects.filter(collection=self.collection, valueset__isnull=False).update(include=False)
         self.assertEqual(self.build(on()), {'code2', 'code3'})  # stored: code1, from 1.0.0 only
         self.assertEqual(self.build(on(), **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'}), set())
+
+    def test_a_stored_build_evaluates_a_private_import_again_as_its_references_creators(self):
+        """Outside a request an import evaluated again is evaluated as the stored build is, for what its references'
+        creators can view; at request time, for the caller"""
+        member = UserProfileFactory()
+        self.organization.members.add(member)
+        Source.objects.filter(id__in=[self.source.id, self.v100.id, self.v120.id]).update(
+            public_access=ACCESS_TYPE_NONE)
+        Collection.objects.filter(id=self.value_set_version.id).update(public_access=ACCESS_TYPE_NONE)
+        CollectionReference.objects.filter(
+            collection__in=[self.value_set_version, self.collection]).update(created_by=member)
+        system_version = {'system-version': f'{CODE_SYSTEM}|1.2.0'}
+        self.assertEqual(self.build(on(), **system_version), {'code1', 'code2', 'code3'})
+        with ExpansionEvaluation(fhir_rules=True).at_request_time(30) as evaluation:
+            expansion = Expansion.build_at_request_time(self.collection, evaluation, system_version)
+            self.assertEqual(expansion.concepts.count(), 0)
 
     def test_at_request_time_the_import_lasts_as_long_as_the_evaluation(self):
         evaluation = on()
