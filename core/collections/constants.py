@@ -78,6 +78,8 @@ RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE = 'RESOURCE_VERSION_REPO_RESOLUTION_TOGG
 UNRESOLVED_RESOURCE_VERSION_TYPE = 'reference.resource_version'
 # a version a reference used that its expansion's check-system-version doesn't name
 VERSION_CHECK_FAILED_TYPE = 'reference.version_check'
+# ids of the repo versions an unresolved entry names, recorded for OCL's own checks and not given to its readers
+UNRESOLVED_ENTRY_IDS = ('version_id',)
 INTENSIONAL_REFERENCE_RESOURCE_VERSIONS_TOGGLE = 'INTENSIONAL_REFERENCE_RESOURCE_VERSIONS_TOGGLE'
 EXPANSION_LOCKED_REPO_VERSION_TOGGLE = 'EXPANSION_LOCKED_REPO_VERSION_TOGGLE'
 EXPANSION_HEALTH_TOGGLE = 'EXPANSION_HEALTH_TOGGLE'

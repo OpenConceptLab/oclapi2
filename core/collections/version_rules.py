@@ -8,7 +8,7 @@ and not applied, and system-version applies as it always has.
   latest release, else HEAD). force-system-version overrides even a version the reference names. A parameter that
   decides a reference's version but names no version that exists leaves it unresolved: it never falls back.
 - check-system-version also checks the version used: one it doesn't name is recorded as a failed check
-  (VERSION_CHECK_FAILED_TYPE), and the reference keeps its members.
+  (VERSION_CHECK_FAILED_TYPE), naming the version by its id too, and the reference keeps its members.
 - default-valueset-version is the version of a value set a reference names without one, ahead of the value set lock.
   One that doesn't exist leaves the value set not found: it never falls back.
 
@@ -182,14 +182,20 @@ class VersionRules:
         return self.system_version.find(*keys) or self.check.find(*keys)
 
     def failed_checks(self, reference, versions):
-        """A failed check entry for each of the versions a reference used that its check-system-version doesn't name"""
+        """
+        A failed check entry for each of the versions a reference used that its check-system-version doesn't name. It
+        names the version by its id too (version_id): another repository may hold a version with the same URL and label,
+        so what may be shown of the entry is decided by the version it names. Readers are given the entry without it
+        (Expansion.get_unresolved_repo_versions_for).
+        """
         rule = self.check.find(*self.keys_of(reference)) if self.check and self.applies_to(reference) else None
         if not rule:
             return []
         return [
             {
                 'url': reference.expression, 'namespace': reference.resolution_namespace, 'system': reference.system,
-                'version': version.version, 'check': rule.spec, 'type': VERSION_CHECK_FAILED_TYPE
+                'version': version.version, 'check': rule.spec, 'type': VERSION_CHECK_FAILED_TYPE,
+                'version_id': version.id
             }
             for version in versions if not matches(rule.spec, version.version)
         ]
