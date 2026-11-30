@@ -504,6 +504,45 @@ class DefaultValueSetVersionTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(ExpansionParameters.get_unsupported_keys({'nope': 1}), ['nope'])
 
 
+class RebuildDiffTest(VersionRulesTestMixin, OCLTestCase):
+    """The versions a rebuild would move (get_resolved_repo_version_diff_with_latest_updates), under the rules as a
+    rebuild given no evaluation follows them: with the toggle on"""
+
+    def setUp(self):
+        super().setUp()
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+
+    def diff(self):
+        return {url.split('/')[-2]: target.split('/')[-2] for url, target in
+                self.expansion.get_resolved_repo_version_diff_with_latest_updates().items()}
+
+    def test_a_wildcard_reference_s_pick_stays_until_a_release_it_names(self):
+        self.reference(system=CODE_SYSTEM, version='1.x')
+        self.expand()
+        self.release('2.0.0', 'code1')  # the latest release, which 1.x doesn't name
+        self.assertEqual(self.diff(), {})
+        self.release('1.3.0', 'code1')
+        self.assertEqual(self.diff(), {'1.2.0': '1.3.0'})  # the latest release, created last
+
+    def test_a_version_a_parameter_decides_stays(self):
+        self.reference(system=CODE_SYSTEM)
+        for parameters in ({'force-system-version': f'{CODE_SYSTEM}|1.0.0'},
+                           {'check-system-version': f'{CODE_SYSTEM}|1.0.x'}):
+            with self.subTest(parameters=parameters):
+                self.expansion.parameters = {}
+                self.assertEqual(self.expand(**parameters), {'code1', 'code2'})
+                self.assertEqual(self.diff(), {})
+
+    def test_the_latest_release_by_the_declared_version_algorithm(self):
+        Source.objects.filter(id=self.source.id).update(version_algorithm='semver')
+        self.reference(system=CODE_SYSTEM)
+        self.release('1.1.0', 'code1')  # a fix, created after 1.2.0
+        self.assertEqual(self.expand(), {'code1', 'code2', 'code3'})
+        self.assertEqual(self.diff(), {})
+        self.release('1.3.0', 'code1')
+        self.assertEqual(self.diff(), {'1.2.0': '1.3.0'})
+
+
 class LockTest(VersionRulesTestMixin, OCLTestCase):
     """A collection version built with lock gives the same members on a rebuild under the rules too (LOCK-6): its
     wildcards, in references and in parameters, keep the versions HEAD's expansion used, whatever is released later"""
@@ -537,6 +576,7 @@ class LockTest(VersionRulesTestMixin, OCLTestCase):
         version, expansion = self.lock()
         self.assertEqual(self.members(expansion), self.EVERY_CODE)
         self.release('1.4.0', 'code1')  # and another after it
+        self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})  # a rebuild keeps 1.2.0
         self.assertEqual(self.rebuild(version, expansion), self.EVERY_CODE)
         self.assertEqual(set(expansion.explicit_source_versions.values_list('version', flat=True)), {'1.2.0'})
         self.assertEqual(self.expand(ON), {'code1'})  # HEAD, not built with lock, takes the newest
