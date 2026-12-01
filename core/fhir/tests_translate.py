@@ -476,10 +476,11 @@ class TranslateMappingsWithRegistryTest(TranslateMappingsTest):
 
 @tag('es')
 class TranslateRequestTest(TranslateCorpusMixin, OCLTestCase):
-    """The request: GET or POST (a Parameters resource, as HAPI sends it), the code in any of its forms."""
+    """The request: GET or POST (a Parameters resource, as a FHIR client posts an operation's inputs), the code in any
+    of its forms."""
 
     def test_post_answers_as_get(self):
-        """POST $translate with a Parameters body, code and system, coding or codeableConcept (HAPI's form)."""
+        """POST $translate with a Parameters body: code and system, coding or codeableConcept (the operation's inputs)."""
         expected = sorted([f'{ICD10}|O02.1|narrower', f'{ICD10}|O03|disjoint'])
         for parameters in (
                 [{'name': 'system', 'valueUri': CIEL}, {'name': 'code', 'valueCode': '113275'},
