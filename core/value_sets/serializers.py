@@ -102,10 +102,6 @@ class ComposeValueSetField(serializers.Field):
                         for concept in expression['concept']]
                 expression['include'] = include
                 errors += [
-                    f"compose.{element}[{index}].filter: '{entry.get('property')}' is a search parameter, not a filter."
-                    for entry in expression.get('filter') or []
-                    if entry.get('property') in CollectionReference.NON_FILTER_SEARCH_PARAMS]
-                errors += [
                     f'compose.{element}[{index}].filter: {error}'
                     for reference_errors in Collection.get_reference_filter_errors(
                         expression, get(self.context, 'request.user'), collection=head).values()
@@ -272,19 +268,19 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                                             f' {instance.mnemonic}.'})
             return instance
 
-        collection, errors = self.update_head(instance, validated_data, self.prepare_object)
         user = self.context['request'].user
-
-        if errors:
-            self._errors.update(errors)
-            return collection
-
-        rebuild = ExpansionParameters.leaves_retired_out(collection) != self.left_out_before
         try:
-            rebuild = self.replace_references(collection, validated_data.get('references'), user) or rebuild
-        except ReferencesRefused as ex:  # HEAD keeps the references it had
+            # HEAD's save and its references in one transaction, under HEAD's lock: a refusal leaves both as they were
+            with transaction.atomic():
+                collection, errors = self.update_head(instance, validated_data, self.prepare_object)
+                if errors:
+                    self._errors.update(errors)
+                    return collection
+                rebuild = ExpansionParameters.leaves_retired_out(collection) != self.left_out_before
+                rebuild = self.replace_references(collection, validated_data.get('references'), user) or rebuild
+        except ReferencesRefused as ex:
             self._errors.update(ex.errors)
-            return collection
+            return instance
         if rebuild:
             self.rebuild_expansion(collection)
 
@@ -300,20 +296,19 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
     def replace_references(cls, head, references, user):
         """
         When the update gives a compose (`references` isn't None), HEAD's references become what it says, all of it or
-        nothing: references it leaves out are removed, new ones added, and a refusal of any (ReferencesRefused) leaves
-        HEAD's as they were. Whether a reference was removed: a removal takes away members that kept references have
-        too, and keeps what it excluded, so HEAD's expansion is rebuilt.
+        nothing (its caller's transaction rolls back on ReferencesRefused): references it leaves out are removed, new
+        ones added. Whether a reference was removed: a removal takes away members that kept references have too, and
+        keeps what it excluded, so HEAD's expansion is rebuilt.
         """
         if references is None:
             return False
-        with transaction.atomic():  # whatever OCL's locks toggle says, so a refusal undoes the removal
-            new_references, left_out = cls.update_references(head, references)
-            if left_out:  # first, so a clause re-added differently doesn't meet the one it replaces
-                head.remove_references(head.references.filter(id__in=left_out))
-            if new_references:
-                _, errors = head.add_references(new_references, user, by_clause=True)
-                if errors:
-                    raise ReferencesRefused(errors)
+        new_references, left_out = cls.update_references(head, references)
+        if left_out:  # first, so a clause re-added differently doesn't meet the one it replaces
+            head.remove_references(head.references.filter(id__in=left_out))
+        if new_references:
+            _, errors = head.add_references(new_references, user, by_clause=True)
+            if errors:
+                raise ReferencesRefused(errors)
         return bool(left_out)
 
     @staticmethod

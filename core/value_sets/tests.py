@@ -949,8 +949,6 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
                     'system': 'http://x.org', 'concept': [{'display': 'Alpha'}]}),
                 ('compose.include[0].concept: it must be a list of objects',
                  {'system': 'http://x.org', 'concept': None}),
-                ("compose.include[0].filter: 'page' is a search parameter, not a filter", {
-                    'system': self.source.canonical_url, 'filter': [{'property': 'page', 'op': '=', 'value': '2'}]}),
         ):
             with self.subTest(message):
                 exclusion = message.startswith('compose.exclude')
@@ -1094,18 +1092,20 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
         self.assertEqual(self.head().references.count(), 2)
         self.assertEqual(response.data['compose']['include'], compose['include'])
 
-    def test_a_refused_update_leaves_head_s_references(self):
-        """Its compose would import the value set itself, a loop: refused, after it would have removed HEAD's"""
+    def test_a_refused_update_leaves_head_as_it_was(self):
+        """Its compose would import the value set itself, a loop: refused, after it would have removed HEAD's
+        references and cleared its rule on retired concepts (no inactive given): HEAD keeps both"""
         set_fhir_rules(True)
-        whole = {'include': [{'system': self.source.canonical_url}]}
-        self.assertEqual(self.write(whole).status_code, 201)
+        self.assertEqual(self.write({'inactive': False, 'include': [
+            {'system': self.source.canonical_url}]}).status_code, 201)
         before = list(self.head().references.values_list('id', flat=True))
 
         response = self.update({'include': [{'valueSet': ['http://example.org/vs|HEAD']}]})
 
         self.assertEqual(response.status_code, 400, response.data)
         self.assertEqual(list(self.head().references.values_list('id', flat=True)), before)
-        self.assertEqual(self.members(self.head()), {'A', 'R'})
+        self.assertIs(self.head().include_retired, False)
+        self.assertEqual(self.members(self.head()), {'A'})
 
     def test_a_subsetted_read_can_t_replace_the_compose(self):
         self.assertEqual(self.write({'include': [{'system': self.source.canonical_url}]}).status_code, 201)
