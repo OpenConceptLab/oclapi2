@@ -1,0 +1,33 @@
+"""
+Adds collections.declared_supplements, the code system supplements a collection version declares (FHIR's
+valueset-supplement extension), and collection_expansions.supplements_used, the supplements an expansion built under
+FHIR's rules applied (OpenConceptLab/ocl_issues#3092, #3033 D10). Nothing writes either while
+EXPANSION_FHIR_RULES_TOGGLE is off, apart from FHIR's own requests.
+
+Both columns are added with a constant default, which PostgreSQL 11 and later record in the catalog without rewriting
+the table; Django then drops the column default, also in the catalog only.
+"""
+import django.contrib.postgres.fields
+from django.db import migrations, models
+
+
+class Migration(migrations.Migration):
+
+    dependencies = [
+        ('collections', '0078_concept_memberships'),
+    ]
+
+    operations = [
+        migrations.AddField(
+            model_name='collection',
+            name='declared_supplements',
+            field=django.contrib.postgres.fields.ArrayField(
+                base_field=models.TextField(), blank=True, default=list, null=True, size=None),
+        ),
+        migrations.AddField(
+            model_name='expansion',
+            name='supplements_used',
+            field=django.contrib.postgres.fields.ArrayField(
+                base_field=models.JSONField(), blank=True, default=list, null=True, size=None),
+        ),
+    ]
