@@ -694,7 +694,8 @@ class BaseUrlTest(SimpleTestCase):
 
     def test_fhir_paths(self):
         for path in ('/fhir', '/fhir/', '/fhir/metadata', '/fhir/CodeSystem/$lookup/', '/orgs/CIEL/CodeSystem',
-                     '/orgs/CIEL/ValueSet/x/$expand/', '/users/jo/ConceptMap/$translate'):
+                     '/orgs/CIEL/ValueSet/x/$expand/', '/users/jo/ConceptMap/$translate',
+                     '/orgs/CIEL/CodeSystem$lookup', '/users/jo/CodeSystemCIEL/'):
             self.assertTrue(is_fhir_path(path), path)
         for path in ('/', '/orgs/CIEL/', '/orgs/CIEL/sources/', '/fhirx/', '/version/', '/user/sources/CodeSystem/',
                      '/sources/x/ConceptMap/'):
