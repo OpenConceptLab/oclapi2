@@ -55,8 +55,8 @@ def compose_problems(compose):
 def item_problems(path, item):
     """The problems of one include or exclude (at `path`), in the order compose_errors lists them: its own modifier
     extensions, codes or filters with no code system, the modifier extensions of the listed codes, designations and
-    filters it can read, whatever the shape of the rest, then the shape of what it lists, codes and filters together,
-    and filters with no value"""
+    filters it can read and those filters with no value, whatever the shape of the rest, then the shape of what it
+    lists, and codes and filters together"""
     if not isinstance(item, dict):
         return [Problem(SHAPE, path, f'{path}: it must be an object.', {})]
     problems = modifier_problems(path, item)
@@ -73,17 +73,16 @@ def item_problems(path, item):
                 problems += modifier_problems(f'{path}.concept[{position}].designation[{which}]', designation)
     for position, entry in enumerate(filters):
         problems += modifier_problems(f'{path}.filter[{position}]', entry)
+        if isinstance(entry, dict) and get(entry, 'value') in (None, ''):
+            where = f'{path}.filter[{position}]'
+            prop, operator = get(entry, 'property'), get(entry, 'op')
+            problems.append(Problem(NO_VALUE, where, f"{where}: the filter on '{prop}' ({operator}) has no value.",
+                                    {'property': prop, 'op': operator}))
     shape = shape_problems(path, item)
     if shape:
         return problems + shape
     if concepts and filters:  # FHIR R4's vsd-3
         problems.append(Problem(CODES_AND_FILTERS, path, f'{path}: it lists codes or has filters, not both.', {}))
-    for position, entry in enumerate(filters):
-        if get(entry, 'value') in (None, ''):
-            where = f'{path}.filter[{position}]'
-            prop, operator = get(entry, 'property'), get(entry, 'op')
-            problems.append(Problem(NO_VALUE, where, f"{where}: the filter on '{prop}' ({operator}) has no value.",
-                                    {'property': prop, 'op': operator}))
     return problems
 
 

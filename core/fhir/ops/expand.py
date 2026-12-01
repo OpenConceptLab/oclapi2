@@ -72,6 +72,7 @@ from core.fhir.engine.expand import ECHOED_EXTENSIONS
 from core.fhir.ops.concepts import code_system, listed_concepts, listed_entry, stored_member, with_listed
 from core.fhir.ops.validate_code import value_set_version
 from core.fhir.search import within_search_timeout
+from core.value_sets.constants import RESOURCE_TYPE as VALUE_SET
 from core.sources.models import Source
 
 WORD = re.compile(r'\w+')
@@ -385,6 +386,8 @@ class Expander:
         self.expansion = stored_expansion(self.value_set, resolver)
         self.resolver = resolver
         self.ignoring_case = set()  # the systems of the page's members whose codes match ignoring case
+        # whether the value set may list codes with details (listed_concepts): one created through FHIR
+        self.lists_details = getattr(self.value_set, 'collection_type', None) == VALUE_SET
 
     def members(self):
         """The expansion's concepts that are its members for the caller: not deleted, and shown to them
@@ -518,7 +521,8 @@ class Expander:
         page = Concept.objects.filter(id__in=ids)
         concepts = page.annotate(release=self.release()).select_related('parent').only(
             'id', 'mnemonic', 'retired', 'parent_id', 'versioned_object_id', 'parent__canonical_url', 'parent__uri',
-            'parent__default_locale', 'parent__supported_locales', 'parent__case_sensitive').prefetch_related(
+            'parent__default_locale', 'parent__supported_locales', 'parent__case_sensitive',
+            'parent__version').prefetch_related(
                 'names').order_by('id')
         releases = self.releases(page, (
             (concept.id, concept.versioned_object_id, concept.parent_id, concept.release) for concept in concepts))
@@ -527,7 +531,7 @@ class Expander:
         def member(concept, release):
             parent = concept.parent
             system, version = code_system(parent.canonical_url, parent.uri, release)
-            if codes_ignore_case(parent):  # how with_listed matches a listed code
+            if self.lists_details and codes_ignore_case(parent):  # how with_listed matches a listed code
                 self.ignoring_case.add(system)
             return stored_member(concept, system, version, self.inputs.language, self.inputs.designations)
         if entries is None:

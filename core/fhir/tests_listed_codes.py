@@ -220,6 +220,10 @@ class ListedCodesTest(OCLAPITestCase):
         CollectionReference.objects.filter(collection=version, code='A').update(
             concept_details={'designation': [{'value': 'Local name', 'extension': ['legacy']}]})
         self.assertTrue(value_of(self.validate('A', 'Local name'), 'result'))
+        for extension in ({'url': STANDARDS_STATUS}, [{'url': STANDARDS_STATUS, 'valueCode': {'not': 'a code'}}]):
+            CollectionReference.objects.filter(collection=version, code='A').update(
+                concept_details={'designation': [{'value': 'Local name', 'extension': extension}]})
+            self.assertTrue(value_of(self.validate('A', 'Local name'), 'result'))
 
     def test_an_active_listed_designation_counts_before_an_inactive_one_with_the_same_text(self):
         active = {'language': 'en-GB', 'value': FORMER['value']}
@@ -238,6 +242,38 @@ class ListedCodesTest(OCLAPITestCase):
             if entry['code'] == 'A':
                 values = [item['value'] for item in entry['designation']]
                 self.assertEqual(GERMAN['value'] in values, entry['version'] == '1')
+
+    def test_an_include_intersecting_value_sets_gives_none_of_their_entries(self):
+        """The first include intersects two stored value sets and holds nothing; the second imports one alone and
+        holds A: A has the second's designation, not that of a value set in the intersection"""
+        urls = {name: f'http://example.org/fhir/ValueSet/{name}' for name in ('one', 'other', 'last')}
+        self.write({'include': [{'system': CS, 'concept': [
+            {'code': 'A', 'designation': [{'language': 'de', 'value': 'Erste'}]}]}]}, 'one', urls['one'])
+        self.write({'include': [{'system': CS, 'concept': [{'code': 'B'}]}]}, 'other', urls['other'])
+        self.write({'include': [{'system': CS, 'concept': [
+            {'code': 'A', 'designation': [{'language': 'de', 'value': 'Letzte'}]}]}]}, 'last', urls['last'])
+
+        response = self.client.post('/fhir/ValueSet/$expand', {'resourceType': 'Parameters', 'parameter': [
+            {'name': 'includeDesignations', 'valueBoolean': True},
+            {'name': 'valueSet', 'resource': {
+                'resourceType': 'ValueSet', 'url': 'http://example.org/fhir/ValueSet/importing', 'status': 'active',
+                'compose': {'include': [{'valueSet': [urls['one'], urls['other']]}, {'valueSet': [urls['last']]}]}}}]},
+            format='json')
+
+        self.assertEqual(response.status_code, 200, response.data)
+        values = [item['value'] for entry in response.data['expansion']['contains'] if entry['code'] == 'A'
+                  for item in entry.get('designation', [])]
+        self.assertEqual((values.count('Letzte'), values.count('Erste')), (1, 0))
+
+    def test_a_page_reads_no_more_for_more_members(self):
+        """Whatever a source says of case, a page of more members costs no more queries"""
+        self.listed()
+        counts = []
+        for count in ('1', '2'):  # R is left out
+            with CaptureQueriesContext(connection) as queries:
+                self.assertEqual(len(self.expand(count=count)['contains']), int(count))
+            counts.append(len(queries))
+        self.assertEqual(counts[0], counts[1])
 
     def test_an_imports_entry_counts_only_for_a_member_it_holds(self):
         """Two stored value sets list R with their own designations; the first leaves R out (compose.inactive false):
@@ -278,3 +314,9 @@ class ListedEntryTest(SimpleTestCase):
     def test_a_code_in_any_case_only_where_the_code_system_ignores_case(self):
         self.assertIsNone(listed_entry(self.LISTED, CS, 'ABC', '1'))
         self.assertEqual(listed_entry(self.LISTED, CS, 'ABC', '1', ignore_case=True)['v'], 1)
+
+    def test_in_any_case_each_spellings_versions_count(self):
+        listed = {(CS, 'ABC'): [('1', {'v': 'exact 1'})], (CS, 'abc'): [('2', {'v': 'folded 2'})]}
+        self.assertEqual(listed_entry(listed, CS, 'ABC', '2', ignore_case=True)['v'], 'folded 2')
+        self.assertEqual(listed_entry(listed, CS, 'ABC', '1', ignore_case=True)['v'], 'exact 1')
+        self.assertIsNone(listed_entry(listed, CS, 'ABC', '2'))

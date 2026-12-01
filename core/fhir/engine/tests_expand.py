@@ -251,6 +251,10 @@ class OneComposeCheckTest(OCLTestCase):
             {'property': 'concept', 'op': 'is-a', 'value': 'code1', 'modifierExtension': self.MODIFIER}]}]})
         self.assertEqual((issue.message_id, issue.expression),  # not the listed code with no code it also has
                          ('VALUESET_MODIFIER_EXTENSION_UNKNOWN', ['ValueSet.compose.include[0].filter[0]']))
+        issue = self.refusal({'include': [{'system': SIMPLE_URL, 'concept': [{'code': ' '}], 'filter': [
+            {'property': 'concept', 'op': 'is-a'}]}]})  # a listed code with no code too
+        self.assertEqual((issue.message_id, issue.expression),
+                         ('UNABLE_TO_HANDLE_SYSTEM_FILTER_WITH_NO_VALUE', ['ValueSet.compose.include[0].filter[0]']))
         issue = self.refusal({'include': [{'valueSet': ['http://example.org/fhir/ValueSet/other'], 'concept': [
             {'code': ' '}]}]})  # a listed code with no code too
         self.assertEqual(issue.expression, ['ValueSet.compose.include[0]'])

@@ -352,11 +352,13 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
 
     @cached_property
     def stored_listed(self):
-        """[(the listed entries, the expansion the request read)] of each stored value set it imports that lists codes
-        with details (stored_import_entry)"""
+        """[(the listed entries, the expansion the request read)] of each stored value set an include imports alone
+        (no code system, no other value set: what such an include holds is that value set's), that lists codes with
+        details (stored_import_entry). An include that intersects value sets gives none of theirs."""
         found = []
         for current in self.definition.reachable():
-            for imported in current.imported:
+            for part in getattr(current, 'includes', ()):
+                imported = part.imports[0] if not part.system and len(part.imports) == 1 else None
                 listed = listed_concepts(imported.row) if isinstance(imported, StoredImport) else None
                 if listed:
                     importer = self.workspace.version_loaded(current.resource)
@@ -366,10 +368,10 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
     def stored_import_entry(self, read):
         """
         The entry for a member only a stored value set it imports holds: the value set's own entry for the code
-        (core.fhir.ops.concepts.listed_entry) of the first such import whose expansion, as the request read it, holds
-        the member, as a carried import's member takes its include's; None when none that holds it lists it with
-        details. Each stored import's entries are read once (one query each, for one created through FHIR only), and
-        whether it holds a member only for a member it lists.
+        (core.fhir.ops.concepts.listed_entry) of the first include importing that value set alone whose expansion, as
+        the request read it, holds the member, as a carried import's member takes its include's; None when none that
+        holds it lists it with details. Each such value set's entries are read once (one query each, for one created
+        through FHIR only), and whether it holds a member only for a member it lists.
         """
         concept_id = read.row.concept_id
         ignore_case = not read.provider.is_case_sensitive()

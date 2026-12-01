@@ -212,25 +212,27 @@ def objects(items):
 
 
 def cleaned(item):
-    """A listed designation or extension with only the extensions of its own that are objects"""
-    return {**item, 'extension': objects(item['extension'])} if isinstance(item.get('extension'), list) else item
+    """A listed designation or extension with only the extensions of its own that are objects (none when what it
+    gives isn't a list)"""
+    return {**item, 'extension': objects(item['extension'])} if 'extension' in item else item
 
 
 def listed_entry(listed, system, code, version=None, ignore_case=False):
     """
     The value set's own entry for a member (listed_concepts), reported in `version`: that of an include naming a
     version it matches, else of one naming none; None when no include of its code lists details for it. The code is
-    matched as listed, then, in a code system that ignores case (`ignore_case`), in any case.
+    matched as listed, then, in a code system that ignores case (`ignore_case`), in any case: each rule on versions
+    takes the exact spelling first.
     """
-    found = listed.get((system, code))
-    if not found and ignore_case:
+    found = list(listed.get((system, code)) or [])
+    if ignore_case:
         folded = code.casefold()
-        found = next((entries for (listed_in, listed_code), entries in listed.items()
-                      if listed_in == system and listed_code.casefold() == folded), None)
-    for stated, entry in found or []:
+        found += [item for (listed_in, listed_code), entries in listed.items() if listed_in == system and
+                  listed_code != code and listed_code.casefold() == folded for item in entries]
+    for stated, entry in found:
         if stated and version and matches(stated, version):
             return entry
-    return next((entry for stated, entry in found or [] if not stated), None)
+    return next((entry for stated, entry in found if not stated), None)
 
 
 def with_listed(member, own, with_designations, echoed):
