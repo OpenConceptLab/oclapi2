@@ -244,10 +244,11 @@ class Include:  # pylint: disable=too-many-instance-attributes
         imports_say() for value sets alone, more than one and one of them stored: OCL's evaluation of the include gives
         the members (held_together), as OCL intersects them (the first one's members, each in its version, that the
         others hold there). The others, but a stored one after the first, are asked whether they leave the answer open,
-        and the first one for its own entries for the code. When OCL's evaluation holds none, the answer is open only
-        when one leaves it open and the first one may hold the code.
+        and the first one for its own entries for the code; when the first one doesn't hold the code, OCL's evaluation
+        is asked first, and holding nothing settles it. The answer is open when one leaves it open, unless OCL's
+        evaluation holds nothing and the first one doesn't hold the code.
         """
-        still_open, unknown, first, first_holds = False, {}, [], True
+        still_open, unknown, first, first_holds, members = False, {}, [], True, None
         for index, (imported, reference) in enumerate(zip(self.imports, self.part.data.get('valueSet') or [])):
             self.context.check_time()
             if index and is_stored(imported):
@@ -258,12 +259,17 @@ class Include:  # pylint: disable=too-many-instance-attributes
                 unknown.update((id(item), item) for item in (found.unknown if found else []))
             elif index == 0:
                 first, first_holds = found.members, found.result
-        members = self.held_together(system, code, version, first)
-        if members:
+                if not first_holds:
+                    members = self.held_together(system, code, version, first)
+                    if not members:
+                        return False, False, []
+        if members is None:
+            members = self.held_together(system, code, version, first)
+        if members and not still_open:
             return members, False, []
-        if not still_open or not first_holds:
-            return False, False, []
-        return None, True, list(unknown.values())
+        if still_open and (members or first_holds):
+            return None, True, list(unknown.values())
+        return False, False, []
 
     def held_together(self, system, code, version, first):
         """
