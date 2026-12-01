@@ -36,7 +36,7 @@ from core.common.tasks import index_source_public_access
 from core.common.tests import OCLTestCase, OCLAPITestCase, OCLAPITransactionTestCase
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
-from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
+from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, release_with_a_link_to_an_older_row
 from core.mappings.documents import MappingDocument
 from core.mappings.models import Mapping
 from core.mappings.tests.factories import MappingFactory
@@ -2093,6 +2093,64 @@ class SourceTest(OCLTestCase):
                 mnemonic=f'child{index}', parent=source1, names=[ConceptNameFactory.build(name=f'child{index}')])
             MappingFactory(from_concept=parent, to_concept=child, parent=source1, map_type='Q-AND-A')
         return parent
+
+    def test_clone_with_cascade_from_a_release_takes_a_child_linked_to_an_older_row(self):
+        """$clone from a release whose child links to an older row of its parent (LOINC 2.81's shape)."""
+        _, release, rows = release_with_a_link_to_an_older_row()
+        target = OrganizationSourceFactory(mnemonic='target')
+
+        added_concepts, _ = target.clone_with_cascade(
+            concept_to_clone=rows['top'], user=target.created_by, repo_version=release, cascade_mappings=False)
+
+        self.assertEqual(sorted(concept.display_name for concept in added_concepts), ['child', 'parent', 'top'])
+
+    def test_clone_with_cascade_clones_a_concept_once_when_a_release_holds_two_rows_of_it(self):
+        _, release, rows = release_with_a_link_to_an_older_row()
+        ConceptFactory(
+            parent=rows['top'].parent, mnemonic='top', version='v2.dup', versioned_object=rows['top'].versioned_object,
+            is_latest_version=False, sources=[release])
+        target = OrganizationSourceFactory(mnemonic='target')
+
+        added_concepts, _ = target.clone_with_cascade(
+            concept_to_clone=rows['parent'], user=target.created_by, repo_version=release, cascade_mappings=False,
+            reverse=True)
+
+        self.assertEqual(sorted(concept.display_name for concept in added_concepts), ['parent', 'top'])
+
+    def test_clone_with_cascade_keeps_the_row_asked_for_when_a_release_holds_two_rows_of_it(self):
+        """The walk reaches the release's other row of the root's concept (here through a mapping back to it): the
+        clone keeps the root's own row, and its equivalency mapping points at the row the user asked to clone."""
+        source, release, rows = release_with_a_link_to_an_older_row()
+        top = rows['top']
+        newer_top = ConceptFactory(
+            parent=source, mnemonic='top', version='v2.dup', versioned_object=top.versioned_object,
+            is_latest_version=False, sources=[release])
+        self.assertLess(top.id, newer_top.id)
+        release.mappings.add(MappingFactory(from_concept=newer_top, to_concept=top, parent=source, map_type='Q-AND-A'))
+        target = OrganizationSourceFactory(mnemonic='target')
+
+        target.clone_with_cascade(
+            concept_to_clone=newer_top, user=target.created_by, repo_version=release, cascade_hierarchy=False,
+            equivalency_map_types='SAME-AS')
+
+        equivalencies = target.mappings_set.filter(map_type='SAME-AS')  # its HEAD row and its version
+        self.assertEqual(set(equivalencies.values_list('to_concept_id', flat=True)), {newer_top.id})
+
+    def test_clone_with_cascade_refuses_a_walk_its_budget_stopped_even_with_rows_of_one_concept(self):
+        """A release holding two rows of a parent: the walk stops at the budget on rows, before the grandparent, so
+        the clone is refused rather than cloned in part."""
+        _, release, rows = release_with_a_link_to_an_older_row()
+        parent = rows['parent']
+        ConceptFactory(parent=parent.parent, mnemonic='parent', version='v2.dup',
+                       versioned_object=parent.versioned_object, is_latest_version=False, sources=[release])
+        target = OrganizationSourceFactory(mnemonic='target')
+
+        with self.assertRaises(CloneLimitExceeded):
+            target.clone_with_cascade(
+                concept_to_clone=rows['child'], user=target.created_by, resource_budget=2, repo_version=release,
+                cascade_mappings=False, reverse=True)
+
+        self.assertFalse(target.concepts_set.exists())
 
     def test_clone_with_cascade_refuses_over_resource_budget(self):
         parent = self._source_with_wide_concept()
