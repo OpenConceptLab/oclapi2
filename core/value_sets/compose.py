@@ -11,9 +11,10 @@ CONCEPT_DETAILS = ('designation', 'extension')
 
 def compose_errors(compose):
     """
-    Why a compose can't be used as written, as messages that name where: a modifier extension, which changes what an
-    element means and which OCL doesn't know (on the compose, an include or exclude, a listed code or a filter); a
-    filter with no value; codes or filters with no code system (FHIR R4's vsd-2: what they select from is undefined).
+    Why a compose can't be used as written, as messages that name where: an element that isn't the object or list
+    FHIR makes it; a modifier extension, which changes what an element means and which OCL doesn't know (on the
+    compose, an include or exclude, a listed code, its designations or a filter); a filter with no value; codes or
+    filters with no code system (FHIR R4's vsd-2: what they select from is undefined).
     """
     if not isinstance(compose, dict):
         return ['compose: it must be an object.']
@@ -29,17 +30,41 @@ def compose_errors(compose):
                 errors.append(f'{path}: it must be an object.')
                 continue
             errors += modifier_errors(path, item)
+            shape = shape_errors(path, item)
+            if shape:
+                errors += shape
+                continue
             concepts, filters = item.get('concept') or [], item.get('filter') or []
             if (concepts or filters) and not item.get('system'):
                 errors.append(f'{path}: codes and filters need the code system they come from (system).')
             for position, concept in enumerate(concepts):
                 errors += modifier_errors(f'{path}.concept[{position}]', concept)
+                for which, designation in enumerate(concept.get('designation') or []):
+                    errors += modifier_errors(f'{path}.concept[{position}].designation[{which}]', designation)
             for position, entry in enumerate(filters):
                 errors += modifier_errors(f'{path}.filter[{position}]', entry)
                 if get(entry, 'value') in (None, ''):
                     errors.append(
                         f"{path}.filter[{position}]: the filter on '{get(entry, 'property')}' "
                         f"({get(entry, 'op')}) has no value.")
+    return errors
+
+
+def shape_errors(path, item):
+    """An include's or exclude's lists that aren't lists, or whose entries aren't what FHIR makes them"""
+    errors = []
+    for key, entries_are in (('concept', dict), ('filter', dict), ('valueSet', str)):
+        entries = item.get(key)
+        if entries is None:
+            continue
+        if not isinstance(entries, list) or not all(isinstance(entry, entries_are) for entry in entries):
+            errors.append(f"{path}.{key}: it must be a list of {'objects' if entries_are is dict else 'strings'}.")
+            continue
+        if key == 'concept':
+            errors += [f'{path}.concept[{position}].designation: it must be a list of objects.'
+                       for position, concept in enumerate(entries)
+                       if not isinstance(concept.get('designation') or [], list) or
+                       not all(isinstance(entry, dict) for entry in concept.get('designation') or [])]
     return errors
 
 

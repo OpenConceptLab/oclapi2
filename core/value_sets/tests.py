@@ -14,6 +14,7 @@ from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory, UserSourceFactory
 from core.url_registry.tests_resolution import set_registry_toggle
 from core.users.models import UserProfile
+from core.url_registry.factories import OrganizationURLRegistryFactory
 from core.users.tests.factories import UserProfileFactory
 from core.value_sets.serializers import ValueSetDetailSerializer
 
@@ -920,6 +921,8 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
                     'include': [{**include, 'concept': [{'code': 'A', 'modifierExtension': modifier}]}]}),
                 ('compose.include[0].filter[0]', {
                     'include': [{**include, 'filter': [{**include['filter'][0], 'modifierExtension': modifier}]}]}),
+                ('compose.include[0].concept[0].designation[0]', {'include': [{**include, 'concept': [
+                    {'code': 'A', 'designation': [{'value': 'Alpha', 'modifierExtension': modifier}]}]}]}),
         ):
             with self.subTest(path):
                 response = self.write(compose)
@@ -934,6 +937,9 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
                  {'system': self.source.canonical_url, 'filter': [{'property': 'concept_class', 'op': '='}]}),
                 ('compose.include[0]: codes and filters need the code system',
                  {'valueSet': ['http://example.org/other'], 'concept': [{'code': 'A'}]}),
+                ('compose.include[0].filter: it must be a list of objects', {'system': 'http://x.org', 'filter': 7}),
+                ('compose.include[0].concept[0].designation: it must be a list of objects',
+                 {'system': 'http://x.org', 'concept': [{'code': 'A', 'designation': 'Alpha'}]}),
         ):
             with self.subTest(message):
                 response = self.write({'include': [include]})
@@ -941,3 +947,84 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
                 self.assertEqual(response.status_code, 400, response.data)
                 self.assertIn(message, str(response.data))
                 self.assertFalse(Collection.objects.filter(user=self.user, mnemonic='vs').exists())
+
+    def update(self, compose, version='2', path=None):
+        return self.client.put(
+            path or f'/users/{self.user.mnemonic}/ValueSet/vs/', {
+                'resourceType': 'ValueSet', 'id': 'vs', 'url': 'http://example.org/vs', 'version': version,
+                'status': 'active', 'name': 'vs', 'compose': compose
+            }, HTTP_AUTHORIZATION='Token ' + self.user.get_token(), format='json')
+
+    def test_an_update_changes_a_listed_code_s_display_designations_and_extensions(self):
+        system = self.source.canonical_url
+        designation = [{'language': 'fr', 'value': 'Alpha (fr)'}]
+        self.assertEqual(self.write({'include': [{'system': system, 'concept': [
+            {'code': 'A', 'display': 'Alpha', 'designation': designation}]}]}).status_code, 201)
+
+        corrected = [{'language': 'fr', 'value': 'Alpha, corrigé'}]
+        response = self.update({'include': [{'system': system, 'concept': [
+            {'code': 'A', 'display': 'Alpha!', 'designation': corrected}]}]})
+        self.assertEqual(response.status_code, 200, response.data)
+        for version in ('HEAD', '2'):
+            reference = Collection.objects.get(user=self.user, mnemonic='vs', version=version).references.get()
+            self.assertEqual([reference.display, reference.concept_details], ['Alpha!', {'designation': corrected}])
+
+        response = self.update({'include': [{'system': system, 'concept': [{'code': 'A'}]}]}, version='3')
+        self.assertEqual(response.status_code, 200, response.data)
+        reference = Collection.objects.get(user=self.user, mnemonic='vs', version='3').references.get()
+        self.assertEqual([reference.display, reference.concept_details], [None, None])
+
+    def test_each_clause_is_read_back_as_its_own_include(self):
+        """A whole code system, a filter and listed codes of the same code system version stay apart"""
+        set_fhir_rules(True)  # filters in the database, as FHIR's rules apply them
+        system = self.source.canonical_url
+        includes = [
+            {'system': system},
+            {'system': system, 'filter': [{'property': 'concept_class', 'op': '=', 'value': 'Misc'}]},
+            {'system': system, 'concept': [{'code': 'A', 'designation': [{'language': 'fr', 'value': 'Alpha'}]}]},
+        ]
+        response = self.write({'include': includes})
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(self.client.get(f'/users/{self.user.mnemonic}/ValueSet/vs/').data['compose']['include'],
+                         includes)
+
+    def test_an_update_that_changes_compose_inactive_rebuilds_head_s_expansion(self):
+        """Its members were evaluated under the old rule; an import that reads HEAD's stored expansion reads them"""
+        whole = {'include': [{'system': self.source.canonical_url}]}
+        self.assertEqual(self.write(whole).status_code, 201)
+        self.assertEqual(self.members(self.head()), {'A', 'R'})
+
+        response = self.update({**whole, 'inactive': False})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.members(self.head()), {'A'})
+        self.assertEqual(
+            self.members(Collection.objects.get(user=self.user, mnemonic='vs', version='2')), {'A'})
+
+    def test_an_update_s_filters_are_checked_in_its_head_s_namespace(self):
+        """As adding a reference through the API checks them in the collection's: the code system its owner's URL
+        registry names declares the property"""
+        set_fhir_rules(True)
+        set_registry_toggle(True)
+        org = OrganizationFactory()
+        org.members.add(self.user)
+        url = 'http://example.org/CodeSystem/units'
+        declared = OrganizationSourceFactory(
+            organization=org, canonical_url=url, properties=[{'code': 'units', 'type': 'string'}])
+        OrganizationSourceFactory(
+            organization=org, mnemonic=declared.mnemonic, canonical_url=url, version='1', released=True,
+            properties=declared.properties)
+        OrganizationURLRegistryFactory(organization=org, url=url, namespace=org.uri)
+        path = f'/orgs/{org.mnemonic}/ValueSet/'
+        response = self.client.post(path, {
+            'resourceType': 'ValueSet', 'id': 'vs', 'url': 'http://example.org/vs', 'version': '1', 'status': 'active',
+            'name': 'vs', 'compose': {'include': [{'system': url}]}
+        }, HTTP_AUTHORIZATION='Token ' + self.user.get_token(), format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+
+        response = self.update(
+            {'include': [{'system': url, 'filter': [{'property': 'units', 'op': '=', 'value': 'mg'}]}]},
+            path=f'{path}vs/')
+
+        self.assertEqual(response.status_code, 200, response.data)

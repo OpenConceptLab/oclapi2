@@ -5,7 +5,9 @@ activeOnly, which keeps the value it was given. The code system is the IG's vers
 .tests_version_rules): code3, only in 1.2.0, is retired.
 """
 from core.collections.models import Collection, CollectionReference
+from core.collections.tests.factories import OrganizationCollectionFactory
 from core.collections.tests.tests_imports import ImportsTestMixin, VALUE_SET, off, on
+from core.collections.tests.tests_member_versions import MemberVersionsTestMixin, ON, VALUE_SET as MEMBER_VALUE_SET
 from core.collections.tests.tests_version_rules import CODE_SYSTEM
 from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
@@ -62,16 +64,31 @@ class IncludeRetiredTest(ImportsTestMixin, OCLTestCase):
             self.assertEqual(self.build(evaluation), {'code1', 'code2'})
 
     def test_a_new_version_takes_head_s_rule_and_its_references_details(self):
+        """A version made as the API makes one, which doesn't say: it takes HEAD's (Collection.update_version_data)"""
         details = {'designation': [{'language': 'fr', 'value': 'Code un'}]}
         CollectionReference(
             collection=self.collection, expression=CODE_SYSTEM, system=CODE_SYSTEM, code='code1',
             concept_details=details).save()
         self.leave_retired_out(self.collection)
 
-        version = Collection.objects.get(id=self.collection.id)
-        version.id, version.version, version.expansion_uri = None, 'v1', None
+        version = OrganizationCollectionFactory.build(
+            mnemonic=self.collection.mnemonic, organization=self.collection.organization, version='v1')
+        self.assertIsNone(version.include_retired)
         Collection.persist_new_version(version, self.collection.created_by, sync=True)
 
         version = Collection.objects.get(mnemonic=self.collection.mnemonic, version='v1')
         self.assertIs(version.include_retired, False)
         self.assertEqual(version.references.get().concept_details, details)
+
+
+class ImportedRuleAtAnotherVersionTest(MemberVersionsTestMixin, OCLTestCase):
+    def test_an_import_s_rule_reaches_a_code_it_holds_at_another_version(self):
+        """Its code2, listed from 1.0.0 where it's active, holds the outer 2.0.0 code2 (tests_member_versions); retired
+        there, the import's own rule leaves it out, as the import's evaluation at 2.0.0 would"""
+        Concept.objects.filter(id=self.code2_v2.id).update(retired=True)
+        imported = self.value_set({'version': '1.0.0', 'code': 'code2'})
+        self.reference(version='2.0.0', valueset=[MEMBER_VALUE_SET])
+        self.assertEqual(self.members(ON), {('code2', '2.0.0')})
+
+        Collection.objects.filter(id=imported.id).update(include_retired=False)
+        self.assertEqual(self.members(ON), set())

@@ -629,7 +629,11 @@ class ImportedValueSet:
 
     def held_at(self, version, candidates):
         """The candidates (concepts in `version`) it holds there, and those it holds by code (held_by_code). One that
-        leads back to a value set being evaluated again holds there only its own members in that version"""
+        leads back to a value set being evaluated again holds there only its own members in that version. Its own rule
+        on retired concepts (Collection.include_retired) leaves retired candidates out, as its build does"""
+        from core.collections.models import ExpansionParameters
+        if ExpansionParameters.leaves_retired_out(self.collection_version):
+            candidates = ExpansionParameters({}, True, retired_left_out=True).apply(candidates)
         replaying = self.member_versions.replaying
         if self.collection_version.id in replaying:
             held = concepts_q([self.members_at(version)])

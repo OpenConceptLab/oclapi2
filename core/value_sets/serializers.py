@@ -1,3 +1,4 @@
+import json
 import logging
 
 from django.conf import settings
@@ -7,7 +8,7 @@ from rest_framework.fields import CharField, DateField, SerializerMethodField, C
     BooleanField, ListField, URLField
 
 from core.code_systems.serializers import CodeSystemConceptSerializer, TextField
-from core.collections.models import Collection, CollectionReference
+from core.collections.models import Collection, CollectionReference, ExpansionParameters
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.parsers import CollectionReferenceParser
 from core.collections.serializers import CollectionCreateOrUpdateSerializer
@@ -46,36 +47,23 @@ class ValueSetComposeIncludeField(ReadSerializerMixin, serializers.Serializer):
         pass
 
     def to_representation(self, instance):
-        if instance:
-            include = {}
-            if instance[0].system:
-                system = instance[0].system
-                system = IdentifierSerializer.convert_ocl_uri_to_fhir_url(system, 'ValueSet')
-                include.update({'system': system})
-            if instance[0].version:
-                include.update({'version': instance[0].version})
-            for reference in instance:
-                if reference.valueset:
-                    include.update({'valueSet': reference.valueset})
-                    break
-                if reference.filter:
-                    filters = include.get('filter', None)
-                    if not filters:
-                        filters = []
-                        include.update({'filter': filters})
-                    filters.extend(FilterValueSetSerializer(reference.filter, many=True).data)
-                    break
-                if reference.code:
-                    concepts = include.get('concept', None)
-                    if not concepts:
-                        concepts = []
-                        include.update({'concept': concepts})
-                    concepts.append(
-                        {'code': reference.code, 'display': reference.display, **(reference.concept_details or {})})
-
-            return include
-
-        return []
+        """One include or exclude: the references of one clause of a compose (ComposeValueSetField.clause_of)"""
+        if not instance:
+            return []
+        first, include = instance[0], {}
+        if first.system:
+            include['system'] = IdentifierSerializer.convert_ocl_uri_to_fhir_url(first.system, 'ValueSet')
+        if first.version:
+            include['version'] = first.version
+        concepts = [{'code': reference.code, 'display': reference.display, **(reference.concept_details or {})}
+                    for reference in instance if reference.code]
+        if concepts:
+            include['concept'] = concepts
+        if first.filter:
+            include['filter'] = FilterValueSetSerializer(first.filter, many=True).data
+        if first.valueset:
+            include['valueSet'] = first.valueset
+        return include
 
 
 # a compose include's or exclude's elements OCL reads into references
@@ -103,6 +91,7 @@ class ComposeValueSetField(serializers.Field):
             raise serializers.ValidationError(errors)
         references = []
         evaluation = ExpansionEvaluation()  # one default for all of them, so OCL's toggle is read once
+        head = get(self.parent, 'instance.head')  # an update's filters are checked in its HEAD's namespace
         for element, include in (('include', True), ('exclude', False)):
             for index, item in enumerate(data.get(element) or []):
                 expression = {key: item[key] for key in INCLUDE_ELEMENTS if key in item}
@@ -110,7 +99,7 @@ class ComposeValueSetField(serializers.Field):
                 errors += [
                     f'compose.{element}[{index}].filter: {error}'
                     for reference_errors in Collection.get_reference_filter_errors(
-                        expression, get(self.context, 'request.user')).values()
+                        expression, get(self.context, 'request.user'), collection=head).values()
                     for error in reference_errors['filter']]
                 if not errors:
                     references += self.references_of(expression, item, evaluation)
@@ -147,6 +136,15 @@ class ComposeValueSetField(serializers.Field):
             ref.expression = ref.build_expression()
         return refs
 
+    @staticmethod
+    def clause_of(reference):
+        """
+        The compose clause a reference is read back in: listed codes of one code system version share one; a filter,
+        an import, or a whole code system is one of its own, so neither takes the place of the other
+        """
+        return (reference.include, reference.system, reference.version, tuple(reference.valueset or ()),
+                json.dumps(reference.filter, sort_keys=True) if reference.filter else None, bool(reference.code))
+
     def to_representation(self, value):
         include = []
         exclude = []
@@ -156,11 +154,7 @@ class ComposeValueSetField(serializers.Field):
         self.subsetted = len(references) > limit
         grouped_references = {}
         for reference in references[:limit]:
-            ref_list = grouped_references.get((reference.include, reference.system, reference.version), None)
-            if not ref_list:
-                ref_list = []
-                grouped_references.update({(reference.include, reference.system, reference.version): ref_list})
-            ref_list.append(reference)
+            grouped_references.setdefault(self.clause_of(reference), []).append(reference)
 
         for group, ref_list in grouped_references.items():
             if group[0]:
@@ -255,6 +249,7 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                                             f' {instance.mnemonic}.'})
             return instance
 
+        left_out_before = ExpansionParameters.leaves_retired_out(instance.head)
         collection, errors = self.update_head(instance, validated_data, self.prepare_object)
         user = self.context['request'].user
 
@@ -262,22 +257,15 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
             self._errors.update(errors)
             return collection
 
-        # Update references
-        new_references = validated_data.get('references', [])
-        existing_references = []
-        for reference in collection.references.all():
-            for new_reference in new_references:
-                if reference.expression == new_reference.expression:
-                    existing_references.append(new_reference)
-
-        new_references = [reference for reference in new_references if reference not in existing_references]
-
+        new_references = self.update_references(collection, validated_data.get('references', []))
         if new_references:
             with CollectionReference.atomic_when_locked():
                 _, errors = collection.add_references(new_references, user)
             if errors:
                 self._errors.update(errors)
                 return collection
+        if ExpansionParameters.leaves_retired_out(collection) != left_out_before:
+            self.rebuild_expansion(collection)
 
         self.as_new_version(collection, instance, validated_data)
         collection.expansion_uri = None
@@ -286,6 +274,34 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         self._errors.update(errors)
 
         return collection
+
+    @staticmethod
+    def update_references(head, references):
+        """
+        Of an update's references, those HEAD hasn't got (by expression, include or exclude), to add. One it has takes
+        the update's display, designations and extensions.
+        """
+        stored = {(reference.expression, reference.include): reference for reference in head.references.all()}
+        new_references = []
+        for reference in references:
+            existing = stored.get((reference.expression, reference.include))
+            if existing is None:
+                new_references.append(reference)
+            elif (existing.display, existing.concept_details) != (reference.display, reference.concept_details):
+                existing.display, existing.concept_details = reference.display, reference.concept_details
+                existing.save(update_fields=['display', 'concept_details', 'updated_at'])
+        return new_references
+
+    @staticmethod
+    def rebuild_expansion(head):
+        """
+        HEAD's default expansion rebuilt with its version locks, as when its rules change (Expansion.add_references),
+        once an update changed its own rule on retired concepts: its members were evaluated under the old one
+        """
+        expansion = head.expansion if head.expansion_uri else None
+        if expansion is not None:
+            expansion.seed_children(index=True, force_reevaluate=True, keep_locks=True)
+            expansion.update_health()
 
     def to_representation(self, instance):
         try:
