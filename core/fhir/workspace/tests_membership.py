@@ -3,6 +3,7 @@ ValueSet $validate-code's membership as OCL's evaluation answers it in the reque
 (core.fhir.workspace.membership): one code at a time, each include evaluated by OCL and narrowed to the code, with what
 OCL can't say left open.
 """
+import unittest
 from unittest import mock
 
 from core.collections.models import Collection, CollectionReference, Expansion
@@ -19,7 +20,7 @@ from core.fhir.resolve import FhirResolver
 from core.fhir.tests_search import collection
 from core.fhir.workspace.readers import Readers
 from core.fhir.workspace.tests import carried as carried_resources, release, set_toggle
-from core.fhir.workspace.workspace import Workspace
+from core.fhir.workspace.workspace import MemberRow, Workspace
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
@@ -508,8 +509,7 @@ class ReviewFinalCheckTest(OCLTestCase):
 def stored_releases(codes=('c1', 'c2'), newer=('c1', 'c3'), versions=(None,)):
     """
     STORED released as 1 (`codes`) and 2 (`newer`: a code in both is one concept row in both); and STORED_VS v1, a
-    released collection of the whole of STORED (a reference for each of `versions`: None names no version), whose
-    stored expansion, built from release 1, holds release 1's codes. What a carried value set importing it holds tells
+    released collection of the whole of STORED (stored_collection). What a carried value set importing it holds tells
     whether the import's stored expansion was read (release 1's codes) or the import evaluated again under the
     request's version parameters.
     """
@@ -522,8 +522,15 @@ def stored_releases(codes=('c1', 'c2'), newer=('c1', 'c3'), versions=(None,)):
     for code in newer:
         if code not in codes:
             ConceptFactory(parent=head, mnemonic=code).get_latest_version().sources.add(second)
-    collection(head.organization, 'stored', canonical_url=STORED_VS)
-    version = collection(head.organization, 'stored', 'v1', released=True, canonical_url=STORED_VS)
+    return stored_collection(head.organization, STORED_VS, 'stored', versions)
+
+
+def stored_collection(organization, url, mnemonic, versions=(None,)):
+    """A released collection (v1, at `url`) of the whole of STORED, a reference for each of `versions` (None names no
+    version), whose stored expansion, built from release 1, holds release 1's codes"""
+    first = Source.objects.get(canonical_url=STORED, version='1')
+    collection(organization, mnemonic, canonical_url=url)
+    version = collection(organization, mnemonic, 'v1', released=True, canonical_url=url)
     for stated in versions:
         CollectionReference(collection=version, expression=f'{STORED}|{stated}' if stated else STORED, system=STORED,
                             version=stated).save()
@@ -625,6 +632,24 @@ class StoredImportWithinIncludeTest(StoredContentMixin, OCLTestCase):
         self.assertEqual((answer['result'], answer.get('version')), (True, '2'), answer)
         self.assertEqual(self.agree(carried, ('system-version', f'{STORED}|2')), {'c1': True, 'c2': True, 'c3': True})
 
+    def test_value_sets_alone_are_intersected_in_the_first_one_s_releases(self):
+        """OCL takes the first one's members, each in its version, that the others hold there"""
+        other = 'http://example.org/fhir/ValueSet/stored-unpinned'
+        stored_collection(stored_releases(versions=('1',)).organization, other, 'stored-unpinned')
+        carried = value_set('two-stored', {'valueSet': [STORED_VS, other]})
+        self.assertEqual(self.agree(carried, ('system-version', f'{STORED}|2')), {'c1': True, 'c2': True, 'c3': False})
+
+    def test_a_failed_version_check_in_any_release_the_import_selected_is_reported(self):
+        stored_releases(versions=('1', None))
+        carried = value_set('imports-checked', {'valueSet': [STORED_VS]})
+        check = ('check-system-version', f'{STORED}|2')
+        answer = validate_with_stored([carried], ('url', carried['url']), ('coding', coding(STORED, 'c1')), check)
+        self.assertIn(('error', 'version-error', 'VALUESET_VERSION_CHECK', ('Coding.version',)), kinds(answer))
+        self.assertFalse(answer['result'], answer)
+        with self.assertRaises(EngineError) as raised:
+            expand_with_stored([carried], ('url', carried['url']), check)
+        self.assertEqual(raised.exception.issue.message_id, 'VALUESET_VERSION_CHECK')
+
     def test_a_row_without_a_concept_is_no_member(self):
         """A row the reader finds no concept for (a reserved code's, say) is no member, as $expand lists none"""
         stored_releases()
@@ -633,6 +658,21 @@ class StoredImportWithinIncludeTest(StoredContentMixin, OCLTestCase):
             answer = validate_with_stored([carried], ('url', carried['url']), ('coding', coding(STORED, 'c3')),
                                           ('system-version', f'{STORED}|2'))
         self.assertFalse(answer['result'], answer)
+
+
+class HeldEntriesTest(unittest.TestCase):
+    def test_an_exact_spelling_is_preferred_in_its_own_release_only(self):
+        def row(version, code, source_version_id):
+            values = {'system': STORED, 'version': version, 'code': code, 'case_sensitive': False,
+                      'source_version_id': source_version_id, 'concept_id': source_version_id, 'carried': False}
+            return MemberRow(*(values.get(field) for field in MemberRow._fields))
+        rows = [row('1', 'ABC', 1), row('2', 'abc', 2), row('2', 'ABC', 2), row('3', 'aBc', 3), row('3', 'abC', 3)]
+        workspace = Workspace.__new__(Workspace)
+        with mock.patch.object(Workspace, 'member_entries', return_value=rows), \
+                mock.patch.object(Workspace, 'reserved_rows', return_value=[], create=True):
+            held = workspace.held_entries(mock.Mock(reserved_codes=[]), STORED, 'ABC')
+            self.assertEqual(held, [rows[0], rows[2], rows[3], rows[4]])
+            self.assertEqual(workspace.held_row(mock.Mock(reserved_codes=[]), STORED, 'ABC'), rows[0])
 
 
 class StoredImportNarrowedTest(StoredContentMixin, OCLTestCase):

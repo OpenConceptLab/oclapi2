@@ -220,12 +220,18 @@ class Include:  # pylint: disable=too-many-instance-attributes
         return [self.member(source, row)], [], False, False
 
     def imports_say(self, system, code, version):
-        """(False when an import doesn't hold the code, else the first import's members when all hold it; whether one
+        """
+        (False when an import doesn't hold the code, else the first import's members when all hold it; whether one
         leaves it open; the resolutions that do). A value set OCL stores imported beside a code system is asked within
-        that code system part (held_within)."""
-        still_open, unknown, members = False, {}, None
-        for imported, reference in zip(self.imports, self.part.data.get('valueSet') or []):
+        that code system part (held_within); one after the first of value sets alone, as OCL intersects them: the first
+        one's members, each in its version, that the others hold there (held_together).
+        """
+        still_open, unknown, members, together = False, {}, None, False
+        for index, (imported, reference) in enumerate(zip(self.imports, self.part.data.get('valueSet') or [])):
             self.context.check_time()
+            if index and not self.system and is_stored(imported):
+                together = True
+                continue
             found = self.asked(imported, reference, system, code, version)
             if found is not None and found.result is False:
                 return False, False, []
@@ -234,13 +240,25 @@ class Include:  # pylint: disable=too-many-instance-attributes
                 unknown.update((id(item), item) for item in (found.unknown if found else []))
             elif members is None:
                 members = found.members
+        if together and not still_open:
+            held = {row.version for row in self.held_together(system, code)}
+            members = [member for member in members or [] if member.version in held]
+            if not members:
+                return False, False, []
         return (members if not still_open else None), still_open, list(unknown.values())
+
+    def held_together(self, system, code):
+        """The rows of the code in OCL's evaluation of an include of value sets alone (as $expand evaluates it),
+        narrowed to the code"""
+        expansion = self.evaluated(('together', code), self.part.data, None, set(stored_forms(code)), False,
+                                   imports=True)
+        return self.workspace.held_entries(expansion, system, code)
 
     def asked(self, imported, reference, system, code, version):  # pylint: disable=too-many-arguments
         """An import's Membership for the code, or None when it isn't found"""
         if imported is None:
             return None
-        if self.system and isinstance(imported, StoredMembership) and imported.imports is not None:
+        if self.system and is_stored(imported):
             return Membership(self.held_within(reference, code, version), [], [])
         return imported.matches(system, code, version)
 
@@ -524,6 +542,11 @@ class StoredMembership:
     @staticmethod
     def reachable():
         return iter(())
+
+
+def is_stored(imported):
+    """Whether an import is a value set OCL stores, read as OCL's evaluation of the import reads it"""
+    return isinstance(imported, StoredMembership) and imported.imports is not None
 
 
 def member_key(member):
