@@ -4,6 +4,11 @@ wherever the collection is evaluated, under either rule set, as an import too, a
 activeOnly, which keeps the value it was given. The code system is the IG's version case (core.collections.tests
 .tests_version_rules): code3, only in 1.2.0, is retired.
 """
+import importlib
+
+from django.db.migrations import RunSQL
+from django.test import SimpleTestCase
+
 from core.collections.models import Collection, CollectionReference
 from core.collections.tests.factories import OrganizationCollectionFactory
 from core.collections.tests.tests_imports import ImportsTestMixin, VALUE_SET, off, on
@@ -92,3 +97,11 @@ class ImportedRuleAtAnotherVersionTest(MemberVersionsTestMixin, OCLTestCase):
 
         Collection.objects.filter(id=imported.id).update(include_retired=False)
         self.assertEqual(self.members(ON), set())
+
+
+class ComposeDetailsMigrationTest(SimpleTestCase):
+    def test_it_bounds_its_lock_waits_first_both_ways(self):
+        first = importlib.import_module(
+            'core.collections.migrations.0081_value_set_compose_details').Migration.operations[0]
+        self.assertIsInstance(first, RunSQL)
+        self.assertEqual((first.sql, first.reverse_sql), ("SET LOCAL lock_timeout = '5s'",) * 2)
