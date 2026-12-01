@@ -100,3 +100,31 @@ class ConceptDescriptionFactory(factory.django.DjangoModelFactory):
     type = "Description"
     locale = "en"
     locale_preferred = False
+
+
+def release_with_a_link_to_an_older_row(**release_attrs):
+    """
+    A source and its release v2, in the shape of LOINC 2.81 on production: v2 holds the rows of top, parent and child;
+    parent's row links to top's, and child's links to an older row of parent, one only v1 holds (parent changed after
+    child last did). Returns (the source, v2, v2's rows by code).
+    """
+    source = OrganizationSourceFactory()
+    releases = [
+        OrganizationSourceFactory(
+            version=version, mnemonic=source.mnemonic, organization=source.organization, **release_attrs)
+        for version in ('v1', 'v2')]
+
+    def row(head, release):
+        concept = ConceptFactory(
+            parent=source, mnemonic=head.mnemonic, version=release.version, versioned_object=head,
+            is_latest_version=False, sources=[release])
+        concept.sources.remove(source)  # HEAD holds the concept's own row
+        return concept
+
+    heads = {code: ConceptFactory(parent=source, mnemonic=code, names=[ConceptNameFactory.build(name=code)])
+             for code in ('top', 'parent', 'child')}
+    older_parent = row(heads['parent'], releases[0])
+    rows = {code: row(head, releases[1]) for code, head in heads.items()}
+    rows['parent'].parent_concepts.add(rows['top'])
+    rows['child'].parent_concepts.add(older_parent)
+    return source, releases[1], rows
