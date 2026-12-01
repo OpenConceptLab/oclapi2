@@ -577,13 +577,17 @@ def page_size(query):
     return settings.FHIR_SEARCH_MAX_COUNT if count is None else min(count, settings.FHIR_SEARCH_MAX_COUNT)
 
 
-def within_search_timeout(build, too_costly=SEARCH_TOO_COSTLY, deadline=None):
+def within_search_timeout(build, too_costly=SEARCH_TOO_COSTLY, deadline=None, margin=0):
     """
     build() within FHIR_SEARCH_TIMEOUT_MS in all (or by `deadline`, a time.monotonic() one): each query it runs may
-    take only the time the search has left, so a search of several queries is bounded as a whole. A query the database
-    cancels, or one with no time left, makes the answer too costly (422), saying `too_costly`: the search's wording by
-    default (an operation passes its own). Inside a transaction (tests) the timeout would outlive the search, so it
-    isn't set there.
+    take only the time the search has left, so a search of several queries is bounded as a whole. With `margin`
+    (seconds), a timeout set earlier stands while it's within the margin of the time left, so a request of many queries
+    sets it a few times, not once a query, and its last query may overrun the deadline by the margin at most (as an
+    expansion evaluation's do: core.collections.evaluation). The timeout set is kept on the connection
+    (evaluation_statement_timeout), which an evaluation within it reads rather than set its own; a savepoint's rollback,
+    which may undo it, has it set again. A query the database cancels, or one with no time left, makes the answer too
+    costly (422), saying `too_costly`: the search's wording by default (an operation passes its own). Inside a
+    transaction (tests) the timeout would outlive the search, so it isn't set there.
     """
     if connection.vendor != 'postgresql' or connection.in_atomic_block:
         return build()
@@ -591,13 +595,24 @@ def within_search_timeout(build, too_costly=SEARCH_TOO_COSTLY, deadline=None):
         deadline = time.monotonic() + settings.FHIR_SEARCH_TIMEOUT_MS / 1000
 
     def within_time_left(execute, sql, params, many, context):
-        left = math.ceil((deadline - time.monotonic()) * 1000)
+        wrapper = context['connection']
+        if isinstance(sql, str) and sql.startswith(('ROLLBACK TO SAVEPOINT', 'RELEASE SAVEPOINT')):
+            if sql.startswith('ROLLBACK'):
+                wrapper.evaluation_statement_timeout = None
+            return execute(sql, params, many, context)
+        left = deadline - time.monotonic()
         if left <= 0:
             raise outcomes.TooCostlyError(too_costly)
-        with context['connection'].connection.cursor() as cursor:  # the driver's own cursor, past this wrapper
-            cursor.execute('SET LOCAL statement_timeout = %s', [left])
+        last = getattr(wrapper, 'evaluation_statement_timeout', None)
+        if last is None or last > left + margin:
+            milliseconds = math.ceil(left * 1000)
+            with wrapper.connection.cursor() as cursor:  # the driver's own cursor, past this wrapper
+                cursor.execute('SET LOCAL statement_timeout = %s', [milliseconds])
+            wrapper.evaluation_statement_timeout = milliseconds / 1000
         return execute(sql, params, many, context)
+    within_time_left.records_statement_timeout = True  # (ExpansionEvaluation.knows_last_timeout)
 
+    connection.evaluation_statement_timeout = None
     try:
         with transaction.atomic(), connection.execute_wrapper(within_time_left):
             return build()
@@ -605,6 +620,8 @@ def within_search_timeout(build, too_costly=SEARCH_TOO_COSTLY, deadline=None):
         if getattr(ex.__cause__, 'pgcode', None) != errorcodes.QUERY_CANCELED:
             raise
         raise outcomes.TooCostlyError(too_costly) from ex
+    finally:
+        connection.evaluation_statement_timeout = None  # it ended with the transaction
 
 
 def search_bundle(view):

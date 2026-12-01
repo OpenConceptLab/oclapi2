@@ -223,13 +223,14 @@ class ExpansionEvaluation:
         return execute(sql, params, many, context)
 
     def knows_last_timeout(self, wrapper):
-        """Whether every execute wrapper that runs before this one is an evaluation's, which records the timeout it
-        sets. Another (FHIR's search timeout, say) may set one of its own before each statement"""
+        """Whether every execute wrapper that runs before this one records the timeout it sets: an evaluation's, or one
+        marked records_statement_timeout (FHIR's search timeout, core.fhir.search.within_search_timeout). Another may
+        set one of its own before each statement"""
         for outer in wrapper.execute_wrappers:
             owner = getattr(outer, '__self__', None)
             if owner is self:
                 return True
-            if not isinstance(owner, ExpansionEvaluation):
+            if not isinstance(owner, ExpansionEvaluation) and not getattr(outer, 'records_statement_timeout', False):
                 return False
         return False
 

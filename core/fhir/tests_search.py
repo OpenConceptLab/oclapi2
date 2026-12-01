@@ -14,9 +14,10 @@ from django.contrib.auth.models import AnonymousUser
 from django.db import connection, OperationalError
 from django.test import TransactionTestCase, tag
 from django.test.utils import CaptureQueriesContext, override_settings
-from mock import patch
+from mock import Mock, patch
 from rest_framework.test import APIClient
 
+from core.collections.evaluation import STATEMENT_TIMEOUT_MARGIN, ExpansionEvaluation
 from core.collections.models import Collection
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE, HEAD
@@ -1301,6 +1302,39 @@ class SearchTimeoutTest(TransactionTestCase):
         with override_settings(FHIR_SEARCH_TIMEOUT_MS=50):
             with self.assertRaises(TooCostlyError):
                 fhir_search.within_search_timeout(late)
+
+    def test_with_a_margin_the_timeout_is_set_again_only_once_the_time_left_drops_by_it(self):
+        def timeouts():
+            found = []
+            with connection.cursor() as cursor:
+                for _ in range(4):
+                    cursor.execute('SELECT pg_sleep(0.01)')
+                    found.append(connection.evaluation_statement_timeout)
+            return found
+
+        strict = fhir_search.within_search_timeout(timeouts)
+        self.assertEqual(len(set(strict)), 4)  # set again before each query
+        lenient = fhir_search.within_search_timeout(timeouts, margin=STATEMENT_TIMEOUT_MARGIN)
+        self.assertEqual(len(set(lenient)), 1)  # set once: the time left stays within the margin of it
+        self.assertIsNone(connection.evaluation_statement_timeout)  # it ended with the search
+
+    def test_an_evaluation_within_it_reads_the_timeout_it_sets(self):
+        def evaluated(seconds):
+            counted = Mock(wraps=ExpansionEvaluation.set_statement_timeout)
+            with patch.object(ExpansionEvaluation, 'set_statement_timeout', staticmethod(counted)), \
+                    ExpansionEvaluation().at_request_time(seconds=seconds):
+                for _ in range(3):
+                    Collection.objects.count()
+                with connection.cursor() as cursor:
+                    cursor.execute('SHOW statement_timeout')
+                    return counted.call_count, cursor.fetchone()[0]
+
+        with override_settings(FHIR_SEARCH_TIMEOUT_MS=30000):
+            calls, _ = fhir_search.within_search_timeout(lambda: evaluated(30), margin=STATEMENT_TIMEOUT_MARGIN)
+            self.assertEqual(calls, 0)  # the search's own stands: as long as the evaluation's time
+            calls, in_effect = fhir_search.within_search_timeout(lambda: evaluated(1), margin=STATEMENT_TIMEOUT_MARGIN)
+            self.assertGreater(calls, 0)  # a shorter evaluation sets its own
+            self.assertLessEqual(float(in_effect.rstrip('ms')), 1000)
 
     def test_other_database_errors_are_raised(self):
         def broken():
