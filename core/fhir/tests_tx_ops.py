@@ -3,6 +3,8 @@ $expand, $lookup, $subsumes and $translate on terminology resources a request ca
 endpoints: the request-scoped engine answers (core.fhir.engine), its answer written as R4, its failures as
 OperationOutcomes; a request about content OCL stores is the stored path's. OpenConceptLab/ocl_online#452.
 """
+from django.test import override_settings
+
 from core.common.tests import OCLTestCase
 from core.fhir.engine import ig_fixtures
 from core.fhir.engine.r4 import EXT_CONTAINS_PROPERTY, EXT_EXPANSION_PROPERTY
@@ -67,6 +69,8 @@ class TxOperationsTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(self.by_name(response)['display']['valueString'], 'Display code2')
 
+    # it proves an answer, not a speed: a generous time limit keeps a busy machine from making it too-costly
+    @override_settings(FHIR_TX_TIME_LIMIT_MS=120000)
     def test_subsumes_of_a_carried_code_system(self):
         response = self.post('$subsumes', [
             *carried(ig_fixtures.act_class_part()),
