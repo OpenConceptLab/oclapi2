@@ -235,7 +235,7 @@ class Include:  # pylint: disable=too-many-instance-attributes
                 continue
             found = self.asked(imported, reference, system, code, version)
             if found is not None and found.result is False:
-                if together:  # another's release may hold it: OCL's evaluation says
+                if together and index:  # it may hold it in the first one's release: OCL's evaluation says
                     continue
                 return False, False, []
             if found is None or found.result is None:
@@ -255,16 +255,18 @@ class Include:  # pylint: disable=too-many-instance-attributes
         """
         The members of the code in OCL's evaluation of an include of value sets alone, narrowed to the code, as $expand
         evaluates it (the first one's members, each in its version, that the others hold there): in each release it
-        holds the code in (with a coding's own version, only that one), with the first one's own entry for it (`first`:
-        its members), of the same release where it has one.
+        holds the code in (with a coding's own version, only those it names): the first one's own members in that
+        release (`first`), each with its own entry for the code; else one read from OCL's row, with the first one's
+        entry.
         """
         expansion = self.evaluated(('together', code), self.part.data, None, set(stored_forms(code)), False,
                                    imports=True)
         rows = held_in(self.workspace, expansion, system, code, version)
-        entries = {member.version: member.vs_concept for member in first}
         entry = next((member.vs_concept for member in first if member.vs_concept), None)
-        return [member._replace(vs_concept=entries.get(member.version) or entry)
-                for member in read_members(self.workspace, self.context.deadline, system, rows)]
+        found = []
+        for member in read_members(self.workspace, self.context.deadline, system, rows):
+            found += [item for item in first if item.version == member.version] or [member._replace(vs_concept=entry)]
+        return found
 
     def asked(self, imported, reference, system, code, version):  # pylint: disable=too-many-arguments
         """An import's Membership for the code, or None when it isn't found"""
@@ -555,9 +557,10 @@ class StoredMembership:
 
 
 def held_in(workspace, expansion, system, code, version):
-    """An evaluation's rows of the code (Workspace.held_entries); with a coding's own version, only those in it"""
-    return [row for row in workspace.held_entries(expansion, system, code, version)
-            if not version or row.version == version]
+    """An evaluation's rows of the code (Workspace.held_entries); with a coding's own version, only those in it (or,
+    a wildcard, in a version it matches)"""
+    return [row for row in workspace.held_entries(expansion, system, code, version) if not version or (
+        row.version == version or (is_wildcard(version) and version_matches(version, row.version or '')))]
 
 
 def read_members(workspace, deadline, system, rows):
