@@ -24,7 +24,8 @@ search index writes or tasks.
   unversioned, so the expansion's version rules apply; excludes are references with include false. A contained value
   set an include or exclude names by #id is loaded as its own collection under a workspace-only canonical, so it's
   found only from its container (siblings included). The supplements it declares (valueset-supplement) are its
-  declared_supplements.
+  declared_supplements, and its compose.inactive its include_retired: its own rule on inactive codes wherever it's
+  evaluated, imports included, which leaves the request's activeOnly as given.
 - The carried resource stays beside each loaded version (Workspace.carried_resource): what OCL's model doesn't hold
   (a listed code's display and designations, a designation's use system, extensions) is read from it.
 - Everything is owned by an organization of the workspace's own and is private, created by the super admin: only the
@@ -135,6 +136,13 @@ def declared_supplements(resource):
     extensions = resource.get('extension') if isinstance(resource.get('extension'), list) else []
     return [item['valueCanonical'] for item in extensions if isinstance(item, dict) and item.get(
         'url') == VALUESET_SUPPLEMENT_EXTENSION and isinstance(item.get('valueCanonical'), str)]
+
+
+def include_retired(resource):
+    """A carried ValueSet's own rule on inactive codes (compose.inactive) as OCL keeps it (Collection.include_retired):
+    false leaves them out wherever it's evaluated, whatever the request's activeOnly; None when it gives none"""
+    compose = resource.get('compose') if isinstance(resource.get('compose'), dict) else {}
+    return compose.get('inactive') if isinstance(compose.get('inactive'), bool) else None
 
 
 def storage_label(version):
@@ -487,7 +495,7 @@ class Loader:
         head, versions = self.repository_rows(Collection, url, resources, 'vs', lambda resource: {
             'collection_type': 'ValueSet', 'autoexpand': False, 'autoexpand_head': False,
             'full_name': resource.text('title') or resource.text('name'),
-            'declared_supplements': declared_supplements(resource)})
+            'declared_supplements': declared_supplements(resource), 'include_retired': include_retired(resource)})
         references, loaded = [], set()
         for resource in self.in_version_order(resources)[0]:
             version = versions[id(resource)]
