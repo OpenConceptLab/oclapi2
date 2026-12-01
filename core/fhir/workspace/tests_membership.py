@@ -610,10 +610,12 @@ class StoredImportWithinIncludeTest(StoredContentMixin, OCLTestCase):
     """An include of a code system and a stored value set is their intersection, which OCL evaluates release by
     release; an import's member in several releases is a member in each"""
 
-    def agree(self, carried, *parameters):
-        """{code: whether $validate-code holds it} for c1 to c3, as $expand's members have them"""
-        expanded, _ = expand_with_stored([carried], ('url', carried['url']), *parameters)
-        held = {code: validate_with_stored([carried], ('url', carried['url']), ('coding', coding(STORED, code)),
+    def agree(self, carried, *parameters, resources=()):
+        """{code: whether $validate-code holds it} for c1 to c3, as $expand's members have them (with `resources`
+        carried too)"""
+        resources = [*resources, carried]
+        expanded, _ = expand_with_stored(resources, ('url', carried['url']), *parameters)
+        held = {code: validate_with_stored(resources, ('url', carried['url']), ('coding', coding(STORED, code)),
                                            *parameters)['result'] for code in ('c1', 'c2', 'c3')}
         self.assertEqual(held, {code: (STORED, code) in expanded for code in ('c1', 'c2', 'c3')}, expanded)
         return held
@@ -644,11 +646,8 @@ class StoredImportWithinIncludeTest(StoredContentMixin, OCLTestCase):
         stored_releases(versions=('1',))
         whole = value_set('whole-stored', {'system': STORED})
         carried = value_set('stored-then-carried', {'valueSet': [STORED_VS, whole['url']]})
-        expanded, _ = expand_with_stored([whole, carried], ('url', carried['url']), ('system-version', f'{STORED}|2'))
-        held = {code: validate_with_stored([whole, carried], ('url', carried['url']), ('coding', coding(STORED, code)),
-                                           ('system-version', f'{STORED}|2'))['result'] for code in ('c1', 'c2', 'c3')}
-        self.assertEqual(held, {code: (STORED, code) in expanded for code in ('c1', 'c2', 'c3')}, expanded)
-        self.assertEqual(held, {'c1': True, 'c2': True, 'c3': False})
+        self.assertEqual(self.agree(carried, ('system-version', f'{STORED}|2'), resources=[whole]),
+                         {'c1': True, 'c2': True, 'c3': False})
 
     def test_a_failed_version_check_in_any_release_the_import_selected_is_reported(self):
         stored_releases(versions=('1', None))
