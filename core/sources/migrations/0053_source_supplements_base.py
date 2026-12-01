@@ -23,11 +23,12 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
-        migrations.RunSQL(LOCK_TIMEOUT, reverse_sql=LOCK_TIMEOUT),
+        migrations.RunSQL(LOCK_TIMEOUT, reverse_sql=migrations.RunSQL.noop),  # first, applied
         migrations.AddIndex(
             model_name='source',
             index=models.Index(
                 Func(F('supplements'), Value('|'), Value(1), function='split_part', output_field=models.TextField()),
                 condition=models.Q(content_type='supplement'), name='source_supplements_base'),
         ),
+        migrations.RunSQL(migrations.RunSQL.noop, reverse_sql=LOCK_TIMEOUT),  # first, reversed
     ]
