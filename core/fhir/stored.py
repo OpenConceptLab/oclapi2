@@ -288,6 +288,7 @@ class StoredValueSet:
         expander.inputs, expander.value_set, expander.resolver = Inputs(FhirParameters()), version, self.resolver
         expander.inputs.active_only, expander.inputs.filter = active_only, None
         expander.inputs.language, expander.inputs.designations = language, designations
+        expander.ignoring_case = set()
         expander.expansion = stored_expansion(version, self.resolver) if served else \
             Expansion.objects.filter(uri=version.expansion_uri).first()
         return expander

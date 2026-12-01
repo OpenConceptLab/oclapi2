@@ -452,7 +452,8 @@ class StoredMembership:
         provider = StoredCodeSystemProvider(version, self.context.stored.resolver, system, self.context.deadline)
         if self.listed is None:  # the value set's own entries for the codes it lists, as a carried one's has them
             self.listed = listed_concepts(self.collection_version)
-        listed = listed_entry(self.listed, system, fhir_code(concept.mnemonic), release)
+        listed = listed_entry(
+            self.listed, system, fhir_code(concept.mnemonic), release, not provider.is_case_sensitive())
         return Membership(True, [Member(system, release, code, provider, provider.own(concept), listed, None)], [])
 
     def systems_for_code(self, code):

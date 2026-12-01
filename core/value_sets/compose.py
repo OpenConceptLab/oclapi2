@@ -53,27 +53,34 @@ def compose_problems(compose):
 
 
 def item_problems(path, item):
-    """The problems of one include or exclude (at `path`), in the order compose_errors lists them"""
+    """The problems of one include or exclude (at `path`), in the order compose_errors lists them: its own modifier
+    extensions, codes or filters with no code system, the modifier extensions of the listed codes, designations and
+    filters it can read, whatever the shape of the rest, then the shape of what it lists, codes and filters together,
+    and filters with no value"""
     if not isinstance(item, dict):
         return [Problem(SHAPE, path, f'{path}: it must be an object.', {})]
     problems = modifier_problems(path, item)
     if (item.get('concept') or item.get('filter')) and not item.get('system'):  # whatever their shape
         problems.append(Problem(
             NO_SYSTEM, path, f'{path}: codes and filters need the code system they come from (system).', {}))
+    concepts = item.get('concept') if isinstance(item.get('concept'), list) else []
+    filters = item.get('filter') if isinstance(item.get('filter'), list) else []
+    for position, concept in enumerate(concepts):
+        if isinstance(concept, dict):
+            problems += modifier_problems(f'{path}.concept[{position}]', concept)
+            designations = concept.get('designation') if isinstance(concept.get('designation'), list) else []
+            for which, designation in enumerate(designations):
+                problems += modifier_problems(f'{path}.concept[{position}].designation[{which}]', designation)
+    for position, entry in enumerate(filters):
+        problems += modifier_problems(f'{path}.filter[{position}]', entry)
     shape = shape_problems(path, item)
     if shape:
         return problems + shape
-    concepts, filters = item.get('concept') or [], item.get('filter') or []
     if concepts and filters:  # FHIR R4's vsd-3
         problems.append(Problem(CODES_AND_FILTERS, path, f'{path}: it lists codes or has filters, not both.', {}))
-    for position, concept in enumerate(concepts):
-        problems += modifier_problems(f'{path}.concept[{position}]', concept)
-        for which, designation in enumerate(concept.get('designation') or []):
-            problems += modifier_problems(f'{path}.concept[{position}].designation[{which}]', designation)
     for position, entry in enumerate(filters):
-        where = f'{path}.filter[{position}]'
-        problems += modifier_problems(where, entry)
         if get(entry, 'value') in (None, ''):
+            where = f'{path}.filter[{position}]'
             prop, operator = get(entry, 'property'), get(entry, 'op')
             problems.append(Problem(NO_VALUE, where, f"{where}: the filter on '{prop}' ({operator}) has no value.",
                                     {'property': prop, 'op': operator}))

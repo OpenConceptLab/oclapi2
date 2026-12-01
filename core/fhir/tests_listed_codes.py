@@ -4,12 +4,14 @@ A value set written through FHIR keeps what it says of the codes it lists, and i
 set present them as the engine presents a carried value set's own entry for a code.
 """
 from django.db import connection
+from django.test import SimpleTestCase
 from django.test.utils import CaptureQueriesContext
 from mock import Mock, patch
 
 from core.collections.models import Collection, CollectionReference
 from core.common.tests import OCLAPITestCase
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
+from core.fhir.ops.concepts import listed_entry
 from core.fhir.outcomes import MESSAGE_ID_EXTENSION
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
@@ -54,14 +56,14 @@ class ListedCodesTest(OCLAPITestCase):
                 version=version, mnemonic=self.source.mnemonic, organization=self.source.organization, released=True,
                 canonical_url=CS), self.source.created_by)
 
-    def write(self, compose):
+    def write(self, compose, mnemonic='listed', url=VS):
         response = self.client.post(
             f'/users/{self.user.mnemonic}/ValueSet/', {
-                'resourceType': 'ValueSet', 'id': 'listed', 'url': VS, 'version': '1', 'status': 'active',
-                'name': 'listed', 'compose': compose
+                'resourceType': 'ValueSet', 'id': mnemonic, 'url': url, 'version': '1', 'status': 'active',
+                'name': mnemonic, 'compose': compose
             }, HTTP_AUTHORIZATION='Token ' + self.user.get_token(), format='json')
         self.assertEqual(response.status_code, 201, response.data)
-        return Collection.objects.get(user=self.user, mnemonic='listed', version='1')
+        return Collection.objects.get(user=self.user, mnemonic=mnemonic, version='1')
 
     def listed(self, inactive=False):
         compose = {'include': [{'system': CS, 'concept': [
@@ -215,3 +217,64 @@ class ListedCodesTest(OCLAPITestCase):
         self.assertTrue(value_of(answer, 'result'))
         self.assertIn('CONCEPT_DEPRECATED_IN_VALUESET', message_ids(answer))
         self.assertEqual(self.expand()['contains'][0]['extension'], [DEPRECATED])
+        CollectionReference.objects.filter(collection=version, code='A').update(
+            concept_details={'designation': [{'value': 'Local name', 'extension': ['legacy']}]})
+        self.assertTrue(value_of(self.validate('A', 'Local name'), 'result'))
+
+    def test_an_active_listed_designation_counts_before_an_inactive_one_with_the_same_text(self):
+        active = {'language': 'en-GB', 'value': FORMER['value']}
+        self.write({'include': [{'system': CS, 'concept': [{'code': 'A', 'designation': [FORMER, active]}]}]})
+
+        answer = self.validate('A', FORMER['value'])
+        self.assertTrue(value_of(answer, 'result'))
+        self.assertEqual(message_ids(answer), [])
+
+    def test_an_entry_listed_for_one_release_is_not_another_release_s(self):
+        """A lists a designation for release 1; release 2 is included whole: a member reported in 2 has none"""
+        self.write({'include': [{'system': CS, 'version': '1', 'concept': [{'code': 'A', 'designation': [GERMAN]}]},
+                                {'system': CS, 'version': '2'}]})
+
+        for entry in self.expand(includeDesignations='true')['contains']:
+            if entry['code'] == 'A':
+                values = [item['value'] for item in entry['designation']]
+                self.assertEqual(GERMAN['value'] in values, entry['version'] == '1')
+
+    def test_an_imports_entry_counts_only_for_a_member_it_holds(self):
+        """Two stored value sets list R with their own designations; the first leaves R out (compose.inactive false):
+        a carried value set importing both shows the second's"""
+        first, second = 'http://example.org/fhir/ValueSet/first', 'http://example.org/fhir/ValueSet/second'
+        self.write({'inactive': False, 'include': [
+            {'system': CS, 'concept': [{'code': 'R', 'designation': [{'language': 'de', 'value': 'Erste'}]}]}]},
+            'first', first)
+        self.write({'include': [
+            {'system': CS, 'concept': [{'code': 'R', 'designation': [{'language': 'de', 'value': 'Zweite'}]}]}]},
+            'second', second)
+
+        response = self.client.post('/fhir/ValueSet/$expand', {'resourceType': 'Parameters', 'parameter': [
+            {'name': 'includeDesignations', 'valueBoolean': True},
+            {'name': 'valueSet', 'resource': {
+                'resourceType': 'ValueSet', 'url': 'http://example.org/fhir/ValueSet/importing', 'status': 'active',
+                'compose': {'include': [{'valueSet': [first]}, {'valueSet': [second]}]}}}]}, format='json')
+
+        self.assertEqual(response.status_code, 200, response.data)
+        values = [item['value'] for entry in response.data['expansion']['contains'] if entry['code'] == 'R'
+                  for item in entry.get('designation', [])]
+        self.assertIn('Zweite', values)
+        self.assertNotIn('Erste', values)
+
+
+class ListedEntryTest(SimpleTestCase):
+    """core.fhir.ops.concepts.listed_entry: a member's entry by the version it's reported in, and its code's case"""
+    LISTED = {(CS, 'abc'): [('1', {'code': 'abc', 'v': 1}), (None, {'code': 'abc', 'v': 'any'})],
+              (CS, 'def'): [('1.x', {'code': 'def', 'v': '1.x'})]}
+
+    def test_the_version_named_then_none_never_another(self):
+        self.assertEqual(listed_entry(self.LISTED, CS, 'abc', '1')['v'], 1)
+        self.assertEqual(listed_entry(self.LISTED, CS, 'abc', '2')['v'], 'any')
+        self.assertEqual(listed_entry(self.LISTED, CS, 'def', '1.2')['v'], '1.x')
+        self.assertIsNone(listed_entry(self.LISTED, CS, 'def', '2'))
+        self.assertIsNone(listed_entry(self.LISTED, 'http://example.org/other', 'abc', '1'))
+
+    def test_a_code_in_any_case_only_where_the_code_system_ignores_case(self):
+        self.assertIsNone(listed_entry(self.LISTED, CS, 'ABC', '1'))
+        self.assertEqual(listed_entry(self.LISTED, CS, 'ABC', '1', ignore_case=True)['v'], 1)

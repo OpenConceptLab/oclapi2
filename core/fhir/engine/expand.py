@@ -352,14 +352,30 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
         return self.built
 
     def stored_import_entry(self, read):
-        """The entry for a member only a stored value set it imports holds: the first such value set's own entry for
-        the code (core.fhir.ops.concepts.listed_entry), as a carried import's is; None when none lists it with details.
-        Each stored import's entries are read once (one query each, for one created through FHIR only)"""
+        """
+        The entry for a member only a stored value set it imports holds: the value set's own entry for the code
+        (core.fhir.ops.concepts.listed_entry) of the first such import whose expansion, as the request read it, holds
+        the member, as a carried import's member takes its include's; None when none that holds it lists it with
+        details. Each stored import's entries are read once (one query each, for one created through FHIR only), and
+        whether it holds a member only for a member it lists.
+        """
         if self.stored_listed is None:
-            self.stored_listed = [listed_concepts(imported.row) for current in self.definition.reachable()
-                                  for imported in current.imported if isinstance(imported, StoredImport)]
-        return next((found for listed in self.stored_listed
-                     if (found := listed_entry(listed, read.system, read.code, read.version)) is not None), None)
+            self.stored_listed = []
+            for current in self.definition.reachable():
+                for imported in current.imported:
+                    listed = listed_concepts(imported.row) if isinstance(imported, StoredImport) else None
+                    if listed:
+                        importer = self.workspace.version_loaded(current.resource)
+                        self.stored_listed.append(
+                            (listed, self.workspace.import_of(importer, imported.row).expansion_of(imported.row)))
+        concept_id = read.row.concept_id
+        ignore_case = not read.provider.is_case_sensitive()
+        for listed, expansion in self.stored_listed:
+            found = listed_entry(listed, read.system, read.code, read.version, ignore_case)
+            if found is not None and expansion is not None and concept_id is not None and \
+                    expansion.concepts.filter(id=concept_id).exists():
+                return found
+        return None
 
     def check_stored_import(self, importer, imported):
         """

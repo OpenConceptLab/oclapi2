@@ -200,22 +200,36 @@ def listed_concepts(value_set, codes=None):
     for system, version, code, details in references.order_by('id').values_list(
             'system', 'version', 'code', 'concept_details'):
         if isinstance(details, dict):
-            entry = {'code': code, **{key: [item for item in details[key] if isinstance(item, dict)]
-                                      for key in ('designation', 'extension') if isinstance(details.get(key), list)}}
+            entry = {'code': code, **{key: objects(details.get(key)) for key in ('designation', 'extension')
+                                      if isinstance(details.get(key), list)}}
+            if entry.get('designation'):  # and a designation's own extensions
+                entry['designation'] = [{**item, 'extension': objects(item['extension'])}
+                                        if isinstance(item.get('extension'), list) else item
+                                        for item in entry['designation']]
             listed.setdefault((listed_system(system), code), []).append((version or None, entry))
     return listed
 
 
-def listed_entry(listed, system, code, version=None):
+def objects(items):
+    """A list's items that are objects (dicts): what a stored listed entry gives FHIR"""
+    return [item for item in items or [] if isinstance(item, dict)]
+
+
+def listed_entry(listed, system, code, version=None, ignore_case=False):
     """
     The value set's own entry for a member (listed_concepts), reported in `version`: that of an include naming a
-    version it matches, else of one naming none, else the first; None when the value set lists no details for it
+    version it matches, else of one naming none; None when no include of its code lists details for it. The code is
+    matched as listed, then, in a code system that ignores case (`ignore_case`), in any case.
     """
-    found = listed.get((system, code)) or []
-    for stated, entry in found:
+    found = listed.get((system, code))
+    if not found and ignore_case:
+        folded = code.casefold()
+        found = next((entries for (listed_in, listed_code), entries in listed.items()
+                      if listed_in == system and listed_code.casefold() == folded), None)
+    for stated, entry in found or []:
         if stated and version and matches(stated, version):
             return entry
-    return next((entry for stated, entry in found if not stated), found[0][1] if found else None)
+    return next((entry for stated, entry in found or [] if not stated), None)
 
 
 def with_listed(member, own, with_designations, echoed):

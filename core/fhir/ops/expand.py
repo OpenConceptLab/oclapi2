@@ -58,6 +58,7 @@ from django.db.models.lookups import Regex
 
 from core.collections.constants import UNRESOLVED_RESOURCE_VERSION_TYPE, REFERENCE_VALUESET_NOT_EXPANDED, \
     UNRESOLVED_FILTER_TYPE, VERSION_CHECK_FAILED_TYPE
+from core.collections.filters import codes_ignore_case
 from core.collections.models import Collection, CollectionReference, Expansion, ConceptMembership
 from core.collections.utils import is_mapping
 from core.common.constants import HEAD
@@ -383,6 +384,7 @@ class Expander:
         self.value_set = value_set_version(parameters, resolver, instance_id)
         self.expansion = stored_expansion(self.value_set, resolver)
         self.resolver = resolver
+        self.ignoring_case = set()  # the systems of the page's members whose codes match ignoring case
 
     def members(self):
         """The expansion's concepts that are its members for the caller: not deleted, and shown to them
@@ -516,15 +518,18 @@ class Expander:
         page = Concept.objects.filter(id__in=ids)
         concepts = page.annotate(release=self.release()).select_related('parent').only(
             'id', 'mnemonic', 'retired', 'parent_id', 'versioned_object_id', 'parent__canonical_url', 'parent__uri',
-            'parent__default_locale', 'parent__supported_locales').prefetch_related('names').order_by('id')
+            'parent__default_locale', 'parent__supported_locales', 'parent__case_sensitive').prefetch_related(
+                'names').order_by('id')
         releases = self.releases(page, (
             (concept.id, concept.versioned_object_id, concept.parent_id, concept.release) for concept in concepts))
         shown = self.shown(entries) if entries is not None else {}
 
         def member(concept, release):
             parent = concept.parent
-            return stored_member(concept, *code_system(parent.canonical_url, parent.uri, release),
-                                 self.inputs.language, self.inputs.designations)
+            system, version = code_system(parent.canonical_url, parent.uri, release)
+            if codes_ignore_case(parent):  # how with_listed matches a listed code
+                self.ignoring_case.add(system)
+            return stored_member(concept, system, version, self.inputs.language, self.inputs.designations)
         if entries is None:
             return [member(concept, releases[concept.id]) for concept in concepts]
         by_id = {concept.id: concept for concept in concepts}
@@ -562,8 +567,10 @@ class Expander:
         The page's members with the value set's own entry for each code it lists (core.fhir.ops.concepts.with_listed):
         the extensions an expansion repeats on a code (ECHOED_EXTENSIONS), and with includeDesignations its
         designations after the concept's names, as $expand of a carried value set writes them (core.fhir.engine.expand).
-        One query, for the page's codes.
+        One query, for the page's codes (all listed codes when one of its code systems ignores case).
         """
-        listed = listed_concepts(self.value_set, {member['code'] for member in members}) if members else {}
-        return [with_listed(member, listed_entry(listed, member['system'], member['code'], member['version']),
-                            self.inputs.designations, ECHOED_EXTENSIONS) for member in members] if listed else members
+        codes = None if self.ignoring_case else {member['code'] for member in members}  # any case: all of them
+        listed = listed_concepts(self.value_set, codes) if members else {}
+        return [with_listed(member, listed_entry(
+            listed, member['system'], member['code'], member['version'], member['system'] in self.ignoring_case),
+            self.inputs.designations, ECHOED_EXTENSIONS) for member in members] if listed else members

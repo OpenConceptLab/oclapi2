@@ -32,6 +32,7 @@ valid, with what OCL knows about it. core.fhir.adapters.r4 writes the answer as 
 from django.db.models import Case, Exists, IntegerField, OuterRef, Q, Value, When
 from rest_framework import status
 
+from core.collections.filters import codes_ignore_case
 from core.collections.models import Expansion
 from core.common.constants import HEAD
 from core.common.fhir_helpers import to_ocl_path
@@ -143,9 +144,12 @@ def found(coding, concept, version, language, listed=None, value_set=None):  # p
 
 
 def listed_designation(listed, display):
-    """The designation a value set lists a code with whose value is the display (ignoring case, as has_name), or None"""
-    return next((item for item in (listed or {}).get('designation') or [] if isinstance(item.get('value'), str) and
-                 item['value'].casefold() == display.casefold()), None)
+    """The designation a value set lists a code with whose value is the display (ignoring case, as has_name): an active
+    one before one whose status is inactive, as the engine checks a display; None when none is"""
+    matching = [item for item in (listed or {}).get('designation') or [] if isinstance(item.get('value'), str) and
+                item['value'].casefold() == display.casefold()]
+    return next((item for item in matching if designation_status(item) not in INACTIVE_STATUSES),
+                matching[0] if matching else None)
 
 
 def designation_status(designation):
@@ -344,8 +348,9 @@ def validate_value_set(parameters, resolver, instance_id=None):
     hit = member(value_set, coding, resolver)
     if not hit:
         return not_a_member(coding, value_set, resolver, language)
-    code = fhir_code(hit[0].mnemonic)
-    listed = listed_entry(listed_concepts(value_set, {code}), coding.system, code, hit[1])
+    code, ignore_case = fhir_code(hit[0].mnemonic), codes_ignore_case(hit[0].parent)
+    listed = listed_entry(listed_concepts(value_set, None if ignore_case else {code}), coding.system, code, hit[1],
+                          ignore_case)
     return found(coding, *hit, language, listed=listed, value_set=value_set)
 
 
