@@ -858,6 +858,27 @@ class StoredImportWithinIncludeTest(StoredContentMixin, OCLTestCase):
         self.assertFalse(answer['result'], answer)
         self.assertNotIn('vs-invalid', str(kinds(answer)))
 
+    def test_a_filter_a_later_one_cant_apply_in_its_own_evaluation_still_fails(self):
+        """The first one is of the fragment S|2, without c2; the second lists c2 in S|1 and excludes S filtered on a
+        property only S|2 declares, which can't be checked in S|1; a stored one lists c2: the filter's error stands"""
+        stored_releases(newer=('c1',))
+        for label, prop in (('1', 'other'), ('2', 'flavour')):
+            Source.objects.filter(canonical_url=STORED, version=label).update(
+                properties=[{'code': prop, 'type': 'string'}])
+        Source.objects.filter(canonical_url=STORED, version='2').update(content_type='fragment')
+        fragment = value_set('fragment-s2', {'system': STORED, 'version': '2'})
+        excluding = value_set(
+            'c2-excluding-filtered', {'system': STORED, 'version': '1', 'concept': [{'code': 'c2'}]},
+            exclude=[{'system': STORED, 'filter': [{'property': 'flavour', 'op': '=', 'value': 'x'}]}])
+        listing_url = 'http://example.org/fhir/ValueSet/listing-c2'
+        stored_listing(Source.objects.get(canonical_url=STORED, version='1').organization, listing_url, ['c2'])
+        carried = value_set('fragment-excluding-listing',
+                            {'valueSet': [fragment['url'], excluding['url'], listing_url]})
+        with self.assertRaises(EngineError) as raised:
+            validate_with_stored([fragment, excluding, carried], ('url', carried['url']),
+                                 ('coding', coding(STORED, 'c2')))
+        self.assertEqual(raised.exception.issue.tx_issue_type, 'vs-invalid')
+
     def test_a_later_no_doesnt_settle_a_first_one_open_with_members_of_its_own(self):
         """The first one has c2 in S|1 and excludes the fragment S|2, which may hold it: open; the stored one alone
         reads S|2 under system-version, but OCL holds c2 in S|1 through it: no definite no"""
