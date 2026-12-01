@@ -19,8 +19,11 @@ Whether a value set holds a code, as OCL's own evaluation answers it over the re
 - A filter OCL can't apply to the version an include is evaluated in is refused before anything is evaluated, as the
   definition's error (vs-invalid: a regex that can't run, a property the code system doesn't have;
   core.fhir.engine.definition.filter_refusal).
-- A value set OCL stores (StoredMembership) is read through its stored expansion, as the stored $validate-code reads
-  it (core.fhir.ops.validate_code.member).
+- A value set OCL stores (StoredMembership) that a carried one imports is read as $expand reads it: by OCL's evaluation
+  of the import (core.collections.imports), narrowed to the code. Its stored expansion is read, as the stored
+  $validate-code reads it (core.fhir.ops.validate_code.member), where nothing the request brings can change what it
+  holds; otherwise it's evaluated again under the request's version parameters. One a CodeableConcept's several codings
+  are checked against is read through its stored expansion.
 """
 from collections import namedtuple
 
@@ -313,8 +316,9 @@ class ValueSetMembership:
         if imported is None:
             return None
         if isinstance(imported, StoredImport):
-            self.workspace.import_of(self.loaded, imported.row)  # refuses a loop, as OCL's evaluation finds it
-            return StoredMembership(self.context, imported.row, imported.url)
+            # refuses a loop, as OCL's evaluation finds it
+            imports = self.workspace.import_of(self.loaded, imported.row)
+            return StoredMembership(self.context, imported.row, imported.url, self.workspace, imports)
         return prepared(self.context, self.workspace, imported)
 
     @property
@@ -425,18 +429,43 @@ class ValueSetMembership:
 
 
 class StoredMembership:
-    """A value set OCL stores (a collection version), through its stored expansion as the stored $validate-code reads
-    it: imported by a carried one, or a CodeableConcept's several codings checked against it."""
+    """
+    A value set OCL stores (a collection version). Imported by a carried one (`imports`, the importer's
+    core.collections.imports.ValueSetImports in the request's `workspace`), it's read as $expand reads it: OCL's
+    evaluation of the import, narrowed to the code asked about. Where that reads its stored expansion as it is, or for a
+    CodeableConcept's several codings checked against it, the stored expansion is read as the stored $validate-code
+    reads it.
+    """
     resource, data, issues = None, {}, ()
 
-    def __init__(self, context, collection_version, url):
+    def __init__(self, context, collection_version, url, workspace=None, imports=None):  # pylint: disable=too-many-arguments
         self.context, self.collection_version = context, collection_version
+        self.workspace, self.imports = workspace, imports
+        self.as_stored = imports is None  # whether its stored expansion is read as it is (known once it's evaluated)
         self.provider = StoredValueSet(StoredRepository(collection_version, url), context)
         self.url, self.version = self.provider.url(), self.provider.version()
         self.value_sets = [ValueSetInfo(
             self.url, self.version, value_set_status(collection_version), bool(collection_version.experimental), None)]
 
+    def evaluated(self, code):
+        """
+        OCL's evaluation of the import, narrowed to the code in the forms OCL may store it in, as $expand reads it
+        (ValueSetImports.expansion_of): None where that's its stored expansion as it is, which nothing the request
+        brings would change.
+        """
+        if self.as_stored:
+            return None
+        with self.workspace.evaluation.narrowed_to(set(stored_forms(code))):
+            expansion = self.imports.expansion_of(self.collection_version)
+        if self.collection_version.id not in self.imports.reporting_ids:  # read as it is, whatever the code
+            self.as_stored = True
+            return None
+        return expansion
+
     def matches(self, system, code, version=None):
+        expansion = self.evaluated(code)
+        if expansion is not None:
+            return self.evaluated_matches(expansion, system, code, version)
         from core.fhir.ops.validate_code import member  # pylint: disable=import-outside-toplevel
         found = member(self.collection_version, Coding(system, code, version, None, None),
                        self.context.stored.resolver)
@@ -447,7 +476,24 @@ class StoredMembership:
                                             self.context.deadline)
         return Membership(True, [Member(system, release, code, provider, provider.own(concept), None, None)], [])
 
+    def evaluated_matches(self, expansion, system, code, version):
+        """Membership of the code in the import's evaluation: the member OCL's evaluation selected, in the release it
+        used (with a coding's own version, only in that one, as the stored expansion is read), read as $expand reads
+        its members (core.fhir.workspace.readers)"""
+        row = self.workspace.held_row(expansion, system, code, version)
+        if row is None or (version and row.version != version):
+            return Membership(False, [], [])
+        readers = readers_of(self.workspace, self.context.deadline)
+        found = readers.members([row])
+        provider, concept = (found[0].provider, found[0].concept) if found else (
+            readers.provider(row.source_version_id, row.system), None)
+        code = provider.code(concept) if concept is not None else row.code
+        return Membership(True, [Member(system, row.version, code, provider, concept, None, None, row)], [])
+
     def systems_for_code(self, code):
+        expansion = self.evaluated(code)
+        if expansion is not None:  # those the evaluation narrowed to the code holds it in (which matches() settles)
+            return unique(row.system for row in self.workspace.member_entries(expansion))
         return self.provider.systems_for_code(code)
 
     @staticmethod

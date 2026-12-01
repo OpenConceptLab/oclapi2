@@ -5,8 +5,10 @@ OCL can't say left open.
 """
 from unittest import mock
 
+from core.collections.models import Collection, CollectionReference, Expansion
 from core.collections.tests.factories import ExpansionFactory
 from core.common.tests import OCLTestCase
+from core.concepts.tests.factories import ConceptFactory
 from core.fhir.engine import operations
 from core.fhir.engine.operations import EngineError
 from core.fhir.engine.tests_validate import CS_INACTIVE, CS_SIMPLE, INACTIVE, SIMPLE, TEST, coding, kinds, request, \
@@ -500,3 +502,114 @@ class ReviewFinalCheckTest(OCLTestCase):
             self.assertTrue(space.holds(expansion, SIMPLE, 'a', '1'))
             self.assertFalse(space.holds(expansion, SIMPLE, 'a', '2'))
             self.assertTrue(space.holds(expansion, SIMPLE, 'a'))
+
+
+def stored_releases(codes=('c1', 'c2'), newer=('c1', 'c3')):
+    """
+    STORED released as 1 (`codes`) and 2 (`newer`: a code in both is one concept row in both); and STORED_VS v1, a
+    released collection of the whole of STORED (a reference naming no version), whose stored expansion, built from
+    release 1, holds release 1's codes. What a carried value set importing it holds tells whether the import's stored
+    expansion was read (release 1's codes) or the import evaluated again under the request's version parameters.
+    """
+    head = release(STORED, list(codes), version='1')
+    first = Source.objects.get(canonical_url=STORED, version='1')
+    second = OrganizationSourceFactory(
+        mnemonic=head.mnemonic, organization=head.organization, version='2', released=True, canonical_url=STORED,
+        public_access=head.public_access)
+    second.concepts.add(*first.concepts.filter(mnemonic__in=newer))
+    for code in newer:
+        if code not in codes:
+            ConceptFactory(parent=head, mnemonic=code).get_latest_version().sources.add(second)
+    collection(head.organization, 'stored', canonical_url=STORED_VS)
+    version = collection(head.organization, 'stored', 'v1', released=True, canonical_url=STORED_VS)
+    CollectionReference(collection=version, expression=STORED, system=STORED).save()
+    expansion = ExpansionFactory(mnemonic='autoexpand-v1', collection_version=version)
+    expansion.concepts.add(*first.concepts.all())
+    expansion.evaluated_source_versions.add(first)
+    version.expansion_uri = expansion.uri
+    version.save()
+    return version
+
+
+def expand_with_stored(resources, *inputs):
+    """The engine's $expand, for a caller who sees what OCL stores publicly: [(system, code)] of its members, and the
+    code system versions it used"""
+    with mock.patch('core.fhir.engine.operations.workspace_on', return_value=True):
+        expansion = operations.run_expand(request(resources, *inputs), FhirResolver({}, None))[
+            'engine_value_set']['expansion']
+    return sorted((item['system'], item['code']) for item in expansion.get('contains') or []), sorted(
+        next(value for key, value in item.items() if key.startswith('value'))
+        for item in expansion.get('parameter') or [] if item['name'] == 'used-codesystem')
+
+
+class StoredImportUnderVersionParametersTest(StoredContentMixin, OCLTestCase):
+    """
+    A carried value set importing a stored one: $validate-code reads the import as $expand does, OCL's evaluation of it
+    under the request's version parameters (core.collections.imports), narrowed to the code asked about. Its stored
+    expansion is read only where those parameters can't change what it holds.
+    """
+
+    def setUp(self):
+        super().setUp()
+        stored_releases()
+        self.carried = value_set('imports-stored-releases', {'valueSet': [STORED_VS]})
+
+    def answers(self, *parameters):
+        """{code: (whether $validate-code holds it, the version of a member)} for c1 to c3, and $expand's members"""
+        found = {}
+        for code in ('c1', 'c2', 'c3'):
+            answer = validate_with_stored([self.carried], ('url', self.carried['url']),
+                                          ('coding', coding(STORED, code)), *parameters)
+            found[code] = (answer['result'], answer.get('version') if answer['result'] else None)
+        return found, expand_with_stored([self.carried], ('url', self.carried['url']), *parameters)
+
+    def test_validate_code_and_expand_agree_under_a_version_parameter_naming_another_release(self):
+        for name in ('system-version', 'force-system-version'):
+            with self.subTest(name):
+                validated, expanded = self.answers((name, f'{STORED}|2'))
+                self.assertEqual(expanded, ([(STORED, 'c1'), (STORED, 'c3')], [f'{STORED}|2']))
+                self.assertEqual(validated, {'c1': (True, '2'), 'c2': (False, None), 'c3': (True, '2')})
+
+    def test_without_version_parameters_the_stored_expansion_is_read(self):
+        for parameters in ((), (('system-version', f'{STORED}|1'),)):
+            with self.subTest(parameters):
+                validated, expanded = self.answers(*parameters)
+                self.assertEqual(expanded, ([(STORED, 'c1'), (STORED, 'c2')], [f'{STORED}|1']))
+                self.assertEqual(validated, {'c1': (True, '1'), 'c2': (True, '1'), 'c3': (False, None)})
+
+    def test_a_coding_s_own_version_is_held_only_in_that_release(self):
+        """A stored import's member is in the version it's in: the validation reports no other"""
+        for version, parameters, held in (('2', (('system-version', f'{STORED}|2'),), (True, '2')),
+                                          ('1', (('system-version', f'{STORED}|2'),), (False, None)),
+                                          ('1', (), (True, '1'))):
+            with self.subTest(version=version, parameters=parameters):
+                answer = validate_with_stored([self.carried], ('url', self.carried['url']),
+                                              ('coding', coding(STORED, 'c1', version=version)), *parameters)
+                self.assertEqual((answer['result'], answer.get('version') if answer['result'] else None), held,
+                                 answer)
+
+    def test_an_intersection_with_a_code_system_reads_the_import_as_expand_does(self):
+        self.carried = value_set('intersects-stored-releases', {'system': STORED, 'valueSet': [STORED_VS]})
+        validated, expanded = self.answers(('system-version', f'{STORED}|2'))
+        self.assertEqual(expanded, ([(STORED, 'c1'), (STORED, 'c3')], [f'{STORED}|2']))
+        self.assertEqual(validated, {'c1': (True, '2'), 'c2': (False, None), 'c3': (True, '2')})
+
+
+class StoredImportNarrowedTest(StoredContentMixin, OCLTestCase):
+    def test_an_import_evaluated_again_is_narrowed_to_the_code_asked_about(self):
+        codes = [f'c{index}' for index in range(12)]
+        stored_releases(codes, codes)
+        carried = value_set('imports-stored-many', {'valueSet': [STORED_VS]})
+        built = []
+        original = Expansion.build_at_request_time
+
+        def build_at_request_time(version, *args, **kwargs):
+            expansion = original(version, *args, **kwargs)
+            built.append((version.id, sorted(expansion.concepts.values_list('mnemonic', flat=True))))
+            return expansion
+        with mock.patch.object(Expansion, 'build_at_request_time', build_at_request_time):
+            answer = validate_with_stored([carried], ('url', carried['url']), ('coding', coding(STORED, 'c7')),
+                                          ('system-version', f'{STORED}|2'))
+        self.assertEqual((answer['result'], answer['version']), (True, '2'), answer)
+        stored = Collection.objects.get(canonical_url=STORED_VS, version='v1')
+        self.assertEqual([members for version_id, members in built if version_id == stored.id], [['c7']])
