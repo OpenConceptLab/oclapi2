@@ -4683,25 +4683,29 @@ class ConceptCollectionMembershipFiltersTest(OCLAPITestCase):
 
         self.assertEqual(self.get(self.concept.uri, anyConceptVersion='true'), [])
 
-    def test_a_csv_export_lists_the_versions(self):
+    def csv_export(self, **params):
+        """The rows of the CSV export of this concept's collection versions, its header first."""
         exports = {}
 
         def upload(key, file_path=None, **kwargs):  # pylint: disable=unused-argument
             with open(file_path, 'rb') as file:
                 exports[key] = file.read()
 
-        self.make_version([self.concept], self.org, 'coll', version='v1')
-        self.make_version([self.concept], self.other_org, 'coll', version='v1')
         export_service = Mock(upload_file=upload, url_for=lambda key: 'https://exports.test/' + key)
         with patch('core.common.utils.get_export_service', return_value=export_service):
-            response = self.client.get(
-                self.concept.uri + 'collection-versions/', {'csv': 'true', 'ownerUrl': '*', 'released': 'true'})
-
+            response = self.client.get(self.concept.uri + 'collection-versions/', {'csv': 'true', **params})
         self.assertEqual(response.status_code, 200, response.data)
         with zipfile.ZipFile(io.BytesIO(exports[response.data['url'].removeprefix('https://exports.test/')])) \
                 as zip_file, zip_file.open(zip_file.namelist()[0]) as csv_file:
-            rows = list(csv.DictReader(io.TextIOWrapper(csv_file, 'utf-8-sig')))
-        self.assertEqual(sorted(row['uri'] for row in rows), sorted([
+            return list(csv.reader(io.TextIOWrapper(csv_file, 'utf-8-sig')))
+
+    def test_a_csv_export_lists_the_versions(self):
+        self.make_version([self.concept], self.org, 'coll', version='v1')
+        self.make_version([self.concept], self.other_org, 'coll', version='v1')
+
+        header, *rows = self.csv_export(ownerUrl='*', released='true')
+
+        self.assertEqual(sorted(row[header.index('uri')] for row in rows), sorted([
             '/orgs/MemberOrg/collections/coll/v1/', '/orgs/OtherOrg/collections/coll/v1/']))
 
     def test_a_source_release_lists_versions_holding_the_row_it_holds(self):
@@ -4744,22 +4748,7 @@ class ConceptCollectionMembershipFiltersTest(OCLAPITestCase):
         self.assertEqual(len(response.data), 3)
 
     def test_an_empty_typed_csv_export_has_collection_columns(self):
-        exports = {}
-
-        def upload(key, file_path=None, **kwargs):  # pylint: disable=unused-argument
-            with open(file_path, 'rb') as file:
-                exports[key] = file.read()
-
-        export_service = Mock(upload_file=upload, url_for=lambda key: 'https://exports.test/' + key)
-        with patch('core.common.utils.get_export_service', return_value=export_service):
-            response = self.client.get(
-                self.concept.uri + 'collection-versions/', {'csv': 'true', 'type': 'Collection Version'})
-
-        self.assertEqual(response.status_code, 200, response.data)
-        with zipfile.ZipFile(io.BytesIO(exports[response.data['url'].removeprefix('https://exports.test/')])) \
-                as zip_file, zip_file.open(zip_file.namelist()[0]) as csv_file:
-            header = next(csv.reader(io.TextIOWrapper(csv_file, 'utf-8-sig')))
-        self.assertIn('collection type', header)
+        self.assertIn('collection type', self.csv_export(type='Collection Version')[0])
 
     def test_owner_url_names_an_owner_or_every_owner(self):
         user = UserProfileFactory(username='memberuser')

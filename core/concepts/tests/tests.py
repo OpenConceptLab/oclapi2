@@ -3229,7 +3229,7 @@ class ConceptTest(OCLTestCase):
         self.assertEqual(list(parent.cascade(repo_version=collection)['concepts']), [parent])
 
     def test_cascade_in_a_collection_reads_a_head_member_s_newest_active_latest_version(self):
-        """A HEAD member has its newest active latest version's links, as get_hierarchy_ids reads it, not those of an
+        """A HEAD member has its newest active latest version's links, as get_same_content_ids reads it, not those of an
         older row still flagged latest (as some imported concepts have)."""
         source = OrganizationSourceFactory()
         old_parent, new_parent, child = (ConceptFactory(parent=source) for _ in range(3))
