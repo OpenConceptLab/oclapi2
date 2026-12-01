@@ -34,6 +34,7 @@ from core.fhir.engine import messages
 from core.fhir.engine.context import StoredRepository
 from core.fhir.engine.definition import DefinitionReader, StoredImport, ValueSetInfo, code_system_resolution, \
     filter_refusal, has_code, unique
+from core.fhir.engine.outcome import Issue
 from core.fhir.parameters import Coding
 from core.fhir.stored import StoredCodeSystemProvider, StoredValueSet, release_of, value_set_status
 from core.fhir.workspace.readers import readers_of
@@ -252,8 +253,12 @@ class Include:  # pylint: disable=too-many-instance-attributes
         pairs = list(zip(self.imports, self.part.data.get('valueSet') or []))
         self.context.check_time()
         found = self.asked(*pairs[0], system, code, version)
-        if found is None or found.result is None:
-            return None, True, list(found.unknown if found else [])
+        if found is None or found.result is None:  # what the others leave open counts too (an unknown version)
+            unknown = {id(item): item for item in (found.unknown if found else [])}
+            for imported, reference in pairs[1:]:
+                answer = self.probe(imported, reference, system, code, version)
+                unknown.update((id(item), item) for item in (answer.unknown if answer else []))
+            return None, True, list(unknown.values())
         first = found.members if found.result else []
         members = self.held_together(system, code, version, first)
         kept = [member for member in members if self.survives(member)]
@@ -263,14 +268,25 @@ class Include:  # pylint: disable=too-many-instance-attributes
         unknown = {}
         for imported, reference in pairs[1:]:
             for release in releases:
-                self.context.check_time()
-                answer = self.asked(imported, reference, system, code, release)
+                answer = self.probe(imported, reference, system, code, release)
                 if answer is None or answer.result is None:
                     unknown.update((id(item), item) for item in (answer.unknown if answer else []))
                     unknown.setdefault(('open', id(imported)), None)
         if unknown:
             return None, True, [item for item in unknown.values() if item is not None]
         return (members, False, []) if members else (False, False, [])
+
+    def probe(self, imported, reference, system, code, release):  # pylint: disable=too-many-arguments
+        """An import's answer for the code in a release, asked only whether it leaves the answer open: a filter of one
+        of its includes it can't apply in that release is no open answer, as OCL's evaluation of the include doesn't
+        fail on it"""
+        self.context.check_time()
+        try:
+            return self.asked(imported, reference, system, code, release)
+        except Issue as refused:
+            if refused.tx_issue_type != 'vs-invalid':
+                raise
+            return Membership(False, [], [])
 
     def survives(self, member):
         """Whether the value set's own rules leave a member found through an import: compose.inactive (left_out) and its
@@ -555,7 +571,7 @@ class StoredMembership:
         expansion = self.evaluated(code)
         if expansion is not None:
             found = self.evaluated_matches(expansion, system, code, version)
-            return found if found.result else self.unresolved(expansion, system) or found
+            return found if found.result else self.unresolved(expansion, system, code) or found
         from core.fhir.ops.validate_code import member  # pylint: disable=import-outside-toplevel
         found = member(self.collection_version, Coding(system, code, version, None, None),
                        self.context.stored.resolver)
@@ -566,18 +582,26 @@ class StoredMembership:
                                             self.context.deadline)
         return Membership(True, [Member(system, release, code, provider, provider.own(concept), None, None)], [])
 
-    def unresolved(self, expansion, system):
+    def unresolved(self, expansion, system, code):
         """
-        Where the import's evaluation couldn't resolve the code system because a version parameter of the request names
-        a version of it that doesn't exist (its recorded `parameter`), the answer is open on that version, as a carried
-        include of the code system reports it (code_system_resolution, under the request's version rules); else None.
+        Where the import's evaluation couldn't resolve the code system for one of its own references that could select
+        the code, because a version parameter of the request names a version of it that doesn't exist (its recorded
+        `parameter`), the answer is open on that version, as a carried include of the code system reports it
+        (code_system_resolution, under the request's version rules); else None.
         """
-        if not any(entry.get('type') == 'reference.system' and entry.get('parameter') and
-                   split_canonical(entry['parameter'])[0] == system
+        if not any(entry.get('type') == 'reference.system' and entry.get('parameter') and not entry.get('via') and
+                   split_canonical(entry['parameter'])[0] == system and self.could_select(entry, code)
                    for entry in expansion.unresolved_repo_versions or []):
             return None
         resolution = code_system_resolution(self.context, self.workspace, system)
         return Membership(None, [], [resolution]) if resolution.reason == 'unknown-version' else None
+
+    def could_select(self, entry, code):
+        """Whether a reference of the value set's that an unresolved entry records (its system and version, as stored)
+        could select the code: one naming no single code, or naming it (in any case)"""
+        forms = {form.casefold() for form in stored_forms(code)}
+        return any(not named or named.casefold() in forms for named in self.collection_version.references.filter(
+            include=True, system=entry.get('url'), version=entry.get('version')).values_list('code', flat=True))
 
     def evaluated_matches(self, expansion, system, code, version):
         """Membership of the code in the import's evaluation: a member in each release OCL's evaluation selected it in
