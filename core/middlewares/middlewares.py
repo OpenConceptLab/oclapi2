@@ -181,7 +181,6 @@ class RequireAuthenticationMiddleware(BaseMiddleware):
         '/users/password/reset/',
         '/users/oidc/',
         '/oidc/',
-        '/fhir/',
         '/swagger',
         '/redoc/',
         '/admin/',
@@ -195,6 +194,12 @@ class RequireAuthenticationMiddleware(BaseMiddleware):
         '/locales',
         '/events',
     }
+    # the global FHIR base's CapabilityStatement, which a FHIR client reads before it signs in, matched as routed (and
+    # /fhir, which Django redirects to /fhir/); the rest of the FHIR API needs a token like any other path
+    # (OpenConceptLab/ocl_online#795)
+    fhir_capability_paths = {'/fhir', '/fhir/', '/fhir/metadata', '/fhir/metadata/'}
+    # a user's email verification (also without its slash, for Django's redirect), SSO migration and following list
+    exempt_user_paths = re.compile(r'/users/[^/]+/(?:verify/[^/]+/?|sso-migrate/|following/)')
     forbidden_response = {
         'detail': 'Authentication required. Anonymous API access is disabled.',
         'upgrade_url': 'https://openconceptlab.org/pricing',
@@ -224,10 +229,13 @@ class RequireAuthenticationMiddleware(BaseMiddleware):
 
     def is_request_allowed(self, request):
         """Return whether the current request can bypass authentication enforcement."""
-        if request.method == 'OPTIONS' or request.META.get('HTTP_USER_AGENT', '').startswith('ELB-HealthChecker'):
+        if request.method == 'OPTIONS':
             return True
 
-        return self.is_exempt_path(request.path) or self.has_approved_client_header(request) or \
+        # the web apps' client header opens no FHIR path: FHIR callers sign in, or use an approved key or IP
+        # (OpenConceptLab/ocl_online#795)
+        client_header = not is_fhir_path(request.path) and self.has_approved_client_header(request)
+        return self.is_exempt_path(request.path) or client_header or \
             self.has_approved_api_key(request) or self.has_approved_ip(request) or get(
                 self.get_authenticated_user(request), 'is_authenticated', False
             )
@@ -266,6 +274,9 @@ class RequireAuthenticationMiddleware(BaseMiddleware):
     @classmethod
     def is_exempt_path(cls, path):
         """Return whether a request path must remain accessible to anonymous users."""
+        if is_fhir_path(path):  # no generic exemption (e.g. /users/login/) opens a FHIR path
+            return path in cls.fhir_capability_paths
+
         normalized_path = path.rstrip('/') or '/'
         if normalized_path in cls.exempt_exact_paths:
             return True
@@ -273,14 +284,7 @@ class RequireAuthenticationMiddleware(BaseMiddleware):
         if any(path.startswith(prefix) for prefix in cls.exempt_path_prefixes):
             return True
 
-        return (
-            path.startswith('/users/')
-            and (
-                '/verify/' in path
-                or path.endswith('/sso-migrate/')
-                or path.endswith('/following/')
-            )
-        )
+        return bool(cls.exempt_user_paths.fullmatch(path))
 
     @staticmethod
     def has_approved_client_header(request):
