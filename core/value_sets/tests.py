@@ -16,6 +16,7 @@ from core.url_registry.tests_resolution import set_registry_toggle
 from core.users.models import UserProfile
 from core.url_registry.factories import OrganizationURLRegistryFactory
 from core.users.tests.factories import UserProfileFactory
+from core.fhir.serializers import SUBSETTED
 from core.value_sets.serializers import ValueSetDetailSerializer
 
 
@@ -947,9 +948,17 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
                 ('compose.include[0]: it lists codes or has filters, not both', {
                     'system': 'http://x.org', 'concept': [{'code': 'A'}],
                     'filter': [{'property': 'concept_class', 'op': '=', 'value': 'Misc'}]}),
+                ('compose.exclude[0].concept[0]: a listed code needs its code', {
+                    'system': 'http://x.org', 'concept': [{'display': 'Alpha'}]}),
+                ('compose.include[0].concept: it must be a list of objects',
+                 {'system': 'http://x.org', 'concept': None}),
+                ("compose.include[0].filter: 'page' is a search parameter, not a filter", {
+                    'system': self.source.canonical_url, 'filter': [{'property': 'page', 'op': '=', 'value': '2'}]}),
         ):
             with self.subTest(message):
-                response = self.write({'include': [include]})
+                exclusion = message.startswith('compose.exclude')
+                response = self.write({'include': [{'system': self.source.canonical_url}], 'exclude': [include]}
+                                      if exclusion else {'include': [include]})
 
                 self.assertEqual(response.status_code, 400, response.data)
                 self.assertIn(message, str(response.data))
@@ -1085,3 +1094,79 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
 
         self.assertEqual(response.status_code, 201, response.data)
         self.assertIsNone(self.head().references.get().resource_version)
+
+    def test_two_includes_that_share_an_expression_are_both_kept(self):
+        """All of a code system, and what of it a value set holds: both include, and both say the code system"""
+        system = self.source.canonical_url
+        compose = {'include': [{'system': system}, {'system': system, 'valueSet': ['http://example.org/ValueSet/v']}]}
+        response = self.write(compose)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(self.head().references.count(), 2)
+        self.assertEqual(response.data['compose']['include'], compose['include'])
+
+    def test_a_refused_update_leaves_head_s_references(self):
+        """Its compose would import the value set itself, a loop: refused, after it would have removed HEAD's"""
+        set_fhir_rules(True)
+        whole = {'include': [{'system': self.source.canonical_url}]}
+        self.assertEqual(self.write(whole).status_code, 201)
+        before = list(self.head().references.values_list('id', flat=True))
+
+        response = self.update({'include': [{'valueSet': ['http://example.org/vs|HEAD']}]})
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(list(self.head().references.values_list('id', flat=True)), before)
+        self.assertEqual(self.members(self.head()), {'A', 'R'})
+
+    def test_a_subsetted_read_can_t_replace_the_compose(self):
+        self.assertEqual(self.write({'include': [{'system': self.source.canonical_url}]}).status_code, 201)
+
+        response = self.client.put(
+            f'/users/{self.user.mnemonic}/ValueSet/vs/', {
+                'resourceType': 'ValueSet', 'id': 'vs', 'url': 'http://example.org/vs', 'version': '2',
+                'status': 'active', 'name': 'vs', 'meta': {'tag': [SUBSETTED]},
+                'compose': {'include': [{'system': self.source.canonical_url, 'concept': [{'code': 'A'}]}]}
+            }, HTTP_AUTHORIZATION='Token ' + self.user.get_token(), format='json')
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('SUBSETTED', str(response.data))
+        self.assertEqual(self.head().references.get().code, None)
+
+    def test_a_compose_given_without_inactive_clears_the_rule(self):
+        """An update's compose is the value set's: one that gives no inactive keeps OCL's default"""
+        whole = {'include': [{'system': self.source.canonical_url}]}
+        self.assertEqual(self.write({**whole, 'inactive': False}).status_code, 201)
+
+        self.assertEqual(self.update(whole).status_code, 200)
+
+        version = Collection.objects.get(user=self.user, mnemonic='vs', version='2')
+        self.assertEqual([self.head().include_retired, version.include_retired], [None, None])
+        self.assertEqual(self.members(version), {'A', 'R'})
+
+    def test_an_update_replaces_a_reference_its_compose_shows_but_that_s_evaluated_otherwise(self):
+        """One the API added with a cascade, which a compose can't show: the update's listed code replaces it"""
+        self.assertEqual(self.write({'include': [{'system': self.source.canonical_url}]}).status_code, 201)
+        head = self.head()
+        head.references.all().delete()
+        reference = CollectionReference(
+            collection=head, system=self.source.canonical_url, code='A', cascade='sourcetoconcepts')
+        reference.expression = reference.build_expression()
+        reference.save()
+
+        response = self.update({'include': [{'system': self.source.canonical_url, 'concept': [{'code': 'A'}]}]})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(list(self.head().references.values_list('code', 'cascade')), [('A', None)])
+
+    def test_a_clause_listing_no_code_takes_the_concepts_of_the_release_it_s_evaluated_in(self):
+        """A is active in the releases and retired in HEAD since: the filter, unversioned, is evaluated in the latest
+        release, and the value set's own rule leaves out what's retired there, not in HEAD (the concepts are the
+        release's, with INTENSIONAL_REFERENCE_RESOURCE_VERSIONS_TOGGLE on, as it is everywhere)"""
+        set_fhir_rules(True)
+        Concept.objects.filter(id=self.concept.id).update(retired=True)  # A's HEAD row
+
+        response = self.write({'inactive': False, 'include': [{'system': self.source.canonical_url, 'filter': [
+            {'property': 'concept_class', 'op': '=', 'value': self.concept.concept_class}]}]})
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(self.members(self.version()), {'A'})

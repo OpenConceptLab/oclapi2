@@ -57,17 +57,19 @@ def shape_errors(path, item):
     """An include's or exclude's lists that aren't lists, or whose entries aren't what FHIR makes them"""
     errors = []
     for key, entries_are in (('concept', dict), ('filter', dict), ('valueSet', str)):
-        entries = item.get(key)
-        if entries is None:
+        if key not in item:
             continue
+        entries = item[key]
         if not isinstance(entries, list) or not all(isinstance(entry, entries_are) for entry in entries):
             errors.append(f"{path}.{key}: it must be a list of {'objects' if entries_are is dict else 'strings'}.")
             continue
         if key == 'concept':
-            errors += [f'{path}.concept[{position}].designation: it must be a list of objects.'
-                       for position, concept in enumerate(entries)
-                       if not isinstance(concept.get('designation') or [], list) or
-                       not all(isinstance(entry, dict) for entry in concept.get('designation') or [])]
+            for position, concept in enumerate(entries):
+                if not isinstance(concept.get('code'), str) or not concept['code'].strip():
+                    errors.append(f'{path}.concept[{position}]: a listed code needs its code.')
+                designations = concept.get('designation') or []
+                if not isinstance(designations, list) or not all(isinstance(entry, dict) for entry in designations):
+                    errors.append(f'{path}.concept[{position}].designation: it must be a list of objects.')
     return errors
 
 

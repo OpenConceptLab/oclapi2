@@ -219,7 +219,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         if self.should_auto_expand:
             self.cascade_children_to_expansion(index=False)
 
-    def validate(self, reference):
+    def validate(self, reference, by_clause=False):
+        """by_clause: a reference already there with its expression is the same one only if it's the same clause too
+        (CollectionReference.clause_key), as add_references(by_clause=True) keeps them apart"""
         if self.should_auto_expand:
             reference.full_clean()
         else:
@@ -228,6 +230,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
 
         if reference.expression:
             same_refs = self.references.filter(expression=reference.expression, include=reference.include)
+            if by_clause:
+                same_refs = same_refs.filter(valueset=reference.valueset) if reference.valueset else same_refs.filter(
+                    models.Q(valueset__isnull=True) | models.Q(valueset=[]))
             if same_refs.exists():
                 errors = {
                     reference.expression: {
@@ -386,7 +391,7 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             reference.created_by = user
             reference._async = _async  # pylint: disable=protected-access
             try:
-                reference_errors = self.validate(reference) or self.get_import_loop_errors(reference)
+                reference_errors = self.validate(reference, by_clause) or self.get_import_loop_errors(reference)
                 if reference_errors:
                     errors[reference.expression] = reference_errors
                     continue
