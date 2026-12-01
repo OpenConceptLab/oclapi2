@@ -97,9 +97,8 @@ class EvaluatedImport:
     def apply_parameters(self, queryset, is_concept_queryset):
         """As Expansion.apply_parameters: its parameters and the imported version's own rule on retired concepts"""
         from core.collections.models import ExpansionParameters
-        return ExpansionParameters(
-            self.parameters, is_concept_queryset, ExpansionParameters.leaves_retired_out(self.collection_version)
-        ).apply(queryset)
+        return ExpansionParameters.of_version(self.parameters, is_concept_queryset, self.collection_version).apply(
+            queryset)
 
     @property
     def concepts(self):

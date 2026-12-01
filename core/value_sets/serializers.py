@@ -126,8 +126,7 @@ class ComposeValueSetField(serializers.Field):
         """An include's or exclude's references, each listed code's with its designations and extensions"""
         details = {}
         for concept in item.get('concept') or []:
-            if isinstance(concept, dict):
-                details.setdefault(concept.get('code'), concept_details(concept))
+            details.setdefault(concept['code'], concept_details(concept))
         references = cls.transform_to_ref(expression, evaluation)
         for reference in references:
             reference.concept_details = details.get(reference.code) if reference.code else None

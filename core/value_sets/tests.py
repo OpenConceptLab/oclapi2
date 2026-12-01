@@ -818,26 +818,20 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
     def head(self):
         return Collection.objects.get(user=self.user, mnemonic='vs', version='HEAD')
 
-    def test_a_listed_code_keeps_the_version_its_include_names(self):
-        """Not the newest version holding the same concept version, as a transform would make it"""
-        response = self.write({'include': [
-            {'system': self.source.canonical_url, 'version': '1', 'concept': [{'code': 'A'}]}]})
+    def test_a_listed_code_keeps_the_version_its_include_names_or_none(self):
+        """Not the newest version holding the same concept version, as a transform would make it: with none, OCL's
+        version rules pick one wherever it's evaluated, not one fixed when it was written"""
+        for version in ('1', None):
+            with self.subTest(version=version):
+                include = {'system': self.source.canonical_url, 'concept': [{'code': 'A'}]}
+                response = self.write({'include': [{**include, 'version': version} if version else include]})
 
-        self.assertEqual(response.status_code, 201, response.data)
-        reference = self.head().references.get()
-        self.assertEqual(
-            [reference.version, reference.resource_version, reference.transform], ['1', None, None])
-        self.assertEqual(response.data['compose']['include'][0]['version'], '1')
-
-    def test_a_listed_code_with_no_version_keeps_none(self):
-        """So OCL's version rules pick one wherever it's evaluated, not one fixed when it was written"""
-        response = self.write({'include': [{'system': self.source.canonical_url, 'concept': [{'code': 'A'}]}]})
-
-        self.assertEqual(response.status_code, 201, response.data)
-        reference = self.head().references.get()
-        self.assertEqual(
-            [reference.version, reference.resource_version, reference.transform], [None, None, None])
-        self.assertNotIn('version', response.data['compose']['include'][0])
+                self.assertEqual(response.status_code, 201, response.data)
+                reference = self.head().references.get()
+                self.assertEqual(
+                    [reference.version, reference.resource_version, reference.transform], [version, None, None])
+                self.assertEqual(response.data['compose']['include'][0].get('version'), version)
+                Collection.objects.filter(user=self.user, mnemonic='vs').delete()
 
     def test_an_exclude_is_kept_as_written_too(self):
         response = self.write({
@@ -851,14 +845,17 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
             ['1', 'A', None, None])
 
     def test_only_fhir_s_elements_of_an_include_are_read(self):
-        """An OCL expression's own keys (cascade, transform) aren't elements of a FHIR include"""
+        """An OCL expression's own keys (cascade, transform; a listed code's resource_version, a pinned concept
+        version) aren't elements of a FHIR include"""
         response = self.write({'include': [{
-            'system': self.source.canonical_url, 'concept': [{'code': 'A'}],
+            'system': self.source.canonical_url, 'concept': [{'code': 'A', 'resource_version': '123'}],
             'transform': 'resourceversions', 'cascade': 'sourcemappings'}]})
 
         self.assertEqual(response.status_code, 201, response.data)
         reference = self.head().references.get()
-        self.assertEqual([reference.transform, reference.cascade, reference.version], [None, None, None])
+        self.assertEqual(
+            [reference.transform, reference.cascade, reference.version, reference.resource_version],
+            [None, None, None, None])
 
     def test_a_filter_ocl_cant_apply_is_refused(self):
         """As adding the reference through the API refuses it: nothing is saved"""
@@ -1086,14 +1083,6 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
         self.assertEqual(response.data['compose']['include'], [{'system': system, 'version': '2', 'concept': [
             {'code': 'A'}]}])
         self.assertEqual(self.members(self.head()), {'A'})
-
-    def test_a_listed_code_s_ocl_only_keys_are_not_read(self):
-        """A pinned concept version (resource_version) isn't part of a FHIR listed code"""
-        response = self.write({'include': [
-            {'system': self.source.canonical_url, 'concept': [{'code': 'A', 'resource_version': '123'}]}]})
-
-        self.assertEqual(response.status_code, 201, response.data)
-        self.assertIsNone(self.head().references.get().resource_version)
 
     def test_two_includes_that_share_an_expression_are_both_kept(self):
         """All of a code system, and what of it a value set holds: both include, and both say the code system"""

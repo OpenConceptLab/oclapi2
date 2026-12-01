@@ -87,6 +87,4 @@ def modifier_errors(path, element):
 
 def concept_details(concept):
     """A listed code's designations and extensions as the value set lists them, or None"""
-    if not isinstance(concept, dict):
-        return None
     return {key: concept[key] for key in CONCEPT_DETAILS if concept.get(key)} or None

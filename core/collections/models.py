@@ -2643,9 +2643,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def apply_parameters(self, queryset, is_concept_queryset):
         """Its parameters, and its collection version's own rule on retired concepts (Collection.include_retired)"""
-        parameters = ExpansionParameters(
-            self.parameters, is_concept_queryset, ExpansionParameters.leaves_retired_out(self.collection_version))
-        return parameters.apply(queryset)
+        return ExpansionParameters.of_version(self.parameters, is_concept_queryset, self.collection_version).apply(
+            queryset)
 
     def index_concepts(self, concept_ids=None):
         should_run = len(concept_ids) > 0 if concept_ids is not None else self.concepts.exists()
@@ -4318,6 +4317,11 @@ class ExpansionParameters:
         self.to_parameter_classes()
         if retired_left_out:
             self.parameter_classes[self.ACTIVE] = ExpansionActiveParameter(value=True)
+
+    @classmethod
+    def of_version(cls, parameters, is_concept_queryset, collection_version):
+        """An expansion's parameters, with its collection version's own rule on retired concepts"""
+        return cls(parameters, is_concept_queryset, cls.leaves_retired_out(collection_version))
 
     @staticmethod
     def leaves_retired_out(collection_version):
