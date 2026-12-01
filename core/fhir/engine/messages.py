@@ -109,6 +109,7 @@ MESSAGES = {
         UNABLE_TO_HANDLE_SYSTEM_FILTER_WITH_NO_VALUE="The filter '{property} {op}' on the code system '{system}' has "
                                                      "no value",
         codes_need_system="{part} lists codes or filters but names no code system to take them from",
+        compose_invalid="The value set's definition can't be used as written: {error}",
         filter_not_supported="The filter '{property} {op} {value}' on the code system '{system}' is not "
                              "supported",
         filter_invalid="The filter '{property} {op} {value}' on the code system '{system}' cannot be applied: "

@@ -195,6 +195,60 @@ class DefinitionErrorsTest(OCLTestCase):
         self.assertEqual(issue.message_id, 'UNABLE_TO_HANDLE_SYSTEM_FILTER_WITH_NO_VALUE')
 
 
+class OneComposeCheckTest(OCLTestCase):
+    """A carried value set's definition is checked by OCL's own compose check (core.value_sets.compose), the one a
+    ValueSet write refuses with, and reported with the IG's issues"""
+    MODIFIER = [{'url': 'http://example.org/fhir/StructureDefinition/unknown', 'valueBoolean': True}]
+
+    @staticmethod
+    def refusal(compose):
+        inline = {'resourceType': 'ValueSet', 'url': 'http://example.org/fhir/ValueSet/checked', 'status': 'active',
+                  'compose': compose}
+        with patch.object(Workspace, 'build', side_effect=AssertionError('evaluated')):
+            try:
+                run([('valueSet', inline)], [simple_full()])
+            except Issue as issue:
+                return issue
+        raise AssertionError('not refused')
+
+    def test_a_modifier_extension_anywhere_in_the_compose_is_refused_where_it_is(self):
+        include = {'system': SIMPLE_URL, 'concept': [{'code': 'code1'}]}
+        for compose, where in (
+                ({'modifierExtension': self.MODIFIER, 'include': [include]}, 'ValueSet.compose'),
+                ({'include': [{**include, 'modifierExtension': self.MODIFIER}]}, 'ValueSet.compose.include[0]'),
+                ({'include': [{**include, 'concept': [{'code': 'code1', 'modifierExtension': self.MODIFIER}]}]},
+                 'ValueSet.compose.include[0].concept[0]'),
+                ({'include': [{**include, 'concept': [{'code': 'code1', 'designation': [
+                    {'value': 'One', 'modifierExtension': self.MODIFIER}]}]}]},
+                 'ValueSet.compose.include[0].concept[0].designation[0]'),
+                ({'include': [{'system': SIMPLE_URL, 'filter': [
+                    {'property': 'concept', 'op': 'is-a', 'value': 'code1', 'modifierExtension': self.MODIFIER}]}]},
+                 'ValueSet.compose.include[0].filter[0]')):
+            with self.subTest(where=where):
+                issue = self.refusal(compose)
+                self.assertEqual((issue.message_id, issue.tx_issue_type, issue.expression),
+                                 ('VALUESET_MODIFIER_EXTENSION_UNKNOWN', 'vs-invalid', [where]))
+                self.assertIn(self.MODIFIER[0]['url'], issue.message)
+
+    def test_codes_and_filters_in_one_include_are_refused_as_a_write_refuses_them(self):
+        issue = self.refusal({'include': [{'system': SIMPLE_URL, 'concept': [{'code': 'code1'}], 'filter': [
+            {'property': 'concept', 'op': 'is-a', 'value': 'code1'}]}]})
+        self.assertEqual((issue.tx_issue_type, issue.expression), ('vs-invalid', ['ValueSet.compose.include[0]']))
+        self.assertEqual(issue.message, "The value set's definition can't be used as written: "
+                                        "ValueSet.compose.include[0]: it lists codes or has filters, not both.")
+
+    def test_no_code_system_is_reported_before_a_modifier_extension_and_a_modifier_before_a_missing_value(self):
+        issue = self.refusal({'include': [{'valueSet': ['http://example.org/fhir/ValueSet/other'], 'filter': [
+            {'property': 'concept', 'op': 'is-a', 'modifierExtension': self.MODIFIER}]}]})
+        self.assertEqual(issue.expression, ['ValueSet.compose.include[0]'])
+        self.assertIn('names no code system', issue.message)
+        issue = self.refusal({'include': [{'system': SIMPLE_URL, 'filter': [
+            {'property': 'concept', 'op': 'is-a'}, {'property': 'concept', 'op': 'is-a', 'value': 'code1',
+                                                    'modifierExtension': self.MODIFIER}]}]})
+        self.assertEqual((issue.message_id, issue.expression),
+                         ('VALUESET_MODIFIER_EXTENSION_UNKNOWN', ['ValueSet.compose.include[0].filter[1]']))
+
+
 class SizeTest(OCLTestCase):
     def test_more_codes_than_the_limit_is_too_costly_unless_paged(self):
         headers = {'X-TOO-COSTLY-THRESHOLD': '5'}
