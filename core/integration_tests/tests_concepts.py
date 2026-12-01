@@ -4692,6 +4692,63 @@ class ConceptCollectionMembershipFiltersTest(OCLAPITestCase):
         self.assertEqual(sorted(row['uri'] for row in rows), sorted([
             '/orgs/MemberOrg/collections/coll/v1/', '/orgs/OtherOrg/collections/coll/v1/']))
 
+    def test_a_source_release_lists_versions_holding_the_row_it_holds(self):
+        release = OrganizationSourceFactory(version='v1', mnemonic=self.source.mnemonic, organization=self.org)
+        release.seed_concepts(index=False)
+        pinned = self.make_version([self.latest], self.org, 'pinned')
+        older = self.make_version([self.old], self.org, 'older')
+
+        url = f'{release.uri}concepts/{self.concept.mnemonic}/'
+        self.assertEqual(self.get(url), [(pinned.uri, self.latest.uri)])
+        self.assertEqual(self.get(url, anyConceptVersion='true'), sorted([
+            (pinned.uri, self.latest.uri), (older.uri, self.old.uri)]))
+
+    def test_newest_first_whatever_was_updated_last(self):
+        older = self.make_version([self.concept], self.org, 'coll', version='v1')
+        newer = self.make_version([self.concept], self.org, 'coll', version='v2')
+        older.save()  # updated after the newer one was made
+
+        response = self.client.get(self.concept.uri + 'collection-versions/', {'limit': 1})
+
+        self.assertEqual([data['version_url'] for data in response.data], [newer.uri])
+        response = self.client.get(self.concept.uri + 'collection-versions/', {'limit': 1, 'page': 2})
+        self.assertEqual([data['version_url'] for data in response.data], [older.uri])
+
+    def test_a_search_pages_in_the_database_and_reports_no_concept_facets_or_stats(self):
+        for index in range(3):
+            self.make_version([self.concept], self.org, 'diabetes', version=f'v{index}')
+
+        with CaptureQueriesContext(connection) as context:
+            response = self.client.get(self.concept.uri + 'collection-versions/', {'q': 'diab', 'limit': 2})
+        self.assertEqual(len(response.data), 2)
+        self.assertEqual(response['num_found'], '3')
+        self.assertTrue(any(
+            'FROM "collections"' in query['sql'] and 'LIMIT 2' in query['sql'] for query in context.captured_queries))
+
+        response = self.client.get(self.concept.uri + 'collection-versions/', {'q': 'diab'}, HTTP_INCLUDEFACETS='true')
+        self.assertEqual(response.data['facets'], {'fields': {}})
+        response = self.client.get(
+            self.concept.uri + 'collection-versions/', {'q': 'diab'}, HTTP_INCLUDESEARCHSTATS='true')
+        self.assertEqual(len(response.data), 3)
+
+    def test_an_empty_typed_csv_export_has_collection_columns(self):
+        exports = {}
+
+        def upload(key, file_path=None, **kwargs):  # pylint: disable=unused-argument
+            with open(file_path, 'rb') as file:
+                exports[key] = file.read()
+
+        export_service = Mock(upload_file=upload, url_for=lambda key: 'https://exports.test/' + key)
+        with patch('core.common.utils.get_export_service', return_value=export_service):
+            response = self.client.get(
+                self.concept.uri + 'collection-versions/', {'csv': 'true', 'type': 'Collection Version'})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        with zipfile.ZipFile(io.BytesIO(exports[response.data['url'].removeprefix('https://exports.test/')])) \
+                as zip_file, zip_file.open(zip_file.namelist()[0]) as csv_file:
+            header = next(csv.reader(io.TextIOWrapper(csv_file, 'utf-8-sig')))
+        self.assertIn('collection type', header)
+
     def test_owner_url_names_an_owner_or_every_owner(self):
         user = UserProfileFactory(username='memberuser')
         own = self.make_version([self.concept], self.org, 'own')

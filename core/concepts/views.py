@@ -21,6 +21,7 @@ from rest_framework.views import APIView
 
 from core.bundles.models import Bundle
 from core.bundles.serializers import BundleSerializer
+from core.collections.documents import CollectionDocument
 from core.common import ERRBIT_LOGGER
 from core.common.constants import (
     HEAD, LATEST, INCLUDE_INVERSE_MAPPINGS_PARAM, INCLUDE_RETIRED_PARAM, ACCESS_TYPE_NONE, LIST_DEFAULT_LIMIT, ALL,
@@ -368,6 +369,9 @@ class ConceptSummaryView(ConceptBaseView, RetrieveAPIView):
 
 class ConceptCollectionMembershipView(ConceptBaseView, ListWithHeadersMixin):
     is_searchable = False  # its list is the membership query, which q narrows (get_queryset)
+    facet_class = None  # a concept search's facets aren't this list's
+    document_model = CollectionDocument  # an empty typed CSV export takes its columns from it
+    default_qs_sort_attr = ['-created_at', '-id']  # newest first, and stable across pages
 
     def get_serializer_class(self):
         from core.collections.serializers import CollectionVersionListSerializer
@@ -376,7 +380,7 @@ class ConceptCollectionMembershipView(ConceptBaseView, ListWithHeadersMixin):
     def get_object(self, queryset=None):
         queryset = self.keep_to_viewable_query_versions(Concept.get_base_queryset(
             self.params, self.get_viewable_query_collection_versions()))
-        if 'concept_version' not in self.kwargs:
+        if 'concept_version' not in self.kwargs and 'version' not in self.kwargs:  # a repo version holds its own row
             queryset = queryset.filter(id=F('versioned_object_id'))
         instance = queryset.first()
 
@@ -409,7 +413,7 @@ class ConceptCollectionMembershipView(ConceptBaseView, ListWithHeadersMixin):
         search = params.get(SEARCH_PARAM)
         if search:
             queryset = queryset.filter(DjangoQ(mnemonic__icontains=search) | DjangoQ(name__icontains=search))
-        return queryset.order_by('-created_at', '-id')
+        return queryset
 
     @swagger_auto_schema(manual_parameters=[owner_url_param, membership_released_param, any_concept_version_param])
     def get(self, request, *args, **kwargs):
