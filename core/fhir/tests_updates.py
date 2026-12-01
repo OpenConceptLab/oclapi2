@@ -1,0 +1,150 @@
+"""
+A FHIR update (PUT) of a CodeSystem, ValueSet or ConceptMap saves onto HEAD and adds a version. HEAD is the stored HEAD
+with what the resource says, whichever version the URL resolves, and the new version is made from that HEAD
+(FhirRepositorySerializerMixin.update_head and as_new_version).
+"""
+from unittest.mock import Mock, patch
+
+from core.collections.tests.factories import OrganizationCollectionFactory
+from core.common.constants import HEAD
+from core.common.tests import OCLAPITestCase
+from core.orgs.tests.factories import OrganizationFactory
+from core.sources.tests.factories import OrganizationSourceFactory
+from core.users.tests.factories import UserProfileFactory
+
+# what a version takes from its HEAD; website and extras aren't FHIR elements, so a FHIR resource never carries them
+METADATA = ('name', 'full_name', 'description', 'website', 'publisher', 'purpose', 'canonical_url', 'extras')
+RELEASED = {
+    'description': 'As released', 'website': 'https://released.example', 'publisher': 'Released',
+    'purpose': 'As released', 'extras': {'state': 'released'}
+}
+EDITED = {
+    'description': 'Edited through the API', 'website': 'https://edited.example', 'publisher': 'Edited',
+    'purpose': 'Edited through the API', 'extras': {'state': 'edited'}
+}
+
+
+class FhirUpdateOntoHeadTest(OCLAPITestCase):
+    def setUp(self):
+        super().setUp()
+        self.user = UserProfileFactory()
+        self.org = OrganizationFactory()
+        self.org.members.add(self.user)
+        for task in ('index_source_concepts', 'index_source_mappings'):
+            patcher = patch(f'core.sources.models.{task}', Mock(__name__=task))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def resource_types():
+        """Each resource type, its repositories' factory and kind in the API, and what its resource must say"""
+        return (
+            ('CodeSystem', OrganizationSourceFactory, 'sources', {'content': 'fragment'}),
+            ('ValueSet', OrganizationCollectionFactory, 'collections', {}),
+            ('ConceptMap', OrganizationSourceFactory, 'sources', {}),
+        )
+
+    def request(self, method, url, data):
+        return getattr(self.client, method)(
+            url, data, HTTP_AUTHORIZATION='Token ' + self.user.get_token(), format='json')
+
+    def released_then_edited(self, factory, kind):
+        """
+        A repository released as version 1, then its HEAD edited through the API (description, website, publisher,
+        purpose, extras). Its HEAD, as stored.
+        """
+        head = factory(organization=self.org, canonical_url='http://example.org/fhir/edited', **RELEASED)
+        factory(
+            organization=self.org, mnemonic=head.mnemonic, canonical_url=head.canonical_url, name=head.name,
+            full_name=head.full_name, version='1', released=True, **RELEASED)
+        response = self.request('put', f'{self.org.uri}{kind}/{head.mnemonic}/', EDITED)
+        self.assertEqual(response.status_code, 200, response.content)
+        head.refresh_from_db()
+        self.assertEqual({field: getattr(head, field) for field in EDITED}, EDITED)
+        return head
+
+    def fhir_update(self, head, resource_type, extra, **resource):
+        """PUTs a version 2 that says its name, a title and a publisher, and nothing else HEAD has"""
+        body = {
+            'resourceType': resource_type, 'id': head.mnemonic, 'version': '2', 'status': 'active',
+            'name': head.name, 'title': 'Retitled', 'publisher': 'Written through FHIR', **extra, **resource
+        }
+        return self.request('put', f'{self.org.uri}{resource_type}/{head.mnemonic}/', body)
+
+    def test_an_api_edit_to_head_survives_an_update_that_does_not_mention_it(self):
+        for resource_type, factory, kind, extra in self.resource_types():
+            with self.subTest(resource_type):
+                head = self.released_then_edited(factory, kind)
+
+                response = self.fhir_update(head, resource_type, extra)
+
+                self.assertEqual(response.status_code, 200, response.content)
+                head.refresh_from_db()
+                self.assertEqual(
+                    [head.description, head.website, head.purpose, head.extras],
+                    [EDITED['description'], EDITED['website'], EDITED['purpose'], EDITED['extras']])
+                release = head.versions.get(version='1')
+                self.assertEqual([release.description, release.publisher], ['As released', 'Released'])
+
+    def test_what_the_update_says_wins(self):
+        for resource_type, factory, kind, extra in self.resource_types():
+            with self.subTest(resource_type):
+                head = self.released_then_edited(factory, kind)
+
+                response = self.fhir_update(head, resource_type, extra, description='Described through FHIR')
+
+                self.assertEqual(response.status_code, 200, response.content)
+                head.refresh_from_db()
+                self.assertEqual(
+                    [head.full_name, head.publisher, head.description, head.version, head.released],
+                    ['Retitled', 'Written through FHIR', 'Described through FHIR', HEAD, False])
+
+    def test_the_new_version_is_made_from_head(self):
+        for resource_type, factory, kind, extra in self.resource_types():
+            with self.subTest(resource_type):
+                head = self.released_then_edited(factory, kind)
+
+                response = self.fhir_update(head, resource_type, extra)
+
+                self.assertEqual(response.status_code, 200, response.content)
+                head.refresh_from_db()
+                version = head.versions.get(version='2')
+                self.assertEqual(
+                    {field: getattr(version, field) for field in METADATA},
+                    {field: getattr(head, field) for field in METADATA})
+                self.assertEqual([version.released, version.public_access], [True, head.public_access])
+                self.assertEqual([version.website, version.extras], [EDITED['website'], EDITED['extras']])
+
+    def test_the_new_version_is_the_latest_and_takes_none_of_head_s_tasks(self):
+        """
+        HEAD's row state isn't the version's: HEAD is never the latest version (each new version clears the flag on all
+        its siblings, HEAD included), and HEAD's tasks are its own.
+        """
+        for resource_type, factory, kind, extra in self.resource_types():
+            with self.subTest(resource_type):
+                head = self.released_then_edited(factory, kind)
+                type(head).objects.filter(id=head.id).update(
+                    is_latest_version=False, _background_process_ids=['a-task-on-head'])
+
+                response = self.fhir_update(head, resource_type, extra)
+
+                self.assertEqual(response.status_code, 200, response.content)
+                version = head.versions.get(version='2')
+                self.assertTrue(version.is_latest_version)
+                self.assertNotIn('a-task-on-head', version._background_process_ids or [])  # pylint: disable=protected-access
+                self.assertFalse(head.versions.get(version='1').is_latest_version)
+
+    def test_a_supplement_s_concepts_are_written_in_head_s_language_when_it_says_none(self):
+        """A supplement's display is its name in the code system's language (CodeSystemSupplementConceptSerializer)"""
+        supplement = {'content_type': 'supplement', 'supplements': 'http://hl7.org/fhir/sid/icd-10'}
+        head = self.released_then_edited(
+            lambda **fields: OrganizationSourceFactory(**fields, **supplement, default_locale='en'), 'sources')
+        type(head).objects.filter(id=head.id).update(default_locale='fr', supported_locales=['fr'])
+
+        response = self.fhir_update(
+            head, 'CodeSystem', {'content': 'supplement', 'supplements': supplement['supplements']},
+            concept=[{'code': 'A00', 'display': 'Choléra'}])
+
+        self.assertEqual(response.status_code, 200, response.content)
+        concept = head.get_concepts_queryset().get(mnemonic='A00')
+        self.assertEqual([(name.locale, name.name) for name in concept.names.all()], [('fr', 'Choléra')])
