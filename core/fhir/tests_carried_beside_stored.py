@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from django.test import override_settings
 
+from core.collections.evaluation import STATEMENT_TIMEOUT_MARGIN
 from core.collections.tests.factories import ExpansionFactory
 from core.common.tests import OCLTestCase
 from core.concepts.tests.factories import ConceptNameFactory
@@ -263,9 +264,10 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
             'resourceType': 'ValueSet', 'url': CARRIED_VS, 'status': 'active',
             'compose': {'include': [{'system': SIMPLE}]}})])
         with patch.object(engine_operations, 'within_search_timeout',
-                          side_effect=lambda build, too_costly, deadline: build()) as timed:
+                          side_effect=lambda build, too_costly, **kwargs: build()) as timed:
             engine_operations.run_expand(parameters, FhirResolver({}, None))
         self.assertIsNotNone(timed.call_args.kwargs['deadline'])
+        self.assertEqual(timed.call_args.kwargs['margin'], STATEMENT_TIMEOUT_MARGIN)  # set again as time runs out
 
     def test_a_stored_value_set_says_whether_it_holds_a_code_system_in_one_query(self):
         provider = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
