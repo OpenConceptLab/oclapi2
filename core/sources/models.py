@@ -8,7 +8,7 @@ from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
-from django.db.models import UniqueConstraint, F, Max, Count, Q, OuterRef, Subquery, Exists
+from django.db.models import UniqueConstraint, F, Max, Count, Q, OuterRef, Subquery, Exists, Case, When
 from django.db.models.functions import Cast
 from django.utils import timezone
 from pydash import get, compact
@@ -1293,6 +1293,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         from core.mappings.models import Mapping
         mappings = Mapping.objects.none()
         concepts = Concept.objects.filter(id=concept_to_clone.id)
+        stopped = False
         if kwargs:
             kwargs.pop('view', None)
             kwargs['repo_version'] = kwargs.get('repo_version') or concept_to_clone.parent
@@ -1301,15 +1302,20 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 max_results=None if resource_budget is None else resource_budget + 1,
                 max_results_strict=resource_budget is not None,
             )
-            concepts = result['concepts']
+            # one row of each concept: a version can hold two rows of one, and each is cloned from its HEAD. The
+            # root's own row first, so its equivalency mapping points at the row asked for
+            concepts = Concept.objects.filter(id__in=result['concepts'].order_by(
+                'versioned_object_id', Case(When(id=concept_to_clone.id, then=0), default=1), 'id'
+            ).distinct('versioned_object_id').values('id'))
             mappings = result['mappings']
+            stopped = result.get('truncated', False)  # the walk's early returns don't say
         if resource_budget is not None:
             concepts_count = concepts.count()
             requested = concepts_count + mappings.count()
             if compact((kwargs.get('equivalency_map_types') or '').split(',')):
                 requested += concepts_count  # clone_resources adds one equivalency mapping per cloned concept
-            if requested > resource_budget:
-                raise CloneLimitExceeded(resource_budget, requested)
+            if requested > resource_budget or stopped:  # a stopped walk is never cloned in part
+                raise CloneLimitExceeded(resource_budget, max(requested, resource_budget + 1))
         return self.clone_resources(user, concepts, mappings, **kwargs)
 
     def clone_mappings(self, cloned_mappings, user, update_count=True):

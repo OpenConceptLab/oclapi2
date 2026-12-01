@@ -19,6 +19,7 @@ from redis.exceptions import ConnectionError  # pylint: disable=redefined-builti
 from redis.retry import Retry
 
 from core import __version__
+from core.side_effects import RefusingTransport
 
 # Build paths inside the project like this: os.path.join(BASE_DIR, ...)
 
@@ -298,6 +299,8 @@ ELASTICSEARCH_DSL = {
         'sniffer_timeout': 60,
         'sniff_timeout': 10,
         'max_retries': 3,
+        # refuses writes while a request-time evaluation is open
+        'transport_class': RefusingTransport,
         'retry_on_timeout': True,
     },
 }
@@ -477,7 +480,8 @@ if REDIS_SENTINELS:
 
 CACHES = {
     'default': {
-        'BACKEND': 'django_redis.cache.RedisCache',
+        # django_redis's, refusing writes while a request-time evaluation is open
+        'BACKEND': 'core.common.cache.RedisCache',
         'LOCATION': f'redis://{REDIS_SENTINELS_MASTER}/{REDIS_DB}' if REDIS_SENTINELS else REDIS_URL,
         'OPTIONS': OPTIONS
     }
