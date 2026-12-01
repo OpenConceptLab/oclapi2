@@ -265,7 +265,6 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
         self.declared = {}  # property code -> its uri (None when it has none), in the order first returned
         self.versions = {}  # system -> the versions of it the expansion holds
         self.built = None  # the members of OCL's expansion (evaluated)
-        self.stored_listed = None  # the listed entries of the stored value sets it imports (stored_import_entry)
         self.expansion = None  # OCL's expansion of the value set, once built (evaluated)
         self.truncated = False  # whether evaluated() read only up to a page, of more than the build limit
 
@@ -351,6 +350,19 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
                                          part))
         return self.built
 
+    @cached_property
+    def stored_listed(self):
+        """[(the listed entries, the expansion the request read)] of each stored value set it imports that lists codes
+        with details (stored_import_entry)"""
+        found = []
+        for current in self.definition.reachable():
+            for imported in current.imported:
+                listed = listed_concepts(imported.row) if isinstance(imported, StoredImport) else None
+                if listed:
+                    importer = self.workspace.version_loaded(current.resource)
+                    found.append((listed, self.workspace.import_of(importer, imported.row).expansion_of(imported.row)))
+        return found
+
     def stored_import_entry(self, read):
         """
         The entry for a member only a stored value set it imports holds: the value set's own entry for the code
@@ -359,15 +371,6 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
         details. Each stored import's entries are read once (one query each, for one created through FHIR only), and
         whether it holds a member only for a member it lists.
         """
-        if self.stored_listed is None:
-            self.stored_listed = []
-            for current in self.definition.reachable():
-                for imported in current.imported:
-                    listed = listed_concepts(imported.row) if isinstance(imported, StoredImport) else None
-                    if listed:
-                        importer = self.workspace.version_loaded(current.resource)
-                        self.stored_listed.append(
-                            (listed, self.workspace.import_of(importer, imported.row).expansion_of(imported.row)))
         concept_id = read.row.concept_id
         ignore_case = not read.provider.is_case_sensitive()
         for listed, expansion in self.stored_listed:

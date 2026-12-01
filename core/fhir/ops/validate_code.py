@@ -40,7 +40,7 @@ from core.concepts.models import Concept
 from core.fhir import outcomes
 from core.fhir.engine import messages, operations as engine, validate as engine_validate
 from core.fhir.engine.context import StoredRepository
-from core.fhir.engine.designations import INACTIVE as INACTIVE_STATUSES, STANDARDS_STATUS
+from core.fhir.engine.designations import INACTIVE as INACTIVE_STATUSES, designation_status
 from core.fhir.ops.concepts import (
     code_q, coded_input, display_of, fhir_code, find_concept, has_name, instance_version, is_system_of, listed_concepts,
     listed_entry, mismatch, system_of)
@@ -121,7 +121,7 @@ def found(coding, concept, version, language, listed=None, value_set=None):  # p
     issues = []
     if coding.display and not has_name(concept, coding.display):
         designation = listed_designation(listed, coding.display)
-        standing = designation_status(designation) if designation is not None else None
+        standing = designation_status(designation.get('extension') or []) if designation is not None else None
         if designation is None:
             issues.append(issue(
                 coding, 'display', 'wrong-display', 'Display_Name_for__should_be_one_of__instead_of',
@@ -148,15 +148,8 @@ def listed_designation(listed, display):
     one before one whose status is inactive, as the engine checks a display; None when none is"""
     matching = [item for item in (listed or {}).get('designation') or [] if isinstance(item.get('value'), str) and
                 item['value'].casefold() == display.casefold()]
-    return next((item for item in matching if designation_status(item) not in INACTIVE_STATUSES),
+    return next((item for item in matching if designation_status(item.get('extension') or []) not in INACTIVE_STATUSES),
                 matching[0] if matching else None)
-
-
-def designation_status(designation):
-    """A listed designation's status, as the engine reads one (core.fhir.engine.designations): its standards-status
-    extension's, else active"""
-    return next((item.get('valueCode') for item in designation.get('extension') or []
-                 if item.get('url') == STANDARDS_STATUS), None) or 'active'
 
 
 def value_set_name(value_set):

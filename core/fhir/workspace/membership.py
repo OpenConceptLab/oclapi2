@@ -23,6 +23,7 @@ Whether a value set holds a code, as OCL's own evaluation answers it over the re
   it (core.fhir.ops.validate_code.member).
 """
 from collections import namedtuple
+from functools import cached_property
 
 from core.collections.models import Collection
 from core.common.versions import is_wildcard, matches as version_matches, order_key
@@ -433,7 +434,6 @@ class StoredMembership:
 
     def __init__(self, context, collection_version, url):
         self.context, self.collection_version = context, collection_version
-        self.listed = None  # listed_concepts, read once
         self.provider = StoredValueSet(StoredRepository(collection_version, url), context)
         self.url, self.version = self.provider.url(), self.provider.version()
         self.value_sets = [ValueSetInfo(
@@ -450,11 +450,14 @@ class StoredMembership:
         if self.context.workspace is not None:  # read as stored: a supplement that would apply is refused
             refuse_on_stored(self.context.workspace, version, system=system)
         provider = StoredCodeSystemProvider(version, self.context.stored.resolver, system, self.context.deadline)
-        if self.listed is None:  # the value set's own entries for the codes it lists, as a carried one's has them
-            self.listed = listed_concepts(self.collection_version)
         listed = listed_entry(
             self.listed, system, fhir_code(concept.mnemonic), release, not provider.is_case_sensitive())
         return Membership(True, [Member(system, release, code, provider, provider.own(concept), listed, None)], [])
+
+    @cached_property
+    def listed(self):
+        """The value set's own entries for the codes it lists (listed_concepts), as a carried one's has them"""
+        return listed_concepts(self.collection_version)
 
     def systems_for_code(self, code):
         return self.provider.systems_for_code(code)

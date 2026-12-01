@@ -200,12 +200,8 @@ def listed_concepts(value_set, codes=None):
     for system, version, code, details in references.order_by('id').values_list(
             'system', 'version', 'code', 'concept_details'):
         if isinstance(details, dict):
-            entry = {'code': code, **{key: objects(details.get(key)) for key in ('designation', 'extension')
-                                      if isinstance(details.get(key), list)}}
-            if entry.get('designation'):  # and a designation's own extensions
-                entry['designation'] = [{**item, 'extension': objects(item['extension'])}
-                                        if isinstance(item.get('extension'), list) else item
-                                        for item in entry['designation']]
+            entry = {'code': code, **{key: [cleaned(item) for item in objects(details.get(key))]
+                                      for key in ('designation', 'extension') if isinstance(details.get(key), list)}}
             listed.setdefault((listed_system(system), code), []).append((version or None, entry))
     return listed
 
@@ -213,6 +209,11 @@ def listed_concepts(value_set, codes=None):
 def objects(items):
     """A list's items that are objects (dicts): what a stored listed entry gives FHIR"""
     return [item for item in items or [] if isinstance(item, dict)]
+
+
+def cleaned(item):
+    """A listed designation or extension with only the extensions of its own that are objects"""
+    return {**item, 'extension': objects(item['extension'])} if isinstance(item.get('extension'), list) else item
 
 
 def listed_entry(listed, system, code, version=None, ignore_case=False):
