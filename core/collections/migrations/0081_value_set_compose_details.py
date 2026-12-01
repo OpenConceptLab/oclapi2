@@ -3,8 +3,14 @@ Adds what a ValueSet written through FHIR says beyond its references: collection
 rule on retired (inactive) concepts, and collection_references.concept_details, a listed code's designations and
 extensions. Both columns are nullable with no default, which PostgreSQL adds by updating the catalog only: no existing
 row is read or rewritten.
+
+Its lock waits are bounded (LOCK_TIMEOUT), as phase C's storage migrations' are: behind a long transaction on a table it
+alters (collection_references, collections), it fails in seconds and changes nothing, instead of holding its locks,
+and every query queued behind them, until that transaction ends. Run it again once that transaction is over.
 """
 from django.db import migrations, models
+
+LOCK_TIMEOUT = "SET LOCAL lock_timeout = '5s'"  # within the migration's own transaction
 
 
 class Migration(migrations.Migration):
@@ -14,6 +20,7 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        migrations.RunSQL(LOCK_TIMEOUT, reverse_sql=LOCK_TIMEOUT),
         migrations.AddField(
             model_name='collection',
             name='include_retired',

@@ -6,9 +6,15 @@ EXPANSION_FHIR_RULES_TOGGLE is off, apart from FHIR's own requests.
 
 Both columns are added with a constant default, which PostgreSQL 11 and later record in the catalog without rewriting
 the table; Django then drops the column default, also in the catalog only.
+
+Its lock waits are bounded (LOCK_TIMEOUT): behind a long transaction on a table it alters, it fails in seconds and
+changes nothing, instead of holding its locks, and every query queued behind them, until that transaction ends. Run
+it again once that transaction is over.
 """
 import django.contrib.postgres.fields
 from django.db import migrations, models
+
+LOCK_TIMEOUT = "SET LOCAL lock_timeout = '5s'"  # within the migration's own transaction
 
 
 class Migration(migrations.Migration):
@@ -18,6 +24,7 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        migrations.RunSQL(LOCK_TIMEOUT, reverse_sql=LOCK_TIMEOUT),
         migrations.AddField(
             model_name='collection',
             name='declared_supplements',
