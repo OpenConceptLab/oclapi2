@@ -412,7 +412,9 @@ class ConceptCollectionMembershipView(ConceptBaseView, ListWithHeadersMixin):
             any_version=params.get(ANY_CONCEPT_VERSION_PARAM) in get_truthy_values(), annotate=not params.get('csv'))
         search = params.get(SEARCH_PARAM)
         if search:
-            queryset = queryset.filter(DjangoQ(mnemonic__icontains=search) | DjangoQ(name__icontains=search))
+            queryset = queryset.filter(
+                DjangoQ(mnemonic__icontains=search) | DjangoQ(name__icontains=search) |
+                DjangoQ(organization__mnemonic__icontains=search) | DjangoQ(user__username__icontains=search))
         return queryset
 
     @swagger_auto_schema(manual_parameters=[owner_url_param, membership_released_param, any_concept_version_param])

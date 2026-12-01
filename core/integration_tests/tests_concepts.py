@@ -4671,6 +4671,18 @@ class ConceptCollectionMembershipFiltersTest(OCLAPITestCase):
             [(data['version_url'], data['concept_version_url']) for data in response.data],
             [(newer.uri, self.concept.uri), (older.uri, self.concept.uri)])
 
+    def test_q_also_matches_the_owner(self):
+        other = self.make_version([self.concept], self.other_org, 'labs', version='v1')
+        self.make_version([self.concept], self.org, 'labs', version='v1')
+
+        self.assertEqual(self.get(self.concept.uri, ownerUrl='*', q='otherorg'), [(other.uri, self.concept.uri)])
+
+    def test_any_concept_version_leaves_out_a_deleted_row(self):
+        self.make_version([self.old], self.org, 'older')
+        Concept.objects.filter(id=self.old.id).update(is_active=False)
+
+        self.assertEqual(self.get(self.concept.uri, anyConceptVersion='true'), [])
+
     def test_a_csv_export_lists_the_versions(self):
         exports = {}
 
