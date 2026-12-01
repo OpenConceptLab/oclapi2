@@ -18,6 +18,7 @@ from core.fhir.engine.validate import validate_code_system, validate_value_set
 from core.fhir.outcomes import NotSupportedError
 from core.fhir.resolve import FhirResolver
 from core.fhir.tests_search import collection
+from core.fhir.workspace.membership import held_in
 from core.fhir.workspace.readers import Readers
 from core.fhir.workspace.tests import carried as carried_resources, release, set_toggle
 from core.fhir.workspace.workspace import MemberRow, Workspace
@@ -649,6 +650,33 @@ class StoredImportWithinIncludeTest(StoredContentMixin, OCLTestCase):
         self.assertEqual(self.agree(carried, ('system-version', f'{STORED}|2'), resources=[whole]),
                          {'c1': True, 'c2': True, 'c3': False})
 
+    def test_the_first_value_set_not_holding_the_code_settles_it_whatever_a_later_one_leaves_open(self):
+        stored_releases()
+        other = 'http://example.org/fhir/CodeSystem/other-fragment'
+        fragment = {'resourceType': 'CodeSystem', 'url': other, 'version': '1', 'status': 'active',
+                    'content': 'fragment', 'concept': [{'code': 'b1', 'display': 'B one'}]}
+        whole = value_set('fragment-whole', {'system': other})
+        carried = value_set('stored-then-fragment', {'valueSet': [STORED_VS, whole['url']]})
+        answer = validate_with_stored([fragment, whole, carried], ('url', carried['url']),
+                                      ('coding', coding(other, 'b9')))
+        self.assertFalse(answer['result'], answer)
+        self.assertNotIn('x-caused-by-unknown-system', answer)
+        expanded, _ = expand_with_stored([fragment, whole, carried], ('url', carried['url']))
+        self.assertNotIn(other, {system for system, _ in expanded})
+
+    def test_each_entry_the_first_value_set_has_for_the_code_counts(self):
+        """Two includes of one release list the code with their own displays: either display is the value set's"""
+        stored_releases()
+        listing = value_set(
+            'two-displays', {'system': STORED, 'version': '1', 'concept': [{'code': 'c1', 'display': 'One'}]},
+            {'system': STORED, 'version': '1', 'concept': [{'code': 'c1', 'display': 'Uno'}]})
+        carried = value_set('listing-then-stored', {'valueSet': [listing['url'], STORED_VS]})
+        for display in ('One', 'Uno'):
+            with self.subTest(display):
+                answer = validate_with_stored([listing, carried], ('url', carried['url']),
+                                              ('coding', coding(STORED, 'c1', display)))
+                self.assertTrue(answer['result'], answer)
+
     def test_a_failed_version_check_in_any_release_the_import_selected_is_reported(self):
         stored_releases(versions=('1', None))
         carried = value_set('imports-checked', {'valueSet': [STORED_VS]})
@@ -683,6 +711,15 @@ class HeldEntriesTest(unittest.TestCase):
             held = workspace.held_entries(mock.Mock(reserved_codes=[]), STORED, 'ABC')
             self.assertEqual(held, [rows[0], rows[2], rows[3], rows[4]])
             self.assertEqual(workspace.held_row(mock.Mock(reserved_codes=[]), STORED, 'ABC'), rows[0])
+
+
+class HeldInTest(unittest.TestCase):
+    def test_a_wildcard_version_keeps_the_rows_of_releases_it_matches(self):
+        rows = [mock.Mock(version='1.2.0'), mock.Mock(version='2.0.0')]
+        workspace = mock.Mock(held_entries=mock.Mock(return_value=rows))
+        self.assertEqual(held_in(workspace, None, STORED, 'c1', '1.x'), rows[:1])
+        self.assertEqual(held_in(workspace, None, STORED, 'c1', '2.0.0'), rows[1:])
+        self.assertEqual(held_in(workspace, None, STORED, 'c1', None), rows)
 
 
 class StoredImportNarrowedTest(StoredContentMixin, OCLTestCase):
