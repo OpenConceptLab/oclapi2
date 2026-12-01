@@ -755,12 +755,11 @@ class StoredImportWithinIncludeTest(StoredContentMixin, OCLTestCase):
         parameters = (('coding', coding(STORED, 'c1')), ('system-version', f'{STORED}|9'))
         importing = value_set('imports-unknown-version', {'valueSet': [STORED_VS]})
         including = value_set('includes-unknown-version', {'system': STORED})
-        answers = [validate_with_stored([carried], ('url', carried['url']), *parameters)
-                   for carried in (importing, including)]
-        self.assertEqual(answers[0].get('x-caused-by-unknown-system'), f'{STORED}|9', answers[0])
-        self.assertEqual([(answer['result'], answer.get('x-caused-by-unknown-system'), kinds(answer))
-                          for answer in answers][0], [(answer['result'], answer.get('x-caused-by-unknown-system'),
-                                                       kinds(answer)) for answer in answers][1])
+        said = [(answer['result'], answer.get('x-caused-by-unknown-system'), kinds(answer)) for answer in (
+            validate_with_stored([carried], ('url', carried['url']), *parameters)
+            for carried in (importing, including))]
+        self.assertEqual(said[0][1], f'{STORED}|9', said[0])
+        self.assertEqual(said[0], said[1])
 
     def test_a_filter_another_include_cant_apply_in_the_release_kept_is_no_open_answer(self):
         """The carried one lists c1 in S|1 and filters S on a property only S|2 declares: c1 is a member in S|1"""
