@@ -226,36 +226,49 @@ class Include:  # pylint: disable=too-many-instance-attributes
         """
         (False when an import doesn't hold the code, else the first import's members when all hold it; whether one
         leaves it open; the resolutions that do). A value set OCL stores imported beside a code system is asked within
-        that code system part (held_within); one after the first of value sets alone, as OCL intersects them: the first
-        one's members, each in its version, that the others hold there (held_together).
+        that code system part (held_within). Of value sets alone, more than one and one of them stored, OCL's
+        evaluation of the include answers (held_together): a carried one is asked only whether it leaves the answer
+        open, and the first one for its own entry for the code.
         """
-        still_open, unknown, members, together = False, {}, None, False
+        together = not self.system and len(self.imports) > 1 and any(is_stored(item) for item in self.imports)
+        still_open, unknown, members, first = False, {}, None, []
         for index, (imported, reference) in enumerate(zip(self.imports, self.part.data.get('valueSet') or [])):
             self.context.check_time()
-            if index and not self.system and is_stored(imported):
-                together = True
+            if together and index and is_stored(imported):
                 continue
             found = self.asked(imported, reference, system, code, version)
             if found is not None and found.result is False:
+                if together:  # another's release may hold it: OCL's evaluation says
+                    continue
                 return False, False, []
             if found is None or found.result is None:
                 still_open = True
                 unknown.update((id(item), item) for item in (found.unknown if found else []))
             elif members is None:
                 members = found.members
+            if together and index == 0 and found is not None:
+                first = found.members
         if together and not still_open:
-            held = {row.version for row in self.held_together(system, code)}
-            members = [member for member in members or [] if member.version in held]
+            members = self.held_together(system, code, version, first)
             if not members:
                 return False, False, []
         return (members if not still_open else None), still_open, list(unknown.values())
 
-    def held_together(self, system, code):
-        """The rows of the code in OCL's evaluation of an include of value sets alone (as $expand evaluates it),
-        narrowed to the code"""
+    def held_together(self, system, code, version, first):
+        """
+        The members of the code in OCL's evaluation of an include of value sets alone, narrowed to the code, as $expand
+        evaluates it (the first one's members, each in its version, that the others hold there): in each release it
+        holds the code in (with a coding's own version, only that one), with the first one's own entry for it (`first`:
+        its members), of the same release where it has one.
+        """
         expansion = self.evaluated(('together', code), self.part.data, None, set(stored_forms(code)), False,
                                    imports=True)
-        return self.workspace.held_entries(expansion, system, code)
+        rows = [row for row in self.workspace.held_entries(expansion, system, code, version)
+                if not version or row.version == version]
+        entries = {member.version: member.vs_concept for member in first}
+        entry = next((member.vs_concept for member in first if member.vs_concept), None)
+        return [member._replace(vs_concept=entries.get(member.version) or entry)
+                for member in read_members(self.workspace, self.context.deadline, system, rows)]
 
     def asked(self, imported, reference, system, code, version):  # pylint: disable=too-many-arguments
         """An import's Membership for the code, or None when it isn't found"""
@@ -543,13 +556,9 @@ class StoredMembership:
         expansion is read"""
         rows = [row for row in self.workspace.held_entries(expansion, system, code, version)
                 if not version or row.version == version]
-        members = []
-        for read in readers_of(self.workspace, self.context.deadline).members(rows):
-            provider = read.provider
-            refuse_on_stored(self.workspace, getattr(provider, 'repository_version', None), system=system)
-            listed = listed_entry(self.listed, system, read.code, read.version, not provider.is_case_sensitive())
-            members.append(Member(system, read.version, provider.code(read.concept), provider, read.concept, listed,
-                                  None, read.row))
+        members = [member._replace(vs_concept=listed_entry(
+            self.listed, system, member.row.code, member.version, not member.provider.is_case_sensitive()))
+            for member in read_members(self.workspace, self.context.deadline, system, rows)]
         return Membership(bool(members), members, [])
 
     def systems_for_code(self, code):
@@ -561,6 +570,18 @@ class StoredMembership:
     @staticmethod
     def reachable():
         return iter(())
+
+
+def read_members(workspace, deadline, system, rows):
+    """A Member of `system` for each of an evaluation's MemberRows, read as $expand reads its members
+    (core.fhir.workspace.readers: a row without a concept there, such as a reserved code's, is none); a supplement
+    that would apply to a stored release is refused, as when a stored expansion is read"""
+    members = []
+    for read in readers_of(workspace, deadline).members(rows):
+        refuse_on_stored(workspace, getattr(read.provider, 'repository_version', None), system=system)
+        members.append(Member(system, read.version, read.provider.code(read.concept), read.provider, read.concept,
+                              None, None, read.row))
+    return members
 
 
 def is_stored(imported):

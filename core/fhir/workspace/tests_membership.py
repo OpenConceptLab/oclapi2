@@ -639,6 +639,17 @@ class StoredImportWithinIncludeTest(StoredContentMixin, OCLTestCase):
         carried = value_set('two-stored', {'valueSet': [STORED_VS, other]})
         self.assertEqual(self.agree(carried, ('system-version', f'{STORED}|2')), {'c1': True, 'c2': True, 'c3': False})
 
+    def test_a_carried_value_set_after_a_stored_one_is_intersected_in_the_stored_one_s_releases(self):
+        """A carried import that doesn't hold the code on its own may hold it in the first one's release"""
+        stored_releases(versions=('1',))
+        whole = value_set('whole-stored', {'system': STORED})
+        carried = value_set('stored-then-carried', {'valueSet': [STORED_VS, whole['url']]})
+        expanded, _ = expand_with_stored([whole, carried], ('url', carried['url']), ('system-version', f'{STORED}|2'))
+        held = {code: validate_with_stored([whole, carried], ('url', carried['url']), ('coding', coding(STORED, code)),
+                                           ('system-version', f'{STORED}|2'))['result'] for code in ('c1', 'c2', 'c3')}
+        self.assertEqual(held, {code: (STORED, code) in expanded for code in ('c1', 'c2', 'c3')}, expanded)
+        self.assertEqual(held, {'c1': True, 'c2': True, 'c3': False})
+
     def test_a_failed_version_check_in_any_release_the_import_selected_is_reported(self):
         stored_releases(versions=('1', None))
         carried = value_set('imports-checked', {'valueSet': [STORED_VS]})
