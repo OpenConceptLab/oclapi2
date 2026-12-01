@@ -3,8 +3,8 @@ ValueSet/$expand (SVCM ITI-97, FHIR R4 $expand) at the global base /fhir/ and at
 and instance levels, with the URL registry toggle off and on: the value set version resolved as core.fhir.resolve does;
 a page of its default stored expansion, never computed or saved; contains with each member's system, version, code,
 display and inactive flag; total, offset, the inputs echoed and used-codesystem; count, offset, activeOnly, filter,
-displayLanguage and includeDesignations; FHIRsmith's errors; members of code systems the caller isn't shown leave no
-trace; a fixed number of queries. OpenConceptLab/ocl_online#451.
+displayLanguage and includeDesignations; errors as OperationOutcomes with the IG's tx-issue-type codes; members of
+code systems the caller isn't shown leave no trace; a fixed number of queries. OpenConceptLab/ocl_online#451.
 """
 import json
 import random

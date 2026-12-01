@@ -584,8 +584,8 @@ class TranslateBoundsTest(TranslateCorpusMixin, OCLTestCase):
 @tag('es')
 class TranslateScopeTest(TranslateCorpusMixin, OCLTestCase):
     """
-    source: the value set (or code system) the code was chosen from; in reverse, target is. The other narrows nothing
-    (FHIRsmith's reading).
+    source: the value set (or code system) the code was chosen from; in reverse, target is. The other narrows nothing:
+    OCL's ConceptMaps declare no scope.
     """
 
     @classmethod

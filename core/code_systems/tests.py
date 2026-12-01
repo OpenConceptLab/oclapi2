@@ -848,7 +848,7 @@ LANG_PACK = [
 @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
 class CodeSystemSupplementTest(OCLTestCase):
     """
-    A supplement written and read as FHIR shows one, like HL7 Denmark's ICD-10 supplement on tx.fhir.org: content
+    A supplement written and read as FHIR shows one, like HL7 Denmark's published ICD-10 supplement: content
     supplement, supplements, and concepts that are a code and their designations (OpenConceptLab/ocl_issues#3030).
     """
     def setUp(self):

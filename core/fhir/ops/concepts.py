@@ -166,8 +166,9 @@ def display_of(concept, language=None):
 
 def has_name(concept, display):
     """
-    Whether a display is right for the concept: one of its names, in any language, ignoring case (FHIRsmith's default
-    check). A concept without names has nothing to check a display against.
+    Whether a display is right for the concept: one of its names, in any language, ignoring case (FHIR's $validate-code
+    leaves whether displays are case-sensitive to the code system). A concept without names has nothing to check a
+    display against.
     """
     names = [name.name.casefold() for name in concept.names.all()]
     return not names or display.casefold() in names
