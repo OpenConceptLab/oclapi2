@@ -57,13 +57,13 @@ def item_problems(path, item):
     if not isinstance(item, dict):
         return [Problem(SHAPE, path, f'{path}: it must be an object.', {})]
     problems = modifier_problems(path, item)
+    if (item.get('concept') or item.get('filter')) and not item.get('system'):  # whatever their shape
+        problems.append(Problem(
+            NO_SYSTEM, path, f'{path}: codes and filters need the code system they come from (system).', {}))
     shape = shape_problems(path, item)
     if shape:
         return problems + shape
     concepts, filters = item.get('concept') or [], item.get('filter') or []
-    if (concepts or filters) and not item.get('system'):
-        problems.append(Problem(
-            NO_SYSTEM, path, f'{path}: codes and filters need the code system they come from (system).', {}))
     if concepts and filters:  # FHIR R4's vsd-3
         problems.append(Problem(CODES_AND_FILTERS, path, f'{path}: it lists codes or has filters, not both.', {}))
     for position, concept in enumerate(concepts):

@@ -70,7 +70,7 @@ from core.fhir.engine.definition import Definition, DefinitionReader, StoredImpo
 from core.fhir.engine.designations import Designations, DesignationUse, token_matches
 from core.fhir.engine.params import value_set_parameters
 from core.fhir.engine.supplemented import check_imports, require_applied, used_supplements
-from core.fhir.ops.concepts import stored_member
+from core.fhir.ops.concepts import listed_concepts, listed_entry, stored_member, with_listed
 from core.fhir.stored import StoredCodeSystemProvider, StoredValueSet, expansion_entry
 from core.fhir.workspace.readers import readers_of
 from core.fhir.workspace.workspace import stored_forms
@@ -265,6 +265,7 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
         self.declared = {}  # property code -> its uri (None when it has none), in the order first returned
         self.versions = {}  # system -> the versions of it the expansion holds
         self.built = None  # the members of OCL's expansion (evaluated)
+        self.stored_listed = None  # the listed entries of the stored value sets it imports (stored_import_entry)
         self.expansion = None  # OCL's expansion of the value set, once built (evaluated)
         self.truncated = False  # whether evaluated() read only up to a page, of more than the build limit
 
@@ -344,10 +345,21 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
             self.built = []
             for read in self.readers.members(ordered):
                 part = sources[(read.system, read.version, read.code)]
-                entry = part.entry_for(read.code) if part is not None and part.concepts else None
+                entry = part.entry_for(read.code) if part is not None and part.concepts else None if \
+                    part is not None else self.stored_import_entry(read)
                 self.built.append(Member(read.system, read.version, read.code, read.provider, read.concept, entry,
                                          part))
         return self.built
+
+    def stored_import_entry(self, read):
+        """The entry for a member only a stored value set it imports holds: the first such value set's own entry for
+        the code (core.fhir.ops.concepts.listed_entry), as a carried import's is; None when none lists it with details.
+        Each stored import's entries are read once (one query each, for one created through FHIR only)"""
+        if self.stored_listed is None:
+            self.stored_listed = [listed_concepts(imported.row) for current in self.definition.reachable()
+                                  for imported in current.imported if isinstance(imported, StoredImport)]
+        return next((found for listed in self.stored_listed
+                     if (found := listed_entry(listed, read.system, read.code, read.version)) is not None), None)
 
     def check_stored_import(self, importer, imported):
         """
@@ -630,9 +642,10 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
 
     def entry(self, member):
         if isinstance(member.provider, StoredCodeSystemProvider):  # as stored $expand lists a stored code system's
-            entry = expansion_entry(stored_member(
-                member.concept, member.system, member.version, self.stored_language,
-                self.boolean('includeDesignations') is True))
+            with_designations = self.boolean('includeDesignations') is True
+            entry = expansion_entry(with_listed(stored_member(
+                member.concept, member.system, member.version, self.stored_language, with_designations),
+                member.vs_concept, with_designations, ECHOED_EXTENSIONS))
             if not self.names_version(member):
                 entry.pop('version', None)
             return entry

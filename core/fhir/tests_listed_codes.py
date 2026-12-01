@@ -3,9 +3,11 @@ A value set written through FHIR keeps what it says of the codes it lists, and i
 (OpenConceptLab/oclapi2#1102): stored $expand, stored ValueSet $validate-code and the engine's reading of a stored value
 set present them as the engine presents a carried value set's own entry for a code.
 """
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from mock import Mock, patch
 
-from core.collections.models import Collection
+from core.collections.models import Collection, CollectionReference
 from core.common.tests import OCLAPITestCase
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
 from core.fhir.outcomes import MESSAGE_ID_EXTENSION
@@ -19,6 +21,9 @@ VS = 'http://example.org/fhir/ValueSet/listed'
 DEPRECATED = {'url': 'http://hl7.org/fhir/StructureDefinition/valueset-deprecated', 'valueBoolean': True}
 WEIGHT = {'url': 'http://hl7.org/fhir/StructureDefinition/itemWeight', 'valueDecimal': 2}
 GERMAN = {'language': 'de', 'value': 'Alpha auf Deutsch'}
+STANDARDS_STATUS = 'http://hl7.org/fhir/StructureDefinition/structuredefinition-standards-status'
+FORMER = {'language': 'en', 'value': 'Former alpha',
+          'extension': [{'url': STANDARDS_STATUS, 'valueCode': 'deprecated'}]}
 
 
 def message_ids(parameters):
@@ -44,9 +49,10 @@ class ListedCodesTest(OCLAPITestCase):
             concept = ConceptFactory(parent=self.source, mnemonic=code, retired=retired, names=[
                 ConceptNameFactory.build(name=f'Display {code}', locale='en', locale_preferred=True)])
             self.assertEqual(concept.names.count(), 1)
-        Source.persist_new_version(OrganizationSourceFactory.build(
-            version='1', mnemonic=self.source.mnemonic, organization=self.source.organization, released=True,
-            canonical_url=CS), self.source.created_by)
+        for version in ('1', '2'):  # the concepts, unchanged, are in both
+            Source.persist_new_version(OrganizationSourceFactory.build(
+                version=version, mnemonic=self.source.mnemonic, organization=self.source.organization, released=True,
+                canonical_url=CS), self.source.created_by)
 
     def write(self, compose):
         response = self.client.post(
@@ -150,3 +156,62 @@ class ListedCodesTest(OCLAPITestCase):
         self.assertNotIn('extension', entry)
         self.assertEqual([item['value'] for item in entry['designation']], ['Display A'])
         self.assertNotIn('CONCEPT_DEPRECATED_IN_VALUESET', message_ids(self.validate('A')))
+
+    def test_each_include_s_entry_goes_with_the_version_it_names(self):
+        """Two includes list A, one in each release, with their own designations: a member reported in one release
+        has that include's, never the other's"""
+        other = {'language': 'fr', 'value': 'Alpha en français'}
+        self.write({'include': [{'system': CS, 'version': '1', 'concept': [{'code': 'A', 'designation': [GERMAN]}]},
+                                {'system': CS, 'version': '2', 'concept': [{'code': 'A', 'designation': [other]}]}]})
+
+        for entry in self.expand(includeDesignations='true')['contains']:
+            values = [item['value'] for item in entry['designation']]
+            expected, wrong = (GERMAN, other) if entry['version'] == '1' else (other, GERMAN)
+            self.assertIn(expected['value'], values)
+            self.assertNotIn(wrong['value'], values)
+
+    def test_a_listed_designation_that_is_deprecated_is_no_longer_a_correct_display(self):
+        self.write({'include': [{'system': CS, 'concept': [{'code': 'A', 'designation': [FORMER]}]}]})
+
+        answer = self.validate('A', FORMER['value'])
+        self.assertFalse(value_of(answer, 'result'))
+        self.assertEqual(message_ids(answer), ['INACTIVE_DISPLAY_FOUND'])
+        self.assertIn("'Former alpha' is no longer considered a correct display for code 'A'",
+                      value_of(answer, 'message'))
+
+    def test_a_carried_value_set_importing_it_presents_its_listed_entries(self):
+        """The engine's $expand of a carried value set whose include imports the stored one, as a carried import's"""
+        self.listed()
+
+        response = self.client.post('/fhir/ValueSet/$expand', {'resourceType': 'Parameters', 'parameter': [
+            {'name': 'includeDesignations', 'valueBoolean': True},
+            {'name': 'valueSet', 'resource': {
+                'resourceType': 'ValueSet', 'url': 'http://example.org/fhir/ValueSet/importing', 'status': 'active',
+                'compose': {'include': [{'valueSet': [VS]}]}}}]}, format='json')
+
+        self.assertEqual(response.status_code, 200, response.data)
+        entries = {item['code']: item for item in response.data['expansion']['contains']}
+        self.assertEqual(entries['A']['extension'], [DEPRECATED])
+        self.assertIn(GERMAN['value'], [item['value'] for item in entries['A']['designation']])
+        self.assertNotIn('extension', entries['B'])
+
+    def test_the_engine_reads_a_value_sets_listed_entries_once(self):
+        self.listed()
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.post('/fhir/ValueSet/$validate-code', {'resourceType': 'Parameters', 'parameter': [
+                {'name': 'url', 'valueUri': VS},
+                {'name': 'codeableConcept', 'valueCodeableConcept': {'coding': [
+                    {'system': CS, 'code': 'A'}, {'system': CS, 'code': 'B'}]}}]}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(len([query for query in queries if 'concept_details' in query['sql'] and
+                              'collection_references' in query['sql'] and 'SELECT' in query['sql']]), 1)
+
+    def test_malformed_details_stored_are_left_out(self):
+        version = self.write({'include': [{'system': CS, 'concept': [{'code': 'A', 'designation': [GERMAN]}]}]})
+        CollectionReference.objects.filter(collection=version, code='A').update(
+            concept_details={'designation': ['not an object', GERMAN], 'extension': ['not an object', DEPRECATED]})
+
+        answer = self.validate('A', GERMAN['value'])
+        self.assertTrue(value_of(answer, 'result'))
+        self.assertIn('CONCEPT_DEPRECATED_IN_VALUESET', message_ids(answer))
+        self.assertEqual(self.expand()['contains'][0]['extension'], [DEPRECATED])

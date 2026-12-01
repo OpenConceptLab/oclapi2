@@ -529,8 +529,8 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
     def expansion_parameters(self, version):
         """What an expansion built here applies: the request's version parameters (their versions in the form OCL's
         parameters hold them); and a value set's own versionsMatch expansion parameter (valueset-expansion-parameter),
-        true or false. Its compose.inactive is the loaded collection version's own rule (Collection.include_retired, which
-        the loader sets), so the expansion's activeOnly stays the request's"""
+        true or false. Its compose.inactive is the loaded collection version's own rule (Collection.include_retired,
+        which the loader sets), so the expansion's activeOnly stays the request's"""
         parameters = {name: ','.join(stored_form(entry) for entry in values)
                       for name, values in self.parameters.items() if name in VERSION_PARAMETERS}
         resource = self.carried_resource(version)

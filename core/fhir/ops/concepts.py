@@ -21,6 +21,7 @@ from core.common.constants import HEAD
 from core.common.serializers import IdentifierSerializer
 from core.common.fhir_helpers import bcp47, language_key, to_ocl_path
 from core.common.utils import to_parent_uri
+from core.common.versions import matches
 from core.concepts.models import Concept
 from core.fhir import outcomes
 from core.fhir.parameters import Coding
@@ -181,11 +182,13 @@ def listed_concepts(value_set, codes=None):
     """
     What a value set OCL stores says of the codes it lists beyond OCL's concepts: each listed code's designations and
     extensions, as a ValueSet written through FHIR keeps them (CollectionReference.concept_details) and a ValueSet read
-    shows them, by (system, code as listed): the value set's own entry for a code, as a carried value set's
-    compose.include.concept is (core.fhir.engine.designations.Designations), which stored $expand, ValueSet
-    $validate-code and the engine present for a member it lists. Codes an include lists, those with details only (a
-    listed display alone isn't one: a stored member's display stays its concept's); with `codes`, only those. One query,
-    for a value set created through FHIR (collection_type ValueSet) alone: no other is read, at no cost.
+    shows them: the value set's own entry for a code, as a carried value set's compose.include.concept is
+    (core.fhir.engine.designations.Designations), which stored $expand, ValueSet $validate-code and the engine present
+    for a member it lists (listed_entry). By (system, code as listed): [(the version its include names, or None; the
+    entry)], in the order listed. Codes an include lists, those with details only (a listed display alone isn't one: a
+    stored member's display stays its concept's), and of those only the designations and extensions that are objects;
+    with `codes`, only those codes. One query, for a value set created through FHIR (collection_type ValueSet) alone: no
+    other is read, at no cost.
     """
     if getattr(value_set, 'collection_type', None) != VALUE_SET:  # as the FHIR create sets it
         return {}
@@ -194,10 +197,43 @@ def listed_concepts(value_set, codes=None):
     if codes is not None:
         references = references.filter(code__in=list(codes))
     listed = {}
-    for system, code, details in references.order_by('id').values_list('system', 'code', 'concept_details'):
+    for system, version, code, details in references.order_by('id').values_list(
+            'system', 'version', 'code', 'concept_details'):
         if isinstance(details, dict):
-            listed.setdefault((listed_system(system), code), {'code': code, **details})
+            entry = {'code': code, **{key: [item for item in details[key] if isinstance(item, dict)]
+                                      for key in ('designation', 'extension') if isinstance(details.get(key), list)}}
+            listed.setdefault((listed_system(system), code), []).append((version or None, entry))
     return listed
+
+
+def listed_entry(listed, system, code, version=None):
+    """
+    The value set's own entry for a member (listed_concepts), reported in `version`: that of an include naming a
+    version it matches, else of one naming none, else the first; None when the value set lists no details for it
+    """
+    found = listed.get((system, code)) or []
+    for stated, entry in found:
+        if stated and version and matches(stated, version):
+            return entry
+    return next((entry for stated, entry in found if not stated), found[0][1] if found else None)
+
+
+def with_listed(member, own, with_designations, echoed):
+    """
+    A stored member (stored_member) with the value set's own entry for it (`own`, listed_entry), as $expand of a
+    carried value set writes one: the extensions an expansion repeats on a code (those of `echoed`), and,
+    with_designations, its designations after the concept's names. Its display stays its concept's.
+    """
+    if not own:
+        return member
+    extensions = [item for item in own.get('extension') or [] if item.get('url') in echoed]
+    if extensions:
+        member['extension'] = extensions
+    if with_designations:
+        member['designations'] = [*(member.get('designations') or []), *(
+            {'extension': item.get('extension') or None, 'language': item.get('language'), 'use': item.get('use'),
+             'value': item['value']} for item in own.get('designation') or [] if item.get('value'))]
+    return member
 
 
 def listed_system(system):

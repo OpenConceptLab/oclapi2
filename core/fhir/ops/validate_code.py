@@ -39,9 +39,10 @@ from core.concepts.models import Concept
 from core.fhir import outcomes
 from core.fhir.engine import messages, operations as engine, validate as engine_validate
 from core.fhir.engine.context import StoredRepository
+from core.fhir.engine.designations import INACTIVE as INACTIVE_STATUSES, STANDARDS_STATUS
 from core.fhir.ops.concepts import (
     code_q, coded_input, display_of, fhir_code, find_concept, has_name, instance_version, is_system_of, listed_concepts,
-    mismatch, system_of)
+    listed_entry, mismatch, system_of)
 from core.fhir.ops.lookup import code_system_version
 from core.fhir.resolve import UnresolvedError
 from core.sources.models import Source
@@ -62,6 +63,7 @@ KINDS = {
     'unknown-system': ('error', 'not-found', 'not-found'),
     'unknown-code': ('error', 'code-invalid', 'invalid-code'),
     'wrong-display': ('error', 'invalid', 'invalid-display'),
+    'inactive-display': ('error', 'invalid', 'display-comment'),
     'inactive': ('warning', 'business-rule', 'code-comment'),
     'not-in-value-set': ('error', 'code-invalid', 'not-in-vs'),
     'other-system': ('error', 'invalid', 'invalid-data'),
@@ -109,33 +111,48 @@ def found(coding, concept, version, language, listed=None, value_set=None):  # p
     """
     The answer for a code its code system (or value set) holds: its version, display and inactive flag, with the issues
     of a display that isn't one of its names and of a retired concept. With the value set's own entry for the code
-    (`listed`, core.fhir.ops.concepts.listed_concepts, of `value_set`), its designations are right displays too, and a
-    code it marks deprecated (valueset-deprecated, or a standards-status of deprecated or withdrawn) has a warning, as
-    the engine reads a carried value set's entry (core.fhir.engine.validate).
+    (`listed`, core.fhir.ops.concepts.listed_entry, of `value_set`), its designations are displays too, as the engine
+    reads a carried value set's entry (core.fhir.engine.validate): an active one is right, and one whose status is
+    inactive (deprecated, withdrawn, retired) is no longer correct (INACTIVE_DISPLAY_FOUND); and a code it marks
+    deprecated (valueset-deprecated, or a standards-status of deprecated or withdrawn) has a warning.
     """
     display = display_of(concept, language)
     issues = []
-    if coding.display and not has_name(concept, coding.display) and not listed_display(listed, coding.display):
-        issues.append(issue(
-            coding, 'display', 'wrong-display', 'Display_Name_for__should_be_one_of__instead_of',
-            f"Wrong Display Name '{coding.display}' for {coding.system}#{fhir_code(coding.code)}: it should be one of "
-            f"the concept's names, such as '{display}'"))
+    if coding.display and not has_name(concept, coding.display):
+        designation = listed_designation(listed, coding.display)
+        standing = designation_status(designation) if designation is not None else None
+        if designation is None:
+            issues.append(issue(
+                coding, 'display', 'wrong-display', 'Display_Name_for__should_be_one_of__instead_of',
+                f"Wrong Display Name '{coding.display}' for {coding.system}#{fhir_code(coding.code)}: it should be one "
+                f"of the concept's names, such as '{display}'"))
+        elif standing in INACTIVE_STATUSES:
+            issues.append(issue(coding, 'display', 'inactive-display', 'INACTIVE_DISPLAY_FOUND', messages.text(
+                'INACTIVE_DISPLAY_FOUND', display=coding.display, code=fhir_code(coding.code), status=standing,
+                correct=display)))
     if concept.retired:
         issues.append(issue(coding, 'code', 'inactive', 'INACTIVE_CONCEPT_FOUND',
                             f"The concept '{fhir_code(coding.code)}' has a status of inactive and its use should be "
                             "reviewed"))
-    status = engine_validate.deprecation_in(listed)
-    if status:
+    deprecated = engine_validate.deprecation_in(listed)
+    if deprecated:
         issues.append(issue(coding, 'code', 'inactive', 'CONCEPT_DEPRECATED_IN_VALUESET', messages.text(
             'CONCEPT_DEPRECATED_IN_VALUESET', code=fhir_code(coding.code), system=coding.system,
-            value_set=value_set_name(value_set), status=status)))
+            value_set=value_set_name(value_set), status=deprecated)))
     return answer(coding, issues, version=version, display=display, inactive=concept.retired or None)
 
 
-def listed_display(listed, display):
-    """Whether a display is one of the designations a value set lists a code with (ignoring case, as has_name)"""
-    return any(isinstance(item, dict) and isinstance(item.get('value'), str) and item['value'].casefold() ==
-               display.casefold() for item in (listed or {}).get('designation') or [])
+def listed_designation(listed, display):
+    """The designation a value set lists a code with whose value is the display (ignoring case, as has_name), or None"""
+    return next((item for item in (listed or {}).get('designation') or [] if isinstance(item.get('value'), str) and
+                 item['value'].casefold() == display.casefold()), None)
+
+
+def designation_status(designation):
+    """A listed designation's status, as the engine reads one (core.fhir.engine.designations): its standards-status
+    extension's, else active"""
+    return next((item.get('valueCode') for item in designation.get('extension') or []
+                 if item.get('url') == STANDARDS_STATUS), None) or 'active'
 
 
 def value_set_name(value_set):
@@ -328,7 +345,7 @@ def validate_value_set(parameters, resolver, instance_id=None):
     if not hit:
         return not_a_member(coding, value_set, resolver, language)
     code = fhir_code(hit[0].mnemonic)
-    listed = listed_concepts(value_set, {code}).get((coding.system, code))
+    listed = listed_entry(listed_concepts(value_set, {code}), coding.system, code, hit[1])
     return found(coding, *hit, language, listed=listed, value_set=value_set)
 
 

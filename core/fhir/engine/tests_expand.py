@@ -247,6 +247,10 @@ class OneComposeCheckTest(OCLTestCase):
                                                     'modifierExtension': self.MODIFIER}]}]})
         self.assertEqual((issue.message_id, issue.expression),
                          ('VALUESET_MODIFIER_EXTENSION_UNKNOWN', ['ValueSet.compose.include[0].filter[1]']))
+        issue = self.refusal({'include': [{'valueSet': ['http://example.org/fhir/ValueSet/other'], 'concept': [
+            {'code': ' '}]}]})  # a listed code with no code too
+        self.assertEqual(issue.expression, ['ValueSet.compose.include[0]'])
+        self.assertIn('names no code system', issue.message)
 
 
 class SizeTest(OCLTestCase):

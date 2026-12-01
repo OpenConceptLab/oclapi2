@@ -31,7 +31,7 @@ from core.fhir.engine.context import StoredRepository
 from core.fhir.engine.definition import DefinitionReader, StoredImport, ValueSetInfo, code_system_resolution, \
     filter_refusal, has_code, unique
 from core.fhir.parameters import Coding
-from core.fhir.ops.concepts import fhir_code, listed_concepts
+from core.fhir.ops.concepts import fhir_code, listed_concepts, listed_entry
 from core.fhir.stored import StoredCodeSystemProvider, StoredValueSet, release_of, value_set_status
 from core.fhir.engine.supplemented import refuse_on_stored
 from core.fhir.workspace.readers import readers_of
@@ -433,6 +433,7 @@ class StoredMembership:
 
     def __init__(self, context, collection_version, url):
         self.context, self.collection_version = context, collection_version
+        self.listed = None  # listed_concepts, read once
         self.provider = StoredValueSet(StoredRepository(collection_version, url), context)
         self.url, self.version = self.provider.url(), self.provider.version()
         self.value_sets = [ValueSetInfo(
@@ -449,8 +450,9 @@ class StoredMembership:
         if self.context.workspace is not None:  # read as stored: a supplement that would apply is refused
             refuse_on_stored(self.context.workspace, version, system=system)
         provider = StoredCodeSystemProvider(version, self.context.stored.resolver, system, self.context.deadline)
-        spelled = fhir_code(concept.mnemonic)  # the value set's own entry for the code, as a carried one's has it
-        listed = listed_concepts(self.collection_version, {spelled}).get((system, spelled))
+        if self.listed is None:  # the value set's own entries for the codes it lists, as a carried one's has them
+            self.listed = listed_concepts(self.collection_version)
+        listed = listed_entry(self.listed, system, fhir_code(concept.mnemonic), release)
         return Membership(True, [Member(system, release, code, provider, provider.own(concept), listed, None)], [])
 
     def systems_for_code(self, code):
