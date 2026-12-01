@@ -333,12 +333,13 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
     def to_internal_value(self, data):
         """
         Its concepts are written as the code system says (CodeSystemConceptField): whether it's a supplement, its
-        language, and the codes it declares the standard inactive property under. An update that doesn't say keeps the
-        stored ones.
+        language, and the codes it declares the standard inactive property under. An update that doesn't say keeps
+        HEAD's, which it saves onto (update_head).
         """
+        head = get(self.instance, 'head')
         self.context.update(
-            supplement=get(data, 'content', get(self.instance, 'content_type')) == CONTENT_TYPE_SUPPLEMENT,
-            language=get(data, 'language') or get(self.instance, 'default_locale') or settings.DEFAULT_LOCALE,
+            supplement=get(data, 'content', get(head, 'content_type')) == CONTENT_TYPE_SUPPLEMENT,
+            language=get(data, 'language') or get(head, 'default_locale') or settings.DEFAULT_LOCALE,
             inactive_codes=inactive_codes(get(data, 'property')))
         return super().to_internal_value(data)
 
@@ -434,27 +435,7 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
                                             f' {instance.mnemonic}.'})
             return instance
 
-        source = SourceCreateOrUpdateSerializer().prepare_object(validated_data, instance)
-
-        # Preserve version specific values
-        source_version = source.version
-        source_released = source.released
-
-        user = self.context['request'].user
-
-        # Update HEAD first
-        # Determine existing source ID
-        source_head = source.head
-        source.id = source_head.id
-        source.version = HEAD
-        source.released = False  # HEAD must never be released
-        source.custom_validation_schema = source_head.custom_validation_schema
-        source.version_algorithm = source_head.version_algorithm  # an R4 CodeSystem has no versionAlgorithm to write
-
-        # a FHIR resource carries no access: the update never makes a private HEAD viewable, but a private release's
-        # access goes onto a viewable HEAD with its other values, which asks make_private (ocl_online#698)
-        errors = Source.persist_changes(source, user, None, keep_private=True)
-
+        source, errors = self.update_head(instance, validated_data, SourceCreateOrUpdateSerializer().prepare_object)
         if errors:
             self._errors.update(errors)
             return source
@@ -471,11 +452,8 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
             else:
                 Concept.persist_new(concept_serializer.validated_data)
 
-        # Create new version
-        source.version = source_version
-        source.released = source_released
-        source.id = None
         # Make it synchronous for now so that the list of concepts is included in the response
-        errors = Source.persist_new_version(source, user, sync=True)
+        errors = Source.persist_new_version(
+            self.as_new_version(source, instance, validated_data), self.context['request'].user, sync=True)
         self._errors.update(errors)
         return source

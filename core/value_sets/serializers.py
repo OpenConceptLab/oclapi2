@@ -1,19 +1,23 @@
+import json
 import logging
 
 from django.conf import settings
+from django.db import transaction
+from pydash import get
 from rest_framework import serializers
 from rest_framework.fields import CharField, DateField, SerializerMethodField, ChoiceField, DateTimeField, \
     BooleanField, ListField, URLField
 
 from core.code_systems.serializers import CodeSystemConceptSerializer, TextField
-from core.collections.models import Collection, CollectionReference
+from core.collections.models import Collection, CollectionReference, ExpansionParameters
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.parsers import CollectionReferenceParser
 from core.collections.serializers import CollectionCreateOrUpdateSerializer
 from core.common.constants import HEAD
 from core.common.fhir_helpers import delete_empty_fields
 from core.common.serializers import StatusField, IdentifierSerializer, ReadSerializerMixin
-from core.fhir.serializers import CanonicalUrlField, FhirRepositorySerializerMixin, TitleField
+from core.fhir.serializers import SUBSETTED, CanonicalUrlField, FhirRepositorySerializerMixin, TitleField
+from core.value_sets.compose import compose_errors, concept_details, modifier_errors
 from core.value_sets.constants import RESOURCE_TYPE
 
 logger = logging.getLogger('oclapi')
@@ -44,35 +48,27 @@ class ValueSetComposeIncludeField(ReadSerializerMixin, serializers.Serializer):
         pass
 
     def to_representation(self, instance):
-        if instance:
-            include = {}
-            if instance[0].system:
-                system = instance[0].system
-                system = IdentifierSerializer.convert_ocl_uri_to_fhir_url(system, 'ValueSet')
-                include.update({'system': system})
-            if instance[0].version:
-                include.update({'version': instance[0].version})
-            for reference in instance:
-                if reference.valueset:
-                    include.update({'valueSet': reference.valueset})
-                    break
-                if reference.filter:
-                    filters = include.get('filter', None)
-                    if not filters:
-                        filters = []
-                        include.update({'filter': filters})
-                    filters.extend(FilterValueSetSerializer(reference.filter, many=True).data)
-                    break
-                if reference.code:
-                    concepts = include.get('concept', None)
-                    if not concepts:
-                        concepts = []
-                        include.update({'concept': concepts})
-                    concepts.append({'code': reference.code, 'display': reference.display})
+        """One include or exclude: the references of one clause of a compose (ComposeValueSetField.clause_of)"""
+        if not instance:
+            return []
+        first, include = instance[0], {}
+        if first.system:
+            include['system'] = IdentifierSerializer.convert_ocl_uri_to_fhir_url(first.system, 'ValueSet')
+        if first.version:
+            include['version'] = first.version
+        concepts = [{'code': reference.code, 'display': reference.display, **(reference.concept_details or {})}
+                    for reference in instance if reference.code]
+        if concepts:
+            include['concept'] = concepts
+        if first.filter:
+            include['filter'] = FilterValueSetSerializer(first.filter, many=True).data
+        if first.valueset:
+            include['valueSet'] = first.valueset
+        return include
 
-            return include
 
-        return []
+# a compose include's or exclude's elements OCL reads into references
+INCLUDE_ELEMENTS = ('system', 'version', 'concept', 'filter', 'valueSet')
 
 
 class ComposeValueSetField(serializers.Field):
@@ -82,21 +78,55 @@ class ComposeValueSetField(serializers.Field):
     exclude = ValueSetComposeIncludeField(required=False)
 
     def to_internal_value(self, data):
+        """
+        Each include and exclude as written, made into references with no transform: a listed code keeps the version
+        its include names, or none, so OCL's version rules pick one wherever the value set is evaluated, and keeps its
+        designations and extensions (CollectionReference.concept_details). Only FHIR's elements are read
+        (INCLUDE_ELEMENTS): an OCL expression's other keys, such as cascade or transform, aren't part of a FHIR
+        resource. compose.inactive is the collection's own rule (Collection.include_retired). What can't be used as
+        written is refused, not saved to add nothing: what compose_errors finds, and a filter OCL can't apply, as the
+        API refuses it when the reference is added (Collection.get_reference_filter_errors).
+        """
+        errors = compose_errors(data)
+        if errors:
+            raise serializers.ValidationError(errors)
         references = []
         evaluation = ExpansionEvaluation()  # one default for all of them, so OCL's toggle is read once
-        for include in data.get('include', []):
-            include.update({'transform': 'resourceversions'})
-            references += self.transform_to_ref(include, evaluation)
-        for exclude in data.get('exclude', []):
-            exclude.update({'transform': 'resourceversions'})
-            exclude.update({'include': False})
-            references += self.transform_to_ref(exclude, evaluation)
+        head = get(self.parent, 'instance.head')  # an update's filters are checked in its HEAD's namespace
+        for element, include in (('include', True), ('exclude', False)):
+            for index, item in enumerate(data.get(element) or []):
+                expression = {key: item[key] for key in INCLUDE_ELEMENTS if item.get(key) is not None}
+                if expression.get('concept'):  # a listed code's code and display; its details are kept apart
+                    expression['concept'] = [
+                        {'code': concept['code'], 'display': concept.get('display')}
+                        for concept in expression['concept']]
+                expression['include'] = include
+                errors += [
+                    f'compose.{element}[{index}].filter: {error}'
+                    for reference_errors in Collection.get_reference_filter_errors(
+                        expression, get(self.context, 'request.user'), collection=head).values()
+                    for error in reference_errors['filter']]
+                if not errors:
+                    references += self.references_of(expression, item, evaluation)
+        if errors:
+            raise serializers.ValidationError(errors)
+        result = {'include_retired': data.get('inactive')}  # a compose given is the rule: none when it gives none
         if references:
-            res = {'references': references}
+            result['references'] = references
             if 'lockedDate' in data:
-                res['locked_date'] = data['lockedDate']
-            return res
-        return {}
+                result['locked_date'] = data['lockedDate']
+        return result
+
+    @classmethod
+    def references_of(cls, expression, item, evaluation):
+        """An include's or exclude's references, each listed code's with its designations and extensions"""
+        details = {}
+        for concept in item.get('concept') or []:
+            details.setdefault(concept['code'], concept_details(concept))
+        references = cls.transform_to_ref(expression, evaluation)
+        for reference in references:
+            reference.concept_details = details.get(reference.code) if reference.code else None
+        return references
 
     @staticmethod
     def transform_to_ref(include, evaluation=None):
@@ -108,6 +138,15 @@ class ComposeValueSetField(serializers.Field):
             ref.expression = ref.build_expression()
         return refs
 
+    @staticmethod
+    def clause_of(reference):
+        """
+        The compose clause a reference is read back in: listed codes of one code system version share one; a filter,
+        an import, or a whole code system is one of its own, so neither takes the place of the other
+        """
+        return (reference.include, reference.system, reference.version, tuple(reference.valueset or ()),
+                json.dumps(reference.filter, sort_keys=True) if reference.filter else None, bool(reference.code))
+
     def to_representation(self, value):
         include = []
         exclude = []
@@ -117,11 +156,7 @@ class ComposeValueSetField(serializers.Field):
         self.subsetted = len(references) > limit
         grouped_references = {}
         for reference in references[:limit]:
-            ref_list = grouped_references.get((reference.include, reference.system, reference.version), None)
-            if not ref_list:
-                ref_list = []
-                grouped_references.update({(reference.include, reference.system, reference.version): ref_list})
-            ref_list.append(reference)
+            grouped_references.setdefault(self.clause_of(reference), []).append(reference)
 
         for group, ref_list in grouped_references.items():
             if group[0]:
@@ -137,13 +172,30 @@ class ComposeValueSetField(serializers.Field):
 
         if result:
             result.update({'lockedDate': self.lockedDate.to_representation(value.locked_date)})
+            if value.include_retired is not None:
+                result['inactive'] = value.include_retired
             return result
 
         return None
 
 
+class ReferencesRefused(Exception):
+    """An update's references refused, after removing those it left out: raised so the removal is rolled back"""
+    def __init__(self, errors):
+        super().__init__(errors)
+        self.errors = errors
+
+
+def evaluated_alike(stored, reference):
+    """Whether a stored reference is evaluated as an update's reference of the same clause would be: no cascade or
+    pinned concept version a compose can't show, and the same transform"""
+    return not stored.cascade and not stored.resource_version and (stored.transform or None) == (
+        reference.transform or None)
+
+
 class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelSerializer):
     content_field = 'compose'
+    left_out_before = False  # an update's HEAD's rule on retired concepts, as read for update (prepare_object)
     resourceType = SerializerMethodField(method_name='get_resource_type')
     id = CharField(source='mnemonic')
     url = CanonicalUrlField(source='canonical_url', required=False)
@@ -161,10 +213,23 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                   'jurisdiction', 'name', 'description', 'publisher', 'purpose', 'copyright', 'experimental',
                   'immutable', 'text', 'compose')
 
+    def prepare_object(self, validated_data, instance=None):
+        """
+        A collection as the API prepares one (CollectionCreateOrUpdateSerializer.prepare_object), with the value set's
+        own rule on retired concepts when its compose gives one (compose.inactive). Given HEAD as an update reads it
+        for update (update_head), it notes whether HEAD's rule left retired concepts out before.
+        """
+        if instance is not None and instance.is_head:
+            self.left_out_before = ExpansionParameters.leaves_retired_out(instance)
+        collection = CollectionCreateOrUpdateSerializer().prepare_object(validated_data, instance)
+        if 'include_retired' in validated_data:
+            collection.include_retired = validated_data['include_retired']
+        return collection
+
     def create(self, validated_data):
         uri = '/'.join([self.context['request'].path.rstrip('/'), validated_data['mnemonic']])
         ident = IdentifierSerializer.include_ocl_identifier(uri, RESOURCE_TYPE, validated_data)
-        collection = CollectionCreateOrUpdateSerializer().prepare_object(validated_data)
+        collection = self.prepare_object(validated_data)
         collection_version = collection.version if collection.version != HEAD else '0.1'
         collection.version = HEAD
         collection.collection_type = 'ValueSet'
@@ -181,7 +246,7 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         if references:
             # atomic, so a version created meanwhile doesn't see the references without their expansion members
             with CollectionReference.atomic_when_locked():
-                _, errors = collection.add_references(references, user)
+                _, errors = collection.add_references(references, user, by_clause=True)
             if errors:
                 self._errors.update(errors)
                 return collection
@@ -196,8 +261,6 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         return collection
 
     def update(self, instance, validated_data):
-        # Find HEAD first
-        head_collection = instance.head
         new_version = validated_data.get('version')
 
         if instance.active_versions.filter(version=new_version):
@@ -205,53 +268,85 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                                             f' {instance.mnemonic}.'})
             return instance
 
-        collection = CollectionCreateOrUpdateSerializer().prepare_object(validated_data, instance)
-
-        # Preserve version specific values
-        collection_version = collection.version
-        collection_released = collection.released
-
-        # Update HEAD first
-        collection.id = head_collection.id
-        collection.version = HEAD
-        collection.released = False  # HEAD must never be released
-        collection.expansion_uri = head_collection.expansion_uri
-
         user = self.context['request'].user
-        # a private HEAD stays private, as in CodeSystemDetailSerializer.update
-        errors = Collection.persist_changes(collection, user, None, keep_private=True)
+        try:
+            # HEAD's save and its references in one transaction, under HEAD's lock: a refusal leaves both as they were
+            with transaction.atomic():
+                collection, errors = self.update_head(instance, validated_data, self.prepare_object)
+                if errors:
+                    self._errors.update(errors)
+                    return collection
+                rebuild = ExpansionParameters.leaves_retired_out(collection) != self.left_out_before
+                rebuild = self.replace_references(collection, validated_data.get('references'), user) or rebuild
+        except ReferencesRefused as ex:
+            self._errors.update(ex.errors)
+            return instance
+        if rebuild:
+            self.rebuild_expansion(collection)
 
-        if errors:
-            self._errors.update(errors)
-            return collection
-
-        # Update references
-        new_references = validated_data.get('references', [])
-        existing_references = []
-        for reference in collection.references.all():
-            for new_reference in new_references:
-                if reference.expression == new_reference.expression:
-                    existing_references.append(new_reference)
-
-        new_references = [reference for reference in new_references if reference not in existing_references]
-
-        if new_references:
-            with CollectionReference.atomic_when_locked():
-                _, errors = collection.add_references(new_references, user)
-            if errors:
-                self._errors.update(errors)
-                return collection
-
-        # Create new version
-        collection.version = collection_version
-        collection.released = collection_released
-        collection.id = None
+        collection = self.as_new_version(collection, instance, validated_data)
         collection.expansion_uri = None
         # Persist synchronously in order to include complete results in the response
         errors = Collection.persist_new_version(collection, user, sync=True)
         self._errors.update(errors)
 
         return collection
+
+    @classmethod
+    def replace_references(cls, head, references, user):
+        """
+        When the update gives a compose (`references` isn't None), HEAD's references become what it says, all of it or
+        nothing (its caller's transaction rolls back on ReferencesRefused): references it leaves out are removed, new
+        ones added. Whether a reference was removed: a removal takes away members that kept references have too, and
+        keeps what it excluded, so HEAD's expansion is rebuilt.
+        """
+        if references is None:
+            return False
+        new_references, left_out = cls.update_references(head, references)
+        if left_out:  # first, so a clause re-added differently doesn't meet the one it replaces
+            head.remove_references(head.references.filter(id__in=left_out))
+        if new_references:
+            _, errors = head.add_references(new_references, user, by_clause=True)
+            if errors:
+                raise ReferencesRefused(errors)
+        return bool(left_out)
+
+    @staticmethod
+    def update_references(head, references):
+        """
+        (references to add, ids of references to remove) to make HEAD's what an update's compose says, a clause at a
+        time (CollectionReference.clause_key). One HEAD has that's evaluated alike (evaluated_alike) takes the update's
+        display, designations and extensions; one evaluated otherwise (a cascade, a pinned concept version, another
+        transform) is replaced. Only references a compose can show (to concepts) are removed.
+        """
+        stored = {}
+        for reference in head.references.filter(reference_type='concepts').order_by('id'):
+            stored.setdefault(CollectionReference.clause_key(reference), []).append(reference)
+        new_references, kept = [], set()
+        for reference in references:
+            existing = next((stored_ for stored_ in stored.get(CollectionReference.clause_key(reference)) or []
+                             if evaluated_alike(stored_, reference)), None)
+            if existing is None:
+                new_references.append(reference)
+                continue
+            kept.add(existing.id)
+            if (existing.display, existing.concept_details) != (reference.display, reference.concept_details):
+                existing.display, existing.concept_details = reference.display, reference.concept_details
+                existing.save(update_fields=['display', 'concept_details', 'updated_at'])
+        return new_references, [
+            reference.id for references_ in stored.values() for reference in references_ if reference.id not in kept]
+
+    @staticmethod
+    def rebuild_expansion(head):
+        """
+        HEAD's default expansion rebuilt with its version locks, as when its rules change (Expansion.add_references),
+        after an update changed its own rule on retired concepts or took references away: its members were evaluated
+        before. A member that leaves moves HEAD's export key, as any removal from an expansion does.
+        """
+        expansion = head.expansion if head.expansion_uri else None
+        if expansion is not None:
+            expansion.seed_children(index=True, force_reevaluate=True, keep_locks=True)
+            expansion.update_health()
 
     def to_representation(self, instance):
         try:
@@ -278,6 +373,24 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
     @staticmethod
     def get_meta(obj):
         return {'lastUpdated': obj.updated_at}
+
+    def to_internal_value(self, data):
+        """
+        A modifier extension on the ValueSet itself changes what it means, and OCL knows none: refused. So is a read
+        marked SUBSETTED (its compose cut at the read's limit) written back with its compose, which would replace the
+        value set's with the part it shows.
+        """
+        errors = modifier_errors('ValueSet', data)
+        if errors:
+            raise serializers.ValidationError({'modifierExtension': errors})
+        tags = get(data, 'meta.tag') if isinstance(data, dict) else None
+        subsetted = isinstance(tags, list) and any(
+            isinstance(tag, dict) and (tag.get('system'), tag.get('code')) == (SUBSETTED['system'], SUBSETTED['code'])
+            for tag in tags)
+        if subsetted and data.get('compose') is not None:
+            raise serializers.ValidationError({'compose': [
+                "It's marked SUBSETTED: its compose is only part of the value set's, so it can't replace it."]})
+        return super().to_internal_value(data)
 
 
 class ValueSetExpansionSerializer(ValueSetDetailSerializer):
