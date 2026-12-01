@@ -49,6 +49,7 @@ from core.fhir.workspace.workspace import stored_forms
 # `resolution`) it came from; row, the MemberRow OCL's evaluation selected (None for a stored import's member)
 Member = namedtuple('Member', 'system version code provider concept vs_concept source row', defaults=(None,))
 Membership = namedtuple('Membership', 'result members unknown')
+INCONCLUSIVE = Membership(None, [], [])  # an import that can't say, though it may: no open answer of its own
 # An include at a version: `at`, the version it's evaluated at (None: as the version rules choose), its resolution, and
 # the Include itself
 At = namedtuple('At', 'at resolution include')
@@ -262,10 +263,9 @@ class Include:  # pylint: disable=too-many-instance-attributes
         if found is None or found.result is None:  # the others' answers count too: a no, or an unknown version
             unknown = {id(item): item for item in (found.unknown if found else [])}
             for imported, reference in pairs[1:]:
-                self.context.check_time()
-                answer = self.asked(imported, reference, system, code, version)
-                if answer is not None and answer.result is False:
-                    return False, False, []
+                answer = self.probe(imported, reference, system, code, version, in_release=False)
+                if answer is not None and answer.result is False and not (found and found.members):
+                    return False, False, []  # (open with members of its own, OCL may hold them in their releases)
                 unknown.update((id(item), item) for item in (answer.unknown if answer else []))
             return None, True, list(unknown.values())
         first = found.members if found.result else []
@@ -278,20 +278,22 @@ class Include:  # pylint: disable=too-many-instance-attributes
         for imported, reference in pairs[1:]:
             for release in releases:
                 answer = self.probe(imported, reference, system, code, release)
-                if answer is None or answer.result is None:
+                if answer is None or (answer.result is None and answer is not INCONCLUSIVE):
                     unknown.update((id(item), item) for item in (answer.unknown if answer else []))
                     unknown.setdefault(('open', id(imported)), None)
         if unknown:
             return None, True, [item for item in unknown.values() if item is not None]
         return (members, False, []) if members else (False, False, [])
 
-    def probe(self, imported, reference, system, code, release):  # pylint: disable=too-many-arguments
-        """An import's answer for the code in a release OCL's evaluation keeps, asked only whether it leaves the answer
-        open (no answer it gives is a no): a carried one whose includes of the code system can't be at that release,
-        or a filter of one of its includes it can't apply there (OCL's evaluation of the include doesn't fail on it),
-        is no open answer"""
+    def probe(self, imported, reference, system, code, release, in_release=True):  # pylint: disable=too-many-arguments
+        """
+        An import's answer for the code in `release`. In a release OCL's evaluation keeps (in_release), it's asked only
+        whether it leaves the answer open (no answer it gives is a no): a carried one whose includes of the code system
+        can't be at that release is no open answer there. A filter of one of its includes it can't apply in the release
+        asked about (OCL's evaluation of the include doesn't fail on it) is no answer: None, inconclusive.
+        """
         self.context.check_time()
-        if release and isinstance(imported, ValueSetMembership) and not any(
+        if in_release and release and isinstance(imported, ValueSetMembership) and not any(
                 not include.system for include in imported.includes):
             own = [include for include in imported.includes if include.system == system]
             if own and not any(include.can_be(release) for include in own):  # it can't hold the code in that release
@@ -301,7 +303,7 @@ class Include:  # pylint: disable=too-many-instance-attributes
         except Issue as refused:
             if refused.tx_issue_type != 'vs-invalid':
                 raise
-            return Membership(False, [], [])
+            return Membership(False, [], []) if in_release else INCONCLUSIVE
 
     def survives(self, member):
         """Whether the value set's own rules leave a member found through an import: compose.inactive (left_out) and its
@@ -634,6 +636,8 @@ class StoredMembership:
             if not ids or len(route) != len(set(ids)) or not all(
                     self.workspace.evaluation.can_view(item) for item in route.values()):
                 return False
+            if not self.collection_version.references.filter(include=True, valueset__contains=[entry['via']]).exists():
+                return False  # met through an exclusion's value set only: no member can come of it
             version = route[ids[-1]]
         forms = {form.casefold() for form in stored_forms(code)}
         return any(not named or named.casefold() in forms for named in version.references.filter(

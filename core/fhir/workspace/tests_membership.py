@@ -840,6 +840,55 @@ class StoredImportWithinIncludeTest(StoredContentMixin, OCLTestCase):
         carried = value_set('stored-then-pinned-fragment', {'valueSet': [STORED_VS, pinned['url']]})
         self.assertFalse(self.agree(carried, resources=[pinned])['c2'])
 
+    def test_a_filter_a_later_one_cant_apply_in_the_coding_s_release_doesnt_fail_an_open_first_one(self):
+        """The first one is of the fragment S|1, without c2; the second filters S on a property only S|2 declares; a
+        stored one lists c1 alone: c2|1 isn't a member, and no filter error is raised"""
+        stored_releases(codes=('c1',), newer=('c1', 'c2'))
+        for label, prop in (('1', 'other'), ('2', 'flavour')):
+            Source.objects.filter(canonical_url=STORED, version=label).update(
+                properties=[{'code': prop, 'type': 'string'}])
+        Source.objects.filter(canonical_url=STORED, version='1').update(content_type='fragment')
+        fragment = value_set('fragment-first', {'system': STORED, 'version': '1'})
+        filtered = value_set('filtered-second', {'system': STORED, 'filter': [
+            {'property': 'flavour', 'op': '=', 'value': 'x'}]})
+        listing_url = 'http://example.org/fhir/ValueSet/listing-only-c1'
+        stored_listing(Source.objects.get(canonical_url=STORED, version='1').organization, listing_url, ['c1'])
+        carried = value_set('fragment-filtered-listing', {'valueSet': [fragment['url'], filtered['url'], listing_url]})
+        answer = validate_with_stored([fragment, filtered, carried], ('url', carried['url']),
+                                      ('coding', coding(STORED, 'c2', version='1')))
+        self.assertFalse(answer['result'], answer)
+        self.assertNotIn('vs-invalid', str(kinds(answer)))
+
+    def test_a_later_no_doesnt_settle_a_first_one_open_with_members_of_its_own(self):
+        """The first one has c2 in S|1 and excludes the fragment S|2, which may hold it: open; the stored one alone
+        reads S|2 under system-version, but OCL holds c2 in S|1 through it: no definite no"""
+        stored_releases(newer=('c1',))
+        Source.objects.filter(canonical_url=STORED, version='2').update(content_type='fragment')
+        first = value_set('c2-excluding-fragment', {'system': STORED, 'version': '1', 'concept': [{'code': 'c2'}]},
+                          exclude=[{'system': STORED, 'version': '2'}])
+        carried = value_set('open-first-then-stored', {'valueSet': [first['url'], STORED_VS]})
+        parameters = (('system-version', f'{STORED}|2'),)
+        expanded, _ = expand_with_stored([first, carried], ('url', carried['url']), *parameters)
+        self.assertIn((STORED, 'c2'), expanded)
+        answer = validate_with_stored([first, carried], ('url', carried['url']), ('coding', coding(STORED, 'c2')),
+                                      *parameters)
+        self.assertNotIn(('error', 'not-in-vs', 'None_of_the_provided_codes_are_in_the_value_set_one',
+                          ('Coding.code',)), kinds(answer), answer)
+
+    def test_an_unknown_version_met_through_an_exclusion_alone_is_not_reported(self):
+        """The stored one lists c1 of S|1 and excludes a stored value set of all of S: c2 can't be a member"""
+        inner = stored_releases()
+        inner_url = STORED_VS
+        outer_url = 'http://example.org/fhir/ValueSet/lists-and-excludes'
+        outer = stored_listing(inner.organization, outer_url, ['c1'], '1')
+        CollectionReference(collection=outer, expression=inner_url, valueset=[inner_url], include=False).save()
+        outer.expansion.evaluated_collection_versions.add(inner)  # as its build recorded reading it
+        carried = value_set('imports-lists-and-excludes', {'valueSet': [outer_url]})
+        answer = validate_with_stored([carried], ('url', carried['url']), ('coding', coding(STORED, 'c2')),
+                                      ('system-version', f'{STORED}|9'))
+        self.assertFalse(answer['result'], answer)
+        self.assertNotIn('x-caused-by-unknown-system', answer)
+
     def test_every_release_an_intersection_keeps_is_checked(self):
         stored_releases(versions=('1', None))
         listing = value_set('both-releases', {'system': STORED, 'version': '1', 'concept': [{'code': 'c1'}]},
