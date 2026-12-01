@@ -11,7 +11,7 @@ from mock import Mock, patch
 from core.collections.models import Collection, CollectionReference
 from core.common.tests import OCLAPITestCase
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
-from core.fhir.ops.concepts import listed_entry
+from core.fhir.ops.concepts import Listed, listed_entry
 from core.fhir.outcomes import MESSAGE_ID_EXTENSION
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
@@ -220,10 +220,11 @@ class ListedCodesTest(OCLAPITestCase):
         CollectionReference.objects.filter(collection=version, code='A').update(
             concept_details={'designation': [{'value': 'Local name', 'extension': ['legacy']}]})
         self.assertTrue(value_of(self.validate('A', 'Local name'), 'result'))
-        for extension in ({'url': STANDARDS_STATUS}, [{'url': STANDARDS_STATUS, 'valueCode': {'not': 'a code'}}]):
+        for extension in ({'url': STANDARDS_STATUS}, [{'url': STANDARDS_STATUS, 'valueCode': {'not': 'a code'}}], True):
             CollectionReference.objects.filter(collection=version, code='A').update(
                 concept_details={'designation': [{'value': 'Local name', 'extension': extension}]})
             self.assertTrue(value_of(self.validate('A', 'Local name'), 'result'))
+            self.assertEqual(self.expand()['contains'][0]['code'], 'A')
 
     def test_an_active_listed_designation_counts_before_an_inactive_one_with_the_same_text(self):
         active = {'language': 'en-GB', 'value': FORMER['value']}
@@ -264,6 +265,17 @@ class ListedCodesTest(OCLAPITestCase):
         values = [item['value'] for entry in response.data['expansion']['contains'] if entry['code'] == 'A'
                   for item in entry.get('designation', [])]
         self.assertEqual((values.count('Letzte'), values.count('Erste')), (1, 0))
+
+        self.write({'include': [{'system': CS, 'concept': [{'code': 'A'}, {'code': 'B'}]}]}, 'both', f'{VS}-both')
+        response = self.client.post('/fhir/ValueSet/$expand', {'resourceType': 'Parameters', 'parameter': [
+            {'name': 'includeDesignations', 'valueBoolean': True},
+            {'name': 'valueSet', 'resource': {
+                'resourceType': 'ValueSet', 'url': 'http://example.org/fhir/ValueSet/intersecting', 'status': 'active',
+                'compose': {'include': [{'valueSet': [urls['one'], f'{VS}-both']}]}}}]}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        entries = {entry['code']: entry for entry in response.data['expansion']['contains']}
+        self.assertEqual(list(entries), ['A'])  # an intersection holding A gives the entry of one that lists it
+        self.assertIn('Erste', [item['value'] for item in entries['A']['designation']])
 
     def test_a_page_reads_no_more_for_more_members(self):
         """Whatever a source says of case, a page of more members costs no more queries"""
@@ -314,6 +326,13 @@ class ListedEntryTest(SimpleTestCase):
     def test_a_code_in_any_case_only_where_the_code_system_ignores_case(self):
         self.assertIsNone(listed_entry(self.LISTED, CS, 'ABC', '1'))
         self.assertEqual(listed_entry(self.LISTED, CS, 'ABC', '1', ignore_case=True)['v'], 1)
+
+    def test_what_listed_concepts_gives_is_indexed_by_code_in_any_case(self):
+        listed = Listed({(CS, 'ABC'): [('1', {'v': 'exact 1'})], (CS, 'abc'): [('2', {'v': 'folded 2'})],
+                         (CS, 'other'): [(None, {'v': 'other'})]})
+        self.assertEqual(listed.folded[(CS, 'abc')], [('ABC', [('1', {'v': 'exact 1'})]),
+                                                     ('abc', [('2', {'v': 'folded 2'})])])
+        self.assertEqual(listed_entry(listed, CS, 'Abc', '2', ignore_case=True)['v'], 'folded 2')
 
     def test_in_any_case_each_spellings_versions_count(self):
         listed = {(CS, 'ABC'): [('1', {'v': 'exact 1'})], (CS, 'abc'): [('2', {'v': 'folded 2'})]}

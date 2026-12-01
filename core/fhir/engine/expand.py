@@ -352,34 +352,40 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
 
     @cached_property
     def stored_listed(self):
-        """[(the listed entries, the expansion the request read)] of each stored value set an include imports alone
-        (no code system, no other value set: what such an include holds is that value set's), that lists codes with
-        details (stored_import_entry). An include that intersects value sets gives none of theirs."""
+        """For each include of stored value sets alone (no code system), one of which lists codes with details: [(the
+        listed entries, the expansion the request read)] of each value set it imports (stored_import_entry)"""
         found = []
         for current in self.definition.reachable():
             for part in getattr(current, 'includes', ()):
-                imported = part.imports[0] if not part.system and len(part.imports) == 1 else None
-                listed = listed_concepts(imported.row) if isinstance(imported, StoredImport) else None
-                if listed:
+                if part.system or not part.imports or not all(isinstance(item, StoredImport) for item in part.imports):
+                    continue
+                listed = [listed_concepts(imported.row) for imported in part.imports]
+                if any(listed):
                     importer = self.workspace.version_loaded(current.resource)
-                    found.append((listed, self.workspace.import_of(importer, imported.row).expansion_of(imported.row)))
+                    found.append([(entries, self.workspace.import_of(importer, imported.row).expansion_of(
+                        imported.row)) for entries, imported in zip(listed, part.imports)])
         return found
 
     def stored_import_entry(self, read):
         """
-        The entry for a member only a stored value set it imports holds: the value set's own entry for the code
-        (core.fhir.ops.concepts.listed_entry) of the first include importing that value set alone whose expansion, as
-        the request read it, holds the member, as a carried import's member takes its include's; None when none that
-        holds it lists it with details. Each such value set's entries are read once (one query each, for one created
-        through FHIR only), and whether it holds a member only for a member it lists.
+        The entry for a member only stored value sets it imports hold: the value set's own entry for the code
+        (core.fhir.ops.concepts.listed_entry) of the first include of stored value sets that selected the member (each
+        it imports holds it, as the request read them: an intersection) and one of whose value sets lists it with
+        details, the first such; as a carried import's member takes its include's. None when no such include lists it.
+        Each value set's entries are read once (one query each, for one created through FHIR only), and whether it
+        holds a member only for a member one of them lists.
         """
         concept_id = read.row.concept_id
+        if concept_id is None:
+            return None
         ignore_case = not read.provider.is_case_sensitive()
-        for listed, expansion in self.stored_listed:
-            found = listed_entry(listed, read.system, read.code, read.version, ignore_case)
-            if found is not None and expansion is not None and concept_id is not None and \
-                    expansion.concepts.filter(id=concept_id).exists():
-                return found
+        for imports in self.stored_listed:
+            entries = [listed_entry(listed, read.system, read.code, read.version, ignore_case)
+                       for listed, _ in imports]
+            if any(entry is not None for entry in entries) and all(
+                    expansion is not None and expansion.concepts.filter(id=concept_id).exists()
+                    for _, expansion in imports):
+                return next(entry for entry in entries if entry is not None)
         return None
 
     def check_stored_import(self, importer, imported):

@@ -12,6 +12,7 @@ asked about, finding it in a code system version, and the concept's display and 
   spelling (pt-BR, OCL's pt_BR), ignoring case.
 - Designations: each of the concept's names, its locale as a BCP-47 tag (pt_BR as pt-BR).
 """
+from functools import cached_property
 from urllib.parse import quote, unquote
 
 from django.db.models import F, Q
@@ -196,7 +197,7 @@ def listed_concepts(value_set, codes=None):
         include=True, reference_type='concepts', code__isnull=False, concept_details__isnull=False)
     if codes is not None:
         references = references.filter(code__in=list(codes))
-    listed = {}
+    listed = Listed()
     for system, version, code, details in references.order_by('id').values_list(
             'system', 'version', 'code', 'concept_details'):
         if isinstance(details, dict):
@@ -207,14 +208,26 @@ def listed_concepts(value_set, codes=None):
 
 
 def objects(items):
-    """A list's items that are objects (dicts): what a stored listed entry gives FHIR"""
-    return [item for item in items or [] if isinstance(item, dict)]
+    """A list's items that are objects (dicts): what a stored listed entry gives FHIR; none of what isn't a list"""
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
 
 
 def cleaned(item):
     """A listed designation or extension with only the extensions of its own that are objects (none when what it
     gives isn't a list)"""
     return {**item, 'extension': objects(item['extension'])} if 'extension' in item else item
+
+
+class Listed(dict):
+    """listed_concepts' entries, with an index of them by their code in any case, built once (folded)"""
+
+    @cached_property
+    def folded(self):
+        """{(system, code casefolded): [(code as listed, [(version, entry)])]}"""
+        index = {}
+        for (system, code), entries in self.items():
+            index.setdefault((system, code.casefold()), []).append((code, entries))
+        return index
 
 
 def listed_entry(listed, system, code, version=None, ignore_case=False):
@@ -226,9 +239,9 @@ def listed_entry(listed, system, code, version=None, ignore_case=False):
     """
     found = list(listed.get((system, code)) or [])
     if ignore_case:
-        folded = code.casefold()
-        found += [item for (listed_in, listed_code), entries in listed.items() if listed_in == system and
-                  listed_code != code and listed_code.casefold() == folded for item in entries]
+        index = listed.folded if isinstance(listed, Listed) else Listed(listed).folded
+        found += [item for listed_code, entries in index.get((system, code.casefold()), ())
+                  if listed_code != code for item in entries]
     for stated, entry in found:
         if stated and version and matches(stated, version):
             return entry
