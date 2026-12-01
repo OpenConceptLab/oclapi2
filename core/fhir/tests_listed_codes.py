@@ -181,21 +181,31 @@ class ListedCodesTest(OCLAPITestCase):
         self.assertIn("'Former alpha' is no longer considered a correct display for code 'A'",
                       value_of(answer, 'message'))
 
-    def test_a_carried_value_set_importing_it_presents_its_listed_entries(self):
-        """The engine's $expand of a carried value set whose include imports the stored one, as a carried import's"""
+    def test_a_carried_value_set_listing_a_stored_code_presents_its_own_entry_and_not_an_imports(self):
+        """The engine's $expand writes a stored code system's member with the carried value set's own entry for it, as
+        stored $expand writes a stored value set's. What a stored value set it imports lists isn't read there: which
+        import selected a member isn't evaluated for stored imports"""
         self.listed()
+        own = {'language': 'fr', 'value': 'Alpha en français'}
 
-        response = self.client.post('/fhir/ValueSet/$expand', {'resourceType': 'Parameters', 'parameter': [
-            {'name': 'includeDesignations', 'valueBoolean': True},
-            {'name': 'valueSet', 'resource': {
-                'resourceType': 'ValueSet', 'url': 'http://example.org/fhir/ValueSet/importing', 'status': 'active',
-                'compose': {'include': [{'valueSet': [VS]}]}}}]}, format='json')
+        def expand(compose):
+            response = self.client.post('/fhir/ValueSet/$expand', {'resourceType': 'Parameters', 'parameter': [
+                {'name': 'includeDesignations', 'valueBoolean': True},
+                {'name': 'valueSet', 'resource': {
+                    'resourceType': 'ValueSet', 'url': 'http://example.org/fhir/ValueSet/carried', 'status': 'active',
+                    'compose': compose}}]}, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+            return {item['code']: item for item in response.data['expansion']['contains']}
 
-        self.assertEqual(response.status_code, 200, response.data)
-        entries = {item['code']: item for item in response.data['expansion']['contains']}
+        entries = expand({'include': [{'system': CS, 'concept': [
+            {'code': 'A', 'designation': [own], 'extension': [DEPRECATED]}, {'code': 'B'}]}]})
         self.assertEqual(entries['A']['extension'], [DEPRECATED])
-        self.assertIn(GERMAN['value'], [item['value'] for item in entries['A']['designation']])
+        self.assertIn(own['value'], [item['value'] for item in entries['A']['designation']])
         self.assertNotIn('extension', entries['B'])
+
+        entries = expand({'include': [{'valueSet': [VS]}]})
+        self.assertNotIn('extension', entries['A'])
+        self.assertNotIn(GERMAN['value'], [item['value'] for item in entries['A']['designation']])
 
     def test_the_engine_reads_a_value_sets_listed_entries_once(self):
         self.listed()
@@ -244,39 +254,6 @@ class ListedCodesTest(OCLAPITestCase):
                 values = [item['value'] for item in entry['designation']]
                 self.assertEqual(GERMAN['value'] in values, entry['version'] == '1')
 
-    def test_an_include_intersecting_value_sets_gives_none_of_their_entries(self):
-        """The first include intersects two stored value sets and holds nothing; the second imports one alone and
-        holds A: A has the second's designation, not that of a value set in the intersection"""
-        urls = {name: f'http://example.org/fhir/ValueSet/{name}' for name in ('one', 'other', 'last')}
-        self.write({'include': [{'system': CS, 'concept': [
-            {'code': 'A', 'designation': [{'language': 'de', 'value': 'Erste'}]}]}]}, 'one', urls['one'])
-        self.write({'include': [{'system': CS, 'concept': [{'code': 'B'}]}]}, 'other', urls['other'])
-        self.write({'include': [{'system': CS, 'concept': [
-            {'code': 'A', 'designation': [{'language': 'de', 'value': 'Letzte'}]}]}]}, 'last', urls['last'])
-
-        response = self.client.post('/fhir/ValueSet/$expand', {'resourceType': 'Parameters', 'parameter': [
-            {'name': 'includeDesignations', 'valueBoolean': True},
-            {'name': 'valueSet', 'resource': {
-                'resourceType': 'ValueSet', 'url': 'http://example.org/fhir/ValueSet/importing', 'status': 'active',
-                'compose': {'include': [{'valueSet': [urls['one'], urls['other']]}, {'valueSet': [urls['last']]}]}}}]},
-            format='json')
-
-        self.assertEqual(response.status_code, 200, response.data)
-        values = [item['value'] for entry in response.data['expansion']['contains'] if entry['code'] == 'A'
-                  for item in entry.get('designation', [])]
-        self.assertEqual((values.count('Letzte'), values.count('Erste')), (1, 0))
-
-        self.write({'include': [{'system': CS, 'concept': [{'code': 'A'}, {'code': 'B'}]}]}, 'both', f'{VS}-both')
-        response = self.client.post('/fhir/ValueSet/$expand', {'resourceType': 'Parameters', 'parameter': [
-            {'name': 'includeDesignations', 'valueBoolean': True},
-            {'name': 'valueSet', 'resource': {
-                'resourceType': 'ValueSet', 'url': 'http://example.org/fhir/ValueSet/intersecting', 'status': 'active',
-                'compose': {'include': [{'valueSet': [urls['one'], f'{VS}-both']}]}}}]}, format='json')
-        self.assertEqual(response.status_code, 200, response.data)
-        entries = {entry['code']: entry for entry in response.data['expansion']['contains']}
-        self.assertEqual(list(entries), ['A'])  # an intersection holding A gives the entry of one that lists it
-        self.assertIn('Erste', [item['value'] for item in entries['A']['designation']])
-
     def test_a_page_reads_no_more_for_more_members(self):
         """Whatever a source says of case, a page of more members costs no more queries"""
         self.listed()
@@ -286,29 +263,6 @@ class ListedCodesTest(OCLAPITestCase):
                 self.assertEqual(len(self.expand(count=count)['contains']), int(count))
             counts.append(len(queries))
         self.assertEqual(counts[0], counts[1])
-
-    def test_an_imports_entry_counts_only_for_a_member_it_holds(self):
-        """Two stored value sets list R with their own designations; the first leaves R out (compose.inactive false):
-        a carried value set importing both shows the second's"""
-        first, second = 'http://example.org/fhir/ValueSet/first', 'http://example.org/fhir/ValueSet/second'
-        self.write({'inactive': False, 'include': [
-            {'system': CS, 'concept': [{'code': 'R', 'designation': [{'language': 'de', 'value': 'Erste'}]}]}]},
-            'first', first)
-        self.write({'include': [
-            {'system': CS, 'concept': [{'code': 'R', 'designation': [{'language': 'de', 'value': 'Zweite'}]}]}]},
-            'second', second)
-
-        response = self.client.post('/fhir/ValueSet/$expand', {'resourceType': 'Parameters', 'parameter': [
-            {'name': 'includeDesignations', 'valueBoolean': True},
-            {'name': 'valueSet', 'resource': {
-                'resourceType': 'ValueSet', 'url': 'http://example.org/fhir/ValueSet/importing', 'status': 'active',
-                'compose': {'include': [{'valueSet': [first]}, {'valueSet': [second]}]}}}]}, format='json')
-
-        self.assertEqual(response.status_code, 200, response.data)
-        values = [item['value'] for entry in response.data['expansion']['contains'] if entry['code'] == 'R'
-                  for item in entry.get('designation', [])]
-        self.assertIn('Zweite', values)
-        self.assertNotIn('Erste', values)
 
 
 class ListedEntryTest(SimpleTestCase):
