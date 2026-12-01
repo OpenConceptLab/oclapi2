@@ -509,6 +509,8 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def is_supplement(self):
         return self.content_type == CONTENT_TYPE_SUPPLEMENT
 
+    supplements_base_expression = staticmethod(supplements_base)
+
     @property
     def declared_version_algorithm(self):
         head = self.head

@@ -60,6 +60,7 @@ from core.common.utils import drop_version, to_owner_uri, generate_temp_version,
     get_truthy_values, get_falsy_values, get_current_authorized_user, to_camel_case, to_parent_kwargs_from_uri, \
     is_versioned_uri, canonical_url_to_url_and_version, split_canonical, to_parent_uri
 from core.concepts.constants import LOCALES_FULLY_SPECIFIED
+from core.sources.constants import CONTENT_TYPE_SUPPLEMENT
 from core.concepts.models import Concept
 from core.mappings.models import Mapping
 from core.tasks.models import Task
@@ -3254,6 +3255,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             self.__dedupe_mappings()
         else:
             self.dedupe_resources()
+        self.record_supplements(build_evaluation)
         if kept.rebuild:
             # the rules changed for it: an add would keep what the other rules made. Rebuilt, with its version locks,
             # from the references it was given when they're all of them
@@ -3684,6 +3686,31 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 (expansion.id, index), queue=task.queue, task_id=task.id, persist_args=True)
 
         return expansion
+
+    def supplement_bases(self):
+        """The code system versions supplements may apply to in it: those it recorded using (explicit and evaluated),
+        and each that selected a member (ConceptMembership, which under FHIR's rules a value set it imports passes on),
+        but supplements, by id"""
+        from core.sources.models import Source
+        ids = {*self.explicit_source_versions.values_list('id', flat=True),
+               *self.evaluated_source_versions.values_list('id', flat=True),
+               *ConceptMembership.objects.filter(expansion_id=self.id).values_list('source_version_id', flat=True)}
+        return list(Source.objects.filter(id__in=ids).exclude(content_type=CONTENT_TYPE_SUPPLEMENT).order_by('id'))
+
+    def record_supplements(self, evaluation):
+        """
+        Under FHIR's rules, the supplements the evaluation applies to each code system version it used
+        (supplement_bases), in supplements_used (core.sources.supplements.SupplementUse.entry). One named or declared
+        that applies to none of them is left out; what answers a request asks ExpansionEvaluation.require_applied. When
+        no supplement may apply (ExpansionEvaluation.asks_supplements), or under OCL's own rules, it records none, and
+        only a record left by an earlier build is written over.
+        """
+        used = [use.entry(base) for base in self.supplement_bases()
+                for use in evaluation.supplements_for(base, self.collection_version)] if evaluation.asks_supplements(
+                    self.collection_version) and evaluation.fhir_rules else []
+        if used != (self.supplements_used or []):
+            self.supplements_used = used
+            self.save(update_fields=['supplements_used', 'updated_at'])
 
     @classmethod
     def build_at_request_time(cls, collection_version, evaluation, parameters=None, locks_of=None):
