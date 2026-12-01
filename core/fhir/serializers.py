@@ -76,16 +76,19 @@ class FhirRepositorySerializerMixin:
         Saves an update onto the HEAD of the repository whose version `instance` the URL resolved, and returns HEAD and
         the save's errors. HEAD is the stored HEAD with what the resource says: a field the resource leaves out keeps
         HEAD's value, not `instance`'s, so an edit made to HEAD since that version stays. That includes HEAD's access,
-        which a FHIR resource doesn't carry, and a private HEAD stays private whatever a concurrent write does
-        (persist_changes keep_private). The resource's id never renames HEAD.
+        which a FHIR resource doesn't carry: the save keeps the access the row has when it's locked for the save, so a
+        concurrent write that makes HEAD private, or publishes it, isn't undone (persist_changes keep_private and
+        keep_access). Its validation schema is HEAD's, as stored, as for an API edit that sends none. The resource's id
+        never renames HEAD.
         """
         head = instance.head
-        mnemonic = head.mnemonic
+        mnemonic, schema = head.mnemonic, head.custom_validation_schema
         repo = prepare_object(validated_data, head)
         repo.mnemonic = mnemonic
         repo.version = HEAD
         repo.released = False  # HEAD is never released
-        return repo, type(repo).persist_changes(repo, self.context['request'].user, None, keep_private=True)
+        return repo, type(repo).persist_changes(
+            repo, self.context['request'].user, schema, keep_private=True, keep_access=True)
 
     @staticmethod
     def as_new_version(head, instance, validated_data):

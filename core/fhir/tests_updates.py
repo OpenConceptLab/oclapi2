@@ -6,7 +6,7 @@ with what the resource says, whichever version the URL resolves, and the new ver
 from unittest.mock import Mock, patch
 
 from core.collections.tests.factories import OrganizationCollectionFactory
-from core.common.constants import HEAD
+from core.common.constants import HEAD, OPENMRS_VALIDATION_SCHEMA
 from core.common.tests import OCLAPITestCase
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.tests.factories import OrganizationSourceFactory
@@ -148,3 +148,27 @@ class FhirUpdateOntoHeadTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 200, response.content)
         concept = head.get_concepts_queryset().get(mnemonic='A00')
         self.assertEqual([(name.locale, name.name) for name in concept.names.all()], [('fr', 'Choléra')])
+
+    def test_head_s_validation_schema_is_kept_when_the_release_has_another(self):
+        """HEAD's schema, set since the release, with concepts: the update saves it as an API edit sending none does"""
+        update_validation_schema = Mock(__name__='update_validation_schema')
+        patcher = patch('core.common.models.update_validation_schema', update_validation_schema)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for resource_type, _, kind, extra in self.resource_types():
+            if kind != 'sources':
+                continue
+            with self.subTest(resource_type):
+                update_validation_schema.reset_mock()
+                head = self.released_then_edited(OrganizationSourceFactory, kind)
+                type(head).objects.filter(id=head.id).update(
+                    custom_validation_schema=OPENMRS_VALIDATION_SCHEMA, active_concepts=1)
+
+                response = self.fhir_update(head, resource_type, extra)
+
+                self.assertEqual(response.status_code, 200, response.content)
+                head.refresh_from_db()
+                self.assertEqual(head.custom_validation_schema, OPENMRS_VALIDATION_SCHEMA)
+                self.assertEqual(head.versions.get(version='2').custom_validation_schema, OPENMRS_VALIDATION_SCHEMA)
+                for call in update_validation_schema.apply_async.call_args_list:  # if queued, it's to HEAD's own
+                    self.assertEqual(call.args[0][1:], (head.id, OPENMRS_VALIDATION_SCHEMA))

@@ -309,6 +309,22 @@ class UpdateToPrivateTest(MakePrivateTestMixin, OCLAPITestCase):
                 self.assertEqual(repo.public_access, ACCESS_TYPE_NONE)
                 self.assertFalse(repo.versions.get(version=resource['version']).public_can_view)
 
+    def test_a_fhir_update_keeps_a_head_published_after_the_update_read_it(self):
+        """The update keeps the access HEAD has when it's saved, so a publish since it read HEAD isn't undone"""
+        for repo, factory, resource_type, extra in self.fhir_repositories():
+            model = type(repo)
+            model.objects.filter(id=repo.id).update(public_access=ACCESS_TYPE_NONE)
+            with self.subTest(resource_type=resource_type):
+                with patch.object(
+                        model, 'persist_changes', self.made_private_first(model, 'persist_changes', ACCESS_TYPE_VIEW)):
+                    response, resource = self.fhir_update(repo, factory, resource_type, ACCESS_TYPE_NONE, **extra)
+
+                self.assertEqual(response.status_code, 200, response.content)
+                self.assertNotIn(WRITE_ACTION_MAKE_PRIVATE, [call[2] for call in self.take_calls()])
+                repo.refresh_from_db()
+                self.assertEqual(repo.public_access, ACCESS_TYPE_VIEW)
+                self.assertTrue(repo.versions.get(version=resource['version']).public_can_view)
+
     def test_a_value_set_update_s_references_keep_a_head_made_private_after_head_was_saved(self):
         """Adding the resource's references saves HEAD again, after the lock: only who changed it, not its access."""
         source = OrganizationSourceFactory(organization=self.org, canonical_url='http://example.org/cs')
