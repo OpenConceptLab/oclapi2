@@ -6,6 +6,7 @@ an opaque id per released version at the global base, the mnemonic at an owner b
 the concept limit, else not-present. OpenConceptLab/ocl_online#451.
 """
 import time
+from types import SimpleNamespace
 from datetime import datetime, timezone as dt_timezone
 from urllib.parse import parse_qs, urlsplit
 
@@ -1326,24 +1327,25 @@ class SearchTimeoutTest(TransactionTestCase):
         self.assertIsNone(connection.evaluation_statement_timeout)  # it ended with the search
 
     def test_with_a_margin_the_timeout_is_set_again_once_it_s_crossed_and_after_a_savepoint_s_rollback(self):
-        margin = 0.05
+        margin, now = 0.05, [1000.0]  # the search's clock, moved by hand
 
         def crossing():
             first = live_timeout()
-            time.sleep(margin * 2)
+            now[0] += margin * 2
             second = live_timeout()  # the time left has dropped by more than the margin: set again
             with transaction.atomic():
-                time.sleep(margin * 2)
-                live_timeout()  # set again in the savepoint
+                now[0] += margin * 2
+                inside = live_timeout()  # set again in the savepoint
                 transaction.set_rollback(True)  # which undoes it
-            third = live_timeout()  # set again, not taken for the one the rollback undid
-            return first, second, third, round(connection.evaluation_statement_timeout * 1000)
+            third = live_timeout()  # no time has passed: set again only because the rollback undid it
+            return first, second, inside, third, round(connection.evaluation_statement_timeout * 1000)
 
-        with override_settings(FHIR_SEARCH_TIMEOUT_MS=30000):
-            first, second, third, recorded = fhir_search.within_search_timeout(crossing, margin=margin)
+        with override_settings(FHIR_SEARCH_TIMEOUT_MS=30000), \
+                patch.object(fhir_search, 'time', SimpleNamespace(monotonic=lambda: now[0])):
+            first, second, inside, third, recorded = fhir_search.within_search_timeout(crossing, margin=margin)
         self.assertLess(second, first)
-        self.assertLess(third, second)
-        self.assertEqual(third, recorded)  # the one in effect is the one it keeps
+        self.assertLess(inside, second)
+        self.assertEqual((third, recorded), (inside, inside))  # the one in effect is the one it keeps
     def test_an_evaluation_within_it_reads_the_timeout_it_sets(self):
         def evaluated(seconds):
             counted = Mock(wraps=ExpansionEvaluation.set_statement_timeout)
