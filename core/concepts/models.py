@@ -1503,9 +1503,9 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         from core.collections.models import Collection, Expansion
         same_ids = self.get_same_content_ids()
         held_ids = same_ids
-        if any_version:  # a deleted row isn't a version anyone can open
-            held_ids = list(Concept.objects.filter(
-                versioned_object_id=self.versioned_object_id, is_active=True).values_list('id', flat=True))
+        if any_version:  # this content's rows, and the other rows still active: a deleted version can't be opened
+            held_ids = list(same_ids | set(Concept.objects.filter(
+                versioned_object_id=self.versioned_object_id, is_active=True).values_list('id', flat=True)))
         held_rows = Expansion.concepts.through.objects.filter(concept_id__in=held_ids)
         # from the rows held to their expansions: a join on the expansion's version and uri together is misestimated
         default_expansion = Expansion.objects.filter(

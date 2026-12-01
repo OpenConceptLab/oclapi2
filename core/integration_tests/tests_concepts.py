@@ -4699,6 +4699,17 @@ class ConceptCollectionMembershipFiltersTest(OCLAPITestCase):
                 as zip_file, zip_file.open(zip_file.namelist()[0]) as csv_file:
             return list(csv.reader(io.TextIOWrapper(csv_file, 'utf-8-sig')))
 
+    def test_any_concept_version_keeps_what_this_version_lists(self):
+        """HEAD dropped by an import is inactive, but a collection version can still hold it."""
+        release = OrganizationSourceFactory(version='v1', mnemonic=self.source.mnemonic, organization=self.org)
+        release.seed_concepts(index=False)
+        live = self.make_version([self.concept], self.org, 'live')
+        Concept.objects.filter(id=self.concept.id).update(is_active=False)
+
+        url = f'{release.uri}concepts/{self.concept.mnemonic}/'
+        self.assertEqual(self.get(url), [(live.uri, self.concept.uri)])
+        self.assertEqual(self.get(url, anyConceptVersion='true'), [(live.uri, self.concept.uri)])
+
     def test_a_csv_export_lists_the_versions(self):
         self.make_version([self.concept], self.org, 'coll', version='v1')
         self.make_version([self.concept], self.other_org, 'coll', version='v1')
