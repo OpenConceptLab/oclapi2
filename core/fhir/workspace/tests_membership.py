@@ -744,6 +744,46 @@ class StoredImportWithinIncludeTest(StoredContentMixin, OCLTestCase):
                           for answer in answers][0], [(answer['result'], answer.get('x-caused-by-unknown-system'),
                                                        kinds(answer)) for answer in answers][1])
 
+    def test_a_filter_another_include_cant_apply_in_the_release_kept_is_no_open_answer(self):
+        """The carried one lists c1 in S|1 and filters S on a property only S|2 declares: c1 is a member in S|1"""
+        stored_releases(versions=('1',))
+        for label, prop in (('1', 'other'), ('2', 'flavour')):
+            Source.objects.filter(canonical_url=STORED, version=label).update(
+                properties=[{'code': prop, 'type': 'string'}])
+        both = value_set('listed-and-filtered', {'system': STORED, 'version': '1', 'concept': [{'code': 'c1'}]},
+                         {'system': STORED, 'filter': [{'property': 'flavour', 'op': '=', 'value': 'x'}]})
+        carried = value_set('stored-then-listed', {'valueSet': [STORED_VS, both['url']]})
+        held = self.agree(carried, ('system-version', f'{STORED}|2'), resources=[both])
+        self.assertTrue(held['c1'], held)
+
+    def test_an_unknown_version_a_later_one_names_counts_when_the_first_leaves_it_open(self):
+        stored_releases(newer=('c1',))
+        Source.objects.filter(canonical_url=STORED, version='2').update(content_type='fragment')
+        fragment = value_set('fragment-release', {'system': STORED, 'version': '2'})
+        missing = value_set('missing-release', {'system': STORED, 'version': '9'})
+        carried = value_set('fragment-missing-stored', {'valueSet': [fragment['url'], missing['url'], STORED_VS]})
+        answer = validate_with_stored([fragment, missing, carried], ('url', carried['url']),
+                                      ('coding', coding(STORED, 'c2')))
+        self.assertFalse(answer['result'], answer)
+        self.assertEqual(answer.get('x-caused-by-unknown-system'), f'{STORED}|9', answer)
+
+    def test_an_unknown_version_is_reported_only_for_a_code_the_failing_reference_could_select(self):
+        """A stored value set listing c1 only: c1 is open on the unknown version, c2 isn't in it, as for a carried
+        include listing c1"""
+        version = stored_releases(versions=())
+        first = Source.objects.get(canonical_url=STORED, version='1')
+        CollectionReference(collection=version, expression=f'{first.uri}concepts/c1/', system=STORED,
+                            code='c1').save()
+        importing = value_set('imports-listing', {'valueSet': [STORED_VS]})
+        including = value_set('includes-listing', {'system': STORED, 'concept': [{'code': 'c1'}]})
+        for code in ('c1', 'c2'):
+            with self.subTest(code):
+                said = [(answer['result'], answer.get('x-caused-by-unknown-system'), kinds(answer)) for answer in (
+                    validate_with_stored([carried], ('url', carried['url']), ('coding', coding(STORED, code)),
+                                         ('system-version', f'{STORED}|9')) for carried in (importing, including))]
+                self.assertEqual(said[0], said[1])
+                self.assertEqual(said[0][1], f'{STORED}|9' if code == 'c1' else None, said[0])
+
     def test_every_release_an_intersection_keeps_is_checked(self):
         stored_releases(versions=('1', None))
         listing = value_set('both-releases', {'system': STORED, 'version': '1', 'concept': [{'code': 'c1'}]},
