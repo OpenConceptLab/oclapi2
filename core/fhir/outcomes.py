@@ -3,8 +3,8 @@ OperationOutcome for the FHIR API: typed errors, and the exception handler that 
 raises with an OperationOutcome.
 
 Every issue carries a tx-issue-type coding, as the HL7 Terminology Ecosystem IG's test cases expect, so clients and
-the parity suite can compare errors by kind rather than by wording. No FHIR response is a 5xx: an error OCL can't attribute to the
-request is answered with a 422 and the issue code `exception`, logged at ERROR and sent to Errbit
+the parity suite can compare errors by kind rather than by wording. No FHIR response is a 5xx: an error OCL can't
+attribute to the request is answered with a 422 and the issue code `exception`, logged at ERROR and sent to Errbit
 (report_server_error), so monitoring still counts it.
 """
 import logging
