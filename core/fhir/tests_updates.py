@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 from core.collections.tests.factories import OrganizationCollectionFactory
 from core.common.constants import HEAD, OPENMRS_VALIDATION_SCHEMA
 from core.common.tests import OCLAPITestCase
+from core.fhir.serializers import FhirRepositorySerializerMixin
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.users.tests.factories import UserProfileFactory
@@ -118,13 +119,16 @@ class FhirUpdateOntoHeadTest(OCLAPITestCase):
     def test_the_new_version_is_the_latest_and_takes_none_of_head_s_tasks(self):
         """
         HEAD's row state isn't the version's: HEAD is never the latest version (each new version clears the flag on all
-        its siblings, HEAD included), and HEAD's tasks are its own.
+        its siblings, HEAD included), and HEAD's tasks and member counts are its own.
         """
         for resource_type, factory, kind, extra in self.resource_types():
             with self.subTest(resource_type):
                 head = self.released_then_edited(factory, kind)
                 type(head).objects.filter(id=head.id).update(
-                    is_latest_version=False, _background_process_ids=['a-task-on-head'])
+                    is_latest_version=False, _background_process_ids=['a-task-on-head'], active_concepts=20,
+                    active_mappings=7)
+                if kind == 'collections':  # a version that isn't expanded isn't counted when it's made
+                    type(head).objects.filter(id=head.id).update(autoexpand=False)
 
                 response = self.fhir_update(head, resource_type, extra)
 
@@ -133,6 +137,8 @@ class FhirUpdateOntoHeadTest(OCLAPITestCase):
                 self.assertTrue(version.is_latest_version)
                 self.assertNotIn('a-task-on-head', version._background_process_ids or [])  # pylint: disable=protected-access
                 self.assertFalse(head.versions.get(version='1').is_latest_version)
+                self.assertNotEqual(version.active_concepts, 20)
+                self.assertNotEqual(version.active_mappings, 7)
 
     def test_a_supplement_s_concepts_are_written_in_head_s_language_when_it_says_none(self):
         """A supplement's display is its name in the code system's language (CodeSystemSupplementConceptSerializer)"""
@@ -170,5 +176,29 @@ class FhirUpdateOntoHeadTest(OCLAPITestCase):
                 head.refresh_from_db()
                 self.assertEqual(head.custom_validation_schema, OPENMRS_VALIDATION_SCHEMA)
                 self.assertEqual(head.versions.get(version='2').custom_validation_schema, OPENMRS_VALIDATION_SCHEMA)
-                for call in update_validation_schema.apply_async.call_args_list:  # if queued, it's to HEAD's own
-                    self.assertEqual(call.args[0][1:], (head.id, OPENMRS_VALIDATION_SCHEMA))
+                update_validation_schema.apply_async.assert_not_called()  # a FHIR update can't change the schema
+
+    @staticmethod
+    def edited_first(model):
+        """as_new_version, run after an edit to HEAD commits"""
+        as_new_version = FhirRepositorySerializerMixin.as_new_version
+
+        def edited(head, instance, validated_data):
+            model.objects.filter(id=head.id).update(description='Edited meanwhile', purpose='Meanwhile', retired=True)
+            return as_new_version(head, instance, validated_data)
+        return edited
+
+    def test_the_new_version_is_made_from_head_as_stored_once_the_update_wrote_it(self):
+        """An edit to HEAD after the update saved it and before the version is made: the version is HEAD as it is then,
+        not a mix of the update's values and HEAD's"""
+        for resource_type, factory, kind, extra in self.resource_types():
+            with self.subTest(resource_type):
+                head = self.released_then_edited(factory, kind)
+                with patch.object(
+                        FhirRepositorySerializerMixin, 'as_new_version', staticmethod(self.edited_first(type(head)))):
+                    response = self.fhir_update(head, resource_type, extra, description='Described through FHIR')
+
+                self.assertEqual(response.status_code, 200, response.content)
+                version = head.versions.get(version='2')
+                self.assertEqual([version.description, version.purpose], ['Edited meanwhile', 'Meanwhile'])
+                self.assertEqual([version.released, version.retired], [True, False])  # the update's status, active

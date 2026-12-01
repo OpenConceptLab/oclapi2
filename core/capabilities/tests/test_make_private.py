@@ -11,6 +11,7 @@ from core.capabilities.policy import GroupLimitPolicy
 from core.capabilities.writes import makes_private
 from core.code_systems.serializers import CodeSystemDetailSerializer
 from core.collections.models import Collection
+from core.collections.serializers import CollectionCreateOrUpdateSerializer
 from core.collections.tests.factories import OrganizationCollectionFactory
 from core.common.models import CelerySignalProcessor
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, ROLE_ADMIN_ID
@@ -22,6 +23,7 @@ from core.mappings.tests.factories import MappingFactory
 from core.orgs.models import Organization
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.models import Source
+from core.sources.serializers import SourceCreateOrUpdateSerializer
 from core.sources.tests.factories import OrganizationSourceFactory, UserSourceFactory
 from core.users.tests.factories import UserProfileFactory
 
@@ -363,6 +365,33 @@ class UpdateToPrivateTest(MakePrivateTestMixin, OCLAPITestCase):
                 savepoint = sqls[lock - 1]
                 self.assertTrue(savepoint.startswith('SAVEPOINT '), savepoint)
                 self.assertGreater(sqls.index(f'RELEASE {savepoint}'), save)
+
+    @staticmethod
+    def counted(prepare_object, queries, calls):
+        """`prepare_object`, recording in `calls` how many queries `queries` had captured at each call"""
+        def prepare(serializer, data, instance=None):
+            calls.append(len(queries.captured_queries))
+            return prepare_object(serializer, data, instance)
+        return prepare
+
+    def test_a_fhir_update_applies_the_resource_to_head_as_read_for_update(self):
+        """So what it keeps of HEAD is HEAD as it is once locked, an edit committed before that included"""
+        for repo, factory, resource_type, extra in self.fhir_repositories():
+            row = f'"{type(repo)._meta.db_table}"."id" = {repo.id}'  # pylint: disable=protected-access
+            klass = SourceCreateOrUpdateSerializer
+            if isinstance(repo, Collection):
+                klass = CollectionCreateOrUpdateSerializer
+            prepared_at = []
+            with self.subTest(resource_type=resource_type):
+                with CaptureQueriesContext(connection) as queries, patch.object(
+                        klass, 'prepare_object', self.counted(klass.prepare_object, queries, prepared_at)):
+                    response, _ = self.fhir_update(repo, factory, resource_type, ACCESS_TYPE_VIEW, **extra)
+
+                self.assertEqual(response.status_code, 200, response.content)
+                locks = [index for index, query in enumerate(queries.captured_queries) if
+                         query['sql'].startswith('SELECT') and f'WHERE {row}' in query['sql'] and
+                         query['sql'].endswith('FOR NO KEY UPDATE')]
+                self.assertTrue(locks and prepared_at and locks[0] < prepared_at[-1], (locks, prepared_at))
 
     def test_a_rest_edit_that_sends_no_access_keeps_the_access_a_concurrent_write_gave_the_row(self):
         """
