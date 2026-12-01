@@ -223,44 +223,57 @@ class Include:  # pylint: disable=too-many-instance-attributes
         return [self.member(source, row)], [], False, False
 
     def imports_say(self, system, code, version):
-        """
-        (False when an import doesn't hold the code, else the first import's members when all hold it; whether one
+        """(False when an import doesn't hold the code, else the first import's members when all hold it; whether one
         leaves it open; the resolutions that do). A value set OCL stores imported beside a code system is asked within
-        that code system part (held_within). Of value sets alone, more than one and one of them stored, OCL's
-        evaluation of the include answers (held_together): a carried one is asked only whether it leaves the answer
-        open, and the first one for its own entry for the code.
-        """
-        together = not self.system and len(self.imports) > 1 and any(is_stored(item) for item in self.imports)
-        still_open, unknown, members, first = False, {}, None, []
-        for index, (imported, reference) in enumerate(zip(self.imports, self.part.data.get('valueSet') or [])):
+        that code system part (held_within); of value sets alone, more than one and one of them stored, OCL's evaluation
+        of the include answers (together_say)."""
+        if not self.system and len(self.imports) > 1 and any(is_stored(item) for item in self.imports):
+            return self.together_say(system, code, version)
+        still_open, unknown, members = False, {}, None
+        for imported, reference in zip(self.imports, self.part.data.get('valueSet') or []):
             self.context.check_time()
-            if together and index and is_stored(imported):
-                continue
             found = self.asked(imported, reference, system, code, version)
             if found is not None and found.result is False:
-                if together and index:  # it may hold it in the first one's release: OCL's evaluation says
-                    continue
                 return False, False, []
             if found is None or found.result is None:
                 still_open = True
                 unknown.update((id(item), item) for item in (found.unknown if found else []))
             elif members is None:
                 members = found.members
-            if together and index == 0 and found is not None:
-                first = found.members
-        if together and not still_open:
-            members = self.held_together(system, code, version, first)
-            if not members:
-                return False, False, []
         return (members if not still_open else None), still_open, list(unknown.values())
+
+    def together_say(self, system, code, version):
+        """
+        imports_say() for value sets alone, more than one and one of them stored: OCL's evaluation of the include gives
+        the members (held_together), as OCL intersects them (the first one's members, each in its version, that the
+        others hold there). The others, but a stored one after the first, are asked whether they leave the answer open,
+        and the first one for its own entries for the code. When OCL's evaluation holds none, the answer is open only
+        when one leaves it open and the first one may hold the code.
+        """
+        still_open, unknown, first, first_holds = False, {}, [], True
+        for index, (imported, reference) in enumerate(zip(self.imports, self.part.data.get('valueSet') or [])):
+            self.context.check_time()
+            if index and is_stored(imported):
+                continue
+            found = self.asked(imported, reference, system, code, version)
+            if found is None or found.result is None:
+                still_open = True
+                unknown.update((id(item), item) for item in (found.unknown if found else []))
+            elif index == 0:
+                first, first_holds = found.members, found.result
+        members = self.held_together(system, code, version, first)
+        if members:
+            return members, False, []
+        if not still_open or not first_holds:
+            return False, False, []
+        return None, True, list(unknown.values())
 
     def held_together(self, system, code, version, first):
         """
         The members of the code in OCL's evaluation of an include of value sets alone, narrowed to the code, as $expand
-        evaluates it (the first one's members, each in its version, that the others hold there): in each release it
-        holds the code in (with a coding's own version, only those it names): the first one's own members in that
-        release (`first`), each with its own entry for the code; else one read from OCL's row, with the first one's
-        entry.
+        evaluates it: one read from each of its rows (with a coding's own version, only those it names), with each
+        entry the first one has for the code in that release (`first`: its members, each kept apart by the include it
+        came from), else its first entry. Each is checked as a stored import's member is, in every release it's in.
         """
         expansion = self.evaluated(('together', code), self.part.data, None, set(stored_forms(code)), False,
                                    imports=True)
@@ -268,7 +281,10 @@ class Include:  # pylint: disable=too-many-instance-attributes
         entry = next((member.vs_concept for member in first if member.vs_concept), None)
         found = []
         for member in read_members(self.workspace, self.context.deadline, system, rows):
-            found += [item for item in first if item.version == member.version] or [member._replace(vs_concept=entry)]
+            own = [item for item in first if item.version == member.version]
+            found += [member._replace(vs_concept=item.vs_concept, source=At(
+                None, None, item.source.include if item.source is not None else self)) for item in own] or [
+                    member._replace(vs_concept=entry)]
         return found
 
     def asked(self, imported, reference, system, code, version):  # pylint: disable=too-many-arguments
@@ -576,7 +592,7 @@ def held_in(workspace, expansion, system, code, version):
     """An evaluation's rows of the code (Workspace.held_entries); with a coding's own version, only those in it (or,
     a wildcard, in a version it matches)"""
     return [row for row in workspace.held_entries(expansion, system, code, version) if not version or (
-        row.version == version or (is_wildcard(version) and version_matches(version, row.version or '')))]
+        row.version == version or (is_wildcard(version) and version_matches(version, row.version)))]
 
 
 def read_members(workspace, deadline, system, rows):
