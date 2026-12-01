@@ -14,6 +14,7 @@ BEFORE = [('sources', '0052_source_version_algorithm'), ('collections', '0078_co
 COLUMNS = {('sources', 'reserved_code_spaces'), ('collections', 'declared_supplements'),
            ('collection_expansions', 'supplements_used'), ('collection_expansions', 'reserved_codes')}
 INDEX = 'source_supplements_base'
+LOCK = "SET LOCAL lock_timeout = '5s'"
 MIGRATIONS = ('core.sources.migrations.0053_source_supplements_base',
               'core.sources.migrations.0054_source_reserved_code_spaces',
               'core.collections.migrations.0079_supplements',
@@ -70,8 +71,11 @@ class SupplementStorageMigrationsTest(OCLTestCase):
         self.assertIn(INDEX, plan)
 
     def test_each_migration_bounds_its_lock_waits_first_both_ways(self):
+        """Reversed, a migration's operations run last first: the reverse's own timeout is its last operation"""
         for module in MIGRATIONS:
             with self.subTest(module=module):
-                first = importlib.import_module(module).Migration.operations[0]
-                self.assertIsInstance(first, RunSQL)
-                self.assertEqual((first.sql, first.reverse_sql), ("SET LOCAL lock_timeout = '5s'",) * 2)
+                operations = importlib.import_module(module).Migration.operations
+                first, last = operations[0], operations[-1]
+                self.assertEqual((first.sql, first.reverse_sql), (LOCK, RunSQL.noop))
+                self.assertEqual((last.sql, last.reverse_sql), (RunSQL.noop, LOCK))
+                self.assertFalse([op for op in operations[1:-1] if isinstance(op, RunSQL)])
