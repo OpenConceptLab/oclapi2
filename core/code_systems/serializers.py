@@ -387,15 +387,17 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         """
         Its concepts are written as the code system says (CodeSystemConceptField): whether it's a supplement, its
         language, and the codes it declares the standard inactive property under. An update that doesn't say keeps
-        HEAD's, which it saves onto (update_head).
+        HEAD's, which it saves onto (update_head): its property declarations included, so a concept's value under an
+        inactive code HEAD declares is read as inactive.
         """
         head = get(self.instance, 'head')
         supplement = get(data, 'content', get(head, 'content_type')) == CONTENT_TYPE_SUPPLEMENT
         # a supplement that says no language has none (ANY_LANGUAGE), and its names with no language neither
         unsaid = ANY_LANGUAGE if supplement else settings.DEFAULT_LOCALE
+        declared = get(data, 'property') if isinstance(get(data, 'property'), list) else get(head, 'properties')
         self.context.update(
             supplement=supplement, language=get(data, 'language') or get(head, 'default_locale') or unsaid,
-            inactive_codes=inactive_codes(get(data, 'property')), **{ALLOWS_ANY_LANGUAGE: supplement})
+            inactive_codes=inactive_codes(declared), **{ALLOWS_ANY_LANGUAGE: supplement})
         ret = super().to_internal_value(data)
         if supplement and isinstance(get(data, 'property'), list):
             # a FHIR write keeps a supplement's declarations, and their values on its concepts; one that says nothing
@@ -520,9 +522,7 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         if self.refuses_another_id(instance, validated_data):
             return instance
         concepts = validated_data.pop('concepts', [])
-        # the properties a supplement declared before this update, whose values on its concepts it writes too
-        declared_before = {item.get('code') for version in (instance, instance.head) if version is not None
-                           for item in version.properties or []} if instance.is_supplement else set()
+        declared_before = set()  # the properties a supplement's HEAD declared before this update (prepare)
         new_version = validated_data.get('version')
 
         if instance.active_versions.filter(version=new_version):
@@ -530,9 +530,15 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
                                             f' {instance.mnemonic}.'})
             return instance
 
-        source, errors = self.update_head(
-            instance, validated_data,
-            lambda data, head: self.keep_no_language(SourceCreateOrUpdateSerializer().prepare_object(data, head)))
+        def prepare(data, head):
+            """HEAD, read for update, with what the resource says. A supplement's values of the properties HEAD
+            declared before (declared_before) are written whole too: those of HEAD, onto which the update saves, not
+            those of the release the URL resolved, which may since have been dropped and the name used for an extra"""
+            if head.is_supplement:
+                declared_before.update(item.get('code') for item in head.properties or [])
+            return self.keep_no_language(SourceCreateOrUpdateSerializer().prepare_object(data, head))
+
+        source, errors = self.update_head(instance, validated_data, prepare)
         if errors:
             self._errors.update(errors)
             return source

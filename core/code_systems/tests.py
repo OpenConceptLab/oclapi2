@@ -972,6 +972,30 @@ class CodeSystemSupplementTest(OCLTestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(self.extras('HEAD'), {'ui': {'color': 'blue'}})
 
+    def test_an_update_keeps_an_extra_named_as_a_property_only_the_release_declared(self):
+        """HEAD, onto which an update saves, dropped the declaration the release has, and an OCL edit used the name for
+        an extra of its own: the update doesn't write it as a property's value"""
+        declared = [{'code': 'weight', 'type': 'decimal'}]
+        response = self.write(property=declared, concept=[
+            {'code': 'A01', 'display': 'Choléra', 'property': [{'code': 'weight', 'valueDecimal': 1.2}]}])
+        self.assertEqual(response.status_code, 201, response.data)
+        Source.objects.filter(mnemonic='icd10-fr', version='HEAD', user=self.user).update(properties=[])
+        Concept.objects.filter(parent__mnemonic='icd10-fr', parent__version='HEAD', mnemonic='A01').update(
+            extras={'weight': 'heavy'})
+        response = self.write('put', version='2', concept=[{'code': 'A01', 'display': 'Kolera'}])
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.extras('HEAD'), {'weight': 'heavy'})
+
+    def test_an_update_reads_a_concepts_inactive_value_under_the_code_head_declares_for_it(self):
+        """A PUT that says nothing of the declarations keeps HEAD's, so it reads a value under its inactive code"""
+        declared = [{'code': 'obsolete', 'uri': 'http://hl7.org/fhir/concept-properties#inactive', 'type': 'boolean'}]
+        response = self.write(property=declared, concept=[{'code': 'A01', 'display': 'Choléra'}])
+        self.assertEqual(response.status_code, 201, response.data)
+        response = self.write('put', version='2', concept=[
+            {'code': 'A01', 'display': 'Choléra', 'property': [{'code': 'obsolete', 'valueBoolean': True}]}])
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(self.head().get_concepts_queryset().get(mnemonic='A01').retired)
+
     def test_an_update_that_says_nothing_of_properties_keeps_the_supplements_declarations(self):
         declared = [{'code': 'weight', 'type': 'decimal'}]
         weight = [{'code': 'weight', 'valueDecimal': 1.2}]
