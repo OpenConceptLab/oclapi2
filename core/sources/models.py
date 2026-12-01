@@ -8,7 +8,7 @@ from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
-from django.db.models import UniqueConstraint, F, Max, Count, Q, OuterRef, Subquery, Exists, Case, When
+from django.db.models import UniqueConstraint, F, Max, Count, Q, OuterRef, Subquery, Exists, Case, When, Func, Value
 from django.db.models.functions import Cast
 from django.utils import timezone
 from pydash import get, compact
@@ -45,6 +45,12 @@ class CloneError(Exception):
     def __init__(self, errors):
         super().__init__('Clone failed.')
         self.errors = errors
+
+
+def supplements_base():
+    """The canonical URL of the code system a source's `supplements` names, without its |version: what a base's
+    supplements are found by (core.sources.supplements), as the source_supplements_base index holds it"""
+    return Func(F('supplements'), Value('|'), Value(1), function='split_part', output_field=models.TextField())
 
 
 class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
@@ -101,6 +107,11 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                           fields=['mnemonic', 'user', '-created_at'],
                           condition=(models.Q(organization__isnull=True, is_active=True, released=True))
                       ),
+                      # a supplement found by the code system it supplements (supplements_base)
+                      models.Index(
+                          supplements_base(), name='source_supplements_base',
+                          condition=Q(content_type=CONTENT_TYPE_SUPPLEMENT)
+                      ),
                   ] + ConceptContainerModel.Meta.indexes
         # + index on UPPER(mnemonic) in custom migration 0022
 
@@ -114,6 +125,10 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     supplements = URIField(null=True, blank=True, max_length=300)
     supplement_type = models.CharField(null=True, blank=True, max_length=50)
     supplement_global = models.BooleanField(null=True, blank=True, default=None)
+    # the code spaces it reserves for its users to define codes in, as [{pattern, display}]: FHIR's
+    # codesystem-reservedCodeSpace extension (core.sources.reserved_codes). Read only under FHIR's rules. Nothing but
+    # the FHIR workspace's loader writes it yet; not in the API's serializers
+    reserved_code_spaces = ArrayField(models.JSONField(), default=list, null=True, blank=True)
     collection_reference = models.CharField(null=True, blank=True, max_length=100)
     hierarchy_meaning = models.CharField(null=True, blank=True, max_length=50, choices=HIERARCHY_MEANINGS)
     case_sensitive = models.BooleanField(null=True, blank=True, default=None)
@@ -299,6 +314,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         self.supplements = head.supplements
         self.supplement_type = head.supplement_type
         self.supplement_global = head.supplement_global
+        self.reserved_code_spaces = list(head.reserved_code_spaces or [])
         self.collection_reference = head.collection_reference
         self.hierarchy_meaning = head.hierarchy_meaning
         self.hierarchy_root_id = head.hierarchy_root_id
@@ -493,6 +509,8 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def is_supplement(self):
         return self.content_type == CONTENT_TYPE_SUPPLEMENT
 
+    supplements_base_expression = staticmethod(supplements_base)
+
     @property
     def declared_version_algorithm(self):
         head = self.head
@@ -527,8 +545,8 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
 
     def is_stored_supplement_without_supplements(self):
         """
-        Whether the stored row with this id is a supplement without supplements. That's the row itself, not where this
-        object was loaded from: a FHIR CodeSystem PUT loads the latest release and saves it over HEAD.
+        Whether the stored row with this id is a supplement without supplements: the row itself, whatever row this
+        object was loaded from.
         """
         return bool(self.id) and Source.objects.filter(
             id=self.id, content_type=CONTENT_TYPE_SUPPLEMENT, supplements__isnull=True).exists()
