@@ -2,7 +2,10 @@
 Where OCL stores code system supplements and reserved code spaces (OpenConceptLab/ocl_issues#3092, #3093): the four
 migrations reverse and apply again, and the index finds a supplement by the code system it names.
 """
+import importlib
+
 from django.db import connection
+from django.db.migrations import RunSQL
 from django.db.migrations.executor import MigrationExecutor
 
 from core.common.tests import OCLTestCase
@@ -11,6 +14,10 @@ BEFORE = [('sources', '0052_source_version_algorithm'), ('collections', '0078_co
 COLUMNS = {('sources', 'reserved_code_spaces'), ('collections', 'declared_supplements'),
            ('collection_expansions', 'supplements_used'), ('collection_expansions', 'reserved_codes')}
 INDEX = 'source_supplements_base'
+MIGRATIONS = ('core.sources.migrations.0053_source_supplements_base',
+              'core.sources.migrations.0054_source_reserved_code_spaces',
+              'core.collections.migrations.0079_supplements',
+              'core.collections.migrations.0080_expansion_reserved_codes')
 
 
 class SupplementStorageMigrationsTest(OCLTestCase):
@@ -61,3 +68,10 @@ class SupplementStorageMigrationsTest(OCLTestCase):
                 "content_type = 'supplement'", ['http://example.org/cs/base'])
             plan = '\n'.join(row[0] for row in cursor.fetchall())
         self.assertIn(INDEX, plan)
+
+    def test_each_migration_bounds_its_lock_waits_first_both_ways(self):
+        for module in MIGRATIONS:
+            with self.subTest(module=module):
+                first = importlib.import_module(module).Migration.operations[0]
+                self.assertIsInstance(first, RunSQL)
+                self.assertEqual((first.sql, first.reverse_sql), ("SET LOCAL lock_timeout = '5s'",) * 2)
