@@ -10,7 +10,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('collections', '0078_concept_memberships'),
+        ('collections', '0080_expansion_reserved_codes'),
     ]
 
     operations = [
