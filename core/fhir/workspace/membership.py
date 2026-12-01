@@ -260,8 +260,7 @@ class Include:  # pylint: disable=too-many-instance-attributes
         """
         expansion = self.evaluated(('together', code), self.part.data, None, set(stored_forms(code)), False,
                                    imports=True)
-        rows = [row for row in self.workspace.held_entries(expansion, system, code, version)
-                if not version or row.version == version]
+        rows = held_in(self.workspace, expansion, system, code, version)
         entries = {member.version: member.vs_concept for member in first}
         entry = next((member.vs_concept for member in first if member.vs_concept), None)
         return [member._replace(vs_concept=entries.get(member.version) or entry)
@@ -540,9 +539,8 @@ class StoredMembership:
         """Membership of the code in the import's evaluation: a member in each release OCL's evaluation selected it in
         (with a coding's own version, only in that one, as the stored expansion is read), read as $expand reads its
         members (core.fhir.workspace.readers: a row without a concept there, such as a reserved code's, is none)"""
-        rows = [row for row in self.workspace.held_entries(expansion, system, code, version)
-                if not version or row.version == version]
-        members = read_members(self.workspace, self.context.deadline, system, rows)
+        members = read_members(self.workspace, self.context.deadline, system,
+                               held_in(self.workspace, expansion, system, code, version))
         return Membership(bool(members), members, [])
 
     def systems_for_code(self, code):
@@ -554,6 +552,12 @@ class StoredMembership:
     @staticmethod
     def reachable():
         return iter(())
+
+
+def held_in(workspace, expansion, system, code, version):
+    """An evaluation's rows of the code (Workspace.held_entries); with a coding's own version, only those in it"""
+    return [row for row in workspace.held_entries(expansion, system, code, version)
+            if not version or row.version == version]
 
 
 def read_members(workspace, deadline, system, rows):

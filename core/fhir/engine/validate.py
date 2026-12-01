@@ -443,7 +443,7 @@ class Validation:
             return next((member for member in members if member.version == latest), members[0])
         return members[0]
 
-    def member(self, check, member, members=()):
+    def member(self, check, member, members):
         """A coding the value set has (member: core.fhir.workspace.membership.Member, picked of `members`)."""
         check.member = True
         self.concept(check, member.provider, member.concept, member.vs_concept)
