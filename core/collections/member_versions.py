@@ -121,6 +121,14 @@ def repository_q(version, prefix=''):
         f'{prefix}mnemonic': version.mnemonic})
 
 
+def ids_in(*querysets):
+    """The concepts whose id one of these querysets gives (each one column of ids): one IN over their UNION ALL, which
+    PostgreSQL answers by the primary key. An OR of IN subqueries it can only answer by reading every concept."""
+    from core.concepts.models import Concept
+    first, *rest = [queryset.order_by() for queryset in querysets]
+    return Concept.objects.filter(id__in=first.union(*rest, all=True) if rest else first)
+
+
 def concepts_q(querysets, field='versioned_object_id'):
     """Whether a concept is one of those the querysets select, by concept (its versioned object)"""
     return reduce(or_, (Q(**{f'{field}__in': queryset.values('versioned_object_id')}) for queryset in querysets),
@@ -549,14 +557,13 @@ class ImportedValueSet:
         if self.keeps_versions_apart:
             return Concept.objects.filter(id__in=self.membership_ids('concept_id', source_version_id=version.id))
         members = self.expansion.concepts
-        found = Q(id__in=members.filter(sources__id=version.id).values('id')) if version.id in self.recorded_ids \
-            else Q(pk__in=[])
+        found = [members.filter(sources__id=version.id).values('id')] if version.id in self.recorded_ids else []
         at_head, elsewhere = unrecorded_placements(members, self.recorded_ids)
         if version.version == HEAD:
-            found |= Q(id__in=at_head.filter(parent_id=version.id).values('id'))
+            found.append(at_head.filter(parent_id=version.id).values('id'))
         else:
-            found |= Q(id__in=elsewhere.filter(source_id=version.id).values('concept_id'))
-        return Concept.objects.filter(found)
+            found.append(elsewhere.filter(source_id=version.id).values('concept_id'))
+        return ids_in(*found)  # (recorded there, or placed there unrecorded: never an OR of the two)
 
     @cached_property
     def references(self):
@@ -653,7 +660,6 @@ class ImportedValueSet:
         return self.by_code[version.id]
 
     def code_matches(self, version):
-        from core.concepts.models import Concept
         from core.sources.models import Source
         canonical_url = self.member_versions.canonical_url
         if version.version == HEAD or not canonical_url(version):
@@ -667,8 +673,7 @@ class ImportedValueSet:
             canonical_url(other) == canonical_url(version)])
         if not copies:
             return Q(pk__in=[])
-        members = Concept.objects.filter(
-            reduce(or_, (Q(id__in=self.members_at(copy).values('id')) for copy in copies)), is_active=True)
+        members = ids_in(*(self.members_at(copy).values('id') for copy in copies)).filter(is_active=True)
         as_written = members.exclude(mnemonic__contains='%')  # spelled as FHIR spells them
         spelled = {fhir_spelling(code) for code in members.filter(mnemonic__contains='%').values_list(
             'mnemonic', flat=True)}
