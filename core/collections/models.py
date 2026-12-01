@@ -36,7 +36,9 @@ from core.collections.imports import ValueSetImports, version_parameters, PROPAG
 from core.collections.version_rules import DEFAULT_VALUESET_VERSION, FORCE_SYSTEM_VERSION, VersionRules, \
     canonical_key, entries_of, held_apart, repository_key, repository_of
 from core.collections import filters as database_filters
-from core.collections.member_versions import MemberVersions, VERSIONS_MATCH
+from core.collections.member_versions import MemberVersions, VERSIONS_MATCH, holdable
+from core.collections.reserved_members import ReservedMembers
+from core.sources.supplements import concepts_of as supplement_concepts_of, spellings
 from core.common.versions import is_wildcard, matches, newest
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
 from core.collections.parsers import CollectionReferenceParser
@@ -60,6 +62,7 @@ from core.common.utils import drop_version, to_owner_uri, generate_temp_version,
     get_truthy_values, get_falsy_values, get_current_authorized_user, to_camel_case, to_parent_kwargs_from_uri, \
     is_versioned_uri, canonical_url_to_url_and_version, split_canonical, to_parent_uri
 from core.concepts.constants import LOCALES_FULLY_SPECIFIED
+from core.sources.constants import CONTENT_TYPE_SUPPLEMENT
 from core.concepts.models import Concept
 from core.mappings.models import Mapping
 from core.tasks.models import Task
@@ -131,6 +134,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     # whether its members include retired concepts (FHIR's compose.inactive): False leaves them out wherever it's
     # evaluated, whatever an expansion's activeOnly says (ExpansionParameters); None or True keeps OCL's default
     include_retired = models.BooleanField(null=True, blank=True, default=None)
+    # the code system supplements it declares (url or url|version), applied wherever it's evaluated under FHIR's rules
+    # (ExpansionEvaluation.supplements_for): FHIR's valueset-supplement extension. Not in the API's serializers yet
+    declared_supplements = ArrayField(models.TextField(), default=list, null=True, blank=True)
     autoexpand_head = models.BooleanField(default=True, null=True)
     autoexpand = models.BooleanField(default=True, null=True)
     expansion_uri = models.TextField(null=True, blank=True)
@@ -182,6 +188,7 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         self.immutable = head.immutable
         self.locked_date = head.locked_date
         self.include_retired = head.include_retired
+        self.declared_supplements = list(head.declared_supplements or [])
 
     @property
     def should_auto_expand(self):
@@ -1451,8 +1458,9 @@ class CollectionReference(models.Model):
     filter_versions = ()
 
     def get_declared_filter_properties(self, versions=None):
-        """The codes of the properties the sources of `versions` declare, those its viewer can view; by default, of
-        its own version and the versions it's evaluated in (filter_versions), as reported"""
+        """The codes of the properties the sources of `versions` declare, those its viewer can view, and those the
+        supplements in use there declare (get_filter_supplements); by default, of its own version and the versions it's
+        evaluated in (filter_versions), as reported"""
         if versions is None:
             versions = [self.resolve_system_version, *self.filter_versions]
         cache = self.__dict__.setdefault('_declared_filter_properties', {})
@@ -1463,8 +1471,28 @@ class CollectionReference(models.Model):
                 if key not in cache:
                     cache[key] = database_filters.declared_properties(
                         version) if self.evaluation.can_view(version, self) else set()
-                declared |= cache[key]
+                declared |= cache[key] | set(self.get_filter_supplements(version))
         return declared
+
+    def get_filter_supplements(self, version):
+        """
+        Under FHIR's rules, the supplements in use where it's evaluated in a code system version
+        (ExpansionEvaluation.supplements_for, for its collection version), by each property they declare: {property:
+        [SupplementUse]}, those the version's viewer can view. A filter on one reads their values too
+        (apply_database_filter). Nothing under OCL's own rules, for a mapping reference, or with no supplement in use.
+        """
+        if version is None or self.is_mapping or not self.evaluation.fhir_rules or \
+                not self.evaluation.can_view(version, self):
+            return {}
+        cache = self.__dict__.setdefault('_filter_supplements', {})  # by evaluation too: each names its own
+        key = (self.evaluation, version.id, self.evaluation.viewer_id(self))
+        if key not in cache:
+            found = {}
+            for use in self.evaluation.supplements_for(version, self.collection if self.collection_id else None):
+                for prop in database_filters.declared_properties(use.version):
+                    found.setdefault(prop, []).append(use)
+            cache[key] = found
+        return cache[key]
 
     @staticmethod
     def is_declared_filter_property(prop, declared):
@@ -1659,13 +1687,57 @@ class CollectionReference(models.Model):
             elif filter_def['op'] in database_filters.HIERARCHY_OPS and not walk_version:
                 return Concept.objects.none()
             else:
-                queryset = database_filters.DatabaseFilter(
-                    prop, filter_def['op'], filter_def['value'], self, walk_version,
-                    declared=is_declared).apply(queryset)
+                queryset = self.apply_database_filter(
+                    queryset, prop, filter_def, walk_version, is_declared,
+                    self.get_filter_supplements(versions[0]).get(prop) if is_declared else None)
         ids = self._search_ids(queryset, search_entries) if search_entries else queryset.values('id')
         if self.version or self.valueset or self.is_static_transform or self.is_intensional_resource_versions_on():
             return Concept.objects.filter(id__in=ids)
         return Concept.objects.filter(id__in=Concept.objects.filter(id__in=ids).values('versioned_object_id'))
+
+    def apply_database_filter(  # pylint: disable=too-many-arguments
+            self, queryset, prop, filter_def, version, declared, uses=None):
+        """
+        One filter entry matched in the database (core.collections.filters). On a property supplements in use declare
+        (`uses`, get_filter_supplements), their values for a code count with the code system's own, as a merged concept
+        has them: =, in, exists true and regex select a concept when either meets them; not-in and exists false keep
+        one when neither has such a value. A supplement's values are those of its newest concept row of the same code,
+        matched in any form OCL stores a code in (spellings), as the code system compares codes, as the merged concept
+        has them (core.sources.supplements.merge).
+        """
+        operator, value = filter_def['op'], filter_def['value']
+        selected = database_filters.DatabaseFilter(prop, operator, value, self, version, declared=declared).apply(
+            queryset)
+        if not uses:
+            return selected
+        excluding = operator == database_filters.OP_NOT_IN or (
+            operator == database_filters.OP_EXISTS and value == 'false')
+        if operator == database_filters.OP_NOT_IN:
+            operator = database_filters.OP_IN
+        elif excluding:
+            value = 'true'
+        by_code = self.supplemented_codes(prop, operator, value, uses, database_filters.codes_ignore_case(version))
+        if excluding:
+            return selected.exclude(by_code)
+        return queryset.filter(models.Q(id__in=selected.values('id')) | by_code)
+
+    def supplemented_codes(self, prop, operator, value, uses, ignore_case):  # pylint: disable=too-many-arguments
+        """A Q for the concepts whose code a supplement in use (`uses`) gives a value that meets the filter entry:
+        its newest row of the code, matched in any form OCL stores a code in (spellings)"""
+        codes = set()
+        for use in uses:
+            codes |= set(database_filters.DatabaseFilter(prop, operator, value, self, use.version, declared=True).apply(
+                self.newest_rows(supplement_concepts_of(use.version), ignore_case)).values_list('mnemonic', flat=True))
+        forms = set(holdable([form for code in codes for form in spellings(code)]))  # none with a NUL
+        return models.Q(In(Lower('mnemonic'), {form.lower() for form in forms})) if ignore_case else models.Q(
+            mnemonic__in=forms)
+
+    @staticmethod
+    def newest_rows(concepts, ignore_case=False):
+        """Of concept rows, the newest of each code (ignoring case, when asked)"""
+        latest = concepts.annotate(key=Lower('mnemonic') if ignore_case else F('mnemonic')).values('key').annotate(
+            latest=Max('id')).values('latest')
+        return concepts.filter(id__in=latest)
 
     def _search_ids(self, queryset, search_entries):
         """The ids of the queryset's concepts the search index finds for the (property, values) entries, a text search
@@ -2455,6 +2527,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     evaluated_source_versions = models.ManyToManyField(
         'sources.Source', related_name='expansions_evaluated_source_versions_set')
     unresolved_repo_versions = ArrayField(models.JSONField(), default=list, null=True, blank=True)
+    # the code system supplements applied when it was built under FHIR's rules, one entry a supplement version and a
+    # source version it applied to (core.sources.supplements.SupplementUse.entry); empty otherwise
+    supplements_used = ArrayField(models.JSONField(), default=list, null=True, blank=True)
+    # the codes in reserved code spaces it holds that no concept defines, when built under FHIR's rules: one entry a
+    # code, or one for all of a source version's (core.collections.reserved_members); empty otherwise
+    reserved_codes = ArrayField(models.JSONField(), default=list, null=True, blank=True)
     # lock or latest when version create built it with that choice, so a rebuild repeats how it was built
     built_with = models.CharField(
         max_length=10, null=True, blank=True,
@@ -2477,6 +2555,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     @property
     def is_head(self):
         return self.is_default
+
+    @property
+    def has_unlisted_members(self):
+        """Whether it holds codes it can't list: all of a source version's reserved code spaces (reserved_codes)"""
+        return any(entry.get('all') for entry in self.reserved_codes or [])  # pylint: disable=not-an-iterable
 
     @property
     def is_auto_generated(self):
@@ -2934,6 +3017,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             # version): evaluated again, with the expansion's parameters
             should_reevaluate = True
         kept.reevaluating = should_reevaluate
+        # under FHIR's rules, the codes in reserved code spaces it holds that no concept defines
+        reserved = ReservedMembers(self, build_evaluation, from_scratch=force_reevaluate and is_adding_all)
         system_versions = ExpansionParameters.get_system_version(self.parameters)
         if should_reevaluate and system_versions:
             namespace = owner_namespace
@@ -3183,8 +3268,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             """The run of code references deferred so far, applied together: before any other reference, which may
             read what's in the expansion by then, and once the last is evaluated"""
             nonlocal index_concepts
+            results = code_batch.take()
             resolved, unresolved, changed = self.__apply_code_references(
-                code_batch.take(), should_write_back, include, index, kept, code_batch)
+                results, should_write_back, include, index, kept, code_batch)
+            reserved.take_codes(results, code_batch, include)
             resolved_ref_ids.extend(resolved)
             unresolved_ref_ids.extend(unresolved)
             if index and changed:
@@ -3201,6 +3288,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 concepts, mappings = get_ref_results(reference)
                 if concepts is None:
                     continue  # in the code batch
+                if should_reevaluate:
+                    reserved.take_whole(reference, evaluated_in, include=True)
                 if kept.on and not reference.is_mapping:
                     concepts_updated = kept.include(selection, self.apply_parameters)
                 else:
@@ -3224,6 +3313,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 concepts, mappings = get_ref_results(reference)
                 if concepts is None:
                     continue  # in the code batch
+                if should_reevaluate:
+                    reserved.take_whole(reference, evaluated_in, include=False)
                 if kept.on and not reference.is_mapping:
                     concepts_updated = kept.exclude(reference, selection)
                 else:
@@ -3267,6 +3358,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             self.__dedupe_mappings()
         else:
             self.dedupe_resources()
+        reserved.save()  # after the dedupe: with versionsMatch true, its codes are ranked with the concept members
+        self.record_supplements(build_evaluation)
         if kept.rebuild:
             # the rules changed for it: an add would keep what the other rules made. Rebuilt, with its version locks,
             # from the references it was given when they're all of them
@@ -3697,6 +3790,31 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 (expansion.id, index), queue=task.queue, task_id=task.id, persist_args=True)
 
         return expansion
+
+    def supplement_bases(self):
+        """The code system versions supplements may apply to in it: those it recorded using (explicit and evaluated),
+        and each that selected a member (ConceptMembership, which under FHIR's rules a value set it imports passes on),
+        but supplements, by id"""
+        from core.sources.models import Source
+        ids = {*self.explicit_source_versions.values_list('id', flat=True),
+               *self.evaluated_source_versions.values_list('id', flat=True),
+               *ConceptMembership.objects.filter(expansion_id=self.id).values_list('source_version_id', flat=True)}
+        return list(Source.objects.filter(id__in=ids).exclude(content_type=CONTENT_TYPE_SUPPLEMENT).order_by('id'))
+
+    def record_supplements(self, evaluation):
+        """
+        Under FHIR's rules, the supplements the evaluation applies to each code system version it used
+        (supplement_bases), in supplements_used (core.sources.supplements.SupplementUse.entry). One named or declared
+        that applies to none of them is left out; what answers a request asks ExpansionEvaluation.require_applied. When
+        no supplement may apply (ExpansionEvaluation.asks_supplements), or under OCL's own rules, it records none, and
+        only a record left by an earlier build is written over.
+        """
+        used = [use.entry(base) for base in self.supplement_bases()
+                for use in evaluation.supplements_for(base, self.collection_version)] if evaluation.asks_supplements(
+                    self.collection_version) and evaluation.fhir_rules else []
+        if used != (self.supplements_used or []):
+            self.supplements_used = used
+            self.save(update_fields=['supplements_used', 'updated_at'])
 
     @classmethod
     def build_at_request_time(cls, collection_version, evaluation, parameters=None, locks_of=None):
