@@ -128,6 +128,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     custom_resources_linked_source = models.TextField(blank=True)
     immutable = models.BooleanField(null=True, blank=True, default=None)
     locked_date = models.DateTimeField(null=True, blank=True)
+    # whether its members include retired concepts (FHIR's compose.inactive): False leaves them out wherever it's
+    # evaluated, whatever an expansion's activeOnly says (ExpansionParameters); None or True keeps OCL's default
+    include_retired = models.BooleanField(null=True, blank=True, default=None)
     autoexpand_head = models.BooleanField(default=True, null=True)
     autoexpand = models.BooleanField(default=True, null=True)
     expansion_uri = models.TextField(null=True, blank=True)
@@ -178,6 +181,7 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         self.custom_resources_linked_source = head.custom_resources_linked_source
         self.immutable = head.immutable
         self.locked_date = head.locked_date
+        self.include_retired = head.include_retired
 
     @property
     def should_auto_expand(self):
@@ -898,6 +902,8 @@ class CollectionReference(models.Model):
     # FHIR specs
     filter = models.JSONField(null=True, blank=True)
     display = models.TextField(null=True, blank=True)
+    # what a value set lists with its code besides the display: FHIR's designation and extension of include.concept
+    concept_details = models.JSONField(null=True, blank=True)
     namespace = models.TextField(null=True, blank=True)
     code = models.CharField(null=True, blank=True, max_length=255)
     system = models.TextField(null=True, blank=True)
@@ -955,6 +961,7 @@ class CollectionReference(models.Model):
             created_by=self.created_by,
             filter=self.filter,
             display=self.display,
+            concept_details=self.concept_details,
             namespace=self.namespace,
             code=self.code,
             system=self.system,
@@ -2620,7 +2627,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         )
 
     def apply_parameters(self, queryset, is_concept_queryset):
-        parameters = ExpansionParameters(self.parameters, is_concept_queryset)
+        """Its parameters, and its collection version's own rule on retired concepts (Collection.include_retired)"""
+        parameters = ExpansionParameters(
+            self.parameters, is_concept_queryset, ExpansionParameters.leaves_retired_out(self.collection_version))
         return parameters.apply(queryset)
 
     def index_concepts(self, concept_ids=None):
@@ -4282,12 +4291,23 @@ class ExpansionParameters:
     # keys only FHIR's rules apply (core.collections.version_rules), so accepted only under them
     FHIR_RULES_ONLY = (DEFAULT_VALUESET_VERSION, VERSIONS_MATCH)
 
-    def __init__(self, parameters, is_concept_queryset=True):
+    def __init__(self, parameters, is_concept_queryset=True, retired_left_out=False):
+        """
+        retired_left_out: the collection version's own rule (Collection.include_retired False) leaves retired concepts
+        out as activeOnly does, while the parameters keep the activeOnly they were given
+        """
         self.parameters = parameters or {}
         self.parameter_classes = {}
         self.before_filters = {}
         self.is_concept_queryset = is_concept_queryset
         self.to_parameter_classes()
+        if retired_left_out:
+            self.parameter_classes[self.ACTIVE] = ExpansionActiveParameter(value=True)
+
+    @staticmethod
+    def leaves_retired_out(collection_version):
+        """Whether a collection version's own rule leaves retired concepts out of what it's evaluated to"""
+        return get(collection_version, 'include_retired') is False
 
     @property
     def reads_members(self):

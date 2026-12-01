@@ -1,6 +1,7 @@
 import logging
 
 from django.conf import settings
+from pydash import get
 from rest_framework import serializers
 from rest_framework.fields import CharField, DateField, SerializerMethodField, ChoiceField, DateTimeField, \
     BooleanField, ListField, URLField
@@ -14,6 +15,7 @@ from core.common.constants import HEAD
 from core.common.fhir_helpers import delete_empty_fields
 from core.common.serializers import StatusField, IdentifierSerializer, ReadSerializerMixin
 from core.fhir.serializers import CanonicalUrlField, FhirRepositorySerializerMixin, TitleField
+from core.value_sets.compose import compose_errors, concept_details
 from core.value_sets.constants import RESOURCE_TYPE
 
 logger = logging.getLogger('oclapi')
@@ -68,11 +70,16 @@ class ValueSetComposeIncludeField(ReadSerializerMixin, serializers.Serializer):
                     if not concepts:
                         concepts = []
                         include.update({'concept': concepts})
-                    concepts.append({'code': reference.code, 'display': reference.display})
+                    concepts.append(
+                        {'code': reference.code, 'display': reference.display, **(reference.concept_details or {})})
 
             return include
 
         return []
+
+
+# a compose include's or exclude's elements OCL reads into references
+INCLUDE_ELEMENTS = ('system', 'version', 'concept', 'filter', 'valueSet')
 
 
 class ComposeValueSetField(serializers.Field):
@@ -82,21 +89,53 @@ class ComposeValueSetField(serializers.Field):
     exclude = ValueSetComposeIncludeField(required=False)
 
     def to_internal_value(self, data):
+        """
+        Each include and exclude as written, made into references with no transform: a listed code keeps the version
+        its include names, or none, so OCL's version rules pick one wherever the value set is evaluated, and keeps its
+        designations and extensions (CollectionReference.concept_details). Only FHIR's elements are read
+        (INCLUDE_ELEMENTS): an OCL expression's other keys, such as cascade or transform, aren't part of a FHIR
+        resource. compose.inactive is the collection's own rule (Collection.include_retired). What can't be used as
+        written is refused, not saved to add nothing: what compose_errors finds, and a filter OCL can't apply, as the
+        API refuses it when the reference is added (Collection.get_reference_filter_errors).
+        """
+        errors = compose_errors(data)
+        if errors:
+            raise serializers.ValidationError(errors)
         references = []
         evaluation = ExpansionEvaluation()  # one default for all of them, so OCL's toggle is read once
-        for include in data.get('include', []):
-            include.update({'transform': 'resourceversions'})
-            references += self.transform_to_ref(include, evaluation)
-        for exclude in data.get('exclude', []):
-            exclude.update({'transform': 'resourceversions'})
-            exclude.update({'include': False})
-            references += self.transform_to_ref(exclude, evaluation)
+        for element, include in (('include', True), ('exclude', False)):
+            for index, item in enumerate(data.get(element) or []):
+                expression = {key: item[key] for key in INCLUDE_ELEMENTS if key in item}
+                expression['include'] = include
+                errors += [
+                    f'compose.{element}[{index}].filter: {error}'
+                    for reference_errors in Collection.get_reference_filter_errors(
+                        expression, get(self.context, 'request.user')).values()
+                    for error in reference_errors['filter']]
+                if not errors:
+                    references += self.references_of(expression, item, evaluation)
+        if errors:
+            raise serializers.ValidationError(errors)
+        result = {}
         if references:
-            res = {'references': references}
+            result['references'] = references
             if 'lockedDate' in data:
-                res['locked_date'] = data['lockedDate']
-            return res
-        return {}
+                result['locked_date'] = data['lockedDate']
+        if 'inactive' in data:
+            result['include_retired'] = data['inactive']
+        return result
+
+    @classmethod
+    def references_of(cls, expression, item, evaluation):
+        """An include's or exclude's references, each listed code's with its designations and extensions"""
+        details = {}
+        for concept in item.get('concept') or []:
+            if isinstance(concept, dict):
+                details.setdefault(concept.get('code'), concept_details(concept))
+        references = cls.transform_to_ref(expression, evaluation)
+        for reference in references:
+            reference.concept_details = details.get(reference.code) if reference.code else None
+        return references
 
     @staticmethod
     def transform_to_ref(include, evaluation=None):
@@ -137,6 +176,8 @@ class ComposeValueSetField(serializers.Field):
 
         if result:
             result.update({'lockedDate': self.lockedDate.to_representation(value.locked_date)})
+            if value.include_retired is not None:
+                result['inactive'] = value.include_retired
             return result
 
         return None
@@ -161,10 +202,21 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                   'jurisdiction', 'name', 'description', 'publisher', 'purpose', 'copyright', 'experimental',
                   'immutable', 'text', 'compose')
 
+    @staticmethod
+    def prepare_object(validated_data, instance=None):
+        """
+        A collection as the API prepares one (CollectionCreateOrUpdateSerializer.prepare_object), with the value set's
+        own rule on retired concepts when its compose gives one (compose.inactive)
+        """
+        collection = CollectionCreateOrUpdateSerializer().prepare_object(validated_data, instance)
+        if 'include_retired' in validated_data:
+            collection.include_retired = validated_data['include_retired']
+        return collection
+
     def create(self, validated_data):
         uri = '/'.join([self.context['request'].path.rstrip('/'), validated_data['mnemonic']])
         ident = IdentifierSerializer.include_ocl_identifier(uri, RESOURCE_TYPE, validated_data)
-        collection = CollectionCreateOrUpdateSerializer().prepare_object(validated_data)
+        collection = self.prepare_object(validated_data)
         collection_version = collection.version if collection.version != HEAD else '0.1'
         collection.version = HEAD
         collection.collection_type = 'ValueSet'
@@ -203,8 +255,7 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                                             f' {instance.mnemonic}.'})
             return instance
 
-        collection, errors = self.update_head(
-            instance, validated_data, CollectionCreateOrUpdateSerializer().prepare_object)
+        collection, errors = self.update_head(instance, validated_data, self.prepare_object)
         user = self.context['request'].user
 
         if errors:

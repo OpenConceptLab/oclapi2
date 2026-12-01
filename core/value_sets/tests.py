@@ -2,6 +2,7 @@ from mock.mock import patch, Mock
 
 from django.test import tag
 from core.collections.models import CollectionReference, Collection, Expansion
+from core.collections.tests.tests_filters import set_fhir_rules
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLAPITestCase
@@ -211,6 +212,8 @@ class ValueSetTest(OCLAPITestCase):
         self.assertIsNone(resource['compose']['include'][0].get('concept'))
 
     def test_create_with_is_a_filter_and_system(self):
+        """Under FHIR's expansion rules, which apply is-a (without them it's refused, as the API refuses it)"""
+        set_fhir_rules(True)
         ConceptDocument().update(self.org_source_v2.head.concepts_set.all())
 
         response = self.client.post(
@@ -294,9 +297,8 @@ class ValueSetTest(OCLAPITestCase):
              }]
         )
 
-    def test_create_with_a_filter_it_cant_apply_resolves_to_nothing(self):
-        ConceptDocument().update(self.org_source_v2.head.concepts_set.all())
-
+    def test_create_with_a_filter_it_cant_apply_is_refused(self):
+        """Not saved to add nothing: refused, as adding the reference through the API refuses it"""
         response = self.client.post(
             f'/users/{self.user.username}/ValueSet/',
             HTTP_AUTHORIZATION='Token ' + self.user_token,
@@ -316,21 +318,9 @@ class ValueSetTest(OCLAPITestCase):
             format='json'
         )
 
-        self.assertEqual(response.status_code, 201, response.data)
-        head = Collection.objects.get(user=self.user, mnemonic='c2', version='HEAD')
-        reference = head.references.get()
-        self.assertEqual(reference.filter, [{'property': 'concept', 'op': 'is-a', 'value': self.concept_1.mnemonic}])
-        self.assertIsNone(reference.last_resolved_at)
-        self.assertEqual(reference.concepts.count(), 0)
-        for version in head.versions:
-            if version.expansion_uri:
-                self.assertEqual(version.expansion.concepts.count(), 0, version.version)
-        # recorded as a filter OCL couldn't apply, not as one that matched nothing
-        self.assertIn(
-            {'url': reference.expression, 'namespace': reference.namespace, 'type': 'reference.filter',
-             'include': True, 'reason': 'filter_not_applied',
-             'filter': [{'property': 'concept', 'op': 'is-a'}]},
-            head.expansion.unresolved_repo_versions)
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn("Filter op 'is-a' is not supported", str(response.data))
+        self.assertFalse(Collection.objects.filter(user=self.user, mnemonic='c2').exists())
 
     def test_create_with_filter_and_system_and_no_filter(self):
         ConceptDocument().update(self.org_source_v2.head.concepts_set.all())
@@ -794,3 +784,160 @@ class ValueSetTest(OCLAPITestCase):
         self.assertDictEqual(serialized, {
             'resourceType': 'OperationOutcome',
             'issue': [{'severity': 'error', 'details': 'Failed to represent "/invalid/uri" as ValueSet'}]})
+
+
+class ValueSetComposeWriteTest(OCLAPITestCase):
+    """A ValueSet written through FHIR keeps what its compose says: each include and exclude as written"""
+    @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
+    @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
+    def setUp(self):
+        set_registry_toggle(False)
+        super().setUp()
+        self.user = UserProfileFactory()
+        self.source = OrganizationSourceFactory(canonical_url='http://example.org/cs')
+        self.concept = ConceptFactory(parent=self.source, mnemonic='A')
+        ConceptFactory(parent=self.source, mnemonic='R', retired=True)
+        for version in ('1', '2'):  # the concept, unchanged, is in both
+            Source.persist_new_version(
+                OrganizationSourceFactory.build(
+                    version=version, mnemonic=self.source.mnemonic, organization=self.source.organization,
+                    released=True),
+                self.source.created_by)
+
+    def write(self, compose):
+        return self.client.post(
+            f'/users/{self.user.mnemonic}/ValueSet/', {
+                'resourceType': 'ValueSet', 'id': 'vs', 'url': 'http://example.org/vs', 'version': '1',
+                'status': 'active', 'name': 'vs', 'compose': compose
+            }, HTTP_AUTHORIZATION='Token ' + self.user.get_token(), format='json')
+
+    def head(self):
+        return Collection.objects.get(user=self.user, mnemonic='vs', version='HEAD')
+
+    def test_a_listed_code_keeps_the_version_its_include_names(self):
+        """Not the newest version holding the same concept version, as a transform would make it"""
+        response = self.write({'include': [
+            {'system': self.source.canonical_url, 'version': '1', 'concept': [{'code': 'A'}]}]})
+
+        self.assertEqual(response.status_code, 201, response.data)
+        reference = self.head().references.get()
+        self.assertEqual(
+            [reference.version, reference.resource_version, reference.transform], ['1', None, None])
+        self.assertEqual(response.data['compose']['include'][0]['version'], '1')
+
+    def test_a_listed_code_with_no_version_keeps_none(self):
+        """So OCL's version rules pick one wherever it's evaluated, not one fixed when it was written"""
+        response = self.write({'include': [{'system': self.source.canonical_url, 'concept': [{'code': 'A'}]}]})
+
+        self.assertEqual(response.status_code, 201, response.data)
+        reference = self.head().references.get()
+        self.assertEqual(
+            [reference.version, reference.resource_version, reference.transform], [None, None, None])
+        self.assertNotIn('version', response.data['compose']['include'][0])
+
+    def test_an_exclude_is_kept_as_written_too(self):
+        response = self.write({
+            'include': [{'system': self.source.canonical_url}],
+            'exclude': [{'system': self.source.canonical_url, 'version': '1', 'concept': [{'code': 'A'}]}]})
+
+        self.assertEqual(response.status_code, 201, response.data)
+        exclusion = self.head().references.get(include=False)
+        self.assertEqual(
+            [exclusion.version, exclusion.code, exclusion.resource_version, exclusion.transform],
+            ['1', 'A', None, None])
+
+    def test_only_fhir_s_elements_of_an_include_are_read(self):
+        """An OCL expression's own keys (cascade, transform) aren't elements of a FHIR include"""
+        response = self.write({'include': [{
+            'system': self.source.canonical_url, 'concept': [{'code': 'A'}],
+            'transform': 'resourceversions', 'cascade': 'sourcemappings'}]})
+
+        self.assertEqual(response.status_code, 201, response.data)
+        reference = self.head().references.get()
+        self.assertEqual([reference.transform, reference.cascade, reference.version], [None, None, None])
+
+    def test_a_filter_ocl_cant_apply_is_refused(self):
+        """As adding the reference through the API refuses it: nothing is saved"""
+        response = self.write({'include': [
+            {'system': self.source.canonical_url, 'concept': [{'code': 'A'}]},
+            {'system': self.source.canonical_url, 'filter': [{'property': 'no-such-property', 'op': '=', 'value': 'x'}]}
+        ]})
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('include[1].filter', str(response.data))
+        self.assertIn('no-such-property', str(response.data))
+        self.assertFalse(Collection.objects.filter(user=self.user, mnemonic='vs').exists())
+
+    def version(self):
+        return Collection.objects.get(user=self.user, mnemonic='vs', version='1')
+
+    def members(self, collection):
+        return set(collection.expansion.concepts.values_list('mnemonic', flat=True))
+
+    def test_compose_inactive_false_is_the_value_set_s_own_rule(self):
+        """Its expansions leave retired concepts out, while their activeOnly stays as given"""
+        response = self.write({'inactive': False, 'include': [{'system': self.source.canonical_url}]})
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual([self.head().include_retired, self.version().include_retired], [False, False])
+        self.assertEqual(self.members(self.version()), {'A'})
+        self.assertFalse(self.version().expansion.parameters.get('activeOnly'))  # not set by the rule
+        self.assertIs(response.data['compose']['inactive'], False)
+
+    def test_without_compose_inactive_retired_concepts_stay(self):
+        response = self.write({'include': [{'system': self.source.canonical_url}]})
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertIsNone(self.version().include_retired)
+        self.assertEqual(self.members(self.version()), {'A', 'R'})
+        self.assertNotIn('inactive', response.data['compose'])
+
+    def test_a_listed_code_keeps_its_designations_and_extensions(self):
+        concept = {
+            'code': 'A', 'display': 'Alpha',
+            'designation': [{'language': 'fr', 'value': 'Alpha (fr)', 'use': {'system': 'http://snomed.info/sct',
+                                                                               'code': '900000000000013009'}}],
+            'extension': [{'url': 'http://hl7.org/fhir/StructureDefinition/valueset-deprecated', 'valueBoolean': True}]
+        }
+        response = self.write({'include': [{'system': self.source.canonical_url, 'concept': [concept]}]})
+
+        self.assertEqual(response.status_code, 201, response.data)
+        details = {key: concept[key] for key in ('designation', 'extension')}
+        self.assertEqual(self.head().references.get().concept_details, details)
+        self.assertEqual(self.version().references.get().concept_details, details)
+        self.assertEqual(response.data['compose']['include'][0]['concept'], [concept])
+
+    def test_a_modifier_extension_is_refused_wherever_it_is(self):
+        """It changes what its element means, and OCL knows none, so the value set can't be read as written"""
+        modifier = [{'url': 'http://example.org/modifier', 'valueBoolean': True}]
+        include = {'system': self.source.canonical_url, 'concept': [{'code': 'A'}],
+                   'filter': [{'property': 'concept_class', 'op': '=', 'value': 'Misc'}]}
+        for path, compose in (
+                ('compose', {'modifierExtension': modifier, 'include': [include]}),
+                ('compose.include[0]', {'include': [{**include, 'modifierExtension': modifier}]}),
+                ('compose.exclude[0]', {'include': [include], 'exclude': [{**include, 'modifierExtension': modifier}]}),
+                ('compose.include[0].concept[0]', {
+                    'include': [{**include, 'concept': [{'code': 'A', 'modifierExtension': modifier}]}]}),
+                ('compose.include[0].filter[0]', {
+                    'include': [{**include, 'filter': [{**include['filter'][0], 'modifierExtension': modifier}]}]}),
+        ):
+            with self.subTest(path):
+                response = self.write(compose)
+
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertIn(f"{path}: the modifier extension 'http://example.org/modifier'", str(response.data))
+                self.assertFalse(Collection.objects.filter(user=self.user, mnemonic='vs').exists())
+
+    def test_a_filter_with_no_value_or_codes_with_no_system_are_refused(self):
+        for message, include in (
+                ("compose.include[0].filter[0]: the filter on 'concept_class' (=) has no value",
+                 {'system': self.source.canonical_url, 'filter': [{'property': 'concept_class', 'op': '='}]}),
+                ('compose.include[0]: codes and filters need the code system',
+                 {'valueSet': ['http://example.org/other'], 'concept': [{'code': 'A'}]}),
+        ):
+            with self.subTest(message):
+                response = self.write({'include': [include]})
+
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertIn(message, str(response.data))
+                self.assertFalse(Collection.objects.filter(user=self.user, mnemonic='vs').exists())
