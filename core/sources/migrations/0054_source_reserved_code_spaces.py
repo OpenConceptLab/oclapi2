@@ -23,11 +23,12 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
-        migrations.RunSQL(LOCK_TIMEOUT, reverse_sql=LOCK_TIMEOUT),
+        migrations.RunSQL(LOCK_TIMEOUT, reverse_sql=migrations.RunSQL.noop),  # first, applied
         migrations.AddField(
             model_name='source',
             name='reserved_code_spaces',
             field=django.contrib.postgres.fields.ArrayField(
                 base_field=models.JSONField(), blank=True, default=list, null=True, size=None),
         ),
+        migrations.RunSQL(migrations.RunSQL.noop, reverse_sql=LOCK_TIMEOUT),  # first, reversed
     ]
