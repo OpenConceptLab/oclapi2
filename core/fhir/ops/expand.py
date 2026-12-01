@@ -67,7 +67,8 @@ from core.fhir import outcomes
 from core.fhir.constants import EXPANSION_TOO_COSTLY
 from core.fhir.engine import operations as engine
 from core.fhir.engine.context import StoredRepository
-from core.fhir.ops.concepts import code_system, stored_member
+from core.fhir.engine.expand import ECHOED_EXTENSIONS
+from core.fhir.ops.concepts import code_system, listed_concepts, stored_member
 from core.fhir.ops.validate_code import value_set_version
 from core.fhir.search import within_search_timeout
 from core.sources.models import Source
@@ -552,5 +553,29 @@ class Expander:
             contains = self.page(ids[offset:offset + self.inputs.count])
         return {
             'value_set': self.value_set, 'identifier': self.expansion.uri, 'timestamp': self.expansion.created_at,
-            'total': total, 'offset': offset, 'parameters': self.inputs.echo, 'used': used, 'contains': contains,
+            'total': total, 'offset': offset, 'parameters': self.inputs.echo, 'used': used,
+            'contains': self.with_listed(contains),
         }
+
+    def with_listed(self, members):
+        """
+        The page's members with what the value set says of the codes it lists (listed_concepts), as $expand of a
+        carried value set writes its own entry for a code (core.fhir.engine.expand): the extensions an expansion repeats
+        on a code (ECHOED_EXTENSIONS), and with includeDesignations its designations after the concept's names. A
+        member's display stays its concept's. One query, for the page's codes.
+        """
+        listed = listed_concepts(self.value_set, {member['code'] for member in members}) if members else {}
+        for member in members:
+            own = listed.get((member['system'], member['code']))
+            if not own:
+                continue
+            extensions = [item for item in own.get('extension') or []
+                          if isinstance(item, dict) and item.get('url') in ECHOED_EXTENSIONS]
+            if extensions:
+                member['extension'] = extensions
+            if self.inputs.designations:
+                member['designations'] = [*(member['designations'] or []), *(
+                    {'extension': item.get('extension') or None, 'language': item.get('language'),
+                     'use': item.get('use'), 'value': item['value']}
+                    for item in own.get('designation') or [] if isinstance(item, dict) and item.get('value'))]
+        return members

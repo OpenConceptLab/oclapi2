@@ -37,11 +37,11 @@ from core.common.constants import HEAD
 from core.common.fhir_helpers import to_ocl_path
 from core.concepts.models import Concept
 from core.fhir import outcomes
-from core.fhir.engine import operations as engine, validate as engine_validate
+from core.fhir.engine import messages, operations as engine, validate as engine_validate
 from core.fhir.engine.context import StoredRepository
 from core.fhir.ops.concepts import (
-    code_q, coded_input, display_of, fhir_code, find_concept, has_name, instance_version, is_system_of, mismatch,
-    system_of)
+    code_q, coded_input, display_of, fhir_code, find_concept, has_name, instance_version, is_system_of, listed_concepts,
+    mismatch, system_of)
 from core.fhir.ops.lookup import code_system_version
 from core.fhir.resolve import UnresolvedError
 from core.sources.models import Source
@@ -105,14 +105,17 @@ def unknown_code(coding, system, version):
                  f"Unknown code '{fhir_code(coding.code)}' in the CodeSystem '{system}' version '{version}'")
 
 
-def found(coding, concept, version, language):
+def found(coding, concept, version, language, listed=None, value_set=None):  # pylint: disable=too-many-arguments
     """
     The answer for a code its code system (or value set) holds: its version, display and inactive flag, with the issues
-    of a display that isn't one of its names and of a retired concept.
+    of a display that isn't one of its names and of a retired concept. With the value set's own entry for the code
+    (`listed`, core.fhir.ops.concepts.listed_concepts, of `value_set`), its designations are right displays too, and a
+    code it marks deprecated (valueset-deprecated, or a standards-status of deprecated or withdrawn) has a warning, as
+    the engine reads a carried value set's entry (core.fhir.engine.validate).
     """
     display = display_of(concept, language)
     issues = []
-    if coding.display and not has_name(concept, coding.display):
+    if coding.display and not has_name(concept, coding.display) and not listed_display(listed, coding.display):
         issues.append(issue(
             coding, 'display', 'wrong-display', 'Display_Name_for__should_be_one_of__instead_of',
             f"Wrong Display Name '{coding.display}' for {coding.system}#{fhir_code(coding.code)}: it should be one of "
@@ -121,7 +124,23 @@ def found(coding, concept, version, language):
         issues.append(issue(coding, 'code', 'inactive', 'INACTIVE_CONCEPT_FOUND',
                             f"The concept '{fhir_code(coding.code)}' has a status of inactive and its use should be "
                             "reviewed"))
+    status = engine_validate.deprecation_in(listed)
+    if status:
+        issues.append(issue(coding, 'code', 'inactive', 'CONCEPT_DEPRECATED_IN_VALUESET', messages.text(
+            'CONCEPT_DEPRECATED_IN_VALUESET', code=fhir_code(coding.code), system=coding.system,
+            value_set=value_set_name(value_set), status=status)))
     return answer(coding, issues, version=version, display=display, inactive=concept.retired or None)
+
+
+def listed_display(listed, display):
+    """Whether a display is one of the designations a value set lists a code with (ignoring case, as has_name)"""
+    return any(isinstance(item, dict) and isinstance(item.get('value'), str) and item['value'].casefold() ==
+               display.casefold() for item in (listed or {}).get('designation') or [])
+
+
+def value_set_name(value_set):
+    """How the answer names a value set version: canonical|version"""
+    return f"{system_of(value_set, value_set.uri)}|{value_set.version}"
 
 
 def in_code_system(coding, version, language):
@@ -306,12 +325,16 @@ def validate_value_set(parameters, resolver, instance_id=None):
 
     value_set = value_set_version(parameters, resolver, instance_id)
     hit = member(value_set, coding, resolver)
-    return found(coding, *hit, language) if hit else not_a_member(coding, value_set, resolver, language)
+    if not hit:
+        return not_a_member(coding, value_set, resolver, language)
+    code = fhir_code(hit[0].mnemonic)
+    listed = listed_concepts(value_set, {code}).get((coding.system, code))
+    return found(coding, *hit, language, listed=listed, value_set=value_set)
 
 
 def not_a_member(coding, value_set, resolver, language):
     """A code outside the value set: not-in-vs, with what its code system says of it."""
-    name = f"{system_of(value_set, value_set.uri)}|{value_set.version}"
+    name = value_set_name(value_set)
     outside = issue(coding, 'code', 'not-in-value-set', 'None_of_the_provided_codes_are_in_the_value_set_one',
                     f"The provided code '{coding.system}#{fhir_code(coding.code)}' was not found in the value set "
                     f"'{name}'")

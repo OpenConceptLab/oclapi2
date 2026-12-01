@@ -31,6 +31,7 @@ from core.fhir.engine.context import StoredRepository
 from core.fhir.engine.definition import DefinitionReader, StoredImport, ValueSetInfo, code_system_resolution, \
     filter_refusal, has_code, unique
 from core.fhir.parameters import Coding
+from core.fhir.ops.concepts import fhir_code, listed_concepts
 from core.fhir.stored import StoredCodeSystemProvider, StoredValueSet, release_of, value_set_status
 from core.fhir.engine.supplemented import refuse_on_stored
 from core.fhir.workspace.readers import readers_of
@@ -448,7 +449,9 @@ class StoredMembership:
         if self.context.workspace is not None:  # read as stored: a supplement that would apply is refused
             refuse_on_stored(self.context.workspace, version, system=system)
         provider = StoredCodeSystemProvider(version, self.context.stored.resolver, system, self.context.deadline)
-        return Membership(True, [Member(system, release, code, provider, provider.own(concept), None, None)], [])
+        spelled = fhir_code(concept.mnemonic)  # the value set's own entry for the code, as a carried one's has it
+        listed = listed_concepts(self.collection_version, {spelled}).get((system, spelled))
+        return Membership(True, [Member(system, release, code, provider, provider.own(concept), listed, None)], [])
 
     def systems_for_code(self, code):
         return self.provider.systems_for_code(code)

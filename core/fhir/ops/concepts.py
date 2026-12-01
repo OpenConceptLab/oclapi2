@@ -15,6 +15,7 @@ asked about, finding it in a code system version, and the concept's display and 
 from urllib.parse import quote, unquote
 
 from django.db.models import F, Q
+from rest_framework.exceptions import ValidationError
 
 from core.common.constants import HEAD
 from core.common.serializers import IdentifierSerializer
@@ -25,6 +26,7 @@ from core.fhir import outcomes
 from core.fhir.parameters import Coding
 from core.fhir.resolve import REPO_PATHS, UnresolvedError
 from core.fhir.search import read_version
+from core.value_sets.constants import RESOURCE_TYPE as VALUE_SET
 
 def coded_input(parameters, system, version):
     """
@@ -173,6 +175,38 @@ def designations(concept):
     """Each of the concept's names as a designation: its language tag, its OCL name type as `use`, and its text."""
     return [{'language': bcp47(name.locale), 'use': {'code': name.type} if name.type else None, 'value': name.name}
             for name in concept.names.all()]
+
+
+def listed_concepts(value_set, codes=None):
+    """
+    What a value set OCL stores says of the codes it lists beyond OCL's concepts: each listed code's designations and
+    extensions, as a ValueSet written through FHIR keeps them (CollectionReference.concept_details) and a ValueSet read
+    shows them, by (system, code as listed): the value set's own entry for a code, as a carried value set's
+    compose.include.concept is (core.fhir.engine.designations.Designations), which stored $expand, ValueSet
+    $validate-code and the engine present for a member it lists. Codes an include lists, those with details only (a
+    listed display alone isn't one: a stored member's display stays its concept's); with `codes`, only those. One query,
+    for a value set created through FHIR (collection_type ValueSet) alone: no other is read, at no cost.
+    """
+    if getattr(value_set, 'collection_type', None) != VALUE_SET:  # as the FHIR create sets it
+        return {}
+    references = value_set.references.filter(
+        include=True, reference_type='concepts', code__isnull=False, concept_details__isnull=False)
+    if codes is not None:
+        references = references.filter(code__in=list(codes))
+    listed = {}
+    for system, code, details in references.order_by('id').values_list('system', 'code', 'concept_details'):
+        if isinstance(details, dict):
+            listed.setdefault((listed_system(system), code), {'code': code, **details})
+    return listed
+
+
+def listed_system(system):
+    """A listed code's system as a stored member names it: a canonical as it is, an OCL path as a FHIR CodeSystem
+    path (code_system)"""
+    try:
+        return IdentifierSerializer.convert_ocl_uri_to_fhir_url(system, 'CodeSystem') if system else None
+    except ValidationError:
+        return system
 
 
 def stored_member(concept, system, version, language=None, with_designations=False):
