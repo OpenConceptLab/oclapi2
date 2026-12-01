@@ -97,15 +97,17 @@ class FhirRepositorySerializerMixin:
     @staticmethod
     def as_new_version(head, instance, validated_data):
         """
-        HEAD, as the update saved it, made into the update's new version (unsaved), so the version says what HEAD says.
-        Its version label and status are the resource's, else those of the version the URL resolved (`instance`). It's
-        the latest version, and like any new version it starts with no background tasks and no record of removed
-        members.
+        HEAD as it's stored once the update has written it, made into the update's new version (unsaved), so the
+        version says what HEAD says, a concurrent edit since included. Its version label and status are the resource's,
+        else those of the version the URL resolved (`instance`). It's the latest version, and like any new version it
+        starts with no background tasks, member counts or record of removed members.
         """
+        head.refresh_from_db()
         head.id = None
         head.version = validated_data.get('version', instance.version)
         head.released = validated_data.get('released', instance.released)
         head.is_latest_version = True
         head._background_process_ids = []  # pylint: disable=protected-access
+        head.active_concepts = head.active_mappings = None
         head.last_child_removal_at = None
         return head
