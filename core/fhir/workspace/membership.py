@@ -287,7 +287,8 @@ class Include:  # pylint: disable=too-many-instance-attributes
         whether it leaves the answer open (no answer it gives is a no): a carried one whose includes of the code system
         can't be at that release is no open answer there. A filter of one of its includes it can't apply in the release
         asked about (OCL's evaluation of the include doesn't fail on it) is no open answer there, and otherwise no
-        answer at all (None).
+        answer at all (None); with no release asked about, it's the import's own evaluation that refuses, and it
+        stands.
         """
         self.context.check_time()
         if in_release and release and isinstance(imported, ValueSetMembership) and all(
@@ -298,7 +299,7 @@ class Include:  # pylint: disable=too-many-instance-attributes
         try:
             return self.asked(imported, reference, system, code, release)
         except Issue as refused:
-            if refused.tx_issue_type != 'vs-invalid':
+            if refused.tx_issue_type != 'vs-invalid' or not release:
                 raise
             return Membership(False, [], []) if in_release else None
 
