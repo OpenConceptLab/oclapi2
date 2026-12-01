@@ -16,7 +16,7 @@ from core.common.constants import HEAD
 from core.common.fhir_helpers import delete_empty_fields
 from core.common.serializers import StatusField, IdentifierSerializer, ReadSerializerMixin
 from core.fhir.serializers import CanonicalUrlField, FhirRepositorySerializerMixin, TitleField
-from core.value_sets.compose import compose_errors, concept_details
+from core.value_sets.compose import compose_errors, concept_details, modifier_errors
 from core.value_sets.constants import RESOURCE_TYPE
 
 logger = logging.getLogger('oclapi')
@@ -95,6 +95,10 @@ class ComposeValueSetField(serializers.Field):
         for element, include in (('include', True), ('exclude', False)):
             for index, item in enumerate(data.get(element) or []):
                 expression = {key: item[key] for key in INCLUDE_ELEMENTS if key in item}
+                if 'concept' in expression:  # a listed code's code and display; its details are kept apart
+                    expression['concept'] = [
+                        {'code': concept.get('code'), 'display': concept.get('display')}
+                        for concept in expression['concept']]
                 expression['include'] = include
                 errors += [
                     f'compose.{element}[{index}].filter: {error}'
@@ -179,6 +183,7 @@ class ComposeValueSetField(serializers.Field):
 
 class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelSerializer):
     content_field = 'compose'
+    left_out_before = False  # an update's HEAD's rule on retired concepts, as read for update (prepare_object)
     resourceType = SerializerMethodField(method_name='get_resource_type')
     id = CharField(source='mnemonic')
     url = CanonicalUrlField(source='canonical_url', required=False)
@@ -196,12 +201,14 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                   'jurisdiction', 'name', 'description', 'publisher', 'purpose', 'copyright', 'experimental',
                   'immutable', 'text', 'compose')
 
-    @staticmethod
-    def prepare_object(validated_data, instance=None):
+    def prepare_object(self, validated_data, instance=None):
         """
         A collection as the API prepares one (CollectionCreateOrUpdateSerializer.prepare_object), with the value set's
-        own rule on retired concepts when its compose gives one (compose.inactive)
+        own rule on retired concepts when its compose gives one (compose.inactive). Given HEAD as an update reads it
+        for update (update_head), it notes whether HEAD's rule left retired concepts out before.
         """
+        if instance is not None and instance.is_head:
+            self.left_out_before = ExpansionParameters.leaves_retired_out(instance)
         collection = CollectionCreateOrUpdateSerializer().prepare_object(validated_data, instance)
         if 'include_retired' in validated_data:
             collection.include_retired = validated_data['include_retired']
@@ -227,7 +234,7 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         if references:
             # atomic, so a version created meanwhile doesn't see the references without their expansion members
             with CollectionReference.atomic_when_locked():
-                _, errors = collection.add_references(references, user)
+                _, errors = collection.add_references(references, user, by_clause=True)
             if errors:
                 self._errors.update(errors)
                 return collection
@@ -249,7 +256,6 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                                             f' {instance.mnemonic}.'})
             return instance
 
-        left_out_before = ExpansionParameters.leaves_retired_out(instance.head)
         collection, errors = self.update_head(instance, validated_data, self.prepare_object)
         user = self.context['request'].user
 
@@ -257,14 +263,20 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
             self._errors.update(errors)
             return collection
 
-        new_references = self.update_references(collection, validated_data.get('references', []))
+        rebuild = ExpansionParameters.leaves_retired_out(collection) != self.left_out_before
+        new_references = validated_data.get('references')
+        if new_references is not None:  # it gives a compose: HEAD's references become what that says
+            new_references, left_out = self.update_references(collection, new_references)
+            if left_out:
+                collection.remove_references(collection.references.filter(id__in=left_out))
+                rebuild = True  # a removal takes away members kept references have too, and keeps what it excluded
         if new_references:
             with CollectionReference.atomic_when_locked():
-                _, errors = collection.add_references(new_references, user)
+                _, errors = collection.add_references(new_references, user, by_clause=True)
             if errors:
                 self._errors.update(errors)
                 return collection
-        if ExpansionParameters.leaves_retired_out(collection) != left_out_before:
+        if rebuild:
             self.rebuild_expansion(collection)
 
         collection = self.as_new_version(collection, instance, validated_data)
@@ -278,25 +290,32 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
     @staticmethod
     def update_references(head, references):
         """
-        Of an update's references, those HEAD hasn't got (by expression, include or exclude), to add. One it has takes
-        the update's display, designations and extensions.
+        (references to add, ids of references to remove) to make HEAD's what an update's compose says, a clause at a
+        time (CollectionReference.clause_key). One HEAD has takes the update's display, designations and extensions.
+        Only references a compose can show (to concepts) are removed.
         """
-        stored = {(reference.expression, reference.include): reference for reference in head.references.all()}
-        new_references = []
+        stored = {}
+        for reference in head.references.filter(reference_type='concepts').order_by('id'):
+            stored.setdefault(CollectionReference.clause_key(reference), []).append(reference)
+        new_references, kept = [], set()
         for reference in references:
-            existing = stored.get((reference.expression, reference.include))
+            existing = (stored.get(CollectionReference.clause_key(reference)) or [None])[0]
             if existing is None:
                 new_references.append(reference)
-            elif (existing.display, existing.concept_details) != (reference.display, reference.concept_details):
+                continue
+            kept.add(existing.id)
+            if (existing.display, existing.concept_details) != (reference.display, reference.concept_details):
                 existing.display, existing.concept_details = reference.display, reference.concept_details
                 existing.save(update_fields=['display', 'concept_details', 'updated_at'])
-        return new_references
+        return new_references, [
+            reference.id for references_ in stored.values() for reference in references_ if reference.id not in kept]
 
     @staticmethod
     def rebuild_expansion(head):
         """
         HEAD's default expansion rebuilt with its version locks, as when its rules change (Expansion.add_references),
-        once an update changed its own rule on retired concepts: its members were evaluated under the old one
+        after an update changed its own rule on retired concepts or took references away: its members were evaluated
+        before. A member that leaves moves HEAD's export key, as any removal from an expansion does.
         """
         expansion = head.expansion if head.expansion_uri else None
         if expansion is not None:
@@ -328,6 +347,13 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
     @staticmethod
     def get_meta(obj):
         return {'lastUpdated': obj.updated_at}
+
+    def to_internal_value(self, data):
+        """A modifier extension on the ValueSet itself changes what it means, and OCL knows none: refused"""
+        errors = modifier_errors('ValueSet', data)
+        if errors:
+            raise serializers.ValidationError({'modifierExtension': errors})
+        return super().to_internal_value(data)
 
 
 class ValueSetExpansionSerializer(ValueSetDetailSerializer):

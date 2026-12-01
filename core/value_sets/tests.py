@@ -457,14 +457,16 @@ class ValueSetTest(OCLAPITestCase):
             format='json'
         )
 
+        # the update's compose is what the value set says now: the reference it leaves out goes
         resource = response.data
         self.assertEqual(resource['version'], 'v2')
         self.assertEqual(resource['identifier'][0]['value'], f'/orgs/{self.org.mnemonic}/ValueSet/c1/')
-        self.assertEqual(len(resource['compose']['include']), 2)
-        self.assertEqual(resource['compose']['include'][1]['system'], 'http://some/url')
-        self.assertEqual(resource['compose']['include'][1]['version'], self.org_source_v2.version)
-        self.assertEqual(len(resource['compose']['include'][1]['concept']), 1)
-        self.assertEqual(resource['compose']['include'][1]['concept'][0]['code'], self.concept_2.mnemonic)
+        self.assertEqual(len(resource['compose']['include']), 1)
+        self.assertEqual(resource['compose']['include'][0]['system'], 'http://some/url')
+        self.assertEqual(resource['compose']['include'][0]['version'], self.org_source_v2.version)
+        self.assertEqual(len(resource['compose']['include'][0]['concept']), 1)
+        self.assertEqual(resource['compose']['include'][0]['concept'][0]['code'], self.concept_2.mnemonic)
+        self.assertFalse(self.collection.references.filter(code=self.concept_1.mnemonic).exists())
 
     def release_system(self):
         """FHIR shows code systems with a release: the org source's v2 is one."""
@@ -940,6 +942,11 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
                 ('compose.include[0].filter: it must be a list of objects', {'system': 'http://x.org', 'filter': 7}),
                 ('compose.include[0].concept[0].designation: it must be a list of objects',
                  {'system': 'http://x.org', 'concept': [{'code': 'A', 'designation': 'Alpha'}]}),
+                ('compose.include[0].modifierExtension: it must be a list of objects',
+                 {'system': 'http://x.org', 'modifierExtension': 7}),
+                ('compose.include[0]: it lists codes or has filters, not both', {
+                    'system': 'http://x.org', 'concept': [{'code': 'A'}],
+                    'filter': [{'property': 'concept_class', 'op': '=', 'value': 'Misc'}]}),
         ):
             with self.subTest(message):
                 response = self.write({'include': [include]})
@@ -994,6 +1001,7 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
         whole = {'include': [{'system': self.source.canonical_url}]}
         self.assertEqual(self.write(whole).status_code, 201)
         self.assertEqual(self.members(self.head()), {'A', 'R'})
+        removal_before = self.head().last_child_removal_at
 
         response = self.update({**whole, 'inactive': False})
 
@@ -1001,6 +1009,8 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
         self.assertEqual(self.members(self.head()), {'A'})
         self.assertEqual(
             self.members(Collection.objects.get(user=self.user, mnemonic='vs', version='2')), {'A'})
+        # its export, which lists R, is no longer current
+        self.assertNotEqual(self.head().last_child_removal_at, removal_before)
 
     def test_an_update_s_filters_are_checked_in_its_head_s_namespace(self):
         """As adding a reference through the API checks them in the collection's: the code system its owner's URL
@@ -1028,3 +1038,50 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
             path=f'{path}vs/')
 
         self.assertEqual(response.status_code, 200, response.data)
+
+    def test_a_modifier_extension_on_the_value_set_itself_is_refused(self):
+        response = self.client.post(
+            f'/users/{self.user.mnemonic}/ValueSet/', {
+                'resourceType': 'ValueSet', 'id': 'vs', 'url': 'http://example.org/vs', 'version': '1',
+                'status': 'active', 'name': 'vs', 'compose': {'include': [{'system': self.source.canonical_url}]},
+                'modifierExtension': [{'url': 'http://example.org/modifier', 'valueBoolean': True}]
+            }, HTTP_AUTHORIZATION='Token ' + self.user.get_token(), format='json')
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn("ValueSet: the modifier extension 'http://example.org/modifier'", str(response.data))
+        self.assertFalse(Collection.objects.filter(user=self.user, mnemonic='vs').exists())
+
+    def test_clauses_that_share_an_expression_are_kept_apart(self):
+        """All of a code system but what a value set holds: the include and the exclude both say the code system"""
+        system, imported = self.source.canonical_url, 'http://example.org/ValueSet/other'
+        compose = {'include': [{'system': system}], 'exclude': [{'system': system, 'valueSet': [imported]}]}
+        response = self.write(compose)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(self.head().references.count(), 2)
+        self.assertEqual(
+            {key: value for key, value in response.data['compose'].items() if key in ('include', 'exclude')}, compose)
+
+    def test_an_update_s_compose_replaces_head_s(self):
+        """What it leaves out goes, from HEAD and the new version: a code listed from another version is not kept"""
+        system = self.source.canonical_url
+        self.assertEqual(self.write({'include': [
+            {'system': system, 'version': '1', 'concept': [{'code': 'A'}]}]}).status_code, 201)
+
+        response = self.update({'include': [{'system': system, 'version': '2', 'concept': [{'code': 'A'}]}]})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        for version in ('HEAD', '2'):
+            references = Collection.objects.get(user=self.user, mnemonic='vs', version=version).references
+            self.assertEqual(list(references.values_list('version', 'code')), [('2', 'A')], version)
+        self.assertEqual(response.data['compose']['include'], [{'system': system, 'version': '2', 'concept': [
+            {'code': 'A'}]}])
+        self.assertEqual(self.members(self.head()), {'A'})
+
+    def test_a_listed_code_s_ocl_only_keys_are_not_read(self):
+        """A pinned concept version (resource_version) isn't part of a FHIR listed code"""
+        response = self.write({'include': [
+            {'system': self.source.canonical_url, 'concept': [{'code': 'A', 'resource_version': '123'}]}]})
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertIsNone(self.head().references.get().resource_version)

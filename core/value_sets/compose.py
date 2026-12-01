@@ -14,7 +14,8 @@ def compose_errors(compose):
     Why a compose can't be used as written, as messages that name where: an element that isn't the object or list
     FHIR makes it; a modifier extension, which changes what an element means and which OCL doesn't know (on the
     compose, an include or exclude, a listed code, its designations or a filter); a filter with no value; codes or
-    filters with no code system (FHIR R4's vsd-2: what they select from is undefined).
+    filters with no code system (FHIR R4's vsd-2: what they select from is undefined); codes and filters together
+    (vsd-3).
     """
     if not isinstance(compose, dict):
         return ['compose: it must be an object.']
@@ -37,6 +38,8 @@ def compose_errors(compose):
             concepts, filters = item.get('concept') or [], item.get('filter') or []
             if (concepts or filters) and not item.get('system'):
                 errors.append(f'{path}: codes and filters need the code system they come from (system).')
+            if concepts and filters:  # FHIR R4's vsd-3
+                errors.append(f'{path}: it lists codes or has filters, not both.')
             for position, concept in enumerate(concepts):
                 errors += modifier_errors(f'{path}.concept[{position}]', concept)
                 for which, designation in enumerate(concept.get('designation') or []):
@@ -69,11 +72,15 @@ def shape_errors(path, item):
 
 
 def modifier_errors(path, element):
-    if not isinstance(element, dict):
+    """An element's modifier extensions, each refused; a modifierExtension that isn't a list of objects, refused"""
+    modifiers = element.get('modifierExtension') if isinstance(element, dict) else None
+    if modifiers is None:
         return []
+    if not isinstance(modifiers, list) or not all(isinstance(modifier, dict) for modifier in modifiers):
+        return [f'{path}.modifierExtension: it must be a list of objects.']
     return [
-        f"{path}: the modifier extension '{get(extension, 'url')}' isn't supported, so the value set can't be read."
-        for extension in element.get('modifierExtension') or []]
+        f"{path}: the modifier extension '{modifier.get('url')}' isn't supported, so the value set can't be read."
+        for modifier in modifiers]
 
 
 def concept_details(concept):

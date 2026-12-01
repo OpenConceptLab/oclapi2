@@ -360,7 +360,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             return None
         return [REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT.format(self.name, ', '.join(looping))]
 
-    def add_references(self, references, user=None, _async=False):
+    def add_references(self, references, user=None, _async=False, by_clause=False):  # pylint: disable=too-many-locals
+        """by_clause: references that differ only in including or excluding, or in the value sets they intersect with,
+        are kept apart, not deduplicated by their expression, which doesn't say either (a FHIR compose's clauses)"""
         errors = {}
         unapplied_errors = {}
         added_references = []
@@ -378,7 +380,7 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 # a cascade-and-transform reference whose value set can't be applied generates nothing: say why
                 unapplied_errors[reference.expression] = [self.get_unapplied_valueset_message(reference)]
             total_references += generated
-        total_references = CollectionReference.dedupe_by_expression(total_references)
+        total_references = CollectionReference.dedupe_by_expression(total_references, by_clause)
         for reference in total_references:
             reference.collection = self
             reference.created_by = user
@@ -1162,8 +1164,16 @@ class CollectionReference(models.Model):
         return queryset
 
     @staticmethod
-    def dedupe_by_expression(references):
-        return list({reference.expression: reference for reference in references}.values())
+    def dedupe_by_expression(references, by_clause=False):
+        """One of each expression; by_clause, one of each clause_key"""
+        key = CollectionReference.clause_key if by_clause else (lambda reference: reference.expression)
+        return list({key(reference): reference for reference in references}.values())
+
+    @staticmethod
+    def clause_key(reference):
+        """What tells a FHIR compose's clauses apart besides their expression: including or excluding, and the value
+        sets they intersect with"""
+        return reference.expression, reference.include, tuple(reference.valueset or ())
 
     def __get_repo_and_resource_version(self, resource, is_intensional, is_extensional, locked_version=None):
         if locked_version:
