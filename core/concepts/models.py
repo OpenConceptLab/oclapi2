@@ -1480,8 +1480,8 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         return self.get_version_hierarchy_queryset(  # deleted rows are no part of a version's hierarchy here
             relation, repo_version, Concept.objects.filter(**filters, is_active=True), as_at_head=is_collection)
 
-    def get_hierarchy_ids(self):
-        """This concept's rows whose hierarchy links count as its own: itself, its HEAD and its latest version."""
+    def get_same_content_ids(self):
+        """This concept's rows with its content: itself, and for HEAD or the latest version, both of them."""
         ids = {self.id}
         if self.is_latest_version:
             ids.add(self.versioned_object_id)
@@ -1490,6 +1490,38 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
             if latest_version:
                 ids.add(latest_version.id)
         return ids
+
+    def get_hierarchy_ids(self):
+        """This concept's rows whose hierarchy links count as its own: itself, its HEAD and its latest version."""
+        return self.get_same_content_ids()
+
+    def get_collection_versions_holding(self, user, owner_filters=None, released=None, any_version=False):
+        """
+        The collection versions `user` can view whose default expansion holds this concept's content
+        (get_same_content_ids), or with any_version any row of it. An expansion a version no longer uses isn't its
+        content. Each is annotated with concept_version_url, the uri of the row it holds: one with this content if it
+        holds several, else the newest. owner_filters narrows them to an owner (None: every owner).
+        """
+        from core.collections.models import Collection, Expansion
+        same_ids = self.get_same_content_ids()
+        held_ids = list(Concept.objects.filter(
+            versioned_object_id=self.versioned_object_id).values_list('id', flat=True)) if any_version else same_ids
+        held_rows = Expansion.concepts.through.objects.filter(concept_id__in=held_ids)
+        # from the rows held to their expansions: a join on the expansion's version and uri together is misestimated
+        default_expansion = Expansion.objects.filter(
+            collection_version_id=OuterRef('id'), uri=OuterRef('expansion_uri'),
+            id__in=held_rows.values('expansion_id'))
+        held = held_rows.filter(
+            expansion__collection_version_id=OuterRef('id'), expansion__uri=OuterRef('expansion_uri')
+        ).order_by(
+            models.Case(models.When(concept_id__in=same_ids, then=0), default=1), '-concept_id'
+        ).values('concept__uri')[:1]
+        queryset = Collection.objects.filter(Exists(default_expansion), **(owner_filters or {})).select_related(
+            'organization', 'user').annotate(concept_version_url=Subquery(held))
+        queryset = Collection.annotate_prev_version_uri(queryset)
+        if released is not None:
+            queryset = queryset.filter(released=released)
+        return Collection.get_viewable(queryset, user)
 
     def get_hierarchy_related_queryset(self, relation):
         """

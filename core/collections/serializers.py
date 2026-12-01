@@ -158,6 +158,8 @@ class CollectionVersionListSerializer(ExpansionHealthSummaryMixin, ModelSerializ
     checksums = SerializerMethodField()
     external_exports = SerializerMethodField()
     expansion_health = SerializerMethodField()
+    # only where a concept's collection versions annotate it: elsewhere the field is left out
+    concept_version_url = CharField(read_only=True)
 
     class Meta:
         model = Collection
@@ -165,7 +167,7 @@ class CollectionVersionListSerializer(ExpansionHealthSummaryMixin, ModelSerializ
             'type', 'short_code', 'name', 'url', 'canonical_url', 'owner', 'owner_type', 'owner_url', 'version',
             'created_at', 'id', 'collection_type', 'updated_at', 'released', 'retired', 'version_url',
             'previous_version_url', 'autoexpand', 'expansion_url', 'checksums', 'external_exports', 'verification',
-            'expansion_health'
+            'expansion_health', 'concept_version_url'
         )
         list_serializer_class = ValueSetAccessListSerializer
 
