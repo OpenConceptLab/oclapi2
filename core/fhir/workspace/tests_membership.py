@@ -713,6 +713,37 @@ class StoredImportWithinIncludeTest(StoredContentMixin, OCLTestCase):
         self.assertFalse(answer['result'], answer)
         self.assertNotIn('vs-invalid', str(kinds(answer)))
 
+    def test_an_import_open_only_in_a_release_the_intersection_doesnt_keep_leaves_the_exclusions_to_decide(self):
+        """A stored import pinned to S|1; a carried import of S, which alone reads S|2 under system-version, a fragment
+        without the code; the value set excluding the code in S|1: no member, as $expand has it"""
+        stored_releases(newer=('c1',), versions=('1',))
+        Source.objects.filter(canonical_url=STORED, version='2').update(content_type='fragment')
+        whole = value_set('whole-s', {'system': STORED})
+        parameters = (('system-version', f'{STORED}|2'),)
+        for excluded in (False, True):
+            with self.subTest(excluded=excluded):
+                carried = value_set(f'pinned-then-fragment-{excluded}', {'valueSet': [STORED_VS, whole['url']]},
+                                    exclude=[{'system': STORED, 'version': '1', 'concept': [{'code': 'c2'}]}]
+                                    if excluded else [])
+                held = self.agree(carried, *parameters, resources=[whole])
+                self.assertEqual(held['c2'], not excluded)
+                answer = validate_with_stored([whole, carried], ('url', carried['url']),
+                                              ('coding', coding(STORED, 'c2')), *parameters)
+                self.assertEqual(('error', 'not-in-vs', 'None_of_the_provided_codes_are_in_the_value_set_one',
+                                  ('Coding.code',)) in kinds(answer), excluded, answer)
+
+    def test_an_unknown_version_a_version_parameter_names_is_reported_as_for_a_carried_include(self):
+        stored_releases()
+        parameters = (('coding', coding(STORED, 'c1')), ('system-version', f'{STORED}|9'))
+        importing = value_set('imports-unknown-version', {'valueSet': [STORED_VS]})
+        including = value_set('includes-unknown-version', {'system': STORED})
+        answers = [validate_with_stored([carried], ('url', carried['url']), *parameters)
+                   for carried in (importing, including)]
+        self.assertEqual(answers[0].get('x-caused-by-unknown-system'), f'{STORED}|9', answers[0])
+        self.assertEqual([(answer['result'], answer.get('x-caused-by-unknown-system'), kinds(answer))
+                          for answer in answers][0], [(answer['result'], answer.get('x-caused-by-unknown-system'),
+                                                       kinds(answer)) for answer in answers][1])
+
     def test_every_release_an_intersection_keeps_is_checked(self):
         stored_releases(versions=('1', None))
         listing = value_set('both-releases', {'system': STORED, 'version': '1', 'concept': [{'code': 'c1'}]},
