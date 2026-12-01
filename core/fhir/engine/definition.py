@@ -149,12 +149,13 @@ def code_system_resolution(context, workspace, system, version=None, rules=True)
 
 def located(workspace, resolution, code):
     """The concept a code system resolution's reader has for a code, when OCL's rows of a carried code system have the
-    code (has_code); None otherwise."""
+    code (has_code); else a code in one of its reserved code spaces that no concept defines (CodeSystemProvider
+    .reserved); None otherwise."""
     row = getattr(resolution, 'source_version', None)
-    if row is not None and workspace.carried_resource(row) is not None and \
-            not has_code(workspace, row, code, resolution.provider):
-        return None
-    return resolution.provider.locate(code)
+    provider = resolution.provider
+    found = None if row is not None and workspace.carried_resource(row) is not None and \
+        not has_code(workspace, row, code, provider) else provider.locate(code)
+    return found if found is not None else provider.reserved(code)
 
 
 def has_code(workspace, version, code, provider=None):

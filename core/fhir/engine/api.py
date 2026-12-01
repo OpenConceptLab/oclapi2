@@ -13,10 +13,11 @@ from collections import namedtuple
 # One designation of a concept, as the engine reads them (core.fhir.engine.designations.Designations takes these):
 # is_display (the concept's display itself), status ('active', or a standards-status such as 'deprecated'),
 # language (a BCP-47 tag, '' or None when it has none), use (a FHIR Coding dict, or None), value (the text), and the
-# designation's own extensions (a list of FHIR extension dicts); and inherited, whether the language is the code
-# system's because the designation states none ($expand doesn't repeat it)
-Designation = namedtuple('Designation', 'is_display status language use value extensions inherited',
-                         defaults=(False,))
+# designation's own extensions (a list of FHIR extension dicts); inherited, whether the language is the code
+# system's because the designation states none ($expand doesn't repeat it); and source, the canonical (url|version) of
+# the supplement it comes from, None for the code system's own
+Designation = namedtuple('Designation', 'is_display status language use value extensions inherited source',
+                         defaults=(False, None))
 
 DISPLAY_USE = {'system': 'http://terminology.hl7.org/CodeSystem/designation-usage', 'code': 'display'}
 CONCEPT_PROPERTIES = 'http://hl7.org/fhir/concept-properties'
@@ -80,7 +81,7 @@ class CodeSystemProvider(ABC):  # pylint: disable=too-many-public-methods
         return []
 
     def supplements(self):
-        """The supplements applied to it: always none this round."""
+        """The canonicals (url|version) of the supplements applied to it, in the order they apply."""
         return []
 
     # --- its concepts ---
@@ -127,6 +128,17 @@ class CodeSystemProvider(ABC):  # pylint: disable=too-many-public-methods
         return []
 
     def item_weight(self, concept):  # pylint: disable=unused-argument
+        return None
+
+    def reserved(self, code):  # pylint: disable=unused-argument
+        """A code in one of its reserved code spaces that no concept defines, as a concept handle, when the caller found
+        no concept with the code; None for any other (core.fhir.engine.supplemented)."""
+        return None
+
+    def display_rule(self, concept):  # pylint: disable=unused-argument
+        """How strictly a display given for the concept is checked: None, as a display the code system gives;
+        'warning' when another display is only a warning; 'any' when any display is valid (core.fhir.engine
+        .supplemented)."""
         return None
 
     # --- the hierarchy: each a sequence (len(), indexing and reversed() work; it may read lazily) ---

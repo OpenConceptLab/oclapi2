@@ -54,7 +54,7 @@ MESSAGES = {
                                     "validated against a supplement",
         VALUESET_SUPPLEMENT_MISSING="Required supplement not found: {supplement}",
         supplement_not_supported="The supplement '{supplement}' of the code system '{system}' would be used here, "
-                                 "and this server doesn't support code system supplements yet: send the request "
+                                 "where this server doesn't support code system supplements yet: send the request "
                                  "without it",
         MSG_DEPRECATED="The {resource} {canonical} is deprecated",
         MSG_DRAFT_SRC_STATUS="The {resource} {canonical} is a draft",
@@ -165,6 +165,8 @@ MESSAGES = {
         expand_no_definition="The value set '{value_set}' has an expansion but no definition (compose): an "
                              "expansion is made from a definition, and one given without it isn't reused",
         expand_unclosed="The expansion is incomplete: it includes codes that can't all be listed",
+        expand_unclosed_reserved="The expansion is incomplete: the code system {systems} reserves code spaces for "
+                                 "codes its users define, which are members but can't all be listed",
         subsumes_content="The code system '{system}' has content '{content}', so it doesn't hold the concepts "
                          "$subsumes compares",
         translate_no_concept="$translate needs the concept to translate: sourceCode and sourceSystem, sourceCoding "

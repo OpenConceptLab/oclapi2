@@ -30,8 +30,9 @@ from core.fhir.engine.params import value_set_parameters
 from core.fhir.ops.concepts import code_system, fhir_code, stored_codes
 from core.fhir.resolve import UnresolvedError, as_stored
 from core.code_systems.constants import SUPPLEMENT_GLOBAL_EXTENSION
+from core.fhir.engine.context import is_global_supplement
 from core.fhir.workspace.loader import CONTAINED_PREFIX, MAX_STORED, Loader, WorkspaceUnsupported, storage_label, \
-    extension_value
+    declared_supplements, extension_value
 from core.sources.models import Source
 from core.sources.reserved_codes import locate as locate_reserved
 from core.sources.supplements import canonical_of
@@ -213,6 +214,11 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
         self.built = {}  # collection version id: its expansion
         self.building = []  # the collection versions being built, outermost first
         self.base_shows = {}  # (repo version class name, id): whether the request's base shows its content (shows)
+        # the value set version the request answers for, whose declared supplements apply to what it reads (D10)
+        self.declaring = None
+        # collection version id: {id: code system version} its evaluations here used (Expansion.supplement_bases), kept
+        # while supplements may apply to them (note_bases)
+        self.used_bases = {}
 
     @contextmanager
     def open(self):
@@ -563,6 +569,7 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
                     self.built[key] = Expansion.build_at_request_time(
                         version, self.evaluation, self.expansion_parameters(version))
                 self.refuse_loops(self.built[key])
+                self.note_bases(version, self.built[key])
             finally:
                 self.building.pop()
         expansion = self.built[key]
@@ -819,7 +826,35 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
         with self.evaluation.narrowed_to(codes):
             expansion.add_references(references, index=False, is_adding_all=not exclusions, evaluation=self.evaluation)
         self.refuse_loops(expansion)
+        self.note_bases(version, expansion)
         return expansion
+
+    @cached_property
+    def has_supplements(self):
+        """Whether a supplement may apply in the request: it names one, carries a global one (with a url or not, as the
+        stored-import refusal reads them: TxContext.refuse_stored_supplements), or carries a value set (or contains
+        one) that declares one"""
+        value_sets = [*self.resources.all('ValueSet'), self.resources.inline_value_set]
+        value_sets += [item for resource in value_sets if resource is not None
+                       for item in resource.get('contained') or [] if isinstance(item, dict)]
+        return bool(self.supplements) or any(map(is_global_supplement, self.resources.all('CodeSystem'))) or any(
+            declared_supplements(resource) for resource in value_sets if resource is not None)
+
+    def note_bases(self, version, expansion):
+        """The code system versions an expansion of a collection version used (Expansion.supplement_bases), kept for
+        it when a supplement may apply in the request (has_supplements): what the supplements it declares, and those
+        the request names, must apply to (core.fhir.engine.supplemented)"""
+        if self.has_supplements:
+            self.used_bases.setdefault(version.id, {}).update(
+                (base.id, base) for base in expansion.supplement_bases())
+
+    def bases_of(self, version=None):
+        """The code system versions the evaluations of a collection version used (note_bases), else of every one:
+        None for one never evaluated here"""
+        if version is not None:
+            found = self.used_bases.get(version.id)
+            return None if found is None else list(found.values())
+        return list({key: base for found in self.used_bases.values() for key, base in found.items()}.values())
 
     def import_of(self, importer, version):
         """

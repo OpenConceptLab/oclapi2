@@ -19,6 +19,13 @@ in the request's workspace (core.fhir.workspace).
   set uses it: because it says so, by the server's default (a warning), or because a version parameter made it.
   check-system-version that disagrees with the version used is an error.
 - A code system that is a fragment can't say a code isn't in it: such a code is accepted, with a warning.
+- Supplements: those the request names (useSupplement), those the value set declares (valueset-supplement) and the
+  global ones the request carries apply to the code systems they supplement, so a display a supplement in use gives is
+  valid (core.fhir.engine.supplemented). One named or declared that applies to none of the code system versions used is
+  VALUESET_SUPPLEMENT_MISSING. A value set OCL stores is read as stored, so a supplement is refused there.
+- A code in a reserved code space that no concept defines is a code of its code system: valid, with the display of
+  the extension-codes supplement in use that defines it (another display is an error when that supplement is global,
+  else a warning), or its space's default display, a placeholder any display may stand in for.
 - Notes on the status of the code systems and value sets used (draft, experimental, deprecated, withdrawn), a
   case-only difference in a code and a code in a fragment are issues that don't make the message.
 """
@@ -27,13 +34,15 @@ from collections import namedtuple
 from core.fhir.engine import messages
 from core.fhir.engine.context import StoredRepository
 from core.fhir.engine.designations import Designations
-from core.fhir.engine.outcome import Issues
+from core.fhir.engine.outcome import Issue, Issues
 from core.fhir.engine.params import ParameterError
 from core.fhir.engine.resources import is_absolute_url
 from core.fhir.engine.versions import is_wildcard, matches as version_matches, newest, pick
 from core.collections.models import Collection
 from core.fhir.engine.definition import code_system_resolution, located
-from core.fhir.workspace.membership import membership_of, target_value_set
+from core.fhir.workspace.membership import definitions_of, membership_of, target_value_set
+from core.fhir.engine.supplemented import DISPLAY_ANY, DISPLAY_WARNS, check_imports, definition_bases, require_applied
+from core.fhir.workspace.readers import readers_of
 from core.fhir.workspace.requests import request_workspace
 
 # Issues that report something without being a reason for the answer: they never make the message
@@ -77,6 +86,7 @@ class Check:
         self.unknown = None  # (x-unknown-system or x-caused-by-unknown-system, the canonical)
         self.unknown_system = None  # (system, version) of an unknown code system: its issue depends on the others
         self.stored = None  # the StoredRepository the stored path answers for, when the engine can't read it
+        self.source_version = None  # the version its code system resolved to, when it did
         self.weighed = set()  # the versions of its code system the coding was weighed against (a code in several)
         self.issues = []
 
@@ -244,6 +254,7 @@ class Validation:
         coding = check.coding
         resolution = self.code_system(check.system, coding.version, rules=rules)
         check.stored = resolution.stored
+        check.source_version = getattr(resolution, 'source_version', None) or check.source_version
         if resolution.reason == 'unknown-system':
             check.unknown = ('x-caused-by-unknown-system' if decides else 'x-unknown-system', check.system)
             check.unknown_system = (check.system, coding.version)  # its issue depends on the others (coding_issues)
@@ -276,8 +287,10 @@ class Validation:
             check.add('error', 'business-rule', 'code-rule', 'ABSTRACT_CODE_NOT_ALLOWED', 'code', system=check.system,
                       code=coding.code)
             check.out()
-        if coding.display:
-            check_display(check, designations, self.languages, self.params.lenient_display_validation)
+        rule = provider.display_rule(concept)  # a reserved code's display may be a placeholder, or one of several
+        if coding.display and rule != DISPLAY_ANY:
+            check_display(check, designations, self.languages,
+                          self.params.lenient_display_validation or rule == DISPLAY_WARNS)
 
     @staticmethod
     def status(check, provider, concept):
@@ -353,6 +366,8 @@ class Validation:
         concept = located(self.context.workspace, resolution, check.coding.code)
         if concept is None:
             self.unknown_code(check, provider)
+            if check.member is False and not coding.version:  # not in it: no version it's of (its issue names one)
+                check.version = None
             return
         check.member = True
         self.concept(check, provider, concept)
@@ -624,6 +639,30 @@ def used_systems(checks):
             for version in {check.version} | check.weighed]
 
 
+def used_versions(workspace, checks):
+    """The code system versions the codings were checked in: of the concept found (its reader's), else of the code
+    system the coding names as it resolved; those a supplement the request names, or the value set declares, must apply
+    to (core.fhir.engine.supplemented.require_applied)."""
+    found = readers_of(workspace).versions_of([check.provider for check in checks if check.provider is not None])
+    found += [check.source_version for check in checks if check.provider is None and
+              check.source_version is not None and all(version.id != check.source_version.id for version in found)]
+    return found
+
+
+def membership_checking_supplements(context, workspace, value_set):
+    """The value set's membership (membership_of); when reading it fails (a filter OCL can't apply, say), a
+    supplement it, or one it imports, declares, or the request names, that applies to none of the code system versions
+    its definitions resolve to is the reason given first (VALUESET_SUPPLEMENT_MISSING): one that would have given the
+    property filtered on, say."""
+    try:
+        return membership_of(context, workspace, value_set)
+    except Issue:
+        definition = definitions_of(context, workspace).read(value_set)
+        require_applied(workspace, definition_bases(definition), workspace.declaring)
+        check_imports(workspace, definition, definition_bases)
+        raise
+
+
 def code_system_target(context):
     """The code system CodeSystem/$validate-code validates against, (url, version): url and version, else the
     inline codeSystem's; (None, None) when the request names none."""
@@ -638,14 +677,14 @@ def checked_in_code_systems(parameters, context, codings_read, target=(None, Non
     """Each coding in its code system (target: the code system (url, version) all must be of), as the output
     parameters, over the request's workspace. codings_read: (form, [Coding], the CodeableConcept as given)."""
     form, codings, given = codings_read
-    with request_workspace(context, parameters, context.stored.resolver):
+    with request_workspace(context, parameters, context.stored.resolver) as workspace:
         validation = Validation(context, target=target)
         checks = [Check(coding) for coding in codings]
         for check in checks:
             context.check_time()
             validation.in_code_system(check)
         context.check_time()
-        context.refuse_supplements(systems=used_systems(checks))
+        require_applied(workspace, used_versions(workspace, checks))
         if form != 'CodeableConcept' and checks and checks[0].stored is not None:
             return checks[0].stored
         return validation.answer(form, checks, given)
@@ -698,7 +737,10 @@ def validate_value_set(parameters, context):
         stored = isinstance(value_set, StoredRepository)
         if stored and not several_codings(params):
             return value_set  # the stored path answers, as it does without the request's resources
-        compose = membership_of(context, workspace, value_set)
+        if not stored:  # its declared supplements apply to its codes
+            workspace.declaring = workspace.version_loaded(value_set)
+        compose = membership_checking_supplements(context, workspace, value_set) if not stored else \
+            membership_of(context, workspace, value_set)
         form, codings, given = codings_of(params)
         validation = Validation(context, compose)
         checks = [Check(coding) for coding in codings]
@@ -706,8 +748,9 @@ def validate_value_set(parameters, context):
             context.check_time()
             validation.in_value_set(check)
         context.check_time()
-        context.refuse_supplements(None if stored else value_set, systems=used_systems(checks))
-        for imported in compose.reachable():  # a supplement an imported one names is used too
-            if imported.resource is not None and imported.resource is not value_set:
-                context.refuse_supplements(imported.resource)
+        if stored:  # read as stored, which OCL doesn't present supplemented yet: a supplement is refused
+            context.refuse_supplements(systems=used_systems(checks))
+        else:
+            require_applied(workspace, used_versions(workspace, checks), workspace.declaring)
+            check_imports(workspace, compose.definition)
         return validation.answer(form, checks, given)

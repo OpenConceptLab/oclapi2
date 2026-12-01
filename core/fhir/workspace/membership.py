@@ -32,6 +32,7 @@ from core.fhir.engine.definition import DefinitionReader, StoredImport, ValueSet
     filter_refusal, has_code, unique
 from core.fhir.parameters import Coding
 from core.fhir.stored import StoredCodeSystemProvider, StoredValueSet, release_of, value_set_status
+from core.fhir.engine.supplemented import refuse_on_stored
 from core.fhir.workspace.readers import readers_of
 from core.fhir.workspace.workspace import stored_forms
 
@@ -443,8 +444,10 @@ class StoredMembership:
         if not found:
             return Membership(False, [], [])
         concept, release = found
-        provider = StoredCodeSystemProvider(release_of(concept, release), self.context.stored.resolver, system,
-                                            self.context.deadline)
+        version = release_of(concept, release)
+        if self.context.workspace is not None:  # read as stored: a supplement that would apply is refused
+            refuse_on_stored(self.context.workspace, version, system=system)
+        provider = StoredCodeSystemProvider(version, self.context.stored.resolver, system, self.context.deadline)
         return Membership(True, [Member(system, release, code, provider, provider.own(concept), None, None)], [])
 
     def systems_for_code(self, code):
