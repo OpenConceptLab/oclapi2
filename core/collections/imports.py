@@ -20,9 +20,10 @@ import. Without those rules a value set reference reads the imported version's d
   (4) it read no other value set. An expansion records which value set versions it read, not what they held then, so
       nothing about what it took from them, however deep (the versions they used, their loops), can be checked: such
       an expansion is always evaluated again, from what those value sets hold now.
-  (5) no code system supplement may apply where it's evaluated now (ExpansionEvaluation.asks_supplements: one the
-      request names, one the version declares, or one applied by default): a filter on a property a supplement
-      declares reads its values (core.sources.supplements), which its default expansion, built without them, didn't.
+  (5) no code system supplement applies, where it's evaluated now, to a source version it used
+      (ExpansionEvaluation.supplements_for: one the request names, one the version declares, or one applied by
+      default): a filter on a property a supplement declares reads its values (core.sources.supplements), which its
+      default expansion, built without them, didn't.
   Otherwise the imported version's references are evaluated again, in an expansion that isn't kept
   (Expansion.build_at_request_time). Within an evaluation open at request time that expansion lasts as long as the
   evaluation; otherwise it's built in one opened for it, rolled back once its members are read (EvaluatedImport). What
@@ -368,7 +369,13 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
             and (stored.versions_apart or self.uses_one_version_per_source(stored)) and \
             not self.uses_own_url(version, stored) and \
             self.versions_hold(version, stored) and not self.resolves_now(stored) and \
-            not self.evaluation.asks_supplements(version)
+            not self.supplemented(version, stored)
+
+    def supplemented(self, version, stored):
+        """(5): whether a supplement applies, where the version is evaluated now, to a source version its default
+        expansion used; nothing is read when none may (ExpansionEvaluation.asks_supplements)"""
+        return self.evaluation.asks_supplements(version) and any(
+            self.evaluation.supplements_for(base, version) for base in stored.recorded_source_versions)
 
     @staticmethod
     def uses_one_version_per_source(expansion):
