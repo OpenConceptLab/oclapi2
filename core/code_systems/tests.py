@@ -1,6 +1,5 @@
 import json
 
-from django.conf import settings
 from django.test import override_settings
 from fhir.resources.R4B.codesystem import CodeSystem
 from mock.mock import patch, Mock
@@ -10,6 +9,7 @@ from core.code_systems.converter import CodeSystemConverter
 from core.code_systems.serializers import CodeSystemDetailSerializer
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
+from core.concepts.constants import ANY_LANGUAGE
 from core.concepts.models import Concept, ConceptName
 from core.concepts.tests.factories import ConceptFactory
 from core.fhir.serializers import SUBSETTED
@@ -919,15 +919,131 @@ class CodeSystemSupplementTest(OCLTestCase):
         self.assertEqual(
             self.read()['concept'][0], {'code': 'A00', 'display': 'Choléra', 'designation': [designation]})
 
-    def test_a_supplement_concept_without_a_name_is_refused_not_dropped(self):
-        """OCL keeps a concept only with a name, and a supplement's write makes none up: the whole write is a 400."""
+    def test_a_supplement_concept_without_a_name_is_kept(self):
+        """A supplement concept may add only properties or extensions to its code: it's kept with no name"""
         response = self.write(concept=[
             {'code': 'A00', 'designation': [{'language': 'fr', 'value': 'Choléra'}]},
             {'code': 'A01', 'property': [{'code': 'inactive', 'valueBoolean': False}]}])
+        self.assertEqual(response.status_code, 201, response.data)
 
+        self.assertEqual(self.names('A01'), [])
+        self.assertEqual(self.read()['concept'][1], {'code': 'A01'})
+
+    def test_a_supplement_concepts_properties_are_kept(self):
+        response = self.write(concept=[{'code': 'A01', 'property': [
+            {'code': 'weight', 'valueDecimal': 1.2}, {'code': 'label', 'valueString': 'a.'}]}])
+        self.assertEqual(response.status_code, 201, response.data)
+
+        for source in (self.head(), Source.objects.get(mnemonic='icd10-fr', version='1', user=self.user)):
+            concept = source.get_concepts_queryset().get(mnemonic='A01')
+            self.assertEqual(concept.extras, {'weight': 1.2, 'label': 'a.'})
+
+    def test_an_update_writes_a_supplement_concepts_properties_again(self):
+        declared = [{'code': 'weight', 'type': 'decimal'}]
+        weight = [{'code': 'weight', 'valueDecimal': 1.2}]
+        response = self.write(property=declared, concept=[{'code': 'A01', 'property': weight}])
+        self.assertEqual(response.status_code, 201, response.data)
+        response = self.write('put', version='2', property=declared, concept=[{'code': 'A01', 'property': []}])
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual((self.extras('1'), self.extras('2'), self.extras('HEAD')), ({'weight': 1.2}, {}, {}))
+
+    def extras(self, version, code='A01'):
+        return Source.objects.get(mnemonic='icd10-fr', version=version, user=self.user).get_concepts_queryset().get(
+            mnemonic=code).extras
+
+    def test_an_update_keeps_a_supplement_concepts_other_extras(self):
+        declared = [{'code': 'weight', 'type': 'decimal'}]
+        response = self.write(property=declared, concept=[
+            {'code': 'A01', 'display': 'Choléra', 'property': [{'code': 'weight', 'valueDecimal': 1.2}]}])
+        self.assertEqual(response.status_code, 201, response.data)
+        Concept.objects.filter(parent__mnemonic='icd10-fr', mnemonic='A01').update(
+            extras={'weight': 1.2, 'ui': {'color': 'blue'}})
+        response = self.write('put', version='2', property=declared, concept=[{'code': 'A01', 'display': 'Kolera'}])
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.extras('HEAD'), {'ui': {'color': 'blue'}})
+
+    def test_an_update_that_drops_a_declaration_clears_its_values(self):
+        declared = [{'code': 'weight', 'type': 'decimal'}]
+        weight = [{'code': 'weight', 'valueDecimal': 1.2}]
+        self.assertEqual(self.write(property=declared, concept=[{'code': 'A01', 'property': weight}]).status_code, 201)
+        Concept.objects.filter(parent__mnemonic='icd10-fr', mnemonic='A01').update(
+            extras={'weight': 1.2, 'ui': {'color': 'blue'}})
+        response = self.write('put', version='2', property=[], concept=[{'code': 'A01', 'property': []}])
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.extras('HEAD'), {'ui': {'color': 'blue'}})
+
+    def test_an_update_that_says_nothing_of_properties_keeps_the_supplements_declarations(self):
+        declared = [{'code': 'weight', 'type': 'decimal'}]
+        weight = [{'code': 'weight', 'valueDecimal': 1.2}]
+        self.assertEqual(self.write(property=declared, concept=[{'code': 'A01', 'property': weight}]).status_code, 201)
+        response = self.write('put', version='2', title='ICD-10 fr, 2')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual([item['code'] for item in self.head().properties], ['weight'])
+        self.assertEqual(self.read()['concept'][0]['property'], weight)
+
+    def test_a_supplement_read_and_written_back_keeps_its_concepts_properties(self):
+        declared = [{'code': 'weight', 'type': 'decimal'}, {'code': 'label', 'type': 'string'}]
+        values = [{'code': 'weight', 'valueDecimal': 1.2}, {'code': 'label', 'valueString': 'a.'}]
+        response = self.write(property=declared, concept=[{'code': 'A01', 'display': 'Choléra', 'property': values}])
+        self.assertEqual(response.status_code, 201, response.data)
+        resource = self.read()
+        self.assertEqual([item['code'] for item in resource['property'] if item['code'] != 'inactive'],
+                         ['weight', 'label'])
+        self.assertEqual(resource['concept'][0]['property'], values)
+
+        response = self.write('put', version='2', property=resource['property'], concept=resource['concept'])
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(Source.objects.get(mnemonic='icd10-fr', version='2', user=self.user).get_concepts_queryset(
+            ).get(mnemonic='A01').extras, {'weight': 1.2, 'label': 'a.'})
+        self.assertEqual(self.read()['concept'][0]['property'], values)
+
+    def test_a_supplement_read_lists_only_the_properties_it_declares(self):
+        self.assertEqual(self.write(concept=[{'code': 'A01', 'display': 'Choléra'}]).status_code, 201)
+        Concept.objects.filter(parent__mnemonic='icd10-fr', mnemonic='A01').update(extras={'ui': {'color': 'blue'}})
+        self.assertNotIn('property', self.read()['concept'][0])
+
+    def test_a_metadata_edit_keeps_a_supplement_with_no_language_so(self):
+        self.assertEqual(self.write(language=None, concept=[{'code': 'A00', 'display': 'Kolera'}]).status_code, 201)
+        response = self.client.put(
+            f'/users/{self.user.mnemonic}/sources/icd10-fr/', {'description': 'Danish names'}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual((self.head().description, self.head().default_locale, self.head().supported_locales),
+                         ('Danish names', ANY_LANGUAGE, []))
+
+    def test_a_name_with_no_language_takes_the_supplements_language(self):
+        response = self.write(concept=[{'code': 'A00', 'display': 'Choléra', 'designation': [
+            {'value': 'Choléra, sans précision'}, {'language': 'en', 'value': 'Cholera'}]}])
+        self.assertEqual(response.status_code, 201, response.data)
+
+        self.assertEqual(
+            self.names('A00'),
+            [('en', 'Cholera', False), ('fr', 'Choléra', True), ('fr', 'Choléra, sans précision', False)])
+
+    def test_in_a_supplement_with_no_language_a_name_with_none_has_none(self):
+        """FHIR: a supplement that doesn't say its language gives displays valid in any language"""
+        response = self.write(language=None, concept=[{'code': 'A00', 'display': 'Kid', 'designation': [
+            {'value': 'Youngster'}, {'language': 'fr', 'value': 'Enfant'}]}])
+        self.assertEqual(response.status_code, 201, response.data)
+
+        self.assertEqual(self.head().default_locale, ANY_LANGUAGE)
+        self.assertEqual(
+            self.names('A00'),
+            [(ANY_LANGUAGE, 'Kid', True), (ANY_LANGUAGE, 'Youngster', False), ('fr', 'Enfant', False)])
+        resource = self.read()
+        self.assertNotIn('language', resource)
+        self.assertEqual(resource['concept'][0], {'code': 'A00', 'display': 'Kid', 'designation': [
+            {'value': 'Youngster'}, {'language': 'fr', 'value': 'Enfant'}]})
+
+    def test_a_code_system_that_isnt_a_supplement_keeps_every_rule(self):
+        """Its designations need a language, and a concept with no name is named by its code"""
+        response = self.write(content='complete', supplements=None, concept=[
+            {'code': 'A00', 'designation': [{'value': 'Choléra'}]}])
         self.assertEqual(response.status_code, 400)
-        self.assertIn('designation', str(response.data))
-        self.assertFalse(Source.objects.filter(mnemonic='icd10-fr').exists())
+        self.assertIn('This field is required', str(response.data))
+
+        response = self.write(content='complete', supplements=None, concept=[{'code': 'A00'}])
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(self.names('A00'), [('en', 'A00', True)])
 
     def test_a_supplement_must_name_what_it_supplements(self):
         response = self.write(supplements=None)
@@ -986,16 +1102,22 @@ class CodeSystemSupplementTest(OCLTestCase):
         self.assertEqual(self.head().supplements, SUPPLEMENTED)
         self.assertEqual(Source.objects.get(mnemonic='icd10-fr', version='2').supplements, SUPPLEMENTED)
 
-    def test_a_supplement_without_a_language_keeps_its_display_in_the_default_locale(self):
+    def test_a_supplement_without_a_language_keeps_its_display_with_none(self):
         """
-        HL7 Denmark's ICD-10 supplement has no language. Its display's language is then unknown, and is stored in the
-        source's default locale, DEFAULT_LOCALE, as for any CodeSystem written without one; a read shows it again.
+        HL7 Denmark's ICD-10 supplement has no language. FHIR then takes its display as valid in any language: it's
+        stored with none (ANY_LANGUAGE), and a read shows it again, the supplement still with no language. An update
+        that doesn't say keeps it so.
         """
         response = self.write(language=None, concept=[{'code': 'A00', 'display': 'Kolera'}])
         self.assertEqual(response.status_code, 201, response.data)
 
-        self.assertEqual(self.names('A00'), [(settings.DEFAULT_LOCALE, 'Kolera', True)])
+        self.assertEqual(self.names('A00'), [(ANY_LANGUAGE, 'Kolera', True)])
         self.assertEqual(self.read()['concept'][0], {'code': 'A00', 'display': 'Kolera'})
+
+        response = self.write('put', language=None, version='2', concept=[{'code': 'A00', 'display': 'Kolera'}])
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual((self.head().default_locale, self.head().supported_locales), (ANY_LANGUAGE, []))
+        self.assertEqual(self.names('A00'), [(ANY_LANGUAGE, 'Kolera', True)])
 
     def test_a_retired_supplement_concept_is_read_inactive(self):
         inactive = [{'code': 'inactive', 'valueBoolean': True}]

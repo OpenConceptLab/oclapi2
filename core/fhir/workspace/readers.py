@@ -74,7 +74,9 @@ class Readers:
         return found
 
     def members(self, rows):
-        """A Member for each MemberRow whose concept its provider finds, in order."""
+        """A Member for each MemberRow whose concept its provider finds, in order. A code in a reserved code space that
+        no concept defines (a MemberRow with `reserved`) has none to read."""
+        rows = [row for row in rows if row.reserved is None]
         stored = [row for row in rows if not row.carried]
         concepts = {concept.id: concept for concept in with_names(Concept.objects.filter(
             id__in={row.concept_id for row in stored}))} if stored else {}

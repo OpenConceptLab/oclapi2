@@ -8,11 +8,11 @@ from rest_framework.fields import CharField, BooleanField, SerializerMethodField
     DateTimeField
 
 from core import settings
-from core.code_systems.constants import RESOURCE_TYPE, SUPPLEMENT_TYPE_EXTENSION, SUPPLEMENT_GLOBAL_EXTENSION, \
-    SUPPLEMENT_CONCEPT_NEEDS_A_NAME
+from core.code_systems.constants import RESOURCE_TYPE, SUPPLEMENT_TYPE_EXTENSION, SUPPLEMENT_GLOBAL_EXTENSION
 from core.common.constants import HEAD
 from core.common.fhir_helpers import delete_empty_fields
 from core.common.serializers import ReadSerializerMixin, StatusField, IdentifierSerializer, LanguageTagField
+from core.concepts.constants import ANY_LANGUAGE, ALLOWS_ANY_LANGUAGE
 from core.concepts.models import Concept, ConceptName
 from core.concepts.serializers import ConceptDetailSerializer
 from core.fhir import search as fhir_search
@@ -48,9 +48,50 @@ class CodeSystemConceptDesignationSerializer(serializers.ModelSerializer):
         fields = ('language', 'value', 'use')
 
 
+class CodeSystemSupplementDesignationSerializer(CodeSystemConceptDesignationSerializer):
+    """A supplement's designation may give no language: it's then in the supplement's
+    (CodeSystemSupplementConceptSerializer.add_names), which may be none (ANY_LANGUAGE), read back with no language"""
+    language = LanguageTagField(source='locale', required=False)
+
+    def to_representation(self, instance):
+        ret = super().to_representation(instance)
+        if ret.get('language') == ANY_LANGUAGE:
+            del ret['language']
+        return ret
+
+
 def written_value(item):
     """A concept property's value as text: a string or code, or a Coding's code."""
     return item.get('valueString') or item.get('valueCode') or get(item, 'valueCoding.code')
+
+
+def own_properties(written, inactive):
+    """A supplement concept's property values as its extras, {code: value (a list for several)}, as given: all but
+    inactive (under any of the `inactive` codes) and the concept class and datatype, which are the code system's"""
+    extras = {}
+    for item in written if isinstance(written, list) else []:
+        code = item.get('code') if isinstance(item, dict) else None
+        if not isinstance(code, str) or code in inactive or code in ('conceptclass', 'datatype'):
+            continue
+        value = next((value for key, value in item.items() if key.startswith('value')), None)
+        if value is not None:
+            extras.setdefault(code, []).append(value)
+    return {code: values[0] if len(values) == 1 else values for code, values in extras.items()}
+
+
+def kept_extras(stored, written, managed):
+    """A supplement concept's extras after a FHIR update: those written, and of those stored, all but the properties
+    the supplement declares or declared (`managed`), which the update writes whole; an OCL extra FHIR doesn't show
+    stays"""
+    return {**{code: value for code, value in (stored or {}).items() if code not in managed}, **written}
+
+
+def declared_properties(written):
+    """A written supplement's property declarations as a source holds them (Source.properties), so a read gives back
+    the values its concepts have of them"""
+    return [{key: item[key] for key in ('code', 'uri', 'description', 'type') if item.get(key) is not None}
+            for item in (written if isinstance(written, list) else [])
+            if isinstance(item, dict) and isinstance(item.get('code'), str) and item['code']]
 
 
 def inactive_codes(declared):
@@ -151,12 +192,24 @@ class CodeSystemSupplementConceptSerializer(CodeSystemConceptSerializer):
     A supplement's concept has only what the supplement adds to the code: its names, and inactive when retired (no
     concept class or datatype, which are the supplemented code system's). Its preferred name in the code system's
     language (context language) is its display, FHIR's primary designation, and is repeated as a designation only
-    when it has a use of its own. Nothing is made up: a concept written with no name is refused.
+    when it has a use of its own. A designation with no language is in the code system's language, which for a
+    supplement that gives none is none (ANY_LANGUAGE): valid in any language. Nothing is made up: a concept written with
+    no name has none.
     """
+    designation = CodeSystemSupplementDesignationSerializer(source='names', many=True, required=False)
+
+    def to_internal_value(self, data):
+        """Its properties but inactive are its extras (own_properties), written whole each time (none when it gives
+        none); a read gives back those the supplement declares (declared_properties)"""
+        ret = super().to_internal_value(data)
+        ret['extras'] = own_properties(data.get('property'), self.context.get('inactive_codes') or {'inactive'})
+        return ret
+
     def add_names(self, ret, display):
+        for name in ret['names']:
+            if 'locale' not in name:
+                name['locale'] = self.context['language']
         add_preferred_name(ret['names'], display, self.context['language'])
-        if not ret['names']:  # refused here, before anything is saved: the concept wouldn't be
-            raise serializers.ValidationError({'designation': [SUPPLEMENT_CONCEPT_NEEDS_A_NAME]})
 
     def to_representation(self, instance):
         display, designation = instance.preferred_name_in(self.context['language']), self.fields['designation'].child
@@ -166,7 +219,7 @@ class CodeSystemSupplementConceptSerializer(CodeSystemConceptSerializer):
             ('definition', self.fields['definition'].to_representation(instance)),
             ('designation', [
                 designation.to_representation(name) for name in instance.names.all() if name != display or name.type]),
-            ('property', [{'code': 'inactive', 'valueBoolean': True}] if instance.retired else []),
+            ('property', property_values(instance, self.context['version'])),
         ])
 
 
@@ -337,11 +390,28 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         HEAD's, which it saves onto (update_head).
         """
         head = get(self.instance, 'head')
+        supplement = get(data, 'content', get(head, 'content_type')) == CONTENT_TYPE_SUPPLEMENT
+        # a supplement that says no language has none (ANY_LANGUAGE), and its names with no language neither
+        unsaid = ANY_LANGUAGE if supplement else settings.DEFAULT_LOCALE
         self.context.update(
-            supplement=get(data, 'content', get(head, 'content_type')) == CONTENT_TYPE_SUPPLEMENT,
-            language=get(data, 'language') or get(head, 'default_locale') or settings.DEFAULT_LOCALE,
-            inactive_codes=inactive_codes(get(data, 'property')))
-        return super().to_internal_value(data)
+            supplement=supplement, language=get(data, 'language') or get(head, 'default_locale') or unsaid,
+            inactive_codes=inactive_codes(get(data, 'property')), **{ALLOWS_ANY_LANGUAGE: supplement})
+        ret = super().to_internal_value(data)
+        if supplement and isinstance(get(data, 'property'), list):
+            # a FHIR write keeps a supplement's declarations, and their values on its concepts; one that says nothing
+            # of them keeps those stored
+            ret['properties'] = declared_properties(data['property'])
+        stored = get(head, 'default_locale', ANY_LANGUAGE)
+        if supplement and not get(data, 'language') and stored == ANY_LANGUAGE:
+            ret['default_locale'] = ANY_LANGUAGE
+        return ret
+
+    @staticmethod
+    def keep_no_language(source):
+        """A supplement with no language (ANY_LANGUAGE) supports no locale of its own: none is made up for it"""
+        if source.is_supplement and source.default_locale == ANY_LANGUAGE:
+            source.supported_locales = []
+        return source
 
     def get_total_count(self, obj):
         """A read's concept count; a search's summary has none (it only checks the limit)."""
@@ -376,6 +446,8 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         try:
             rep = super().to_representation(instance)
             rep['content'] = self.get_content(instance)
+            if instance.is_supplement and rep.get('language') == ANY_LANGUAGE:
+                del rep['language']  # a supplement with no language
             delete_empty_fields(rep)
             IdentifierSerializer.include_ocl_identifier(instance.uri, RESOURCE_TYPE, rep)
             self.with_fhir_view(instance, rep)
@@ -396,7 +468,7 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         concepts = validated_data.pop('concepts', [])
         uri = '/'.join([self.context['request'].path.rstrip('/'), validated_data['mnemonic']])
         ident = IdentifierSerializer.include_ocl_identifier(uri, RESOURCE_TYPE, validated_data)
-        source = SourceCreateOrUpdateSerializer().prepare_object(validated_data)
+        source = self.keep_no_language(SourceCreateOrUpdateSerializer().prepare_object(validated_data))
 
         source.set_parent(IdentifierSerializer.get_checked_owner(self.context, ident))
         source.source_type = 'CodeSystem'
@@ -411,7 +483,8 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
 
         for concept_item in concepts:
             concept_item.update({'parent_id': source.id})
-            concept_serializer = ConceptDetailSerializer(data=concept_item)
+            concept_serializer = ConceptDetailSerializer(
+                data=concept_item, context={ALLOWS_ANY_LANGUAGE: source.is_supplement})
             concept_serializer.is_valid(raise_exception=True)
             Concept.persist_new(data=concept_serializer.validated_data, sync_checksum=False)
 
@@ -424,25 +497,16 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         self._errors.update(errors)
         return source
 
-    def update(self, instance, validated_data):
-        if self.refuses_another_id(instance, validated_data):
-            return instance
-        concepts = validated_data.pop('concepts', [])
-        new_version = validated_data.get('version')
-
-        if instance.active_versions.filter(version=new_version):
-            self._errors.update({'version': f'Version {new_version} already exists for CodeSystem'
-                                            f' {instance.mnemonic}.'})
-            return instance
-
-        source, errors = self.update_head(instance, validated_data, SourceCreateOrUpdateSerializer().prepare_object)
-        if errors:
-            self._errors.update(errors)
-            return source
-
+    def update_concepts(self, source, concepts, declared_before):
+        """The concepts an update writes, each over the HEAD concept with its code, else new. A supplement's keep their
+        extras but the properties it declares or declared (`declared_before`), which the update writes whole"""
+        managed = {item.get('code') for item in source.properties or []} | declared_before \
+            if source.is_supplement else set()
         for concept_item in concepts:
             concept_item.update({'parent_id': source.id})
             existing_concept = source.get_concepts_queryset().filter(mnemonic=concept_item['mnemonic'])
+            if source.is_supplement and existing_concept and 'extras' in concept_item:
+                concept_item['extras'] = kept_extras(existing_concept.first().extras, concept_item['extras'], managed)
             concept_serializer = ConceptDetailSerializer(
                 context=self.context, instance=existing_concept.first(), data=concept_item)
             concept_serializer.is_valid(raise_exception=True)
@@ -451,6 +515,29 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
                 concept_serializer.save()
             else:
                 Concept.persist_new(concept_serializer.validated_data)
+
+    def update(self, instance, validated_data):
+        if self.refuses_another_id(instance, validated_data):
+            return instance
+        concepts = validated_data.pop('concepts', [])
+        # the properties a supplement declared before this update, whose values on its concepts it writes too
+        declared_before = {item.get('code') for version in (instance, instance.head) if version is not None
+                           for item in version.properties or []} if instance.is_supplement else set()
+        new_version = validated_data.get('version')
+
+        if instance.active_versions.filter(version=new_version):
+            self._errors.update({'version': f'Version {new_version} already exists for CodeSystem'
+                                            f' {instance.mnemonic}.'})
+            return instance
+
+        source, errors = self.update_head(
+            instance, validated_data,
+            lambda data, head: self.keep_no_language(SourceCreateOrUpdateSerializer().prepare_object(data, head)))
+        if errors:
+            self._errors.update(errors)
+            return source
+
+        self.update_concepts(source, concepts, declared_before)
 
         # Make it synchronous for now so that the list of concepts is included in the response
         errors = Source.persist_new_version(

@@ -9,17 +9,19 @@ from contextlib import contextmanager
 
 from django.conf import settings
 from django.db.models import Q
+from django.utils.functional import cached_property
 
 from core.collections.constants import REFERENCE_VALUESET_LOOP
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.member_versions import VERSIONS_MATCH
-from core.collections.filters import CODE_PROPERTIES, OP_IN, OP_NOT_IN, declared_properties, listed
+from core.collections.reserved_members import excepted, unheld_codes
+from core.collections.filters import CODE_PROPERTIES, OP_IN, OP_NOT_IN, listed
 from core.collections.models import Collection, CollectionReference, ConceptMembership, Expansion
 from core.collections.version_rules import CHECK_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION, FORCE_SYSTEM_VERSION, \
     SYSTEM_VERSION
 from core.common.constants import HEAD, SUPER_ADMIN_USER_ID
 from core.common.models import ReferenceResolution
-from core.common.utils import decode_string, generate_temp_version, is_canonical_uri
+from core.common.utils import decode_string, generate_temp_version, is_canonical_uri, split_canonical
 from core.common.versions import is_wildcard
 from core.fhir.constants import FHIR_WORKSPACE_TOGGLE
 from core.fhir.engine.builtin import builtin_resources
@@ -27,20 +29,28 @@ from core.fhir.engine.codesystem import InMemoryCodeSystem
 from core.fhir.engine.params import value_set_parameters
 from core.fhir.ops.concepts import code_system, fhir_code, stored_codes
 from core.fhir.resolve import UnresolvedError, as_stored
-from core.fhir.workspace.loader import CONTAINED_PREFIX, MAX_STORED, Loader, WorkspaceUnsupported, storage_label
+from core.code_systems.constants import SUPPLEMENT_GLOBAL_EXTENSION
+from core.fhir.workspace.loader import CONTAINED_PREFIX, MAX_STORED, Loader, WorkspaceUnsupported, storage_label, \
+    extension_value
 from core.sources.models import Source
+from core.sources.reserved_codes import locate as locate_reserved
+from core.sources.supplements import canonical_of
 from core.toggles.models import Toggle
 from core.users.models import UserProfile
 
 KINDS = {Source: 'CodeSystem', Collection: 'ValueSet'}
+SUPPLEMENT = 'Supplement'  # what a carried CodeSystem supplement is loaded as (Workspace.supplement_head)
 VERSION_PARAMETERS = (SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION)
 # the code filters that name one code, matched in its stored forms one copy of the include a form
 ONE_CODE_OPS = ('=', 'is-a', 'descendent-of', 'child-of', 'generalizes', 'descendent-leaf')
 MAX_COPIES = 16  # the most copies of an include a code's stored forms make
 # One member of an expansion in one source version (Workspace.member_entries): its code system's canonical, its version
 # (None for none), its code as FHIR spells it, whether its source version says it's case-sensitive, the source version
-# and concept ids, and whether the request carries its code system
-MemberRow = namedtuple('MemberRow', 'system version code case_sensitive source_version_id concept_id carried')
+# and concept ids, and whether the request carries its code system; for a code in a reserved code space that no concept
+# defines (core.collections.reserved_members), no concept id, and `reserved`, its ReservedCode
+# (core.sources.reserved_codes)
+MemberRow = namedtuple(
+    'MemberRow', 'system version code case_sensitive source_version_id concept_id carried reserved', defaults=(None,))
 # One source version holding a member's row, as read for member_entries: the version (its id, canonical, label, OCL
 # path, case sensitivity, whether it's released, retired, active), the concept (its id, code), the repository's
 # canonical and OCL path
@@ -117,8 +127,27 @@ class WorkspaceEvaluation(ExpansionEvaluation):
     """
 
     def __init__(self, workspace):
-        super().__init__(fhir_rules=True, caller=workspace.resolver.user)
+        super().__init__(fhir_rules=True, caller=workspace.resolver.user, supplements=workspace.supplements)
         self.workspace = workspace
+
+    @cached_property
+    def has_default_supplements(self):
+        """Whether the request carries a global supplement, which applies to the code system it supplements by
+        default"""
+        return bool(self.workspace.global_supplement_urls())
+
+    def resolve_supplement(self, url, version=None, namespace=None):
+        """A supplement named or declared: what the request carries first (Workspace.supplement), stored content
+        under the request's resolver, whose base decides where a canonical resolves"""
+        return self.workspace.supplement(url, version)
+
+    def codes_as_written(self, version):
+        """The codes of a code system or supplement the request carries are as it writes them"""
+        return self.workspace.owns(version)
+
+    def default_supplements(self, base):
+        """The global supplements the request carries for a code system version's canonical"""
+        return self.workspace.global_supplements(base)
 
     def resolve(self, klass, url, namespace=None, version=None):
         found = self.workspace.resolve(klass, url, decode_string(version) if version else None)
@@ -152,7 +181,9 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
     (WorkspaceEvaluation.can_view) and no stored value set's references (refuse_from_stored), and members() and
     holds() show stored content only as the resolver would. `parameters`: the request's version
     parameters ({system-version: [url|version, ...], ...}, versions as named), which every expansion it builds applies,
-    a carried value set's imports included.
+    a carried value set's imports included. `supplements`: the code system supplements the request names
+    (useSupplement), which with those a value set declares and the global ones it carries apply as
+    core.sources.supplements has it (supplement, global_supplements).
 
         with Workspace(resources, resolver).open() as workspace:
             expansion = workspace.expand(value_set)  # a carried value set (a TxResource)
@@ -162,10 +193,11 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
     the evaluation's EvaluationTooCostly (out of time) and EvaluationUnavailable (a link sequence near its limit).
     """
 
-    def __init__(self, resources, resolver, seconds=None, parameters=None):
+    def __init__(self, resources, resolver, seconds=None, parameters=None, supplements=()):  # pylint: disable=too-many-arguments
         self.resources, self.resolver = resources, resolver
         self.seconds = settings.FHIR_TX_TIME_LIMIT_MS / 1000 if seconds is None else seconds
         self.parameters = {name: list(values) for name, values in (parameters or {}).items() if values}
+        self.supplements = tuple(supplements or ())  # those the request names (useSupplement), url or url|version
         self.evaluation = WorkspaceEvaluation(self)
         self.resolution = CarriedResolution(self)
         self.loader = None
@@ -292,6 +324,47 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
             self.heads[key] = self.load(kind, url, resources) if resources else None
         return self.heads[key]
 
+    # --- supplements (core.sources.supplements) ---
+    def carried_supplements(self):
+        """The CodeSystem supplements the request carries at the top level"""
+        return [resource for resource in self.resources.all('CodeSystem') if resource.is_supplement and resource.url]
+
+    def global_supplement_urls(self, base_url=None):
+        """The canonicals of the global supplements the request carries (codesystem-supplement-global), of those for
+        the code system `base_url` when it's given, in the order carried"""
+        return list(dict.fromkeys(
+            resource.url for resource in self.carried_supplements()
+            if extension_value(resource, SUPPLEMENT_GLOBAL_EXTENSION, 'valueBoolean') is True and (
+                base_url is None or split_canonical(resource.get('supplements') or '')[0] == base_url)))
+
+    def supplement_head(self, url):
+        """The HEAD the supplements the request carries at `url` are loaded as, as one supplement source, loading them
+        the first time; None when it carries none there"""
+        key = (SUPPLEMENT, url)
+        if key not in self.heads:
+            resources = [resource for resource in self.carried_supplements() if resource.url == url]
+            self.heads[key] = self.load(SUPPLEMENT, url, resources) if resources else None
+        return self.heads[key]
+
+    def supplement(self, url, version=None):
+        """The version of a supplement named or declared (its canonical, as named, and version): of those the request
+        carries at that canonical, by the version rules (CarriedResolution); else what resolve() gives (stored content
+        under the request's resolver). A Source with no id when there's none"""
+        head = self.supplement_head(url) if isinstance(url, str) and url else None
+        found = self.resolution.version(head, version) if head is not None else self.resolve(Source, url, version)
+        return found if found is not None else Source()
+
+    def global_supplements(self, base):
+        """The versions of the global supplements the request carries for a code system version's canonical, loaded
+        only now, newest first; core.sources.supplements.applies_to decides which apply"""
+        found, canonical = [], canonical_of(base)
+        for url in self.global_supplement_urls(canonical) if canonical else []:
+            head = self.supplement_head(url)
+            if head is not None:
+                found += list(head.versions.exclude(version=HEAD).filter(supplement_global=True).order_by(
+                    '-created_at', '-id'))
+        return found
+
     # --- loading ---
     def load(self, kind, url, resources):
         self.evaluation.check_deadline()
@@ -300,6 +373,8 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
             if not resources:
                 return None
             head, versions = self.loader.load_code_system(url, resources)
+        elif kind == SUPPLEMENT:
+            head, versions = self.loader.load_code_system(url, resources, supplement=True)
         else:
             head, versions = self.loader.load_value_set(url, resources, self.compose_of)
         for resource in resources:
@@ -521,8 +596,8 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
 
     def refuse_searches(self, references):
         """A carried value set's filter on a carried code system that would go to the search index (q, or an index
-        field the version evaluated doesn't declare) is refused (WorkspaceUnsupported): it would select nothing, never
-        what the code system holds."""
+        field neither the version evaluated nor a supplement in use there declares) is refused (WorkspaceUnsupported):
+        it would select nothing, never what the code system holds."""
         for reference in references:
             if not reference.filter or not reference.system:
                 continue
@@ -531,7 +606,9 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
             evaluated = self.code_system_version(head, url, stated) if head is not None else None
             if evaluated is None:
                 continue
-            declared = declared_properties(evaluated)
+            # what the version and the supplements in use there declare, under the workspace's evaluation
+            reference.set_evaluation(self.evaluation)
+            declared = reference.get_declared_filter_properties([evaluated])
             for entry in reference.filter:
                 # the property as the evaluation names it (a search field in camel case as OCL's snake case)
                 prop, error = reference.get_database_filter_property(entry, [evaluated]) if isinstance(
@@ -559,6 +636,7 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
           .code_system: its release's canonical, else its repository's, else its OCL path), its code as FHIR spells
           it, in the version that selected it or that the expansion recorded using, else in the newest live release
           (released, not retired) that holds it, else in none.
+        Then each code in a reserved code space it lists (reserved_rows), with no concept.
         """
         found = []
         # the workspace's own rows, and stored ones as stored $expand lists members (FhirResolver.shown_concepts):
@@ -579,7 +657,49 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
                 system, version = code_system(row.parent_canonical_url, row.parent_uri, release)
                 found.append(MemberRow(system, version, fhir_code(row.mnemonic), row.case_sensitive, row.version_id,
                                        row.concept_id, False))
-        return found
+        return found + self.reserved_rows(
+            expansion, [entry for entry in expansion.reserved_codes or [] if entry.get('code')])
+
+    def reserved_rows(self, expansion, entries, code=None):
+        """
+        A MemberRow, with no concept, for each code in a reserved code space an expansion holds (of its reserved_codes,
+        `entries`: core.collections.reserved_members) in a source version the request may see, named as a member of
+        that version is, with its definition by an extension-codes supplement that applies there (ReservedCode;
+        ExpansionEvaluation.supplements_for, for the expansion's collection version), once a code a version (the entries
+        for each form of a code OCL stores give one row). An entry for all of a version's reserved code spaces stands
+        for `code`, when it's in one of them, an exclusion didn't take it away, and the version holds no concept of it
+        (under any form OCL stores it in, for a stored version).
+        """
+        versions = {version.id: version for version in Source.objects.filter(
+            id__in={entry.get('id') for entry in entries})} if entries else {}
+        shown = self.shown({version_id for version_id in versions if (Source, version_id) not in self.carried})
+        rows = {}
+        for entry in entries:
+            version = versions.get(entry.get('id'))
+            carried = (Source, getattr(version, 'id', None)) in self.carried
+            if version is None or (not carried and version.id not in shown):
+                continue
+            uses = self.evaluation.supplements_for(version, expansion.collection_version)
+            if entry.get('all'):
+                found = locate_reserved(version, code, uses) if code and not excepted(entry, version, code) and \
+                    code in unheld_codes(version, [code] if carried else stored_forms(code)) else None
+            else:
+                found = locate_reserved(version, entry.get('code'), uses)
+            if found is not None:
+                row = self.reserved_row(version, found)
+                rows.setdefault((version.id, row.code), row)
+        return list(rows.values())
+
+    def reserved_row(self, version, found):
+        """The MemberRow of a code in a reserved code space of a source version (a ReservedCode)"""
+        resource = self.carried.get((Source, version.id))
+        if resource is not None:
+            return MemberRow(resource.url or version.canonical_url, resource.version, found.code,
+                             version.case_sensitive, version.id, None, True, found)
+        head = version if version.is_head else version.head
+        release = None if version.is_head else {'url': version.canonical_url, 'version': version.version}
+        system, label = code_system(getattr(head, 'canonical_url', None), getattr(head, 'uri', None), release)
+        return MemberRow(system, label, fhir_code(found.code), version.case_sensitive, version.id, None, False, found)
 
     def entry_rows(self, expansion, concepts):
         """A HeldRow for each member (of `concepts`, the expansion's) in each source version member_entries lists it
@@ -651,9 +771,11 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
         case where the source version says it isn't case-sensitive; in the version named when the expansion holds the
         code system at that version (a version it doesn't hold the code system at is the FHIR layer's to report, not
         a reason the code isn't a member). A row of the source version `source_version_id` counts whatever canonical
-        it's listed under. None when it's not there.
+        it's listed under. A code in a reserved code space it holds, listed or not, is there (reserved_rows). None when
+        it's not there.
         """
-        rows = [row for row in self.member_entries(expansion)
+        rows = [row for row in self.member_entries(expansion) + self.reserved_rows(
+            expansion, [entry for entry in expansion.reserved_codes or [] if entry.get('all')], code)
                 if row.system == system or (source_version_id and row.source_version_id == source_version_id)]
         if version and any(row.version == version for row in rows):  # it holds the code system at that version
             rows = [row for row in rows if row.version == version]
