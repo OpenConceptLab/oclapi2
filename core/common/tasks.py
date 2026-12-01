@@ -33,6 +33,7 @@ from core.common.utils import write_export_file, web_url, get_resource_class_fro
 from core.concepts.embeddings import sync_concept_vectors
 from core.reports.models import ResourceUsageReport
 from core.sources.constants import SEED_MEMBERS_WRITTEN
+from core.side_effects import refuse
 from core.tasks.models import QueueOnceCustomTask, Task
 
 logger = get_task_logger(__name__)
@@ -234,13 +235,13 @@ def convert_references(self, user_id, collection_id, conversions):
 
 
 def __handle_save(instance):
-    if instance:
+    if instance and not refuse('search index write', instance):  # indexes from worker threads, past the guard
         registry.update(instance)
         registry.update_related(instance)
 
 
 def __handle_pre_delete(instance):
-    if instance:
+    if instance and not refuse('search index write', instance):
         registry.delete_related(instance)
 
 

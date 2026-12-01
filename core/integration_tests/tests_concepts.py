@@ -25,6 +25,7 @@ from core.capacity.constants import HEADER_DECISION
 from core.capacity.limiter import RedisLanes
 from core.sources.models import CloneLimitExceeded
 from core.collections.models import CollectionReference
+from core.collections.views import CollectionVersionResourceRetrieveView
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
 from core.common.constants import ACCESS_TYPE_NONE, OPENMRS_VALIDATION_SCHEMA
 from core.common.mixins import FACETS_CACHE_SUFFIX
@@ -34,7 +35,8 @@ from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.concepts.search import ConceptFuzzySearch
 from core.concepts.serializers import ConceptListSerializer, ConceptDetailSerializer, ConceptAbstractSerializer
-from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, ConceptDescriptionFactory
+from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, ConceptDescriptionFactory, \
+    release_with_a_link_to_an_older_row
 from core.concepts.views import MetadataToConceptsListView
 from core.integration_tests.test_utils import SourceChildListQueryCountMixin
 from core.mappings.models import Mapping
@@ -2363,6 +2365,60 @@ class ConceptMappingsViewTest(OCLAPITestCase):
 
 
 class ConceptCascadeViewTest(OCLAPITestCase):
+    def test_a_collection_version_s_named_expansion_is_the_one_walked(self):
+        """Under a named expansion, $cascade walks that expansion, its hierarchy and its mappings; the version's own
+        route walks its default expansion."""
+        source = OrganizationSourceFactory()
+        parent, child, target = (ConceptFactory(parent=source) for _ in range(3))
+        child.parent_concepts.add(parent)
+        mapping = MappingFactory(from_concept=parent, to_concept=target, parent=source, map_type='Q-AND-A')
+        collection = OrganizationCollectionFactory(version='v1')
+        default = ExpansionFactory(collection_version=collection, mnemonic='default')
+        collection.expansion_uri = default.uri
+        collection.save()
+        default.concepts.add(target)
+        named = ExpansionFactory(collection_version=collection, mnemonic='named')
+        named.concepts.add(parent, child, target)
+        named.mappings.add(mapping)
+
+        def urls(path, query=''):
+            response = self.client.get(
+                f'{collection.uri}{path}concepts/{parent.mnemonic}/$cascade/?method=sourceToConcepts{query}')
+            self.assertEqual(response.status_code, 200, response.data)
+            return sorted(entry['url'] for entry in response.data['entry'])
+
+        find_expansion = CollectionVersionResourceRetrieveView.find_expansion
+        with patch.object(CollectionVersionResourceRetrieveView, 'find_expansion', autospec=True,
+                          side_effect=find_expansion) as found:
+            self.assertEqual(urls('expansions/named/'), sorted([parent.uri, child.uri, target.uri, mapping.uri]))
+        found.assert_called_once()  # the version looked up and checked once per request
+        self.assertEqual(urls(''), [parent.uri])  # the default expansion holds neither the child nor the mapping
+        self.assertEqual(self.client.get(
+            f'{collection.uri}expansions/unknown/concepts/{parent.mnemonic}/$cascade/').status_code, 404)
+        response = self.client.get(
+            f'{collection.uri}expansions/named/concepts/{parent.mnemonic}/$cascade/?method=sourceToConcepts'
+            '&view=hierarchy')
+        self.assertEqual(sorted(entry['url'] for entry in response.data['entry']['entries']),
+                         sorted([child.uri, target.uri, mapping.uri]))
+
+    def test_a_release_whose_child_links_to_an_older_row_of_its_parent(self):
+        """$cascade over a release in LOINC 2.81's shape: child's row links to a row of parent the release doesn't hold.
+        Each concept's release row is reached, down and up, flat and as a hierarchy."""
+        _, release, rows = release_with_a_link_to_an_older_row(released=True)
+        every_concept = sorted(row.versioned_object.uri for row in rows.values())  # $cascade lists versionless urls
+
+        def get(code, query):
+            response = self.client.get(f'{release.uri}concepts/{code}/$cascade/?method=sourceToConcepts&{query}')
+            self.assertEqual(response.status_code, 200, response.data)
+            return response.data
+
+        for code, query in (('top', 'cascadeLevels=*'), ('child', 'cascadeLevels=*&reverse=true')):
+            self.assertEqual(sorted(entry['url'] for entry in get(code, query)['entry']), every_concept, code)
+        for code, query, last in (('top', 'view=hierarchy', 'child'), ('child', 'view=hierarchy&reverse=true', 'top')):
+            [parent] = get(code, query)['entry']['entries']
+            self.assertEqual(parent['url'], rows['parent'].uri)  # the hierarchy view names the release's rows
+            self.assertEqual([entry['url'] for entry in parent['entries']], [rows[last].uri])
+
     def test_get_200_for_source_version(self):  # pylint: disable=too-many-statements
         source1 = OrganizationSourceFactory()
         source2 = OrganizationSourceFactory()

@@ -56,7 +56,7 @@ from core.common.utils import to_owner_uri, get_falsy_values, drop_version, get_
     to_snake_case, es_to_pks
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept, HierarchicalConcepts
-from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
+from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, release_with_a_link_to_an_older_row
 from core.mappings.documents import MappingDocument
 from core.mappings.models import Mapping
 from core.mappings.tests.factories import MappingFactory
@@ -2365,6 +2365,17 @@ class CollectionReferenceTest(OCLTestCase):
         self.assertEqual(reference.version, 'HEAD')
         self.assertEqual(concepts.count(), 1)
         self.assertEqual(concepts.first().id, concept.versioned_object_id)
+
+    def test_cascade_over_a_release_follows_a_link_to_an_older_row(self):
+        """A cascade reference over a release whose child links to an older row of its parent (LOINC 2.81's shape)."""
+        source, release, rows = release_with_a_link_to_an_older_row(released=True)
+        for code, reverse in (('top', False), ('child', True)):
+            reference = CollectionReference(
+                system=source.uri, version=release.version, code=code, created_by=source.created_by,
+                cascade={'method': SOURCE_TO_CONCEPTS, 'reverse': reverse})
+            concepts, _ = reference.get_concepts()
+            self.assertEqual(
+                sorted(concepts.values_list('id', flat=True)), sorted(row.id for row in rows.values()), code)
 
     def test_apply_cascade_skips_already_traversed_concept_uri(self):
         source = OrganizationSourceFactory()

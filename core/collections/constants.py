@@ -79,6 +79,8 @@ UNRESOLVED_RESOURCE_VERSION_TYPE = 'reference.resource_version'
 INTENSIONAL_REFERENCE_RESOURCE_VERSIONS_TOGGLE = 'INTENSIONAL_REFERENCE_RESOURCE_VERSIONS_TOGGLE'
 EXPANSION_LOCKED_REPO_VERSION_TOGGLE = 'EXPANSION_LOCKED_REPO_VERSION_TOGGLE'
 EXPANSION_HEALTH_TOGGLE = 'EXPANSION_HEALTH_TOGGLE'
+# expansions an API request builds follow the rules FHIR's terminology operations need; FHIR's own always do
+EXPANSION_FHIR_RULES_TOGGLE = 'EXPANSION_FHIR_RULES_TOGGLE'
 # a reference's search options (excludeWildcard and the like, in either spelling) apply to its `q` and never match as
 # fields, and options alone select what no filter selects; off, they're matched as fields, as before
 REFERENCE_SEARCH_OPTIONS_TOGGLE = 'REFERENCE_SEARCH_OPTIONS_TOGGLE'
