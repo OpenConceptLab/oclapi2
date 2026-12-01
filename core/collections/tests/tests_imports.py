@@ -105,6 +105,16 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
         self.assertEqual(self.build(on()), {'code1'})
         self.assertEqual(self.build(off()), {'code1'})
 
+    def test_a_supplement_that_may_apply_evaluates_it_again(self):
+        """A filter on a property a supplement declares reads its values, which the stored expansion, built without
+        them, didn't: one named by the request, or declared by the imported version, evaluates it again"""
+        named = ExpansionEvaluation(fhir_rules=True, supplements=['http://example.org/CodeSystem/supplement'])
+        self.assertNotEqual(self.build(named), {'code1'})
+        self.value_set_version.declared_supplements = ['http://example.org/CodeSystem/supplement']
+        self.value_set_version.save()
+        self.assertNotEqual(self.build(on()), {'code1'})
+        self.assertEqual(self.build(off()), {'code1'})  # OCL's own rules read it as it always has
+
     def test_system_version_naming_another_version_evaluates_it_again(self):
         """The IG's vs-expand-stale-import: the import's own expansion doesn't count"""
         self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2', 'code3'})
