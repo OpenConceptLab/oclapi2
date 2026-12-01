@@ -690,6 +690,29 @@ class StoredImportWithinIncludeTest(StoredContentMixin, OCLTestCase):
         answer = validate_with_stored([carried], ('url', carried['url']), ('coding', coding(folded, 'ABC')))
         self.assertTrue(answer['result'], answer)
 
+    def test_an_exclusion_an_import_cannot_read_leaves_the_intersection_open(self):
+        stored_releases()
+        excluding = value_set('excludes-unread', {'system': STORED, 'version': '1', 'concept': [{'code': 'c1'}]},
+                              exclude=[{'system': STORED, 'version': '9'}])
+        carried = value_set('unread-then-stored', {'valueSet': [excluding['url'], STORED_VS]})
+        answer = validate_with_stored([excluding, carried], ('url', carried['url']), ('coding', coding(STORED, 'c1')))
+        self.assertFalse(answer['result'], answer)
+        self.assertEqual(answer.get('x-caused-by-unknown-system'), f'{STORED}|9', answer)
+
+    def test_the_first_value_set_not_holding_the_code_is_settled_before_the_others_are_asked(self):
+        """A later one is not read at the coding's release, where its filter can't apply, when the intersection holds
+        nothing"""
+        stored_releases()
+        older = {**CS_SIMPLE, 'version': '1', 'property': []}
+        newer = {**CS_SIMPLE, 'version': '2', 'property': [{'code': 'flavour', 'type': 'string'}]}
+        filtered = value_set('flavoured', {'system': SIMPLE, 'filter': [
+            {'property': 'flavour', 'op': '=', 'value': 'x'}]})
+        carried = value_set('stored-then-filtered', {'valueSet': [STORED_VS, filtered['url']]})
+        answer = validate_with_stored([older, newer, filtered, carried], ('url', carried['url']),
+                                      ('coding', coding(SIMPLE, 'code1', version='1')))
+        self.assertFalse(answer['result'], answer)
+        self.assertNotIn('vs-invalid', str(kinds(answer)))
+
     def test_every_release_an_intersection_keeps_is_checked(self):
         stored_releases(versions=('1', None))
         listing = value_set('both-releases', {'system': STORED, 'version': '1', 'concept': [{'code': 'c1'}]},
