@@ -18,7 +18,7 @@ from core.fhir.engine.validate import validate_code_system, validate_value_set
 from core.fhir.outcomes import NotSupportedError
 from core.fhir.resolve import FhirResolver
 from core.fhir.tests_search import collection
-from core.fhir.workspace.membership import held_in
+from core.fhir.workspace.membership import StoredMembership, held_in
 from core.fhir.workspace.readers import Readers
 from core.fhir.workspace.tests import carried as carried_resources, release, set_toggle
 from core.fhir.workspace.workspace import MemberRow, Workspace
@@ -607,6 +607,24 @@ class StoredImportUnderVersionParametersTest(StoredContentMixin, OCLTestCase):
         self.assertEqual(validated, {'c1': (True, '2'), 'c2': (False, None), 'c3': (True, '2')})
 
 
+def stored_listing(organization, url, codes, version=None):
+    """A released collection (v1, at `url`) listing `codes` of STORED (in `version`, if one), each by its own reference,
+    whose stored expansion holds them, from release 1"""
+    first = Source.objects.get(canonical_url=STORED, version='1')
+    mnemonic = url.rsplit('/', 1)[1]
+    collection(organization, mnemonic, canonical_url=url)
+    listing = collection(organization, mnemonic, 'v1', released=True, canonical_url=url)
+    for code in codes:
+        CollectionReference(collection=listing, expression=f'{first.uri}concepts/{code}/', system=STORED, code=code,
+                            version=version).save()
+    expansion = ExpansionFactory(mnemonic='autoexpand-v1', collection_version=listing)
+    expansion.concepts.add(*first.concepts.filter(mnemonic__in=codes))
+    expansion.evaluated_source_versions.add(first)
+    listing.expansion_uri = expansion.uri
+    listing.save()
+    return listing
+
+
 class StoredImportWithinIncludeTest(StoredContentMixin, OCLTestCase):
     """An include of a code system and a stored value set is their intersection, which OCL evaluates release by
     release; an import's member in several releases is a member in each"""
@@ -784,6 +802,44 @@ class StoredImportWithinIncludeTest(StoredContentMixin, OCLTestCase):
                 self.assertEqual(said[0], said[1])
                 self.assertEqual(said[0][1], f'{STORED}|9' if code == 'c1' else None, said[0])
 
+    def test_an_unknown_version_through_a_nested_stored_import_is_reported(self):
+        inner = stored_releases()
+        outer_url = 'http://example.org/fhir/ValueSet/outer'
+        collection(inner.organization, 'outer', canonical_url=outer_url)
+        outer = collection(inner.organization, 'outer', 'v1', released=True, canonical_url=outer_url)
+        CollectionReference(collection=outer, expression=STORED_VS, valueset=[STORED_VS]).save()
+        expansion = ExpansionFactory(mnemonic='autoexpand-v1', collection_version=outer)
+        expansion.concepts.add(*inner.expansion.concepts.all())
+        expansion.evaluated_collection_versions.add(inner)
+        outer.expansion_uri = expansion.uri
+        outer.save()
+        carried = value_set('imports-outer', {'valueSet': [outer_url]})
+        answer = validate_with_stored([carried], ('url', carried['url']), ('coding', coding(STORED, 'c1')),
+                                      ('system-version', f'{STORED}|9'))
+        self.assertFalse(answer['result'], answer)
+        self.assertEqual(answer.get('x-caused-by-unknown-system'), f'{STORED}|9', answer)
+
+    def test_a_later_one_not_holding_the_code_settles_what_an_open_first_one_leaves(self):
+        """The first one is of a fragment release without c2; a stored one lists c1 alone: c2 isn't a member"""
+        stored_releases(newer=('c1',))
+        Source.objects.filter(canonical_url=STORED, version='2').update(content_type='fragment')
+        fragment = value_set('fragment-release', {'system': STORED, 'version': '2'})
+        listing_url = 'http://example.org/fhir/ValueSet/listing-c1'
+        stored_listing(Source.objects.get(canonical_url=STORED, version='1').organization, listing_url, ['c1'], '2')
+        carried = value_set('fragment-then-listing', {'valueSet': [fragment['url'], listing_url]})
+        answer = validate_with_stored([fragment, carried], ('url', carried['url']), ('coding', coding(STORED, 'c2')))
+        self.assertFalse(answer['result'], answer)
+        expanded, _ = expand_with_stored([fragment, carried], ('url', carried['url']))
+        self.assertNotIn((STORED, 'c2'), expanded)
+
+    def test_an_import_pinned_to_another_release_is_not_open_in_the_first_one_s(self):
+        """The stored one has c2 in S|1; the carried one is pinned to the fragment S|2, without c2: no member"""
+        stored_releases(newer=('c1',), versions=('1',))
+        Source.objects.filter(canonical_url=STORED, version='2').update(content_type='fragment')
+        pinned = value_set('pinned-fragment', {'system': STORED, 'version': '2'})
+        carried = value_set('stored-then-pinned-fragment', {'valueSet': [STORED_VS, pinned['url']]})
+        self.assertFalse(self.agree(carried, resources=[pinned])['c2'])
+
     def test_every_release_an_intersection_keeps_is_checked(self):
         stored_releases(versions=('1', None))
         listing = value_set('both-releases', {'system': STORED, 'version': '1', 'concept': [{'code': 'c1'}]},
@@ -827,6 +883,18 @@ class HeldEntriesTest(unittest.TestCase):
             held = workspace.held_entries(mock.Mock(reserved_codes=[]), STORED, 'ABC')
             self.assertEqual(held, [rows[0], rows[2], rows[3], rows[4]])
             self.assertEqual(workspace.held_row(mock.Mock(reserved_codes=[]), STORED, 'ABC'), rows[0])
+
+
+class CouldSelectTest(StoredContentMixin, OCLTestCase):
+    def test_only_a_concept_reference_could_select_a_code(self):
+        listing = stored_listing(release(STORED, ['c1'], version='1').organization, STORED_VS, [])
+        membership = StoredMembership.__new__(StoredMembership)
+        membership.collection_version = listing
+        entry = {'url': STORED, 'version': None}
+        CollectionReference(collection=listing, expression=STORED, system=STORED, reference_type='mappings').save()
+        self.assertFalse(membership.could_select(entry, 'c1'))
+        CollectionReference(collection=listing, expression=STORED, system=STORED).save()
+        self.assertTrue(membership.could_select(entry, 'c1'))
 
 
 class HeldInTest(unittest.TestCase):

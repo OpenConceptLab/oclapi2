@@ -27,6 +27,7 @@ Whether a value set holds a code, as OCL's own evaluation answers it over the re
 """
 from collections import namedtuple
 
+from core.collections.constants import CONCEPT_REFERENCE_TYPE
 from core.collections.models import Collection
 from core.common.utils import split_canonical
 from core.common.versions import is_wildcard, matches as version_matches, order_key
@@ -245,18 +246,23 @@ class Include:  # pylint: disable=too-many-instance-attributes
         """
         imports_say() for value sets alone, more than one and one of them stored: OCL's evaluation of the include gives
         the members (held_together), as OCL intersects them (the first one's members, each in its version, that the
-        others hold there). The first one leaving the answer open leaves it open. Another's open answer is judged in the
-        releases OCL's evaluation keeps once the value set's exclusions apply (survives): those of the members they
-        leave, else, where it holds none, those of the first one's members they leave; each is asked about the code in
-        each of those releases, and only its open answers count. With no such release, nothing is open.
+        others hold there). When the first one leaves the answer open, the others are asked as when all are carried:
+        a no settles it, and what they leave open (an unknown version) counts too. Otherwise another's open answer is
+        judged in the releases OCL's evaluation keeps once the value set's exclusions apply (survives): those of the
+        members they leave, else, where it holds none, those of the first one's members they leave; each is asked about
+        the code in each of those releases (probe), and only its open answers count. With no such release, nothing is
+        open.
         """
         pairs = list(zip(self.imports, self.part.data.get('valueSet') or []))
         self.context.check_time()
         found = self.asked(*pairs[0], system, code, version)
-        if found is None or found.result is None:  # what the others leave open counts too (an unknown version)
+        if found is None or found.result is None:  # the others' answers count too: a no, or an unknown version
             unknown = {id(item): item for item in (found.unknown if found else [])}
             for imported, reference in pairs[1:]:
-                answer = self.probe(imported, reference, system, code, version)
+                self.context.check_time()
+                answer = self.asked(imported, reference, system, code, version)
+                if answer is not None and answer.result is False:
+                    return False, False, []
                 unknown.update((id(item), item) for item in (answer.unknown if answer else []))
             return None, True, list(unknown.values())
         first = found.members if found.result else []
@@ -277,10 +283,16 @@ class Include:  # pylint: disable=too-many-instance-attributes
         return (members, False, []) if members else (False, False, [])
 
     def probe(self, imported, reference, system, code, release):  # pylint: disable=too-many-arguments
-        """An import's answer for the code in a release, asked only whether it leaves the answer open: a filter of one
-        of its includes it can't apply in that release is no open answer, as OCL's evaluation of the include doesn't
-        fail on it"""
+        """An import's answer for the code in a release OCL's evaluation keeps, asked only whether it leaves the answer
+        open (no answer it gives is a no): a carried one whose includes of the code system can't be at that release,
+        or a filter of one of its includes it can't apply there (OCL's evaluation of the include doesn't fail on it),
+        is no open answer"""
         self.context.check_time()
+        if release and isinstance(imported, ValueSetMembership) and not any(
+                not include.system for include in imported.includes):
+            own = [include for include in imported.includes if include.system == system]
+            if own and not any(include.can_be(release) for include in own):  # it can't hold the code in that release
+                return Membership(False, [], [])
         try:
             return self.asked(imported, reference, system, code, release)
         except Issue as refused:
@@ -589,7 +601,7 @@ class StoredMembership:
         `parameter`), the answer is open on that version, as a carried include of the code system reports it
         (code_system_resolution, under the request's version rules); else None.
         """
-        if not any(entry.get('type') == 'reference.system' and entry.get('parameter') and not entry.get('via') and
+        if not any(entry.get('type') == 'reference.system' and entry.get('parameter') and
                    split_canonical(entry['parameter'])[0] == system and self.could_select(entry, code)
                    for entry in expansion.unresolved_repo_versions or []):
             return None
@@ -597,11 +609,24 @@ class StoredMembership:
         return Membership(None, [], [resolution]) if resolution.reason == 'unknown-version' else None
 
     def could_select(self, entry, code):
-        """Whether a reference of the value set's that an unresolved entry records (its system and version, as stored)
-        could select the code: one naming no single code, or naming it (in any case)"""
+        """
+        Whether a concept reference that an unresolved entry records (its system and version, as stored) could select
+        the code: one naming no single code, or naming it (in any case). The reference is the value set's own, or, for
+        an entry met through the value sets it imports (`via`), the innermost one's on that route, when the caller may
+        view every value set on it.
+        """
+        version = self.collection_version
+        if entry.get('via'):
+            ids = entry.get('via_versions') or []
+            route = {item.id: item for item in Collection.objects.filter(id__in=ids)}
+            if not ids or len(route) != len(set(ids)) or not all(
+                    self.workspace.evaluation.can_view(item) for item in route.values()):
+                return False
+            version = route[ids[-1]]
         forms = {form.casefold() for form in stored_forms(code)}
-        return any(not named or named.casefold() in forms for named in self.collection_version.references.filter(
-            include=True, system=entry.get('url'), version=entry.get('version')).values_list('code', flat=True))
+        return any(not named or named.casefold() in forms for named in version.references.filter(
+            include=True, reference_type=CONCEPT_REFERENCE_TYPE, system=entry.get('url'),
+            version=entry.get('version')).values_list('code', flat=True))
 
     def evaluated_matches(self, expansion, system, code, version):
         """Membership of the code in the import's evaluation: a member in each release OCL's evaluation selected it in
