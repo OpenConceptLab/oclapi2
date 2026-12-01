@@ -31,6 +31,10 @@ OPENMRS_DESCRIPTION_EXTERNAL_ID_ERROR = f'Concept description\'s External ID can
     f'{OPENMRS_EXTERNAL_ID_LENGTH} characters.'
 BASIC_DESCRIPTION_CANNOT_BE_EMPTY = 'Concept description cannot be empty'
 BASIC_NAMES_CANNOT_BE_EMPTY = 'A concept must have at least one name'
+# the locale of a name or description with no language: valid in any language. Only a supplement's may have none
+ANY_LANGUAGE = ''
+# a serializer context key: names and descriptions written under it may have no language (ANY_LANGUAGE)
+ALLOWS_ANY_LANGUAGE = 'allows_any_language'
 MAX_LOCALES_LIMIT = 600
 MAX_NAMES_LIMIT = f'max limit {MAX_LOCALES_LIMIT} of names exceeded'
 MAX_DESCRIPTIONS_LIMIT = f'max limit {MAX_LOCALES_LIMIT} of descriptions exceeded'
