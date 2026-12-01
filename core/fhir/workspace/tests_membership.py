@@ -526,14 +526,14 @@ def stored_releases(codes=('c1', 'c2'), newer=('c1', 'c3'), versions=(None,)):
     return stored_collection(head.organization, STORED_VS, 'stored', versions)
 
 
-def stored_collection(organization, url, mnemonic, versions=(None,)):
-    """A released collection (v1, at `url`) of the whole of STORED, a reference for each of `versions` (None names no
-    version), whose stored expansion, built from release 1, holds release 1's codes"""
-    first = Source.objects.get(canonical_url=STORED, version='1')
+def stored_collection(organization, url, mnemonic, versions=(None,), system=STORED, release_version='1'):  # pylint: disable=too-many-arguments
+    """A released collection (v1, at `url`) of the whole of `system`, a reference for each of `versions` (None names no
+    version), whose stored expansion, built from release `release_version`, holds that release's codes"""
+    first = Source.objects.get(canonical_url=system, version=release_version)
     collection(organization, mnemonic, canonical_url=url)
     version = collection(organization, mnemonic, 'v1', released=True, canonical_url=url)
     for stated in versions:
-        CollectionReference(collection=version, expression=f'{STORED}|{stated}' if stated else STORED, system=STORED,
+        CollectionReference(collection=version, expression=f'{system}|{stated}' if stated else system, system=system,
                             version=stated).save()
     expansion = ExpansionFactory(mnemonic='autoexpand-v1', collection_version=version)
     expansion.concepts.add(*first.concepts.all())
@@ -677,6 +677,28 @@ class StoredImportWithinIncludeTest(StoredContentMixin, OCLTestCase):
                                               ('coding', coding(STORED, 'c1', display)))
                 self.assertTrue(answer['result'], answer)
 
+    def test_a_code_in_another_case_is_held_through_stored_value_sets_of_a_case_insensitive_code_system(self):
+        folded = 'http://example.org/fhir/CodeSystem/folded'
+        head = release(folded, ['AbC'])
+        Source.objects.filter(canonical_url=folded).update(case_sensitive=False)
+        urls = [f'http://example.org/fhir/ValueSet/folded-{name}' for name in ('a', 'b')]
+        for url in urls:
+            stored_collection(head.organization, url, url.rsplit('/', 1)[1], system=folded, release_version='1.0')
+        carried = value_set('folded-both', {'valueSet': urls})
+        expanded, _ = expand_with_stored([carried], ('url', carried['url']))
+        self.assertEqual(expanded, [(folded, 'AbC')])
+        answer = validate_with_stored([carried], ('url', carried['url']), ('coding', coding(folded, 'ABC')))
+        self.assertTrue(answer['result'], answer)
+
+    def test_every_release_an_intersection_keeps_is_checked(self):
+        stored_releases(versions=('1', None))
+        listing = value_set('both-releases', {'system': STORED, 'version': '1', 'concept': [{'code': 'c1'}]},
+                            {'system': STORED, 'version': '2', 'concept': [{'code': 'c1'}]})
+        carried = value_set('listing-then-checked', {'valueSet': [listing['url'], STORED_VS]})
+        answer = validate_with_stored([listing, carried], ('url', carried['url']), ('coding', coding(STORED, 'c1')),
+                                      ('check-system-version', f'{STORED}|2'))
+        self.assertIn(('error', 'version-error', 'VALUESET_VERSION_CHECK', ('Coding.version',)), kinds(answer))
+
     def test_a_failed_version_check_in_any_release_the_import_selected_is_reported(self):
         stored_releases(versions=('1', None))
         carried = value_set('imports-checked', {'valueSet': [STORED_VS]})
@@ -720,6 +742,9 @@ class HeldInTest(unittest.TestCase):
         self.assertEqual(held_in(workspace, None, STORED, 'c1', '1.x'), rows[:1])
         self.assertEqual(held_in(workspace, None, STORED, 'c1', '2.0.0'), rows[1:])
         self.assertEqual(held_in(workspace, None, STORED, 'c1', None), rows)
+        versionless = [mock.Mock(version=None)]
+        workspace.held_entries.return_value = versionless
+        self.assertEqual(held_in(workspace, None, STORED, 'c1', '*'), [])
 
 
 class StoredImportNarrowedTest(StoredContentMixin, OCLTestCase):
