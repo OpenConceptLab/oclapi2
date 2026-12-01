@@ -1,6 +1,8 @@
 """Shared fields and resource representations for FHIR repository serializers."""
 from rest_framework.fields import CharField
 
+from core.common.constants import HEAD
+
 SUBSETTED = {'system': 'http://terminology.hl7.org/CodeSystem/v3-ObservationValue', 'code': 'SUBSETTED'}
 
 
@@ -68,3 +70,38 @@ class FhirRepositorySerializerMixin:
             return False
         self._errors.update({'id': [f'The id must be {instance.mnemonic}, the id of the resource being updated.']})
         return True
+
+    def update_head(self, instance, validated_data, prepare_object):
+        """
+        Saves an update onto the HEAD of the repository whose version `instance` the URL resolved, and returns HEAD and
+        the save's errors. HEAD is the stored HEAD with what the resource says: a field the resource leaves out keeps
+        HEAD's value, not `instance`'s, so an edit made to HEAD since that version stays. That includes HEAD's access,
+        which a FHIR resource doesn't carry: the save keeps the access the row has when it's locked for the save, so a
+        concurrent write that makes HEAD private, or publishes it, isn't undone (persist_changes keep_private and
+        keep_access). Its validation schema is HEAD's, as stored, as for an API edit that sends none. The resource's id
+        never renames HEAD.
+        """
+        head = instance.head
+        mnemonic, schema = head.mnemonic, head.custom_validation_schema
+        repo = prepare_object(validated_data, head)
+        repo.mnemonic = mnemonic
+        repo.version = HEAD
+        repo.released = False  # HEAD is never released
+        return repo, type(repo).persist_changes(
+            repo, self.context['request'].user, schema, keep_private=True, keep_access=True)
+
+    @staticmethod
+    def as_new_version(head, instance, validated_data):
+        """
+        HEAD, as the update saved it, made into the update's new version (unsaved), so the version says what HEAD says.
+        Its version label and status are the resource's, else those of the version the URL resolved (`instance`). It's
+        the latest version, and like any new version it starts with no background tasks and no record of removed
+        members.
+        """
+        head.id = None
+        head.version = validated_data.get('version', instance.version)
+        head.released = validated_data.get('released', instance.released)
+        head.is_latest_version = True
+        head._background_process_ids = []  # pylint: disable=protected-access
+        head.last_child_removal_at = None
+        return head

@@ -196,8 +196,6 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         return collection
 
     def update(self, instance, validated_data):
-        # Find HEAD first
-        head_collection = instance.head
         new_version = validated_data.get('version')
 
         if instance.active_versions.filter(version=new_version):
@@ -205,21 +203,9 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                                             f' {instance.mnemonic}.'})
             return instance
 
-        collection = CollectionCreateOrUpdateSerializer().prepare_object(validated_data, instance)
-
-        # Preserve version specific values
-        collection_version = collection.version
-        collection_released = collection.released
-
-        # Update HEAD first
-        collection.id = head_collection.id
-        collection.version = HEAD
-        collection.released = False  # HEAD must never be released
-        collection.expansion_uri = head_collection.expansion_uri
-
+        collection, errors = self.update_head(
+            instance, validated_data, CollectionCreateOrUpdateSerializer().prepare_object)
         user = self.context['request'].user
-        # a private HEAD stays private, as in CodeSystemDetailSerializer.update
-        errors = Collection.persist_changes(collection, user, None, keep_private=True)
 
         if errors:
             self._errors.update(errors)
@@ -242,10 +228,7 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                 self._errors.update(errors)
                 return collection
 
-        # Create new version
-        collection.version = collection_version
-        collection.released = collection_released
-        collection.id = None
+        self.as_new_version(collection, instance, validated_data)
         collection.expansion_uri = None
         # Persist synchronously in order to include complete results in the response
         errors = Collection.persist_new_version(collection, user, sync=True)
