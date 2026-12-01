@@ -1495,7 +1495,6 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         if not parent_resource:
             errors['parent'] = SOURCE_PARENT_CANNOT_BE_NONE
 
-        # a write that can't change the validation schema (a FHIR update) doesn't revalidate the concepts
         queue_schema_update_task = kwargs.pop('revalidates_schema', True) and obj.is_validation_necessary()
         try:
             with transaction.atomic() if lock or cascade_atomically else nullcontext():

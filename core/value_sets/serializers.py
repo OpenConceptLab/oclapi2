@@ -226,7 +226,7 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                 self._errors.update(errors)
                 return collection
 
-        self.as_new_version(collection, instance, validated_data)
+        collection = self.as_new_version(collection, instance, validated_data)
         collection.expansion_uri = None
         # Persist synchronously in order to include complete results in the response
         errors = Collection.persist_new_version(collection, user, sync=True)
