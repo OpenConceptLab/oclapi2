@@ -6,6 +6,8 @@ evaluates as it always has and nothing reads or writes the memberships table. Th
 Ecosystem IG's overload case: 1.0.0 has code1, code2 and code3; 2.0.0 has code1 (the same concept version), a new
 version of code2, and code4.
 """
+import re
+
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from mock import patch
@@ -274,6 +276,18 @@ class ValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
         self.value_set({'version': '1.0.0'}, evaluation=OFF)
         self.reference(version='1.0.0', valueset=[VALUE_SET])
         self.assertEqual(self.members(ON), {('code1', '1.0.0'), ('code2', '1.0.0'), ('code3', '1.0.0')})
+
+    def test_an_import_s_members_in_a_version_are_read_by_the_primary_key(self):
+        """Those recorded in the version and those placed there unrecorded (a value set built without the rules) are
+        read as one IN over a UNION: an OR of two IN subqueries PostgreSQL can answer only by reading every concept"""
+        self.value_set({'version': '1.0.0'}, evaluation=OFF)
+        self.reference(version='1.0.0', valueset=[VALUE_SET])
+        with CaptureQueriesContext(connection) as queries:
+            self.assertEqual(self.members(ON), {('code1', '1.0.0'), ('code2', '1.0.0'), ('code3', '1.0.0')})
+        statements = [query['sql'] for query in queries.captured_queries]
+        self.assertTrue([sql for sql in statements if 'UNION ALL' in sql])
+        self.assertEqual([sql for sql in statements if re.search(
+            r'(\w+)\."id" IN \(SELECT .* OR \1\."id" IN \(SELECT', sql)], [])
 
     def test_an_import_whose_include_can_be_at_the_version(self):
         """Its unversioned include expands at 2.0.0, but can be at 1.0.0, where it holds code3; its exclusion of
