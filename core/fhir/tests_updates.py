@@ -170,5 +170,4 @@ class FhirUpdateOntoHeadTest(OCLAPITestCase):
                 head.refresh_from_db()
                 self.assertEqual(head.custom_validation_schema, OPENMRS_VALIDATION_SCHEMA)
                 self.assertEqual(head.versions.get(version='2').custom_validation_schema, OPENMRS_VALIDATION_SCHEMA)
-                for call in update_validation_schema.apply_async.call_args_list:  # if queued, it's to HEAD's own
-                    self.assertEqual(call.args[0][1:], (head.id, OPENMRS_VALIDATION_SCHEMA))
+                update_validation_schema.apply_async.assert_not_called()  # a FHIR update can't change the schema

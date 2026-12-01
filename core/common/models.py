@@ -1476,6 +1476,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         meanwhile, such as publishing its HEAD, isn't published unasked. A source's save, and the cascade of its access
         and activity to its concepts and mappings, run in one transaction. Outside a caller's transaction, a failed
         enqueue of the row's search index is raised once the save commits, unless keep_private=True, which only logs it.
+        revalidates_schema=False: the write can't change the validation schema, so no revalidation is queued.
         """
         keep_private = kwargs.pop('keep_private', False)
         keep_access = kwargs.pop('keep_access', False)
@@ -1494,7 +1495,8 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         if not parent_resource:
             errors['parent'] = SOURCE_PARENT_CANNOT_BE_NONE
 
-        queue_schema_update_task = obj.is_validation_necessary()
+        # a write that can't change the validation schema (a FHIR update) doesn't revalidate the concepts
+        queue_schema_update_task = kwargs.pop('revalidates_schema', True) and obj.is_validation_necessary()
         try:
             with transaction.atomic() if lock or cascade_atomically else nullcontext():
                 stored_rows = cls.objects.filter(id=obj.id)
