@@ -137,7 +137,8 @@ class FhirUpdateOntoHeadTest(OCLAPITestCase):
                 self.assertTrue(version.is_latest_version)
                 self.assertNotIn('a-task-on-head', version._background_process_ids or [])  # pylint: disable=protected-access
                 self.assertFalse(head.versions.get(version='1').is_latest_version)
-                self.assertNotEqual([version.active_concepts, version.active_mappings], [20, 7])
+                self.assertNotEqual(version.active_concepts, 20)
+                self.assertNotEqual(version.active_mappings, 7)
 
     def test_a_supplement_s_concepts_are_written_in_head_s_language_when_it_says_none(self):
         """A supplement's display is its name in the code system's language (CodeSystemSupplementConceptSerializer)"""
@@ -183,7 +184,7 @@ class FhirUpdateOntoHeadTest(OCLAPITestCase):
         as_new_version = FhirRepositorySerializerMixin.as_new_version
 
         def edited(head, instance, validated_data):
-            model.objects.filter(id=head.id).update(description='Edited meanwhile', purpose='Meanwhile')
+            model.objects.filter(id=head.id).update(description='Edited meanwhile', purpose='Meanwhile', retired=True)
             return as_new_version(head, instance, validated_data)
         return edited
 
@@ -200,3 +201,4 @@ class FhirUpdateOntoHeadTest(OCLAPITestCase):
                 self.assertEqual(response.status_code, 200, response.content)
                 version = head.versions.get(version='2')
                 self.assertEqual([version.description, version.purpose], ['Edited meanwhile', 'Meanwhile'])
+                self.assertEqual([version.released, version.retired], [True, False])  # the update's status, active
