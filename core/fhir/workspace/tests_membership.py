@@ -17,6 +17,7 @@ from core.fhir.engine.validate import validate_code_system, validate_value_set
 from core.fhir.outcomes import NotSupportedError
 from core.fhir.resolve import FhirResolver
 from core.fhir.tests_search import collection
+from core.fhir.workspace.readers import Readers
 from core.fhir.workspace.tests import carried as carried_resources, release, set_toggle
 from core.fhir.workspace.workspace import Workspace
 from core.sources.models import Source
@@ -504,12 +505,13 @@ class ReviewFinalCheckTest(OCLTestCase):
             self.assertTrue(space.holds(expansion, SIMPLE, 'a'))
 
 
-def stored_releases(codes=('c1', 'c2'), newer=('c1', 'c3')):
+def stored_releases(codes=('c1', 'c2'), newer=('c1', 'c3'), versions=(None,)):
     """
     STORED released as 1 (`codes`) and 2 (`newer`: a code in both is one concept row in both); and STORED_VS v1, a
-    released collection of the whole of STORED (a reference naming no version), whose stored expansion, built from
-    release 1, holds release 1's codes. What a carried value set importing it holds tells whether the import's stored
-    expansion was read (release 1's codes) or the import evaluated again under the request's version parameters.
+    released collection of the whole of STORED (a reference for each of `versions`: None names no version), whose
+    stored expansion, built from release 1, holds release 1's codes. What a carried value set importing it holds tells
+    whether the import's stored expansion was read (release 1's codes) or the import evaluated again under the
+    request's version parameters.
     """
     head = release(STORED, list(codes), version='1')
     first = Source.objects.get(canonical_url=STORED, version='1')
@@ -522,7 +524,9 @@ def stored_releases(codes=('c1', 'c2'), newer=('c1', 'c3')):
             ConceptFactory(parent=head, mnemonic=code).get_latest_version().sources.add(second)
     collection(head.organization, 'stored', canonical_url=STORED_VS)
     version = collection(head.organization, 'stored', 'v1', released=True, canonical_url=STORED_VS)
-    CollectionReference(collection=version, expression=STORED, system=STORED).save()
+    for stated in versions:
+        CollectionReference(collection=version, expression=f'{STORED}|{stated}' if stated else STORED, system=STORED,
+                            version=stated).save()
     expansion = ExpansionFactory(mnemonic='autoexpand-v1', collection_version=version)
     expansion.concepts.add(*first.concepts.all())
     expansion.evaluated_source_versions.add(first)
@@ -593,6 +597,42 @@ class StoredImportUnderVersionParametersTest(StoredContentMixin, OCLTestCase):
         validated, expanded = self.answers(('system-version', f'{STORED}|2'))
         self.assertEqual(expanded, ([(STORED, 'c1'), (STORED, 'c3')], [f'{STORED}|2']))
         self.assertEqual(validated, {'c1': (True, '2'), 'c2': (False, None), 'c3': (True, '2')})
+
+
+class StoredImportWithinIncludeTest(StoredContentMixin, OCLTestCase):
+    """An include of a code system and a stored value set is their intersection, which OCL evaluates release by
+    release; an import's member in several releases is a member in each"""
+
+    def agree(self, carried, *parameters):
+        """{code: whether $validate-code holds it} for c1 to c3, as $expand's members have them"""
+        expanded, _ = expand_with_stored([carried], ('url', carried['url']), *parameters)
+        held = {code: validate_with_stored([carried], ('url', carried['url']), ('coding', coding(STORED, code)),
+                                           *parameters)['result'] for code in ('c1', 'c2', 'c3')}
+        self.assertEqual(held, {code: (STORED, code) in expanded for code in ('c1', 'c2', 'c3')}, expanded)
+        return held
+
+    def test_an_include_pinning_another_release_than_a_version_parameter_intersects_in_its_release(self):
+        stored_releases()
+        carried = value_set('pinned-intersection', {'system': STORED, 'version': '1', 'valueSet': [STORED_VS]})
+        self.assertEqual(self.agree(carried, ('system-version', f'{STORED}|2')), {'c1': True, 'c2': True, 'c3': False})
+
+    def test_an_exclusion_of_one_release_leaves_the_import_s_member_in_another(self):
+        stored_releases(versions=('1', None))
+        carried = value_set('excludes-release-1', {'valueSet': [STORED_VS]}, exclude=[
+            {'system': STORED, 'version': '1', 'concept': [{'code': 'c1'}]}])
+        answer = validate_with_stored([carried], ('url', carried['url']), ('coding', coding(STORED, 'c1')),
+                                      ('system-version', f'{STORED}|2'))
+        self.assertEqual((answer['result'], answer.get('version')), (True, '2'), answer)
+        self.assertEqual(self.agree(carried, ('system-version', f'{STORED}|2')), {'c1': True, 'c2': True, 'c3': True})
+
+    def test_a_row_without_a_concept_is_no_member(self):
+        """A row the reader finds no concept for (a reserved code's, say) is no member, as $expand lists none"""
+        stored_releases()
+        carried = value_set('imports-stored-releases', {'valueSet': [STORED_VS]})
+        with mock.patch.object(Readers, 'members', return_value=[]):
+            answer = validate_with_stored([carried], ('url', carried['url']), ('coding', coding(STORED, 'c3')),
+                                          ('system-version', f'{STORED}|2'))
+        self.assertFalse(answer['result'], answer)
 
 
 class StoredImportNarrowedTest(StoredContentMixin, OCLTestCase):

@@ -125,29 +125,49 @@ class Include:  # pylint: disable=too-many-instance-attributes
         fold = provider is None or not provider.is_case_sensitive()
         return fold and code.casefold() in {item.casefold() for item in named}
 
-    def evaluated(self, key, item, at, codes, exclusions):  # pylint: disable=too-many-arguments
-        """The expansion of an include (as a compose gives it: `item`) of its code system alone, at `at`, narrowed to
-        `codes`, and with the value set's exclusions unless exclusions is False: once a request for `key`."""
+    def evaluated(self, key, item, at, codes, exclusions, imports=False):  # pylint: disable=too-many-arguments
+        """The expansion of an include (as a compose gives it: `item`) of its code system alone (with the value sets it
+        imports, when imports is True), at `at`, narrowed to `codes`, and with the value set's exclusions unless
+        exclusions is False: once a request for `key`."""
         key = (*key, at, exclusions)
         if key not in self.evaluations:
-            references = self.workspace.item_references(self.membership.loaded, item, at_version=at, imports=False)
+            references = self.workspace.item_references(self.membership.loaded, item, at_version=at, imports=imports)
             self.evaluations[key] = self.workspace.evaluate(self.membership.loaded, references, codes, exclusions)
         return self.evaluations[key]
 
-    def held(self, source, code, exclusions=True):
-        """The MemberRow of the code in what its code system part selects (at source.at), after the value set's
-        exclusions unless exclusions is False; None when it's not there. The code is looked for in the forms OCL may
-        store it in, and, in a carried code system that isn't case-sensitive, as its reader spells it (Unicode folds
-        case, which a database comparison doesn't)."""
-        exclusions = exclusions and bool(self.membership.excludes)
+    def codes_for(self, source, code):
+        """The forms of a code its evaluation at source.at is narrowed to: those OCL may store it in, and, in a carried
+        code system that isn't case-sensitive, as its reader spells it (Unicode folds case, which a database comparison
+        doesn't)."""
         codes = set(stored_forms(code))
         provider = source.resolution.provider
         if self.workspace.carried_resource(source.resolution.source_version) is not None and \
                 not provider.is_case_sensitive() and (concept := provider.locate(code)) is not None:
             codes.add(provider.code(concept))
-        expansion = self.evaluated(('include', code), self.part.data, source.at, codes, exclusions)
+        return codes
+
+    def held(self, source, code, exclusions=True):
+        """The MemberRow of the code in what its code system part selects (at source.at), after the value set's
+        exclusions unless exclusions is False; None when it's not there (looked for in codes_for's forms)."""
+        exclusions = exclusions and bool(self.membership.excludes)
+        expansion = self.evaluated(('include', code), self.part.data, source.at, self.codes_for(source, code),
+                                   exclusions)
         return self.workspace.held_row(expansion, self.system, code, source.resolution.version,
                                        source.resolution.source_version.id)
+
+    def held_within(self, reference, code, version):
+        """
+        Whether a value set OCL stores that it imports (`reference`, as the include names it) holds the code where its
+        code system part does: OCL's evaluation of that part with that import alone (an intersection, which OCL
+        evaluates release by release: core.collections.member_versions), narrowed to the code, as $expand evaluates
+        the include. Asked once its code system part holds the code, so that part can be read.
+        """
+        source = self.at(version)
+        item = {**self.part.data, 'valueSet': [reference]}
+        expansion = self.evaluated(('within', reference, code), item, source.at, self.codes_for(source, code), False,
+                                   imports=True)
+        return self.workspace.held_row(expansion, self.system, code, source.resolution.version,
+                                       source.resolution.source_version.id) is not None
 
     def member(self, source, row):
         """A member read from the row OCL's evaluation selected (core.fhir.workspace.readers)."""
@@ -201,11 +221,12 @@ class Include:  # pylint: disable=too-many-instance-attributes
 
     def imports_say(self, system, code, version):
         """(False when an import doesn't hold the code, else the first import's members when all hold it; whether one
-        leaves it open; the resolutions that do)."""
+        leaves it open; the resolutions that do). A value set OCL stores imported beside a code system is asked within
+        that code system part (held_within)."""
         still_open, unknown, members = False, {}, None
-        for imported in self.imports:
+        for imported, reference in zip(self.imports, self.part.data.get('valueSet') or []):
             self.context.check_time()
-            found = imported.matches(system, code, version) if imported is not None else None
+            found = self.asked(imported, reference, system, code, version)
             if found is not None and found.result is False:
                 return False, False, []
             if found is None or found.result is None:
@@ -214,6 +235,14 @@ class Include:  # pylint: disable=too-many-instance-attributes
             elif members is None:
                 members = found.members
         return (members if not still_open else None), still_open, list(unknown.values())
+
+    def asked(self, imported, reference, system, code, version):  # pylint: disable=too-many-arguments
+        """An import's Membership for the code, or None when it isn't found"""
+        if imported is None:
+            return None
+        if self.system and isinstance(imported, StoredMembership) and imported.imports is not None:
+            return Membership(self.held_within(reference, code, version), [], [])
+        return imported.matches(system, code, version)
 
     def import_answers(self, system, code, version):
         """Each import's answer for the code (True, False, or None: open, or not found), as they're asked"""
@@ -477,18 +506,14 @@ class StoredMembership:
         return Membership(True, [Member(system, release, code, provider, provider.own(concept), None, None)], [])
 
     def evaluated_matches(self, expansion, system, code, version):
-        """Membership of the code in the import's evaluation: the member OCL's evaluation selected, in the release it
-        used (with a coding's own version, only in that one, as the stored expansion is read), read as $expand reads
-        its members (core.fhir.workspace.readers)"""
-        row = self.workspace.held_row(expansion, system, code, version)
-        if row is None or (version and row.version != version):
-            return Membership(False, [], [])
-        readers = readers_of(self.workspace, self.context.deadline)
-        found = readers.members([row])
-        provider, concept = (found[0].provider, found[0].concept) if found else (
-            readers.provider(row.source_version_id, row.system), None)
-        code = provider.code(concept) if concept is not None else row.code
-        return Membership(True, [Member(system, row.version, code, provider, concept, None, None, row)], [])
+        """Membership of the code in the import's evaluation: a member in each release OCL's evaluation selected it in
+        (with a coding's own version, only in that one, as the stored expansion is read), read as $expand reads its
+        members (core.fhir.workspace.readers: a row without a concept there, such as a reserved code's, is none)"""
+        rows = [row for row in self.workspace.held_entries(expansion, system, code, version)
+                if not version or row.version == version]
+        members = [Member(system, read.version, read.provider.code(read.concept), read.provider, read.concept, None,
+                          None, read.row) for read in readers_of(self.workspace, self.context.deadline).members(rows)]
+        return Membership(bool(members), members, [])
 
     def systems_for_code(self, code):
         expansion = self.evaluated(code)
