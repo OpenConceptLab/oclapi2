@@ -779,6 +779,12 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
         it's listed under. A code in a reserved code space it holds, listed or not, is there (reserved_rows). None when
         it's not there.
         """
+        rows = self.held_entries(expansion, system, code, version, source_version_id)
+        return rows[0] if rows else None
+
+    def held_entries(self, expansion, system, code, version=None, source_version_id=None):  # pylint: disable=too-many-arguments
+        """Each MemberRow held_row() could answer, in each release that holds the code: those of its code as stored,
+        else those ignoring case"""
         rows = [row for row in self.member_entries(expansion) + self.reserved_rows(
             expansion, [entry for entry in expansion.reserved_codes or [] if entry.get('all')], code)
                 if row.system == system or (source_version_id and row.source_version_id == source_version_id)]
@@ -787,7 +793,7 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
         folded = (code or '').casefold()
         rows = [row for row in rows
                 if row.code == code or (row.case_sensitive is False and row.code.casefold() == folded)]
-        return next((row for row in rows if row.code == code), rows[0] if rows else None)
+        return [row for row in rows if row.code == code] or rows
 
     # --- one include at a time (core.fhir.workspace.membership) ---
     def item_references(self, version, item, at_version=None, imports=True):

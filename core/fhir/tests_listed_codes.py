@@ -151,6 +151,26 @@ class ListedCodesTest(OCLAPITestCase):
         self.assertIn('CONCEPT_DEPRECATED_IN_VALUESET', message_ids(response.data))
         self.assertNotIn('Display_Name_for__should_be_one_of__instead_of', message_ids(response.data))
 
+    def test_a_carried_value_set_importing_it_reads_its_listed_entry_however_the_import_is_read(self):
+        """The import's stored expansion read as it is, or evaluated again under a version parameter naming another
+        release (core.fhir.workspace.membership.StoredMembership): the value set's own entry for the code either way"""
+        self.listed()
+        importing = {'resourceType': 'ValueSet', 'url': 'http://example.org/fhir/ValueSet/importing',
+                     'status': 'active', 'compose': {'include': [{'valueSet': [VS]}]}}
+        versions = []
+        for extra in ([], [{'name': 'system-version', 'valueCanonical': f'{CS}|1'}]):
+            with self.subTest(extra):
+                response = self.client.post('/fhir/ValueSet/$validate-code', {
+                    'resourceType': 'Parameters', 'parameter': [
+                        {'name': 'url', 'valueUri': importing['url']}, {'name': 'tx-resource', 'resource': importing},
+                        {'name': 'coding', 'valueCoding': {'system': CS, 'code': 'A', 'display': GERMAN['value']}},
+                        *extra]}, format='json')
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertTrue(value_of(response.data, 'result'), response.data)
+                self.assertIn('CONCEPT_DEPRECATED_IN_VALUESET', message_ids(response.data))
+                versions.append(value_of(response.data, 'version'))
+        self.assertEqual(versions, ['2', '1'])  # the stored expansion's release, then the one the parameter names
+
     def test_a_value_set_whose_codes_have_no_details_answers_as_before(self):
         self.write({'include': [{'system': CS, 'concept': [{'code': 'A'}]}]})
 
