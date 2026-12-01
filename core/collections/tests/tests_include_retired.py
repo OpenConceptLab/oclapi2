@@ -101,7 +101,9 @@ class ImportedRuleAtAnotherVersionTest(MemberVersionsTestMixin, OCLTestCase):
 
 class ComposeDetailsMigrationTest(SimpleTestCase):
     def test_it_bounds_its_lock_waits_first_both_ways(self):
-        first = importlib.import_module(
-            'core.collections.migrations.0081_value_set_compose_details').Migration.operations[0]
-        self.assertIsInstance(first, RunSQL)
-        self.assertEqual((first.sql, first.reverse_sql), ("SET LOCAL lock_timeout = '5s'",) * 2)
+        """Reversed, a migration's operations run last first: the reverse's own timeout is its last operation"""
+        lock = "SET LOCAL lock_timeout = '5s'"
+        operations = importlib.import_module(
+            'core.collections.migrations.0081_value_set_compose_details').Migration.operations
+        self.assertEqual((operations[0].sql, operations[0].reverse_sql), (lock, RunSQL.noop))
+        self.assertEqual((operations[-1].sql, operations[-1].reverse_sql), (RunSQL.noop, lock))
