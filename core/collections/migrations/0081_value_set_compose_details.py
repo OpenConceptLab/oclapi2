@@ -20,7 +20,7 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
-        migrations.RunSQL(LOCK_TIMEOUT, reverse_sql=LOCK_TIMEOUT),
+        migrations.RunSQL(LOCK_TIMEOUT, reverse_sql=migrations.RunSQL.noop),  # first, applied
         migrations.AddField(
             model_name='collection',
             name='include_retired',
@@ -31,4 +31,5 @@ class Migration(migrations.Migration):
             name='concept_details',
             field=models.JSONField(blank=True, null=True),
         ),
+        migrations.RunSQL(migrations.RunSQL.noop, reverse_sql=LOCK_TIMEOUT),  # first, reversed
     ]
