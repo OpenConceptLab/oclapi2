@@ -398,14 +398,14 @@ class Validation:
         if not included and self.names_value_set(check):
             return
         if membership.result is True and not coding.version:
-            self.member(check, self.picked(membership.members, coding))  # (read in the member's version)
+            self.member(check, self.picked(membership.members, coding), membership.members)  # (in the member's version)
             return
         own = self.resolved(check, decides=included, rules=not coding.version)
         unresolved = [item for item in membership.unknown if item.reason is not None]
         fragments = [item for item in membership.unknown if item.reason is None and
                      item.provider is not None and item.provider.content_mode() == 'fragment']
         if membership.result is True:
-            self.member(check, self.picked(membership.members, coding))
+            self.member(check, self.picked(membership.members, coding), membership.members)
         elif membership.result is None and (unresolved or not fragments):
             self.unknown_includes(check, membership)
         elif membership.result is None:  # open only because an include is of a fragment: that fragment says
@@ -458,15 +458,18 @@ class Validation:
             return next((member for member in members if member.version == latest), members[0])
         return members[0]
 
-    def member(self, check, member):
-        """A coding the value set has (member: core.fhir.workspace.membership.Member)."""
+    def member(self, check, member, members=()):
+        """A coding the value set has (member: core.fhir.workspace.membership.Member, picked of `members`)."""
         check.member = True
         self.concept(check, member.provider, member.concept, member.vs_concept)
         resolution = member.source.resolution if member.source is not None else None
         if resolution is not None:
             self.versions(check, resolution, member.version)
-        else:  # a stored import's member: only the version it's in
-            self.checked_version(check, member.version or check.version)
+        else:  # a stored import's member: only the version it's in, and each other release the import selected it in
+            for version in dict.fromkeys([member.version or check.version, *(
+                    item.version for item in members if item.version and (
+                        item.source is None or item.source.resolution is None))]):
+                self.checked_version(check, version)
         if check.inactive and self.params.active_only:
             check.inactive_refused()
             check.out()
