@@ -1495,12 +1495,14 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         """This concept's rows whose hierarchy links count as its own: itself, its HEAD and its latest version."""
         return self.get_same_content_ids()
 
-    def get_collection_versions_holding(self, user, owner_filters=None, released=None, any_version=False):
+    def get_collection_versions_holding(  # pylint: disable=too-many-arguments
+            self, user, owner_filters=None, released=None, any_version=False, annotate=True):
         """
         The collection versions `user` can view whose default expansion holds this concept's content
         (get_same_content_ids), or with any_version any row of it. An expansion a version no longer uses isn't its
-        content. Each is annotated with concept_version_url, the uri of the row it holds: one with this content if it
-        holds several, else the newest. owner_filters narrows them to an owner (None: every owner).
+        content. owner_filters narrows them to an owner (None: every owner); released keeps released versions, or
+        unreleased ones and HEAD. With annotate, each carries concept_version_url, the uri of the row it holds (one
+        with this content if it holds several, else the newest), and its previous version's uri.
         """
         from core.collections.models import Collection, Expansion
         same_ids = self.get_same_content_ids()
@@ -1516,11 +1518,13 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         ).order_by(
             models.Case(models.When(concept_id__in=same_ids, then=0), default=1), '-concept_id'
         ).values('concept__uri')[:1]
-        queryset = Collection.objects.filter(Exists(default_expansion), **(owner_filters or {})).select_related(
-            'organization', 'user').annotate(concept_version_url=Subquery(held))
-        queryset = Collection.annotate_prev_version_uri(queryset)
+        queryset = Collection.objects.filter(Exists(default_expansion), **(owner_filters or {}))
+        if annotate:  # a CSV export writes values(), which can't carry annotations
+            queryset = Collection.annotate_prev_version_uri(queryset.select_related('organization', 'user').annotate(
+                concept_version_url=Subquery(held)))
         if released is not None:
-            queryset = queryset.filter(released=released)
+            is_released = Q(released=True) & ~Q(version=HEAD)
+            queryset = queryset.filter(is_released if released else ~is_released)
         return Collection.get_viewable(queryset, user)
 
     def get_hierarchy_related_queryset(self, relation):

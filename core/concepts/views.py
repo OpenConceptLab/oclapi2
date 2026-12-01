@@ -21,11 +21,10 @@ from rest_framework.views import APIView
 
 from core.bundles.models import Bundle
 from core.bundles.serializers import BundleSerializer
-from core.collections.documents import CollectionDocument
 from core.common import ERRBIT_LOGGER
 from core.common.constants import (
     HEAD, LATEST, INCLUDE_INVERSE_MAPPINGS_PARAM, INCLUDE_RETIRED_PARAM, ACCESS_TYPE_NONE, LIST_DEFAULT_LIMIT, ALL,
-    OWNER_URL_PARAM, RELEASED_PARAM, ANY_CONCEPT_VERSION_PARAM)
+    OWNER_URL_PARAM, RELEASED_PARAM, ANY_CONCEPT_VERSION_PARAM, SEARCH_PARAM)
 from core.common.exceptions import Http400, Http403, Http409
 from core.common.mixins import ListWithHeadersMixin, ConceptDictionaryMixin
 from core.capabilities.constants import MAPPER_MATCH_OPERATIONS_CAPABILITY_ID, WRITE_ACTION_EDIT
@@ -368,7 +367,7 @@ class ConceptSummaryView(ConceptBaseView, RetrieveAPIView):
 
 
 class ConceptCollectionMembershipView(ConceptBaseView, ListWithHeadersMixin):
-    document_model = CollectionDocument
+    is_searchable = False  # its list is the membership query, which q narrows (get_queryset)
 
     def get_serializer_class(self):
         from core.collections.serializers import CollectionVersionListSerializer
@@ -402,10 +401,15 @@ class ConceptCollectionMembershipView(ConceptBaseView, ListWithHeadersMixin):
 
     def get_queryset(self):
         instance = self.get_object()
-        return instance.get_collection_versions_holding(
+        params = self.request.query_params
+        queryset = instance.get_collection_versions_holding(
             self.request.user, self.get_owner_filters(instance),
             released=parse_boolean_query_param(self.request, RELEASED_PARAM),
-            any_version=self.request.query_params.get(ANY_CONCEPT_VERSION_PARAM) in get_truthy_values())
+            any_version=params.get(ANY_CONCEPT_VERSION_PARAM) in get_truthy_values(), annotate=not params.get('csv'))
+        search = params.get(SEARCH_PARAM)
+        if search:
+            queryset = queryset.filter(DjangoQ(mnemonic__icontains=search) | DjangoQ(name__icontains=search))
+        return queryset.order_by('-created_at', '-id')
 
     @swagger_auto_schema(manual_parameters=[owner_url_param, membership_released_param, any_concept_version_param])
     def get(self, request, *args, **kwargs):

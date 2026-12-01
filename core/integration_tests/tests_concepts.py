@@ -1,7 +1,9 @@
+import csv
+import io
 import json
 import uuid
 import zipfile
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 import factory
 import fakeredis
@@ -4648,6 +4650,47 @@ class ConceptCollectionMembershipFiltersTest(OCLAPITestCase):
         self.assertEqual(self.get(self.concept.uri, released='false'), sorted([
             (unreleased.uri, self.concept.uri), (head.uri, self.concept.uri)]))
         self.assertEqual(len(self.get(self.concept.uri)), 3)
+
+    def test_head_is_unreleased_whatever_its_stored_flag(self):
+        head = self.make_version([self.concept], self.org, 'coll', version=HEAD, released=True)
+        unset = self.make_version([self.concept], self.org, 'coll', version='v1', released=None)
+
+        self.assertEqual(self.get(self.concept.uri, released='true'), [])
+        self.assertEqual(self.get(self.concept.uri, released='false'), sorted([
+            (head.uri, self.concept.uri), (unset.uri, self.concept.uri)]))
+
+    def test_q_narrows_the_list_to_collections_matching_it_newest_first(self):
+        older = self.make_version([self.concept], self.other_org, 'diabetes-set', version='v1')
+        newer = self.make_version([self.concept], self.org, 'lab', version='v1', name='Diabetes labs')
+        self.make_version([self.concept], self.org, 'other', version='v1')
+
+        response = self.client.get(self.concept.uri + 'collection-versions/', {'ownerUrl': '*', 'q': 'diab'})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [(data['version_url'], data['concept_version_url']) for data in response.data],
+            [(newer.uri, self.concept.uri), (older.uri, self.concept.uri)])
+
+    def test_a_csv_export_lists_the_versions(self):
+        exports = {}
+
+        def upload(key, file_path=None, **kwargs):  # pylint: disable=unused-argument
+            with open(file_path, 'rb') as file:
+                exports[key] = file.read()
+
+        self.make_version([self.concept], self.org, 'coll', version='v1')
+        self.make_version([self.concept], self.other_org, 'coll', version='v1')
+        export_service = Mock(upload_file=upload, url_for=lambda key: 'https://exports.test/' + key)
+        with patch('core.common.utils.get_export_service', return_value=export_service):
+            response = self.client.get(
+                self.concept.uri + 'collection-versions/', {'csv': 'true', 'ownerUrl': '*', 'released': 'true'})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        with zipfile.ZipFile(io.BytesIO(exports[response.data['url'].removeprefix('https://exports.test/')])) \
+                as zip_file, zip_file.open(zip_file.namelist()[0]) as csv_file:
+            rows = list(csv.DictReader(io.TextIOWrapper(csv_file, 'utf-8-sig')))
+        self.assertEqual(sorted(row['uri'] for row in rows), sorted([
+            '/orgs/MemberOrg/collections/coll/v1/', '/orgs/OtherOrg/collections/coll/v1/']))
 
     def test_owner_url_names_an_owner_or_every_owner(self):
         user = UserProfileFactory(username='memberuser')
