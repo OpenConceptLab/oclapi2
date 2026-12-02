@@ -58,12 +58,11 @@ from core.collections.constants import UNRESOLVED_RESOURCE_VERSION_TYPE, REFEREN
 from core.collections.models import Collection, CollectionReference, Expansion, ConceptMembership
 from core.collections.utils import is_mapping
 from core.common.constants import HEAD
-from core.common.serializers import IdentifierSerializer
 from core.common.utils import drop_version, is_canonical_uri, split_canonical
 from core.concepts.models import Concept, ConceptName
 from core.fhir import outcomes
 from core.fhir.constants import EXPANSION_TOO_COSTLY
-from core.fhir.ops.concepts import designations, display_of, fhir_code
+from core.fhir.ops.concepts import code_system, stored_member
 from core.fhir.ops.validate_code import value_set_version
 from core.fhir.search import within_search_timeout
 from core.sources.models import Source
@@ -333,17 +332,6 @@ def unresolved(reference, value_set):
                                   message_id=message_id, status_code=422)
 
 
-def code_system(canonical_url, uri, release=None):
-    """
-    (system, version) of a member of the repository with this canonical URL and OCL path, reported in `release`
-    ({version, url}, or None): the release's own canonical URL, else the repository's, else its OCL path as a
-    CodeSystem (/orgs/{org}/CodeSystem/{id}/), as a read names the release; and the release's version.
-    """
-    release = release or {}
-    system = release.get('url') or canonical_url or IdentifierSerializer.convert_ocl_uri_to_fhir_url(uri, 'CodeSystem')
-    return system, release.get('version')
-
-
 class Expander:
     """One $expand: the value set version, its stored expansion, and the members the caller is shown."""
 
@@ -488,12 +476,8 @@ class Expander:
 
         def member(concept, release):
             parent = concept.parent
-            system, version = code_system(parent.canonical_url, parent.uri, release)
-            return {
-                'system': system, 'version': version, 'code': fhir_code(concept.mnemonic),
-                'display': display_of(concept, self.inputs.language), 'inactive': concept.retired or None,
-                'designations': designations(concept) if self.inputs.designations else None,
-            }
+            return stored_member(concept, *code_system(parent.canonical_url, parent.uri, release),
+                                 self.inputs.language, self.inputs.designations)
         if entries is None:
             return [member(concept, releases[concept.id]) for concept in concepts]
         by_id = {concept.id: concept for concept in concepts}
