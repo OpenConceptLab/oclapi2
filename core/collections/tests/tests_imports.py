@@ -548,6 +548,56 @@ class ReadAsItIsTest(ImportsTestMixin, OCLTestCase):
                     'reason': 'valueset_not_expanded'}])
 
 
+class UnrecordedVersionsTest(ImportsTestMixin, OCLTestCase):
+    """An import whose default expansion recorded no versions, as those OCL built before it recorded them: its
+    references say whether it may be read as it is"""
+
+    def test_one_whose_references_use_one_version_of_each_source_is_read_as_it_is(self):
+        """Even when a newer release came out since"""
+        self.value_set(VALUE_SET, [{'system': CODE_SYSTEM}], ['code1'])
+        self.import_reference()
+        self.assertEqual(self.build(on()), {'code1'})
+        self.release('1.3.0', 'code2')
+        self.assertEqual(self.build(on()), {'code1'})
+
+    def test_one_whose_references_use_two_versions_of_a_source_is_evaluated_again(self):
+        for references in ([{'version': '1.0.0'}, {'version': '1.2.0'}], [{'version': '1.0.0'}, {'code': 'code3'}]):
+            with self.subTest(references=references):
+                Collection.objects.filter(canonical_url=VALUE_SET).update(canonical_url=None)
+                self.value_set(VALUE_SET, [{'system': CODE_SYSTEM, **reference} for reference in references], ['code1'])
+                self.collection.references.all().delete()
+                self.import_reference()
+                self.assertEqual(self.build(on()), {'code1', 'code2', 'code3'})
+                self.assertEqual(self.build(off()), {'code1'})
+
+    def test_it_is_decided_by_source(self):
+        """As an expansion given a reference to another source once OCL recorded versions"""
+        other = OrganizationSourceFactory(organization=self.organization, canonical_url=OTHER_SYSTEM)
+        self.value_set(
+            VALUE_SET, [{'system': OTHER_SYSTEM}, {'system': CODE_SYSTEM, 'version': '1.0.0'},
+                        {'system': CODE_SYSTEM, 'version': '1.2.0'}], ['code1'], evaluated=[other])
+        self.import_reference()
+        self.assertEqual(self.build(on()), {'code1', 'code2', 'code3'})
+
+    def test_one_that_recorded_its_value_set_as_unresolved_is_read_as_it_is(self):
+        inner_url = 'http://example.org/ValueSet/inner'
+        expansion = self.value_set(VALUE_SET, [{'valueset': [inner_url]}], ['code3']).expansion
+        expansion.unresolved_repo_versions = [{'type': 'reference.valueset', 'url': inner_url, 'namespace': None}]
+        expansion.save()
+        self.value_set(inner_url, [{'system': CODE_SYSTEM}], ['code1'])
+        self.import_reference()
+        self.assertEqual(self.build(on()), {'code3'})
+
+    def test_one_that_read_a_value_set_is_evaluated_again(self):
+        """So the version parameters reach what that one includes"""
+        self.value_set('http://example.org/ValueSet/inner', [{'system': CODE_SYSTEM}], ['code1'])
+        self.value_set(VALUE_SET, [{'system': None, 'valueset': ['http://example.org/ValueSet/inner']}], ['code3'])
+        self.import_reference()
+        self.assertEqual(self.build(on()), {'code1'})
+        self.assertEqual(self.build(on(), **{'force-system-version': f'{CODE_SYSTEM}|1.0.0'}), {'code1', 'code2'})
+        self.assertEqual(self.build(off()), {'code3'})
+
+
 class VersionsApartTest(ImportsTestMixin, OCLTestCase):
     """Imports read by version (core.collections.member_versions) under the expansion's version parameters"""
 

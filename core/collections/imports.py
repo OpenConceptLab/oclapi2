@@ -20,6 +20,8 @@ import. Without those rules a value set reference reads the imported version's d
   (4) it read no other value set. An expansion records which value set versions it read, not what they held then, so
       nothing about what it took from them, however deep (the versions they used, their loops), can be checked: such
       an expansion is always evaluated again, from what those value sets hold now.
+  Of an expansion OCL built before it recorded what it used, the references say: for (3), of a source it recorded no
+  version of, the versions they resolve to; for (4), whether one names a value set it recorded nothing about.
   Otherwise the imported version's references are evaluated again, in an expansion that isn't kept
   (Expansion.build_at_request_time). Within an evaluation open at request time that expansion lasts as long as the
   evaluation; otherwise it's built in one opened for it, rolled back once its members are read (EvaluatedImport). What
@@ -349,16 +351,34 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
 
     def is_stable(self, version, stored):
         """Whether a version's default expansion may be read as it is: (1) to (4) in the module's list"""
-        return not stored.recorded_explicit_collection_versions and not stored.recorded_evaluated_collection_versions \
-            and (stored.versions_apart or self.uses_one_version_per_source(stored)) and \
+        return not self.read_value_sets(version, stored) and \
+            (stored.versions_apart or self.uses_one_version_per_source(version, stored)) and \
             not self.uses_own_url(version, stored) and \
             self.versions_hold(version, stored) and not self.resolves_now(stored)
 
     @staticmethod
-    def uses_one_version_per_source(expansion):
+    def read_value_sets(version, stored):
+        """(4): whether its default expansion read another value set: one it recorded, or, when it recorded nothing
+        about any, one its references name"""
+        if stored.recorded_explicit_collection_versions or stored.recorded_evaluated_collection_versions:
+            return True
+        return not any(entry.get('type') == 'reference.valueset' for entry in stored.unresolved_repo_versions or []) \
+            and version.references.filter(valueset__len__gt=0).exists()
+
+    @staticmethod
+    def uses_one_version_per_source(version, stored):
+        """(3): whether its default expansion used one version of each source: those it recorded, and, of a source it
+        recorded none of, those its references resolve to"""
+        from core.collections.member_versions import ImportedValueSet
         versions = {}
-        for version in expansion.recorded_source_versions:
-            versions.setdefault(repository_key(version), set()).add(version.id)
+        for used in stored.recorded_source_versions:
+            versions.setdefault(repository_key(used), set()).add(used.id)
+        if all(len(ids) == 1 for ids in versions.values()) and version.references.filter(
+                system__isnull=False).values('system', 'version', 'namespace').order_by().distinct()[1:2]:
+            recorded = set(versions)
+            for used in ImportedValueSet(None, version, stored).resolve_references():
+                if repository_key(used) not in recorded:
+                    versions.setdefault(repository_key(used), set()).add(used.id)
         return all(len(ids) == 1 for ids in versions.values())
 
     def uses_own_url(self, version, stored):
