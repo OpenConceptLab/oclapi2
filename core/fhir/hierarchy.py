@@ -47,16 +47,15 @@ def related(concept, version, relation):
 def ancestors(concept, version):
     """
     (the versioned object ids of the concept and its ancestors in the version, whether the walk was cut at the limit),
-    by the step up, a level at a time: one query a level, the step from each of its concepts in one union. The walk
-    reads at most one more concept than the limit, the first by concept across a level; the extra one only shows it's
-    cut, and the concepts found within the limit are kept.
+    by the step up, from a whole level of concepts at once, as $cascade walks: one query a level, the same whatever the
+    number of its concepts. The walk reads at most one more concept than the limit, the first by concept across a level;
+    the extra one only shows it's cut, and the concepts found within the limit are kept.
     """
     limit = settings.FHIR_SUBSUMES_HIERARCHY_LIMIT
     found, level = {concept.versioned_object_id}, [concept]
     while level:
-        steps = [step(row, version, 'parent_concepts').values('id') for row in level]
-        rows = steps[0].union(*steps[1:], all=True) if len(steps) > 1 else steps[0]
-        above = concepts_once(Concept.objects.filter(id__in=rows).exclude(versioned_object_id__in=found)).only(
+        above = concepts_once(Concept.get_level_hierarchy_queryset(
+            level, 'parent_concepts', version, {'sources': version}).exclude(versioned_object_id__in=found)).only(
             'id', 'versioned_object_id', 'is_latest_version')  # what the next step reads
         if version.is_head:  # each HEAD row's latest version, read with the level, for the next step
             above = above.annotate(

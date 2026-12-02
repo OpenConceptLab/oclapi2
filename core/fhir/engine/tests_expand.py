@@ -616,6 +616,9 @@ class NarrowingTest(OCLTestCase):
         self.assertEqual(raised.exception.code, 'not-supported')
 
 
+# these prove counts, not speed: a generous time limit keeps a busy machine from making them too-costly, while a value
+# set built once for each of a billion routes still never finishes
+@override_settings(FHIR_TX_TIME_LIMIT_MS=120000)
 class SharedImportsTest(OCLTestCase):
     """A value set imported along many routes is read once: twelve levels of two value sets that each import both of
     the level below make 4,096 routes to the bottom one."""
@@ -670,9 +673,6 @@ class SharedImportsTest(OCLTestCase):
         self.assertTrue(inferred)
         self.assertEqual(len(inferred), len(set(inferred)))  # each value set once
 
-    # it proves a count, not a speed: a generous time limit keeps a busy machine from making it too-costly, while a
-    # value set built once for each of its billion routes still never finishes
-    @override_settings(FHIR_TX_TIME_LIMIT_MS=120000)
     def test_a_billion_routes_build_each_value_set_once(self):
         """OCL's build reads each imported value set once (core.fhir.workspace), however many routes lead to it"""
         resources, top = self.resources(levels=30)  # a billion routes to the bottom value set
