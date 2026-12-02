@@ -11,7 +11,7 @@ from core.collections.constants import REFERENCE_VALUESET_NOT_EXPANDED, UNRESOLV
 from core.common.constants import HEAD
 from core.common.utils import drop_version
 
-RULES_VERSION = 2
+RULES_VERSION = 3
 
 # member classes
 RELEASE = 'release'
@@ -35,6 +35,8 @@ UNRESOLVED_REFERENCES = 'unresolved_references'
 # the reasons get_reasons adds before unresolved_references, in its order
 REASONS_BEFORE_UNRESOLVED = (
     'inconsistent_resolution', 'duplicate_repo_versions', 'locked_version_deleted', 'resource_versioned_references')
+# reasons listed as information: they don't make an expansion unhealthy
+INFORMATION_REASONS = ('resource_versioned_references',)
 RESOURCE_TYPES = ('concepts', 'mappings')
 MEMBER_REASONS = (
     # references can't resolve to an unreleased version yet, so its owner needs to see it
@@ -518,7 +520,7 @@ class ExpansionHealth:
         head_resolved = self.get_head_resolved_repositories()
         if not total:
             state = EMPTY
-        elif reasons:
+        elif has_problem(reasons):
             state = UNHEALTHY
         elif head_resolved:
             state = HEAD_RESOLVED
@@ -533,6 +535,10 @@ class ExpansionHealth:
             'rules_version': RULES_VERSION,
             'computed_at': timezone.now().isoformat(),
         }
+
+
+def has_problem(reasons):
+    return any(reason.get('code') not in INFORMATION_REASONS for reason in reasons)
 
 
 def count_value_set_references(value_sets):
@@ -586,7 +592,7 @@ def get_health_for(health, access):
             ), len(kept))
             kept.insert(position, {'code': UNRESOLVED_REFERENCES, 'count': hidden_entries})
     state = health.get('state')
-    if state == UNHEALTHY and not kept:
+    if state == UNHEALTHY and not has_problem(kept):
         state = HEAD_RESOLVED if health.get('head_resolved_repositories') else HEALTHY
     return {**health, 'state': state, 'reasons': kept}
 
