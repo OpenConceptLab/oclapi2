@@ -88,7 +88,8 @@ class ExpansionHealthTest(OCLTestCase):
         self.assertEqual(health['state'], HEALTHY)
         self.assertEqual(health['reasons'], [])
         self.assertEqual(health['members']['concepts'][RELEASE], 1)
-        self.assertEqual(health['rules_version'], RULES_VERSION)
+        # a literal, so a change of rules has to bump it knowingly
+        self.assertEqual(health['rules_version'], 3)
 
     def test_member_of_head_makes_the_expansion_head_resolved(self):
         concept = ConceptFactory(parent=self.source)
@@ -112,6 +113,27 @@ class ExpansionHealthTest(OCLTestCase):
         # listed as information, not as a problem
         self.assertEqual(health['state'], HEALTHY)
         self.assertEqual(self.reason_codes(health), {'resource_versioned_references': 1})
+
+    def test_a_pinned_version_only_head_holds_makes_the_expansion_head_resolved(self):
+        released, unreleased = ConceptFactory(parent=self.source), ConceptFactory(parent=self.source)
+        released_version, head_version = released.get_latest_version(), unreleased.get_latest_version()
+        self.expansion.evaluated_source_versions.add(self.release('v1', released_version))
+        self.reference(released, released_version, resource_version=released_version.version)
+        self.assertEqual(self.health()['head_resolved_repositories'], [])
+
+        self.reference(unreleased, head_version, resource_version=head_version.version)
+
+        self.assertEqual(self.classify(), {released_version.id: RELEASE, head_version.id: HEAD_MEMBER})
+        health = self.health()
+        self.assertEqual(health['state'], HEAD_RESOLVED)
+        self.assertEqual(health['head_resolved_repositories'], [self.source.uri])
+        self.assertEqual(self.reason_codes(health), {'resource_versioned_references': 2})
+
+        # a release that holds it makes it healthy again
+        self.release('v2', head_version)
+        health = self.health()
+        self.assertEqual(health['state'], HEALTHY)
+        self.assertEqual(health['head_resolved_repositories'], [])
 
     def test_a_pinned_version_no_release_or_head_holds_is_interim(self):
         concept, old, _ = self.concept_with_replaced_version()

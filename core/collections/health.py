@@ -57,6 +57,8 @@ class ExpansionHealth:
         self.collection_version = expansion.collection_version
         # {include reference id: keys of the resolved repo versions its classified members came from}
         self.versions_used_by_reference = {}
+        # repositories of the members a resource-versioned reference names that only HEAD, and no release, holds
+        self.pinned_head_repositories = set()
         # {include reference id: the repo versions it resolved to}, filled for the references a classification needs
         self._resolved = {}
         self._pinned_versions = {}
@@ -377,6 +379,8 @@ class ExpansionHealth:
         if holders:
             # a pinned member is in HEAD if HEAD is among its repository's holders; a resolved one if all are HEAD
             in_head = (any if is_pinned else all)(version.version == HEAD for version in holders)
+            if is_pinned and in_head:
+                self.pinned_head_repositories.update(drop_version(version.uri) for version in holders)
             return HEAD_MEMBER if in_head else UNRELEASED, holder_keys
         # a pinned member's repository versions are all candidates, so none holding it leaves it interim
         return (MISMATCH if not is_pinned and member_id in released_or_head_ids else INTERIM), holder_keys
@@ -446,7 +450,8 @@ class ExpansionHealth:
             if len(used_keys) > 1 and not set.intersection(*used_keys))
 
     def get_head_resolved_repositories(self):
-        return sorted({
+        """Those references resolved to at HEAD, or pin a version of that no release holds; read after classify"""
+        return sorted(self.pinned_head_repositories | {
             drop_version(version.uri) for versions in self.resolved_versions.values() for version in versions
             if version.version == HEAD
         })
