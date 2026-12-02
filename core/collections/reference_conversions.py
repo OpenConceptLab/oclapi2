@@ -1,5 +1,6 @@
 from django.db import transaction
 
+from core.collections.evaluation import ExpansionEvaluation
 from core.collections.models import CollectionReference, Expansion, ReferencedConcept, ReferencedMapping
 from core.common.utils import drop_version, canonical_url_to_url_and_version, is_canonical_uri
 
@@ -26,6 +27,7 @@ class ReferenceConversions:
         self.user = user
         self.expansion = collection.expansion
         self.namespace = Expansion.get_system_version_namespace(collection.parent_url)
+        self.evaluation = ExpansionEvaluation()  # one default its converted references share
         self._holders = {}
         self._resolved = {}
         self._visible = {}
@@ -38,6 +40,7 @@ class ReferenceConversions:
     def prime(self, reference):
         # one collection and one toggle read for all of them, not one per reference
         reference.collection = self.collection
+        reference.default_to(self.evaluation)
         if not reference.namespace:
             reference.__dict__['resolution_namespace'] = self.namespace
         # a legacy reference with no system resolves to nothing, as resolve_expression_system_version does
@@ -162,6 +165,7 @@ class ReferenceConversions:
             system=self.get_unversioned_system(reference.system), version=version.version if version else None,
             valueset=reference.valueset, cascade=reference.cascade, include=reference.include,
             collection=self.collection)
+        converted.default_to(self.evaluation)
         converted.expression = converted.build_expression()
         if not converted.namespace:
             converted.__dict__['resolution_namespace'] = self.namespace
