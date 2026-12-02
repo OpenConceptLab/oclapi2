@@ -54,6 +54,11 @@ class VersionAnswersTestCase(VersionRulesTestMixin, OCLAPITestCase):
         self.assertTrue(result['added'], result)
         return self.head().references.order_by('-id').first()
 
+    def add_unresolved(self, **data):
+        """As add, whether or not it resolves to anything"""
+        self.request('put', 'references/', {'data': data})
+        return self.head().references.order_by('-id').first()
+
     def members(self):
         return set(self.head().expansion.concepts.values_list('mnemonic', flat=True))
 
@@ -159,6 +164,27 @@ class ReferencePreviewTest(VersionAnswersTestCase):
             'system-version': f'{CODE_SYSTEM}|1.0.0'})
         other.seed_children(index=False, force_reevaluate=True)
         self.assertEqual(set(other.concepts.values_list('mnemonic', flat=True)), {'code1', 'code2'})
+
+    def test_another_expansion_reads_a_mapping_by_its_own_parameters(self):
+        """A mapping of a private source its creator can't view, held by a public value set: there, as before"""
+        private = OrganizationSourceFactory(canonical_url='http://example.org/CodeSystem/private')
+        release = OrganizationSourceFactory(
+            canonical_url=private.canonical_url, mnemonic=private.mnemonic, organization=private.organization,
+            version='1.0.0', released=True, public_access=ACCESS_TYPE_NONE)
+        value_set = OrganizationCollectionFactory(canonical_url=VALUE_SET, version='1.0.0', released=True)
+        expansion = ExpansionFactory(collection_version=value_set, mnemonic='e1')
+        mapping = MappingFactory(parent=self.source)
+        expansion.mappings.add(mapping)
+        value_set.expansion_uri = expansion.uri
+        value_set.save()
+        self.reference(
+            system=private.canonical_url, version='1.0.0', valueset=[VALUE_SET], reference_type='mappings',
+            created_by=self.user)
+        other = ExpansionFactory(collection_version=self.collection, mnemonic='e2')
+        for parameters in ({}, {'force-system-version': f'{private.canonical_url}|{release.version}'}):
+            self.give(**parameters)
+            Expansion.objects.get(id=other.id).seed_children(index=False, force_reevaluate=True)
+            self.assertEqual(list(other.mappings.all()), [mapping], parameters)
 
     def test_another_expansion_reports_a_filter_by_its_own_parameters(self):
         """The filter applies in 1.2.0, which the reference names, and not in 1.0.0, which the default forces"""
@@ -449,6 +475,27 @@ class ResolvedVersionsTest(VersionAnswersTestCase):
         self.release('1.3.0', 'code1')
         self.assertEqual(self.resolved(reference), ['1.2.0'])  # what it holds, until it's built again
         self.assertEqual(self.distribution(), [('1.2.0', 3)])
+
+    def test_without_the_rules_a_wildcard_names_nothing(self):
+        """Whatever release another reference recorded"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        named, wildcard = (self.add_unresolved(system=CODE_SYSTEM, version=version) for version in ('1.2.0', '1.x'))
+        self.assertEqual([self.resolved(named), self.resolved(wildcard)], [['1.2.0'], []])
+        self.assertEqual(self.distribution(), [('1.2.0', 3)])
+        self.assertEqual(self.head().referenced_sources_distribution[0]['distribution']['references'], 1)
+
+    def test_another_expansion_s_value_set_version(self):
+        """The one it recorded, when the version the default expansion's parameter names is deleted"""
+        value_set = OrganizationCollectionFactory(organization=self.source.organization, canonical_url=VALUE_SET)
+        given, latest = [self.value_set_release(value_set, version) for version in ('1.0.0', '2.0.0')]
+        self.give(**{'default-valueset-version': f'{VALUE_SET}|1.0.0'})
+        self.add(valueset=[VALUE_SET])
+        other = ExpansionFactory(collection_version=self.collection, mnemonic='e2')
+        other.seed_children(index=False, force_reevaluate=True)
+        with patch('core.common.models.delete_s3_objects'):
+            given.delete()
+        reference = self.head().references.get()
+        self.assertEqual(reference.get_evaluated_repo_versions(Expansion.objects.get(id=other.id), {}, {}), [latest])
 
     def test_built_without_the_rules(self):
         """Its parameters weren't applied, whatever the toggle is now"""

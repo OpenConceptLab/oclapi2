@@ -1442,8 +1442,8 @@ class CollectionReference(models.Model):
         index's own (a text or relation field) that isn't matched in the database"""
         return prop == 'q' or (prop in Concept.es_fields and prop not in database_filters.DATABASE_FIELDS)
 
-    # the repo versions it's evaluated in, besides its own resolution, as an expansion evaluates it (None outside a
-    # build): whether a filter names a property the source declares is read in these too
+    # the repo versions a build evaluates it in (None outside a build): whether a filter names a property the source
+    # declares is read in these too, besides its own resolution
     filter_versions = None
 
     def get_declared_filter_properties(self, versions=None):
@@ -1701,8 +1701,10 @@ class CollectionReference(models.Model):
             return self._member_versions.candidates(self, system_version, self._member_version)
         valueset_versions = self.resolve_valueset_versions
         queryset = self.get_system_queryset(resource_relation, system_version)
-        if queryset is None and self.version_rule:
-            return None  # a parameter naming no version that exists, or is viewable, never widens it to its value sets
+        if queryset is None and self.filter_versions is None and self.version_rule:
+            # outside a build, a parameter naming no version that exists, or is viewable, never widens it to its value
+            # sets
+            return None
 
         if self.unapplied_valuesets:
             return None  # a value set that can't narrow the reference never widens it to the whole system
@@ -2334,6 +2336,8 @@ class CollectionReference(models.Model):
     def _get_resolved_valueset_versions(self, valueset_version_cache=None, expansion_cache=None):
         """The value set versions its collection version's expansion recorded for it, else resolved now"""
         expansion = self.get_default_expansion(expansion_cache) if self.collection_id else None
+        if expansion and expansion.version_rules and expansion.is_default:
+            valueset_version_cache = None  # resolved by its version parameters, which the cache isn't kept by
         versions = []
         for valueset in self.valueset if isinstance(self.valueset, list) else []:
             # a named version the expansion recorded stays what it resolved to, even once it's retired
@@ -2350,9 +2354,8 @@ class CollectionReference(models.Model):
         return versions
 
     def _get_valueset_version(self, valueset, valueset_version_cache=None):
-        """Resolved now: by the collection's version parameters, if it has any; else under its lock without a cache, as
-        before, and with one its latest release"""
-        if valueset_version_cache is None or (self.collection_id and self.collection.version_rules):
+        """Resolved now: under the collection's lock without a cache, as before; with one, its latest release"""
+        if valueset_version_cache is None:
             version = self.resolve_valueset_version(valueset)
             return version if version.id else None
         cache_key = (self.resolution_namespace, valueset, None)
@@ -3842,8 +3845,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 if repository_key(version) == key and matches(rule.spec, version.version)]
             if recorded:
                 return recorded
-        picked = reference.get_kept_wildcard_version(
-            self.recorded_explicit_source_versions) if reference.names_wildcard_version else None
+        if not reference.names_wildcard_version or not reference.evaluation.fhir_rules:
+            return None
+        picked = reference.get_kept_wildcard_version(self.recorded_explicit_source_versions)
         return [picked] if picked else None
 
     def get_source_versions_resolved_by(self, reference, repo_version):
