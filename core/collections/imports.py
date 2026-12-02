@@ -24,6 +24,8 @@ import. Without those rules a value set reference reads the imported version's d
       (ExpansionEvaluation.supplements_for: one the request names, one the version declares, or one applied by
       default): a filter on a property a supplement declares reads its values (core.sources.supplements), which its
       default expansion, built without them, didn't.
+  Of an expansion OCL built before it recorded what it used, the references say: for (3), of a source it recorded no
+  version of, the versions they resolve to; for (4), whether one names a value set it recorded nothing about.
   Otherwise the imported version's references are evaluated again, in an expansion that isn't kept
   (Expansion.build_at_request_time). Within an evaluation open at request time that expansion lasts as long as the
   evaluation; otherwise it's built in one opened for it, rolled back once its members are read (EvaluatedImport). What
@@ -363,8 +365,8 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
 
     def is_stable(self, version, stored):
         """Whether a version's default expansion may be read as it is: (1) to (5) in the module's list"""
-        return not stored.recorded_explicit_collection_versions and not stored.recorded_evaluated_collection_versions \
-            and (stored.versions_apart or self.uses_one_version_per_source(stored)) and \
+        return not self.read_value_sets(version, stored) and \
+            (stored.versions_apart or self.uses_one_version_per_source(version, stored)) and \
             not self.uses_own_url(version, stored) and \
             self.versions_hold(version, stored) and not self.resolves_now(stored) and \
             not self.supplemented(version, stored)
@@ -376,10 +378,34 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
             self.evaluation.supplements_for(base, version) for base in stored.recorded_source_versions)
 
     @staticmethod
-    def uses_one_version_per_source(expansion):
+    def read_value_sets(version, stored):
+        """(4): whether its default expansion read another value set: one it recorded, or, when it recorded nothing
+        about any, one its references name"""
+        if stored.recorded_explicit_collection_versions or stored.recorded_evaluated_collection_versions:
+            return True
+        return not any(entry.get('type') == 'reference.valueset' for entry in stored.unresolved_repo_versions or []) \
+            and any(url for valueset in version.references.filter(valueset__len__gt=0).values_list(
+                'valueset', flat=True).order_by().distinct() for url in valueset)
+
+    def source_versions_used(self, version, stored):
+        """The source versions its default expansion used: those it recorded, and, of a source it recorded nothing
+        about (neither a version nor that it couldn't be resolved), those its references resolve to"""
+        from core.collections.member_versions import ImportedValueSet
+        from core.sources.models import Source
+        used = stored.recorded_source_versions
+        known = {repository_key(used_version) for used_version in used} | {
+            repository_of(Source, entry['url'], entry.get('namespace'), self.evaluation)
+            for entry in stored.unresolved_repo_versions or [] if entry.get('type') == 'reference.system'}
+        named = version.references.filter(system__isnull=False).values('system', 'namespace').order_by().distinct()
+        if named.count() <= len(known):
+            return used
+        return used + [resolved for resolved in ImportedValueSet(None, version, stored).resolve_references()
+                       if repository_key(resolved) not in known]
+
+    def uses_one_version_per_source(self, version, stored):
         versions = {}
-        for version in expansion.recorded_source_versions:
-            versions.setdefault(repository_key(version), set()).add(version.id)
+        for used in self.source_versions_used(version, stored):
+            versions.setdefault(repository_key(used), set()).add(used.id)
         return all(len(ids) == 1 for ids in versions.values())
 
     def uses_own_url(self, version, stored):
