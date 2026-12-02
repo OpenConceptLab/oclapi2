@@ -436,6 +436,70 @@ class SubsumesTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual(len([query for query in context.captured_queries if 'DISTINCT ON' in query['sql']]), 4)
         self.assertEqual((len(found), cut), (5, False))
 
+    def test_a_level_is_one_step_whatever_the_number_of_its_concepts(self):
+        """Not one for each concept, joined in one query: that takes longer to plan with each concept of a level"""
+        wide = [self.v2_rows['code3'], self.v2_rows['code2a'], self.v2_rows['code2b']]
+        self.v2_rows['code2aI'].parent_concepts.set(wide)
+        with CaptureQueriesContext(connection) as context:
+            ancestors(self.v2_rows['code2aI'], self.v2)
+        levels = [query['sql'] for query in context.captured_queries if 'DISTINCT ON' in query['sql']]
+        self.assertEqual(len(levels), 4)  # from code2aI, from its 3 parents, from code2, from root
+        self.assertEqual({sql.count('"concepts_hierarchicalconcepts" ') for sql in levels},
+                         {levels[0].count('"concepts_hierarchicalconcepts" ')})
+        self.assertEqual({sql.count('INNER JOIN') for sql in levels}, {levels[0].count('INNER JOIN')})
+
+    def one_step_at_a_time(self, concept, version):
+        """The concept and its ancestors, following $cascade's step from each concept on its own"""
+        found, pending = {concept.versioned_object_id}, [concept]
+        while pending:
+            for parent in pending.pop().get_hierarchy_queryset('parent_concepts', version, {'sources': version}):
+                if parent.versioned_object_id not in found:
+                    found.add(parent.versioned_object_id)
+                    pending.append(parent)
+        return found
+
+    def test_the_walk_up_finds_what_each_concept_s_own_step_does(self):
+        """In every release and at HEAD, whichever rows the links name"""
+        rows1, rows2 = self.v1_rows, self.v2_rows
+        # v3 shares v2's rows but has its own of code2a, code2 and code3, linked otherwise
+        version3 = source(self.hl7, 'simple', 'v3', released=True, canonical_url=SIMPLE, properties=PROPERTIES)
+        rows3 = release(version3, [rows2[code].versioned_object for code in ('code2a', 'code2', 'code3')], {
+            'code2a': ['code3'], 'code3': ['code2']})
+        for code, row in rows2.items():
+            if code not in rows3:
+                row.sources.add(version3)
+        rows2['code2b'].parent_concepts.add(rows1['code2'])  # to an older row of the parent
+        rows1['code2b'].parent_concepts.set([rows2['code2']])  # to a newer one
+        rows1['code1'].parent_concepts.set([rows3['code3']])
+        rows2['multi'].parent_concepts.add(rows3['code3'])
+        duplicate = ConceptFactory(parent=self.simple, mnemonic='code2a', version='v2.dup', is_latest_version=False,
+                                   versioned_object=rows2['code2a'].versioned_object, sources=[self.v2])
+        duplicate.sources.remove(self.simple)
+        duplicate.parent_concepts.add(rows2['code1'])  # which only this row leads to
+        rows2['root'].parent_concepts.add(rows2['code2r'])  # a loop
+        heads = {concept.mnemonic: concept for concept in Concept.objects.filter(
+            parent=self.simple, id=F('versioned_object_id'))}
+        heads['multi'].parent_concepts.add(heads['code2a'], heads['retired'])
+        heads['code2a'].get_latest_version().parent_concepts.add(heads['code2'].get_latest_version())
+        heads['retired'].parent_concepts.add(rows2['code1'])
+
+        expected = {}
+        for version, rows in ((self.v1, rows1), (self.v2, rows2), (version3, {**rows2, **rows3}), (self.simple, heads),
+                              (self.private_v1, {row.mnemonic: row for row in self.private_v1.concepts.all()})):
+            codes = dict(Concept.objects.filter(parent_id=next(iter(rows.values())).parent_id).values_list(
+                'versioned_object_id', 'mnemonic'))
+            for code, row in rows.items():
+                found, cut = ancestors(Concept.objects.get(id=row.id), version)
+                with self.subTest(version=version.uri, code=code):
+                    self.assertFalse(cut)
+                    self.assertEqual(found, self.one_step_at_a_time(Concept.objects.get(id=row.id), version))
+                expected[(version.version, code)] = {codes[id_] for id_ in found} - {code}
+        self.assertEqual(expected[('v1', 'code2b')], {'code2', 'root'})
+        self.assertEqual(expected[('v1', 'code1')], {'code3'})
+        self.assertEqual(expected[('v3', 'code2a')], {'code3', 'code2'})
+        self.assertEqual(expected[('HEAD', 'multi')], {'code2a', 'code2', 'retired', 'code1'})
+        self.assertEqual(expected[('v2', 'code2aI')], {'code2a', 'code2', 'root', 'retired', 'code2r', 'code1'})
+
     def test_the_walk_up_at_head_is_a_query_a_level(self):
         """At HEAD each concept's latest version is read with its level, not a query a concept."""
         heads = {concept.mnemonic: concept for concept in Concept.objects.filter(

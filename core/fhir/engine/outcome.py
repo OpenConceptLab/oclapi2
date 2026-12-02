@@ -23,6 +23,10 @@ class Issue(Exception):
         self.expression = [expression] if isinstance(expression, str) else list(expression or [])
         self.message_id, self.status, self.extra = message_id, status, list(extra)
 
+    def __reduce__(self):
+        """Pickled whole: an exception is otherwise rebuilt from its message alone"""
+        return type(self), (self.severity, self.code, self.tx_issue_type, self.message), vars(self)
+
     def key(self):
         """What makes two issues the same one."""
         return self.severity, self.code, self.tx_issue_type, self.message, tuple(self.expression)
