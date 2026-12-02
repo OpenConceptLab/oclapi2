@@ -2250,17 +2250,17 @@ class CollectionReferenceTest(OCLTestCase):
             expansion.seed_children(index=False, force_reevaluate=True)
         self.assertEqual(members(), [])  # a rebuild with it off empties it, as on master
 
-    def test_search_options_toggle_is_off_everywhere(self):
+    def test_search_options_toggle_is_on_everywhere(self):
         with open('core/fixtures/toggles.json', encoding='utf-8') as file:
             fields = next(
                 toggle['fields'] for toggle in json.load(file)
                 if toggle['fields']['name'] == REFERENCE_SEARCH_OPTIONS_TOGGLE)
         self.assertEqual(
-            [env for env in ('dev', 'qa', 'demo', 'staging', 'who_staging', 'production') if fields[env]], [])
-        self.assertFalse(CollectionReference.is_search_options_on())
-        Toggle.objects.filter(name=REFERENCE_SEARCH_OPTIONS_TOGGLE).update(
-            dev=True, qa=True, demo=True, staging=True, who_staging=True, production=True)
+            [env for env in ('dev', 'qa', 'demo', 'staging', 'who_staging', 'production') if not fields[env]], [])
         self.assertTrue(CollectionReference.is_search_options_on())
+        Toggle.objects.filter(name=REFERENCE_SEARCH_OPTIONS_TOGGLE).update(
+            dev=False, qa=False, demo=False, staging=False, who_staging=False, production=False)
+        self.assertFalse(CollectionReference.is_search_options_on())
 
     @staticmethod
     def released_source_with_concepts():
@@ -7817,9 +7817,14 @@ class CollectionReferenceTranslatorTest(OCLTestCase):
         )
         self.assertEqual(
             reference.translation,
-            'Include latest concepts from MyOrg/MySource containing "foo" '
-            '& matching exactly with "true" & containing "bar"'
+            'Include latest concepts from MyOrg/MySource containing "foo" & containing "bar"'
         )
+        with search_options_toggle(False):  # as before: the option is described too
+            self.assertEqual(
+                reference.translation,
+                'Include latest concepts from MyOrg/MySource containing "foo" '
+                '& matching exactly with "true" & containing "bar"'
+            )
 
 
 class CollectionViewsAPITest(OCLAPITestCase):
