@@ -2039,6 +2039,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
     def retired_mappings_count(self):
         return self.get_mappings_queryset().filter(retired=True).count()
 
+    has_partial_facets = False  # whether a facets search of this object was answered without all of its index
     CONCEPT_BREAKDOWN_FACETS = ('conceptClass', 'datatype', 'locale', 'nameTypes', 'updatedBy')
     MAPPING_BREAKDOWN_FACETS = ('mapType', 'updatedBy')
 
@@ -2126,12 +2127,14 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         search = facet_class(query='', filters=self._get_resource_facet_filters(filters), **kwargs)
         search.params(request_timeout=ES_REQUEST_TIMEOUT)
         try:
-            facets = search.execute().facets
+            response = search.execute()
         except TransportError as ex:  # pragma: no cover
             ERRBIT_LOGGER.log(ex)
             raise Http400(detail=get(ex, 'info') or get(ex, 'error') or str(ex)) from ex
 
-        return facets
+        if not response.success():
+            self.has_partial_facets = True
+        return response.facets
 
     def _to_clean_facets(self, facets, remove_self=False):
         _facets = []

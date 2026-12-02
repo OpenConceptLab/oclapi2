@@ -1,6 +1,7 @@
 from unittest.mock import patch, PropertyMock
 
 from django.utils import timezone
+from elasticsearch_dsl.response import Response
 
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tasks import index_source_concepts, index_source_mappings
@@ -33,6 +34,9 @@ class FakeCache:
     def set(self, key, value, timeout=None):
         assert timeout
         self.data[key] = value
+
+    def delete(self, key):
+        return self.data.pop(key, None) is not None
 
     def delete_pattern(self, pattern):
         keys = [key for key in self.data if key.startswith(pattern.rstrip('*'))]
@@ -156,6 +160,67 @@ class SourceSummaryCacheViewTest(SummaryCacheMixin, OCLAPITestCase):
         self.get_summary()
         self.assert_computed(1)
 
+    def test_not_saved_while_the_search_index_is_refilled(self):
+        for name in ('populate_indexes', 'rebuild_indexes'):
+            task = Task.objects.create(id=name, name=f'core.common.tasks.{name}', state='STARTED')
+            self.get_summary()
+            self.assertEqual(self.cache.data, {})
+
+            Task.objects.filter(id=task.id).update(state='SUCCESS')
+        self.get_summary()
+        self.get_summary()
+        self.assert_computed(3)
+
+    def test_not_saved_over_a_clear_made_while_it_is_computed(self):
+        def computed_during_a_clear():
+            self.version.clear_cache()
+            return {**CONCEPTS, 'retired': 99}
+        self.concepts.side_effect = computed_during_a_clear
+        self.assertEqual(self.get_summary().data['concepts']['retired'], 99)
+
+        self.concepts.side_effect = lambda: dict(CONCEPTS)
+        self.assertEqual(self.get_summary().data['concepts']['retired'], CONCEPTS['retired'])
+
+    def test_not_saved_over_a_copy_saved_after_a_clear(self):
+        def computed_during_an_index_task():
+            self.concepts.side_effect = lambda: dict(CONCEPTS)
+            with patch('core.common.tasks.index_concepts'):
+                index_source_concepts(self.version.id)
+            return {**CONCEPTS, 'retired': 99}
+        self.concepts.side_effect = computed_during_an_index_task
+        self.get_summary()
+
+        self.assertEqual(self.get_summary().data['concepts']['retired'], CONCEPTS['retired'])
+        self.assertEqual(self.concepts.call_count, 2)
+
+    def test_a_clear_just_before_saving_removes_the_saved_copy(self):
+        key, save = self.version.get_breakdown_cache_key('concepts'), self.cache.set
+
+        def clear_then_save(saved_key, value, timeout=None):
+            if saved_key == key:
+                self.version.clear_cache()
+            save(saved_key, value, timeout=timeout)
+        with patch.object(self.cache, 'set', clear_then_save):
+            self.get_summary()
+
+        self.assertNotIn(key, self.cache.data)
+
+    def test_an_incomplete_breakdown_is_shown_but_not_saved(self):
+        def incomplete(source):
+            source.has_partial_facets = True
+            return {**CONCEPTS, 'retired': 99}
+        with patch.object(Source, 'get_concepts_breakdown', incomplete):
+            self.assertEqual(self.get_summary().data['concepts']['retired'], 99)
+
+        self.assertEqual(self.get_summary().data['concepts']['retired'], CONCEPTS['retired'])
+        self.assertEqual(self.mappings.call_count, 1)
+
+    def test_saving_leaves_only_the_summaries(self):
+        self.get_summary()
+        self.assertEqual(
+            set(self.cache.data),
+            {self.version.get_breakdown_cache_key('concepts'), self.version.get_breakdown_cache_key('mappings')})
+
     def test_clearing_the_version_cache_clears_its_summary(self):
         self.get_summary()
         self.version.clear_concepts_cache()
@@ -204,11 +269,41 @@ class SourceSummaryWarmTest(SummaryCacheMixin, OCLTestCase):
         self.assert_computed(0)
 
     @patch('core.common.tasks.index_concepts')
+    def test_indexing_does_not_save_an_incomplete_summary(self, _):
+        def incomplete(source):
+            source.has_partial_facets = True
+            return dict(CONCEPTS)
+        with patch.object(Source, 'get_concepts_breakdown', incomplete):
+            index_source_concepts(self.version.id)
+
+        self.assertEqual(self.cache.data, {})
+
+    @patch('core.common.tasks.index_concepts')
     def test_a_failed_save_does_not_fail_the_index_task(self, _):
         self.concepts.side_effect = Exception('search is down')
         index_source_concepts(self.version.id)
 
         self.assertEqual(self.cache.data, {})
+
+
+class PartialFacetsTest(OCLTestCase):
+    def get_facets(self, **shards):
+        source = OrganizationSourceFactory()
+        response = Response(ConceptFacetedSearch()._s, {  # pylint: disable=protected-access
+            '_shards': {'total': 2, 'successful': 2, **shards}, 'timed_out': shards.get('timed_out', False),
+            'hits': {'hits': []}, 'facets': {'conceptClass': []}})
+        with patch.object(ConceptFacetedSearch, 'execute', return_value=response):
+            source.get_concept_facets(only=('conceptClass',))
+        return source
+
+    def test_an_answer_from_every_shard_is_complete(self):
+        self.assertFalse(self.get_facets().has_partial_facets)
+
+    def test_an_answer_missing_a_shard_is_partial(self):
+        self.assertTrue(self.get_facets(successful=1).has_partial_facets)
+
+    def test_an_answer_that_timed_out_is_partial(self):
+        self.assertTrue(self.get_facets(timed_out=True).has_partial_facets)
 
 
 class FacetedSearchOnlyTest(OCLTestCase):

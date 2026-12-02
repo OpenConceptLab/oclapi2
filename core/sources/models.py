@@ -22,7 +22,8 @@ from core.common.constants import HEAD, LATEST, VERSION_UNCOPYABLE_EXTRAS
 from core.common.fields import URIField
 from core.common.models import ConceptContainerModel, on_commit_reaching_write
 from core.common.tasks import update_mappings_source, index_source_concepts, index_source_mappings, \
-    sync_source_concept_vectors, index_source_public_access, index_dropped_source_children, update_active_count
+    sync_source_concept_vectors, index_source_public_access, index_dropped_source_children, update_active_count, \
+    populate_indexes, rebuild_indexes
 from core.common.utils import split_canonical, to_camel_case, chunks
 from core.common.validators import validate_non_negative
 from core.concepts.models import ConceptName, Concept, HierarchicalConcepts
@@ -1497,7 +1498,9 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
 
     MAPPING_BREAKDOWN_FACETS = ('mapType', 'toConceptSource', 'fromConceptSource', 'updatedBy')
     BREAKDOWN_CACHE_TIMEOUT = 60 * 60 * 24  # 1 day, as the lists'
+    BREAKDOWN_MARKER_TIMEOUT = 60 * 10  # longer than a breakdown takes to compute
     ABANDONED_TASK_AGE = timedelta(days=1)
+    INDEX_REFILL_TASKS = (populate_indexes.name, rebuild_indexes.name)
 
     @property
     def concepts_distribution(self):
@@ -1532,35 +1535,51 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         cached = cache.get(self.get_breakdown_cache_key(resources))
         if cached and cached['active'] == getattr(self, f'active_{resources}'):
             return cached['breakdown']
-        is_settled = not self.is_index_changing(resources)  # read first: indexing can end while this is computed
-        breakdown = self.compute_breakdown(resources)
-        if is_settled:
-            self.cache_breakdown(resources, breakdown)
-        return breakdown
+        if self.is_index_changing(resources):  # read first: indexing can end while this is computed
+            return self.compute_breakdown(resources)
+        return self.compute_and_cache_breakdown(resources)
 
     def compute_breakdown(self, resources):
         return getattr(self, f'get_{resources}_breakdown')()
 
-    def cache_breakdown(self, resources, breakdown):
-        cache.set(
-            self.get_breakdown_cache_key(resources),
-            {'active': getattr(self, f'active_{resources}'), 'breakdown': breakdown},
-            timeout=self.BREAKDOWN_CACHE_TIMEOUT)
+    def compute_and_cache_breakdown(self, resources):
+        """
+        Saves the breakdown unless part of the index didn't answer, or the cache was cleared while it was computed. A
+        marker tells: whatever clears the cache removes it too.
+        """
+        key = self.get_breakdown_cache_key(resources)
+        marker = f'{key}:{uuid.uuid4()}'
+        cache.set(marker, True, timeout=self.BREAKDOWN_MARKER_TIMEOUT)
+        try:
+            self.has_partial_facets = False
+            breakdown = self.compute_breakdown(resources)
+            if not self.has_partial_facets and cache.get(marker):
+                cache.set(
+                    key, {'active': getattr(self, f'active_{resources}'), 'breakdown': breakdown},
+                    timeout=self.BREAKDOWN_CACHE_TIMEOUT)
+                if not cache.get(marker):  # cleared just before it was saved
+                    cache.delete(key)
+        finally:
+            cache.delete(marker)
+        return breakdown
 
     def is_index_changing(self, resources):
-        """Whether the version, or the index of these members, is still being written"""
+        """Whether the version, the index of these members or a whole index is still being written"""
         if self.is_processing:
             return True
+        oldest = timezone.now() - self.ABANDONED_TASK_AGE
         task = getattr(self, f'get_index_{resources}_task')()
-        return bool(task and task.state in UNREADY_STATES and
-                    task.created_at > timezone.now() - self.ABANDONED_TASK_AGE)
+        if task and task.state in UNREADY_STATES and task.created_at > oldest:
+            return True
+        return Task.objects.filter(
+            name__in=self.INDEX_REFILL_TASKS, state__in=UNREADY_STATES, created_at__gt=oldest).exists()
 
     def warm_breakdown(self, resources):
         """Caches a release's breakdown once its members are indexed, so its first viewer doesn't wait for it."""
         try:
             self.refresh_from_db(fields=['released', f'active_{resources}'])
             if self.is_breakdown_cacheable:
-                self.cache_breakdown(resources, self.compute_breakdown(resources))
+                self.compute_and_cache_breakdown(resources)
         except Exception:  # pylint: disable=broad-except
             logger.exception('Could not cache the %s summary of source %s', resources, self.id)
 
