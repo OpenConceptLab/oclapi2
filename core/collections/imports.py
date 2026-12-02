@@ -363,22 +363,28 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         if stored.recorded_explicit_collection_versions or stored.recorded_evaluated_collection_versions:
             return True
         return not any(entry.get('type') == 'reference.valueset' for entry in stored.unresolved_repo_versions or []) \
-            and version.references.filter(valueset__len__gt=0).exists()
+            and any(url for valueset in version.references.filter(valueset__len__gt=0).values_list(
+                'valueset', flat=True).order_by().distinct() for url in valueset)
 
-    @staticmethod
-    def uses_one_version_per_source(version, stored):
-        """(3): whether its default expansion used one version of each source: those it recorded, and, of a source it
-        recorded none of, those its references resolve to"""
+    def source_versions_used(self, version, stored):
+        """The source versions its default expansion used: those it recorded, and, of a source it recorded nothing
+        about (neither a version nor that it couldn't be resolved), those its references resolve to"""
         from core.collections.member_versions import ImportedValueSet
+        from core.sources.models import Source
+        used = stored.recorded_source_versions
+        known = {repository_key(used_version) for used_version in used} | {
+            repository_of(Source, entry['url'], entry.get('namespace'), self.evaluation)
+            for entry in stored.unresolved_repo_versions or [] if entry.get('type') == 'reference.system'}
+        named = version.references.filter(system__isnull=False).values('system', 'namespace').order_by().distinct()
+        if named.count() <= len(known):
+            return used
+        return used + [resolved for resolved in ImportedValueSet(None, version, stored).resolve_references()
+                       if repository_key(resolved) not in known]
+
+    def uses_one_version_per_source(self, version, stored):
         versions = {}
-        for used in stored.recorded_source_versions:
+        for used in self.source_versions_used(version, stored):
             versions.setdefault(repository_key(used), set()).add(used.id)
-        if all(len(ids) == 1 for ids in versions.values()) and version.references.filter(
-                system__isnull=False).values('system', 'version', 'namespace').order_by().distinct()[1:2]:
-            recorded = set(versions)
-            for used in ImportedValueSet(None, version, stored).resolve_references():
-                if repository_key(used) not in recorded:
-                    versions.setdefault(repository_key(used), set()).add(used.id)
         return all(len(ids) == 1 for ids in versions.values())
 
     def uses_own_url(self, version, stored):

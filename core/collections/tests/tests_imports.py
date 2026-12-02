@@ -7,11 +7,14 @@ it always has. The code system is the HL7 Terminology Ecosystem IG's version cas
 adds code3. The imported value set includes the whole code system, and its stored expansion holds code1 only, so what
 an outer expansion holds tells whether it was read (code1) or evaluated again.
 """
+from unittest.mock import patch
+
 from core.collections.constants import (
     EXPANSION_FHIR_RULES_TOGGLE, REFERENCE_VALUESET_LOOP, VERSION_CHECK_FAILED_TYPE, VERSION_EXPANSION_LOCK)
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.health import ExpansionHealth
 from core.collections.imports import ValueSetImports
+from core.collections.member_versions import ImportedValueSet
 from core.collections.models import Collection, CollectionReference, ConceptMembership, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.collections.tests.tests_version_rules import VersionRulesTestMixin, CODE_SYSTEM, set_toggle
@@ -578,6 +581,36 @@ class UnrecordedVersionsTest(ImportsTestMixin, OCLTestCase):
                         {'system': CODE_SYSTEM, 'version': '1.2.0'}], ['code1'], evaluated=[other])
         self.import_reference()
         self.assertEqual(self.build(on()), {'code1', 'code2', 'code3'})
+
+    def test_a_source_it_recorded_as_unresolved_is_not_one_it_recorded_nothing_about(self):
+        """Whose releases were published since"""
+        self.value_set(
+            VALUE_SET, [{'system': CODE_SYSTEM, 'version': '1.0.0'}, {'system': OTHER_SYSTEM, 'version': '1'},
+                        {'system': OTHER_SYSTEM, 'version': '2'}], ['code1'], explicit=[self.v100])
+        Expansion.objects.filter(collection_version__canonical_url=VALUE_SET).update(unresolved_repo_versions=[
+            {'type': 'reference.system', 'url': f'{OTHER_SYSTEM}|{version}', 'namespace': None}
+            for version in ('1', '2')])
+        other = OrganizationSourceFactory(organization=self.organization, canonical_url=OTHER_SYSTEM)
+        for version in ('1', '2'):
+            OrganizationSourceFactory(
+                mnemonic=other.mnemonic, organization=self.organization, version=version, released=True,
+                canonical_url=OTHER_SYSTEM)
+        self.import_reference()
+        self.assertEqual(self.build(on()), {'code1'})
+
+    def test_nothing_is_resolved_for_one_that_recorded_a_version_of_each_source(self):
+        other = OrganizationSourceFactory(organization=self.organization, canonical_url=OTHER_SYSTEM)
+        self.value_set(
+            VALUE_SET, [{'system': CODE_SYSTEM}, {'system': OTHER_SYSTEM}], ['code1'], evaluated=[self.v100, other])
+        self.import_reference()
+        with patch.object(ImportedValueSet, 'resolve_references', autospec=True) as resolve_references:
+            self.assertEqual(self.build(on()), {'code1'})
+        resolve_references.assert_not_called()
+
+    def test_an_empty_value_set_is_not_one_its_references_name(self):
+        self.value_set(VALUE_SET, [{'system': CODE_SYSTEM, 'valueset': ['']}], ['code1'], evaluated=[self.v100])
+        self.import_reference()
+        self.assertEqual(self.build(on()), {'code1'})
 
     def test_one_that_recorded_its_value_set_as_unresolved_is_read_as_it_is(self):
         inner_url = 'http://example.org/ValueSet/inner'
