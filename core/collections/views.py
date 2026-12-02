@@ -732,6 +732,8 @@ class CollectionReferencesPreview(CollectionBaseView):
             reference.expression = reference.build_expression()
             for ref in CollectionReference.dedupe_by_expression(reference.generate_references()):
                 ref.collection = collection
+                if ref.valueset and ref.evaluation.fhir_rules:
+                    collection.read_value_sets_as_built(ref, ref.evaluation)
                 ref.evaluate()
                 concepts = ref._concepts  # pylint: disable=protected-access
                 mappings = ref._mappings  # pylint: disable=protected-access
