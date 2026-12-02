@@ -3653,6 +3653,7 @@ class TasksTest(OCLTestCase):
                 self.assertIsNone(references[0]._valueset_locks)  # pylint: disable=protected-access
 
     @patch('core.collections.models.Expansion.is_health_on', Mock(return_value=False))
+    @patch('core.collections.models.Collection.update_children_counts', Mock())
     @override_settings(TEST_MODE=False)
     @patch('core.collections.models.batch_index_resources')
     @patch('core.collections.models.readd_references_to_expansion_on_references_removal')
