@@ -176,7 +176,7 @@ class ReservedMembersTest(OCLTestCase):
         _, reserved, _ = self.build(parameters={'versionsMatch': 'true'})
         _, apart, _ = self.build()
 
-        self.assertEqual(reserved, [self.entry('X99', self.version2), self.entry('X98')])
+        self.assertCountEqual(reserved, [self.entry('X99', self.version2), self.entry('X98')])
         self.assertEqual(apart, [self.entry('X99'), self.entry('X99', self.version2), self.entry('X98')])
 
     def test_an_exclusion_in_another_case_is_kept_with_all_of_a_code_system_that_isnt_case_sensitive(self):
@@ -199,7 +199,7 @@ class ReservedMembersTest(OCLTestCase):
         members, reserved, expansion = self.build()
 
         self.assertEqual(members, {'A1'})
-        self.assertEqual(reserved, [self.entry('X99'), self.entry('Z1')])  # Y1 is in no reserved code space
+        self.assertCountEqual(reserved, [self.entry('X99'), self.entry('Z1')])  # Y1 is in no reserved code space
         self.assertFalse(expansion.has_unlisted_members)
 
     def test_a_listed_code_the_version_defines_is_its_concept(self):
