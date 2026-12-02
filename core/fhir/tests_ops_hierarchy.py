@@ -475,7 +475,7 @@ class SubsumesTest(HierarchyCorpusMixin, OCLTestCase):
         duplicate = ConceptFactory(parent=self.simple, mnemonic='code2a', version='v2.dup', is_latest_version=False,
                                    versioned_object=rows2['code2a'].versioned_object, sources=[self.v2])
         duplicate.sources.remove(self.simple)
-        duplicate.parent_concepts.add(rows2['retired'])
+        duplicate.parent_concepts.add(rows2['code1'])  # which only this row leads to
         rows2['root'].parent_concepts.add(rows2['code2r'])  # a loop
         heads = {concept.mnemonic: concept for concept in Concept.objects.filter(
             parent=self.simple, id=F('versioned_object_id'))}
@@ -498,7 +498,7 @@ class SubsumesTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual(expected[('v1', 'code1')], {'code3'})
         self.assertEqual(expected[('v3', 'code2a')], {'code3', 'code2'})
         self.assertEqual(expected[('HEAD', 'multi')], {'code2a', 'code2', 'retired', 'code1'})
-        self.assertEqual(expected[('v2', 'code2aI')], {'code2a', 'code2', 'root', 'retired', 'code2r'})
+        self.assertEqual(expected[('v2', 'code2aI')], {'code2a', 'code2', 'root', 'retired', 'code2r', 'code1'})
 
     def test_the_walk_up_at_head_is_a_query_a_level(self):
         """At HEAD each concept's latest version is read with its level, not a query a concept."""
