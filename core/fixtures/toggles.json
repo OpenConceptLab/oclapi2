@@ -109,12 +109,12 @@
     "fields": {
       "is_active": true,
       "name": "REFERENCE_SEARCH_OPTIONS_TOGGLE",
-      "dev": false,
-      "qa": false,
-      "demo": false,
-      "staging": false,
-      "who_staging": false,
-      "production": false
+      "dev": true,
+      "qa": true,
+      "demo": true,
+      "staging": true,
+      "who_staging": true,
+      "production": true
     }
   }
 ]
