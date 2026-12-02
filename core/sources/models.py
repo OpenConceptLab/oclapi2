@@ -1,11 +1,14 @@
+import logging
 import uuid
 from collections import OrderedDict
+from datetime import timedelta
 
-from celery.states import FAILURE
+from celery.states import FAILURE, UNREADY_STATES
 from celery_once import AlreadyQueued
 from dirtyfields import DirtyFieldsMixin
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
 from django.db.models import UniqueConstraint, F, Max, Count, Q, OuterRef, Subquery, Exists, Case, When
@@ -31,6 +34,8 @@ from core.sources.constants import SOURCE_TYPE, SOURCE_VERSION_TYPE, HIERARCHY_R
     ISOLATED_VERSION_TARGET_MISMATCH, CONTENT_TYPE_SUPPLEMENT, SUPPLEMENTS_REQUIRED, SUPPLEMENTS_FORMAT, \
     SEED_MEMBERS_WRITTEN, SEED_RELEASE_INDEXED, SEED_STAGE
 from core.tasks.models import Task
+
+logger = logging.getLogger('oclapi')
 
 
 class CloneLimitExceeded(Exception):
@@ -1490,18 +1495,74 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             id__in=Mapping.sources.through.objects.filter(source_id=self.id).values_list('mapping_id', flat=True)
         )
 
+    MAPPING_BREAKDOWN_FACETS = ('mapType', 'toConceptSource', 'fromConceptSource', 'updatedBy')
+    BREAKDOWN_CACHE_TIMEOUT = 60 * 60 * 24  # 1 day, as the lists'
+    ABANDONED_TASK_AGE = timedelta(days=1)
+
+    @property
+    def concepts_distribution(self):
+        return {'active': self.active_concepts, **self.get_cached_breakdown('concepts')}
+
     @property
     def mappings_distribution(self):
-        facets = self.get_mapping_facets()
+        return {'active': self.active_mappings, **self.get_cached_breakdown('mappings')}
 
+    def get_mappings_breakdown(self):
+        facets = self.get_mapping_facets(only=self.MAPPING_BREAKDOWN_FACETS)
         return {
-            'active': self.active_mappings,
             'retired': self.retired_mappings_count,
             'map_type': self._to_clean_facets(facets.mapType or []),
             'to_concept_source': self._to_clean_facets(facets.toConceptSource or []),
             'from_concept_source': self._to_clean_facets(facets.fromConceptSource or []),
             'contributors': self._to_clean_facets(facets.updatedBy or [])
         }
+
+    @property
+    def is_breakdown_cacheable(self):
+        return bool(self.released and not self.is_head)
+
+    def get_breakdown_cache_key(self, resources):
+        # starts with the version's list cache key, so whatever clears its lists clears this too
+        return getattr(self, f'get_{resources}_cache_keys')()[0] + 'summary'
+
+    def get_cached_breakdown(self, resources):
+        """A release's breakdown is the same for every viewer until its members are recounted or indexed again."""
+        if not self.is_breakdown_cacheable:
+            return self.compute_breakdown(resources)
+        cached = cache.get(self.get_breakdown_cache_key(resources))
+        if cached and cached['active'] == getattr(self, f'active_{resources}'):
+            return cached['breakdown']
+        is_settled = not self.is_index_changing(resources)  # read first: indexing can end while this is computed
+        breakdown = self.compute_breakdown(resources)
+        if is_settled:
+            self.cache_breakdown(resources, breakdown)
+        return breakdown
+
+    def compute_breakdown(self, resources):
+        return getattr(self, f'get_{resources}_breakdown')()
+
+    def cache_breakdown(self, resources, breakdown):
+        cache.set(
+            self.get_breakdown_cache_key(resources),
+            {'active': getattr(self, f'active_{resources}'), 'breakdown': breakdown},
+            timeout=self.BREAKDOWN_CACHE_TIMEOUT)
+
+    def is_index_changing(self, resources):
+        """Whether the version, or the index of these members, is still being written"""
+        if self.is_processing:
+            return True
+        task = getattr(self, f'get_index_{resources}_task')()
+        return bool(task and task.state in UNREADY_STATES and
+                    task.created_at > timezone.now() - self.ABANDONED_TASK_AGE)
+
+    def warm_breakdown(self, resources):
+        """Caches a release's breakdown once its members are indexed, so its first viewer doesn't wait for it."""
+        try:
+            self.refresh_from_db(fields=['released', f'active_{resources}'])
+            if self.is_breakdown_cacheable:
+                self.cache_breakdown(resources, self.compute_breakdown(resources))
+        except Exception:  # pylint: disable=broad-except
+            logger.exception('Could not cache the %s summary of source %s', resources, self.id)
 
     def _get_resource_facet_filters(self, filters=None):
         _filters = {

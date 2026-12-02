@@ -2039,11 +2039,20 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
     def retired_mappings_count(self):
         return self.get_mappings_queryset().filter(retired=True).count()
 
+    CONCEPT_BREAKDOWN_FACETS = ('conceptClass', 'datatype', 'locale', 'nameTypes', 'updatedBy')
+    MAPPING_BREAKDOWN_FACETS = ('mapType', 'updatedBy')
+
     @property
     def concepts_distribution(self):
-        facets = self.get_concept_facets()
+        return {'active': self.active_concepts, **self.get_concepts_breakdown()}
+
+    @property
+    def mappings_distribution(self):
+        return {'active': self.active_mappings, **self.get_mappings_breakdown()}
+
+    def get_concepts_breakdown(self):
+        facets = self.get_concept_facets(only=self.CONCEPT_BREAKDOWN_FACETS)
         return {
-            'active': self.active_concepts,
             'retired': self.retired_concepts_count,
             'concept_class': self._to_clean_facets(facets.conceptClass or []),
             'datatype': self._to_clean_facets(facets.datatype or []),
@@ -2052,12 +2061,9 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             'contributors': self._to_clean_facets(facets.updatedBy or [])
         }
 
-    @property
-    def mappings_distribution(self):
-        facets = self.get_mapping_facets()
-
+    def get_mappings_breakdown(self):
+        facets = self.get_mapping_facets(only=self.MAPPING_BREAKDOWN_FACETS)
         return {
-            'active': self.active_mappings,
             'retired': self.retired_mappings_count,
             'map_type': self._to_clean_facets(facets.mapType or []),
             'contributors': self._to_clean_facets(facets.updatedBy or [])
@@ -2108,13 +2114,13 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
     def _get_distribution(queryset, field):
         return list(queryset.values(field).annotate(count=Count('id')).values(field, 'count').order_by('-count'))
 
-    def get_concept_facets(self, filters=None):
+    def get_concept_facets(self, filters=None, only=None):
         from core.concepts.search import ConceptFacetedSearch
-        return self._get_resource_facets(ConceptFacetedSearch, filters, parent=self)
+        return self._get_resource_facets(ConceptFacetedSearch, filters, parent=None if only else self, only=only)
 
-    def get_mapping_facets(self, filters=None):
+    def get_mapping_facets(self, filters=None, only=None):
         from core.mappings.search import MappingFacetedSearch
-        return self._get_resource_facets(MappingFacetedSearch, filters)
+        return self._get_resource_facets(MappingFacetedSearch, filters, only=only)
 
     def _get_resource_facets(self, facet_class, filters=None, **kwargs):
         search = facet_class(query='', filters=self._get_resource_facet_filters(filters), **kwargs)

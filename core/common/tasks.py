@@ -847,6 +847,7 @@ def index_source_concepts(  # pylint: disable=too-many-arguments,too-many-locals
                 index_concepts(source, queryset, partial_doc, single_batch, parallel, prefetch, select_related)
         finally:
             source.clear_concepts_cache()
+        source.warm_breakdown('concepts')
 
 
 @app.task(bind=True, ignore_result=True)
@@ -1039,6 +1040,7 @@ def index_source_mappings(
                 parallel=parallel)
         finally:
             source.clear_mappings_cache()
+        source.warm_breakdown('mappings')
 
 
 @app.task(
