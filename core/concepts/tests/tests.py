@@ -3365,7 +3365,7 @@ class ConceptTest(OCLTestCase):
         collection = OrganizationCollectionFactory()
         concept = ConceptFactory()
 
-        result = concept.cascaded_resources_reverse_for_collection_version(collection)
+        result = concept.get_cascaded_resources(repo_version=collection, is_collection=True, reverse=True)
 
         self.assertEqual(list(result['concepts'].values_list('id', flat=True)), [concept.id])
 

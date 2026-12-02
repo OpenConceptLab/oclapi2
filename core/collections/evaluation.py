@@ -4,6 +4,8 @@ from contextlib import contextmanager
 
 from django.db import connection, connections, transaction, OperationalError, DEFAULT_DB_ALIAS
 from django.db.models import F
+from django.db.models.functions import Lower
+from django.db.models.lookups import In
 from django.utils.functional import cached_property
 from elastic_transport import ConnectionTimeout
 from psycopg2 import errorcodes
@@ -284,15 +286,24 @@ class CodeReferenceBatch:
     time; later runs reuse what was found.
     """
 
-    def __init__(self, references=()):
+    def __init__(self, references=(), evaluation=None):
         # the codes of every reference it may be given, decoded, by the repository its system names (repository_key)
         self.codes = {}
         for reference in references:
             self.codes.setdefault(self.repository_key(reference.system), set()).add(decode_string(reference.code))
+        # the build's evaluation: under its rules (FHIR's) a code with no exact match is found ignoring case in a
+        # source that isn't case-sensitive, so neither is asked about a code that has an exact match
+        self.evaluation = evaluation
         self.references = []  # (reference, the source versions it's evaluated in), in order
         self.viewable = {}  # (version id, viewer id): whether the viewer can view all of the version
-        self.searched = {}  # version id: the codes it was searched for
+        self.searched = {}  # version id: the codes it was searched for exactly
+        self.folded = {}  # version id: the codes with no exact match it was searched for ignoring case
+        self.ignore_case = {}  # version id: whether its codes are matched ignoring case (ignores_case)
         self.found = {}  # (version id, code): the concept it finds
+
+    @property
+    def fhir_rules(self):
+        return bool(self.evaluation and self.evaluation.fhir_rules)
 
     @staticmethod
     def repository_key(url):
@@ -337,11 +348,33 @@ class CodeReferenceBatch:
             searched = self.searched.setdefault(version.id, set())
             if codes - searched:
                 self.search(version, (codes | self.told_codes(version, systems)) - searched)
+            folded = self.folded.setdefault(version.id, set())
+            if any((version.id, code) not in self.found for code in codes - folded) and self.ignores_case(version):
+                # every code it was searched for that has no exact match, at once
+                self.search_folded(version, {
+                    code for code in self.searched[version.id] - folded if (version.id, code) not in self.found})
         return [
             (reference, versions, {
                 self.found[key] for key in ((version.id, decode_string(reference.code)) for version in versions)
                 if key in self.found and self.viewable[(key[0], reference.evaluation.viewer_id(reference))]})
             for reference, versions in self.references]
+
+    def ignores_case(self, version):
+        """
+        Whether a version's codes are matched ignoring case: under the evaluation's rules (read at most once a build),
+        in a source that isn't case-sensitive (core.collections.filters.codes_ignore_case, asked once a version). Asked
+        only for a code with no exact match, so a build whose codes all match reads neither, and a source is asked only
+        under the rules.
+        """
+        if version.id not in self.ignore_case:
+            from core.collections.filters import codes_ignore_case
+            self.ignore_case[version.id] = self.fhir_rules and codes_ignore_case(version)
+        return self.ignore_case[version.id]
+
+    @staticmethod
+    def concepts_of(version):
+        concepts = version.concepts.all()
+        return concepts.filter(id=F('versioned_object_id')) if version.is_head else concepts
 
     def found_by_version(self, reference, versions):
         """[(version, the id of the concept it finds there)] for a reference evaluate() took, in the versions it found
@@ -353,12 +386,24 @@ class CodeReferenceBatch:
                 (version.id, reference.evaluation.viewer_id(reference)))]
 
     def search(self, version, codes):
-        concepts = version.concepts.filter(mnemonic__in=codes)
-        if version.is_head:
-            concepts = concepts.filter(id=F('versioned_object_id'))
-        for code, concept_id in concepts.values_list('mnemonic', 'id'):
+        """Each code's concept in the version, exactly: the newest, if it holds more than one"""
+        for code, concept_id in self.concepts_of(version).filter(mnemonic__in=codes).values_list('mnemonic', 'id'):
             self.found[(version.id, code)] = max(concept_id, self.found.get((version.id, code), concept_id))
         self.searched[version.id] |= codes
+
+    def search_folded(self, version, codes):
+        """Codes with no exact match: the newest concept with the code itself, if one has come since, else the newest
+        whose code differs only in case"""
+        newest, newest_folded = {}, {}
+        for code, concept_id in self.concepts_of(version).filter(
+                In(Lower('mnemonic'), {code.lower() for code in codes})).values_list('mnemonic', 'id'):
+            newest[code] = max(concept_id, newest.get(code, concept_id))
+            newest_folded[code.lower()] = max(concept_id, newest_folded.get(code.lower(), concept_id))
+        for code in codes:
+            found = newest.get(code) or newest_folded.get(code.lower())
+            if found:
+                self.found[(version.id, code)] = found
+        self.folded[version.id] |= codes
 
 
 class EvaluationResolution(ReferenceResolution):
