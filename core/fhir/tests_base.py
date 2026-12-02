@@ -62,7 +62,7 @@ def released_code_system(**overrides):
         'concept': [{'code': 'c1', 'display': 'One', 'designation': [{'language': 'en', 'value': 'One'}],
                      'property': [{'code': 'conceptclass', 'valueString': 'Diagnosis'}]}],
         'text': {'status': 'generated', 'div': '<div xmlns="http://www.w3.org/1999/xhtml">Codes</div>'},
-        'filters': [{'code': 'x'}],
+        'filter': [{'code': 'x', 'operator': ['='], 'value': 'any x'}],
         **overrides,
     }
 
@@ -312,8 +312,9 @@ class XmlElementOrderTest(SimpleTestCase):
         root = etree.fromstring(xml)
         self.assert_in_model_order(root, CodeSystem)
         self.assertEqual(child_names(root)[:4], ['id', 'meta', 'language', 'text'])
-        for name in ('revisionDate', 'collectionReference', 'filters'):
+        for name in ('revisionDate', 'collectionReference'):
             self.assertNotIn(name, child_names(root))
+        self.assertIn('filter', child_names(root))  # R4's CodeSystem.filter, in its place
         concept = root.find(f'{FHIR}concept')
         self.assert_in_model_order(concept, CodeSystemConcept)
         self.assertEqual(from_xml(xml)['concept'][0]['display'], 'One')  # valid R4B XML
@@ -359,7 +360,7 @@ class XmlElementOrderTest(SimpleTestCase):
             to_xml(released_code_system())
 
         dropped = [line for line in logs.output if 'does not define' in line]
-        self.assertEqual(len(dropped), 3, dropped)
+        self.assertEqual(len(dropped), 2, dropped)  # revisionDate and collectionReference; filter is R4's
         self.assertTrue(any('CodeSystem.revisionDate' in line for line in dropped), dropped)
 
     def test_values_of_the_wrong_shape_are_dropped(self):
