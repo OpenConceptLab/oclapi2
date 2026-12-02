@@ -8,7 +8,6 @@ from celery_once import AlreadyQueued
 from dirtyfields import DirtyFieldsMixin
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
-from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
 from django.db.models import UniqueConstraint, F, Max, Count, Q, OuterRef, Subquery, Exists, Case, When
@@ -28,6 +27,7 @@ from core.common.utils import split_canonical, to_camel_case, chunks
 from core.common.validators import validate_non_negative
 from core.concepts.models import ConceptName, Concept, HierarchicalConcepts
 from core.services.storages.postgres import PostgresQL
+from core.sources import summary_cache
 from core.sources.constants import SOURCE_TYPE, SOURCE_VERSION_TYPE, HIERARCHY_ROOT_MUST_BELONG_TO_SAME_SOURCE, \
     HIERARCHY_MEANINGS, AUTO_ID_CHOICES, AUTO_ID_SEQUENTIAL, AUTO_ID_UUID, LOCALE_EXTERNAL_AUTO_ID_CHOICES, \
     SEEDED_FROM_REPO_VERSION, SEEDED_FROM_IMPORT, ISOLATED_METADATA_FIELDS, ISOLATED_REQUIRED_METADATA_FIELDS, \
@@ -1497,8 +1497,6 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         )
 
     MAPPING_BREAKDOWN_FACETS = ('mapType', 'toConceptSource', 'fromConceptSource', 'updatedBy')
-    BREAKDOWN_CACHE_TIMEOUT = 60 * 60 * 24  # 1 day, as the lists'
-    BREAKDOWN_MARKER_TIMEOUT = 60 * 10  # longer than a breakdown takes to compute
     ABANDONED_TASK_AGE = timedelta(days=1)
     INDEX_REFILL_TASKS = (populate_indexes.name, rebuild_indexes.name)
 
@@ -1524,64 +1522,62 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def is_breakdown_cacheable(self):
         return bool(self.released and not self.is_head)
 
-    def get_breakdown_cache_key(self, resources):
-        # starts with the version's list cache key, so whatever clears its lists clears this too
-        return getattr(self, f'get_{resources}_cache_keys')()[0] + 'summary'
+    def get_breakdown_cache_prefix(self, resources):
+        # the version's list cache key, so whatever clears its lists drops this too
+        return getattr(self, f'get_{resources}_cache_keys')()[0]
 
     def get_cached_breakdown(self, resources):
         """A release's breakdown is the same for every viewer until its members are recounted or indexed again."""
         if not self.is_breakdown_cacheable:
             return self.compute_breakdown(resources)
-        cached = cache.get(self.get_breakdown_cache_key(resources))
+        key = summary_cache.get_key(self.get_breakdown_cache_prefix(resources))  # before anything it's computed from
+        cached = summary_cache.get(key) or {}
         if cached and cached['active'] == getattr(self, f'active_{resources}'):
             return cached['breakdown']
         if self.is_index_changing(resources):  # read first: indexing can end while this is computed
             return self.compute_breakdown(resources)
-        return self.compute_and_cache_breakdown(resources)
+        return self.compute_and_cache_breakdown(resources, key)
 
     def compute_breakdown(self, resources):
         return getattr(self, f'get_{resources}_breakdown')()
 
-    def compute_and_cache_breakdown(self, resources):
-        """
-        Saves the breakdown unless part of the index didn't answer, or the cache was cleared while it was computed. A
-        marker tells: whatever clears the cache removes it too.
-        """
-        key = self.get_breakdown_cache_key(resources)
-        marker = f'{key}:{uuid.uuid4()}'
-        cache.set(marker, True, timeout=self.BREAKDOWN_MARKER_TIMEOUT)
-        try:
-            self.has_partial_facets = False
-            breakdown = self.compute_breakdown(resources)
-            if not self.has_partial_facets and cache.get(marker):
-                cache.set(
-                    key, {'active': getattr(self, f'active_{resources}'), 'breakdown': breakdown},
-                    timeout=self.BREAKDOWN_CACHE_TIMEOUT)
-                if not cache.get(marker):  # cleared just before it was saved
-                    cache.delete(key)
-        finally:
-            cache.delete(marker)
+    def compute_and_cache_breakdown(self, resources, key):
+        """Saves the breakdown, at a key read before it was computed, unless part of the index didn't answer"""
+        self.has_partial_facets = False
+        breakdown = self.compute_breakdown(resources)
+        if not self.has_partial_facets:
+            summary_cache.save(key, {'active': getattr(self, f'active_{resources}'), 'breakdown': breakdown})
         return breakdown
 
     def is_index_changing(self, resources):
         """Whether the version, the index of these members or a whole index is still being written"""
         if self.is_processing:
             return True
-        oldest = timezone.now() - self.ABANDONED_TASK_AGE
         task = getattr(self, f'get_index_{resources}_task')()
-        if task and task.state in UNREADY_STATES and task.created_at > oldest:
+        if task and task.state in UNREADY_STATES and task.created_at > timezone.now() - self.ABANDONED_TASK_AGE:
             return True
+        return self.is_any_index_refilling()
+
+    @classmethod
+    def is_any_index_refilling(cls):
         return Task.objects.filter(
-            name__in=self.INDEX_REFILL_TASKS, state__in=UNREADY_STATES, created_at__gt=oldest).exists()
+            name__in=cls.INDEX_REFILL_TASKS, state__in=UNREADY_STATES,
+            created_at__gt=timezone.now() - cls.ABANDONED_TASK_AGE).exists()
 
     def warm_breakdown(self, resources):
         """Caches a release's breakdown once its members are indexed, so its first viewer doesn't wait for it."""
         try:
+            key = summary_cache.get_key(self.get_breakdown_cache_prefix(resources))
             self.refresh_from_db(fields=['released', f'active_{resources}'])
-            if self.is_breakdown_cacheable:
-                self.compute_and_cache_breakdown(resources)
+            if key and self.is_breakdown_cacheable and not self.is_any_index_refilling():
+                self.compute_and_cache_breakdown(resources, key)
         except Exception:  # pylint: disable=broad-except
             logger.exception('Could not cache the %s summary of source %s', resources, self.id)
+
+    @classmethod
+    def forget_breakdown(cls, resources, source_ids):
+        for source in cls.objects.filter(id__in=source_ids):
+            summary_cache.forget(source.get_breakdown_cache_prefix(resources))
 
     def _get_resource_facet_filters(self, filters=None):
         _filters = {

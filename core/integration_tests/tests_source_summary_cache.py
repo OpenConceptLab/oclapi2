@@ -1,13 +1,18 @@
-from unittest.mock import patch, PropertyMock
+from unittest.mock import Mock, patch, PropertyMock
 
 from django.utils import timezone
 from elasticsearch_dsl.response import Response
 
 from core.common.constants import ACCESS_TYPE_NONE
-from core.common.tasks import index_source_concepts, index_source_mappings
+from core.common.tasks import index_source_concepts, index_source_mappings, populate_indexes, rebuild_indexes
 from core.common.tests import OCLAPITestCase, OCLTestCase
+from core.concepts.models import Concept
 from core.concepts.search import ConceptFacetedSearch
+from core.concepts.tests.factories import ConceptFactory
+from core.mappings.models import Mapping
 from core.mappings.search import MappingFacetedSearch
+from core.mappings.tests.factories import MappingFactory
+from core.sources import summary_cache
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.tasks.models import Task
@@ -35,6 +40,12 @@ class FakeCache:
         assert timeout
         self.data[key] = value
 
+    def add(self, key, value, timeout=None):
+        if key in self.data:
+            return False
+        self.set(key, value, timeout=timeout)
+        return True
+
     def delete(self, key):
         return self.data.pop(key, None) is not None
 
@@ -43,6 +54,18 @@ class FakeCache:
         for key in keys:
             del self.data[key]
         return len(keys)
+
+
+class DownCache:
+    """A cache whose every call fails, or every one of the named calls"""
+    def __init__(self, cache=None, calls=None):
+        self.cache = cache
+        self.calls = calls
+
+    def __getattr__(self, name):
+        if self.calls is None or name in self.calls:
+            return Mock(side_effect=ConnectionError('cache is down'))
+        return getattr(self.cache, name)
 
 
 class SummaryCacheMixin:
@@ -55,7 +78,7 @@ class SummaryCacheMixin:
         self.cache = FakeCache()
         for target, kwargs in (
                 ('core.common.models.cache', {'new': self.cache}),
-                ('core.sources.models.cache', {'new': self.cache}),
+                ('core.sources.summary_cache.cache', {'new': self.cache}),
         ):
             patcher = patch(target, **kwargs)
             patcher.start()
@@ -67,6 +90,14 @@ class SummaryCacheMixin:
         patcher = patch.object(Source, method, side_effect=lambda: dict(value))
         self.addCleanup(patcher.stop)
         return patcher.start()
+
+    @property
+    def saved(self):
+        return [value for value in self.cache.data.values() if isinstance(value, dict)]
+
+    def settle(self):
+        """As if the short wait after a hard delete or a refill had passed"""
+        self.cache.data = {key: value for key, value in self.cache.data.items() if value}
 
     def assert_computed(self, times):
         self.assertEqual((self.concepts.call_count, self.mappings.call_count), (times, times))
@@ -104,7 +135,7 @@ class SourceSummaryCacheViewTest(SummaryCacheMixin, OCLAPITestCase):
         self.get_summary()
         self.get_summary()
         self.assert_computed(4)
-        self.assertEqual(self.cache.data, {})
+        self.assertEqual(self.saved, [])
 
     def test_contributors_stay_hidden_from_anonymous_whoever_asks_first(self):
         user = UserProfileFactory()
@@ -135,7 +166,7 @@ class SourceSummaryCacheViewTest(SummaryCacheMixin, OCLAPITestCase):
     def test_not_saved_while_processing(self):
         with patch.object(Source, 'is_processing', new_callable=PropertyMock, return_value=True):
             self.get_summary()
-        self.assertEqual(self.cache.data, {})
+        self.assertEqual(self.saved, [])
         self.get_summary()
         self.get_summary()
         self.assert_computed(2)
@@ -161,15 +192,89 @@ class SourceSummaryCacheViewTest(SummaryCacheMixin, OCLAPITestCase):
         self.assert_computed(1)
 
     def test_not_saved_while_the_search_index_is_refilled(self):
-        for name in ('populate_indexes', 'rebuild_indexes'):
-            task = Task.objects.create(id=name, name=f'core.common.tasks.{name}', state='STARTED')
-            self.get_summary()
-            self.assertEqual(self.cache.data, {})
+        for task in (populate_indexes, rebuild_indexes):
+            def refill(*_, **__):
+                self.get_summary()
+                with patch('core.common.tasks.index_concepts'):
+                    index_source_concepts(self.version.id)  # warms its summary when it can be saved
+            with patch('core.common.tasks.call_command', side_effect=refill):
+                task()
+            self.get_summary()  # what the refill wrote last may not be searchable yet
+            self.assertEqual(self.saved, [])
+            self.settle()
 
-            Task.objects.filter(id=task.id).update(state='SUCCESS')
+        self.concepts.reset_mock()
+        self.mappings.reset_mock()
         self.get_summary()
         self.get_summary()
+        self.assert_computed(1)
+
+    def test_not_saved_while_a_second_refill_still_runs(self):
+        task = Task.objects.create(id='refill', name=populate_indexes.name, state='STARTED')
+        with patch('core.common.tasks.call_command'):
+            rebuild_indexes()
+        self.settle()
+        self.get_summary()
+        self.version.warm_breakdown('concepts')
+        self.assertEqual(self.saved, [])
+
+        Task.objects.filter(id=task.id).update(state='SUCCESS')
+        self.get_summary()
+        self.assertEqual(len(self.saved), 2)
+
+    def test_a_refill_drops_what_was_saved_before_it(self):
+        for task in (populate_indexes, rebuild_indexes):
+            self.get_summary()
+            self.assert_computed(1)
+            with patch('core.common.tasks.call_command'):
+                task()
+            self.get_summary()
+            self.assert_computed(2)
+            self.settle()
+            self.concepts.reset_mock()
+            self.mappings.reset_mock()
+            self.get_summary()
+
+            self.assert_computed(1)
+
+            self.concepts.reset_mock()
+            self.mappings.reset_mock()
+            self.cache.data.clear()
+
+    def test_a_failed_refill_drops_what_was_saved_too(self):
+        self.get_summary()
+        with patch('core.common.tasks.call_command', side_effect=ValueError), self.assertRaises(ValueError):
+            populate_indexes()
+        self.get_summary()
+        self.settle()
+        self.get_summary()
+        self.get_summary()
+
         self.assert_computed(3)
+
+    def test_a_refill_started_while_it_is_computed(self):
+        def computed_during_a_refill():
+            with patch('core.common.tasks.call_command'):
+                populate_indexes()
+            return {**CONCEPTS, 'retired': 99}
+        self.concepts.side_effect = computed_during_a_refill
+        self.get_summary()
+        self.settle()
+        self.concepts.side_effect = lambda: dict(CONCEPTS)
+
+        self.assertEqual(self.get_summary().data['concepts']['retired'], CONCEPTS['retired'])
+
+    def test_a_refill_started_while_a_warm_summary_is_computed(self):
+        def computed_during_a_refill():
+            with patch('core.common.tasks.call_command'):
+                populate_indexes()
+            return {**CONCEPTS, 'retired': 99}
+        self.concepts.side_effect = computed_during_a_refill
+        self.version.warm_breakdown('concepts')
+        self.settle()
+        self.concepts.side_effect = lambda: dict(CONCEPTS)
+
+        self.assertEqual(self.get_summary().data['concepts']['retired'], CONCEPTS['retired'])
 
     def test_not_saved_over_a_clear_made_while_it_is_computed(self):
         def computed_during_a_clear():
@@ -193,17 +298,23 @@ class SourceSummaryCacheViewTest(SummaryCacheMixin, OCLAPITestCase):
         self.assertEqual(self.get_summary().data['concepts']['retired'], CONCEPTS['retired'])
         self.assertEqual(self.concepts.call_count, 2)
 
-    def test_a_clear_just_before_saving_removes_the_saved_copy(self):
-        key, save = self.version.get_breakdown_cache_key('concepts'), self.cache.set
+    def test_no_reader_sees_a_copy_saved_after_a_clear(self):
+        save, read = self.cache.set, []
 
-        def clear_then_save(saved_key, value, timeout=None):
-            if saved_key == key:
+        def save_then_read(key, value, timeout=None):
+            if isinstance(value, dict) and not read:
                 self.version.clear_cache()
-            save(saved_key, value, timeout=timeout)
-        with patch.object(self.cache, 'set', clear_then_save):
+                save(key, value, timeout=timeout)
+                read.append(value)
+                self.concepts.side_effect = lambda: dict(CONCEPTS)
+                read.append(self.get_summary().data['concepts']['retired'])
+            else:
+                save(key, value, timeout=timeout)
+        self.concepts.side_effect = lambda: {**CONCEPTS, 'retired': 99}
+        with patch.object(self.cache, 'set', save_then_read):
             self.get_summary()
 
-        self.assertNotIn(key, self.cache.data)
+        self.assertEqual(read[1], CONCEPTS['retired'])
 
     def test_an_incomplete_breakdown_is_shown_but_not_saved(self):
         def incomplete(source):
@@ -215,11 +326,25 @@ class SourceSummaryCacheViewTest(SummaryCacheMixin, OCLAPITestCase):
         self.assertEqual(self.get_summary().data['concepts']['retired'], CONCEPTS['retired'])
         self.assertEqual(self.mappings.call_count, 1)
 
-    def test_saving_leaves_only_the_summaries(self):
+    def test_the_summary_is_answered_without_the_cache(self):
+        user = UserProfileFactory()
+        for calls in (None, ('get',), ('add',), ('set',), ('get', 'set', 'add')):
+            self.cache.data.clear()
+            with patch('core.sources.summary_cache.cache', DownCache(self.cache, calls)):
+                response = self.get_summary(user=user)
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.data['concepts'], {'active': 2, **CONCEPTS})
+                self.assertEqual(response.data['mappings'], {'active': 1, **MAPPINGS})
+            self.assertEqual(self.saved, [])
+
+    def test_a_cache_lost_while_it_is_computed(self):
+        self.concepts.side_effect = lambda: self.cache.data.clear() or dict(CONCEPTS)
         self.get_summary()
-        self.assertEqual(
-            set(self.cache.data),
-            {self.version.get_breakdown_cache_key('concepts'), self.version.get_breakdown_cache_key('mappings')})
+        self.concepts.side_effect = lambda: dict(CONCEPTS)
+        self.get_summary()
+
+        self.assertEqual(self.concepts.call_count, 2)
 
     def test_clearing_the_version_cache_clears_its_summary(self):
         self.get_summary()
@@ -245,7 +370,10 @@ class SourceSummaryCacheViewTest(SummaryCacheMixin, OCLAPITestCase):
 class SourceSummaryWarmTest(SummaryCacheMixin, OCLTestCase):
     @patch('core.common.tasks.index_concepts')
     def test_indexing_a_release_saves_its_concepts_summary(self, _):
-        self.cache.set(self.version.get_concepts_cache_keys()[0] + 'summary', {'stale': True}, timeout=1)
+        self.concepts.side_effect = lambda: {**CONCEPTS, 'retired': 99}
+        self.version.warm_breakdown('concepts')
+        self.concepts.reset_mock()
+        self.concepts.side_effect = lambda: dict(CONCEPTS)
         index_source_concepts(self.version.id)
 
         self.assertEqual((self.concepts.call_count, self.mappings.call_count), (1, 0))
@@ -276,14 +404,107 @@ class SourceSummaryWarmTest(SummaryCacheMixin, OCLTestCase):
         with patch.object(Source, 'get_concepts_breakdown', incomplete):
             index_source_concepts(self.version.id)
 
-        self.assertEqual(self.cache.data, {})
+        self.assertEqual(self.saved, [])
 
     @patch('core.common.tasks.index_concepts')
     def test_a_failed_save_does_not_fail_the_index_task(self, _):
         self.concepts.side_effect = Exception('search is down')
         index_source_concepts(self.version.id)
 
-        self.assertEqual(self.cache.data, {})
+        self.assertEqual(self.saved, [])
+
+
+class SourceSummaryHardDeleteTest(SummaryCacheMixin, OCLTestCase):
+    def setUp(self):
+        super().setUp()
+        self.concept = ConceptFactory(parent=self.source, retired=True)
+        self.concept.get_latest_version().sources.add(self.version)
+        self.mapping = MappingFactory(parent=self.source, retired=True)
+        self.mapping.get_latest_version().sources.add(self.version)
+        self.read()
+        self.assert_computed(1)
+
+    def read(self):
+        version = Source.objects.get(id=self.version.id)
+        return version.concepts_distribution, version.mappings_distribution
+
+    def delete(self, deletable):
+        with self.captureOnCommitCallbacks(execute=True):
+            deletable.delete()
+
+    def test_deleting_a_retired_concept_drops_the_summary_of_its_releases(self):
+        self.delete(Concept.objects.get(id=self.concept.id))
+        self.read()
+        self.assertEqual((self.concepts.call_count, self.mappings.call_count), (2, 1))
+
+        self.settle()
+        self.read()
+        self.read()
+        self.assertEqual((self.concepts.call_count, self.mappings.call_count), (3, 1))
+
+    def test_deleting_a_retired_mapping_drops_the_summary_of_its_releases(self):
+        self.delete(Mapping.objects.get(id=self.mapping.id))
+        self.read()
+
+        self.assertEqual((self.concepts.call_count, self.mappings.call_count), (1, 2))
+
+    def test_deleting_a_queryset_drops_it_once(self):
+        queryset = Concept.objects.filter(versioned_object_id=self.concept.id)
+        with patch.object(summary_cache, 'forget', wraps=summary_cache.forget) as forget:
+            self.delete(queryset)
+        self.read()
+
+        self.assertEqual(forget.call_count, 1)
+        self.assertEqual(self.concepts.call_count, 2)
+
+    def test_not_dropped_before_the_delete_is_committed(self):
+        with self.captureOnCommitCallbacks(execute=False) as callbacks:
+            Concept.objects.get(id=self.concept.id).delete()
+            self.read()
+        self.assert_computed(1)
+
+        for callback in callbacks:
+            callback()
+        self.read()
+        self.assertEqual(self.concepts.call_count, 2)
+
+    def test_not_saved_until_the_delete_is_searchable(self):
+        self.delete(Concept.objects.get(id=self.concept.id))
+        self.version.warm_breakdown('concepts')
+        self.assertEqual(self.concepts.call_count, 1)
+
+        self.read()
+        self.read()
+        self.assertEqual(self.concepts.call_count, 3)
+
+    def test_a_summary_computed_during_the_delete_is_not_served_after_it(self):
+        self.version.clear_cache()
+
+        def computed_during_the_delete():
+            self.concepts.side_effect = lambda: dict(CONCEPTS)
+            self.delete(Concept.objects.get(id=self.concept.id))
+            return {**CONCEPTS, 'retired': 99}
+        self.concepts.side_effect = computed_during_the_delete
+        self.read()
+        self.settle()
+
+        self.assertEqual(self.read()[0]['retired'], CONCEPTS['retired'])
+
+    def test_deleting_a_member_of_head_alone_or_of_an_unreleased_version_drops_nothing(self):
+        unreleased = OrganizationSourceFactory(
+            mnemonic='MySource', organization=self.source.organization, version='v2', released=False)
+        concept = ConceptFactory(parent=self.source)
+        concept.get_latest_version().sources.add(unreleased)
+        before = dict(self.cache.data)
+        self.delete(Concept.objects.get(id=concept.id))
+
+        self.assertEqual(self.cache.data, before)
+
+    def test_a_delete_succeeds_without_the_cache(self):
+        with patch('core.sources.summary_cache.cache', DownCache()):
+            self.delete(Concept.objects.get(id=self.concept.id))
+
+        self.assertFalse(Concept.objects.filter(id=self.concept.id).exists())
 
 
 class PartialFacetsTest(OCLTestCase):

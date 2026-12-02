@@ -1,9 +1,11 @@
+from django.db import transaction
 from django.db.models import QuerySet
 from django.db.models.signals import post_save, pre_delete, m2m_changed
 from django.dispatch import receiver
 from pydash import get
 
 from core.collections.models import Collection, Expansion
+from core.common.constants import HEAD
 from core.concepts.models import Concept
 from core.mappings.models import Mapping
 from core.side_effects import is_refusing
@@ -70,3 +72,23 @@ def mark_hard_delete(sender, instance, origin=None, **kwargs):  # pylint: disabl
     if collection_ids:
         marked.update(('collection', _id) for _id in collection_ids)
         Collection.mark_child_removal(collection_ids)
+
+
+@receiver(pre_delete, sender=Concept)
+@receiver(pre_delete, sender=Mapping)
+def forget_release_summaries(sender, instance, origin=None, **kwargs):  # pylint: disable=unused-argument
+    """
+    A hard-deleted member drops its releases' summaries once the delete is committed, each release's once per delete.
+    Read now: the cascade removes the memberships. A deleted repo or owner takes its releases with it.
+    """
+    if origin is None or (origin.model if isinstance(origin, QuerySet) else type(origin)) not in (Concept, Mapping):
+        return
+    resources = 'concepts' if sender is Concept else 'mappings'
+    forgotten = origin.__dict__.setdefault('_forgotten_summaries', set())
+    ids = {
+        (resources, _id) for _id in instance.sources.filter(
+            released=True).exclude(version=HEAD).values_list('id', flat=True)
+    } - forgotten
+    if ids:
+        forgotten.update(ids)
+        transaction.on_commit(lambda: Source.forget_breakdown(resources, [_id for _, _id in ids]))
