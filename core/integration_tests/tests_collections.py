@@ -1064,6 +1064,24 @@ class CollectionReferencesViewTest(OCLAPITestCase):
             self.assertEqual(before, [])
             self.assertEqual(after, self.count_tasks())
 
+    def test_removing_no_references_queues_no_count(self):
+        _, after = self.queued_counts(lambda: self.collection.delete_references(['/unknown/']))
+
+        self.assertEqual(after, [])
+        self.assertTrue(self.collection.references.exists())
+
+    @patch('core.collections.models.Expansion.update_collection_counts', Mock(side_effect=ValueError('no read')))
+    def test_a_failed_recount_leaves_the_health_updated(self):
+        with patch('core.collections.models.Expansion.update_health') as health_mock, \
+                self.assertRaisesMessage(ValueError, 'no read'):
+            seed_children_to_expansion(self.expansion.id, False, True)
+        health_mock.assert_called_once()
+
+        with patch('core.collections.models.Expansion.mark_health_out_of_date') as health_mock, \
+                self.assertRaisesMessage(ValueError, 'no read'):
+            readd_references_to_expansion_on_references_removal(self.expansion.id, [0])
+        health_mock.assert_called_once()
+
     def test_readding_references_after_a_removal_queues_the_counts(self):
         # it changes members after the removal's own count may have run
         _, after = self.queued_counts(
