@@ -52,8 +52,9 @@ class ReferenceConversions:
     def resolve(self, system, namespace, version):
         from core.sources.models import Source
         key = (system, namespace, version)
-        if key not in self._resolved:
-            resolved, _ = Source.resolve_reference_expression(system, namespace, version)
+        if key not in self._resolved:  # as a build resolves it
+            url, named_version = ExpansionEvaluation.split_version(system, version)
+            resolved, _ = self.evaluation.resolve(Source, url, namespace, named_version)
             self._resolved[key] = resolved if resolved.id else None
         return self._resolved[key]
 
@@ -178,19 +179,22 @@ class ReferenceConversions:
         repo_version = reference.resolve_expression_system_version
         if not repo_version:
             return None
+        picked = chosen_by = None
         if conversion == REPO_VERSIONED:
             picked, chosen_by = self.pick_repo_version(reference, repo_version, references)
             # a named or recorded version is the owner's pick: one the requester can't view can't be offered
             if not picked or not self.can_requester_view(picked):
                 return None
-            return self.build(reference, picked), picked, chosen_by
-        converted = self.build(reference)
-        # as adding it resolves: under the collection's lock, else the latest release
+        converted = self.build(reference, picked)
+        # as adding it resolves: the version a version parameter decides, whatever it names; else the one it names, else
+        # under the collection's lock, else the latest release
         target = converted.resolve_system_version
         # default resolution doesn't check access: a version the requester can't view can't be offered
         if not target or not self.can_requester_view(target):
             return None
-        return converted, target, self.get_chosen_by(target, self.get_recorded_versions(target)[1])
+        if converted.version_rule:
+            chosen_by = 'parameter'
+        return converted, target, chosen_by or self.get_chosen_by(target, self.get_recorded_versions(target)[1])
 
     @staticmethod
     def evaluate(reference, version):
@@ -238,7 +242,7 @@ class ReferenceConversions:
                 'removed_count': len(now - would), 'removed': now - would}
             if conversion == UNVERSIONED:
                 # adding a version-less reference records the version it resolved to as the collection's lock
-                item[conversion]['creates_lock'] = chosen_by != 'lock'
+                item[conversion]['creates_lock'] = version not in self.get_recorded_versions(version)[1]
         return item
 
     @staticmethod
@@ -310,7 +314,11 @@ class ReferenceConversions:
             return 'its system does not resolve to a version you can view'
         repo_version = reference.resolve_expression_system_version
         picked = self.pick_repo_version(reference, repo_version, references)[0] if repo_version else None
-        return 'it would name a version you can\'t view' if picked else 'no version holds its resource version'
+        if not picked:
+            return 'no version holds its resource version'
+        if not self.can_requester_view(picked):
+            return 'it would name a version you can\'t view'
+        return 'its system does not resolve to a version you can view'  # a version parameter names another
 
     def get_presence(self, converted, ids, new_references):
         """'already_present' when the collection, or this batch, already has the converted reference with the same
