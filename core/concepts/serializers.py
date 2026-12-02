@@ -4,6 +4,7 @@ from drf_yasg.utils import swagger_serializer_method
 from pydash import get, compact
 from rest_framework.fields import CharField, DateTimeField, BooleanField, URLField, JSONField, SerializerMethodField, \
     UUIDField, ListField, IntegerField, ReadOnlyField, DictField
+from rest_framework.exceptions import ValidationError
 from rest_framework.serializers import ModelSerializer, ListSerializer
 
 from core.common.constants import INCLUDE_INVERSE_MAPPINGS_PARAM, INCLUDE_MAPPINGS_PARAM, INCLUDE_EXTRAS_PARAM, \
@@ -15,6 +16,7 @@ from core.common.fields import EncodedDecodedCharField
 from core.common.serializers import AbstractResourceSerializer, SourceChildPageSerializer, \
     SourceVersionFieldMixin, CollectionVersionsMixin, get_collection_in_scope, get_requester_context
 from core.common.utils import to_parent_uri_from_kwargs, get_truthy_values, chunks
+from core.concepts.constants import ANY_LANGUAGE, ALLOWS_ANY_LANGUAGE
 from core.concepts.models import Concept, ConceptName, HierarchicalConcepts
 
 
@@ -55,10 +57,23 @@ class LocalesInCreationOrderSerializer(ListSerializer):  # pylint: disable=abstr
         return super().to_representation(sorted(locales, key=lambda locale: (locale.id is None, locale.id or 0)))
 
 
-class LocalizedNameSerializer(ModelSerializer):
+class AnyLanguageMixin:
+    """
+    A name or description's locale may be none (ANY_LANGUAGE: valid in any language) only when its root serializer's
+    context allows it (ALLOWS_ANY_LANGUAGE), as a code system supplement's FHIR write does; otherwise blank is refused
+    as it always has been.
+    """
+    def validate_locale(self, value):
+        if value == ANY_LANGUAGE and not self.context.get(ALLOWS_ANY_LANGUAGE):
+            raise ValidationError(self.fields['locale'].error_messages['blank'], code='blank')
+        return value
+
+
+class LocalizedNameSerializer(AnyLanguageMixin, ModelSerializer):
     uuid = CharField(read_only=True, source='id')
     name_type = CharField(source='type', required=False, allow_null=True, allow_blank=True)
     type = CharField(source='name_type', required=False, allow_null=True, allow_blank=True)
+    locale = CharField(allow_blank=True)
 
     class Meta:
         model = ConceptName
@@ -74,9 +89,10 @@ class LocalizedNameSerializer(ModelSerializer):
         return ret
 
 
-class LocalizedDescriptionSerializer(ModelSerializer):
+class LocalizedDescriptionSerializer(AnyLanguageMixin, ModelSerializer):
     uuid = CharField(read_only=True, source='id')
     description = CharField(source='name')
+    locale = CharField(allow_blank=True)
     description_type = CharField(source='type', required=False, allow_null=True, allow_blank=True)
     type = CharField(source='description_type', required=False, allow_null=True, allow_blank=True)
 
