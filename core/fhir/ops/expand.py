@@ -37,7 +37,8 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
   supported only when false (ONLY_FALSE: an expansion has no definitions, and doesn't record which of its codes are
   post-coordinated), or a 400 not-supported naming it (NOT_SUPPORTED): an inline value set, a context, a date, code
   system versions and designations would each need an expansion computed for the request, and OCL serves the ones it
-  stores. Names that aren't $expand inputs are ignored, as _format is.
+  stores. Names that aren't $expand inputs are ignored, as _format is. TerminologyCapabilities lists the value set's
+  selectors, the inputs read and those satisfied (PARAMETERS), so it changes as this contract does.
 - Cost: a fixed number of queries whatever the size of the expansion; for members whose rows no release holds,
   links of each repository's newest live release the caller is shown are read as a set, then older holding releases
   probed per member only for those still unresolved. Full concepts and names are read for the page alone. A filtered
@@ -98,6 +99,12 @@ ONLY_FALSE = {  # boolean R4 $expand inputs supported when false
                               'which of its codes are post-coordinated.',
 }
 SATISFIED = ('excludeNested', 'excludeNotForUI')  # booleans every stored expansion meets
+SELECTORS = ('url', 'valueSetVersion')  # what names the value set at the type level (value_set_version)
+READ = ('filter', 'displayLanguage', 'includeDesignations', 'activeOnly', 'offset', 'count')  # what Inputs reads
+# The inputs TerminologyCapabilities lists in expansion.parameter (core.fhir.capabilities): those that name the value
+# set, those that shape the answer and those every stored expansion meets. Not ONLY_FALSE's, which can't do what they
+# ask for, nor NOT_SUPPORTED's.
+PARAMETERS = tuple(sorted((*SELECTORS, *READ, *SATISFIED)))
 # a reference an expansion couldn't resolve, by its type: (message id, message) without and with a version named. A
 # pinned concept or mapping (reference.resource_version) gets OCL's own ids: HL7's have none for a version of a
 # concept, or for a mapping
