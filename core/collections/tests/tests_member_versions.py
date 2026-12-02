@@ -577,6 +577,85 @@ class MoreValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
                       Expansion.compare(expansion, self.expansion)['concept_versions']['removed'])
 
 
+class UnrecordedImportTest(MemberVersionsTestMixin, OCLTestCase):
+    """An import whose expansion recorded no versions, as those OCL built before it recorded them, gives what it gives
+    with them: the versions its references resolve to stand in"""
+    FROM_1 = {'version': '1.0.0'}
+    CODE4 = {'code': 'code4'}
+
+    def members_importing(self, importers, references, is_recorded, **parameters):
+        """{(code, version)} of a build under the rules whose references import a value set with these references,
+        built without them"""
+        self.imports = getattr(self, 'imports', 0) + 1
+        url = f'{VALUE_SET}-{self.imports}'
+        collection = self.value_set(*references, evaluation=OFF, url=url, **parameters)
+        if not is_recorded:
+            for relation in Expansion.REPO_VERSION_RELATIONS:
+                getattr(collection.expansion, relation).clear()
+        self.collection = OrganizationCollectionFactory(organization=self.source.organization)
+        self.expansion = ExpansionFactory(collection_version=self.collection, mnemonic='e1')
+        for fields in importers:
+            self.reference(**{'valueset': [url], **fields})
+        return self.members(ON)
+
+    def assertSameUnrecorded(self, expected, importers, *references, **parameters):
+        for is_recorded in (True, False):
+            with self.subTest(references=references, is_recorded=is_recorded):
+                self.assertEqual(self.members_importing(importers, references, is_recorded, **parameters), expected)
+
+    def test_with_a_version_of_its_source(self):
+        """The versions its own include states too"""
+        all_of_1 = {('code1', '1.0.0'), ('code2', '1.0.0'), ('code3', '1.0.0')}
+        self.assertSameUnrecorded(all_of_1, [self.FROM_1], self.FROM_1)
+        self.assertSameUnrecorded({('code2', '1.0.0')}, [self.FROM_1], {**self.FROM_1, 'code': 'code2'})
+        self.assertSameUnrecorded(
+            {('code1', '1.0.0'), ('code2', '1.0.0')}, [self.FROM_1], self.FROM_1,
+            {**self.FROM_1, 'code': 'code3', 'include': False})
+        self.assertSameUnrecorded(
+            {('code1', '2.0.0'), ('code4', '2.0.0')}, [{'version': '2.0.0'}], self.FROM_1, self.CODE4)
+
+    def test_with_references_to_concept_versions(self):
+        pin = {'code': 'code1', 'resource_version': self.rows['code1'].version}
+        self.assertSameUnrecorded({('code1', '2.0.0'), ('code4', '2.0.0')}, [{'version': '2.0.0'}], pin, self.CODE4)
+        self.assertSameUnrecorded({('code1', '2.0.0')}, [{'system': None}], pin)
+
+    def test_excluded(self):
+        everything = [{**self.FROM_1, 'valueset': None}, {'version': '2.0.0', 'valueset': None}]
+        self.assertSameUnrecorded({('code4', '2.0.0')}, [*everything, {'system': None, 'include': False}], self.FROM_1)
+        self.assertSameUnrecorded(set(), [everything[0], {**self.FROM_1, 'include': False}], self.FROM_1)
+
+    def test_alone(self):
+        """Its members are in those versions, not in HEAD"""
+        alone = [{'system': None}]
+        all_of_1 = {('code1', '1.0.0'), ('code2', '1.0.0'), ('code3', '1.0.0')}
+        all_of_2 = {('code1', '2.0.0'), ('code2', '2.0.0'), ('code4', '2.0.0')}
+        self.assertSameUnrecorded(all_of_1, alone, self.FROM_1)
+        self.assertSameUnrecorded(all_of_2, alone, {})  # stating none, its latest release
+        self.assertSameUnrecorded(all_of_1, alone, {}, **{'system-version': f'{CODE_SYSTEM}|1.0.0'})
+        # stored and not applied without the rules
+        self.assertSameUnrecorded(
+            all_of_2, alone, {'version': '2.0.0'}, **{'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
+
+    def test_its_references_are_read_by_how_they_name_their_sources(self):
+        """However many they are"""
+        def queries(*codes):
+            url = f'{VALUE_SET}-of-{len(codes)}'
+            collection = self.value_set(*({'code': code} for code in codes), evaluation=OFF, url=url)
+            collection.expansion.evaluated_source_versions.clear()
+            imported = ImportedValueSet(
+                MemberVersions(self.expansion, ON, []), collection, Expansion.objects.get(id=collection.expansion.id))
+            with CaptureQueriesContext(connection) as captured:
+                self.assertEqual(imported.recorded_ids, {self.v2.id})
+            return len(captured)
+
+        self.assertEqual(queries('code1'), queries('code1', 'code2', 'code4'))
+
+    def test_a_source_with_no_release(self):
+        source = OrganizationSourceFactory(canonical_url='http://example.org/CodeSystem/unreleased')
+        ConceptFactory(parent=source, mnemonic='only')
+        self.assertSameUnrecorded({('only', 'HEAD')}, [{'system': None}], {'system': source.canonical_url})
+
+
 class SavedResultsTest(MemberVersionsTestMixin, OCLTestCase):
     def test_an_auto_expansion_is_evaluated_again(self):
         """An auto-generated expansion reads its references' saved results; under the rules they're evaluated again,

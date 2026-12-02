@@ -33,9 +33,10 @@ expansion that already keeps versions apart. Until then, an exclusion removes th
   code system a request carries beside a stored one is loaded as such a copy, its concepts new rows. A reference with
   value sets and no system takes the first one's members, each in its version, that the others hold there.
 - A value set whose expansion was built without these rules holds each member in the versions it recorded for its
-  source that contain that concept version; one none of them holds, by who holds it (unrecorded_placements): its
-  source's HEAD, else each live release, else each draft or retired release, else HEAD. A reference with value sets is
-  always evaluated: what was saved for it held them by concept version.
+  source that contain that concept version; with none recorded, as before OCL recorded them, in those its references
+  resolve to now. One none of them holds is held by who holds it (unrecorded_placements): its source's HEAD, else each
+  live release, else each draft or retired release, else HEAD. A reference with value sets is always evaluated: what was
+  saved for it held them by concept version.
 - Readers (health, comparison, FHIR's $expand) take a member with no membership left (its source version was
   deleted) as one whose version isn't known.
 - An add to an expansion built under other rules (the switch turned on or off since) rebuilds it, keeping the versions
@@ -520,8 +521,32 @@ class ImportedValueSet:
 
     @cached_property
     def recorded_ids(self):
+        """The source versions its expansion recorded, else (one OCL built before it recorded them) unrecorded_ids"""
         return set(self.expansion.explicit_source_versions.values_list('id', flat=True)) | set(
-            self.expansion.evaluated_source_versions.values_list('id', flat=True))
+            self.expansion.evaluated_source_versions.values_list('id', flat=True)) or self.unrecorded_ids
+
+    @property
+    def unrecorded_ids(self):
+        """The source versions a build without the rules would record for its references now: the one each states, else
+        the one its system-version gives, else the latest release, else HEAD. Each way of naming one is resolved once"""
+        from core.collections.models import CollectionReference, Expansion, ExpansionParameters
+        evaluation = self.member_versions.evaluation
+        namespace = Expansion.get_system_version_namespace(self.collection_version.parent_url)
+        given = {
+            source_key(version): version for _, version in Expansion.resolve_system_version_entries(
+                ExpansionParameters.get_system_version(self.expansion.parameters), namespace, evaluation) if version.id}
+        found = set()
+        for system, version, own_namespace in self.collection_version.references.filter(
+                system__isnull=False).values_list('system', 'version', 'namespace').order_by().distinct():
+            reference = CollectionReference(system=system, version=version, namespace=own_namespace)
+            reference.set_evaluation(evaluation)
+            reference.__dict__['resolution_namespace'] = own_namespace or namespace
+            resolved = reference.resolve_expression_system_version
+            if resolved and not reference.names_repo_version:
+                resolved = given.get(source_key(resolved), resolved)
+            if resolved:
+                found.add(resolved.id)
+        return found
 
     @cached_property
     def versions(self):
