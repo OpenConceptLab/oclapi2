@@ -142,18 +142,28 @@ class ReferencePreviewTest(VersionAnswersTestCase):
         other.seed_children(index=False, force_reevaluate=True)
         self.assertEqual(set(other.concepts.values_list('mnemonic', flat=True)), {'code1', 'code2'})
 
-    def test_a_value_set_evaluated_again_under_the_parameters(self):
-        """One that includes all of 1.2.0, which the build evaluates again in 1.0.0 (core.collections.imports)"""
-        value_set = OrganizationCollectionFactory(organization=self.source.organization, canonical_url=VALUE_SET)
-        CollectionReference(
-            collection=value_set, expression=CODE_SYSTEM, system=CODE_SYSTEM, version='1.2.0').save()
-        expansion = ExpansionFactory(collection_version=value_set, mnemonic='e1')
-        value_set.expansion_uri = expansion.uri
-        value_set.save()
-        expansion.seed_children(index=False, force_reevaluate=True)
-        self.assertEqual(expansion.concepts.count(), 3)
+    def test_another_expansion_reports_a_filter_by_its_own_parameters(self):
+        """The filter applies in 1.2.0, which the reference names, and not in 1.0.0, which the default forces"""
+        Source.objects.filter(id=self.v120.id).update(properties=[{'code': 'units', 'type': 'string'}])
+        self.reference(system=CODE_SYSTEM, version='1.2.0', filter=[{'property': 'units', 'op': '=', 'value': 'mg'}])
+        other = ExpansionFactory(collection_version=self.collection, mnemonic='e2', parameters={
+            'force-system-version': f'{CODE_SYSTEM}|9.9.9'})
+        for parameters in ({}, FORCED):
+            self.give(**parameters)
+            Expansion.objects.get(id=other.id).seed_children(index=False, force_reevaluate=True)
+            self.assertEqual(
+                [entry['type'] for entry in Expansion.objects.get(id=other.id).unresolved_repo_versions],
+                ['reference.system'])
+
+    def test_a_default_expansion_given_on_the_same_instance(self):
+        collection = Collection.objects.get(id=self.collection.id)
         self.give(**FORCED)
-        self.assertPreviewed({'code1', 'code2'}, valueset=[VALUE_SET])
+        collection.expansion_uri = None
+        for uri, version in ((None, '1.2.0'), (self.expansion.uri, '1.0.0'), (None, '1.2.0')):
+            collection.expansion_uri = uri
+            reference = CollectionReference(
+                collection=collection, expression=CODE_SYSTEM, system=CODE_SYSTEM, version='1.2.0')
+            self.assertEqual(reference.resolve_system_version.version, version)
 
     def test_the_toggle_is_read_only_with_a_version_parameter(self):
         for parameters, count in (({}, 0), (FORCED, 1)):
@@ -217,16 +227,22 @@ class TransformTest(VersionAnswersTestCase):
                 parent=self.source, from_concept=self.concepts['code1'], to_concept=self.concepts[code])
             mapping.get_latest_version().sources.add(release)
 
-    def add_transformed(self):
-        """(code, version) of each reference to a concept saved for code1 in 1.2.0 and what its mappings lead to"""
+    def add_transformed(self, version='1.2.0/'):
+        """(code, version) of each reference to a concept saved for code1 and what its mappings lead to"""
         self.request('put', 'references/?cascade=sourceToConcepts&transformReferences=extensional', {
-            'data': {'expressions': [f'{self.source.uri}1.2.0/concepts/code1/']}})
+            'data': {'expressions': [f'{self.source.uri}{version}concepts/code1/']}})
         return {(reference.code, reference.version) for reference in self.head().references.all() if
                 reference.is_concept}
 
     def test_under_force(self):
         self.give(**FORCED)
         self.assertEqual(self.add_transformed(), {('code1', '1.0.0'), ('code2', '1.0.0')})
+        self.assertEqual(self.members(), {'code1', 'code2'})
+
+    def test_under_system_version_and_no_lock_yet(self):
+        self.give(**{'system-version': f'{CODE_SYSTEM}|1.0.0'})
+        self.assertEqual(self.expansion.evaluated_source_versions.count(), 0)
+        self.assertEqual(self.add_transformed(''), {('code1', '1.0.0'), ('code2', '1.0.0')})
         self.assertEqual(self.members(), {'code1', 'code2'})
 
     def test_without_the_rules(self):
@@ -352,6 +368,31 @@ class ResolvedVersionsTest(VersionAnswersTestCase):
         self.assertEqual(self.members(), {'code1', 'code2', 'code3'})
         self.assertEqual([source['version'] for source in self.head().referenced_sources_distribution], ['1.2.0'])
 
+    def test_a_forced_wildcard_s_pick(self):
+        self.give(**{'force-system-version': f'{CODE_SYSTEM}|1.x'})
+        reference = self.add(system=CODE_SYSTEM, version='1.0.0')
+        self.assertEqual(self.members(), {'code1', 'code2', 'code3'})
+        self.assertEqual(self.resolved(reference), ['1.2.0'])
+        self.release('1.3.0', 'code1')
+        self.assertEqual(self.resolved(reference), ['1.2.0'])  # what it holds, until it's built again
+        self.assertEqual(self.health()['state'], 'healthy', self.health())
+
+    def test_a_forced_wildcard_that_named_nothing_when_built(self):
+        self.give(**{'force-system-version': f'{CODE_SYSTEM}|2.x'})
+        reference = self.add(system=CODE_SYSTEM, version='1.0.0')
+        self.release('2.0.0', 'code1')
+        self.assertEqual(self.resolved(reference), [])
+
+    def test_a_value_set_version_that_doesn_t_exist(self):
+        value_set = OrganizationCollectionFactory(organization=self.source.organization, canonical_url=VALUE_SET)
+        release = OrganizationCollectionFactory(
+            mnemonic=value_set.mnemonic, organization=value_set.organization, version='1.0.0', released=True,
+            canonical_url=VALUE_SET)
+        release.expansion_uri = ExpansionFactory(collection_version=release, mnemonic='e1').uri
+        release.save()
+        self.give(**{'default-valueset-version': f'{VALUE_SET}|3.0.0'})
+        self.assertEqual(self.resolved(self.add(valueset=[VALUE_SET])), [])
+
     def test_a_wildcard_s_pick(self):
         reference = self.add(system=CODE_SYSTEM, version='1.x')
         self.assertEqual(self.resolved(reference), ['1.2.0'])
@@ -368,3 +409,10 @@ class ResolvedVersionsTest(VersionAnswersTestCase):
             set_toggle(EXPANSION_FHIR_RULES_TOGGLE, is_on)
             self.assertEqual(self.resolved(reference), ['1.2.0'])
             self.assertEqual(self.health()['state'], 'healthy', self.health())
+
+    def test_built_without_the_rules_beside_a_reference_in_another_version(self):
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        self.give(**{'force-system-version': f'{CODE_SYSTEM}|9.9.9'})
+        named, versionless = self.add(system=CODE_SYSTEM, version='1.0.0'), self.add(system=CODE_SYSTEM)
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.assertEqual([self.resolved(named), self.resolved(versionless)], [['1.0.0'], ['1.2.0']])

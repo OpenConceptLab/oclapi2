@@ -748,7 +748,7 @@ class ImportedValueSet:
         concepts = self.expansion.apply_parameters(concepts, True)
         for exclusion in [reference for reference, source in self.references[1] if source == head_id]:
             rule = self.forced(exclusion)
-            own = rule.version if rule is not None else exclusion.resolve_system_version
+            own = rule.version if rule is not None else exclusion.own_system_version
             if not own:
                 continue
             if own.id == version.id or (
