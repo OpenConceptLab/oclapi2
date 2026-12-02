@@ -10,7 +10,7 @@ from pydash import get
 
 from core.collections.health import (
     ExpansionHealth, get_health_for, RELEASE, UNRELEASED, HEAD_MEMBER, INTERIM, MISMATCH, AMBIGUOUS,
-    UNATTRIBUTED, EMPTY, UNHEALTHY, HEAD_RESOLVED, HEALTHY)
+    UNATTRIBUTED, EMPTY, UNHEALTHY, HEAD_RESOLVED, HEALTHY, RULES_VERSION)
 from core.collections.constants import EXPANSION_HEALTH_RECHECK_WINDOW_SECONDS
 from core.collections.models import Collection, CollectionReference, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
@@ -88,7 +88,8 @@ class ExpansionHealthTest(OCLTestCase):
         self.assertEqual(health['state'], HEALTHY)
         self.assertEqual(health['reasons'], [])
         self.assertEqual(health['members']['concepts'][RELEASE], 1)
-        self.assertEqual(health['rules_version'], 2)
+        # a literal, so a change of rules has to bump it knowingly
+        self.assertEqual(health['rules_version'], 3)
 
     def test_member_of_head_makes_the_expansion_head_resolved(self):
         concept = ConceptFactory(parent=self.source)
@@ -109,16 +110,41 @@ class ExpansionHealthTest(OCLTestCase):
         # judged by the versions of its repository that hold it, as any member is
         self.assertEqual(self.classify(), {version.id: RELEASE})
         health = self.health()
-        self.assertEqual(health['state'], UNHEALTHY)
+        # listed as information, not as a problem
+        self.assertEqual(health['state'], HEALTHY)
         self.assertEqual(self.reason_codes(health), {'resource_versioned_references': 1})
+
+    def test_a_pinned_version_only_head_holds_makes_the_expansion_head_resolved(self):
+        released, unreleased = ConceptFactory(parent=self.source), ConceptFactory(parent=self.source)
+        released_version, head_version = released.get_latest_version(), unreleased.get_latest_version()
+        self.expansion.evaluated_source_versions.add(self.release('v1', released_version))
+        self.reference(released, released_version, resource_version=released_version.version)
+        self.assertEqual(self.health()['head_resolved_repositories'], [])
+
+        self.reference(unreleased, head_version, resource_version=head_version.version)
+
+        self.assertEqual(self.classify(), {released_version.id: RELEASE, head_version.id: HEAD_MEMBER})
+        health = self.health()
+        self.assertEqual(health['state'], HEAD_RESOLVED)
+        self.assertEqual(health['head_resolved_repositories'], [self.source.uri])
+        self.assertEqual(self.reason_codes(health), {'resource_versioned_references': 2})
+
+        # a release that holds it makes it healthy again
+        self.release('v2', head_version)
+        health = self.health()
+        self.assertEqual(health['state'], HEALTHY)
+        self.assertEqual(health['head_resolved_repositories'], [])
 
     def test_a_pinned_version_no_release_or_head_holds_is_interim(self):
         concept, old, _ = self.concept_with_replaced_version()
         self.reference(concept, old, resource_version=old.version)
 
         self.assertEqual(self.classify(), {old.id: INTERIM})
+        health = self.health()
         self.assertEqual(
-            self.reason_codes(self.health()), {'resource_versioned_references': 1, 'interim_resource_versions': 1})
+            self.reason_codes(health), {'resource_versioned_references': 1, 'interim_resource_versions': 1})
+        # its interim member is still a problem
+        self.assertEqual(health['state'], UNHEALTHY)
 
     def test_a_head_carrying_the_legacy_released_flag_is_not_a_release(self):
         concept = ConceptFactory(parent=self.source)
@@ -491,6 +517,21 @@ class ExpansionHealthTest(OCLTestCase):
             [reason['code'] for reason in get_health_for(health, access)['reasons']],
             ['resource_versioned_references', 'unresolved_references', 'filter_not_applied'])
 
+    def test_a_hidden_value_set_that_leaves_only_information_is_not_a_problem(self):
+        access = Mock(is_staff=False, can_view_url=Mock(return_value=False))
+        health = {'state': UNHEALTHY, 'head_resolved_repositories': [], 'reasons': [
+            {'code': 'resource_versioned_references', 'count': 1},
+            {'code': 'value_set_without_expansion', 'count': 1, 'value_sets': [
+                {'url': '/orgs/a/collections/b/', 'namespace': None, 'version_urls': ['/orgs/a/collections/b/v1/'],
+                 'reference_ids': [1], 'entries': 0}]}]}
+
+        shown = get_health_for(health, access)
+        self.assertEqual([reason['code'] for reason in shown['reasons']], ['resource_versioned_references'])
+        self.assertEqual(shown['state'], HEALTHY)
+        self.assertEqual(
+            get_health_for({**health, 'head_resolved_repositories': ['/orgs/a/sources/s/']}, access)['state'],
+            HEAD_RESOLVED)
+
     def test_a_value_set_named_by_two_references_is_stored_once_with_both(self):
         other = OrganizationCollectionFactory(organization=self.source.organization)
         other_release = OrganizationCollectionFactory(
@@ -699,7 +740,7 @@ class ExpansionHealthStorageTest(OCLTestCase):
         health, is_current = self.stored()
         self.assertTrue(is_current)
         self.assertEqual(health['state'], EMPTY)
-        self.assertEqual(health['rules_version'], 2)
+        self.assertEqual(health['rules_version'], RULES_VERSION)
 
     def test_adding_references_recomputes_health(self):
         self.add(ConceptFactory())
