@@ -133,6 +133,13 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
         self.assertNotEqual(self.build(on()), {'code1'})
         self.assertEqual(self.build(off()), {'code1'})  # OCL's own rules read it as it always has
 
+        # and so when it recorded no version: what its references resolve to is what it used
+        self.value_set_version.expansion.evaluated_source_versions.clear()
+        self.assertNotEqual(self.build(on()), {'code1'})
+        self.value_set_version.declared_supplements = [f'{supplement}-other']
+        self.value_set_version.save()
+        self.assertEqual(self.build(on()), {'code1'})
+
     def test_system_version_naming_another_version_evaluates_it_again(self):
         """The IG's vs-expand-stale-import: the import's own expansion doesn't count"""
         self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2', 'code3'})

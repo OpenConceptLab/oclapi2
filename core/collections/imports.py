@@ -24,8 +24,9 @@ import. Without those rules a value set reference reads the imported version's d
       (ExpansionEvaluation.supplements_for: one the request names, one the version declares, or one applied by
       default): a filter on a property a supplement declares reads its values (core.sources.supplements), which its
       default expansion, built without them, didn't.
-  Of an expansion OCL built before it recorded what it used, the references say: for (3), of a source it recorded no
-  version of, the versions they resolve to; for (4), whether one names a value set it recorded nothing about.
+  Of an expansion OCL built before it recorded what it used, the references say: for (3) and (5), of a source it
+  recorded no version of, the versions they resolve to; for (4), whether one names a value set it recorded nothing
+  about.
   Otherwise the imported version's references are evaluated again, in an expansion that isn't kept
   (Expansion.build_at_request_time). Within an evaluation open at request time that expansion lasts as long as the
   evaluation; otherwise it's built in one opened for it, rolled back once its members are read (EvaluatedImport). What
@@ -375,7 +376,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         """(5): whether a supplement applies, where the version is evaluated now, to a source version its default
         expansion used; nothing is read when none may (ExpansionEvaluation.asks_supplements)"""
         return self.evaluation.asks_supplements(version) and any(
-            self.evaluation.supplements_for(base, version) for base in stored.recorded_source_versions)
+            self.evaluation.supplements_for(base, version) for base in self.source_versions_used(version, stored))
 
     @staticmethod
     def read_value_sets(version, stored):
