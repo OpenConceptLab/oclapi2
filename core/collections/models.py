@@ -748,8 +748,10 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def referenced_sources_distribution(self):
         from core.sources.serializers import SourceVersionMinimalSerializer
         result = {}
+        expansion = self.expansion
         for reference in self.references.filter(include=True):
-            version = reference.resolve_system_version
+            given = expansion.get_source_versions_a_parameter_gave(reference) if expansion else None
+            version = reference.own_system_version if given is None else get(given, '0')
             if version:
                 _result = get(result, version.uri)
                 if not _result:
@@ -2957,6 +2959,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         system_versions_held_apart = False
         # one evaluation for the build's own questions, so OCL's toggle is read once at most
         build_evaluation = evaluation or ExpansionEvaluation()
+        if attempt_reevaluate and not should_reevaluate and VersionRules.of(
+                self, build_evaluation, system_version_differs=True):
+            should_reevaluate = True  # an auto-generated one too, where a version parameter decides what's recorded
         # under FHIR's rules, the source version that selected each concept member (core.collections.member_versions)
         kept = MemberVersions(
             self, build_evaluation, [*include_refs, *exclude_refs], from_scratch=force_reevaluate and is_adding_all)

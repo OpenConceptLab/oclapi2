@@ -344,6 +344,11 @@ class ResolvedVersionsTest(VersionAnswersTestCase):
     def health(self):
         return ExpansionHealth(self.head().expansion).compute()
 
+    def distribution(self):
+        """(version, members) of each source version its references' members are from"""
+        return [(source['version'], source['distribution']['concepts']) for source in
+                self.head().referenced_sources_distribution]
+
     def test_the_version_a_parameter_decided(self):
         self.give(**FORCED)
         reference = self.add(system=CODE_SYSTEM, version='1.2.0')
@@ -351,14 +356,13 @@ class ResolvedVersionsTest(VersionAnswersTestCase):
         self.assertEqual(self.resolved(reference), ['1.0.0'])
         self.assertEqual(self.health()['state'], 'healthy', self.health())
         self.assertEqual(list(self.head().expansion.get_resolved_repo_version_diff_with_latest_updates()), [])
-        self.assertEqual([
-            source['version'] for source in self.head().referenced_sources_distribution], ['1.0.0'])
+        self.assertEqual(self.distribution(), [('1.0.0', 2)])
 
     def test_a_parameter_naming_no_version(self):
         self.give(**{'force-system-version': f'{CODE_SYSTEM}|9.9.9'})
         reference = self.add(system=CODE_SYSTEM, version='1.2.0')
         self.assertEqual(self.resolved(reference), [])
-        self.assertEqual(self.head().referenced_sources_distribution, [])
+        self.assertEqual(self.distribution(), [])
 
     def test_a_deleted_lock_falls_back_as_the_build_does(self):
         self.give(**{'system-version': f'{CODE_SYSTEM}|0.9.0'})  # the lock it was built with, deleted since
@@ -366,7 +370,18 @@ class ResolvedVersionsTest(VersionAnswersTestCase):
         Expansion.objects.filter(id=self.expansion.id).update(built_with=VERSION_EXPANSION_LOCK)
         self.head().expansion.seed_children(index=False, force_reevaluate=True)
         self.assertEqual(self.members(), {'code1', 'code2', 'code3'})
-        self.assertEqual([source['version'] for source in self.head().referenced_sources_distribution], ['1.2.0'])
+        self.assertEqual(self.distribution(), [('1.2.0', 3)])
+        self.assertEqual(self.head().references.get().resolve_system_version, self.v120)
+
+    def test_added_to_an_auto_generated_expansion(self):
+        """It reuses what its references were saved with, except where a parameter decides their version"""
+        auto = ExpansionFactory(
+            collection_version=self.collection, mnemonic='autoexpand-HEAD', parameters=FORCED)
+        Collection.objects.filter(id=self.collection.id).update(expansion_uri=auto.uri)
+        reference = self.add(system=CODE_SYSTEM, version='1.2.0')
+        self.assertEqual(self.members(), {'code1', 'code2'})
+        self.assertEqual(self.resolved(reference), ['1.0.0'])
+        self.assertEqual(self.head().expansion.explicit_source_versions.count(), 0)
 
     def test_a_forced_wildcard_s_pick(self):
         self.give(**{'force-system-version': f'{CODE_SYSTEM}|1.x'})
@@ -375,6 +390,7 @@ class ResolvedVersionsTest(VersionAnswersTestCase):
         self.assertEqual(self.resolved(reference), ['1.2.0'])
         self.release('1.3.0', 'code1')
         self.assertEqual(self.resolved(reference), ['1.2.0'])  # what it holds, until it's built again
+        self.assertEqual(self.distribution(), [('1.2.0', 3)])
         self.assertEqual(self.health()['state'], 'healthy', self.health())
 
     def test_a_forced_wildcard_that_named_nothing_when_built(self):
