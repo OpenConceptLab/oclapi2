@@ -2360,7 +2360,8 @@ class CollectionReference(models.Model):
             return version if version.id else None
         cache_key = (self.resolution_namespace, valueset, None)
         if cache_key not in valueset_version_cache:
-            version, _ = Collection.resolve_reference_expression(valueset, self.resolution_namespace)
+            url, named_version = ExpansionEvaluation.split_version(valueset)
+            version, _ = self.evaluation.resolve(Collection, url, self.resolution_namespace, named_version)
             valueset_version_cache[cache_key] = version if version.id else None
         return valueset_version_cache[cache_key]
 
@@ -3845,10 +3846,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 if repository_key(version) == key and matches(rule.spec, version.version)]
             if recorded:
                 return recorded
-        if not reference.names_wildcard_version or not reference.evaluation.fhir_rules:
-            return None
-        picked = reference.get_kept_wildcard_version(self.recorded_explicit_source_versions)
-        return [picked] if picked else None
+        picked = reference.get_kept_wildcard_version(
+            self.recorded_explicit_source_versions) if reference.names_wildcard_version else None
+        return [picked] if picked and reference.evaluation.fhir_rules else None
 
     def get_source_versions_resolved_by(self, reference, repo_version):
         """The source versions of repo_version's repository this expansion recorded for the reference"""

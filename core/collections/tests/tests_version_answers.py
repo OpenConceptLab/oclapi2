@@ -484,6 +484,23 @@ class ResolvedVersionsTest(VersionAnswersTestCase):
         self.assertEqual(self.distribution(), [('1.2.0', 3)])
         self.assertEqual(self.head().referenced_sources_distribution[0]['distribution']['references'], 1)
 
+    def test_the_toggle_isn_t_read_for_a_wildcard_nothing_was_recorded_for(self):
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        for url in ('http://example.org/CodeSystem/missing-1', 'http://example.org/CodeSystem/missing-2'):
+            self.add_unresolved(system=url, version='1.x')
+        with patch.object(Toggle, 'get', wraps=Toggle.get) as toggle:
+            listed = self.request('get', 'HEAD/references/?includeResolvedRepoVersions=true')
+        self.assertEqual([reference['resolved_repo_versions'] for reference in listed], [[], []])
+        self.assertNotIn(EXPANSION_FHIR_RULES_TOGGLE, [call.args[0] for call in toggle.call_args_list])
+
+    def test_a_value_set_s_wildcard(self):
+        value_set = OrganizationCollectionFactory(organization=self.source.organization, canonical_url=VALUE_SET)
+        self.value_set_release(value_set, '1.0.0')
+        reference = self.add(valueset=[f'{VALUE_SET}|1.x'])
+        self.assertEqual(self.resolved(reference), ['1.0.0'])
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        self.assertEqual(self.resolved(reference), [])
+
     def test_another_expansion_s_value_set_version(self):
         """The one it recorded, when the version the default expansion's parameter names is deleted"""
         value_set = OrganizationCollectionFactory(organization=self.source.organization, canonical_url=VALUE_SET)
