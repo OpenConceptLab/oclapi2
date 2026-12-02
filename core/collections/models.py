@@ -991,14 +991,14 @@ class CollectionReference(models.Model):
         cascade_params = self.get_concept_cascade_params(system_version or valueset_versions[0])
         concept_ids = set()
         mapping_ids = set()
-        traversed = []
+        traversed = set()
         viewable_by_version = {}
 
         for concept in concept_queryset:
             concept_uri = drop_version(concept.uri)
             if concept_uri in traversed:
                 continue
-            traversed.append(concept_uri)
+            traversed.add(concept_uri)
             repo_version = self._get_viewable_cascade_version(
                 concept, cascade_params['repo_version'], viewable_by_version)
             result = concept.cascade(**{**cascade_params, 'repo_version': repo_version})

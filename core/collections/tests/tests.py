@@ -2076,10 +2076,12 @@ class CollectionReferenceTest(OCLTestCase):
             system=source.uri, created_by=source.created_by, cascade={'method': 'sourcemappings'})
         concept_queryset = Concept.objects.filter(id__in=[concept.id, concept_v1.id])
 
-        concepts, _mappings = reference._apply_cascade(  # pylint: disable=protected-access
-            concept_queryset, Mapping.objects.none(), reference.resolve_system_version, []
-        )
+        with patch.object(Concept, 'cascade', autospec=True, side_effect=Concept.cascade) as cascade_mock:
+            concepts, _mappings = reference._apply_cascade(  # pylint: disable=protected-access
+                concept_queryset, Mapping.objects.none(), reference.resolve_system_version, []
+            )
 
+        cascade_mock.assert_called_once()
         self.assertTrue(concepts.filter(id=concept.id).exists())
         self.assertTrue(concepts.filter(id=concept_v1.id).exists())
 
