@@ -20,17 +20,19 @@ def request(*items):
 
 class RequestWorkspaceTest(OCLTestCase):
     @staticmethod
-    def context(seconds=30):
+    def context(seconds=30, supplements=()):
         return SimpleNamespace(resources=carried(ig_fixtures.simple(), ig_fixtures.simple_all()),
-                               deadline=time.monotonic() + seconds, workspace=None)
+                               deadline=time.monotonic() + seconds, workspace=None,
+                               params=SimpleNamespace(use_supplements=list(supplements)))
 
     def test_open_with_the_request_s_version_parameters_while_used(self):
-        context = self.context()
+        context = self.context(supplements=['http://x/supplement|1.0.0'])
         url = ig_fixtures.simple()['url']
         parameters = request(('system-version', f'{url}|0.1.0'), ('force-system-version', 7), ('url', 'x'))
         with request_workspace(context, parameters, FhirResolver({}, None)) as workspace:
             self.assertIs(context.workspace, workspace)
             self.assertEqual(workspace.parameters, {'system-version': [f'{url}|0.1.0']})
+            self.assertEqual(workspace.supplements, ('http://x/supplement|1.0.0',))  # as useSupplement names them
             self.assertTrue(workspace.evaluation.is_request_time)
             self.assertLessEqual(workspace.seconds, 30)
         self.assertIsNone(context.workspace)

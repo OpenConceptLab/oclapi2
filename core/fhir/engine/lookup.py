@@ -12,25 +12,32 @@ same in R4 and R5. A code system OCL stores is the stored path's (core.fhir.ops.
   unknown code system, or version, is a 404; a code it doesn't define is a 404 naming the code and the code system.
 - Always: code (as asked), system, name, version (when it has one), and display, the best one for the display
   languages (displayLanguage, else Accept-Language). A language the code system has no display in is a warning.
-- What else, by `property` (repeating): with none, the definition, the designations and inactive; with `*`, every
+- What else, by `property` (repeating): with none, the definition, the designations, inactive and the hierarchy
+  (parent and child, as HL7's lookup cases of a hierarchical code system have them); with `*`, every
   one of them, abstract, the hierarchy (parent and child, each with its display as description), notSelectable when
   the code system says, status when the concept has one, and the code system's own properties; else just those
   named. A property it doesn't know is ignored. A concept that isn't selectable is always abstract, with
   notSelectable true.
 - Designations: the display, in the code system's language, as preferredForLanguage; then each designation with its
-  language and use.
+  language and use; then each a supplement in use adds, with its source (core.fhir.engine.supplemented).
+- Supplements: those the request names (useSupplement) and the global ones it carries for the code system's version
+  apply (ExpansionEvaluation.supplements_for), each a used-supplement; one named that applies to none of it is
+  VALUESET_SUPPLEMENT_MISSING.
+- A code in a reserved code space that no concept defines is found too, with the names of the extension-codes
+  supplement in use that defines it, else its space's default display (core.fhir.engine.supplemented).
 """
 from core.fhir.engine import messages
 from core.fhir.engine.api import CONCEPT_PROPERTIES
 from core.fhir.engine.context import StoredRepository
 from core.fhir.hierarchy import related
 from core.fhir.engine.definition import code_system_resolution
+from core.fhir.engine.supplemented import require_applied
 from core.fhir.workspace.readers import Readers
 from core.fhir.workspace.requests import request_workspace
 
 PREFERRED_FOR_LANGUAGE = {'system': 'http://terminology.hl7.org/CodeSystem/hl7TermMaintInfra',
                           'code': 'preferredForLanguage', 'display': 'Preferred For Language'}
-DEFAULT_PROPERTIES = ('definition', 'designation', 'inactive')
+DEFAULT_PROPERTIES = ('definition', 'designation', 'inactive', 'parent', 'child')
 # the properties $lookup answers from the provider itself, not from the concept's own property values
 OWN_ANSWER = ('parent', 'child', 'inactive', 'notSelectable', 'status')
 
@@ -128,6 +135,7 @@ class Lookup:  # pylint: disable=too-few-public-methods
             language = item.language if item.is_display or not item.inherited else None
             use = PREFERRED_FOR_LANGUAGE if item.is_display else item.use
             parts = ([{'name': 'language', 'valueCode': language}] if language else []) + \
+                ([{'name': 'source', 'valueCanonical': item.source}] if item.source else []) + \
                 ([{'name': 'use', 'valueCoding': use}] if use else []) + [{'name': 'value', 'valueString': item.value}]
             answer.append({'name': 'designation', 'part': parts})
         return answer
@@ -168,6 +176,8 @@ class Lookup:  # pylint: disable=too-few-public-methods
         if self.wants('designation'):
             answer += self.designations()
         answer += self.properties()
+        answer += [{'name': 'used-supplement', 'valueCanonical': canonical}
+                   for canonical in sorted(provider.supplements())]
         if warning:
             answer.append({'name': 'warning', 'valueString': warning})
         return answer
@@ -205,19 +215,22 @@ def lookup(parameters, context):
         resolution = code_system_resolution(context, workspace, system, version)
         if resolution.row is not None:  # stored: the stored path answers, reading its hierarchy as the API does
             return StoredRepository(resolution.row, system, resolution.version)
-        # a global supplement of the release resolved (any release when none is) would be used
-        context.refuse_supplements(systems=[f'{system}|{resolution.version}' if resolution.version else system])
+        source_version = getattr(resolution, 'source_version', None)
+        require_applied(workspace, [source_version] if source_version is not None else [])
         if resolution.provider is None:
             raise resolution.issue(expression='system', status=404)
         provider = resolution.provider
         row = Readers.locate_carried(resolution.source_version, provider, code)
         concept = provider.locate(row.mnemonic) if row is not None else None
+        reserved = provider.reserved(code) if concept is None else None
+        asked = parameters.texts('property') if 'property' in parameters else None
+        if reserved is not None:  # a code in a reserved code space that no concept defines: no hierarchy
+            return Lookup(provider, reserved, asked).answer(code, context.params.working_languages())
         if concept is None:
             found_version = provider.version()
             raise messages.issue(
                 'error', 'code-invalid', 'invalid-code',
                 'Unknown_Code_in_Version' if found_version else 'Unknown_Code_in', expression='code', http_status=404,
                 code=code, system=provider.system(), **({'version': found_version} if found_version else {}))
-        asked = parameters.texts('property') if 'property' in parameters else None
         return LoadedLookup(provider, concept, asked, row, resolution.source_version).answer(
             code, context.params.working_languages())

@@ -12,19 +12,23 @@ asked about, finding it in a code system version, and the concept's display and 
   spelling (pt-BR, OCL's pt_BR), ignoring case.
 - Designations: each of the concept's names, its locale as a BCP-47 tag (pt_BR as pt-BR).
 """
+from functools import cached_property
 from urllib.parse import quote, unquote
 
 from django.db.models import F, Q
+from rest_framework.exceptions import ValidationError
 
 from core.common.constants import HEAD
 from core.common.serializers import IdentifierSerializer
 from core.common.fhir_helpers import bcp47, language_key, to_ocl_path
 from core.common.utils import to_parent_uri
+from core.common.versions import matches
 from core.concepts.models import Concept
 from core.fhir import outcomes
 from core.fhir.parameters import Coding
 from core.fhir.resolve import REPO_PATHS, UnresolvedError
 from core.fhir.search import read_version
+from core.value_sets.constants import RESOURCE_TYPE as VALUE_SET
 
 def coded_input(parameters, system, version):
     """
@@ -162,8 +166,9 @@ def display_of(concept, language=None):
 
 def has_name(concept, display):
     """
-    Whether a display is right for the concept: one of its names, in any language, ignoring case (FHIRsmith's default
-    check). A concept without names has nothing to check a display against.
+    Whether a display is right for the concept: one of its names, in any language, ignoring case (FHIR's $validate-code
+    leaves whether displays are case-sensitive to the code system). A concept without names has nothing to check a
+    display against.
     """
     names = [name.name.casefold() for name in concept.names.all()]
     return not names or display.casefold() in names
@@ -173,6 +178,102 @@ def designations(concept):
     """Each of the concept's names as a designation: its language tag, its OCL name type as `use`, and its text."""
     return [{'language': bcp47(name.locale), 'use': {'code': name.type} if name.type else None, 'value': name.name}
             for name in concept.names.all()]
+
+
+def listed_concepts(value_set, codes=None):
+    """
+    What a value set OCL stores says of the codes it lists beyond OCL's concepts: each listed code's designations and
+    extensions, as a ValueSet written through FHIR keeps them (CollectionReference.concept_details) and a ValueSet read
+    shows them: the value set's own entry for a code, as a carried value set's compose.include.concept is
+    (core.fhir.engine.designations.Designations), which stored $expand, ValueSet $validate-code and the engine present
+    for a member it lists (listed_entry). By (system, code as listed): [(the version its include names, or None; the
+    entry)], in the order listed. Codes an include lists, those with details only (a listed display alone isn't one: a
+    stored member's display stays its concept's), and of those only the designations and extensions that are objects;
+    with `codes`, only those codes. One query, for a value set created through FHIR (collection_type ValueSet) alone: no
+    other is read, at no cost.
+    """
+    if getattr(value_set, 'collection_type', None) != VALUE_SET:  # as the FHIR create sets it
+        return {}
+    references = value_set.references.filter(
+        include=True, reference_type='concepts', code__isnull=False, concept_details__isnull=False)
+    if codes is not None:
+        references = references.filter(code__in=list(codes))
+    listed = Listed()
+    for system, version, code, details in references.order_by('id').values_list(
+            'system', 'version', 'code', 'concept_details'):
+        if isinstance(details, dict):
+            entry = {'code': code, **{key: [cleaned(item) for item in objects(details.get(key))]
+                                      for key in ('designation', 'extension') if isinstance(details.get(key), list)}}
+            listed.setdefault((listed_system(system), code), []).append((version or None, entry))
+    return listed
+
+
+def objects(items):
+    """A list's items that are objects (dicts): what a stored listed entry gives FHIR; none of what isn't a list"""
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
+def cleaned(item):
+    """A listed designation or extension with only the extensions of its own that are objects (none when what it
+    gives isn't a list)"""
+    return {**item, 'extension': objects(item['extension'])} if 'extension' in item else item
+
+
+class Listed(dict):
+    """listed_concepts' entries, with an index of them by their code in any case, built once (folded)"""
+
+    @cached_property
+    def folded(self):
+        """{(system, code casefolded): [(code as listed, [(version, entry)])]}"""
+        index = {}
+        for (system, code), entries in self.items():
+            index.setdefault((system, code.casefold()), []).append((code, entries))
+        return index
+
+
+def listed_entry(listed, system, code, version=None, ignore_case=False):
+    """
+    The value set's own entry for a member (listed_concepts), reported in `version`: that of an include naming a
+    version it matches, else of one naming none; None when no include of its code lists details for it. The code is
+    matched as listed, then, in a code system that ignores case (`ignore_case`), in any case: each rule on versions
+    takes the exact spelling first.
+    """
+    found = list(listed.get((system, code)) or [])
+    if ignore_case:
+        index = listed.folded if isinstance(listed, Listed) else Listed(listed).folded
+        found += [item for listed_code, entries in index.get((system, code.casefold()), ())
+                  if listed_code != code for item in entries]
+    for stated, entry in found:
+        if stated and version and matches(stated, version):
+            return entry
+    return next((entry for stated, entry in found if not stated), None)
+
+
+def with_listed(member, own, with_designations, echoed):
+    """
+    A stored member (stored_member) with the value set's own entry for it (`own`, listed_entry), as $expand of a
+    carried value set writes one: the extensions an expansion repeats on a code (those of `echoed`), and,
+    with_designations, its designations after the concept's names. Its display stays its concept's.
+    """
+    if not own:
+        return member
+    extensions = [item for item in own.get('extension') or [] if item.get('url') in echoed]
+    if extensions:
+        member['extension'] = extensions
+    if with_designations:
+        member['designations'] = [*(member.get('designations') or []), *(
+            {'extension': item.get('extension') or None, 'language': item.get('language'), 'use': item.get('use'),
+             'value': item['value']} for item in own.get('designation') or [] if item.get('value'))]
+    return member
+
+
+def listed_system(system):
+    """A listed code's system as a stored member names it: a canonical as it is, an OCL path as a FHIR CodeSystem
+    path (code_system)"""
+    try:
+        return IdentifierSerializer.convert_ocl_uri_to_fhir_url(system, 'CodeSystem') if system else None
+    except ValidationError:
+        return system
 
 
 def stored_member(concept, system, version, language=None, with_designations=False):

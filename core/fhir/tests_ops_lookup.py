@@ -3,8 +3,8 @@ CodeSystem/$lookup (SVCM ITI-98, FHIR R4 $lookup) at the global base /fhir/ and 
 type and instance levels: the code system resolved as core.fhir.resolve does (released versions only, the newest the
 caller is shown unless one is named, public only at /fhir/), with the URL registry toggle off and on; name, version
 (the one resolved), display, code, system, abstract, designations and the inactive property; retired codes found and
-flagged; displayLanguage; FHIRsmith's errors; a code system the caller isn't shown answers as a missing one; a fixed
-number of queries. OpenConceptLab/ocl_online#451.
+flagged; displayLanguage; errors as OperationOutcomes with the IG's tx-issue-type codes; a code system the caller
+isn't shown answers as a missing one; a fixed number of queries. OpenConceptLab/ocl_online#451.
 """
 import json
 

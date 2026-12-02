@@ -20,16 +20,20 @@ too, for $lookup and $subsumes, which read its hierarchy as the API does; and a 
 codes no carried map has a group for, when their code system or the one asked for is stored. Inside an engine answer,
 stored code systems and value sets are read through core.fhir.stored.
 
-Supplements are out of scope, and never ignored: the engine refuses one where it would be used (a carried value set's,
-a code system's in play, a global one of a code system a stored import's expansion holds); and before the stored path
-answers, at the type or the instance level, any supplement the request carries globally or names by useSupplement is
-refused as not supported yet (operations.refuse_supplements_on_stored), one about another code system included,
-since the stored path reads none.
+Code system supplements (core.sources.supplements) apply in $expand, $validate-code and $lookup of carried content:
+those the request names (useSupplement), those the value set answered for declares (valueset-supplement) and the
+global ones the request carries, each to the code system versions it supplements; FHIR presents OCL's merged concept
+(supplemented). They are never ignored where they can't apply yet: on a code system OCL stores read in the engine, in a
+stored value set a carried one imports, in $subsumes and $translate, and before the stored path answers, at the type or
+the instance level, any supplement the request carries globally or names by useSupplement is refused as not supported
+yet (operations.refuse_supplements_on_stored), one about another code system included, since the stored path reads
+none.
 
 The parts: api (what the engine asks of a code system), operations (dispatch and running an operation), context (the
 request: its resources, inputs, limits and resolution), definition (a carried value set's definition, read beside OCL's
 evaluation of it), codesystem (a carried code system), resources (reading what's carried), params, versions, languages,
-designations, messages, outcome; validate, expand, lookup and translate (the operations: expand and lookup over OCL's
-own evaluation, in the request's workspace, core.fhir.workspace; $subsumes of a carried code system is
-core.fhir.ops.subsumes's, over its loaded rows); r4 (writing answers as R4) and builtin (FHIR's own).
+designations, supplemented (a code system with its supplements), messages, outcome; validate, expand, lookup and
+translate (the operations: expand and lookup over OCL's own evaluation, in the request's workspace,
+core.fhir.workspace; $subsumes of a carried code system is core.fhir.ops.subsumes's, over its loaded rows); r4
+(writing answers as R4) and builtin (FHIR's own).
 """
