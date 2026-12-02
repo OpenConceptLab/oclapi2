@@ -27,7 +27,7 @@ from core.collections.constants import (
     REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_NOT_SAVED_VALUESET_NOT_FOUND_FMT,
     REFERENCE_NOT_SAVED_VALUESET_NOT_EXPANDED_FMT, REFERENCE_FILTER_NOT_APPLIED, UNRESOLVED_FILTER_TYPE,
     EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS,
-    VERSION_CHECK_FAILED_TYPE, UNRESOLVED_ENTRY_IDS)
+    VERSION_CHECK_FAILED_TYPE, UNRESOLVED_ENTRY_IDS, REFERENCE_SEARCH_OPTIONS_TOGGLE)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
 from core.collections.version_rules import DEFAULT_VALUESET_VERSION, FORCE_SYSTEM_VERSION, VersionRules, \
     canonical_key, entries_of, held_apart, repository_key, repository_of
@@ -1220,20 +1220,64 @@ class CollectionReference(models.Model):
         return cascade_params
 
     def has_param_in_filter(self, param, expected_values):
-        return bool(next(
-            (filter_def for filter_def in self.filter if  # pylint:disable=not-an-iterable
-             filter_def['property'].lower() == param and filter_def['value'] in expected_values),
-            False
-        ))
+        """Whether the filter sets the search option `param`, in either spelling, to one of `expected_values`: its last
+        value, as the search API reads a repeated parameter"""
+        modifier = self.get_search_modifier(param)
+        if not modifier:
+            return False
+        values = [
+            value for filter_def in self.filter or []  # pylint:disable=not-an-iterable
+            if self.get_search_modifier(filter_def.get('property')) == modifier
+            for value in self.get_filter_values(filter_def)]
+        return bool(values) and values[-1] in expected_values
 
     def _apply_search(self, search, val, document):
         criterion = self._get_search_criterion(val, document)
         return search.query(criterion) if criterion is not None else search
 
     def _get_search_criterion(self, val, document):
-        include_wildcard = self.has_param_in_filter(EXCLUDE_WILDCARD_SEARCH_PARAM.lower(), FALSEY)
-        include_fuzzy = self.has_param_in_filter(EXCLUDE_FUZZY_SEARCH_PARAM.lower(), FALSEY)
-        exclude_search_map_codes = self.has_param_in_filter(SEARCH_MAP_CODES_PARAM.lower(), FALSEY)
+        """What a `q` value matches, with the filter's search options applied as the search API applies them: exact
+        matches, or wildcard matches too when excludeWildcard is false, or fuzzy matches too when excludeFuzzy is
+        false (a reference matches exactly unless its filter says otherwise); searchMapCodes false leaves out map
+        codes. A filter with search options came from a search URL, so its text is read as the search API reads its
+        own (trimmed, quotes dropped), as are wildcard and fuzzy matches; a `q` alone is matched as it is. With
+        REFERENCE_SEARCH_OPTIONS_TOGGLE off, or no search option, as before"""
+        if not (self.has_search_option() and self.is_search_options_on()):
+            return self._get_search_criterion_as_before(val, document)
+        text = str(val).strip().replace('"', '').replace("'", '')
+        include_wildcard = self.has_param_in_filter(EXCLUDE_WILDCARD_SEARCH_PARAM, FALSEY)
+        include_fuzzy = self.has_param_in_filter(EXCLUDE_FUZZY_SEARCH_PARAM, FALSEY)
+        exclude_search_map_codes = self.has_param_in_filter(SEARCH_MAP_CODES_PARAM, FALSEY)
+
+        def clean_fields(_fields):
+            if exclude_search_map_codes:
+                return {key: value for key, value in _fields.items() if not key.endswith('map_codes')}
+            return _fields
+
+        criteria = [CustomESSearch.get_exact_match_criterion(
+            text, document.get_match_phrase_attrs(), clean_fields(document.get_exact_match_attrs()))]
+        if include_wildcard:
+            criteria.append(CustomESSearch.get_wildcard_match_criterion(
+                CustomESSearch.get_search_string(text), clean_fields(document.get_wildcard_search_attrs())))
+        if include_fuzzy:
+            criteria.append(CustomESSearch.get_fuzzy_match_criterion(
+                CustomESSearch.get_search_string(text, decode=False), document.get_fuzzy_search_attrs(), 10000, 2))
+        criterion = None
+        for _criterion in compact(criteria):
+            criterion = _criterion if criterion is None else criterion | _criterion
+        return criterion
+
+    def _get_search_criterion_as_before(self, val, document):
+        """_get_search_criterion with REFERENCE_SEARCH_OPTIONS_TOGGLE off: an option read in the search API's spelling
+        (any case), the text as it is, the matches AND-ed"""
+        def has_param(param):
+            return any(
+                filter_def['property'].lower() == param.lower() and filter_def['value'] in FALSEY
+                for filter_def in self.filter)  # pylint:disable=not-an-iterable
+
+        include_wildcard = has_param(EXCLUDE_WILDCARD_SEARCH_PARAM)
+        include_fuzzy = has_param(EXCLUDE_FUZZY_SEARCH_PARAM)
+        exclude_search_map_codes = has_param(SEARCH_MAP_CODES_PARAM)
 
         def clean_fields(_fields):
             if exclude_search_map_codes:
@@ -1253,26 +1297,46 @@ class CollectionReference(models.Model):
             criterion = _criterion if criterion is None else criterion & _criterion
         return criterion
 
+    # a pasted search URL's search options: with REFERENCE_SEARCH_OPTIONS_TOGGLE on, they change how `q` matches, or
+    # what each result shows, never which field a filter matches, so a filter of search options alone selects what a
+    # reference with no filter selects, retired content included, as references did before Jul 2025
     SEARCH_MODIFIER_FILTER_PROPERTIES = (
-        EXCLUDE_WILDCARD_SEARCH_PARAM, EXCLUDE_FUZZY_SEARCH_PARAM, SEARCH_MAP_CODES_PARAM, INCLUDE_SEARCH_META_PARAM,
-        VERBOSE_PARAM)
+        'exactMatch', EXCLUDE_WILDCARD_SEARCH_PARAM, EXCLUDE_FUZZY_SEARCH_PARAM, SEARCH_MAP_CODES_PARAM,
+        INCLUDE_SEARCH_META_PARAM, VERBOSE_PARAM)
 
     # a pasted search URL's parameters that aren't filters (paging, sorting, what each result shows): set aside
     NON_FILTER_SEARCH_PARAMS = (
         'page', LIMIT_PARAM, OFFSET_PARAM, 'sortAsc', 'sortDesc', FACETS_ONLY, BRIEF_PARAM, RAW_PARAM,
         INCLUDE_RETIRED_PARAM, INCLUDE_MAPPINGS_PARAM, INCLUDE_INVERSE_MAPPINGS_PARAM, INCLUDE_EXTRAS_PARAM)
 
+    @classmethod
+    def get_search_modifier(cls, prop):
+        """The search option a filter property names, as the search API spells it or snake_cased (excludeWildcard,
+        exclude_wildcard: older references store some so), else None"""
+        return next((modifier for modifier in cls.SEARCH_MODIFIER_FILTER_PROPERTIES
+                     if prop in (modifier, to_snake_case(modifier))), None)
+
+    def has_search_option(self):
+        """Whether any filter entry names a search option, in either spelling"""
+        return any(
+            self.get_search_modifier(filter_def.get('property'))
+            for filter_def in self.filter or [])  # pylint:disable=not-an-iterable
+
     def get_filter_clause_property(self, filter_def):
         """The property a filter entry matches on; None for a search modifier (exact_match, verbose and the like) or
-        a parameter set aside; False for one that can't be applied: a property not allowed, or an op not allowed"""
+        a parameter set aside; False for one that can't be applied: a property not allowed, or an op not allowed.
+        With REFERENCE_SEARCH_OPTIONS_TOGGLE on, every search option is set aside, in either spelling (applied to
+        `q`); with it off, excludeWildcard and the like are matched as fields, as before"""
         prop = filter_def.get('property')
         if filter_def.get('op') not in self.ALLOWED_FILTER_OPS or (
                 filter_def.get('op') == self.OPERATOR_IN and not self.get_filter_values(filter_def)):
             return False
-        if prop in self.NON_FILTER_SEARCH_PARAMS:
+        if prop in self.NON_FILTER_SEARCH_PARAMS or (self.get_search_modifier(prop) and self.is_search_options_on()):
             return None
         is_modifier = bool(prop) and (
             to_snake_case(prop) == 'exact_match' or prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES)
+        if is_modifier and not self.get_search_modifier(prop) and self.is_search_options_on():
+            return False  # another spelling of exactMatch (ExactMatch): only the two spellings count
         if is_modifier or not prop or (
                 not prop.startswith('extras.') and prop not in self.get_allowed_filter_properties()):
             if prop and prop in self.get_allowed_filter_properties_but_need_case_switch():
@@ -1320,6 +1384,7 @@ class CollectionReference(models.Model):
             document = resource_klass.get_search_document()
             search = document.search()
             has_unapplied = False
+            is_searched = False
             for filter_def in self.filter:  # pylint: disable=not-an-iterable
                 prop = self.get_filter_clause_property(filter_def)
                 if not prop:
@@ -1330,12 +1395,16 @@ class CollectionReference(models.Model):
                     criteria = compact([self._get_search_criterion(val, document) for val in values])
                     if criteria:
                         search = search.query(Q('bool', should=criteria, minimum_should_match=1))
+                        is_searched = True
                 else:
                     field = prop if prop.startswith('extras.') else to_snake_case(prop)
                     search = search.filter(Q('bool', should=[
                         Q('match', **{field: val}) for val in values], minimum_should_match=1))
+                    is_searched = True
             if has_unapplied:
                 return resource_klass.objects.none()  # an entry it can't apply never leaves the others to widen it
+            if not is_searched and self.has_search_option() and self.is_search_options_on():
+                return queryset  # search options alone: all it has, as with no filter, indexed or not
             for ids in id_batches(queryset, 500):
                 # iterating on queryset because ES has max_clause limit default to 1024
                 pks += es_to_pks(es_id_in(search, ids).params(request_timeout=ES_REQUEST_TIMEOUT_ASYNC), len(ids))
@@ -1501,6 +1570,10 @@ class CollectionReference(models.Model):
     @staticmethod
     def is_expansion_locked_repo_version_on():
         return bool(Toggle.get(EXPANSION_LOCKED_REPO_VERSION_TOGGLE))
+
+    @staticmethod
+    def is_search_options_on():
+        return bool(Toggle.get(REFERENCE_SEARCH_OPTIONS_TOGGLE))
 
     @classmethod
     def atomic_when_locked(cls):
