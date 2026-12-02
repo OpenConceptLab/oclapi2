@@ -12,10 +12,14 @@ from core.collections.health import ExpansionHealth
 from core.collections.models import Collection, CollectionReference, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.collections.tests.tests_version_rules import CODE_SYSTEM, VALUE_SET, VersionRulesTestMixin, set_toggle
+from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
 from core.common.tests import OCLAPITestCase
+from core.concepts.tests.factories import ConceptFactory
 from core.mappings.tests.factories import MappingFactory
 from core.sources.models import Source
+from core.sources.tests.factories import OrganizationSourceFactory
 from core.toggles.models import Toggle
+from core.users.tests.factories import UserProfileFactory
 
 FORCED = {'force-system-version': f'{CODE_SYSTEM}|1.0.0'}
 
@@ -23,7 +27,7 @@ FORCED = {'force-system-version': f'{CODE_SYSTEM}|1.0.0'}
 class VersionAnswersTestCase(VersionRulesTestMixin, OCLAPITestCase):
     def setUp(self):
         super().setUp()
-        self.user = self.collection.created_by
+        self.user = UserProfileFactory()  # an editor, through their organization
         self.token = f'Token {self.user.get_token()}'
         self.collection.organization.members.add(self.user)
         self.collection.expansion_uri = self.expansion.uri
@@ -129,8 +133,22 @@ class ReferencePreviewTest(VersionAnswersTestCase):
         value_set.expansion_uri = expansion.uri
         value_set.save()
         self.assertEqual(self.preview(system=CODE_SYSTEM, valueset=[VALUE_SET]), {'code1'})
-        self.give(**{'force-system-version': f'{CODE_SYSTEM}|9.9.9'})
+        self.give(**{'force-system-version': f'{CODE_SYSTEM}|9.9.9'})  # no such version
         self.assertPreviewed(set(), system=CODE_SYSTEM, valueset=[VALUE_SET])
+
+    def test_a_forced_version_the_user_can_t_view_never_widens_to_the_value_set(self):
+        value_set = OrganizationCollectionFactory(canonical_url=VALUE_SET, version='1.0.0', released=True)
+        expansion = ExpansionFactory(collection_version=value_set, mnemonic='e1')
+        expansion.concepts.add(ConceptFactory(mnemonic='other'))
+        value_set.expansion_uri = expansion.uri
+        value_set.save()
+        private = OrganizationSourceFactory(
+            canonical_url='http://example.org/CodeSystem/private', version='1.0.0', released=True)
+        self.give(**{'force-system-version': f'{private.canonical_url}|1.0.0'})
+        for access in (ACCESS_TYPE_VIEW, ACCESS_TYPE_NONE):
+            Source.objects.filter(id=private.id).update(public_access=access)
+            with self.subTest(access=access):
+                self.assertEqual(self.preview(system=private.canonical_url, valueset=[VALUE_SET]), set())
 
     def test_another_expansion_is_built_with_its_own_parameters(self):
         """The default expansion's decide what's answered outside a build only"""
@@ -399,15 +417,30 @@ class ResolvedVersionsTest(VersionAnswersTestCase):
         self.release('2.0.0', 'code1')
         self.assertEqual(self.resolved(reference), [])
 
-    def test_a_value_set_version_that_doesn_t_exist(self):
-        value_set = OrganizationCollectionFactory(organization=self.source.organization, canonical_url=VALUE_SET)
+    @staticmethod
+    def value_set_release(value_set, version):
         release = OrganizationCollectionFactory(
-            mnemonic=value_set.mnemonic, organization=value_set.organization, version='1.0.0', released=True,
+            mnemonic=value_set.mnemonic, organization=value_set.organization, version=version, released=True,
             canonical_url=VALUE_SET)
         release.expansion_uri = ExpansionFactory(collection_version=release, mnemonic='e1').uri
         release.save()
+        return release
+
+    def test_a_value_set_version_that_doesn_t_exist(self):
+        value_set = OrganizationCollectionFactory(organization=self.source.organization, canonical_url=VALUE_SET)
+        self.value_set_release(value_set, '1.0.0')
         self.give(**{'default-valueset-version': f'{VALUE_SET}|3.0.0'})
         self.assertEqual(self.resolved(self.add(valueset=[VALUE_SET])), [])
+
+    def test_a_value_set_version_deleted_since(self):
+        value_set = OrganizationCollectionFactory(organization=self.source.organization, canonical_url=VALUE_SET)
+        given, _ = (self.value_set_release(value_set, version) for version in ('1.0.0', '2.0.0'))
+        self.give(**{'default-valueset-version': f'{VALUE_SET}|1.0.0'})
+        reference = self.add(valueset=[VALUE_SET])
+        self.assertEqual(self.resolved(reference), ['1.0.0'])
+        with patch('core.common.models.delete_s3_objects'):
+            given.delete()
+        self.assertEqual(self.resolved(reference), [])
 
     def test_a_wildcard_s_pick(self):
         reference = self.add(system=CODE_SYSTEM, version='1.x')
@@ -415,6 +448,7 @@ class ResolvedVersionsTest(VersionAnswersTestCase):
         self.assertEqual(self.health()['state'], 'healthy', self.health())
         self.release('1.3.0', 'code1')
         self.assertEqual(self.resolved(reference), ['1.2.0'])  # what it holds, until it's built again
+        self.assertEqual(self.distribution(), [('1.2.0', 3)])
 
     def test_built_without_the_rules(self):
         """Its parameters weren't applied, whatever the toggle is now"""
