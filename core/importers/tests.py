@@ -7020,6 +7020,13 @@ class BulkImportOwnerLimitsTest(OCLAPITestCase):
                 else:
                     self.assert_refused(response, 500)
 
+        # someone who may not import, whatever their organization allows, is refused before anything is queued
+        self.user.capability_overrides.update(limit=-1)
+        bulk_import_new_mock.apply_async.reset_mock()
+        response = post(0, file='', file_url='https://example.org/package.tgz')
+        self.assertEqual((response.status_code, response.data['error_code']), (403, 'imports_file_size_not_entitled'))
+        bulk_import_new_mock.apply_async.assert_not_called()
+
     def test_the_older_importer_goes_by_the_users_own_limit(self):
         # it also finds a line's owner in owner_url and source_url
         response = self.client.post(

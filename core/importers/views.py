@@ -298,7 +298,7 @@ class ImportView(BulkImportParallelInlineView, ImportRetrieveDestroyMixin):
             if seed_from_import and request.data.get('import_type', 'npm') == 'npm':
                 return Response({'exception': SEED_FROM_IMPORT_IMPORT_TYPE}, status=status.HTTP_400_BAD_REQUEST)
             # a package's resources can name owners of their own, so it goes by the user's own limit, whoever `owner` is
-            check_import_payload(request, owner=request.user)
+            enforce_import_request_limits(request, owner=request.user)
             owner_type = request.data.get('owner_type', 'user')
             owner = request.data.get('owner', self.request.user.username)
             owner_object = ResourceImporter.get_owner(owner_type, owner)
