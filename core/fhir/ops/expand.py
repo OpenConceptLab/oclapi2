@@ -39,6 +39,7 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
   FHIR_SEARCH_TIMEOUT_MS together, past which the expansion is too costly (422).
 """
 import re
+from functools import cached_property
 
 from django.conf import settings
 from django.db.models import BooleanField, Case, Exists, ExpressionWrapper, F, Func, IntegerField, JSONField, \
@@ -289,11 +290,16 @@ class Expander:
         self.expansion = stored_expansion(self.value_set, resolver.user)
         self.resolver = resolver
 
+    @cached_property
+    def shown_condition(self):
+        """The condition on a concept row that it's shown to the caller (FhirResolver.shown_members)"""
+        return self.resolver.shown_members(self.expansion.id)
+
     def members(self):
         """The expansion's concepts that are its members for the caller: not deleted, and shown to them
-        (FhirResolver.shown_members: of a code system they are shown, in a version of it they are shown)."""
+        (of a code system they are shown, in a version of it they are shown)."""
         return Concept.objects.filter(
-            self.resolver.shown_members(self.expansion.id), expansion_set=self.expansion.id, is_active=True)
+            self.shown_condition, expansion_set=self.expansion.id, is_active=True)
 
     def matching(self):
         """The members activeOnly and filter keep."""
