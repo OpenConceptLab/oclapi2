@@ -930,11 +930,30 @@ class MappingSavedNameTest(OCLAPITestCase):
                     to_source_url=url, to_concept=self.concept, to_concept_name='Label')
                 self.assertEqual(self.update(to_concept_url=concept.uri, external_id=f'{url} {concept.id}'), name)
 
-    def test_the_same_unknown_source_without_its_last_slash(self):
+    def test_concepts_ocl_does_not_have(self):
         url = '/orgs/elsewhere/sources/S'
-        self.assertEqual(self.update(to_source_url=f'{url}/', to_concept_code='A', to_concept_name='Of A'), 'Of A')
-        self.assertEqual(self.update(to_source_url=url, to_concept_code='A', external_id='1'), 'Of A')
-        self.assertIsNone(self.update(to_source_url=f'{url}2', to_concept_code='A'))
+        self.assertEqual(self.update(to_source_url=f'{url}/v1/', to_concept_code='A+', to_concept_name='Of A'), 'Of A')
+        for index, (source_url, code) in enumerate([(url, 'A+'), (f'{url}/', 'A%2B'), (f'{url}/v1', 'A+')]):
+            with self.subTest(source_url=source_url, code=code):  # other spellings of the same
+                self.assertEqual(
+                    self.update(to_source_url=source_url, to_concept_code=code, external_id=str(index)), 'Of A')
+        self.assertIsNone(self.update(to_source_url=f'{url}2', to_concept_code='A+'))
+
+    def test_from_one_ocl_does_not_have_to_one_it_has_with_the_same_code(self):
+        url, code = '/orgs/elsewhere/sources/S/', self.concept.mnemonic
+        self.assertEqual(self.update(to_source_url=url, to_concept_code=code, to_concept_name='Elsewhere'), 'Elsewhere')
+        self.assertIsNone(self.update(to_source_url=url, to_concept_url=self.concept.uri))
+        self.assertEqual(self.update(to_concept_url=self.concept.uri, to_concept_name='Label'), 'Label')
+        Mapping.objects.filter(id=self.mapping.id).update(to_source_url=None)
+        self.assertIsNone(self.update(to_concept_url=f'{url}concepts/{code}/'))
+
+    def test_a_source_that_s_in_ocl_since(self):
+        url = 'https://terms.org'
+        self.assertEqual(self.update(to_source_url=url, to_concept_code='A', to_concept_name='Of A'), 'Of A')
+        source = UserSourceFactory(user=self.user, canonical_url=url)
+        GlobalURLRegistryFactory(url=url, namespace=self.user.uri)
+        concept = ConceptFactory(parent=source, mnemonic='A')
+        self.assertEqual(self.update(to_concept_url=concept.uri), 'Of A')
 
     def test_the_other_end(self):
         response = self.send('put', self.mapping.uri, {
