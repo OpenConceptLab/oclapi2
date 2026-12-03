@@ -99,7 +99,7 @@ def import_response(  # pylint: disable=too-many-arguments
     data = data.decode('utf-8') if isinstance(data, bytes) else data
     if inline:
         check_import_owners(user, size_bytes, data)
-    else:  # the older importer also finds a line's owner in other fields, so these go by the user's own limit
+    elif size_bytes:  # the older importer also finds a line's owner in other fields: these go by the user's own limit
         check_import_size(user, size_bytes, user)
     task = None
     try:
@@ -249,13 +249,10 @@ class ImportView(BulkImportParallelInlineView, ImportRetrieveDestroyMixin):
     deprecated = False
 
     @staticmethod
-    def download_capped(request, file_url, owner):
-        """
-        Downloads `file_url` within the user's import size limit for `owner`. Returns (file, None) or
-        (None, error_response).
-        """
+    def download_capped(request, file_url):
+        """Downloads `file_url` within the user's own size limit. Returns (file, None) or (None, error_response)."""
         try:
-            response, content = download_import_file(file_url, request.user, owner=owner)
+            response, content = download_import_file(file_url, request.user, owner=request.user)
         except APIException:
             raise
         except Exception as ex:  # pylint: disable=broad-except
@@ -315,13 +312,14 @@ class ImportView(BulkImportParallelInlineView, ImportRetrieveDestroyMixin):
                                 status=status.HTTP_404_NOT_FOUND)
             if not ResourceImporter.can_edit_owner(owner_object, self.request.user):
                 return Response(status=status.HTTP_403_FORBIDDEN)
-            check_import_size(request.user, size_bytes, owner_object)
+            # a package's resources can name owners of their own, so it goes by the user's own limit, whoever `owner` is
+            check_import_size(request.user, size_bytes, request.user)
 
             file_url = get(request.data, 'file_url')  # importing as url to a file
             file = None
-            if file_url and get_max_import_bytes(request.user, owner_object):
+            if file_url and get_max_import_bytes(request.user, request.user):
                 # a limited user's package is downloaded here, capped, and handed over like an upload (ocl_online#230)
-                file, error_response = self.download_capped(request, file_url, owner_object)
+                file, error_response = self.download_capped(request, file_url)
                 if error_response:
                     return error_response
                 file_url = None

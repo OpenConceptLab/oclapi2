@@ -5,7 +5,8 @@ Limits come from the capability policy, by default from the caller's groups, lik
 - `imports.file_size_kb` caps one import (0 = unlimited, -1 = blocked; a user with no row gets the
   `preview` value, see UserProfile.get_capability_limit). A policy may decide by whose content an import writes. Its
   lines name that, so until they're read an import may have the highest limit the user could get (`owner` is None
-  below), and then it must fit the limit of every owner they name (check_import_owners).
+  below), and then it must fit the limit of every owner they name (check_import_owners). Packages and the older
+  importer find owners in more places, so they go by the user's own limit.
 - `users.bulk_import_advanced`: zip files, FHIR/NPM packages, OCL repository exports, imports from a URL.
 - `users.bulk_import_priority`: the `concurrent` queue and more than 5 threads.
 Staff and superusers are never limited.
@@ -69,7 +70,7 @@ def check_import_size(user, size_bytes, owner=None):
             'error_code': 'imports_file_size_not_entitled', 'limit': None, 'requested': requested,
         })
     if limit and requested > limit:
-        into = f' into {owner.url}' if owner else ''
+        into = f' into {owner.url}' if owner not in (None, user) else ''
         raise ImportLimitError({
             'detail': f'This import is {requested:,} KB. Your limit is {limit:,} KB per import{into}.',
             'error_code': 'imports_file_size_limit_reached', 'limit': limit, 'requested': requested,
@@ -154,11 +155,18 @@ def get_import_lines(content):
             yield line
 
 
+def is_organization_line(line):
+    return str(line.get('type')).lower() == 'organization'
+
+
 def get_import_line_org(line):
     """
     The mnemonic of the organization whose repository `line` writes to, as its importer finds that repository
-    (BaseResourceImporter.get_owner_type_filter, ReferenceImporter.get_queryset). None for a user's.
+    (BaseResourceImporter.get_owner_type_filter, ReferenceImporter.get_queryset), or that the line itself is, since
+    deleting an organization deletes its repositories. None for a user's.
     """
+    if is_organization_line(line):
+        return str(line.get('id'))
     if str(line.get('type')).lower() == 'reference' and not line.get('collection'):
         path = str(line.get('collection_url')).split('/')
         return path[2] if path[:2] == ['', 'orgs'] and len(path) > 2 else None
@@ -173,10 +181,12 @@ def get_import_owners(user, content):
     organizations = {organization.mnemonic: organization for organization in user.organizations.all()}
     if not organizations:
         return [user]
-    return list(dict.fromkeys(
-        organizations.get(get_import_line_org(line), user) for line in get_import_lines(content)
-        if str(line.get('type')).lower() != 'organization'
-    )) or [user]
+    owners = {}
+    for line in get_import_lines(content):
+        organization = organizations.get(get_import_line_org(line))
+        if organization or not is_organization_line(line):
+            owners[organization or user] = True
+    return list(owners) or [user]
 
 
 def check_import_owners(user, size_bytes, content):

@@ -492,6 +492,22 @@ class MapProjectViewTest(MapProjectAbstractViewTest):
         self.assertEqual(
             put(f'/orgs/CIEL/map-projects/{self.project.id}/', custom, UserProfileFactory()).status_code, 403)
 
+    def test_put_custom_algorithm_denied_in_every_form_saving_reads(self):
+        custom = {'type': 'custom', 'url': 'https://example.com/match'}
+        for algorithms in [
+                [custom], json.dumps([custom]), [json.dumps([custom])], [json.dumps([json.dumps([custom])])],
+                json.dumps(json.dumps([custom])), [{'type': 'ocl-semantic'}, json.dumps(custom)],
+        ]:
+            response = self.client.put(
+                f'/orgs/CIEL/map-projects/{self.project.id}/', {'algorithms': algorithms}, format='json',
+                HTTP_AUTHORIZATION='Token ' + self.user.get_token())
+            self.assertEqual(response.status_code, 403, algorithms)
+            self.assertEqual(response.data['error_code'], 'mapper_custom_algorithms_denied')
+        for algorithms in [[], None, '', 'ocl-semantic', [{'type': 'ocl-semantic', 'name': 'custom'}]]:
+            self.assertNotEqual(self.client.put(
+                f'/orgs/CIEL/map-projects/{self.project.id}/', {'algorithms': algorithms}, format='json',
+                HTTP_AUTHORIZATION='Token ' + self.user.get_token()).status_code, 403, algorithms)
+
     def test_put_custom_algorithm_denied_without_permission(self):
         response = self.client.put(
             f'/orgs/CIEL/map-projects/{self.project.id}/',

@@ -208,13 +208,21 @@ class CanUseCustomMapperAlgorithms(HasMapperCapability):
 
     @staticmethod
     def _has_custom_algorithm(algorithms):
-        if isinstance(algorithms, str):
-            import json
-            try:
-                algorithms = json.loads(algorithms)
-            except ValueError:
-                return False
-        return bool(algorithms) and any(isinstance(a, dict) and a.get('type') == 'custom' for a in algorithms)
+        """In a list, JSON text or either within the other: saving reads them all (MapProject.format_request_data)."""
+        import json
+        values = [algorithms]
+        while values:
+            value = values.pop()
+            if isinstance(value, str):
+                try:
+                    values.append(json.loads(value))
+                except (ValueError, RecursionError):
+                    continue
+            elif isinstance(value, list):
+                values.extend(value)
+            elif isinstance(value, dict) and value.get('type') == 'custom':
+                return True
+        return False
 
     def has_permission(self, request, view):
         if request.method != 'POST' or not self._has_custom_algorithm(request.data.get('algorithms')):
