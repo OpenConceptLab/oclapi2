@@ -21,7 +21,7 @@ from core.users.tests.factories import UserProfileFactory
 
 class CompletingPolicy(GroupLimitPolicy):
     def complete_refusal(self, user, capability_id, body, owner=None):
-        return {**body, 'added': [user.username, capability_id, owner.username]}
+        return {**body, 'added': [user.username, capability_id, owner.url]}
 
 
 class MapProjectModelTest(OCLTestCase):
@@ -380,8 +380,28 @@ class MapProjectListViewTest(MapProjectAbstractViewTest):
         self.assertEqual(response.json(), {
             'detail': 'Map project limit reached.', 'error_code': 'mapper_projects_limit_reached',
             'limit': 1, 'used': 1,
-            'added': [self.user.username, MAPPER_PROJECTS_CAPABILITY_ID, self.user.username],
+            'added': [self.user.username, MAPPER_PROJECTS_CAPABILITY_ID, self.user.url],
         })
+
+    @override_settings(CAPABILITY_POLICY='core.map_projects.tests.tests.CompletingPolicy')
+    def test_post_project_refused_under_the_locks_is_completed_for_its_organization(self):
+        from django.contrib.auth.models import Permission
+        self.user.user_permissions.add(Permission.objects.get(codename='mapper_org_projects'))
+
+        # another create takes the last place between the two checks
+        with patch.object(CompletingPolicy, 'get_usage', side_effect=[{'used': 0}, {'used': 1}]) as get_usage:
+            response = self.client.post(
+                '/orgs/CIEL/map-projects/',
+                data={'name': 'One Too Many', 'file': self.file, 'columns': json.dumps([{'label': 'name'}])},
+                HTTP_AUTHORIZATION='Token ' + self.user.get_token(),
+            )
+
+        self.assertEqual(get_usage.call_count, 2)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data['error_code'], 'mapper_projects_limit_reached')
+        self.assertEqual(
+            response.data['added'], [self.user.username, MAPPER_PROJECTS_CAPABILITY_ID, '/orgs/CIEL/'])
+        self.assertEqual(self.org.map_projects.count(), 0)
 
     def test_get(self):
         response = self.client.get(
