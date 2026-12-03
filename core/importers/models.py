@@ -165,7 +165,7 @@ class BaseResourceImporter:
         key = (self.get_owner_type_filter(), self.get('owner'), self.get('source'))
         if key not in cache:
             cache[key] = Source.objects.filter(
-                **{self.get_owner_type_filter(): self.get('owner')}, mnemonic=self.get('source'), version=HEAD
+                **self.get_owner_filter(), mnemonic=self.get('source'), version=HEAD
             ).first()
         return cache[key]
 
@@ -193,6 +193,10 @@ class BaseResourceImporter:
             return 'user__username'
 
         return 'organization__mnemonic'
+
+    def get_owner_filter(self):
+        """A line without an owner finds no repository: None would find one whose owner is of the other type."""
+        return {self.get_owner_type_filter(): self.get('owner') or ''}
 
     def get_owner(self):
         owner = self.get('owner')
@@ -311,7 +315,7 @@ class SourceImporter(BaseResourceImporter):
 
     def get_queryset(self):
         return Source.objects.filter(
-            **{self.get_owner_type_filter(): self.get('owner'), 'mnemonic': self.get('id')}
+            **self.get_owner_filter(), mnemonic=self.get('id')
         )
 
     def parse(self):
@@ -371,8 +375,7 @@ class SourceVersionImporter(BaseResourceImporter):
 
     def exists(self):
         return Source.objects.filter(
-            **{self.get_owner_type_filter(): self.get('owner'),
-               'mnemonic': self.get('source'), 'version': self.get('id')}
+            **self.get_owner_filter(), mnemonic=self.get('source'), version=self.get('id')
         ).exists()
 
     def parse(self):
@@ -737,7 +740,7 @@ class CollectionImporter(BaseResourceImporter):
 
     def get_queryset(self):
         return Collection.objects.filter(
-            **{self.get_owner_type_filter(): self.get('owner'), 'mnemonic': self.get('id')}
+            **self.get_owner_filter(), mnemonic=self.get('id')
         )
 
     def parse(self):
@@ -794,8 +797,7 @@ class CollectionVersionImporter(BaseResourceImporter):
 
     def exists(self):
         return Collection.objects.filter(
-            **{self.get_owner_type_filter(): self.get('owner'),
-               'mnemonic': self.get('collection'), 'version': self.get('id')}
+            **self.get_owner_filter(), mnemonic=self.get('collection'), version=self.get('id')
         ).exists()
 
     def parse(self):
@@ -1162,7 +1164,7 @@ class ReferenceImporter(BaseResourceImporter):
 
         if self.get('collection', None):
             self.queryset = Collection.objects.filter(
-                **{self.get_owner_type_filter(): self.get('owner')}, mnemonic=self.get('collection'), version=HEAD
+                **self.get_owner_filter(), mnemonic=self.get('collection'), version=HEAD
             )
         elif self.get('collection_url', None):
             self.queryset = Collection.objects.filter(uri=self.get('collection_url'))

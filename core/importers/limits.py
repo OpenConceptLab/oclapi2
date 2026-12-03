@@ -19,6 +19,7 @@ from rest_framework import status
 from rest_framework.exceptions import APIException
 
 from core.capabilities.constants import IMPORTS_FILE_SIZE_CAPABILITY_ID
+from core.common.exceptions import Http400
 from core.common.utils import is_zip_file
 from core.users.constants import BULK_IMPORT_ADVANCED_PERMISSION, BULK_IMPORT_PRIORITY_PERMISSION
 
@@ -142,15 +143,20 @@ def enforce_import_request_limits(request, owner=None):
 
 
 def get_import_lines(content):
-    """The lines an importer reads `content` as. One it can't read is left out: it fails the import."""
+    """
+    The lines an importer reads `content` as. One that isn't JSON is left out: it fails the import. One nested too deeply
+    to read here is refused: the import might still read it, and nothing would have said whose content it writes.
+    """
     if isinstance(content, str):
         content = content.splitlines()
     for line in content if isinstance(content, list) else []:
         if isinstance(line, str):
             try:
                 line = json.loads(line)
-            except (ValueError, RecursionError):
+            except ValueError:
                 continue
+            except RecursionError as ex:
+                raise Http400('A line is nested too deeply.') from ex
         if isinstance(line, dict):
             yield line
 

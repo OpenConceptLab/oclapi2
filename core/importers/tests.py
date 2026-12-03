@@ -58,7 +58,7 @@ from core.sources.constants import AUTO_ID_SEQUENTIAL, AUTO_ID_UUID, ISOLATED_VE
     ISOLATED_VERSION_LARGE_DROP, ISOLATED_VERSION_TARGET_MISMATCH, ISOLATED_VERSION_DELETE_LINE, \
     ISOLATED_VERSION_META_INVALID, SEED_FROM_IMPORT_NEEDS_UPDATE
 from core.sources.models import Source
-from core.sources.tests.factories import OrganizationSourceFactory
+from core.sources.tests.factories import OrganizationSourceFactory, UserSourceFactory
 from core.toggles.models import Toggle
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
 from core.url_registry.factories import GlobalURLRegistryFactory
@@ -6977,9 +6977,36 @@ class BulkImportOwnerLimitsTest(OCLAPITestCase):
         self.assert_refused(self.upload(csv('Small'), name='import.csv'), 100, '/orgs/Small/')
 
     def test_content_the_importer_cannot_read_is_the_users_own(self):
-        for content in ['not json\n', '[' * 100000 + '\n', '"Large"\n', '5\n', '{"type": null, "owner": ["Large"]}\n']:
+        for content in ['not json\n', '"Large"\n', '5\n', '{"type": null, "owner": ["Large"]}\n']:
             self.assert_refused(
                 self.upload(content * (600 * 1024 // len(content) + 1)), 500)
+
+    def test_a_line_nested_too_deeply_to_read_is_refused(self):
+        deep = json.dumps(self.line('Small'))[:-1] + ', "extras": ' + '[' * 100000 + ']' * 100000 + '}\n'
+        response = self.upload(self.content(600, self.line('Large')) + deep)
+        self.assertEqual((response.status_code, str(response.data['detail'])), (400, 'A line is nested too deeply.'))
+
+    def test_a_line_without_an_owner_writes_to_no_repository(self):
+        source = OrganizationSourceFactory(organization=self.large, mnemonic='S', version='HEAD')
+        own_source = UserSourceFactory(user=self.user, mnemonic='S2', version='HEAD')
+        collection = OrganizationCollectionFactory(organization=self.large, mnemonic='C', version='HEAD')
+        concept = {
+            'type': 'Concept', 'id': 'c', 'concept_class': 'Misc', 'datatype': 'N/A',
+            'names': [{'name': 'c', 'locale': 'en', 'locale_preferred': True, 'name_type': 'Fully Specified'}]}
+        lines = [
+            {**concept, 'source': 'S', 'owner_type': 'User'},
+            {**concept, 'source': 'S2', 'owner_type': 'Organization'},
+            {'type': 'Reference', 'collection': 'C', 'owner_type': 'User', 'data': {'expressions': [source.uri]}},
+        ]
+        for line in lines:
+            for owner in ({}, {'owner': None}):
+                with self.subTest(line=line['type'], owner=owner):
+                    importer = BulkImportInline(json.dumps({**line, **owner}), self.user.username, True)
+                    importer.run()
+                    self.assertEqual((importer.created, importer.updated), ([], []))
+        self.assertFalse(source.concepts_set.exists())
+        self.assertFalse(own_source.concepts_set.exists())
+        self.assertFalse(collection.references.exists())
 
     @patch('core.importers.limits.requests.get')
     def test_a_downloaded_file_is_held_to_its_owners_limit_too(self, get_mock):
