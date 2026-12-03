@@ -114,15 +114,15 @@ class VersionListTest(ViewableVersionsMixin, OCLAPITestCase):
                         repo.uri + ('2/' if is_insider else '1/'))
 
     def test_the_previous_versions_of_a_page_are_read_in_one_query(self):
-        for repo in self.repos:
+        for repo, table in [(self.source, 'sources'), (self.collection, 'collections')]:
             for user in (None, self.member):
                 with self.subTest(repo=repo, user=user):
                     self.get(repo.uri + 'versions/', user)  # saves checksums
                     with CaptureQueriesContext(connection) as queries:
-                        self.get(repo.uri + 'versions/', user)
-                    self.assertEqual([
-                        query['sql'] for query in queries.captured_queries
-                        if '"created_at" <=' in query['sql'] and f'"{repo.mnemonic}"' not in query['sql']], [])
+                        self.assertEqual(len(self.get(repo.uri + 'versions/', user).data), 4 if user else 3)
+                    self.assertEqual(len([
+                        query for query in queries.captured_queries
+                        if query['sql'].startswith(f'SELECT "{table}"."organization_id" AS')]), 1)
 
 
 class VersionCountTest(ViewableVersionsMixin, OCLAPITestCase):
@@ -303,6 +303,15 @@ class LatestReleaseTest(LatestReleaseMixin, OCLAPITestCase):
                     response = self.request('delete', f'{repo.uri}latest/export/{params}', self.admin)
                     self.assertEqual(response.status_code, status_code)
                     self.assertEqual([call.args[0].version for call in delete_export_keys.call_args_list], deleted)
+
+    @patch('core.sources.views.export_source.apply_async')
+    @patch('core.collections.views.export_collection.apply_async')
+    def test_an_export_of_the_latest_version_is_made_only_by_those_who_can_view_it(self, *_):
+        for repo in self.repos:
+            repo.versions.filter(version='3').delete()
+            repo.versions.filter(version='2').update(is_latest_version=True)
+            for method in ('post', 'delete'):
+                self.assertEqual(self.request(method, repo.uri + 'latest/export/', self.outsider).status_code, 403)
 
     def test_a_private_repository_s_latest_release_is_refused(self):
         all_private = [('1', ACCESS_TYPE_NONE, True)]

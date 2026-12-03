@@ -1291,8 +1291,8 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             # That keeps the check outside the OR, where the database can run it once for all versions.
             private_heads = private_heads.exclude(own)
         criteria &= Q(is_active=True)
-        # A version shares its mnemonic and owner with its HEAD (its active one, as `head` reads it). Its owner is an org
-        # or a user: one check each, as the database can join on either and not on one or the other.
+        # A version shares its mnemonic and owner with its HEAD (its active one, as `head` reads it). The owner is an
+        # org or a user: one check each, as the database can join on either and not on one or the other.
         for owner in ('organization_id', 'user_id'):
             criteria &= ~Exists(private_heads.filter(mnemonic=OuterRef('mnemonic'), **{owner: OuterRef(owner)}))
         return criteria
@@ -1308,8 +1308,8 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         return self.get_viewable(self.versions, user)
 
     def get_viewable_version_counts(self, user):
-        versions = self.get_viewable_versions(user)
-        return {'total': versions.count(), 'released': versions.filter(released=True).count()}
+        return self.get_viewable_versions(user).aggregate(
+            total=Count('id'), released=Count('id', filter=Q(released=True)))
 
     def get_latest_viewable_release(self, user):
         """get_latest_released_version, of the versions `user` can view."""
@@ -1319,14 +1319,6 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
     def find_latest_release_for(cls, filters, user):
         """find_latest_released_version_by, of the versions `user` can view: what `latest` in a URL names to them."""
         return cls.get_viewable(cls.objects.filter(**filters, released=True), user).order_by('-created_at').first()
-
-    @classmethod
-    def get_latest_version_of(cls, versions, user):
-        """The latest of a repository's `versions`, or the newest `user` can view when they can't view that one."""
-        latest = versions.filter(is_latest_version=True).first()
-        if not latest or latest.has_view_access(user):
-            return latest
-        return cls.get_viewable(versions, user).order_by('-created_at').first() or latest
 
     @classmethod
     def load_previous_version_uris(cls, versions, user):

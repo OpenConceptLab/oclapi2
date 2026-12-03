@@ -1592,18 +1592,20 @@ class SourceChildMixin(ChecksumModel):
         return errors
 
 
-class ConceptContainerExportMixin:
-    permission_classes = (CanViewConceptDictionaryVersion, IsAuthenticated)
-
-    @staticmethod
-    def is_head_export_permitted(user, version):
-        """Allow HEAD exports for repo admins, not just staff users."""
-        return user.is_staff or user.is_superuser or user.is_admin_for(version)
-
+class RepoExportVersionMixin:
+    """
+    The version a URL under its export/ is of: the one it names, else the latest, or for a read by someone who can't
+    view that one, the newest they can.
+    """
     def get_object(self):
-        queryset = self.get_queryset()
-        instance = queryset.first() if 'version' in self.kwargs else (
-            queryset.model.get_latest_version_of(queryset, self.request.user))
+        versions = self.get_queryset()
+        if 'version' in self.kwargs:
+            instance = versions.first()
+        else:
+            instance = versions.filter(is_latest_version=True).first()
+            if instance and self.request.method in SAFE_METHODS and not instance.has_view_access(self.request.user):
+                instance = self.model.get_viewable(versions, self.request.user).order_by(
+                    '-created_at').first() or instance
 
         if not instance:
             raise Http404()
@@ -1611,6 +1613,15 @@ class ConceptContainerExportMixin:
         self.check_object_permissions(self.request, instance)
 
         return instance
+
+
+class ConceptContainerExportMixin(RepoExportVersionMixin):
+    permission_classes = (CanViewConceptDictionaryVersion, IsAuthenticated)
+
+    @staticmethod
+    def is_head_export_permitted(user, version):
+        """Allow HEAD exports for repo admins, not just staff users."""
+        return user.is_staff or user.is_superuser or user.is_admin_for(version)
 
     def get(self, request, *args, **kwargs):  # pylint: disable=unused-argument
         version = self.get_object()

@@ -6,6 +6,7 @@ from rest_framework.response import Response
 
 from core.capabilities.constants import WRITE_ACTION_EDIT
 from core.capabilities.writes import check_write, get_write_target
+from core.common.mixins import RepoExportVersionMixin
 from core.common.permissions import CanViewConceptDictionaryVersion
 from core.common.utils import get_export_service
 from core.repos.serializers import RepoExternalExportSerializer
@@ -38,20 +39,8 @@ class RepoListCSVMixin:
         ]
 
 
-class RepoExternalExportMixin:
+class RepoExternalExportMixin(RepoExportVersionMixin):
     permission_classes = (CanViewConceptDictionaryVersion, IsAuthenticated)
-
-    def get_object(self):
-        queryset = self.get_queryset()
-        instance = queryset.first() if 'version' in self.kwargs else (
-            queryset.model.get_latest_version_of(queryset, self.request.user))
-
-        if not instance:
-            raise Http404()
-
-        self.check_object_permissions(self.request, instance)
-
-        return instance
 
     def get_external_export(self, version, required=True):
         instance = version.external_exports.filter(key=self.kwargs.get('external_export_key')).first()
