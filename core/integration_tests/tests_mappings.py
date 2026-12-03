@@ -880,6 +880,70 @@ class MappingRetrieveUpdateDestroyViewTest(OCLAPITestCase):
         self.assertFalse(Mapping.objects.filter(id=self.mapping.id).exists())
 
 
+class MappingSavedNameTest(OCLAPITestCase):
+    """The name saved on a mapping for a concept is that concept's: it goes when that end becomes another one's."""
+    def setUp(self):
+        super().setUp()
+        self.user = UserProfileFactory()
+        self.source, self.other_source = [UserSourceFactory(user=self.user) for _ in range(2)]
+        self.from_concept, self.concept, self.other_concept = [
+            ConceptFactory(parent=source) for source in (self.source, self.other_source, self.source)]
+        response = self.send('post', self.source.mappings_url, {
+            'map_type': 'SAME-AS', 'from_concept_url': self.from_concept.uri, 'to_concept_url': self.concept.uri,
+            'from_concept_name': 'From label', 'to_concept_name': 'Label'})
+        self.assertEqual(response.status_code, 201, response.data)
+        self.mapping = Mapping.objects.get(uri=response.data['url'])
+
+    def send(self, method, url, data):
+        return getattr(self.client, method)(url, data, HTTP_AUTHORIZATION=f'Token {self.user.get_token()}')
+
+    def update(self, **data):
+        response = self.send('put', self.mapping.uri, {'update_comment': 'Changed', **data})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['from_concept_name'], 'From label')
+        return response.data['to_concept_name']
+
+    def test_an_update_that_moves_the_mapping_drops_it(self):
+        for data, name in [
+                ({'map_type': 'BROADER-THAN'}, 'Label'),
+                ({'map_type': 'SAME-AS', 'to_concept_url': self.concept.uri}, 'Label'),
+                ({'map_type': 'NARROWER-THAN', 'to_source_url': self.other_source.uri,
+                  'to_concept_code': self.concept.mnemonic}, 'Label'),
+                ({'to_concept_url': self.other_concept.uri}, None),
+                ({'to_concept_url': self.concept.uri, 'to_concept_name': 'New label'}, 'New label'),
+                ({'to_concept_code': 'X'}, None),
+                ({'to_concept_url': f'{self.other_source.uri}concepts/Y/', 'to_concept_name': 'Of Y'}, 'Of Y'),
+                ({'to_concept_url': f'{self.source.uri}concepts/Y/'}, None)]:
+            with self.subTest(data=data):
+                self.assertEqual(self.update(**data), name)
+        self.assertEqual(
+            list(self.mapping.versions.order_by('id').values_list('to_concept_name', flat=True))[:4], ['Label'] * 4)
+
+    def test_a_mapping_whose_saved_source_url_is_another_or_missing(self):
+        """As a clone's was, and some old mappings' are: the linked concepts decide."""
+        same_code = ConceptFactory(parent=self.source, mnemonic=self.concept.mnemonic)
+        for url, concept, name in [
+                ('/orgs/origin/sources/S/', self.concept, 'Label'), (None, self.concept, 'Label'),
+                (None, same_code, None)]:
+            with self.subTest(url=url, concept=concept.uri):
+                Mapping.objects.filter(id=self.mapping.id).update(
+                    to_source_url=url, to_concept=self.concept, to_concept_name='Label')
+                self.assertEqual(self.update(to_concept_url=concept.uri, external_id=f'{url} {concept.id}'), name)
+
+    def test_the_other_end(self):
+        response = self.send('put', self.mapping.uri, {
+            'from_concept_url': self.other_concept.uri, 'update_comment': 'Changed'})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual((response.data['from_concept_name'], response.data['to_concept_name']), (None, 'Label'))
+
+    def test_a_new_mapping_has_the_name_it_was_sent(self):
+        response = self.send('post', self.source.mappings_url, {
+            'map_type': 'NARROWER-THAN', 'from_concept_url': self.from_concept.uri,
+            'to_concept_url': self.concept.uri, 'to_concept_code': 'X', 'to_concept_name': 'As sent'})
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['to_concept_name'], 'As sent')
+
+
 class MappingVersionsViewTest(OCLAPITestCase):
     def setUp(self):
         super().setUp()

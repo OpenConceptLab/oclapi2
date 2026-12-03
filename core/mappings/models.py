@@ -12,7 +12,7 @@ from core.common.mixins import SourceChildMixin
 from core.common.models import VersionedModel
 from core.common.tasks import batch_index_resources
 from core.common.utils import separate_version, to_parent_uri, generate_temp_version, \
-    encode_string, is_url_encoded_string
+    encode_string, is_url_encoded_string, decode_string
 from core.mappings.constants import MAPPING_TYPE, MAPPING_IS_ALREADY_RETIRED, MAPPING_WAS_RETIRED, \
     MAPPING_IS_ALREADY_NOT_RETIRED, MAPPING_WAS_UNRETIRED, ALREADY_EXISTS
 from core.mappings.mixins import MappingValidationMixin
@@ -446,6 +446,17 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
         from_concept = get_concept(from_concept_url) if from_concept_url else linked_from_concept
         to_concept = get_concept(to_concept_url) if to_concept_url else linked_to_concept
 
+        def keep_name(name, concepts, codes, moved):
+            """The name stored for a concept stays, unless the update makes that end of the mapping another's."""
+            previous_id, concept_id = (get(concept, 'versioned_object_id') for concept in concepts)
+            if previous_id and concept_id:
+                is_another = previous_id != concept_id
+            else:
+                is_another = moved or (all(codes) and len({decode_string(code) for code in codes}) > 1)
+            return None if self.versioned_object_id and is_another else name  # a new mapping has none yet
+
+        previous_from_concept, previous_to_concept = self.from_concept, self.to_concept
+
         self.from_concept_id = get(from_concept, 'id')
         self.to_concept_id = get(to_concept, 'id')
         self.from_source = self.from_source or get(from_concept, 'parent')
@@ -454,10 +465,14 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
         self.from_source_url = self.from_source_url or get(from_concept, 'parent.uri')
         self.from_concept_code = data.get(
             'from_concept_code', None) or get(from_concept, 'mnemonic') or self.from_concept_code
-        self.from_concept_name = data.get('from_concept_name', None) or self.from_concept_name
+        self.from_concept_name = data.get('from_concept_name', None) or keep_name(
+            self.from_concept_name, (previous_from_concept, from_concept),
+            (previous_from_concept_code, self.from_concept_code), from_moved)
         self.to_concept_code = data.get(
             'to_concept_code', None) or get(to_concept, 'mnemonic') or self.to_concept_code
-        self.to_concept_name = data.get('to_concept_name', None) or self.to_concept_name
+        self.to_concept_name = data.get('to_concept_name', None) or keep_name(
+            self.to_concept_name, (previous_to_concept, to_concept),
+            (previous_to_concept_code, self.to_concept_code), to_moved)
         if self.to_source_url:
             to_source_version, to_source_url = separate_version(self.to_source_url)
             if to_moved:
