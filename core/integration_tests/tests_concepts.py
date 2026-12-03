@@ -4170,6 +4170,31 @@ class ConceptNameRetrieveUpdateDestroyViewTest(OCLAPITestCase):
         self.assertEqual(self.concept.names.first().name, 'brar')
         self.assertEqual(self.concept.names.first().retired, False)
 
+    def test_a_label_stays_on_its_concept(self):
+        ConceptDescriptionFactory(concept=self.concept, name='desc', locale='en')
+        other = ConceptFactory(
+            public_access=ACCESS_TYPE_NONE, names=[ConceptNameFactory.build()],
+            descriptions=[ConceptDescriptionFactory.build()])
+        others = [other, other.get_latest_version()]
+
+        def get_labels():
+            return [list(labels.values()) for concept in others for labels in (concept.names, concept.descriptions)]
+
+        labels = get_labels()
+        for kind, field in (('names', 'name'), ('descriptions', 'description')):
+            for method in ('put', 'patch'):
+                for concept in others:
+                    text = f'{method} {concept.id}'
+                    with self.subTest(kind=kind, method=method, concept=concept.version):
+                        response = getattr(self.client, method)(
+                            f'{self.concept.url}{kind}/{getattr(self.concept, kind).first().id}/',
+                            {field: text, 'concept_id': concept.id, 'concept': concept.id},
+                            HTTP_AUTHORIZATION='Token ' + self.token)
+
+                        self.assertEqual(response.status_code, 200, response.data)
+                        self.assertEqual(get_labels(), labels)
+                        self.assertEqual([row.name for row in getattr(self.concept, kind).all()], [text])
+
     def test_put_200_name_type(self):
         self.assertEqual(self.concept.versions.count(), 1)
 
