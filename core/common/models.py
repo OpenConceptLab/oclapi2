@@ -1506,6 +1506,8 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                     obj.public_access = original_repo.public_access
                 obj.store_blank_access_as_none()
 
+                # a collection's counts are of its default expansion's members
+                should_recount = not is_source and obj.expansion_uri != original_repo.expansion_uri
                 should_reindex_resources = is_source and obj.released != original_repo.released
                 concepts_reindex_filters = obj.get_concepts_reindex_filters(original_repo) if is_source else None
                 should_sync_vectors = is_source and (
@@ -1559,6 +1561,8 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 obj.index_concepts_async(obj.updated_by, **concepts_reindex_filters)
             if should_sync_vectors:
                 obj.sync_concept_vectors_async(obj.updated_by)
+            if should_recount:
+                obj.update_children_counts()
 
         except IntegrityError as ex:
             errors.update({'__all__': ex.args})

@@ -3255,6 +3255,35 @@ class CollectionVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
         self.collection_v1.refresh_from_db()
         self.assertEqual(self.collection_v1.expansion_uri, own_expansion.uri)
 
+    def put_expansion_url(self, version, expansion):
+        response = self.client.put(
+            version.uri, {'expansion_url': expansion.uri}, HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+        self.assertEqual(response.status_code, 200)
+
+    def test_put_expansion_url_recounts(self):
+        first = ExpansionFactory(collection_version=self.collection_v1, mnemonic='first')
+        first.concepts.set([ConceptFactory(), ConceptFactory()])
+        first.mappings.set([MappingFactory()])
+        second = ExpansionFactory(collection_version=self.collection_v1, mnemonic='second')
+        second.concepts.set([ConceptFactory()])
+
+        for expansion, counts in [(first, (2, 1)), (second, (1, 0))]:  # first one set, then another one
+            with self.subTest(expansion=expansion.mnemonic):
+                self.put_expansion_url(self.collection_v1, expansion)
+
+                self.collection_v1.refresh_from_db()
+                self.assertEqual((self.collection_v1.active_concepts, self.collection_v1.active_mappings), counts)
+
+    def test_put_same_expansion_url_does_not_recount(self):
+        expansion = ExpansionFactory(collection_version=self.collection_v1)
+        self.collection_v1.expansion_uri = expansion.uri
+        self.collection_v1.save()
+
+        with patch('core.collections.models.Collection.update_children_counts') as recount_mock:
+            self.put_expansion_url(self.collection_v1, expansion)
+
+        recount_mock.assert_not_called()
+
     @patch('core.common.models.delete_s3_objects')
     def test_delete(self, delete_s3_objects_mock):
         response = self.client.delete(
