@@ -49,6 +49,7 @@ from core.common.mixins import SourceContainerMixin
 from core.common.models import BaseModel, ReferenceResolution
 from core.common.utils import canonical_url_to_url_and_version, decode_string, is_canonical_uri, to_parent_uri
 from core.common.versions import is_wildcard, matches, newest, order_key
+from core.concepts.models import Concept
 from core.fhir.outcomes import NotFoundError
 from core.fhir.utils import namespace_of
 from core.sources.models import Source
@@ -409,6 +410,19 @@ class FhirResolver:
             Exists(held.filter(source_id=OuterRef('parent_id'))) |
             Exists(held.filter(Exists(shown.filter(id=OuterRef('source_id'))))) |
             ~Exists(held.filter(source__is_active=True)))
+
+    def shown_members(self, expansion_id):
+        """
+        shown_concepts, for a statement over a whole expansion's concepts: their code system is shown, and they aren't
+        among the expansion's rows that active versions hold and none of them is shown. The same rows, as joins: the
+        planner checks an OR of correlated subqueries row by row in one process, and runs these in parallel.
+        """
+        shown = self.viewable_rows(Source).filter(is_active=True)
+        held = Source.concepts.through.objects.filter(concept_id=OuterRef('id'))
+        hidden = Concept.objects.filter(
+            Exists(held.filter(source__is_active=True)),
+            ~Exists(held.filter(Exists(shown.filter(id=OuterRef('source_id'))))), expansion_set=expansion_id)
+        return Exists(shown.filter(id=OuterRef('parent_id'))) & ~Exists(hidden.filter(id=OuterRef('id')))
 
     def selected_shown(self, concept, expansion):
         """
