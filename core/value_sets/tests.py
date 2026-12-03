@@ -1016,6 +1016,17 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
         # its export, which lists R, is no longer current
         self.assertNotEqual(self.head().last_child_removal_at, removal_before)
 
+    def test_an_update_that_rebuilds_head_s_expansion_recounts_head(self):
+        """Dropping an exclude brings back the member it left out, which only the rebuild does"""
+        whole = {'include': [{'system': self.source.canonical_url}]}
+        self.assertEqual(self.write({
+            **whole, 'exclude': [{'system': self.source.canonical_url, 'concept': [{'code': 'A'}]}]}).status_code, 201)
+        self.assertEqual([self.members(self.head()), self.head().active_concepts], [{'R'}, 0])  # R is retired
+
+        self.assertEqual(self.update(whole).status_code, 200)
+
+        self.assertEqual([self.members(self.head()), self.head().active_concepts], [{'A', 'R'}, 1])
+
     def test_an_update_s_filters_are_checked_in_its_head_s_namespace(self):
         """As adding a reference through the API checks them in the collection's: the code system its owner's URL
         registry names declares the property"""

@@ -347,6 +347,7 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         if expansion is not None:
             expansion.seed_children(index=True, force_reevaluate=True, keep_locks=True)
             expansion.update_health()
+            expansion.update_collection_counts()
 
     def to_representation(self, instance):
         try:
