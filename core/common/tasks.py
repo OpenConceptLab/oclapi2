@@ -32,7 +32,6 @@ from core.common.utils import write_export_file, web_url, get_resource_class_fro
     get_date_range_label
 from core.concepts.embeddings import sync_concept_vectors
 from core.reports.models import ResourceUsageReport
-from core.sources import summary_cache
 from core.sources.constants import SEED_MEMBERS_WRITTEN
 from core.side_effects import refuse
 from core.tasks.models import QueueOnceCustomTask, Task
@@ -285,7 +284,6 @@ def __run_search_index_command(command, app_names=None):
     # --use-alias renames the shared registry Index objects and never renames them back; this process outlives the task.
     names = {index: index._name for index in registry.get_indices()}  # pylint: disable=protected-access
     try:
-        summary_cache.start_index_refill()
         # refresh=False: no refresh per bulk chunk; the 1s refresh interval makes the docs searchable.
         if app_names:
             call_command(
@@ -295,7 +293,6 @@ def __run_search_index_command(command, app_names=None):
     finally:
         for index, name in names.items():
             index._name = name  # pylint: disable=protected-access
-        summary_cache.end_index_refill()
 
 
 @app.task(base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0})

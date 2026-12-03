@@ -11,6 +11,7 @@ from django.core.cache import cache
 logger = logging.getLogger('oclapi')
 
 INDEX_GENERATION_KEY = 'repo_cache:index_generation'
+RUNNING_REFILLS_KEY = 'repo_cache:index_refills'
 SUMMARY_TIMEOUT = 60 * 60 * 24  # 1 day, as the lists'
 GENERATION_TIMEOUT = SUMMARY_TIMEOUT * 7
 REFILL_TIMEOUT = 60 * 60 * 24  # a refill that died is given up on after this
@@ -47,12 +48,24 @@ def forget(prefix):
 
 
 def start_index_refill():
-    """Drops every summary, and saves none until end_index_refill"""
+    """Drops every summary, and saves none until the last running refill has ended"""
+    try:
+        cache.add(RUNNING_REFILLS_KEY, 0, timeout=REFILL_TIMEOUT)
+        cache.incr(RUNNING_REFILLS_KEY)
+    except Exception:  # pylint: disable=broad-except
+        logger.warning('Could not write to the summary cache', exc_info=True)
     _write(INDEX_GENERATION_KEY, UNSETTLED, REFILL_TIMEOUT)
 
 
 def end_index_refill():
-    _write(INDEX_GENERATION_KEY, UNSETTLED, SETTLE_TIMEOUT)
+    running = 0
+    try:
+        running = cache.decr(RUNNING_REFILLS_KEY)
+        if running <= 0:
+            cache.delete(RUNNING_REFILLS_KEY)
+    except Exception:  # pylint: disable=broad-except
+        logger.warning('Could not write to the summary cache', exc_info=True)
+    _write(INDEX_GENERATION_KEY, UNSETTLED, REFILL_TIMEOUT if running > 0 else SETTLE_TIMEOUT)
 
 
 def _generation_key(prefix):

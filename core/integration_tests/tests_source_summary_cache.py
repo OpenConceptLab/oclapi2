@@ -1,5 +1,7 @@
 from unittest.mock import Mock, patch, PropertyMock
 
+from django.core.management import call_command
+from django.db import transaction
 from django.utils import timezone
 from elasticsearch_dsl.response import Response
 
@@ -28,10 +30,18 @@ MAPPINGS = {
 }
 
 
+SEARCH_INDEX_COMMAND = 'django_elasticsearch_dsl.management.commands.search_index.Command.handle'
+REFILLS = (  # the tasks, and the commands the README lists
+    populate_indexes, rebuild_indexes,
+    lambda: call_command('search_index', '--populate', '-f', '--parallel'),
+    lambda: call_command('search_index', '--rebuild', '-f', '--parallel', '--use-alias'))
+
+
 class FakeCache:
     """The cache calls repositories make, as Redis answers them"""
     def __init__(self):
         self.data = {}
+        self.timeouts = {}
 
     def get(self, key, default=None):
         return self.data.get(key, default)
@@ -39,12 +49,22 @@ class FakeCache:
     def set(self, key, value, timeout=None):
         assert timeout
         self.data[key] = value
+        self.timeouts[key] = timeout
 
     def add(self, key, value, timeout=None):
         if key in self.data:
             return False
         self.set(key, value, timeout=timeout)
         return True
+
+    def incr(self, key, delta=1):
+        if key not in self.data:
+            raise ValueError(key)
+        self.data[key] += delta
+        return self.data[key]
+
+    def decr(self, key, delta=1):
+        return self.incr(key, -delta)
 
     def delete(self, key):
         return self.data.pop(key, None) is not None
@@ -97,7 +117,9 @@ class SummaryCacheMixin:
 
     def settle(self):
         """As if the short wait after a hard delete or a refill had passed"""
-        self.cache.data = {key: value for key, value in self.cache.data.items() if value}
+        self.cache.data = {
+            key: value for key, value in self.cache.data.items()
+            if self.cache.timeouts[key] > summary_cache.SETTLE_TIMEOUT}
 
     def assert_computed(self, times):
         self.assertEqual((self.concepts.call_count, self.mappings.call_count), (times, times))
@@ -192,12 +214,12 @@ class SourceSummaryCacheViewTest(SummaryCacheMixin, OCLAPITestCase):
         self.assert_computed(1)
 
     def test_not_saved_while_the_search_index_is_refilled(self):
-        for task in (populate_indexes, rebuild_indexes):
+        for task in REFILLS:
             def refill(*_, **__):
                 self.get_summary()
                 with patch('core.common.tasks.index_concepts'):
                     index_source_concepts(self.version.id)  # warms its summary when it can be saved
-            with patch('core.common.tasks.call_command', side_effect=refill):
+            with patch(SEARCH_INDEX_COMMAND, side_effect=refill):
                 task()
             self.get_summary()  # what the refill wrote last may not be searchable yet
             self.assertEqual(self.saved, [])
@@ -211,7 +233,7 @@ class SourceSummaryCacheViewTest(SummaryCacheMixin, OCLAPITestCase):
 
     def test_not_saved_while_a_second_refill_still_runs(self):
         task = Task.objects.create(id='refill', name=populate_indexes.name, state='STARTED')
-        with patch('core.common.tasks.call_command'):
+        with patch(SEARCH_INDEX_COMMAND, return_value=None):
             rebuild_indexes()
         self.settle()
         self.get_summary()
@@ -223,10 +245,10 @@ class SourceSummaryCacheViewTest(SummaryCacheMixin, OCLAPITestCase):
         self.assertEqual(len(self.saved), 2)
 
     def test_a_refill_drops_what_was_saved_before_it(self):
-        for task in (populate_indexes, rebuild_indexes):
+        for task in REFILLS:
             self.get_summary()
             self.assert_computed(1)
-            with patch('core.common.tasks.call_command'):
+            with patch(SEARCH_INDEX_COMMAND, return_value=None):
                 task()
             self.get_summary()
             self.assert_computed(2)
@@ -241,9 +263,39 @@ class SourceSummaryCacheViewTest(SummaryCacheMixin, OCLAPITestCase):
             self.mappings.reset_mock()
             self.cache.data.clear()
 
+    def test_not_saved_while_a_second_command_still_runs(self):
+        def finish_another(*_, **__):
+            with patch(SEARCH_INDEX_COMMAND, return_value=None):
+                call_command('search_index', '--rebuild', '-f', '--use-alias')
+            self.settle()
+            self.get_summary()
+        with patch(SEARCH_INDEX_COMMAND, side_effect=finish_another):
+            call_command('search_index', '--populate', '-f')
+        self.assertEqual(self.saved, [])
+
+        self.settle()
+        self.get_summary()
+        self.assertEqual(len(self.saved), 2)
+
+    def test_creating_an_index_keeps_what_is_saved(self):
+        self.get_summary()
+        with patch(SEARCH_INDEX_COMMAND, return_value=None) as handle:
+            call_command('search_index', '--create')
+        self.get_summary()
+
+        handle.assert_called_once()
+        self.assert_computed(1)
+
+    def test_a_command_runs_without_the_cache(self):
+        with patch('core.sources.summary_cache.cache', DownCache()), \
+                patch(SEARCH_INDEX_COMMAND, return_value=None) as handle:
+            call_command('search_index', '--populate', '-f')
+
+        handle.assert_called_once()
+
     def test_a_failed_refill_drops_what_was_saved_too(self):
         self.get_summary()
-        with patch('core.common.tasks.call_command', side_effect=ValueError), self.assertRaises(ValueError):
+        with patch(SEARCH_INDEX_COMMAND, side_effect=ValueError), self.assertRaises(ValueError):
             populate_indexes()
         self.get_summary()
         self.settle()
@@ -254,7 +306,7 @@ class SourceSummaryCacheViewTest(SummaryCacheMixin, OCLAPITestCase):
 
     def test_a_refill_started_while_it_is_computed(self):
         def computed_during_a_refill():
-            with patch('core.common.tasks.call_command'):
+            with patch(SEARCH_INDEX_COMMAND, return_value=None):
                 populate_indexes()
             return {**CONCEPTS, 'retired': 99}
         self.concepts.side_effect = computed_during_a_refill
@@ -266,7 +318,7 @@ class SourceSummaryCacheViewTest(SummaryCacheMixin, OCLAPITestCase):
 
     def test_a_refill_started_while_a_warm_summary_is_computed(self):
         def computed_during_a_refill():
-            with patch('core.common.tasks.call_command'):
+            with patch(SEARCH_INDEX_COMMAND, return_value=None):
                 populate_indexes()
             return {**CONCEPTS, 'retired': 99}
         self.concepts.side_effect = computed_during_a_refill
@@ -456,6 +508,33 @@ class SourceSummaryHardDeleteTest(SummaryCacheMixin, OCLTestCase):
 
         self.assertEqual(forget.call_count, 1)
         self.assertEqual(self.concepts.call_count, 2)
+
+    def test_a_delete_retried_after_a_rollback_drops_it(self):
+        for deletable in (
+                Concept.objects.filter(versioned_object_id=self.concept.id), Concept.objects.get(id=self.concept.id)):
+            with self.subTest(type(deletable).__name__), transaction.atomic():
+                self.cache.data.clear()
+                self.read()
+                self.concepts.reset_mock()
+                with self.captureOnCommitCallbacks(execute=True):
+                    with self.assertRaises(ValueError), transaction.atomic():
+                        deletable.delete()
+                        raise ValueError
+                    if isinstance(deletable, Concept):
+                        deletable.pk = self.concept.id  # as before the delete
+                    deletable.delete()
+                self.read()
+
+                self.assertEqual(self.concepts.call_count, 1)
+                transaction.set_rollback(True)
+
+    def test_a_delete_undone_drops_nothing(self):
+        before = dict(self.cache.data)
+        with self.captureOnCommitCallbacks(execute=True), self.assertRaises(ValueError), transaction.atomic():
+            Concept.objects.get(id=self.concept.id).delete()
+            raise ValueError
+
+        self.assertEqual(self.cache.data, before)
 
     def test_not_dropped_before_the_delete_is_committed(self):
         with self.captureOnCommitCallbacks(execute=False) as callbacks:
