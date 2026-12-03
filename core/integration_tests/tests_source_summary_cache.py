@@ -1,4 +1,5 @@
 import time
+from types import SimpleNamespace
 from unittest.mock import Mock, patch, PropertyMock
 
 import fakeredis
@@ -20,6 +21,7 @@ from core.repos.models import RepoCache
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.tasks.models import Task
+from core.users.models import UserProfile
 from core.users.tests.factories import UserProfileFactory
 
 CONCEPTS = {
@@ -37,6 +39,8 @@ REFILLS = (  # the tasks, and the commands the README lists
     populate_indexes, rebuild_indexes,
     lambda: call_command('search_index', '--populate', '-f', '--parallel'),
     lambda: call_command('search_index', '--rebuild', '-f', '--parallel', '--use-alias'))
+SUMMARY_APPS = ('concepts', 'mappings')
+OTHER_APPS = ('sources', 'collections', 'orgs', 'users', 'url_registry')
 
 
 class FakeCache:
@@ -296,6 +300,56 @@ class SourceSummaryCacheViewTest(SummaryCacheMixin, OCLAPITestCase):
 
         handle.assert_called_once()
         self.assert_computed(1)
+
+    def reindex_by_command(self, action, *models):
+        args = ['--models', *models] if models else []
+        with patch(SEARCH_INDEX_COMMAND, return_value=None) as handle:
+            call_command('search_index', action, '-f', *args)
+        handle.assert_called_once()
+
+    def reindex_by_api(self, task, *apps):
+        def run(args, **_):
+            task.run(*args)
+            return SimpleNamespace(state='SUCCESS', task_id='reindex')
+        path = task.__name__.replace('_indexes', '')
+        token = UserProfile.objects.get(username='ocladmin').get_token()
+        with patch(SEARCH_INDEX_COMMAND, return_value=None) as handle, patch.object(task, 'apply_async', run):
+            response = self.client.post(
+                f'/indexes/apps/{path}/', {'apps': ','.join(apps)}, HTTP_AUTHORIZATION=f'Token {token}')
+        self.assertEqual(response.status_code, 202)
+        handle.assert_called_once()
+
+    def assert_reindex_drops_summaries(self, dropped, reindex, *args):
+        with self.subTest(args=args):
+            self.cache.data.clear()
+            self.get_summary()
+            self.concepts.reset_mock()
+            self.mappings.reset_mock()
+            reindex(*args)
+            self.get_summary()
+            self.assert_computed(1 if dropped else 0)
+            Task.objects.all().delete()
+            self.settle()
+
+    def test_only_reindexing_concepts_or_mappings_by_command_drops_summaries(self):
+        for action in ('--populate', '--rebuild', '--delete'):
+            for app in SUMMARY_APPS:
+                self.assert_reindex_drops_summaries(True, self.reindex_by_command, action, app)
+            for app in OTHER_APPS:
+                self.assert_reindex_drops_summaries(False, self.reindex_by_command, action, app)
+            self.assert_reindex_drops_summaries(True, self.reindex_by_command, action)
+            self.assert_reindex_drops_summaries(True, self.reindex_by_command, action, 'concepts.concept')
+            self.assert_reindex_drops_summaries(True, self.reindex_by_command, action, 'sources', 'mappings')
+            self.assert_reindex_drops_summaries(False, self.reindex_by_command, action, *OTHER_APPS)
+
+    def test_only_reindexing_concepts_or_mappings_by_api_drops_summaries(self):
+        for task in (populate_indexes, rebuild_indexes):
+            for app in SUMMARY_APPS:
+                self.assert_reindex_drops_summaries(True, self.reindex_by_api, task, app)
+            for app in OTHER_APPS:
+                self.assert_reindex_drops_summaries(False, self.reindex_by_api, task, app)
+            self.assert_reindex_drops_summaries(True, self.reindex_by_api, task)
+            self.assert_reindex_drops_summaries(True, self.reindex_by_api, task, 'sources', 'mappings')
 
     def test_a_command_runs_without_the_cache(self):
         with patch('core.repos.models.cache', DownCache()), \
