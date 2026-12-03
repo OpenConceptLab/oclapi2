@@ -533,6 +533,7 @@ def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False)
         expansion.seed_children(index=index, force_reevaluate=force_reevaluate)
         expansion.clear_processing(True)
         expansion.update_health()
+        expansion.update_collection_counts()
 
 
 @app.task(ignore_result=True)
@@ -1107,6 +1108,7 @@ def update_active_count(model, instance_id, field):
             if before != getattr(instance, field):
                 # an update, not a save: search documents hold no counts, so there's nothing to index
                 model.objects.filter(id=instance_id).update(**{field: getattr(instance, field)})
+                transaction.on_commit(lambda: instance.clear_counted_cache(field))
 
 
 @app.task(base=QueueOnceCustomTask, once=COUNT_TASK_ONCE)
@@ -1321,6 +1323,7 @@ def readd_references_to_expansion_on_references_removal(expansion_id, removed_re
         current = Task.objects.filter(id=get(current_task, 'request.id')).first()
         if current:
             current.clear_superseded_readd_references_tasks()
+        expansion.update_collection_counts()
 
 
 @app.task(ignore_result=True)
