@@ -509,14 +509,14 @@ class Expander:
         """
         if not self.expansion.versions_apart:
             return None
-        selected = defaultdict(set)
-        for concept_id, version_id in self.memberships().values_list('concept_id', 'source_version_id'):
-            selected[concept_id].add(version_id)
         live = set(self.selected_releases)
         heads, shown = (
             set(versions.filter(id__in=self.memberships().values('source_version_id')).values_list('id', flat=True))
             for versions in (Source.objects.filter(version=HEAD), self.resolver.viewable_rows(Source).filter(
                 is_active=True).exclude(version=HEAD)))
+        selected = defaultdict(set)  # read after the versions: one deleted meanwhile takes its memberships with it
+        for concept_id, version_id in self.memberships().values_list('concept_id', 'source_version_id'):
+            selected[concept_id].add(version_id)
         entries, released, newest = [], set(), {}
         for concept_id, versioned_object_id, *_ in self.rows:
             picked, root = selected[concept_id], versioned_object_id or concept_id
@@ -566,7 +566,7 @@ class Expander:
             return [member(concept, releases[concept.id]) for concept in concepts]
         by_id = {concept.id: concept for concept in concepts}
         return [member(by_id[concept_id], self.selected_releases.get(version_id) or releases[concept_id])
-                for concept_id, version_id in entries]
+                for concept_id, version_id in entries if concept_id in by_id]  # else deleted since they were read
 
     def answer(self):
         matching = self.matching()
