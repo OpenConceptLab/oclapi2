@@ -1295,8 +1295,8 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             # That keeps the check outside the OR, where the database can run it once for all versions.
             private_heads = private_heads.exclude(own)
         criteria &= Q(is_active=True)
-        # A version shares its mnemonic and owner with its HEAD (its active one, as `head` reads it). Its owner is an org
-        # or a user: one check each, as the database can join on either and not on one or the other.
+        # A version shares its mnemonic and owner with its HEAD (its active one, as `head` reads it). The owner is an
+        # org or a user: one check each, as the database can join on either and not on one or the other.
         for owner in ('organization_id', 'user_id'):
             criteria &= ~Exists(private_heads.filter(mnemonic=OuterRef('mnemonic'), **{owner: OuterRef(owner)}))
         return criteria

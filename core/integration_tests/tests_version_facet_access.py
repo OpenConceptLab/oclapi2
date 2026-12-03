@@ -17,6 +17,7 @@ from core.mappings.tests.factories import MappingFactory
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory, UserSourceFactory
+from core.users.models import UserProfile
 
 
 @tag('es')
@@ -89,7 +90,8 @@ class SourceVersionFacetAccessTest(AccessTestMixin, OCLAPITestCase):
     def test_a_search_of_one_source_or_owner(self):
         for kind in ('concepts', 'mappings'):
             for params in (f'source={self.source.mnemonic}', f'owner={self.org.mnemonic}&ownerType=Organization'):
-                for user, is_insider in [(None, False), (self.outsider, False), (self.member, True), (self.staff, True)]:
+                for user, is_insider in [
+                        (None, False), (self.outsider, False), (self.member, True), (self.staff, True)]:
                     with self.subTest(kind=kind, params=params, user=user):
                         counts = {'1': 1, '2': 1} if is_insider else {'1': 1}
                         if is_insider and 'owner' in params:
@@ -136,6 +138,14 @@ class SourceVersionFacetAccessTest(AccessTestMixin, OCLAPITestCase):
                     self.assertEqual(self.get_facet(
                         f'/{kind}/?source={self.source.mnemonic}&facetsOnly=true', user,
                         HTTP_INCLUDESEARCHLATEST='true'), counts)
+
+    def test_a_renamed_user_s_private_version(self):
+        """The index and their repositories' URLs keep the old name."""
+        source = self.create_source('own', [('2', ACCESS_TYPE_NONE)], factory=UserSourceFactory, user=self.owner)
+        ConceptDocument().update(Concept.objects.filter(parent=source), refresh=True)
+        UserProfile.objects.filter(id=self.owner.id).update(username='renamed')
+        url = f'/concepts/?q={self.token}&facetsOnly=true'
+        self.assertEqual(self.get_facet(url, None), {'1': 1, '2': 1})
 
     def test_a_version_the_index_still_names_after_it_s_gone_isn_t_counted(self):
         url = f'/concepts/?q={self.token}&facetsOnly=true'

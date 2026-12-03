@@ -881,7 +881,7 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         """
         The source_version facet counts the matches in each source version name, whichever source's, as the index has
         them. A name of no version the requester can view is left out. One that a version they can't view has too counts
-        only the matches in the others' (by source and owner, as the index names them), in one more request.
+        only the matches in the others', by source and owner as their URLs and the index name them, in one more request.
         """
         from core.sources.models import Source
         buckets = facets.get('source_version')
@@ -891,15 +891,7 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         names = {name for name, _, _ in buckets}
         if 'collection' not in self.kwargs or self.get_search_visibility_criteria() is not None:
             names.discard(HEAD)  # the search matches only what's in a HEAD they can view
-        shown, hidden = set(), {}
-        for is_viewable, version, source, org, username in Source.objects.filter(version__in=names).annotate(
-                _viewable=models.ExpressionWrapper(viewable, output_field=models.BooleanField())).values_list(
-                    '_viewable', 'version', 'mnemonic', 'organization__mnemonic', 'user__username'):
-            if is_viewable:
-                shown.add(version)
-            else:
-                owner = (ORG_OBJECT_TYPE, org) if org else (USER_OBJECT_TYPE, username)
-                hidden.setdefault(version, {}).setdefault(owner, set()).add(source)
+        shown, hidden = self.get_source_version_names_by_access(names, viewable)
         counts = {
             **{name: 0 for name in names - shown},
             **self.count_facet_matches({
@@ -910,6 +902,25 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         if counts:
             facets['source_version'] = self.sort_facet_buckets(
                 [(name, counts.get(name, count), selected) for name, count, selected in buckets])
+
+    @staticmethod
+    def get_source_version_names_by_access(names, viewable):
+        """
+        Of these names of source versions, those a version `viewable` admits has, and by name, the sources whose version
+        of that name it doesn't admit, by owner: {name: {(owner type, owner): sources}}.
+        """
+        from core.sources.models import Source
+        shown, hidden = set(), {}
+        for is_viewable, name, uri in Source.objects.filter(version__in=names).annotate(
+                _viewable=models.ExpressionWrapper(viewable, output_field=models.BooleanField())
+        ).values_list('_viewable', 'version', 'uri'):
+            if is_viewable:
+                shown.add(name)
+            elif uri:
+                _, owner_kind, owner, _, source, *_ = uri.split('/')
+                owner_type = ORG_OBJECT_TYPE if owner_kind == 'orgs' else USER_OBJECT_TYPE
+                hidden.setdefault(name, {}).setdefault((owner_type, owner), set()).add(source)
+        return shown, hidden
 
     # the facets that name repositories, by what they hold: their names, their owners' names or their URLs
     repo_name_facets = {
