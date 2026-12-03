@@ -1,6 +1,7 @@
 import logging
 import time
 
+from django.apps import apps
 from django.conf import settings
 from django.db import models
 from django.db.models import Q
@@ -642,6 +643,25 @@ class ChecksumChangelog:
             return mappings_cache.get(v1_id)
         return None
 
+    @staticmethod
+    def _set_shared_member_urls(model_name, diff, sections):
+        """The addresses of the compared revisions, for members that their id alone doesn't open."""
+        ids = {}
+        for key, section in sections.items():
+            for label in section:
+                if label in diff.shared_members:
+                    prev_id = get_map_id(diff.resources1_map, label) if key.startswith('changed_') else None
+                    ids[(key, label)] = {'version_url': diff.get_db_id_for(key, label), 'prev_version_url': prev_id}
+        if not ids:
+            return
+
+        uris = {}
+        model = apps.get_model(f'{model_name.lower()}s', model_name)
+        for batch in chunks(sorted({_id for urls in ids.values() for _id in urls.values() if _id}), 5000):
+            uris.update(model.objects.filter(id__in=batch).values_list('id', 'uri'))
+        for (key, label), urls in ids.items():
+            sections[key][label].update({field: uris[_id] for field, _id in urls.items() if _id in uris})
+
     def process(self):  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
         concepts_result = {}
         mappings_result = {}
@@ -764,6 +784,8 @@ class ChecksumChangelog:
                             section_summary[mapping_id] = mapping_summary
                 if section_summary:
                     mappings_result[key] = section_summary
+        self._set_shared_member_urls('Concept', self.concepts_diff, concepts_result)
+        self._set_shared_member_urls('Mapping', self.mappings_diff, mappings_result)
         self.result = {
             'concepts': concepts_result,
             'mappings': mappings_result,

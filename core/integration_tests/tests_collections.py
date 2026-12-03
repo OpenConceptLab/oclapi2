@@ -6,6 +6,7 @@ import boto3
 from moto import mock_aws
 
 from celery_once import AlreadyQueued
+from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.test import override_settings, tag
@@ -6035,11 +6036,12 @@ class SameIDFromSeveralSourcesComparisonTest(OCLAPITestCase):
         for resource in [*Concept.objects.all(), *Mapping.objects.all()]:
             resource.set_checksums()
 
-    def make_changed(self, resource, **changes):
+    @staticmethod
+    def make_changed(resource, version='v2', **changes):
         factory = ConceptFactory if isinstance(resource, Concept) else MappingFactory
         extra = {} if isinstance(resource, Concept) else {'from_concept': resource.from_concept}
         return factory(
-            parent=resource.parent, mnemonic=resource.mnemonic, version='v2', versioned_object=resource,
+            parent=resource.parent, mnemonic=resource.mnemonic, version=version, versioned_object=resource,
             is_latest_version=False, **{**extra, **changes})
 
     def post(self, operation, versions=False, **params):
@@ -6120,6 +6122,7 @@ class SameIDFromSeveralSourcesComparisonTest(OCLAPITestCase):
             new = self.post('$changelog', versions)['concepts']['new']
             self.assertEqual(new['only']['id'], 'only')
             self.assertNotIn('source', new['only'])
+            self.assertNotIn('version_url', new['only'])
 
     def test_a_shared_id_with_special_characters_is_listed_by_its_address(self):
         concepts = [
@@ -6156,6 +6159,7 @@ class SameIDFromSeveralSourcesComparisonTest(OCLAPITestCase):
             self.assertEqual(list(concepts['changed_mappings_only']), [self.concept_b.uri])
             changed = concepts['changed_mappings_only'][self.concept_b.uri]
             self.assertEqual((changed['id'], changed['source']), ('1', self.source_b.uri))
+            self.assertEqual(changed['version_url'], self.concept_b.uri)
             self.assertEqual([m['id'] for m in changed['mappings']['removed']], ['7'])
 
     def test_a_mapping_of_a_concept_that_is_not_a_member_is_not_listed_under_one_with_its_id(self):
@@ -6183,6 +6187,48 @@ class SameIDFromSeveralSourcesComparisonTest(OCLAPITestCase):
             self.assertIn(f'{self.concept_b.uri})', markdown)
             self.assertNotIn('concepts//', markdown)
             self.assertIn('| Mappings removed | 2 |', markdown)
+
+    def test_a_shared_id_has_the_addresses_of_the_compared_revisions(self):
+        changed_a = self.make_changed(self.concept_a, version='a2', concept_class='Other')
+        old_b = self.make_changed(self.concept_b, version='b1', concept_class='Old')
+        concept_c1, concept_c2 = [
+            ConceptFactory(parent=source, mnemonic='2') for source in (self.source_a, self.source_b)]
+        retired_c1 = self.make_changed(concept_c1, version='c2', retired=True)
+        self.older.concepts.set([self.concept_a, old_b, concept_c1])
+        self.newer.concepts.set([changed_a, retired_c1, concept_c2])
+        self.newer.mappings.add(self.mapping_a)
+
+        self.set_checksums()
+        for versions in (False, True):
+            result = self.post('$changelog', versions)
+
+            concepts = result['concepts']
+            changed = concepts['changed_major'][self.concept_a.uri]
+            self.assertEqual(
+                (changed['version_url'], changed['prev_version_url']), (changed_a.uri, self.concept_a.uri))
+            removed = concepts['removed'][self.concept_b.uri]
+            self.assertEqual(removed['version_url'], old_b.uri)
+            self.assertNotIn('prev_version_url', removed)
+            retired = concepts['changed_retired'][concept_c1.uri]
+            self.assertEqual((retired['version_url'], retired['prev_version_url']), (retired_c1.uri, concept_c1.uri))
+            self.assertEqual(concepts['new'][concept_c2.uri]['version_url'], concept_c2.uri)
+
+            markdown = self.post('$changelog', versions, output='markdown')['markdown']
+
+            owner = self.source_b.organization.mnemonic
+            self.assertIn(f'[#1 ({owner}/B)]({settings.API_BASE_URL}{old_b.uri})', markdown)
+            self.assertNotIn(f'{settings.API_BASE_URL}{self.concept_b.uri})', markdown)
+
+    def test_a_shared_mapping_id_has_the_addresses_of_the_compared_revisions(self):
+        changed = self.make_changed(self.mapping_b, map_type='NARROWER-THAN')
+        self.older.concepts.clear()
+        self.newer.mappings.add(self.mapping_a, changed)
+
+        self.set_checksums()
+        for versions in (False, True):
+            summary = self.post('$changelog', versions)['mappings']['changed_major'][self.mapping_b.uri]
+
+            self.assertEqual((summary['version_url'], summary['prev_version_url']), (changed.uri, self.mapping_b.uri))
 
     def test_a_saved_map_that_names_a_deleted_source_can_be_compared(self):
         self.newer.concepts.add(self.concept_a)

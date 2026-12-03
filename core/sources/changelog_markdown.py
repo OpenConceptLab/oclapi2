@@ -61,6 +61,10 @@ class ChangelogMarkdownGenerator:
         self._v1_meta = self.meta.get('version1', {})
         self._v2_meta = self.meta.get('version2', {})
         self._source_prefix = self._extract_source_prefix(self._v2_meta.get('uri', ''))
+        self._shared_concepts = {
+            label: info for section in self.concepts.values() if isinstance(section, dict)
+            for label, info in section.items() if label.startswith('/')
+        }
         self._mapping_collections_cache = None
         self._changed_mapping_rows_cache = None
         self.is_enriched = self._detect_enrichment()
@@ -1131,6 +1135,11 @@ class ChangelogMarkdownGenerator:
         except (ValueError, IndexError):
             return ''
 
+    def _revision_url(self, concept_id, version_uri):
+        info = self._shared_concepts.get(concept_id) or {}
+        is_older = version_uri == self._v1_meta.get('uri') and version_uri != self._v2_meta.get('uri')
+        return is_older and info.get('prev_version_url') or info.get('version_url') or concept_id
+
     def _concept_link(self, concept_id, version_uri=None):
         """
         Link to a concept, scoped to the specific source version being diffed
@@ -1145,10 +1154,10 @@ class ChangelogMarkdownGenerator:
         # browsable page; the API URL requires token auth in a browser.
         web_base = getattr(settings, 'WEB_URL', None)
         base = f'{web_base.rstrip("/")}/#' if web_base else getattr(settings, 'API_BASE_URL', '')
+        version_uri = version_uri if version_uri is not None else self._v2_meta.get('uri', '')
         if concept_id.startswith('/'):  # an address, where several sources share the id
             parts = concept_id.strip('/').split('/')
-            return f'[#{parts[-1]} ({parts[1]}/{parts[3]})]({base}{concept_id})'
-        version_uri = version_uri if version_uri is not None else self._v2_meta.get('uri', '')
+            return f'[#{parts[-1]} ({parts[1]}/{parts[3]})]({base}{self._revision_url(concept_id, version_uri)})'
         if version_uri:
             return f'[#{concept_id}]({base}{version_uri}concepts/{concept_id}/)'
         return f'#{concept_id}'
