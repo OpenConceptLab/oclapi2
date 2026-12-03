@@ -304,19 +304,24 @@ class CollectionReferenceExpressionStringParser(CollectionReferenceAbstractParse
         elif self.is_mapping_expression():
             self.reference_type = MAPPING_REFERENCE_TYPE
 
+    @staticmethod
+    def drop_repo_version(uri, repo_type, repo, version):
+        # by its place in the path: the same id can also be in the owner's or the repository's
+        return uri.replace(f'/{repo_type}/{repo}/{version}/', f'/{repo_type}/{repo}/', 1)
+
     def set_system(self):
         if self.is_source_expression():
             self.set_version()
             self.system = to_parent_uri(self.expression)
             if self.version:
-                self.system = self.system.replace(self.version, '').replace('//', '/')
+                self.system = self.drop_repo_version(self.system, 'sources', get(self.kwargs, 'source'), self.version)
 
     def set_valueset(self):
         if self.is_collection_expression():
             valueset = to_parent_uri(self.expression)
             version = get(self.kwargs, 'version')
             if version:
-                valueset = valueset.replace(version, '').replace('//', '/')
+                valueset = self.drop_repo_version(valueset, 'collections', get(self.kwargs, 'collection'), version)
                 valueset += f"|{version}"
             self.valueset = [valueset]
 
