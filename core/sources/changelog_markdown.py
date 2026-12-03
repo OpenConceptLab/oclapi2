@@ -14,7 +14,7 @@ intentionally NOT implemented here.
 """
 
 from datetime import date
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from django.conf import settings
 
@@ -1135,10 +1135,20 @@ class ChangelogMarkdownGenerator:
         except (ValueError, IndexError):
             return ''
 
-    def _revision_url(self, concept_id, version_uri):
-        info = self._shared_concepts.get(concept_id) or {}
-        is_older = version_uri == self._v1_meta.get('uri') and version_uri != self._v2_meta.get('uri')
-        return is_older and info.get('prev_version_url') or info.get('version_url') or concept_id
+    def _shared_concept_url(self, label, version_uri):
+        """The compared revision, addressed through the compared version and the source, for a shared id."""
+        source_uri, mnemonic = label.strip('/').rsplit('/concepts/', 1)
+        info = self._shared_concepts.get(label) or {}
+        v1_uri, v2_uri = self._v1_meta.get('uri', ''), self._v2_meta.get('uri', '')
+        url = info.get('version_url') or label
+        if label in (self.concepts.get('removed') or {}):
+            version_uri = v1_uri
+        elif info.get('prev_version_url') and version_uri == v1_uri != v2_uri:
+            url = info['prev_version_url']
+        elif info:
+            version_uri = v2_uri
+        revision = url[len(label):] if url.startswith(label) else ''
+        return f'{version_uri}concepts/{quote(mnemonic, safe="")}/{revision}?uri=/{source_uri}/'
 
     def _concept_link(self, concept_id, version_uri=None):
         """
@@ -1157,7 +1167,7 @@ class ChangelogMarkdownGenerator:
         version_uri = version_uri if version_uri is not None else self._v2_meta.get('uri', '')
         if concept_id.startswith('/'):  # an address, where several sources share the id
             parts = concept_id.strip('/').split('/')
-            return f'[#{parts[-1]} ({parts[1]}/{parts[3]})]({base}{self._revision_url(concept_id, version_uri)})'
+            return f'[#{parts[-1]} ({parts[1]}/{parts[3]})]({base}{self._shared_concept_url(concept_id, version_uri)})'
         if version_uri:
             return f'[#{concept_id}]({base}{version_uri}concepts/{concept_id}/)'
         return f'#{concept_id}'

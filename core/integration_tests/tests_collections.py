@@ -6184,7 +6184,8 @@ class SameIDFromSeveralSourcesComparisonTest(OCLAPITestCase):
 
             owner = self.source_b.organization.mnemonic
             self.assertIn(f'[#1 ({owner}/B)]', markdown)
-            self.assertIn(f'{self.concept_b.uri})', markdown)
+            base = (self.version1 if versions else self.older).uri
+            self.assertIn(f'({settings.API_BASE_URL}{base}concepts/1/?uri={self.source_b.uri})', markdown)
             self.assertNotIn('concepts//', markdown)
             self.assertIn('| Mappings removed | 2 |', markdown)
 
@@ -6213,11 +6214,34 @@ class SameIDFromSeveralSourcesComparisonTest(OCLAPITestCase):
             self.assertEqual((retired['version_url'], retired['prev_version_url']), (retired_c1.uri, concept_c1.uri))
             self.assertEqual(concepts['new'][concept_c2.uri]['version_url'], concept_c2.uri)
 
+    def test_markdown_links_open_the_compared_revisions_inside_the_collection(self):
+        changed_a = self.make_changed(self.concept_a, version='a2', concept_class='Other')
+        old_b = self.make_changed(self.concept_b, version='b1', concept_class='Old')
+        odd_a, odd_b = [
+            ConceptFactory(parent=source, mnemonic='a b') for source in (self.source_a, self.source_b)]
+        self.older.concepts.set([self.concept_a, old_b, odd_a])
+        self.newer.concepts.set([changed_a, odd_a, odd_b])
+        self.set_checksums()
+        Source.objects.filter(id__in=[self.source_a.id, self.source_b.id]).update(public_access='None')
+        reader = UserProfileFactory().get_token()
+
+        for versions in (False, True):
+            older, newer = (self.version1, self.version2) if versions else (self.older, self.newer)
+            links = {
+                old_b: f'{older.uri}concepts/1/b1/?uri={self.source_b.uri}',
+                changed_a: f'{newer.uri}concepts/1/a2/?uri={self.source_a.uri}',
+                odd_b: f'{newer.uri}concepts/a%20b/?uri={self.source_b.uri}',
+            }
+
             markdown = self.post('$changelog', versions, output='markdown')['markdown']
 
-            owner = self.source_b.organization.mnemonic
-            self.assertIn(f'[#1 ({owner}/B)]({settings.API_BASE_URL}{old_b.uri})', markdown)
-            self.assertNotIn(f'{settings.API_BASE_URL}{self.concept_b.uri})', markdown)
+            for concept, link in links.items():
+                self.assertIn(f'{concept.parent.mnemonic})]({settings.API_BASE_URL}{link})', markdown)
+                response = self.client.get(link, HTTP_AUTHORIZATION=f'Token {reader}')
+                self.assertEqual(response.status_code, 200, link)
+                self.assertEqual(response.data['uuid'], str(concept.id))
+                self.assertEqual(
+                    self.client.get(concept.uri, HTTP_AUTHORIZATION=f'Token {reader}').status_code, 403)
 
     def test_a_shared_mapping_id_has_the_addresses_of_the_compared_revisions(self):
         changed = self.make_changed(self.mapping_b, map_type='NARROWER-THAN')
