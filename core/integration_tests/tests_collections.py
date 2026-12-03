@@ -16,7 +16,7 @@ from rest_framework.exceptions import ErrorDetail
 
 from core.collections.constants import REFERENCE_VERSION_NOT_HELD, REFERENCE_EXCLUDED_BY_PARAMETERS, \
     REFERENCE_FOUND_NOTHING, REFERENCE_FILTER_NOT_APPLIED, REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED
-from core.collections.models import CollectionReference, Collection, default_expansion_parameters
+from core.collections.models import CollectionReference, Collection, Expansion, default_expansion_parameters
 from core.collections.serializers import CollectionVersionExportSerializer, CollectionReferenceDetailSerializer
 from core.collections.tests.factories import OrganizationCollectionFactory, UserCollectionFactory, ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
@@ -3275,6 +3275,127 @@ class CollectionVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
 
                 self.collection_v1.refresh_from_db()
                 self.assertEqual((self.collection_v1.active_concepts, self.collection_v1.active_mappings), counts)
+
+    def make_expansions_of_two_releases(self):
+        """HEAD's default expansion, of a source's v1, and another, of v2, which adds a concept and a mapping"""
+        source = OrganizationSourceFactory(organization=self.collection.organization)
+        v1_members = [ConceptFactory(parent=source), MappingFactory(parent=source)]
+        v1, v2 = [OrganizationSourceFactory(
+            mnemonic=source.mnemonic, organization=source.organization, version=version, released=released)
+            for version, released in (('v1', True), ('v2', False))]
+        v2_members = [ConceptFactory(parent=source), MappingFactory(parent=source)]
+        for member in v1_members + v2_members:
+            for version in [v1, v2] if member in v1_members else [v2]:
+                member.get_latest_version().sources.add(version)
+        old_default = Expansion.persist(
+            index=False, collection_version=self.collection, mnemonic='autoexpand-HEAD', claim_default=True)
+        self.collection.refresh_from_db()
+        self.collection.add_expressions(
+            {'expressions': [
+                f'{source.uri}concepts/', f'{source.uri}mappings/', v1_members[0].uri]}, self.collection.created_by)
+        new_default = Expansion.persist(
+            index=False, collection_version=self.collection, mnemonic='newer', parameters={'system-version': v2.uri})
+        self.assertEqual([len(ids) for ids in self.get_members(old_default).values()], [1, 1])
+        self.assertEqual([len(ids) for ids in self.get_members(new_default).values()], [2, 2])
+        return old_default, new_default
+
+    @staticmethod
+    def get_members(*holders):
+        return {
+            field: set().union(*(getattr(holder, field).values_list('id', flat=True) for holder in holders))
+            for field in ('concepts', 'mappings')}
+
+    def get_reference_results(self):
+        return self.get_members(*self.collection.references.all())
+
+    def put_head_expansion_url(self, expansion):
+        response = self.client.put(
+            self.collection.uri + 'HEAD/', {'expansion_url': expansion.uri},
+            HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+        self.assertEqual(response.status_code, 200)
+
+    def test_put_expansion_url_gives_the_references_the_new_defaults_results(self):
+        expansions = self.make_expansions_of_two_releases()
+
+        def get_state(expansion):
+            expansion.refresh_from_db()
+            return [self.get_members(expansion), expansion.unresolved_repo_versions, *(
+                list(getattr(expansion, relation).values_list('uri', flat=True))
+                for relation in Expansion.REPO_VERSION_RELATIONS)]
+
+        states = {expansion.id: get_state(expansion) for expansion in expansions}
+
+        for expansion in reversed(expansions):  # the new one, then the old one again
+            with self.subTest(expansion=expansion.mnemonic):
+                self.put_head_expansion_url(expansion)
+
+                self.assertEqual(self.get_reference_results(), self.get_members(expansion))
+                self.assertEqual({other.id: get_state(other) for other in expansions}, states)
+                self.assertTrue(expansion.health_is_current)
+                self.assertNotIn('unattributed_members', [reason['code'] for reason in expansion.health['reasons']])
+
+    def test_put_expansion_url_with_the_lock_toggle_off_keeps_the_references_results(self):
+        old_default, new_default = self.make_expansions_of_two_releases()
+
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
+            self.put_head_expansion_url(new_default)
+
+        self.assertEqual(self.get_reference_results(), self.get_members(old_default))
+
+    def test_put_expansion_url_during_a_build_ends_with_the_defaults_results(self):
+        old_default, new_default = self.make_expansions_of_two_releases()
+        seed_children = Expansion.seed_children
+
+        for building, default in [(new_default, new_default), (old_default, old_default), (old_default, new_default)]:
+            with self.subTest(building=building.mnemonic, default=default.mnemonic):
+                def seed(expansion, **kwargs):
+                    _ = expansion.is_default  # as its build begins
+                    self.put_head_expansion_url(default)  # pylint: disable=cell-var-from-loop
+                    seed_children(expansion, **kwargs)
+
+                Expansion.objects.filter(id=building.id).update(is_processing=True)
+                with patch.object(Expansion, 'seed_children', autospec=True, side_effect=seed):
+                    seed_children_to_expansion(building.id, False, True)
+
+                self.assertEqual(self.get_reference_results(), self.get_members(default))
+
+    def test_a_change_while_reference_results_are_evaluated_evaluates_them_again(self):
+        _, new_default = self.make_expansions_of_two_releases()
+        evaluate = Expansion.evaluate_reference_results
+        changes = []
+
+        def change_meanwhile(expansion):
+            results = evaluate(expansion)
+            if len(changes) < change_count:
+                changes.append(expansion.id)
+                Expansion.mark_health_not_current([expansion.id])
+            return results
+
+        for change_count, is_written in ((1, True), (10, False)):
+            with self.subTest(change_count=change_count):
+                changes.clear()
+                self.collection.references.first().concepts.clear()
+                before = self.get_reference_results()
+                Collection.objects.filter(id=self.collection.id).update(expansion_uri=new_default.uri)
+                with patch.object(
+                        Expansion, 'evaluate_reference_results', autospec=True, side_effect=change_meanwhile) as mock:
+                    Expansion.get_default_of(self.collection.id).refresh_reference_results()
+
+                self.assertEqual(mock.call_count, 2 if is_written else Expansion.REFERENCE_RESULTS_ATTEMPTS)
+                self.assertEqual(
+                    self.get_reference_results(), self.get_members(new_default) if is_written else before)
+
+    def test_put_expansion_url_queues_the_reference_results(self):
+        expansion = ExpansionFactory(collection_version=self.collection)
+        Collection.objects.filter(id=self.collection.id).update(expansion_uri=expansion.uri)
+
+        for error in (None, OSError('down')):
+            with override_settings(TEST_MODE=False), patch(
+                    'core.collections.models.refresh_reference_results.apply_async', side_effect=error) as queue_mock, \
+                    self.captureOnCommitCallbacks(execute=True):
+                Expansion.queue_reference_results_refresh(self.collection.id)
+
+            queue_mock.assert_called_once_with((self.collection.id,), queue='indexing')
 
     def test_put_same_expansion_url_does_not_recount(self):
         expansion = ExpansionFactory(collection_version=self.collection_v1)

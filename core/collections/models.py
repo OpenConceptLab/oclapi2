@@ -44,7 +44,8 @@ from core.common.es import ESScript
 from core.common.models import ConceptContainerModel, BaseResourceModel
 from core.common.search import CustomESSearch
 from core.common.tasks import seed_children_to_expansion, batch_index_resources, index_expansion_concepts, \
-    index_expansion_mappings, readd_references_to_expansion_on_references_removal, compute_expansion_health
+    index_expansion_mappings, readd_references_to_expansion_on_references_removal, compute_expansion_health, \
+    refresh_reference_results
 from core.common.utils import drop_version, to_owner_uri, generate_temp_version, es_id_in, \
     get_resource_class_from_resource_name, to_snake_case, \
     es_to_pks, id_batches, split_list_by_condition, decode_string, is_canonical_uri, encode_string, \
@@ -205,6 +206,10 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def post_create_actions(self):
         if self.should_auto_expand:
             self.cascade_children_to_expansion(index=False)
+
+    def post_default_expansion_switch(self):
+        self.update_children_counts()
+        Expansion.queue_reference_results_refresh(self.id)
 
     def validate(self, reference):
         if self.should_auto_expand:
@@ -3355,6 +3360,91 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 Expansion.objects.filter(id=expansion_id, health_is_current=False).update(health_is_current=None)
 
         transaction.on_commit(queue_recompute)
+
+    @staticmethod
+    def queue_reference_results_refresh(collection_version_id):
+        if get(settings, 'TEST_MODE', False):
+            refresh_reference_results(collection_version_id)
+            return
+
+        def queue_refresh():
+            try:
+                refresh_reference_results.apply_async((collection_version_id,), queue='indexing')
+            except Exception:  # pylint: disable=broad-except
+                logger.exception('Could not queue reference results of collection version %s', collection_version_id)
+
+        transaction.on_commit(queue_refresh)
+
+    @classmethod
+    def get_default_of(cls, collection_version_id):
+        return cls.objects.filter(
+            collection_version_id=collection_version_id, collection_version__expansion_uri=F('uri')
+        ).select_related('collection_version').first()
+
+    REFERENCE_RESULTS_ATTEMPTS = 3
+
+    def refresh_reference_results(self):
+        """The version's references get what this expansion, its default, evaluates them to under the versions it
+        recorded. Its members and records stay as they are"""
+        if not CollectionReference.is_expansion_locked_repo_version_on() and not self.built_with:
+            return  # references then keep the results they were saved with, whatever the default
+        for _ in range(self.REFERENCE_RESULTS_ATTEMPTS):
+            revision = Expansion.objects.filter(id=self.id).values_list('health_revision', flat=True).first()
+            results, resolved_at = self.evaluate_reference_results()
+            with transaction.atomic():
+                # locked in the order a switch takes them, so a switch or a build's start waits or is seen here
+                version = Collection.objects.select_for_update(no_key=True).filter(
+                    id=self.collection_version_id).first()
+                current = Expansion.objects.select_for_update(no_key=True).filter(id=self.id).values_list(
+                    'uri', 'health_revision', 'is_processing').first()
+                if not version or not current or version.expansion_uri != current[0] or current[2]:
+                    return  # no longer the default, or being built: the switch or the build writes them
+                if current[1] == revision:
+                    self.save_reference_results(results, resolved_at)
+                    # bumped, so a run that read the old results can't store its health as current
+                    Expansion.mark_health_not_current([self.id])
+                    break
+        else:
+            logger.warning('%s kept changing, so its references keep their results', self.uri)
+            return
+        self.update_health()
+
+    def evaluate_reference_results(self):
+        """({field: {reference id: resource ids}}, {reference id: last resolved at}), as an evaluation here writes them
+        back. Rolled back, so nothing is saved"""
+        version = self.collection_version
+        swap_head = bool(self.built_with) and not version.is_head
+        references = list(version.references.all())
+        for reference in references:
+            reference._async = swap_head  # pylint: disable=protected-access
+        with transaction.atomic():
+            self.add_references(references, index=False, force_reevaluate=True)
+            if swap_head:
+                version.replace_head_resources(self)
+            results = {field: self.get_stored_reference_results(field) for field in ('concepts', 'mappings')}
+            resolved_at = dict(version.references.values_list('id', 'last_resolved_at'))
+            transaction.set_rollback(True)
+        self.refresh_from_db()
+        return results, resolved_at
+
+    def get_stored_reference_results(self, field):
+        results = {}
+        for reference_id, resource_id in getattr(CollectionReference, field).through.objects.filter(
+                reference__collection_id=self.collection_version_id).values_list('reference_id', f'{field[:-1]}_id'):
+            results.setdefault(reference_id, set()).add(resource_id)
+        return results
+
+    def save_reference_results(self, results, resolved_at):
+        references = CollectionReference.objects.filter(
+            collection_id=self.collection_version_id).in_bulk(list(resolved_at))
+        for field, evaluated in results.items():
+            stored = self.get_stored_reference_results(field)
+            for reference_id, reference in references.items():
+                if stored.get(reference_id) != evaluated.get(reference_id):
+                    getattr(reference, field).set(evaluated.get(reference_id, ()))
+        for reference_id, reference in references.items():
+            if reference.last_resolved_at != resolved_at[reference_id]:
+                CollectionReference.objects.filter(id=reference_id).update(last_resolved_at=resolved_at[reference_id])
 
     @classmethod
     def mark_health_not_current(cls, expansion_ids):
