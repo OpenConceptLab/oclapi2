@@ -577,6 +577,8 @@ class SourceSummaryHardDeleteTest(SummaryCacheMixin, OCLTestCase):
         self.concept.get_latest_version().sources.add(self.version)
         self.mapping = MappingFactory(parent=self.source, retired=True)
         self.mapping.get_latest_version().sources.add(self.version)
+        # the real counts, as a delete recounts them and drops the summary at once when they change
+        Source.objects.filter(id=self.version.id).update(active_concepts=0, active_mappings=0)
         self.read()
         self.assert_computed(1)
 
@@ -650,6 +652,21 @@ class SourceSummaryHardDeleteTest(SummaryCacheMixin, OCLTestCase):
             callback()
         self.read()
         self.assertEqual(self.concepts.call_count, 2)
+
+    def test_one_saved_between_the_recount_and_the_commit_is_dropped(self):
+        concept = ConceptFactory(parent=self.source)
+        concept.get_latest_version().sources.add(self.version)
+        Source.objects.filter(id=self.version.id).update(active_concepts=1)
+        with self.captureOnCommitCallbacks(execute=True):
+            Concept.objects.get(id=concept.id).delete()
+            self.version.refresh_from_db()
+            self.assertEqual(self.version.active_concepts, 0)
+            self.read()
+            self.assertEqual(self.concepts.call_count, 2)
+        self.settle()
+        self.read()
+
+        self.assertEqual(self.concepts.call_count, 3)
 
     def test_not_saved_until_the_delete_is_searchable(self):
         self.delete(Concept.objects.get(id=self.concept.id))
