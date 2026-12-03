@@ -196,7 +196,8 @@ class BaseResourceImporter:
 
     def get_owner_filter(self):
         """A line without an owner finds no repository: None would find one whose owner is of the other type."""
-        return {self.get_owner_type_filter(): self.get('owner') or ''}
+        owner = self.get('owner')
+        return {self.get_owner_type_filter(): '' if owner is None else owner}
 
     def get_owner(self):
         owner = self.get('owner')

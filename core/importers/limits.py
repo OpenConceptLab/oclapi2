@@ -144,8 +144,8 @@ def enforce_import_request_limits(request, owner=None):
 
 def get_import_lines(content):
     """
-    The lines an importer reads `content` as. One that isn't JSON is left out: it fails the import. One nested too deeply
-    to read here is refused: the import might still read it, and nothing would have said whose content it writes.
+    The lines an importer reads `content` as. One that isn't JSON is left out: it fails the import. One nested too
+    deeply to read here is refused: the import might still read it, and nothing would have said whose content it writes.
     """
     if isinstance(content, str):
         content = content.splitlines()
