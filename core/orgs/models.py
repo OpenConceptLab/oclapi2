@@ -71,9 +71,12 @@ class Organization(BaseResourceModel, SourceContainerMixin, ChecksumModel):
         return self.mnemonic
 
     def gets_banner(self, overview):
-        """Whether `overview` gives it a banner, the image across its Overview page, other than the one it has."""
+        """
+        Whether `overview` gives it a banner, the image across its Overview page, other than the one it has. An image
+        that isn't a string always counts as another one: equal values ([1] and [True]) can be different addresses.
+        """
         banner = get(overview, 'background.image')
-        return bool(banner) and banner != get(self.overview, 'background.image')
+        return bool(banner) and not (isinstance(banner, str) and banner == get(self.overview, 'background.image'))
 
     @property
     def num_members(self):

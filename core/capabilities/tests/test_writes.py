@@ -610,12 +610,17 @@ class OrganizationBannerWriteCheckpointTest(OrganizationBannerTestMixin, OCLAPIT
             self.put_overview({'background': {'image': self.BANNER}}), self.org, WRITE_ACTION_SET_BANNER)
         self.assert_banner(None)
 
-        self.org.overview = {'background': {'image': self.BANNER}}
-        self.org.save()
-        for other in ('https://example.org/other.png', ['https://example.org/other.png']):
-            self.assert_refused(
-                self.put_overview({'background': {'image': other}}), self.org, WRITE_ACTION_SET_BANNER)
-            self.assert_banner(self.BANNER)
+        for banner, other in (
+                (self.BANNER, 'https://example.org/other.png'),
+                (self.BANNER, ['https://example.org/other.png']),
+                ([self.BANNER, 1], [self.BANNER, True])):
+            with self.subTest(banner=banner, other=other):
+                self.org.overview = {'background': {'image': banner}}
+                self.org.save()
+                self.assert_refused(
+                    self.put_overview({'background': {'image': other}}), self.org, WRITE_ACTION_SET_BANNER)
+                self.org.refresh_from_db()
+                self.assertEqual(json.dumps(self.org.overview['background']['image']), json.dumps(banner))
 
     def test_a_banner_the_policy_allows_is_saved(self):
         ReadOnlyPolicy.read_only = []
