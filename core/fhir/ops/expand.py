@@ -343,8 +343,9 @@ class Expander:
 
     def members(self):
         """The expansion's concepts that are its members for the caller: not deleted, and shown to them
-        (FhirResolver.shown_concepts: of a code system they are shown, in a version of it they are shown)."""
-        return Concept.objects.filter(self.resolver.shown_concepts(), expansion_set=self.expansion.id, is_active=True)
+        (FhirResolver.shown_members: of a code system they are shown, in a version of it they are shown)."""
+        return Concept.objects.filter(
+            self.resolver.shown_members(self.expansion.id), expansion_set=self.expansion.id, is_active=True)
 
     def matching(self):
         """The members activeOnly and filter keep."""
