@@ -930,6 +930,12 @@ class MappingSavedNameTest(OCLAPITestCase):
                     to_source_url=url, to_concept=self.concept, to_concept_name='Label')
                 self.assertEqual(self.update(to_concept_url=concept.uri, external_id=f'{url} {concept.id}'), name)
 
+    def test_the_same_unknown_source_without_its_last_slash(self):
+        url = '/orgs/elsewhere/sources/S'
+        self.assertEqual(self.update(to_source_url=f'{url}/', to_concept_code='A', to_concept_name='Of A'), 'Of A')
+        self.assertEqual(self.update(to_source_url=url, to_concept_code='A', external_id='1'), 'Of A')
+        self.assertIsNone(self.update(to_source_url=f'{url}2', to_concept_code='A'))
+
     def test_the_other_end(self):
         response = self.send('put', self.mapping.uri, {
             'from_concept_url': self.other_concept.uri, 'update_comment': 'Changed'})

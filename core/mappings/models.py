@@ -411,7 +411,8 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
             if not (requested_url and previous_url):
                 return False
             resolved_url = separate_version(resolved_url)[1]
-            if resolved_url == previous_url:
+            if resolved_url == previous_url or (  # an OCL path no repo has, kept as it was sent
+                    resolved_url.startswith('/') and resolved_url.strip('/') == previous_url.strip('/')):
                 return False
             # a repo is named by its versionless URL once resolved, so only a differently spelled one is looked up
             return resolved_url != separate_version(get_source(previous_url)[1])[1]
