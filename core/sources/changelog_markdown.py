@@ -875,13 +875,13 @@ class ChangelogMarkdownGenerator:
         normalized = dict(mapping or {})
         if mapping_id and not normalized.get('id'):
             normalized['id'] = mapping_id
-        if from_concept and not normalized.get('from_concept'):
+        if from_concept and (from_concept.startswith('/') or not normalized.get('from_concept')):
             normalized['from_concept'] = from_concept
         return normalized
 
     def _add_mapping_to_collection(self, collection, mapping, mapping_id=None, from_concept=None):
         normalized = self._normalize_mapping(mapping, mapping_id=mapping_id, from_concept=from_concept)
-        key = normalized.get('id') or (
+        key = normalized.get('id') and f'{normalized.get("source") or ""}{normalized["id"]}' or (
             f'{from_concept or ""}:{normalized.get("to_source") or ""}:'
             f'{normalized.get("to_concept") or ""}:{normalized.get("map_type") or ""}'
         )
@@ -1141,16 +1141,16 @@ class ChangelogMarkdownGenerator:
         """
         if not concept_id:
             return ''
+        # Prefer the TermBrowser (WEB_URL, hash-routed) so readers land on a
+        # browsable page; the API URL requires token auth in a browser.
+        web_base = getattr(settings, 'WEB_URL', None)
+        base = f'{web_base.rstrip("/")}/#' if web_base else getattr(settings, 'API_BASE_URL', '')
+        if concept_id.startswith('/'):  # an address, where several sources share the id
+            parts = concept_id.strip('/').split('/')
+            return f'[#{parts[-1]} ({parts[1]}/{parts[3]})]({base}{concept_id})'
         version_uri = version_uri if version_uri is not None else self._v2_meta.get('uri', '')
         if version_uri:
-            # Prefer the TermBrowser (WEB_URL, hash-routed) so readers land on a
-            # browsable page; the API URL requires token auth in a browser.
-            web_base = getattr(settings, 'WEB_URL', None)
-            if web_base:
-                url = f'{web_base.rstrip("/")}/#{version_uri}concepts/{concept_id}/'
-            else:
-                url = f'{getattr(settings, "API_BASE_URL", "")}{version_uri}concepts/{concept_id}/'
-            return f'[#{concept_id}]({url})'
+            return f'[#{concept_id}]({base}{version_uri}concepts/{concept_id}/)'
         return f'#{concept_id}'
 
     @staticmethod
