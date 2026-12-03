@@ -939,6 +939,22 @@ class MappingSavedNameTest(OCLAPITestCase):
                     self.update(to_source_url=source_url, to_concept_code=code, external_id=str(index)), 'Of A')
         self.assertIsNone(self.update(to_source_url=f'{url}2', to_concept_code='A+'))
 
+    def test_spellings_of_a_code(self):
+        url = '/orgs/elsewhere/sources/S/'
+        for stored, sent, name in [
+                ('A+', 'A+', 'Of A'), ('A+', 'A%2B', 'Of A'), ('A%2B', 'A+', 'Of A'),
+                ('A+B', 'A B', 'Of A'), ('A%20B', 'A B', 'Of A'), ('A+', 'A', None), ('A+B', 'AB', None)]:
+            with self.subTest(stored=stored, sent=sent):
+                Mapping.objects.filter(id=self.mapping.id).update(
+                    to_concept=None, to_concept_code=stored, to_concept_name='Of A', to_source_url=url)
+                self.assertEqual(self.update(
+                    to_source_url=url, to_concept_code=sent, external_id=f'{stored} {sent}'), name)
+
+    def test_two_concepts_whose_codes_read_the_same(self):
+        concepts = [ConceptFactory(parent=self.source, mnemonic=mnemonic) for mnemonic in ('A%2fB', 'A%2FB')]
+        self.assertEqual(self.update(to_concept_url=concepts[0].uri, to_concept_name='First'), 'First')
+        self.assertIsNone(self.update(to_concept_url=concepts[1].uri, map_type='NARROWER-THAN'))
+
     def test_from_one_ocl_does_not_have_to_one_it_has_with_the_same_code(self):
         url, code = '/orgs/elsewhere/sources/S/', self.concept.mnemonic
         self.assertEqual(self.update(to_source_url=url, to_concept_code=code, to_concept_name='Elsewhere'), 'Elsewhere')

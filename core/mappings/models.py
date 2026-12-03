@@ -457,11 +457,14 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
             """
             if not name or not self.versioned_object_id:  # none to keep, or a new mapping
                 return name
+            previous_id, concept_id = (get(concept, 'versioned_object_id') for concept, _, _ in (previous, current))
+            if previous_id and concept_id:
+                return name if previous_id == concept_id else None
             (previous_url, previous_code), (url, code) = (
                 (concept.parent.uri, concept.mnemonic) if get(concept, 'parent_id') else (url, code)
                 for concept, url, code in (previous, current))
-            is_another_code = previous_code and code and (
-                decode_string(previous_code, False) != decode_string(code, False))
+            is_another_code = previous_code and code and all(  # a plus is one, or an older mapping's space
+                decode_string(previous_code, plus) != decode_string(code, plus) for plus in (False, True))
             return None if is_another_code or has_moved(url, previous_url, url) else name
 
         previous_from_concept, previous_to_concept = self.from_concept, self.to_concept
