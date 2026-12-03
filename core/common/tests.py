@@ -360,6 +360,7 @@ class OCLAPITestCase(APITestCase, BaseTestCase):
     def setUp(self):
         super().setUp()
         self.maxDiff = None
+        set_current_user(lambda self: None)  # an earlier test's request leaves its user on the thread
 
 
 class OCLTestCase(TestCase, BaseTestCase):
@@ -383,6 +384,7 @@ class OCLTestCase(TestCase, BaseTestCase):
     def setUp(self):
         super().setUp()
         self.maxDiff = None
+        set_current_user(lambda self: None)  # an earlier test's request leaves its user on the thread
 
 
 class IdentifierSerializerTest(OCLTestCase):
