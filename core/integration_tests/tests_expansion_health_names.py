@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 
+from core.collections.health import RULES_VERSION
 from core.collections.models import Collection, Expansion
 from core.collections.tests.factories import ExpansionFactory, OrganizationCollectionFactory
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
@@ -114,6 +115,18 @@ class ExpansionHealthNamesTest(AccessTestMixin, OCLAPITestCase):
                         sources.values() if sees_all else [sources['shown']]))})
                 self.check_health(user, health)
 
+    def test_deleted_versions_stored_under_earlier_rules(self):
+        """They were one list, whatever access each had."""
+        self.create_source('shown', ACCESS_TYPE_VIEW)
+        url = f'{self.other_org.uri}sources/shown/v1/'
+        health = {'state': 'unhealthy', 'head_resolved_repositories': [], 'multiple_named_versions': [],
+                  'reasons': [{'code': 'locked_version_deleted', 'count': 1, 'versions': [url]}], 'rules_version': 3}
+        Expansion.objects.filter(id=self.expansion.id).update(health=health, health_is_current=True)
+        for user, sees_all in self.readers():
+            with self.subTest(user=user):
+                self.check_health(user, {
+                    **health, 'reasons': [{**health['reasons'][0], 'versions': [url] if sees_all else []}]})
+
     def test_a_page_reads_the_access_of_what_its_healths_name_at_once(self):
         def count_queries():
             with CaptureQueriesContext(connection) as queries:
@@ -124,7 +137,8 @@ class ExpansionHealthNamesTest(AccessTestMixin, OCLAPITestCase):
             source = self.create_source(f'named{index}', ACCESS_TYPE_VIEW if index % 2 else ACCESS_TYPE_NONE)
             ExpansionFactory(collection_version=self.collection, mnemonic=f'e{index}', health={
                 'state': 'unhealthy', 'head_resolved_repositories': [source.uri], 'multiple_named_versions': [],
-                'reasons': [{'code': 'locked_version_deleted', 'count': 1, 'versions': [f'{source.uri}v1/']}]})
+                'reasons': [{'code': 'locked_version_deleted', 'count': 1, 'versions': [f'{source.uri}v1/']}],
+                'rules_version': RULES_VERSION})
         create_expansion(0)
         count_queries()
         before = count_queries()

@@ -589,13 +589,14 @@ def without_hidden_repositories(health, access):
             for reason in health.get('reasons') or []]}
 
 
-def name_deleted_versions(reason, access):
+def name_deleted_versions(reason, access, rules_version):
     """The reason that counts deleted versions, with those the reader may know. They can't be asked any more: one that
     was public shows to who can view its repository, and any to its repository's owner or organization's members"""
-    public = reason.get('versions') or []
+    versions = reason.get('versions') or []
+    public = versions if (rules_version or 0) >= 4 else []  # before, they were one list, whatever their access was
     return {
         **{key: value for key, value in reason.items() if key != 'private_versions'},
-        'versions': sorted(url for url in public + (reason.get('private_versions') or []) if access.is_staff or (
+        'versions': sorted(url for url in versions + (reason.get('private_versions') or []) if access.is_staff or (
             url in public and access.can_view_url(drop_version(url))) or access.is_insider_of_url(url))}
 
 
@@ -613,8 +614,8 @@ def get_health_for(health, access):
         return health
     if any(reason.get('code') == 'locked_version_deleted' for reason in health.get('reasons') or []):
         health = {**health, 'reasons': [
-            name_deleted_versions(reason, access) if reason.get('code') == 'locked_version_deleted' else reason
-            for reason in health['reasons']]}
+            name_deleted_versions(reason, access, health.get('rules_version'))
+            if reason.get('code') == 'locked_version_deleted' else reason for reason in health['reasons']]}
     if access.is_staff:
         return health
     return without_hidden_repositories(with_hidden_value_sets_unresolved(health, access), access)
