@@ -16,7 +16,7 @@ from core.concepts.tests.factories import ConceptFactory
 from core.mappings.models import Mapping
 from core.mappings.search import MappingFacetedSearch
 from core.mappings.tests.factories import MappingFactory
-from core.sources import summary_cache
+from core.repos.models import RepoCache
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.tasks.models import Task
@@ -106,8 +106,8 @@ class SummaryCacheMixin:
         self.refills = fakeredis.FakeRedis(server=fakeredis.FakeServer())
         for target, kwargs in (
                 ('core.common.models.cache', {'new': self.cache}),
-                ('core.sources.summary_cache.cache', {'new': self.cache}),
-                ('core.sources.summary_cache.get_redis_connection', {'return_value': self.refills}),
+                ('core.repos.models.cache', {'new': self.cache}),
+                ('core.repos.models.get_redis_connection', {'return_value': self.refills}),
         ):
             patcher = patch(target, **kwargs)
             patcher.start()
@@ -128,9 +128,9 @@ class SummaryCacheMixin:
         """As if the short wait after a hard delete or a refill had passed"""
         self.cache.data = {
             key: value for key, value in self.cache.data.items()
-            if self.cache.timeouts[key] > summary_cache.SETTLE_TIMEOUT}
+            if self.cache.timeouts[key] > RepoCache.SETTLE_TIMEOUT}
         self.refills.zremrangebyscore(
-            summary_cache.REFILLS_KEY, '-inf', time.time() + summary_cache.SETTLE_TIMEOUT)
+            RepoCache.REFILLS_KEY, '-inf', time.time() + RepoCache.SETTLE_TIMEOUT)
 
     def assert_computed(self, times):
         self.assertEqual((self.concepts.call_count, self.mappings.call_count), (times, times))
@@ -298,7 +298,7 @@ class SourceSummaryCacheViewTest(SummaryCacheMixin, OCLAPITestCase):
         self.assert_computed(1)
 
     def test_a_command_runs_without_the_cache(self):
-        with patch('core.sources.summary_cache.cache', DownCache()), \
+        with patch('core.repos.models.cache', DownCache()), \
                 patch(SEARCH_INDEX_COMMAND, return_value=None) as handle:
             call_command('search_index', '--populate', '-f')
 
@@ -393,7 +393,7 @@ class SourceSummaryCacheViewTest(SummaryCacheMixin, OCLAPITestCase):
         user = UserProfileFactory()
         for calls in (None, ('get',), ('add',), ('set',), ('get', 'set', 'add')):
             self.cache.data.clear()
-            with patch('core.sources.summary_cache.cache', DownCache(self.cache, calls)):
+            with patch('core.repos.models.cache', DownCache(self.cache, calls)):
                 response = self.get_summary(user=user)
 
                 self.assertEqual(response.status_code, 200)
@@ -480,7 +480,7 @@ class SourceSummaryWarmTest(SummaryCacheMixin, OCLTestCase):
 class OverlappingRefillsTest(SummaryCacheMixin, OCLTestCase):
     """Two refills, with a step of one between every two cache calls of the other"""
     def is_saving(self):
-        return bool(summary_cache.get_key(self.version.get_breakdown_cache_prefix('concepts')))
+        return bool(self.version.get_breakdown_cache('concepts').get_key())
 
     def interleave(self, step, interruption):
         """Yields once per cache call of step, with interruption run before it, until step has no more calls"""
@@ -495,79 +495,79 @@ class OverlappingRefillsTest(SummaryCacheMixin, OCLTestCase):
             at += 1
 
     def interrupted(self, step, calls, at, interruption):
-        with patch('core.sources.summary_cache.cache', Interrupting(self.cache, calls, at, interruption)), \
-                patch('core.sources.summary_cache.get_redis_connection',
+        with patch('core.repos.models.cache', Interrupting(self.cache, calls, at, interruption)), \
+                patch('core.repos.models.get_redis_connection',
                       return_value=Interrupting(self.refills, calls, at, interruption)):
             step()
         if at > len(calls):
             interruption()
 
     def test_one_starts_while_the_other_ends(self):
-        for run in self.interleave(lambda: summary_cache.end_index_refill('a'),
-                                   lambda: summary_cache.start_index_refill('b')):
-            summary_cache.start_index_refill('a')
+        for run in self.interleave(lambda: RepoCache.end_index_refill('a'),
+                                   lambda: RepoCache.start_index_refill('b')):
+            RepoCache.start_index_refill('a')
             run()
             self.settle()
             self.assertFalse(self.is_saving())
 
-            summary_cache.end_index_refill('b')
+            RepoCache.end_index_refill('b')
             self.assertFalse(self.is_saving())
             self.settle()
             self.assertTrue(self.is_saving())
 
     def test_both_end_at_once(self):
-        for run in self.interleave(lambda: summary_cache.end_index_refill('a'),
-                                   lambda: summary_cache.end_index_refill('b')):
-            summary_cache.start_index_refill('a')
-            summary_cache.start_index_refill('b')
+        for run in self.interleave(lambda: RepoCache.end_index_refill('a'),
+                                   lambda: RepoCache.end_index_refill('b')):
+            RepoCache.start_index_refill('a')
+            RepoCache.start_index_refill('b')
             run()
             self.assertFalse(self.is_saving())
             self.settle()
             self.assertTrue(self.is_saving())
 
     def test_both_start_at_once(self):
-        for run in self.interleave(lambda: summary_cache.start_index_refill('a'),
-                                   lambda: summary_cache.start_index_refill('b')):
+        for run in self.interleave(lambda: RepoCache.start_index_refill('a'),
+                                   lambda: RepoCache.start_index_refill('b')):
             run()
-            summary_cache.end_index_refill('a')
+            RepoCache.end_index_refill('a')
             self.settle()
             self.assertFalse(self.is_saving())
 
-            summary_cache.end_index_refill('b')
+            RepoCache.end_index_refill('b')
             self.settle()
             self.assertTrue(self.is_saving())
 
     def test_a_key_read_while_a_refill_starts_is_dropped_by_it(self):
         keys = []
-        prefix = self.version.get_breakdown_cache_prefix('concepts')
-        for run in self.interleave(lambda: keys.append(summary_cache.get_key(prefix)),
-                                   lambda: summary_cache.start_index_refill('a')):
+        repo_cache = self.version.get_breakdown_cache('concepts')
+        for run in self.interleave(lambda: keys.append(repo_cache.get_key()),
+                                   lambda: RepoCache.start_index_refill('a')):
             keys.clear()
             run()
             self.settle()
-            summary_cache.end_index_refill('a')
+            RepoCache.end_index_refill('a')
             self.settle()
 
-            self.assertNotIn(summary_cache.get_key(prefix), keys)
+            self.assertNotIn(repo_cache.get_key(), keys)
 
     def test_an_entry_lost_midway_is_kept_again_at_the_end(self):
-        summary_cache.start_index_refill('a')
+        RepoCache.start_index_refill('a')
         self.refills.flushall()
-        summary_cache.end_index_refill('a')
+        RepoCache.end_index_refill('a')
 
         self.assertFalse(self.is_saving())
 
     def test_a_refill_that_never_ended_is_given_up_on(self):
-        summary_cache.start_index_refill('a')
-        with patch('core.sources.summary_cache.time') as clock:
-            clock.time.return_value = time.time() + summary_cache.REFILL_TIMEOUT + 1
+        RepoCache.start_index_refill('a')
+        with patch('core.repos.models.time') as clock:
+            clock.time.return_value = time.time() + RepoCache.REFILL_TIMEOUT + 1
             self.assertTrue(self.is_saving())
 
     def test_without_redis(self):
-        with patch('core.sources.summary_cache.get_redis_connection', side_effect=ConnectionError):
-            summary_cache.start_index_refill('a')
+        with patch('core.repos.models.get_redis_connection', side_effect=ConnectionError):
+            RepoCache.start_index_refill('a')
             self.assertFalse(self.is_saving())
-            summary_cache.end_index_refill('a')
+            RepoCache.end_index_refill('a')
 
 
 class SourceSummaryHardDeleteTest(SummaryCacheMixin, OCLTestCase):
@@ -608,7 +608,7 @@ class SourceSummaryHardDeleteTest(SummaryCacheMixin, OCLTestCase):
 
     def test_deleting_a_queryset_drops_it_once(self):
         queryset = Concept.objects.filter(versioned_object_id=self.concept.id)
-        with patch.object(summary_cache, 'forget', wraps=summary_cache.forget) as forget:
+        with patch.object(RepoCache, 'forget', autospec=True, side_effect=RepoCache.forget) as forget:
             self.delete(queryset)
         self.read()
 
@@ -709,7 +709,7 @@ class SourceSummaryHardDeleteTest(SummaryCacheMixin, OCLTestCase):
         self.assertEqual(self.cache.data, before)
 
     def test_a_delete_succeeds_without_the_cache(self):
-        with patch('core.sources.summary_cache.cache', DownCache()):
+        with patch('core.repos.models.cache', DownCache()):
             self.delete(Concept.objects.get(id=self.concept.id))
 
         self.assertFalse(Concept.objects.filter(id=self.concept.id).exists())

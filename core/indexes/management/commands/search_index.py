@@ -2,7 +2,7 @@ import uuid
 
 from django_elasticsearch_dsl.management.commands import search_index
 
-from core.sources import summary_cache
+from core.repos.models import RepoCache
 
 
 class Command(search_index.Command):
@@ -11,8 +11,8 @@ class Command(search_index.Command):
         if options['action'] not in ('populate', 'rebuild', 'delete'):
             return super().handle(*args, **options)
         refill = uuid.uuid4().hex
-        summary_cache.start_index_refill(refill)
+        RepoCache.start_index_refill(refill)
         try:
             return super().handle(*args, **options)
         finally:
-            summary_cache.end_index_refill(refill)
+            RepoCache.end_index_refill(refill)
