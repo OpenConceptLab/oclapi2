@@ -518,6 +518,19 @@ class ExpandCases(OpsCorpusMixin):
         self.assertEqual(found['total'], before.data['expansion']['total'])
         self.assertIn(f'{CIEL}|v2', str(found['parameter']))
 
+    def test_a_concept_deleted_while_a_request_is_answered_is_left_out_of_the_page(self):
+        """In an expansion that keeps versions apart, as in any other"""
+        Expansion.objects.filter(id=self.fevers_v1.expansion.id).update(versions_apart=True)
+        used_by = Expander.used
+
+        def deleted_first(expander):
+            found = used_by(expander)
+            Concept.objects.filter(id=self.infectious.id).delete()
+            return found
+        with patch.object(Expander, 'used', autospec=True, side_effect=deleted_first):
+            found = self.expansion(self.expand(url=FEVERS))
+        self.assertEqual([item['code'] for item in found['contains']], ['103', 'batch'])
+
     def test_rows_of_no_versioned_object_are_each_listed(self):
         """In an expansion that keeps versions apart, a row that names none is a concept of its own"""
         rows = [ConceptFactory(parent=self.ciel, mnemonic=code) for code in ('n1', 'n2')]
