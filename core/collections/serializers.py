@@ -18,7 +18,7 @@ from core.common.constants import HEAD, DEFAULT_ACCESS_TYPE, NAMESPACE_REGEX, IN
     INCLUDE_CLIENT_CONFIGS, INVALID_EXPANSION_URL, INCLUDE_STATES, INCLUDE_TASKS, INCLUDE_RESOLVED_REPO_VERSIONS, \
     INCLUDE_EXTERNAL_EXPORTS, INCLUDE_LATEST_RELEASED_VERSION, VERSION_EXPORT_EXCLUDED_FIELDS
 from core.common.serializers import AbstractRepoResourcesSerializer, AbstractResourceSerializer, PublicAccessField, \
-    RepoVerificationSerializerMixin, RequesterVersionsMixin, ExportedVersionMixin
+    RepoVerificationSerializerMixin, RequesterVersionsMixin
 from core.common.utils import get_truthy_values
 from core.orgs.models import Organization
 from core.settings import DEFAULT_LOCALE
@@ -700,7 +700,7 @@ class CollectionReferenceDetailSerializer(CollectionReferenceSerializer):
         )
 
 
-class CollectionVersionExportSerializer(ExportedVersionMixin, CollectionVersionDetailSerializer):
+class CollectionVersionExportSerializer(CollectionVersionDetailSerializer):
     collection = JSONField(source='snapshot')
 
     class Meta:

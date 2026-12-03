@@ -177,18 +177,16 @@ class NestedVersionsTest(ViewableVersionsMixin, OCLAPITestCase):
                 self.assertEqual([version['previous_version_url'] for version in versions], [
                     self.collection.uri + ('2/' if is_insider else '1/')])
 
-    def test_an_export_names_the_previous_version_its_readers_can_view(self):
+    def test_an_export_names_the_previous_version_everyone_can_view(self):
+        """A private version's too: its file stays when the version is made public."""
         for repo, serializer in [
                 (self.source, SourceVersionExportSerializer), (self.collection, CollectionVersionExportSerializer)]:
             for version, previous in [('3', '1/'), ('2', '1/'), ('1', '')]:
-                with self.subTest(repo=repo, version=version):
-                    self.assertEqual(
-                        serializer(repo.versions.get(version=version)).data['previous_version_url'],
-                        repo.uri + previous)
-            # only insiders read a private version's
-            version = repo.versions.get(version='3')
-            version.public_access = ACCESS_TYPE_NONE
-            self.assertEqual(serializer(version).data['previous_version_url'], repo.uri + '2/')
+                for public_access in (ACCESS_TYPE_VIEW, ACCESS_TYPE_NONE):
+                    with self.subTest(repo=repo, version=version, public_access=public_access):
+                        exported = repo.versions.get(version=version)
+                        exported.public_access = public_access
+                        self.assertEqual(serializer(exported).data['previous_version_url'], repo.uri + previous)
 
 
 class VersionFilterListTest(ViewableVersionsMixin, OCLAPITestCase):
@@ -293,16 +291,38 @@ class LatestReleaseTest(LatestReleaseMixin, OCLAPITestCase):
                     self.get(f'{url}{other}/$cascade/', user, 404)
 
     def test_a_collection_s_cascade_starts_from_a_concept_of_the_version_the_url_names(self):
+        """HEAD's when it names none; any expansion of the version can hold the concept."""
+        concept1, concept2 = [
+            Concept.objects.get(mnemonic=mnemonic, is_latest_version=True) for mnemonic in ('concept1', 'concept2')]
         head_expansion = ExpansionFactory(collection_version=self.collection)
         Collection.objects.filter(id=self.collection.id).update(expansion_uri=head_expansion.uri)
-        head_expansion.concepts.add(Concept.objects.get(mnemonic='concept1', is_latest_version=True))
-        for user, _ in self.others_and_insiders():
+        head_expansion.concepts.add(concept1)
+        for user, is_insider in self.others_and_insiders():
             for path, status_code in [
-                    ('concepts/concept1/', 200), ('concepts/concept2/', 404), ('1/concepts/concept1/', 200),
-                    ('1/concepts/concept2/', 404)]:
+                    ('concepts/concept1/$cascade/', 200), ('concepts/concept2/$cascade/', 404),
+                    ('1/concepts/concept1/$cascade/', 200), ('1/concepts/concept2/$cascade/', 404),
+                    ('2/concepts/concept2/$cascade/', 200 if is_insider else 404),
+                    ('concepts/concept2/$cascade/?version=2', 200 if is_insider else 404)]:
                 with self.subTest(user=user, path=path):
-                    self.get(f'{self.collection.uri}{path}$cascade/', user, status_code)
-        self.get(f'{self.collection.uri}2/concepts/concept2/$cascade/', self.outsider, 403)
+                    self.get(self.collection.uri + path, user, status_code)
+
+        other = ExpansionFactory(collection_version=self.collection, mnemonic='other')
+        other.concepts.add(concept1, concept2)
+        self.get(f'{self.collection.uri}concepts/concept1/$cascade/', self.outsider)  # held twice, one concept
+        self.get(f'{self.collection.uri}concepts/concept2/$cascade/', self.outsider)
+        for expansion, status_code in [(head_expansion, 404), (other, 200)]:
+            self.get(f'{expansion.uri}concepts/concept2/$cascade/', self.outsider, status_code)
+
+    def test_a_collection_s_cascade_of_a_code_two_of_its_sources_have(self):
+        version = self.collection.versions.get(version='1')
+        concept = ConceptFactory(mnemonic='concept1', parent=OrganizationSourceFactory(organization=self.org))
+        version.expansion.concepts.add(concept)
+        url = f'{version.uri}concepts/concept1/$cascade/'
+        self.get(url, self.outsider, 409)
+        self.assertEqual(
+            self.get(f'{url}?source={concept.parent.mnemonic}', self.outsider).data['entry'][0]['url'], concept.uri)
+        Concept.objects.filter(id=concept.id).update(is_active=False)
+        self.get(url, self.outsider)
 
     def test_a_version_named_in_the_query_string(self):
         for version in ('1', '2'):  # an item is read by its HEAD row there

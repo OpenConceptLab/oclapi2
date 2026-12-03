@@ -13,7 +13,7 @@ from core.common.constants import DEFAULT_ACCESS_TYPE, NAMESPACE_REGEX, HEAD, \
     INCLUDE_SUMMARY, INCLUDE_CLIENT_CONFIGS, INCLUDE_HIERARCHY_ROOT, INCLUDE_STATES, INCLUDE_TASKS, \
     INCLUDE_EXTERNAL_EXPORTS, INCLUDE_LATEST_RELEASED_VERSION, VERSION_EXPORT_EXCLUDED_FIELDS
 from core.common.serializers import AbstractRepoResourcesSerializer, AbstractResourceSerializer, PublicAccessField, \
-    RepoVerificationSerializerMixin, RequesterVersionsMixin, ExportedVersionMixin, get_requester_context
+    RepoVerificationSerializerMixin, RequesterVersionsMixin, get_requester_context
 from core.common.utils import get_truthy_values
 from core.orgs.models import Organization
 from core.settings import DEFAULT_LOCALE
@@ -610,7 +610,7 @@ class SourceVersionDetailSerializer(
         return ret
 
 
-class SourceVersionExportSerializer(ExportedVersionMixin, SourceVersionDetailSerializer):
+class SourceVersionExportSerializer(SourceVersionDetailSerializer):
     source = JSONField(source='snapshot')
 
     class Meta:

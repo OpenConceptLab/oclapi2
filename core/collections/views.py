@@ -1377,8 +1377,18 @@ class CollectionVersionConceptRetrieveView(CollectionVersionResourceRetrieveView
 
 
 class CollectionVersionConceptCascadeView(ConceptCascadeView, CollectionVersionConceptRetrieveView):
-    def get_queryset(self):  # the expansion's, as ConceptCascadeView's own is every version's
-        return CollectionVersionConceptRetrieveView.get_queryset(self)
+    def get_queryset(self):
+        """The version's, or HEAD's when none is named: any of its expansions', unless the URL names one."""
+        if 'expansion' in self.kwargs:
+            expansions = [self.get_expansion()]
+        else:
+            version = get_object_or_404(self.get_base_queryset())
+            if not version.has_view_access(self.request.user):
+                raise Http404()  # as set_cascade_repo answers
+            expansions = version.expansions.all()
+        concept_ids = Expansion.concepts.through.objects.filter(expansion__in=expansions).values('concept_id')
+        return Concept.get_base_queryset(
+            {**self.params, 'collection': None, 'version': None}).filter(id__in=concept_ids)
 
     def get_object(self, queryset=None):
         return CollectionVersionConceptRetrieveView.get_object(self, queryset)
