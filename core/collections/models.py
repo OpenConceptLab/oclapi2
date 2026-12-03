@@ -1993,6 +1993,7 @@ def default_expansion_parameters():
 class Expansion(VersionCompareMixin, BaseResourceModel):
     # expansions are rebuilt in place and are too dynamic to be worth persisting a changelog for
     PERSIST_CHANGELOG = False
+    COMPARES_HEAD_AS_NEWEST = False  # an expansion's is_head means it's the default, which can be the older one
     SYSTEM_VERSION_UNRESOLVED_TYPE = SYSTEM_VERSION_PARAMETER_TYPE
     REPO_VERSION_RELATIONS = (
         'explicit_source_versions', 'evaluated_source_versions',

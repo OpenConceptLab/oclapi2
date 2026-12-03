@@ -5812,6 +5812,37 @@ class ExpansionsComparisonViewTest(OCLAPITestCase):
         self.assertEqual(response.data['meta']['version2']['uri'], expansion2.uri)
         self.assertEqual(response.data['concepts']['new'], {'total': 1, 'mnemonic': ['concept2']})
 
+    def test_post_puts_the_older_expansion_first_whichever_is_the_default(self):
+        collection = OrganizationCollectionFactory()
+        older = ExpansionFactory(collection_version=collection, mnemonic='older')
+        newer = ExpansionFactory(collection_version=collection, mnemonic='newer')
+        concept1 = ConceptFactory(mnemonic='concept1')
+        concept2 = ConceptFactory(mnemonic='concept2')
+        older.concepts.add(concept1)
+        newer.concepts.add(concept1, concept2)
+        for concept in Concept.objects.all():
+            concept.set_checksums()
+        token = collection.created_by.get_token()
+
+        for default in (older, newer):
+            collection.expansion_uri = default.uri
+            collection.save()
+            for expansion1, expansion2 in ((older, newer), (newer, older)):
+                for operation in ('$compare', '$changelog'):
+                    with self.subTest(default=default.mnemonic, first=expansion1.mnemonic, operation=operation):
+                        response = self.client.post(
+                            f'/collections/expansions/{operation}/?inline=true&verbosity=2',
+                            {'expansion1': expansion1.uri, 'expansion2': expansion2.uri},
+                            HTTP_AUTHORIZATION=f'Token {token}', format='json')
+
+                        self.assertEqual(response.status_code, 200)
+                        meta = response.data['meta']
+                        self.assertEqual(
+                            (meta['version1']['uri'], meta['version2']['uri']), (older.uri, newer.uri))
+                        added = response.data['concepts']['new']
+                        self.assertEqual(added['mnemonic'] if operation == '$compare' else list(added), ['concept2'])
+                        self.assertFalse(response.data['concepts'].get('removed'))
+
 
 class CollectionReferencesPreviewPermissionTest(OCLAPITestCase):
     def setUp(self):
