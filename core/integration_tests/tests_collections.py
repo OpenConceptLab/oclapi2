@@ -19,7 +19,8 @@ from core.collections.serializers import CollectionVersionExportSerializer, Coll
 from core.collections.tests.factories import OrganizationCollectionFactory, UserCollectionFactory, ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
 from core.common.tasks import export_collection, delete_s3_objects, add_references, \
-    update_collection_active_concepts_count, update_collection_active_mappings_count
+    update_collection_active_concepts_count, update_collection_active_mappings_count, seed_children_to_expansion, \
+    readd_references_to_expansion_on_references_removal
 from core.common.tests import OCLAPITestCase
 from core.integration_tests.tests_access_control import PrivateHeadVersionAccessMixin
 from core.common.utils import get_latest_dir_in_path, drop_version, get_export_key_pattern
@@ -991,6 +992,121 @@ class CollectionReferencesViewTest(OCLAPITestCase):
         self.collection.refresh_from_db()
         self.assertEqual(self.collection.expansion.concepts.count(), 3)
         self.assertEqual((self.collection.active_concepts, self.collection.active_mappings), (2, 1))
+
+    def add_members_to_recount(self):
+        # 2 active members, stored as 5 so only a recount gives 2
+        other = ConceptFactory()
+        self.collection.add_expressions({'expressions': [other.uri]}, self.user)
+        Collection.objects.filter(id=self.collection.id).update(active_concepts=5, active_mappings=5)
+        return other
+
+    def assert_active_counts(self, concepts, mappings):
+        self.collection.refresh_from_db()
+        self.assertEqual((self.collection.active_concepts, self.collection.active_mappings), (concepts, mappings))
+
+    def delete_references_via_api(self, data):
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.delete(
+                self.collection.uri + 'references/', data, HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+        self.assertEqual(response.status_code, 204)
+
+    def test_delete_by_expression_recounts(self):
+        other = self.add_members_to_recount()
+
+        self.delete_references_via_api({'expressions': [other.uri]})
+
+        self.assertEqual(self.collection.expansion.concepts.count(), 1)
+        self.assert_active_counts(1, 0)
+
+    def test_delete_by_id_recounts(self):
+        self.add_members_to_recount()
+
+        self.delete_references_via_api({'ids': [self.reference.id]})
+
+        self.assertEqual(self.collection.expansion.concepts.count(), 1)
+        self.assert_active_counts(1, 0)
+
+    def test_delete_all_recounts(self):
+        self.add_members_to_recount()
+
+        self.delete_references_via_api({'expressions': '*'})
+
+        self.assertEqual(self.collection.expansion.concepts.count(), 0)
+        self.assert_active_counts(0, 0)
+
+    def queued_counts(self, call):
+        """The count tasks queued for this collection before and after the call commits"""
+        published = []
+
+        def record(task, *args, **kwargs):
+            published.append((task.name, args[0] if args else kwargs.get('args')))
+
+        def get_counts():
+            return sorted(entry for entry in published if entry[0].endswith('_count'))
+
+        with override_settings(TEST_MODE=False), \
+                patch.object(AsyncTask, 'apply_async', autospec=True, side_effect=record), \
+                patch.object(QueueOnceCustomTask, 'apply_async', autospec=True, side_effect=record):
+            with self.captureOnCommitCallbacks(execute=True):
+                call()
+                before = get_counts()
+        return before, get_counts()
+
+    def count_tasks(self):
+        return sorted((task.name, (self.collection.id,)) for task in [
+            update_collection_active_concepts_count, update_collection_active_mappings_count])
+
+    def test_removing_references_queues_the_counts_once_it_commits(self):
+        for expressions in [[self.concept.uri], '*']:
+            before, after = self.queued_counts(
+                lambda expressions=expressions: self.collection.delete_references(expressions))
+
+            self.assertEqual(before, [])
+            self.assertEqual(after, self.count_tasks())
+
+    def test_removing_no_references_queues_no_count(self):
+        _, after = self.queued_counts(lambda: self.collection.delete_references(['/unknown/']))
+
+        self.assertEqual(after, [])
+        self.assertTrue(self.collection.references.exists())
+
+    @patch('core.collections.models.Expansion.update_collection_counts', Mock(side_effect=ValueError('no read')))
+    def test_a_failed_recount_leaves_the_health_updated(self):
+        with patch('core.collections.models.Expansion.update_health') as health_mock, \
+                self.assertRaisesMessage(ValueError, 'no read'):
+            seed_children_to_expansion(self.expansion.id, False, True)
+        health_mock.assert_called_once()
+
+        with patch('core.collections.models.Expansion.mark_health_out_of_date') as health_mock, \
+                self.assertRaisesMessage(ValueError, 'no read'):
+            readd_references_to_expansion_on_references_removal(self.expansion.id, [0])
+        health_mock.assert_called_once()
+
+    def test_readding_references_after_a_removal_queues_the_counts(self):
+        # it changes members after the removal's own count may have run
+        _, after = self.queued_counts(
+            lambda: readd_references_to_expansion_on_references_removal(self.expansion.id, [0]))
+
+        self.assertEqual(after, self.count_tasks())
+
+    def test_readding_references_to_an_expansion_that_isnt_the_default_queues_no_count(self):
+        expansion = ExpansionFactory(collection_version=self.collection, mnemonic='other')
+
+        _, after = self.queued_counts(lambda: readd_references_to_expansion_on_references_removal(expansion.id, [0]))
+
+        self.assertEqual(after, [])
+
+    def test_rebuilding_the_default_expansion_queues_the_counts(self):
+        _, after = self.queued_counts(lambda: seed_children_to_expansion(self.expansion.id, False, True))
+
+        self.assertEqual(after, self.count_tasks())
+
+    def test_rebuilding_another_expansion_queues_no_count(self):
+        expansion = ExpansionFactory(collection_version=self.collection, mnemonic='other')
+
+        _, after = self.queued_counts(lambda: seed_children_to_expansion(expansion.id, False, True))
+
+        self.assertEqual(after, [])
 
     def test_put_200_specific_expression(self):  # pylint: disable=too-many-statements
         response = self.client.put(
@@ -3138,6 +3254,35 @@ class CollectionVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
 
         self.collection_v1.refresh_from_db()
         self.assertEqual(self.collection_v1.expansion_uri, own_expansion.uri)
+
+    def put_expansion_url(self, version, expansion):
+        response = self.client.put(
+            version.uri, {'expansion_url': expansion.uri}, HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+        self.assertEqual(response.status_code, 200)
+
+    def test_put_expansion_url_recounts(self):
+        first = ExpansionFactory(collection_version=self.collection_v1, mnemonic='first')
+        first.concepts.set([ConceptFactory(), ConceptFactory()])
+        first.mappings.set([MappingFactory()])
+        second = ExpansionFactory(collection_version=self.collection_v1, mnemonic='second')
+        second.concepts.set([ConceptFactory()])
+
+        for expansion, counts in [(first, (2, 1)), (second, (1, 0))]:  # first one set, then another one
+            with self.subTest(expansion=expansion.mnemonic):
+                self.put_expansion_url(self.collection_v1, expansion)
+
+                self.collection_v1.refresh_from_db()
+                self.assertEqual((self.collection_v1.active_concepts, self.collection_v1.active_mappings), counts)
+
+    def test_put_same_expansion_url_does_not_recount(self):
+        expansion = ExpansionFactory(collection_version=self.collection_v1)
+        self.collection_v1.expansion_uri = expansion.uri
+        self.collection_v1.save()
+
+        with patch('core.collections.models.Collection.update_children_counts') as recount_mock:
+            self.put_expansion_url(self.collection_v1, expansion)
+
+        recount_mock.assert_not_called()
 
     @patch('core.common.models.delete_s3_objects')
     def test_delete(self, delete_s3_objects_mock):

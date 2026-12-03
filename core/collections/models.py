@@ -469,6 +469,7 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                     expansion.drop_unresolved_entries_of_deleted_references()
                     expansion.mark_health_out_of_date()
                 Expansion.mark_health_not_current_for_value_set(self)
+            self.update_children_counts()
             return
 
         self.remove_references(self.references.filter(expression__in=expressions))
@@ -479,12 +480,15 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             expansion = self.expansion if self.expansion_uri else None
             if expansion:
                 expansion.delete_references(references)
-            if references.delete()[0]:  # an export lists references too, even one that has no members
+            is_removed = bool(references.delete()[0])
+            if is_removed:  # an export lists references too, even one that has no members
                 self.mark_own_child_removal()
             if expansion:
                 expansion.drop_unresolved_entries_of_deleted_references()
                 expansion.mark_health_out_of_date()
             Expansion.mark_health_not_current_for_value_set(self)
+        if is_removed:
+            self.update_children_counts()
 
     def get_cascaded_mapping_uris_from_concept_expressions(self, expressions):
         mapping_uris = []
@@ -2467,6 +2471,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     @property
     def is_default(self):
         return self.uri == self.collection_version.expansion_uri
+
+    def update_collection_counts(self):
+        # read again: this may have become the default expansion since it was loaded
+        version = Collection.objects.filter(id=self.collection_version_id, expansion_uri=self.uri).first()
+        if version:
+            version.update_children_counts()
 
     @property
     def expansion(self):
