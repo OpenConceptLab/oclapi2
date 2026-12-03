@@ -60,6 +60,7 @@ from core.url_registry.models import URLRegistry
 REPO_TYPES = {'CodeSystem': Source, 'ConceptMap': Source, 'ValueSet': Collection}
 REPO_PATHS = REPOSITORY_KINDS
 PUBLIC_ACCESS = BaseModel.PUBLIC_ACCESS_VALUES  # what public_can_view reads as public, as stored
+ROWS_CHECKED = 1000  # the most rows of an expansion that FhirResolver.shown_members has checked one by one
 # a HEAD served_repositories reads: what the resolver's pick and a CodeSystem's identifier depend on
 ServedHead = namedtuple(
     'ServedHead', 'id mnemonic organization_id user_id canonical_url uri organization_uri user_uri')
@@ -413,10 +414,16 @@ class FhirResolver:
 
     def shown_members(self, expansion_id):
         """
-        shown_concepts, for a statement over a whole expansion's concepts: their code system is shown, and they aren't
-        among the expansion's rows that active versions hold and none of them is shown. The same rows, as joins: the
-        planner checks an OR of correlated subqueries row by row in one process, and runs these in parallel.
+        shown_concepts, for statements over a whole expansion's concepts. Row by row, in one process, it takes the
+        largest ones past the time an answer has, so in an expansion of more than ROWS_CHECKED rows the same rows are
+        found with joins, which run in parallel: their code system is shown, and they aren't among the expansion's rows
+        that active versions hold and none of them is shown. In a smaller one that is no faster, and Postgres nests the
+        joins without end where it has recorded the tables as empty (a test's are, once autovacuum passes: its rows are
+        in an open transaction).
         """
+        if Expansion.concepts.through.objects.filter(
+                expansion_id=expansion_id)[:ROWS_CHECKED + 1].count() <= ROWS_CHECKED:
+            return self.shown_concepts()
         shown = self.viewable_rows(Source).filter(is_active=True)
         held = Source.concepts.through.objects.filter(concept_id=OuterRef('id'))
         hidden = Concept.objects.filter(
