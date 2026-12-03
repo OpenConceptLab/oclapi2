@@ -25,6 +25,7 @@ from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase, OCLAPITransactionTestCase
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
+from core.fhir.ops.expand import Expander
 from core.fhir.outcomes import MESSAGE_ID_EXTENSION, TX_ISSUE_TYPE_SYSTEM
 from core.fhir.resolve import FhirResolver, ROWS_CHECKED
 from core.fhir.tests_ops_lookup import CIEL, FEVERS, HIV, NEWEST_PRIVATE, OpsCorpusMixin, REST, name
@@ -475,6 +476,56 @@ class ExpandCases(OpsCorpusMixin):
                 self.assertEqual((whole['total'], page['total'], paged), (len(listed), len(listed), listed[10:17]))
                 systems = [f'{CIEL}|{version}' for version in sorted({version for _, version in listed if version})]
                 self.assertEqual(whole['parameter'], used(CIEL, *systems))
+
+    def test_what_a_private_release_selected_changes_no_answer_and_no_statement(self):
+        """In an expansion that keeps versions apart: of a listed row, of one no other release holds, and of the only
+        one the caller might have been shown"""
+        hidden = source(
+            self.ciel_org, 'CIEL', 'v3', released=True, canonical_url=CIEL, public_access=ACCESS_TYPE_NONE)
+        expansion = self.fevers_v1.expansion
+        Expansion.objects.filter(id=expansion.id).update(versions_apart=True)
+        own = ConceptFactory(parent=self.ciel, mnemonic='own', sources=[self.ciel, hidden])
+        requests = [('GET', '/fhir/ValueSet/$expand', {'url': FEVERS, **params}, [
+            ('anonymous', None), ('outsider', self.outsider)]) for params in (
+                {}, {'count': '0'}, {'activeOnly': 'true'}, {'filter': 'infect'}, {'count': '1', 'offset': '1'})]
+
+        def select(selected):
+            ConceptMembership.objects.filter(expansion_id=expansion.id).delete()
+            ConceptMembership.objects.bulk_create([
+                ConceptMembership(expansion=expansion, concept=row, source_version=version)
+                for row, version in selected])
+            expansion.concepts.set({self.private_code, *(row for row, _ in selected)})
+            return self.sent(requests)
+        listed = [(self.infectious, self.ciel_v1), (self.infectious, self.ciel_v2), (self.retired, self.ciel_v2)]
+        for label, selected in (('a listed row', [(self.infectious, hidden)]), ('its own row', [(own, hidden)])):
+            with self.subTest(selected=label):
+                self.assert_same_when_missing(select(listed + selected), select(listed))
+        with self.subTest(selected='the only row'):
+            self.assert_same_when_missing(select([(own, hidden)]), select([]))
+
+    def test_a_release_retired_while_a_request_is_answered_is_still_reported(self):
+        """In an expansion that keeps versions apart, the total, the page and used-codesystem are of one reading"""
+        expansion, used_by = self.fevers_v1.expansion, Expander.used
+        Expansion.objects.filter(id=expansion.id).update(versions_apart=True)
+        ConceptMembership.objects.create(expansion=expansion, concept=self.infectious, source_version=self.ciel_v2)
+        before = self.expand(url=FEVERS)
+
+        def retired_first(expander):
+            Source.objects.filter(id=self.ciel_v2.id).update(retired=True)
+            return used_by(expander)
+        with patch.object(Expander, 'used', autospec=True, side_effect=retired_first):
+            found = self.expansion(self.expand(url=FEVERS, count='0'))
+        self.assertEqual(found['total'], before.data['expansion']['total'])
+        self.assertIn(f'{CIEL}|v2', str(found['parameter']))
+
+    def test_rows_of_no_versioned_object_are_each_listed(self):
+        """In an expansion that keeps versions apart, a row that names none is a concept of its own"""
+        rows = [ConceptFactory(parent=self.ciel, mnemonic=code) for code in ('n1', 'n2')]
+        Concept.objects.filter(id__in=[row.id for row in rows]).update(versioned_object=None)
+        expansion = self.fevers_v1.expansion
+        Expansion.objects.filter(id=expansion.id).update(versions_apart=True)
+        expansion.concepts.set(rows)
+        self.assertEqual([item['code'] for item in self.expansion(self.expand(url=FEVERS))['contains']], ['n1', 'n2'])
 
     def record_statistics(self, cursor):
         """What the planner knows of a test's rows: as autovacuum can leave it, that there are none"""
