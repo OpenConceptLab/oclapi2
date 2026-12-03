@@ -647,14 +647,19 @@ class PrivateHeadVersionAccessMixin(AccessTestMixin):
         response = self.request('get', head.uri + 'latest/concepts/', self.member)
         self.assertEqual([item['id'] for item in response.data], [concept.mnemonic])
 
-    def test_private_latest_released_version_of_public_head_stays_hidden(self):
+    def assert_content_is_listed_to_members_only(self, head, concept):
+        for user, listed in [(None, []), (self.outsider, []), (self.member, [concept.mnemonic]),
+                             (self.staff, [concept.mnemonic])]:
+            response = self.request('get', head.uri + 'latest/concepts/', user)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual([item['id'] for item in response.data], listed)
+
+    def test_a_private_release_of_a_public_head_isnt_the_latest_to_non_members(self):
         head = self.org_repo_factory(organization=self.org, public_access=ACCESS_TYPE_VIEW)
-        self.org_repo_factory(
+        release = self.org_repo_factory(
             mnemonic=head.mnemonic, organization=self.org, version='v1', released=True, public_access=ACCESS_TYPE_NONE)
 
-        for suffix in self.latest_content_suffixes:
-            self.assert_hidden_from_non_members(head.uri + suffix)
-            self.assert_visible_to_members(head.uri + suffix)
+        self.assert_content_is_listed_to_members_only(head, self.add_concept(head, release))
 
     def test_latest_released_version_of_public_head_stays_visible(self):
         head = self.org_repo_factory(organization=self.org, public_access=ACCESS_TYPE_VIEW)
@@ -683,15 +688,19 @@ class PrivateHeadVersionAccessMixin(AccessTestMixin):
             response = self.client.head(url, HTTP_AUTHORIZATION=f'Token {self.member.get_token()}')
             self.assertEqual(response.headers['num_found'], '1', url)
 
-    def test_latest_is_hidden_when_released_version_is_private_beside_a_version_named_latest(self):
+    def test_a_private_release_beside_a_version_named_latest_isnt_the_latest_to_non_members(self):
         head = self.org_repo_factory(organization=self.org, public_access=ACCESS_TYPE_VIEW)
         self.org_repo_factory(
             mnemonic=head.mnemonic, organization=self.org, version='latest', public_access=ACCESS_TYPE_VIEW)
-        self.org_repo_factory(
+        release = self.org_repo_factory(
             mnemonic=head.mnemonic, organization=self.org, version='v1', released=True, public_access=ACCESS_TYPE_NONE)
+        concept = self.add_concept(head, release)
 
-        for suffix in self.latest_content_suffixes:
-            self.assert_hidden_from_non_members(head.uri + suffix)
+        for user in (None, self.outsider):
+            for suffix in self.latest_content_suffixes:
+                response = self.request('get', head.uri + suffix, user)
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn(concept.mnemonic, [item['id'] for item in response.data])
 
     def test_latest_released_version_of_user_owned_private_head_is_visible_to_owner_only(self):
         head = self.user_repo_factory(user=self.owner, public_access=ACCESS_TYPE_NONE)
@@ -1792,9 +1801,11 @@ class SourceVersionReadAccessMixin(AccessTestMixin):
             response = getattr(self.client, method)(url, **kwargs)
             self.assertEqual(response.status_code, status_code, (method, url, user))
 
-    def version_urls(self):
-        """The release, by name and as `latest`."""
-        return [self.release.uri, self.source.uri + 'latest/']
+    def assert_latest_answers(self, urls, member=200):
+        """The source's only release is private, so others' `latest` reads find no such item."""
+        for url in urls:
+            self.assert_answers(url, 404, 404, member)
+            self.assert_answers(url, 404, 404, member, method='head')
 
 
 class SourceVersionReadAccessTest(SourceVersionReadAccessMixin, OCLAPITestCase):
@@ -1809,11 +1820,20 @@ class SourceVersionReadAccessTest(SourceVersionReadAccessMixin, OCLAPITestCase):
         ]
 
     def test_reads_under_a_private_release_answer_as_its_lists(self):
-        for version_url in self.version_urls():
-            for suffix in ['concepts/', 'mappings/', *self.read_suffixes()]:
-                self.assert_answers(version_url + suffix, 401, 403, 200)
-                self.assert_answers(version_url + suffix, 401, 403, 200, method='head')
-                self.assertEqual(self.request('get', version_url + suffix, self.staff).status_code, 200)
+        for suffix in ['concepts/', 'mappings/', *self.read_suffixes()]:
+            self.assert_answers(self.release.uri + suffix, 401, 403, 200)
+            self.assert_answers(self.release.uri + suffix, 401, 403, 200, method='head')
+            self.assertEqual(self.request('get', self.release.uri + suffix, self.staff).status_code, 200)
+
+    def test_latest_leaves_out_a_release_the_requester_cannot_view(self):
+        latest = self.source.uri + 'latest/'
+        self.assert_latest_answers([latest + suffix for suffix in self.read_suffixes()])
+        for suffix in ['concepts/', 'mappings/']:
+            for user, is_listed in [(None, False), (self.outsider, False), (self.member, True), (self.staff, True)]:
+                response = self.request('get', latest + suffix, user)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(bool(response.data), is_listed)
+                self.assertEqual(self.request('head', latest + suffix, user)['num_found'] != '0', is_listed)
 
     def test_reads_under_a_public_head_stay_visible(self):
         for suffix in ['concepts/', 'mappings/', *self.read_suffixes()]:
@@ -1856,12 +1876,13 @@ class SourceVersionReadAccessTest(SourceVersionReadAccessMixin, OCLAPITestCase):
 
         for sources in [f'{self.source.mnemonic},', f'{self.source.mnemonic},{public.mnemonic}']:
             url = f'{self.org.uri}sources/{sources}/'
-            for suffix in ['v1/concepts/', 'v1/mappings/', f'v1/{concept}', 'latest/concepts/']:
+            for suffix in ['v1/concepts/', 'v1/mappings/', f'v1/{concept}']:
                 self.assert_answers(url + suffix, 401, 403, 200)
                 self.assert_answers(url + suffix, 401, 403, 200, method='head')
-            self.assert_answers(url + 'concepts/', 200, 200, 200)
+            for suffix in ['concepts/', 'latest/concepts/']:
+                self.assert_answers(url + suffix, 200, 200, 200)
             # the reads find no latest release of a list of sources, as before
-            self.assert_answers(f'{url}latest/{mapping}', 401, 403, 404)
+            self.assert_answers(f'{url}latest/{mapping}', 404, 404, 404)
         response = self.request('get', f'{self.org.uri}sources/{self.source.mnemonic},{public.mnemonic}/v1/concepts/',
                                 self.member)
         self.assertTrue(
@@ -1903,10 +1924,12 @@ class SourceVersionReadAccessTest(SourceVersionReadAccessMixin, OCLAPITestCase):
             concept, f'HEAD/{concept}', f'HEAD/{mapping}', f'{concept}names/', f'{concept}mappings/',
             f'{concept}versions/', f'{concept}summary/', f'{concept}{self.released_revision.version}/', 'concepts/',
             'HEAD/concepts/', 'mappings/']
-        for query in ['?version=v1', '?version=latest']:
-            for path in paths:
-                self.assert_answers(self.source.uri + path + query, 401, 403, 200)
-                self.assert_answers(self.source.uri + path + query, 401, 403, 200, method='head')
+        for path in paths:
+            self.assert_answers(self.source.uri + path + '?version=v1', 401, 403, 200)
+            self.assert_answers(self.source.uri + path + '?version=v1', 401, 403, 200, method='head')
+        self.assert_latest_answers([
+            f'{self.source.uri}{path}?version=latest' for path in paths if not path.endswith(('concepts/', 'mappings/'))
+        ] + [f'{self.source.uri}{concept}mappings/?version=latest'])
 
         # the query string names the source and owner too
         other = OrganizationSourceFactory(public_access=ACCESS_TYPE_VIEW)
@@ -2016,11 +2039,13 @@ class SourceVersionReadAccessTest(SourceVersionReadAccessMixin, OCLAPITestCase):
             organization=self.org, mnemonic=self.source.mnemonic, version='v0', public_access=ACCESS_TYPE_VIEW)
         self.add_to_version(self.concept, public_version)
 
-        for url in [*(version_url + feed for version_url in self.version_urls()), self.source.uri + 'v9/' + feed,
+        for url in [self.release.uri + feed, self.source.uri + 'latest/' + feed, self.source.uri + 'v9/' + feed,
                     self.source.uri[:-1] + ',/v1/' + feed]:
             self.assertEqual(self.request('get', url).status_code, 404, url)
         for url in [self.source.uri + feed, public_version.uri + feed]:
             self.assertEqual(self.request('get', url).status_code, 200, url)
+        Source.objects.filter(id=public_version.id).update(released=True)  # then it's the newest public release
+        self.assertEqual(self.request('get', self.source.uri + 'latest/' + feed).status_code, 200)
         # /sources/<source>/ names no owner, so no source of anyone's
         for version in ['', 'v0/']:
             self.assertEqual(self.request('get', f'/sources/{self.source.mnemonic}/{version}{feed}').status_code, 404)
@@ -2076,8 +2101,8 @@ class SourceVersionSearchAccessTest(SourceVersionReadAccessMixin, OCLAPITestCase
 
     def test_searched_version_histories_answer_as_their_version(self):
         histories = [
-            (version_url, f'concepts/{self.concept.mnemonic}/versions/') for version_url in self.version_urls()] + [
-            (version_url, f'mappings/{self.mapping.mnemonic}/versions/') for version_url in self.version_urls()] + [
+            (self.release.uri, f'concepts/{self.concept.mnemonic}/versions/'),
+            (self.release.uri, f'mappings/{self.mapping.mnemonic}/versions/')] + [
             (version_url, f'concepts/{self.private_concept.mnemonic}/versions/') for version_url in [
                 self.private_source.uri, self.private_release.uri, self.private_source.uri + 'latest/']]
 
@@ -2086,6 +2111,13 @@ class SourceVersionSearchAccessTest(SourceVersionReadAccessMixin, OCLAPITestCase
             for query in [f'?q={self.name}', '?facetsOnly=true', '?sortAsc=id']:
                 self.assert_answers(url + query, 401, 403, 200)
             self.assert_answers(f'{url}?q={self.name}', 401, 403, 200, method='head')
+
+    def test_searches_of_latest_find_nothing_in_a_release_the_requester_cannot_view(self):
+        for user, is_found in [(None, False), (self.outsider, False), (self.member, True), (self.staff, True)]:
+            for resource in ['concepts', 'mappings']:
+                response = self.request('get', f'{self.source.uri}latest/{resource}/?q={self.name}', user)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual((bool(response.data), response['num_found'] != '0'), (is_found, is_found))
 
     def test_searches_naming_a_version_in_the_query_string_answer_as_in_the_url(self):
         other = OrganizationSourceFactory(public_access=ACCESS_TYPE_VIEW)
@@ -2315,11 +2347,11 @@ class QueryCollectionAccessTest(AccessTestMixin, OCLAPITestCase):
         org, prefix = self.org.mnemonic, self.tag
         for resource in ['concepts', 'mappings']:
             for query in [f'collection={prefix}P', f'collection={prefix}P&version=v1',
-                          f'collection={prefix}Q&version=v1', f'collection={prefix}Q&version=latest',
-                          f'collection={prefix}R,{prefix}P']:
+                          f'collection={prefix}Q&version=v1', f'collection={prefix}R,{prefix}P']:
                 for url in [f'/{resource}/?org={org}&{query}', f'/{resource}/?org={org}&csv=true&{query}']:
                     self.assert_answers(url, 401, 403, 200)
             for query in [f'collection={prefix}Q', f'collection={prefix}R&version=v1', 'collection=NoSuchCollection',
+                          f'collection={prefix}Q&version=latest',
                           f'collection=!{prefix}P', f'collection={prefix}P*']:
                 self.assert_answers(f'/{resource}/?org={org}&{query}', 200, 200, 200)
             self.assert_answers(f'/{resource}/?org={org}&collection={prefix}Q&version=v9', 404, 404, 404)

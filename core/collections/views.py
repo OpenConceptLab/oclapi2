@@ -47,13 +47,13 @@ from core.collections.serializers import (
 from core.collections.utils import is_version_specified
 from core.common.constants import (
     HEAD, RELEASED_PARAM, PROCESSING_PARAM, OK_MESSAGE,
-    ACCESS_TYPE_NONE, INCLUDE_RETIRED_PARAM, INCLUDE_INVERSE_MAPPINGS_PARAM, ALL, LATEST, DEPRECATED_API_HEADER,
+    INCLUDE_RETIRED_PARAM, INCLUDE_INVERSE_MAPPINGS_PARAM, ALL, LATEST, DEPRECATED_API_HEADER,
     INCLUDE_HEALTH)
 from core.common.exceptions import Http409, Http405, Http400
 from core.common.mixins import (
     ConceptDictionaryCreateMixin, ListWithHeadersMixin, ConceptDictionaryUpdateMixin,
     ConceptContainerExportMixin,
-    ConceptContainerProcessingMixin, RepoVersionListMixin)
+    ConceptContainerProcessingMixin, RepoLatestVersionMixin, RepoVersionListMixin)
 from core.common.permissions import (
     CanViewConceptDictionary, CanEditConceptDictionary, HasAccessToVersionedObject,
     CanViewConceptDictionaryVersion, CanEditConceptDictionaryVersion
@@ -134,12 +134,12 @@ class CollectionBaseView(BaseAPIView):
         if not version and default_version_to_head:
             version = HEAD
         if version == LATEST:
-            version = Collection.find_latest_released_version_by(
+            version = Collection.find_latest_release_for(
                 {
-                    **{'user__username': self.kwargs.get('user'), 'organization__mnemonic': self.kwargs.get('org')},
+                    **{'user__username': self.url_username, 'organization__mnemonic': self.kwargs.get('org')},
                     'mnemonic': self.kwargs['collection']
-                })
-            version = get(version, 'version')
+                }, self.request.user)
+            version = get(version, 'version', HEAD)  # with no release they can view, HEAD
 
         kwargs = self.kwargs.copy()
         if self.user_is_self and self.request.user.is_authenticated:
@@ -189,18 +189,8 @@ class CollectionListView(CollectionBaseView, ConceptDictionaryCreateMixin, ListW
         return queryset.filter(retired=False) if self._should_exclude_retired_from_search_results() else queryset
 
     def get_queryset(self):
-        queryset = super().get_queryset()
-        queryset = self.apply_filters(queryset)
-        user = self.request.user
-        if get(user, 'is_staff'):
-            return queryset
-        if get(user, 'is_anonymous'):
-            return queryset.exclude(public_access=ACCESS_TYPE_NONE)
-
-        public_queryset = queryset.exclude(public_access=ACCESS_TYPE_NONE)
-        private_queryset = queryset.filter(public_access=ACCESS_TYPE_NONE)
-        private_queryset = private_queryset.filter(Q(user_id=user.id) | Q(organization__members__id=user.id))
-        return public_queryset.union(private_queryset)
+        return self.filter_queryset_by_public_access(
+            self.apply_filters(super().get_queryset()))
 
     def get_serializer_class(self):
         if self.is_brief():
@@ -903,12 +893,6 @@ class CollectionVersionListView(
 
         return [IsAuthenticated(), CanEditConceptDictionaryVersion()]
 
-    def get_head(self):
-        head = get(self.get_queryset().first(), 'head')
-        if head:
-            self.check_object_permissions(self.request, head)
-        return head
-
     def get_serializer_class(self):
         if self.request.method in ['GET', 'HEAD'] and self.is_verbose():
             return CollectionVersionDetailSerializer
@@ -964,7 +948,8 @@ class CollectionVersionListView(
         return queryset.order_by('-created_at')
 
 
-class CollectionLatestVersionRetrieveUpdateView(CollectionVersionBaseView, RetrieveAPIView, UpdateAPIView):
+class CollectionLatestVersionRetrieveUpdateView(
+        RepoLatestVersionMixin, CollectionVersionBaseView, RetrieveAPIView, UpdateAPIView):
     serializer_class = CollectionVersionDetailSerializer
     writes_own_object = True  # its PUT/PATCH can publish the version it resolves to
 
@@ -973,17 +958,6 @@ class CollectionLatestVersionRetrieveUpdateView(CollectionVersionBaseView, Retri
             return [CanViewConceptDictionaryVersion(), ]
 
         return [IsAuthenticated(), CanEditConceptDictionaryVersion()]
-
-    def get_object(self, queryset=None):
-        obj = self.get_queryset().first()
-        if not obj:
-            raise Http404
-        self.check_object_permissions(self.request, obj)
-        return obj
-
-    def get_queryset(self):
-        queryset = super().get_queryset().filter(released=True)
-        return queryset.order_by('-created_at')
 
     def update(self, request, *args, **kwargs):
         self.object = self.get_object()
@@ -1568,7 +1542,8 @@ class CollectionVersionSummaryView(SummaryMixin, CollectionBaseView, RetrieveAPI
         return CollectionVersionSummaryDetailSerializer
 
 
-class CollectionLatestVersionSummaryView(CollectionVersionBaseView, RetrieveAPIView):
+class CollectionLatestVersionSummaryView(
+        RepoLatestVersionMixin, CollectionVersionBaseView, RetrieveAPIView):
     serializer_class = CollectionVersionSummaryDetailSerializer
     permission_classes = (CanViewConceptDictionary,)
 
@@ -1578,17 +1553,6 @@ class CollectionLatestVersionSummaryView(CollectionVersionBaseView, RetrieveAPIV
                 return CollectionVersionSummaryFieldDistributionSerializer
             return CollectionVersionSummaryVerboseSerializer
         return CollectionVersionSummaryDetailSerializer
-
-    def get_object(self, queryset=None):
-        obj = self.get_queryset().first()
-        if not obj:
-            raise Http404
-        self.check_object_permissions(self.request, obj)
-        return obj
-
-    def get_queryset(self):
-        queryset = super().get_queryset().filter(released=True)
-        return queryset.order_by('-created_at')
 
 
 class CollectionClientConfigsView(CollectionBaseView, ResourceClientConfigsView):

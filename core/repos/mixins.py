@@ -43,10 +43,8 @@ class RepoExternalExportMixin:
 
     def get_object(self):
         queryset = self.get_queryset()
-        if 'version' not in self.kwargs:
-            queryset = queryset.filter(is_latest_version=True)
-
-        instance = queryset.first()
+        instance = queryset.first() if 'version' in self.kwargs else (
+            queryset.model.get_latest_version_of(queryset, self.request.user))
 
         if not instance:
             raise Http404()

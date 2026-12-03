@@ -22,7 +22,7 @@ from pydash import compact, get
 from rest_framework import status
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.mixins import ListModelMixin, CreateModelMixin
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import IsAuthenticated, SAFE_METHODS
 from rest_framework.response import Response
 
 from core.common.constants import HEAD, ACCESS_TYPE_NONE, INCLUDE_FACETS, \
@@ -173,7 +173,8 @@ class ListWithHeadersMixin(ListModelMixin):
     def head(self, request, **kwargs):  # pylint: disable=unused-argument
         queryset = self.filter_queryset()
         res = Response()
-        res['num_found'] = get(self, 'total_count') or queryset.count()
+        total_count = get(self, 'total_count')
+        res['num_found'] = total_count or (len(queryset) if isinstance(queryset, list) else queryset.count())
         return res
 
     def __get_cached_data_if_any(self, request):
@@ -1355,6 +1356,22 @@ class SourceChildMixin(ChecksumModel):
 
         return filters
 
+    @staticmethod
+    def find_container_latest_release(owner_filters, source, collection, requester=None):
+        """
+        The release `latest` names of this source or collection: the newest `requester` (a request's user) can view, or
+        with none given, the newest.
+        """
+        if source:
+            from core.sources.models import Source as Repo
+        elif collection:
+            from core.collections.models import Collection as Repo
+        else:
+            return None
+        filters = {**owner_filters, 'mnemonic': source or collection}
+        return Repo.find_latest_release_for(filters, requester) if requester else (
+            Repo.find_latest_released_version_by(filters))
+
     @classmethod
     def get_filter_by_container_criterion(  # pylint: disable=too-many-arguments
             cls, container_prefix, parent, org, user, container_version, is_latest_released, latest_released_version,
@@ -1585,10 +1602,8 @@ class ConceptContainerExportMixin:
 
     def get_object(self):
         queryset = self.get_queryset()
-        if 'version' not in self.kwargs:
-            queryset = queryset.filter(is_latest_version=True)
-
-        instance = queryset.first()
+        instance = queryset.first() if 'version' in self.kwargs else (
+            queryset.model.get_latest_version_of(queryset, self.request.user))
 
         if not instance:
             raise Http404()
@@ -1708,18 +1723,56 @@ class ConceptContainerProcessingMixin:
         return Response(status=status.HTTP_200_OK)
 
 
+class RepoLatestVersionMixin:
+    """
+    `latest` of a source or collection: the newest released version the requester can view. List this mixin before the
+    base view.
+    """
+    def get_object(self, queryset=None):  # pylint: disable=unused-argument
+        versions = self.get_queryset()
+        releases = versions.filter(released=True).order_by('-created_at')
+        if self.request.method in SAFE_METHODS:  # a write is to the newest, or refused
+            releases = self.model.get_viewable(releases, self.request.user)
+        release = releases.first()
+        # with none, a repository the requester can't view is refused, as it is elsewhere
+        viewed = release or get(versions.first(), 'head')
+        if viewed:
+            self.check_object_permissions(self.request, viewed)
+        if not release:
+            raise Http404()
+        return release
+
+
 class RepoVersionListMixin:
     """
-    GET and HEAD on a source's or collection's versions list. List this mixin before ListWithHeadersMixin in the class
-    bases, so its HEAD runs first.
+    GET and HEAD on a source's or collection's versions list, which holds the versions the requester can view. List
+    this mixin before ListWithHeadersMixin in the class bases, so its HEAD runs first.
     """
+    def get_repo_versions(self):
+        """Every version of the repositories the URL names."""
+        return super().get_queryset()
+
+    def get_queryset(self):
+        return self.model.get_viewable(self.get_repo_versions(), self.request.user)
+
+    def get_head(self):
+        head = get(self.get_repo_versions().first(), 'head')
+        if head:
+            self.check_object_permissions(self.request, head)
+        return head
+
+    def serialize_list(self, results, paginator=None):
+        results = list(results)
+        self.model.load_previous_version_uris(results, self.request.user)
+        return super().serialize_list(results, paginator)
+
     def check_repos_permissions(self):
         """
         The list answers only to those who can view every repository among its versions, as the owner and repository
         segments of the URL can each name several, separated by commas. A repository is checked through its HEAD, or
         version by version when it has no HEAD.
         """
-        queryset = self.get_queryset()
+        queryset = self.get_repo_versions()
         repo_fields = ('organization_id', 'user_id', 'mnemonic')
         for version in queryset.order_by(*repo_fields).distinct(*repo_fields):
             head = version.head

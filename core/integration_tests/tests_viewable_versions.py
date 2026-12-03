@@ -1,0 +1,378 @@
+import uuid
+from datetime import timedelta
+from unittest.mock import patch
+
+from django.db import connection
+from django.test import tag
+from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
+
+from core.collections.documents import CollectionDocument
+from core.collections.models import Collection
+from core.collections.tests.factories import OrganizationCollectionFactory, UserCollectionFactory, ExpansionFactory
+from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, HEAD
+from core.common.tests import OCLAPITestCase
+from core.concepts.documents import ConceptDocument
+from core.concepts.models import Concept
+from core.concepts.tests.factories import ConceptFactory
+from core.integration_tests.tests_access_control import AccessTestMixin
+from core.mappings.models import Mapping
+from core.mappings.tests.factories import MappingFactory
+from core.sources.documents import SourceDocument
+from core.sources.models import Source
+from core.sources.tests.factories import OrganizationSourceFactory, UserSourceFactory
+
+
+class ViewableVersionsMixin(AccessTestMixin):
+    """
+    A public source and a public collection of the org, each with, oldest first: HEAD, a public release 1, a private
+    release 2 and a public version 3 that isn't released. Others see HEAD, 1 and 3; members and staff see them all.
+    """
+    def setUp(self):
+        super().setUp()
+        self.source = self.create_repo(OrganizationSourceFactory, 'src', organization=self.org)
+        self.collection = self.create_repo(OrganizationCollectionFactory, 'coll', organization=self.org)
+        self.repos = [self.source, self.collection]
+
+    @staticmethod
+    def create_repo(factory, mnemonic, head_access=ACCESS_TYPE_VIEW, versions=None, **owner):
+        """versions: (version, access, released), oldest first"""
+        versions = versions or [
+            ('1', ACCESS_TYPE_VIEW, True), ('2', ACCESS_TYPE_NONE, True), ('3', ACCESS_TYPE_VIEW, False)]
+        head = factory(mnemonic=mnemonic, public_access=head_access, **owner)
+        created_at = timezone.now() - timedelta(days=10)
+        model = head.__class__
+        model.objects.filter(id=head.id).update(created_at=created_at, is_latest_version=False)
+        for days, (version, access, released) in enumerate(versions, 1):
+            row = factory(
+                mnemonic=mnemonic, version=version, public_access=access, released=released,
+                description=f'Notes of {version}', **owner)
+            model.objects.filter(id=row.id).update(
+                created_at=created_at + timedelta(days=days), is_latest_version=days == len(versions))
+        return head
+
+    def others_and_insiders(self):
+        """(user, whether they can view the org's private versions)"""
+        return [(None, False), (self.outsider, False), (self.member, True), (self.admin, True), (self.staff, True)]
+
+    def get(self, url, user, status_code=200):
+        response = self.request('get', url, user)
+        self.assertEqual(response.status_code, status_code, (url, user))
+        return response
+
+
+class VersionListTest(ViewableVersionsMixin, OCLAPITestCase):
+    def test_lists_the_versions_the_requester_can_view(self):
+        for repo in self.repos:
+            for user, is_insider in self.others_and_insiders():
+                for params, listed in [
+                        ('', ['3', '2', '1', HEAD]), ('?verbose=true', ['3', '2', '1', HEAD]),
+                        ('?brief=true', ['3', '2', '1', HEAD]), ('?released=true', ['2', '1']),
+                        ('?includeSummary=true&verbose=true', ['3', '2', '1', HEAD]), ('?version=2', ['2'])]:
+                    with self.subTest(repo=repo, user=user, params=params):
+                        url = repo.uri + 'versions/' + params
+                        response = self.get(url, user)
+                        expected = [version for version in listed if is_insider or version != '2']
+                        self.assertEqual([version['id'] for version in response.data], expected)
+                        self.assertEqual(response['num_found'], str(len(expected)))
+                        if 'released' not in params:  # which HEAD doesn't read
+                            self.assertEqual(self.request('head', url, user)['num_found'], str(len(expected)))
+                        if 'verbose' in params or 'brief' in params:  # the forms that describe each version
+                            self.assertEqual('Notes of 2' in str(response.data), is_insider)
+
+    def test_a_private_repository_s_versions_are_refused_whatever_their_own_access(self):
+        for factory in (OrganizationSourceFactory, OrganizationCollectionFactory):
+            repo = self.create_repo(factory, 'private', head_access=ACCESS_TYPE_NONE, organization=self.org)
+            url = repo.uri + 'versions/'
+            self.get(url, None, 401)
+            self.get(url, self.outsider, 403)
+            for user in (self.member, self.admin, self.staff):
+                self.assertEqual([version['id'] for version in self.get(url, user).data], ['3', '2', '1', HEAD])
+
+    def test_a_user_s_own_private_versions_are_listed_to_them(self):
+        for factory in (UserSourceFactory, UserCollectionFactory):
+            repo = self.create_repo(factory, 'own', user=self.owner)
+            for user, versions in [(self.owner, ['3', '2', '1', HEAD]), (self.staff, ['3', '2', '1', HEAD]),
+                                   (None, ['3', '1', HEAD]), (self.member, ['3', '1', HEAD])]:
+                with self.subTest(repo=repo, user=user):
+                    self.assertEqual(
+                        [version['id'] for version in self.get(repo.uri + 'versions/', user).data], versions)
+
+    def test_the_previous_version_is_the_newest_older_one_the_requester_can_view(self):
+        for repo in self.repos:
+            for user, is_insider in self.others_and_insiders():
+                for url in (repo.uri + 'versions/', repo.uri + 'versions/?verbose=true'):
+                    with self.subTest(url=url, user=user):
+                        previous = {
+                            version['id']: version['previous_version_url'] for version in self.get(url, user).data}
+                        self.assertEqual(previous['3'], repo.uri + ('2/' if is_insider else '1/'))
+                        self.assertEqual(previous['1'], repo.uri)
+                        self.assertIsNone(previous[HEAD])
+                with self.subTest(repo=repo, user=user):
+                    self.assertEqual(
+                        self.get(repo.uri + '3/', user).data['previous_version_url'],
+                        repo.uri + ('2/' if is_insider else '1/'))
+
+    def test_the_previous_versions_of_a_page_are_read_in_one_query(self):
+        for repo in self.repos:
+            for user in (None, self.member):
+                with self.subTest(repo=repo, user=user):
+                    self.get(repo.uri + 'versions/', user)  # saves checksums
+                    with CaptureQueriesContext(connection) as queries:
+                        self.get(repo.uri + 'versions/', user)
+                    self.assertEqual([
+                        query['sql'] for query in queries.captured_queries
+                        if '"created_at" <=' in query['sql'] and f'"{repo.mnemonic}"' not in query['sql']], [])
+
+
+class VersionCountTest(ViewableVersionsMixin, OCLAPITestCase):
+    def test_a_summary_counts_the_versions_the_requester_can_view(self):
+        for repo in self.repos:
+            kind = 'sources' if repo == self.source else 'collections'
+            for user, is_insider in self.others_and_insiders():
+                with self.subTest(repo=repo, user=user):
+                    count = 4 if is_insider else 3
+                    self.assertEqual(self.get(repo.uri + 'summary/', user).data['versions'], count)
+                    self.assertEqual(
+                        self.get(repo.uri + '?includeSummary=true', user).data['summary']['versions'], count)
+                    self.assertEqual(
+                        [item['summary']['versions'] for item in self.get(
+                            f'{self.org.uri}{kind}/?includeSummary=true', user).data], [count])
+
+    def test_a_summary_s_released_count_too(self):
+        for repo in self.repos:
+            for user, is_insider in self.others_and_insiders():
+                with self.subTest(repo=repo, user=user):
+                    self.assertEqual(
+                        repo.get_viewable_version_counts(user),
+                        {'total': 4, 'released': 2} if is_insider else {'total': 3, 'released': 1})
+
+
+class VersionFilterListTest(ViewableVersionsMixin, OCLAPITestCase):
+    """The lists of every owner's, an org's or a member's sources and collections, for the version they name."""
+    def setUp(self):
+        super().setUp()
+        # private since after its first release, which kept its own access
+        for factory in (OrganizationSourceFactory, OrganizationCollectionFactory):
+            self.create_repo(
+                factory, 'closed', head_access=ACCESS_TYPE_NONE, versions=[('1', ACCESS_TYPE_VIEW, True)],
+                organization=self.org)
+
+    def list_ids(self, url, user):
+        response = self.get(url, user)
+        ids = [item['short_code'] for item in response.data]
+        self.assertEqual(response['num_found'], str(len(ids)))
+        return sorted(ids)
+
+    def test_a_version_is_listed_only_with_its_head(self):
+        for kind, mnemonic in [('sources', 'src'), ('collections', 'coll')]:
+            for user, is_insider in self.others_and_insiders():
+                for owner in ('/', self.org.uri):
+                    for version, listed in [('1', ['closed', mnemonic] if is_insider else [mnemonic]),
+                                            ('2', [mnemonic] if is_insider else []), ('3', [mnemonic]),
+                                            (HEAD, ['closed', mnemonic] if is_insider else [mnemonic])]:
+                        with self.subTest(kind=kind, owner=owner, user=user, version=version):
+                            self.assertEqual(self.list_ids(f'{owner}{kind}/?version={version}', user), listed)
+
+    def test_a_member_s_orgs_lists(self):
+        for kind, mnemonic in [('sources', 'src'), ('collections', 'coll')]:
+            for user, is_insider in self.others_and_insiders()[1:]:
+                with self.subTest(kind=kind, user=user):
+                    self.assertEqual(
+                        self.list_ids(f'/users/{self.member.username}/orgs/{kind}/', user),
+                        ['closed', mnemonic] if is_insider else [mnemonic])
+
+    def test_the_latest_released_version_is_the_newest_the_requester_can_view(self):
+        for user, is_insider in self.others_and_insiders():
+            release = '2' if is_insider else '1'
+            for owner in ('/', self.org.uri):
+                for kind in ('sources', 'collections', 'repos'):
+                    with self.subTest(owner=owner, kind=kind, user=user):
+                        data = self.get(f'{owner}{kind}/?includeLatestReleasedVersion=true', user).data
+                        self.assertEqual(
+                            {item['latest_released_version'] for item in data if item['short_code'] != 'closed'},
+                            {release})
+
+
+class LatestReleaseMixin(ViewableVersionsMixin):
+    """Releases 1 and 2 of the source and the collection each hold a concept and a mapping of their own."""
+    def setUp(self):
+        super().setUp()
+        for version in ('1', '2'):
+            release = Source.objects.get(mnemonic='src', version=version)
+            concept = ConceptFactory(parent=self.source, mnemonic=f'concept{version}')
+            mapping = MappingFactory(
+                parent=self.source, mnemonic=f'mapping{version}', from_concept=concept, to_concept=concept)
+            for resource in (concept, mapping):
+                resource.get_latest_version().sources.add(release)
+            collection_version = Collection.objects.get(mnemonic='coll', version=version)
+            expansion = ExpansionFactory(collection_version=collection_version)
+            Collection.objects.filter(id=collection_version.id).update(expansion_uri=expansion.uri)
+            expansion.concepts.add(concept.get_latest_version())
+            expansion.mappings.add(mapping.get_latest_version())
+
+
+class LatestReleaseTest(LatestReleaseMixin, OCLAPITestCase):
+    """`latest` is the newest released version the requester can view, for the version and all that's read under it."""
+    def test_the_version_and_its_summary(self):
+        for repo in self.repos:
+            for user, is_insider in self.others_and_insiders():
+                for path in ('latest/', 'latest/summary/'):
+                    with self.subTest(repo=repo, path=path, user=user):
+                        self.assertEqual(self.get(repo.uri + path, user).data['id'], '2' if is_insider else '1')
+
+    def test_its_concepts_and_mappings(self):
+        for repo in self.repos:
+            for user, is_insider in self.others_and_insiders():
+                release, other = ('2', '1') if is_insider else ('1', '2')
+                for kind in ('concept', 'mapping'):
+                    for path in ('', '?verbose=true', '?brief=true'):
+                        with self.subTest(repo=repo, user=user, kind=kind, path=path):
+                            data = self.get(f'{repo.uri}latest/{kind}s/{path}', user).data
+                            self.assertEqual([item['id'] for item in data], [kind + release])
+                    with self.subTest(repo=repo, user=user, kind=kind):
+                        head = self.request('head', f'{repo.uri}latest/{kind}s/', user)
+                        self.assertEqual((head.status_code, head['num_found']), (200, '1'))
+                        url = f'{repo.uri}latest/{kind}s/{kind}'
+                        self.assertEqual(self.get(f'{url}{release}/', user).data['id'], kind + release)
+                        self.get(f'{url}{other}/', user, 404)
+
+    def test_a_concept_s_own_lists(self):
+        for repo in self.repos:
+            for user, is_insider in self.others_and_insiders():
+                release, other = ('2', '1') if is_insider else ('1', '2')
+                with self.subTest(repo=repo, user=user):
+                    url = f'{repo.uri}latest/concepts/concept'
+                    self.assertEqual(
+                        [item['id'] for item in self.get(f'{url}{release}/mappings/', user).data],
+                        [f'mapping{release}'])
+                    self.get(f'{url}{release}/$cascade/', user)
+                    self.get(f'{url}{other}/$cascade/', user, 404)
+
+    def test_a_version_named_in_the_query_string(self):
+        for version in ('1', '2'):  # an item is read by its HEAD row there
+            release = Source.objects.get(mnemonic='src', version=version)
+            Concept.objects.get(uri=f'{self.source.uri}concepts/concept{version}/').sources.add(release)
+            Mapping.objects.get(uri=f'{self.source.uri}mappings/mapping{version}/').sources.add(release)
+        for user, is_insider in self.others_and_insiders():
+            release, other = ('2', '1') if is_insider else ('1', '2')
+            for kind in ('concept', 'mapping'):
+                with self.subTest(user=user, kind=kind):
+                    url = f'{self.source.uri}{kind}s/{kind}'
+                    self.assertEqual(
+                        self.get(f'{url}{release}/?version=latest', user).data['id'], kind + release)
+                    self.get(f'{url}{other}/?version=latest', user, 404)
+
+    def test_a_repository_whose_releases_are_all_private_answers_others_as_one_without_releases(self):
+        versions = [('1', ACCESS_TYPE_NONE, True)]
+        for factory in (OrganizationSourceFactory, OrganizationCollectionFactory):
+            repo = self.create_repo(factory, 'allprivate', versions=versions, organization=self.org)
+            unreleased = self.create_repo(
+                factory, 'unreleased', versions=[('1', ACCESS_TYPE_VIEW, False)], organization=self.org)
+            for path in ('latest/', 'latest/summary/', 'latest/concepts/', 'latest/mappings/', 'latest/concepts/x/'):
+                for user in (None, self.outsider):
+                    with self.subTest(repo=repo, path=path, user=user):
+                        answers = [self.request('get', found.uri + path, user) for found in (repo, unreleased)]
+                        self.assertEqual(*[(answer.status_code, str(answer.data).replace(
+                            'allprivate', 'unreleased')) for answer in answers])
+                self.assertEqual(self.request('get', repo.uri + 'latest/', self.member).data['id'], '1')
+
+    @patch('core.common.models.ConceptContainerModel.has_export', return_value=True)
+    @patch('core.common.models.ConceptContainerModel.get_export_path', lambda version: version.uri)
+    @patch('core.common.mixins.get_export_service')
+    def test_the_latest_export_is_the_latest_version_s_they_can_view(self, export_service, _):
+        export_service.return_value.url_for = lambda path, **_: f'https://files.org{path}'
+        for repo in self.repos:
+            for latest, others in [('3', '3'), ('2', '1')]:
+                repo.versions.filter(version__gt=latest).exclude(version=HEAD).delete()
+                repo.versions.filter(version=latest).update(is_latest_version=True)
+                for user, is_insider in self.others_and_insiders()[1:]:
+                    with self.subTest(repo=repo, latest=latest, user=user):
+                        response = self.request('get', repo.uri + 'latest/export/', user)
+                        self.assertEqual(response.status_code, 302)
+                        self.assertEqual(
+                            response.url, f'https://files.org{repo.uri}{latest if is_insider else others}/')
+
+    @patch('core.common.models.ConceptContainerModel.has_export', return_value=True)
+    @patch('core.common.models.ConceptContainerModel.delete_export_keys', autospec=True)
+    def test_the_latest_export_deleted_is_the_latest_version_s(self, delete_export_keys, _):
+        for repo in self.repos:
+            for params, status_code, deleted in [('', 204, ['3']), ('?version=3', 204, ['3']), ('?version=1', 404, [])]:
+                with self.subTest(repo=repo, params=params):
+                    delete_export_keys.reset_mock()
+                    response = self.request('delete', f'{repo.uri}latest/export/{params}', self.admin)
+                    self.assertEqual(response.status_code, status_code)
+                    self.assertEqual([call.args[0].version for call in delete_export_keys.call_args_list], deleted)
+
+    def test_a_private_repository_s_latest_release_is_refused(self):
+        all_private = [('1', ACCESS_TYPE_NONE, True)]
+        for factory in (OrganizationSourceFactory, OrganizationCollectionFactory):
+            for mnemonic, versions in [('private', None), ('allprivate', all_private)]:
+                repo = self.create_repo(
+                    factory, mnemonic, head_access=ACCESS_TYPE_NONE, versions=versions, organization=self.org)
+                for path in ('latest/', 'latest/concepts/', 'latest/summary/', 'latest/export/', 'latest/export/x/'):
+                    with self.subTest(repo=repo, path=path):
+                        self.get(repo.uri + path, None, 401)
+                        self.get(repo.uri + path, self.outsider, 403)
+                        if 'export' not in path:
+                            self.get(repo.uri + path, self.member)
+
+    def test_the_user_s_own_collection(self):
+        collection = self.create_repo(UserCollectionFactory, 'own', user=self.owner)
+        for version, mnemonic in [(HEAD, 'inhead'), ('2', 'in2')]:
+            row = collection.versions.get(version=version)
+            expansion = ExpansionFactory(collection_version=row)
+            Collection.objects.filter(id=row.id).update(expansion_uri=expansion.uri)
+            expansion.concepts.add(ConceptFactory(parent=self.source, mnemonic=mnemonic))
+        for url in ('/user/collections/own/latest/concepts/', collection.uri + 'latest/concepts/'):
+            self.assertEqual([item['id'] for item in self.get(url, self.owner).data], ['in2'])
+
+    def test_only_those_who_can_edit_it_update_it(self):
+        for repo in self.repos:
+            for user, status_code in [(None, 401), (self.outsider, 403)]:
+                with self.subTest(repo=repo, user=user):
+                    response = self.request('put', repo.uri + 'latest/', user, {'description': 'Changed'})
+                    self.assertEqual(response.status_code, status_code)
+            self.assertEqual(
+                self.request('put', repo.uri + 'latest/', self.member, {'description': 'Changed'}).status_code, 200)
+            self.assertEqual(
+                list(repo.versions.filter(description='Changed').values_list('version', flat=True)), ['2'])
+
+
+@tag('es')
+class LatestReleaseSearchTest(LatestReleaseMixin, OCLAPITestCase):
+    def setUp(self):
+        super().setUp()
+        self.patch_concept_es_mapping_for_ci()
+        ConceptDocument().update(Concept.objects.filter(parent=self.source), refresh=True)
+
+    def test_a_search_of_the_latest_release(self):
+        for user, is_insider in self.others_and_insiders():
+            with self.subTest(user=user):
+                response = self.get(f'{self.source.uri}latest/concepts/?q=concept', user)
+                self.assertEqual(
+                    {item['id'] for item in response.data}, {'concept2' if is_insider else 'concept1'})
+
+
+@tag('es')
+class EveryVersionSearchTest(ViewableVersionsMixin, OCLAPITestCase):
+    """A search of every version of repositories: a version shows, and counts, only with its HEAD."""
+    def test_versions_whose_head_is_private(self):
+        token = 'closed' + uuid.uuid4().hex[:8]
+        repos = [self.create_repo(
+            factory, token, head_access=ACCESS_TYPE_NONE, versions=[('1', ACCESS_TYPE_VIEW, True)],
+            organization=self.org) for factory in (OrganizationSourceFactory, OrganizationCollectionFactory)]
+        for repo, document in zip(repos, (SourceDocument, CollectionDocument)):
+            document().update(repo.versions, refresh=True)
+        for user, is_insider in self.others_and_insiders():
+            for kind, count in [('sources', 2), ('collections', 2), ('repos', 4)]:
+                # outside the org, the search of both kinds at once finds only public ones, staff's aside
+                for owner in ('/', self.org.uri) if kind != 'repos' or not is_insider else (self.org.uri, ):
+                    with self.subTest(owner=owner, kind=kind, user=user):
+                        url = f'{owner}{kind}/?allVersions=true&q={token}'
+                        response = self.get(url, user)
+                        expected = count if is_insider else 0
+                        self.assertEqual((len(response.data), response['num_found']), (expected, str(expected)))
+                        self.assertEqual(self.request('head', url, user)['num_found'], str(expected))
+                        facets = self.get(url + '&facetsOnly=true', user).data['facets']['fields']
+                        self.assertEqual(sum(bucket[1] for bucket in facets['locale']), expected)
