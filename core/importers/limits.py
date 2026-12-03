@@ -1,9 +1,11 @@
 """
 Launch guardrails for bulk import (OpenConceptLab/ocl_online#230).
 
-Limits come from the caller's groups, like every other capability:
+Limits come from the capability policy, by default from the caller's groups, like every other capability:
 - `imports.file_size_kb` caps one import (0 = unlimited, -1 = blocked; a user with no row gets the
-  `preview` value, see UserProfile.get_capability_limit).
+  `preview` value, see UserProfile.get_capability_limit). A policy may decide by whose content an import writes. Its
+  lines name that, so until they're read an import may have the highest limit the user could get (`owner` is None
+  below), and then it must fit the limit of every owner they name (check_import_owners).
 - `users.bulk_import_advanced`: zip files, FHIR/NPM packages, OCL repository exports, imports from a URL.
 - `users.bulk_import_priority`: the `concurrent` queue and more than 5 threads.
 Staff and superusers are never limited.
@@ -41,18 +43,25 @@ def is_unrestricted(user):
     return bool(user and (user.is_staff or user.is_superuser))
 
 
-def get_max_import_bytes(user):
+def get_import_limit(user, owner=None):
+    """KB one import into `owner`'s content may have; with no owner, the most `user` could get under any."""
+    if owner is None:
+        return user.get_highest_capability_limit(IMPORTS_FILE_SIZE_CAPABILITY_ID)
+    return user.get_capability_limit(IMPORTS_FILE_SIZE_CAPABILITY_ID, owner=owner)
+
+
+def get_max_import_bytes(user, owner=None):
     """Bytes one import may have; None = unlimited."""
     if not user or is_unrestricted(user):
         return None
-    limit = user.get_capability_limit(IMPORTS_FILE_SIZE_CAPABILITY_ID)
+    limit = get_import_limit(user, owner)
     return limit * KB if limit and limit > 0 else None
 
 
-def check_import_size(user, size_bytes):
+def check_import_size(user, size_bytes, owner=None):
     if not user or is_unrestricted(user):
         return
-    limit = user.get_capability_limit(IMPORTS_FILE_SIZE_CAPABILITY_ID)
+    limit = get_import_limit(user, owner)
     requested = -(-int(size_bytes or 0) // KB)  # KB, rounded up
     if limit is None or limit < 0:
         raise ImportLimitError({
@@ -60,8 +69,9 @@ def check_import_size(user, size_bytes):
             'error_code': 'imports_file_size_not_entitled', 'limit': None, 'requested': requested,
         })
     if limit and requested > limit:
+        into = f' into {owner.url}' if owner else ''
         raise ImportLimitError({
-            'detail': f'This import is {requested:,} KB. Your limit is {limit:,} KB per import.',
+            'detail': f'This import is {requested:,} KB. Your limit is {limit:,} KB per import{into}.',
             'error_code': 'imports_file_size_limit_reached', 'limit': limit, 'requested': requested,
         })
 
@@ -97,11 +107,15 @@ def check_request_body_size(request):
 
 
 def check_import_payload(request):
-    """After parsing: the exact upload / inline data size, and features that need `bulk_import_advanced`."""
+    """
+    After parsing: the exact upload / inline data size, and features that need `bulk_import_advanced`. Returns that
+    size, which check_import_owners needs once the lines are read; 0 for a file still to download.
+    """
     user = request.user
     data = request.data
+    size_bytes = 0
     if not isinstance(data, dict):
-        return
+        return size_bytes
     if 'import_type' in data:
         check_advanced_import(user, 'import_type')
     if data.get('file_url'):
@@ -110,17 +124,67 @@ def check_import_payload(request):
     if upload is not None and not isinstance(upload, str):
         if is_zip_file(name=get(upload, 'name')):
             check_advanced_import(user, 'zip')
-        check_import_size(user, get(upload, 'size') or 0)
+        size_bytes = get(upload, 'size') or 0
+        check_import_size(user, size_bytes)
     text = data.get('data')
-    if isinstance(text, str):
-        check_import_size(user, len(text.encode('utf-8')))
-    elif text is not None:
-        check_import_size(user, len(json.dumps(text, separators=(',', ':'), ensure_ascii=False).encode('utf-8')))
+    if text is not None:
+        if not isinstance(text, str):
+            text = json.dumps(text, separators=(',', ':'), ensure_ascii=False)
+        size_bytes = max(size_bytes, len(text.encode('utf-8')))
+        check_import_size(user, size_bytes)
+    return size_bytes
 
 
 def enforce_import_request_limits(request):
     check_request_body_size(request)
-    check_import_payload(request)
+    return check_import_payload(request)
+
+
+def get_import_lines(content):
+    """The lines an importer reads `content` as. One it can't read is left out: it fails the import."""
+    if isinstance(content, str):
+        content = content.splitlines()
+    for line in content if isinstance(content, list) else []:
+        if isinstance(line, str):
+            try:
+                line = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+        if isinstance(line, dict):
+            yield line
+
+
+def get_import_line_org(line):
+    """
+    The mnemonic of the organization whose repository `line` writes to, as its importer finds that repository
+    (BaseResourceImporter.get_owner_type_filter, ReferenceImporter.get_queryset). None for a user's.
+    """
+    if str(line.get('type')).lower() == 'reference' and not line.get('collection'):
+        path = str(line.get('collection_url')).split('/')
+        return path[2] if path[:2] == ['', 'orgs'] and len(path) > 2 else None
+    return None if str(line.get('owner_type')).lower() == 'user' else str(line.get('owner'))
+
+
+def get_import_owners(user, content):
+    """
+    Whose content an import writes: each of `user`'s organizations its lines name, and `user` for any other line, be it
+    their own content or a line they may not import. A line that creates an organization writes no content.
+    """
+    organizations = {organization.mnemonic: organization for organization in user.organizations.all()}
+    if not organizations:
+        return [user]
+    return list(dict.fromkeys(
+        organizations.get(get_import_line_org(line), user) for line in get_import_lines(content)
+        if str(line.get('type')).lower() != 'organization'
+    )) or [user]
+
+
+def check_import_owners(user, size_bytes, content):
+    """Once its lines are read: an import must fit the limit for every owner whose content they write."""
+    if not user or is_unrestricted(user):
+        return
+    for owner in get_import_owners(user, content):
+        check_import_size(user, size_bytes, owner)
 
 
 def has_import_priority(user):
@@ -143,9 +207,9 @@ def sanitize_import_threads(user, threads):
     return max(1, min(threads, DEFAULT_IMPORT_THREADS))
 
 
-def download_import_file(url, user=None, timeout=30):
+def download_import_file(url, user=None, timeout=30, owner=None):
     """
-    Streams `url`, refusing as soon as it passes the user's import size limit.
+    Streams `url`, refusing as soon as it passes the user's import size limit (get_import_limit).
     Returns (response, content bytes); content is None when the response isn't OK.
     """
     if user is not None:
@@ -154,16 +218,16 @@ def download_import_file(url, user=None, timeout=30):
     response = requests.get(url, headers=headers, stream=True, timeout=timeout)
     if not response.ok:
         return response, None
-    max_bytes = get_max_import_bytes(user)
+    max_bytes = get_max_import_bytes(user, owner)
     declared = str(response.headers.get('Content-Length') or '')
     if max_bytes and declared.isdigit() and int(declared) > max_bytes:
         response.close()
-        check_import_size(user, int(declared))
+        check_import_size(user, int(declared), owner)
     chunks, total = [], 0
     for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_BYTES):
         total += len(chunk)
         if max_bytes and total > max_bytes:
             response.close()
-            check_import_size(user, total)
+            check_import_size(user, total, owner)
         chunks.append(chunk)
     return response, b''.join(chunks)

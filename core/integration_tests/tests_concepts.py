@@ -18,8 +18,10 @@ from rest_framework.request import Request
 from rest_framework.test import APIRequestFactory
 
 from core.bundles.models import Bundle
+from core.capabilities.constants import CLONE_RESOURCES_PER_CALL_CAPABILITY_ID
 from core.capabilities.exceptions import CapabilityExceeded
 from core.capabilities.policy import GroupLimitPolicy
+from core.capabilities.tests.tests import OwnerRecordingPolicy
 from core.capacity.config import clear_cache, save_config
 from core.capacity.constants import HEADER_DECISION
 from core.capacity.limiter import RedisLanes
@@ -4627,6 +4629,17 @@ class ConceptCloneViewTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.data['error_code'], 'clone_resources_per_call_limit_reached')
         self.assertEqual(response.data['limit'], 100)
+
+    @override_settings(CAPABILITY_POLICY='core.capabilities.tests.tests.OwnerRecordingPolicy')
+    @patch('core.concepts.views.Bundle.clone', side_effect=CloneLimitExceeded(100, 101))
+    def test_post_budget_is_for_the_owner_of_the_source_cloned_to(self, _bundle_clone_mock):
+        OwnerRecordingPolicy.calls = []
+        self.client.post(
+            self.concept.uri + '$clone/', {'source_uri': self.clone_to_source.uri},
+            HTTP_AUTHORIZATION=f"Token {self.token}", format='json')
+        self.assertEqual(
+            OwnerRecordingPolicy.owners('get_limit', CLONE_RESOURCES_PER_CALL_CAPABILITY_ID),
+            [self.clone_to_source.organization])
 
     @patch('core.concepts.views.Bundle.clone')
     def test_post_ignores_budget_sent_in_parameters(self, bundle_clone_mock):

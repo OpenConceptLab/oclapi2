@@ -33,8 +33,9 @@ from core.sources.constants import SEED_FROM_IMPORT_NEEDS_UPDATE
 from core.importers.importer import Importer, ResourceImporter
 from core.importers.input_parsers import ImportContentParser
 from core.importers.limits import (
-    check_advanced_import, check_import_payload, check_request_body_size, download_import_file,
-    enforce_import_request_limits, get_max_import_bytes, sanitize_import_queue, sanitize_import_threads,
+    check_advanced_import, check_import_owners, check_import_payload, check_import_size, check_request_body_size,
+    download_import_file, enforce_import_request_limits, get_max_import_bytes, sanitize_import_queue,
+    sanitize_import_threads,
 )
 from core.tasks.models import Task
 from core.tasks.serializers import TaskDetailSerializer, TaskListSerializer
@@ -71,7 +72,10 @@ def get_seed_from_import_param(request, supported=True):
     return seed_from_import == 'true', None
 
 
-def import_response(request, import_queue, data, threads=None, inline=False, deprecated=False):  # pylint: disable=too-many-arguments
+def import_response(  # pylint: disable=too-many-arguments
+        request, import_queue, data, threads=None, inline=False, deprecated=False, size_bytes=0
+):
+    """`size_bytes` is the size of what was sent, before it was read as the lines in `data`."""
     if not data:
         return Response({'exception': NO_CONTENT_TO_IMPORT}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -93,6 +97,10 @@ def import_response(request, import_queue, data, threads=None, inline=False, dep
         return error_response
 
     data = data.decode('utf-8') if isinstance(data, bytes) else data
+    if inline:
+        check_import_owners(user, size_bytes, data)
+    else:  # the older importer also finds a line's owner in other fields, so these go by the user's own limit
+        check_import_size(user, size_bytes, user)
     task = None
     try:
         task = queue_bulk_import(
@@ -207,7 +215,7 @@ class BulkImportParallelInlineView(APIView):
         check_request_body_size(request)
         if isinstance(request.data, list):
             return Response({'exception': "Invalid input."}, status=status.HTTP_400_BAD_REQUEST)
-        check_import_payload(request)
+        size_bytes = check_import_payload(request)
         parallel_threads = sanitize_import_threads(request.user, request.data.get('parallel'))
         is_upload = 'file' in request.data
         is_file_url = 'file_url' in request.data
@@ -232,17 +240,22 @@ class BulkImportParallelInlineView(APIView):
         if parser.is_source_version_export:
             check_advanced_import(request.user, 'source_version_export')
 
-        return import_response(self.request, import_queue, parser.content, parallel_threads, True, self.deprecated)
+        return import_response(
+            self.request, import_queue, parser.content, parallel_threads, True, self.deprecated,
+            size_bytes=max(size_bytes, parser.downloaded_bytes))
 
 
 class ImportView(BulkImportParallelInlineView, ImportRetrieveDestroyMixin):
     deprecated = False
 
     @staticmethod
-    def download_capped(request, file_url):
-        """Downloads `file_url` within the user's import size limit. Returns (file, None) or (None, error_response)."""
+    def download_capped(request, file_url, owner):
+        """
+        Downloads `file_url` within the user's import size limit for `owner`. Returns (file, None) or
+        (None, error_response).
+        """
         try:
-            response, content = download_import_file(file_url, request.user)
+            response, content = download_import_file(file_url, request.user, owner=owner)
         except APIException:
             raise
         except Exception as ex:  # pylint: disable=broad-except
@@ -293,7 +306,7 @@ class ImportView(BulkImportParallelInlineView, ImportRetrieveDestroyMixin):
                 return error_response
             if seed_from_import and request.data.get('import_type', 'npm') == 'npm':
                 return Response({'exception': SEED_FROM_IMPORT_IMPORT_TYPE}, status=status.HTTP_400_BAD_REQUEST)
-            check_import_payload(request)
+            size_bytes = check_import_payload(request)
             owner_type = request.data.get('owner_type', 'user')
             owner = request.data.get('owner', self.request.user.username)
             owner_object = ResourceImporter.get_owner(owner_type, owner)
@@ -302,12 +315,13 @@ class ImportView(BulkImportParallelInlineView, ImportRetrieveDestroyMixin):
                                 status=status.HTTP_404_NOT_FOUND)
             if not ResourceImporter.can_edit_owner(owner_object, self.request.user):
                 return Response(status=status.HTTP_403_FORBIDDEN)
+            check_import_size(request.user, size_bytes, owner_object)
 
             file_url = get(request.data, 'file_url')  # importing as url to a file
             file = None
-            if file_url and get_max_import_bytes(request.user):
+            if file_url and get_max_import_bytes(request.user, owner_object):
                 # a limited user's package is downloaded here, capped, and handed over like an upload (ocl_online#230)
-                file, error_response = self.download_capped(request, file_url)
+                file, error_response = self.download_capped(request, file_url, owner_object)
                 if error_response:
                     return error_response
                 file_url = None
@@ -348,7 +362,7 @@ class BulkImportFileUploadView(APIView):  # pragma: no cover
         deprecated=True
     )
     def post(self, request, import_queue=None):
-        enforce_import_request_limits(request)
+        size_bytes = enforce_import_request_limits(request)
         file = request.data.get('file', None)
 
         if not file:
@@ -365,7 +379,9 @@ class BulkImportFileUploadView(APIView):  # pragma: no cover
         else:
             data = file.read()
 
-        return import_response(request=self.request, import_queue=import_queue, data=data, deprecated=self.deprecated)
+        return import_response(
+            request=self.request, import_queue=import_queue, data=data, deprecated=self.deprecated,
+            size_bytes=size_bytes)
 
 
 # DEPRECATED
@@ -409,7 +425,9 @@ class BulkImportFileURLView(APIView):  # pragma: no cover
         else:
             data = text
 
-        return import_response(request=self.request, import_queue=import_queue, data=data, deprecated=self.deprecated)
+        return import_response(
+            request=self.request, import_queue=import_queue, data=data, deprecated=self.deprecated,
+            size_bytes=len(content))
 
 
 # DEPRECATED
@@ -470,7 +488,7 @@ class BulkImportInlineView(APIView):  # pragma: no cover
         deprecated=True
     )
     def post(self, request, import_queue=None):
-        enforce_import_request_limits(request)
+        size_bytes = enforce_import_request_limits(request)
         file = None
         file_name = None
         is_upload = 'file' in request.data
@@ -485,6 +503,7 @@ class BulkImportInlineView(APIView):  # pragma: no cover
             elif is_file_url:
                 file_name = request.data['file_url']
                 file, downloaded = download_import_file(file_name, request.user)
+                size_bytes = max(size_bytes, len(downloaded or b''))
                 file_content = downloaded.decode('utf-8') if downloaded is not None else None
         except APIException:
             raise
@@ -507,4 +526,5 @@ class BulkImportInlineView(APIView):  # pragma: no cover
         else:
             data = request.data.get('data')
 
-        return import_response(self.request, import_queue, data, None, True, self.deprecated)
+        return import_response(
+            self.request, import_queue, data, None, True, self.deprecated, size_bytes=size_bytes)

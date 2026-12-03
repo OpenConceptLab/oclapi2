@@ -21,8 +21,10 @@ from core.capabilities.models import Capability, GroupCapability, UsageCounter, 
 from core.capabilities.policy import CapabilityPolicy, GroupLimitPolicy, get_capability_policy
 from core.common.tests import OCLAPITestCase, PREVIEW_GROUP_NAME
 from core.map_projects.tests.factories import AutomatchRunFactory, MapProjectFactory
+from core.orgs.models import Organization
 from core.orgs.tests.factories import OrganizationFactory
 from core.users.constants import PREVIEW_GROUP, PREVIEW_GRANDFATHERED_GROUP
+from core.users.models import UserProfile
 from core.users.tests.factories import UserProfileFactory
 
 
@@ -981,6 +983,51 @@ class GroupLimitPolicyOwnerTest(OCLAPITestCase):
             [(self.user.id, 3)])
         with self.assertRaises(CapabilityExceeded):
             self.user.check_and_consume_capability(self.capability_id, owner=self.owner)
+
+
+class PolicyPermissionTest(OCLAPITestCase):
+    """By default, whoever holds a permission may use what it gates, whoever owns the content."""
+    permission = 'users.mapper_custom_algorithms'
+
+    def test_permission_is_the_users_own(self):
+        policy = get_capability_policy()
+        org = OrganizationFactory()
+        user = UserProfileFactory()
+        org.members.add(user)
+
+        self.assertFalse(policy.has_permission(user, self.permission, org))
+
+        user.user_permissions.add(Permission.objects.get(codename='mapper_custom_algorithms'))
+        user = UserProfile.objects.get(id=user.id)
+        self.assertTrue(policy.has_permission(user, self.permission, org))
+        self.assertTrue(policy.has_permission(user, self.permission, user))
+
+    def test_staff_have_every_permission(self):
+        self.assertTrue(get_capability_policy().has_permission(
+            UserProfileFactory(is_staff=True), self.permission, OrganizationFactory()))
+
+    def test_the_highest_limit_is_the_users_own(self):
+        user = UserProfileFactory()
+        UserCapabilityOverride.objects.create(user=user, capability_id=IMPORTS_FILE_SIZE_CAPABILITY_ID, limit=7)
+
+        self.assertEqual(get_capability_policy().get_highest_limit(user, IMPORTS_FILE_SIZE_CAPABILITY_ID), 7)
+
+
+class OrgContentPolicy(GroupLimitPolicy):
+    """
+    Decides by the organization: its members have every permission on its content, and the limits in `limits`, by its
+    mnemonic. Everything else is the user's own.
+    """
+    limits = {'Large': 2000, 'Small': 100}
+
+    def get_limit(self, user, capability_id, owner=None):
+        return self.limits.get(getattr(owner, 'mnemonic', None)) or super().get_limit(user, capability_id, owner=owner)
+
+    def get_highest_limit(self, user, capability_id):
+        return max(self.get_limit(user, capability_id, owner=owner) for owner in [user, *user.organizations.all()])
+
+    def has_permission(self, user, permission, owner):
+        return isinstance(owner, Organization) or super().has_permission(user, permission, owner)
 
 
 class OwnerLimitPolicy(GroupLimitPolicy):

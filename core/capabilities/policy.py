@@ -70,6 +70,21 @@ class CapabilityPolicy(ABC):
             **self.get_usage(user, capability_id, owner=owner)
         }
 
+    def get_highest_limit(self, user, capability_id):
+        """
+        The highest limit `user` could get for `capability_id` under any owner whose content they may edit, as
+        get_limit() gives them: for a check that runs before a request shows whose content it writes. By default,
+        get_limit()'s answer with no owner.
+        """
+        return self.get_limit(user, capability_id)
+
+    def has_permission(self, user, permission, owner):  # pylint: disable=unused-argument
+        """
+        Whether `user` may use, on `owner`'s content, the feature that `permission` (`users.<codename>`) gates. Asked
+        only where there's such an owner. By default, the user's own permission decides.
+        """
+        return user.has_own_permission(permission)
+
     def listed_capabilities(self, user):  # pylint: disable=unused-argument
         """The capabilities a user detail with `includeCapabilities` lists for `user`: by default, all of them."""
         return Capability.objects.all()
