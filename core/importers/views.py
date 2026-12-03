@@ -33,7 +33,7 @@ from core.sources.constants import SEED_FROM_IMPORT_NEEDS_UPDATE
 from core.importers.importer import Importer, ResourceImporter
 from core.importers.input_parsers import ImportContentParser
 from core.importers.limits import (
-    check_advanced_import, check_import_owners, check_import_payload, check_import_size, check_request_body_size,
+    check_advanced_import, check_import_owners, check_import_payload, check_request_body_size,
     download_import_file, enforce_import_request_limits, get_max_import_bytes, sanitize_import_queue,
     sanitize_import_threads,
 )
@@ -301,7 +301,8 @@ class ImportView(BulkImportParallelInlineView, ImportRetrieveDestroyMixin):
                 return error_response
             if seed_from_import and request.data.get('import_type', 'npm') == 'npm':
                 return Response({'exception': SEED_FROM_IMPORT_IMPORT_TYPE}, status=status.HTTP_400_BAD_REQUEST)
-            size_bytes = check_import_payload(request)
+            # a package's resources can name owners of their own, so it goes by the user's own limit, whoever `owner` is
+            check_import_payload(request, owner=request.user)
             owner_type = request.data.get('owner_type', 'user')
             owner = request.data.get('owner', self.request.user.username)
             owner_object = ResourceImporter.get_owner(owner_type, owner)
@@ -310,8 +311,6 @@ class ImportView(BulkImportParallelInlineView, ImportRetrieveDestroyMixin):
                                 status=status.HTTP_404_NOT_FOUND)
             if not ResourceImporter.can_edit_owner(owner_object, self.request.user):
                 return Response(status=status.HTTP_403_FORBIDDEN)
-            # a package's resources can name owners of their own, so it goes by the user's own limit, whoever `owner` is
-            check_import_size(request.user, size_bytes, request.user)
 
             file_url = get(request.data, 'file_url')  # importing as url to a file
             file = None
@@ -359,7 +358,7 @@ class BulkImportFileUploadView(APIView):  # pragma: no cover
     )
     def post(self, request, import_queue=None):
         # the older importer also finds a line's owner in other fields, so it goes by the user's own limit
-        check_import_size(request.user, enforce_import_request_limits(request), request.user)
+        enforce_import_request_limits(request, owner=request.user)
         file = request.data.get('file', None)
 
         if not file:
@@ -393,12 +392,12 @@ class BulkImportFileURLView(APIView):  # pragma: no cover
         deprecated=True
     )
     def post(self, request, import_queue=None):
-        enforce_import_request_limits(request)
+        enforce_import_request_limits(request, owner=request.user)  # as for an upload, above
         file, content = None, None
         file_url = request.data.get('file_url')
 
         try:
-            file, content = download_import_file(file_url, request.user, owner=request.user)  # as for an upload, above
+            file, content = download_import_file(file_url, request.user, owner=request.user)
         except APIException:
             raise
         except:  # pylint: disable=bare-except

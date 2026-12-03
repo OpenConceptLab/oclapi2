@@ -6923,15 +6923,14 @@ class BulkImportOwnerLimitsTest(OCLAPITestCase):
         for other, *refusal in [
                 (self.line('importer', 'User'), 500),
                 (self.line('Small'), 100, '/orgs/Small/'),
-                # deleting an organization deletes its repositories
-                ({'type': 'Organization', 'id': 'Small', '__action': 'DELETE'}, 100, '/orgs/Small/'),
                 (self.line('NotMine'), 500),
                 ({'type': 'Concept', 'id': 'c', 'source': 'S'}, 500),
         ]:
             self.assert_refused(self.upload(self.content(600, large, other)), *refusal)
-        # an Organization line that deletes nothing leaves an organization as it is
-        self.assertEqual(self.upload(self.content(
-            600, large, {'type': 'Organization', 'id': 'Small', 'name': 'Small'})).status_code, 202)
+        # an Organization line writes no content
+        for action in ({'name': 'Small'}, {'__action': 'DELETE'}):
+            self.assertEqual(self.upload(self.content(
+                600, large, {'type': 'Organization', 'id': 'Small', **action})).status_code, 202)
 
     def test_another_organization_or_no_organization_is_the_users_own_limit(self):
         OrganizationFactory(mnemonic='NotMine')
@@ -7034,6 +7033,13 @@ class BulkImportOwnerLimitsTest(OCLAPITestCase):
         response = self.client.post(
             '/importers/bulk-import/upload/',
             {'file': SimpleUploadedFile('import.json', self.content(600, self.line('Large')).encode())},
+            HTTP_AUTHORIZATION='Token ' + self.user.get_token())
+        self.assert_refused(response, 500)
+
+        # and so does the rest of the body, before it's parsed
+        response = self.client.post(
+            '/importers/bulk-import/upload/',
+            {'file': SimpleUploadedFile('import.json', b'{}'), 'other': 'x' * 1000 * 1024},
             HTTP_AUTHORIZATION='Token ' + self.user.get_token())
         self.assert_refused(response, 500)
 

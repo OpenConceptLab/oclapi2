@@ -92,22 +92,22 @@ def check_advanced_import(user, feature):
     })
 
 
-def check_request_body_size(request):
+def check_request_body_size(request, owner=None):
     """
     Before the body is parsed: refuse a body far over the limit. Multipart boundaries and JSON escaping make the
     body bigger than the data it carries, so this allows slack; check_import_payload checks the data exactly.
     """
     user = request.user
-    check_import_entitled(user)
-    max_bytes = get_max_import_bytes(user)
+    check_import_entitled(user, owner)
+    max_bytes = get_max_import_bytes(user, owner)
     content_length = str(request.META.get('CONTENT_LENGTH') or '')
     if not max_bytes or not content_length.isdigit():
         return
     if int(content_length) > max_bytes + max(ENVELOPE_SLACK_MIN_BYTES, max_bytes // 4):
-        check_import_size(user, int(content_length))
+        check_import_size(user, int(content_length), owner)
 
 
-def check_import_payload(request):
+def check_import_payload(request, owner=None):
     """
     After parsing: the exact upload / inline data size, and features that need `bulk_import_advanced`. Returns that
     size, which check_import_owners needs once the lines are read; 0 for a file still to download.
@@ -126,19 +126,19 @@ def check_import_payload(request):
         if is_zip_file(name=get(upload, 'name')):
             check_advanced_import(user, 'zip')
         size_bytes = get(upload, 'size') or 0
-        check_import_size(user, size_bytes)
+        check_import_size(user, size_bytes, owner)
     text = data.get('data')
     if text is not None:
         if not isinstance(text, str):
             text = json.dumps(text, separators=(',', ':'), ensure_ascii=False)
         size_bytes = max(size_bytes, len(text.encode('utf-8')))
-        check_import_size(user, size_bytes)
+        check_import_size(user, size_bytes, owner)
     return size_bytes
 
 
-def enforce_import_request_limits(request):
-    check_request_body_size(request)
-    return check_import_payload(request)
+def enforce_import_request_limits(request, owner=None):
+    check_request_body_size(request, owner)
+    return check_import_payload(request, owner)
 
 
 def get_import_lines(content):
@@ -171,7 +171,7 @@ def get_import_owners(user, content):
     """
     Whose content an import writes: each of `user`'s organizations its lines name, and `user` for any other line, be it
     their own content, a line they may not import or the content of an organization the import itself creates. An
-    Organization line writes no content unless it deletes the organization, with its repositories.
+    Organization line writes no content: it creates an organization, or deletes one, which no file size changes.
     """
     organizations = {organization.mnemonic: organization for organization in user.organizations.all()}
     if not organizations:
@@ -180,8 +180,6 @@ def get_import_owners(user, content):
     for line in get_import_lines(content):
         if str(line.get('type')).lower() != 'organization':
             owners[organizations.get(get_import_line_org(line), user)] = True
-        elif str(line.get('__action')).lower() == 'delete' and str(line.get('id')) in organizations:
-            owners[organizations[str(line.get('id'))]] = True
     return list(owners) or [user]
 
 
