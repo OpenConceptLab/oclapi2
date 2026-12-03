@@ -3653,6 +3653,7 @@ class TasksTest(OCLTestCase):
                 self.assertIsNone(references[0]._valueset_locks)  # pylint: disable=protected-access
 
     @patch('core.collections.models.Expansion.is_health_on', Mock(return_value=False))
+    @patch('core.collections.models.Collection.update_children_counts', Mock())
     @override_settings(TEST_MODE=False)
     @patch('core.collections.models.batch_index_resources')
     @patch('core.collections.models.readd_references_to_expansion_on_references_removal')
@@ -3702,10 +3703,12 @@ class TasksTest(OCLTestCase):
             CollectionReference.objects.filter(id=reference.id).exists())
 
         with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False), \
+                patch.object(Collection, 'update_children_counts') as recount_mock, \
                 self.captureOnCommitCallbacks() as callbacks:
             collection.remove_references(collection.references.all())
 
         self.assertEqual(callbacks, [])
+        recount_mock.assert_called_once()
         self.assertTrue(batch_index_mock.apply_async.called)
         readd_mock.apply_async.assert_called_once_with(
             (collection.expansion.id, [reference.id]), queue='default', permanent=False)
