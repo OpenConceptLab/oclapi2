@@ -49,6 +49,7 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
   none of them has comes back here. Every other request is answered here, as before.
 """
 import re
+from functools import cached_property
 
 from django.conf import settings
 from django.db.models import BigIntegerField, BooleanField, Case, Exists, ExpressionWrapper, F, Func, IntegerField, \
@@ -383,11 +384,16 @@ class Expander:
         self.expansion = stored_expansion(self.value_set, resolver)
         self.resolver = resolver
 
+    @cached_property
+    def shown_condition(self):
+        """The condition on a concept row that it's shown to the caller (FhirResolver.shown_members)"""
+        return self.resolver.shown_members(self.expansion.id)
+
     def members(self):
         """The expansion's concepts that are its members for the caller: not deleted, and shown to them
-        (FhirResolver.shown_members: of a code system they are shown, in a version of it they are shown)."""
+        (of a code system they are shown, in a version of it they are shown)."""
         members = Concept.objects.filter(
-            self.resolver.shown_members(self.expansion.id), expansion_set=self.expansion.id, is_active=True)
+            self.shown_condition, expansion_set=self.expansion.id, is_active=True)
         return members.filter(self.resolver.selected_shown(OuterRef('id'), self.expansion.id)) if \
             self.expansion.versions_apart else members
 
