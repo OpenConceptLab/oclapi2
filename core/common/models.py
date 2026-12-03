@@ -944,10 +944,18 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         self.update_concepts_count(sync)
         self.update_mappings_count(sync)
 
+    def clear_counted_cache(self, field):
+        # a version's cached lists carry its stored count; HEAD's lists aren't cached
+        if not self.is_head:
+            (self.clear_concepts_cache if field == 'active_concepts' else self.clear_mappings_cache)()
+
     def update_mappings_count(self, sync=False):
         if sync or get(settings, 'TEST_MODE'):
+            before = self.active_mappings
             self.set_active_mappings()
             self.save(update_fields=['active_mappings'])
+            if before != self.active_mappings:
+                self.clear_counted_cache('active_mappings')
         elif self.__class__.__name__ == 'Source':
             self.queue_count_task(update_source_active_mappings_count)
         elif self.__class__.__name__ == 'Collection':
@@ -955,8 +963,11 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
 
     def update_concepts_count(self, sync=False):
         if sync or get(settings, 'TEST_MODE'):
+            before = self.active_concepts
             self.set_active_concepts()
             self.save(update_fields=['active_concepts'])
+            if before != self.active_concepts:
+                self.clear_counted_cache('active_concepts')
         elif self.__class__.__name__ == 'Source':
             self.queue_count_task(update_source_active_concepts_count)
         elif self.__class__.__name__ == 'Collection':
@@ -1546,6 +1557,8 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                     obj.public_access = original_repo.public_access
                 obj.store_blank_access_as_none()
 
+                # a collection's counts are of its default expansion's members
+                should_recount = not is_source and obj.expansion_uri != original_repo.expansion_uri
                 should_reindex_resources = is_source and obj.released != original_repo.released
                 concepts_reindex_filters = obj.get_concepts_reindex_filters(original_repo) if is_source else None
                 should_sync_vectors = is_source and (
@@ -1599,6 +1612,8 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 obj.index_concepts_async(obj.updated_by, **concepts_reindex_filters)
             if should_sync_vectors:
                 obj.sync_concept_vectors_async(obj.updated_by)
+            if should_recount:
+                obj.update_children_counts()
 
         except IntegrityError as ex:
             errors.update({'__all__': ex.args})
