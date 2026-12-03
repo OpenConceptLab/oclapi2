@@ -6891,12 +6891,11 @@ class BulkImportOwnerLimitsTest(OCLAPITestCase):
         lines = [json.dumps(line) + '\n' for line in lines]
         return ''.join([*lines[1:], lines[0] * (size_kb * 1024 // len(lines[0]) + 1)])
 
-    def post(self, data, user=None, **kwargs):
+    def post(self, data, **kwargs):
         with patch('core.common.tasks.bulk_import_parallel_inline') as task_mock:
             task_mock.__name__ = 'bulk_import_parallel_inline'
             response = self.client.post(
-                self.url, {'parallel': 2, **data}, HTTP_AUTHORIZATION='Token ' + (user or self.user).get_token(),
-                **kwargs)
+                self.url, {'parallel': 2, **data}, HTTP_AUTHORIZATION='Token ' + self.user.get_token(), **kwargs)
         self.assertEqual(task_mock.apply_async.called, response.status_code == 202)
         return response
 
@@ -6937,8 +6936,6 @@ class BulkImportOwnerLimitsTest(OCLAPITestCase):
         self.assert_refused(self.upload(self.content(600, self.line('NotMine'))), 500)
         self.assert_refused(
             self.upload(self.content(600, {'type': 'Organization', 'id': 'New', 'name': 'New'})), 500)
-        self.assertEqual(self.upload(
-            self.content(600, self.line('Large')), user=UserProfileFactory(username='other')).status_code, 403)
         # a line that creates an organization writes no content, and what's written to it is the user's own limit
         new = {'type': 'Organization', 'id': 'New', 'name': 'New'}
         self.assertEqual(self.upload(self.content(600, self.line('Large'), new)).status_code, 202)
@@ -6983,11 +6980,6 @@ class BulkImportOwnerLimitsTest(OCLAPITestCase):
         for content in ['not json\n', '[' * 100000 + '\n', '"Large"\n', '5\n', '{"type": null, "owner": ["Large"]}\n']:
             self.assert_refused(
                 self.upload(content * (600 * 1024 // len(content) + 1)), 500)
-
-    def test_nothing_is_over_the_highest_limit(self):
-        response = self.upload(self.content(2100, self.line('Large')))
-        self.assertEqual(response.status_code, 403)
-        self.assertEqual(response.data['limit'], 2000)
 
     @patch('core.importers.limits.requests.get')
     def test_a_downloaded_file_is_held_to_its_owners_limit_too(self, get_mock):

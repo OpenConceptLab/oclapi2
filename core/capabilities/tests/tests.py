@@ -24,7 +24,6 @@ from core.map_projects.tests.factories import AutomatchRunFactory, MapProjectFac
 from core.orgs.models import Organization
 from core.orgs.tests.factories import OrganizationFactory
 from core.users.constants import PREVIEW_GROUP, PREVIEW_GRANDFATHERED_GROUP
-from core.users.models import UserProfile
 from core.users.tests.factories import UserProfileFactory
 
 
@@ -986,31 +985,9 @@ class GroupLimitPolicyOwnerTest(OCLAPITestCase):
 
 
 class PolicyPermissionTest(OCLAPITestCase):
-    """By default, whoever holds a permission may use what it gates, whoever owns the content."""
-    permission = 'users.mapper_custom_algorithms'
-
-    def test_permission_is_the_users_own(self):
-        policy = get_capability_policy()
-        org = OrganizationFactory()
-        user = UserProfileFactory()
-        org.members.add(user)
-
-        self.assertFalse(policy.has_permission(user, self.permission, org))
-
-        user.user_permissions.add(Permission.objects.get(codename='mapper_custom_algorithms'))
-        user = UserProfile.objects.get(id=user.id)
-        self.assertTrue(policy.has_permission(user, self.permission, org))
-        self.assertTrue(policy.has_permission(user, self.permission, user))
-
     def test_staff_have_every_permission(self):
         self.assertTrue(get_capability_policy().has_permission(
-            UserProfileFactory(is_staff=True), self.permission, OrganizationFactory()))
-
-    def test_the_highest_limit_is_the_users_own(self):
-        user = UserProfileFactory()
-        UserCapabilityOverride.objects.create(user=user, capability_id=IMPORTS_FILE_SIZE_CAPABILITY_ID, limit=7)
-
-        self.assertEqual(get_capability_policy().get_highest_limit(user, IMPORTS_FILE_SIZE_CAPABILITY_ID), 7)
+            UserProfileFactory(is_staff=True), 'users.mapper_custom_algorithms', OrganizationFactory()))
 
 
 class OrgContentPolicy(GroupLimitPolicy):

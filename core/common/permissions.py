@@ -208,7 +208,10 @@ class CanUseCustomMapperAlgorithms(HasMapperCapability):
 
     @staticmethod
     def _has_custom_algorithm(algorithms):
-        """In a list, JSON text or either within the other: saving reads them all (MapProject.format_request_data)."""
+        """
+        In a list, JSON text or either within the other: an update reads JSON text twice, in the view and in the
+        serializer (MapProject.format_request_data), so text in a list in text is saved too.
+        """
         import json
         values = [algorithms]
         while values:

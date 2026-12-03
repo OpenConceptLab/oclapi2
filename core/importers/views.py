@@ -72,10 +72,7 @@ def get_seed_from_import_param(request, supported=True):
     return seed_from_import == 'true', None
 
 
-def import_response(  # pylint: disable=too-many-arguments
-        request, import_queue, data, threads=None, inline=False, deprecated=False, size_bytes=0
-):
-    """`size_bytes` is the size of an inline import as it was sent, before it was read as the lines in `data`."""
+def import_response(request, import_queue, data, threads=None, inline=False, deprecated=False):  # pylint: disable=too-many-arguments
     if not data:
         return Response({'exception': NO_CONTENT_TO_IMPORT}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -97,8 +94,6 @@ def import_response(  # pylint: disable=too-many-arguments
         return error_response
 
     data = data.decode('utf-8') if isinstance(data, bytes) else data
-    if inline:
-        check_import_owners(user, size_bytes, data)
     task = None
     try:
         task = queue_bulk_import(
@@ -238,9 +233,10 @@ class BulkImportParallelInlineView(APIView):
         if parser.is_source_version_export:
             check_advanced_import(request.user, 'source_version_export')
 
+        check_import_owners(request.user, max(size_bytes, parser.downloaded_bytes), parser.content)
+
         return import_response(
-            self.request, import_queue, parser.content, parallel_threads, True, self.deprecated,
-            size_bytes=max(size_bytes, parser.downloaded_bytes))
+            self.request, import_queue, parser.content, parallel_threads, True, self.deprecated)
 
 
 class ImportView(BulkImportParallelInlineView, ImportRetrieveDestroyMixin):
@@ -517,6 +513,6 @@ class BulkImportInlineView(APIView):  # pragma: no cover
             data = file_content
         else:
             data = request.data.get('data')
+        check_import_owners(request.user, size_bytes, data)
 
-        return import_response(
-            self.request, import_queue, data, None, True, self.deprecated, size_bytes=size_bytes)
+        return import_response(self.request, import_queue, data, None, True, self.deprecated)

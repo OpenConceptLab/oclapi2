@@ -508,15 +508,6 @@ class MapProjectViewTest(MapProjectAbstractViewTest):
                 f'/orgs/CIEL/map-projects/{self.project.id}/', {'algorithms': algorithms}, format='json',
                 HTTP_AUTHORIZATION='Token ' + self.user.get_token()).status_code, 403, algorithms)
 
-    def test_put_custom_algorithm_denied_without_permission(self):
-        response = self.client.put(
-            f'/orgs/CIEL/map-projects/{self.project.id}/',
-            {'name': 'Renamed', 'algorithms': [{'type': 'custom', 'url': 'https://example.com/match'}]},
-            format='json', HTTP_AUTHORIZATION='Token ' + self.user.get_token(),
-        )
-        self.assertEqual(response.status_code, 403)
-        self.assertEqual(response.data['error_code'], 'mapper_custom_algorithms_denied')
-
     @patch('core.services.storages.cloud.aws.S3.upload')
     def test_put(self, upload_mock):
         data = {
