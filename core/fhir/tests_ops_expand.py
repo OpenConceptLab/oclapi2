@@ -9,6 +9,7 @@ trace; a fixed number of queries. OpenConceptLab/ocl_online#451.
 import json
 import random
 import re
+from itertools import compress, product
 from urllib.parse import quote
 
 from django.db import connection
@@ -24,6 +25,7 @@ from core.common.tests import OCLTestCase, OCLAPITransactionTestCase
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
 from core.fhir.outcomes import MESSAGE_ID_EXTENSION, TX_ISSUE_TYPE_SYSTEM
+from core.fhir.resolve import FhirResolver
 from core.fhir.tests_ops_lookup import CIEL, FEVERS, HIV, NEWEST_PRIVATE, OpsCorpusMixin, REST, name
 from core.fhir.tests_search import collection, source
 from core.fhir.xml import from_xml
@@ -421,6 +423,43 @@ class ExpandCases(OpsCorpusMixin):
             with self.subTest(holders=holders):
                 row.sources.set(holders)
                 self.assertIn('Older display', str(self.expansion(self.expand(url=FEVERS))['contains']))
+
+    def test_an_expansions_shown_rows_are_the_same_as_joins_and_row_by_row(self):
+        """FhirResolver.shown_members, over a whole expansion, keeps the rows shown_concepts keeps, for each caller at
+        each base, whichever versions hold a row: HEAD, a release they're shown, one they aren't, a deleted one, any of
+        them together, or none; and whether or not the row itself is deleted"""
+        hidden = source(self.ciel_org, 'CIEL', 'v3', released=True, canonical_url=CIEL, public_access=ACCESS_TYPE_NONE)
+        deleted = source(self.ciel_org, 'CIEL', 'v4', released=True, canonical_url=CIEL, is_active=False)
+        expansion, rows = self.fevers_v1.expansion, {}
+        for is_active, *held in product((True, False), repeat=5):
+            row = ConceptFactory(parent=self.ciel, mnemonic='117053', version=f'r{len(rows)}',
+                                 versioned_object=self.infectious, is_active=is_active)
+            rows[row.id] = list(compress((self.ciel, self.ciel_v2, hidden, deleted), held))
+            row.sources.set(rows[row.id])
+        expansion.concepts.add(*rows)
+        members = Concept.objects.filter(expansion_set=expansion.id)
+        for kwargs in ({}, {'org': 'Acme'}):
+            for user in (None, self.outsider, self.moh_member, self.admin):
+                with self.subTest(base=kwargs, user=user):
+                    resolver = FhirResolver(kwargs, user)
+                    joined, by_row = (set(members.filter(shown).values_list('id', flat=True)) for shown in (
+                        resolver.shown_members(expansion.id), resolver.shown_concepts()))
+                    self.assertEqual(joined, by_row)
+        shown = set(members.filter(FhirResolver().shown_members(expansion.id)).values_list('id', flat=True))
+        self.assertCountEqual([rows[row] for row in set(rows) - shown], 2 * [[hidden], [hidden, deleted]])
+
+    def test_the_rows_shown_are_found_with_joins_alone(self):
+        """A statement over a whole expansion reads tens of thousands of rows. A condition the planner can't turn into a
+        join (a SubPlan) is checked row by row, and keeps the statement out of parallel workers"""
+        with CaptureQueriesContext(connection) as context:
+            self.expansion(self.expand(url=FEVERS, count='0'))
+        rows = ' FROM "concepts" INNER JOIN'
+        total, systems_used = (query['sql'][query['sql'].index(rows):] for query in context.captured_queries
+                               if rows in query['sql'] and 'collection_expansions_concepts' in query['sql'])
+        with connection.cursor() as cursor:
+            for found in (total, systems_used):
+                cursor.execute(f'EXPLAIN SELECT 1{found}')
+                self.assertNotIn('SubPlan', '\n'.join(line for line, in cursor.fetchall()), found)
 
     def test_a_value_set_the_caller_is_not_shown_answers_as_a_missing_one(self):
         url = 'https://example.org/hidden'
