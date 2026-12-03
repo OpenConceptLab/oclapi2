@@ -2310,6 +2310,18 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             entries.append((entry, evaluation.resolve(Source, url, namespace, version)[0]))
         return entries
 
+    def get_recorded_system_version(self, entry, version):
+        """The version of the entry's source this expansion recorded, if the entry names none; else the one it
+        resolves to now"""
+        url, named_version = ExpansionEvaluation.split_version(entry)
+        if not named_version and (is_canonical_uri(url) or f"{url.rstrip('/')}/" == version.versioned_object_url):
+            for relation in ('evaluated_source_versions', 'explicit_source_versions'):
+                recorded = getattr(self, relation).filter(
+                    uri__startswith=version.versioned_object_url, is_active=True).order_by('-id').first()
+                if recorded:
+                    return recorded
+        return version
+
     @classmethod
     def get_system_version_entry_repos(cls, value, namespace=None):
         """Each system-version entry with the repository it names and the version it asks for.
@@ -2425,6 +2437,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             for _system, version in self.resolve_system_version_entries(system_versions, namespace, evaluation):
                 # one an evaluation hides is answered as one not found
                 found = version if version.id and not (evaluation and evaluation.hides(version)) else None
+                if found and force_reevaluate and not is_adding_all:  # recorded versions are kept, so they apply
+                    found = self.get_recorded_system_version(_system, found)
                 # unresolved is None here too, as a reference resolving the same URL itself would get
                 _system_version_cache[f"{namespace or 'NONE'}-{_system}-NONE"] = found
                 if found:

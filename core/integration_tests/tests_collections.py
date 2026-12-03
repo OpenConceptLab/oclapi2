@@ -35,7 +35,7 @@ from core.mappings.tests.factories import MappingFactory
 from core.orgs.tests.factories import OrganizationFactory
 from core.services.storages.cloud.aws import S3
 from core.sources.models import Source
-from core.sources.tests.factories import OrganizationSourceFactory
+from core.sources.tests.factories import OrganizationSourceFactory, UserSourceFactory
 from core.tasks.models import Task, AsyncTask, QueueOnceCustomTask
 from core.users.models import UserProfile
 from core.users.tests.factories import UserProfileFactory
@@ -3278,10 +3278,9 @@ class CollectionVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
 
     def make_expansions_of_two_releases(self):
         """HEAD's default expansion, of a source's v1, and another, of v2, which adds a concept and a mapping"""
-        source = OrganizationSourceFactory(organization=self.collection.organization)
+        source = UserSourceFactory(user=self.user)
         v1_members = [ConceptFactory(parent=source), MappingFactory(parent=source)]
-        v1, v2 = [OrganizationSourceFactory(
-            mnemonic=source.mnemonic, organization=source.organization, version=version, released=released)
+        v1, v2 = [UserSourceFactory(mnemonic=source.mnemonic, user=self.user, version=version, released=released)
             for version, released in (('v1', True), ('v2', False))]
         v2_members = [ConceptFactory(parent=source), MappingFactory(parent=source)]
         for member in v1_members + v2_members:
@@ -3332,6 +3331,43 @@ class CollectionVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
                 self.assertEqual(self.get_reference_results(), self.get_members(expansion))
                 self.assertEqual({other.id: get_state(other) for other in expansions}, states)
                 self.assertTrue(expansion.health_is_current)
+                self.assertNotIn('unattributed_members', [reason['code'] for reason in expansion.health['reasons']])
+
+    def test_put_expansion_url_keeps_the_versions_recorded_for_versionless_system_versions(self):
+        source = UserSourceFactory(user=self.user, canonical_url='https://example.org/fhir/source')
+
+        def release(version):
+            members = [ConceptFactory(parent=source), MappingFactory(parent=source)]
+            source_version = UserSourceFactory(
+                mnemonic=source.mnemonic, user=self.user, version=version, released=True,
+                canonical_url=source.canonical_url)
+            for member in members:
+                member.get_latest_version().sources.add(source_version)
+            return source_version
+
+        release('v1')
+        default = Expansion.persist(
+            index=False, collection_version=self.collection, mnemonic='autoexpand-HEAD', claim_default=True)
+        self.collection.refresh_from_db()
+        self.collection.add_expressions(
+            {'expressions': [f'{source.uri}concepts/', f'{source.uri}mappings/']}, self.collection.created_by)
+        expansions = [
+            Expansion.persist(
+                index=False, collection_version=self.collection, mnemonic=mnemonic,
+                parameters={'system-version': value})
+            for mnemonic, value in (('url', source.uri), ('canonical', source.canonical_url))]
+        release('v2')  # without v1's members
+
+        for expansion in [*expansions, default]:
+            with self.subTest(expansion=expansion.mnemonic):
+                members = self.get_members(expansion)
+                self.assertEqual([len(ids) for ids in members.values()], [1, 1])
+
+                self.put_head_expansion_url(expansion)
+
+                self.assertEqual(self.get_reference_results(), members)
+                self.assertEqual(self.get_members(expansion), members)
+                expansion.refresh_from_db()
                 self.assertNotIn('unattributed_members', [reason['code'] for reason in expansion.health['reasons']])
 
     def test_put_expansion_url_with_the_lock_toggle_off_keeps_the_references_results(self):
