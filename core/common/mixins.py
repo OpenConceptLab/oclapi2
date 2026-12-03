@@ -173,7 +173,9 @@ class ListWithHeadersMixin(ListModelMixin):
     def head(self, request, **kwargs):  # pylint: disable=unused-argument
         queryset = self.filter_queryset()
         res = Response()
-        res['num_found'] = get(self, 'total_count') or queryset.count()
+        # a search of sources and collections together gives a list
+        res['num_found'] = get(self, 'total_count') or (
+            len(queryset) if isinstance(queryset, list) else queryset.count())
         return res
 
     def __get_cached_data_if_any(self, request):
