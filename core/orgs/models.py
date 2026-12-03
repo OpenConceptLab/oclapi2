@@ -70,6 +70,11 @@ class Organization(BaseResourceModel, SourceContainerMixin, ChecksumModel):
     def org(self):
         return self.mnemonic
 
+    def gets_banner(self, overview):
+        """Whether `overview` gives it a banner, the image across its Overview page, other than the one it has."""
+        banner = get(overview, 'background.image')
+        return bool(banner) and banner != get(self.overview, 'background.image')
+
     @property
     def num_members(self):
         return self.members.count()
