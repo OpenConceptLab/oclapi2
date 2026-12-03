@@ -323,6 +323,12 @@ class RequesterVersionsMixin:
         return obj.get_viewable_versions(self.get_requester()).count()
 
 
+class ExportedVersionMixin:
+    """A version as its export file has it, written once for everyone who can view the version."""
+    def get_previous_version_url(self, obj):  # who can view a private one can view them all
+        return super().get_previous_version_url(obj) if obj.is_publicly_viewable else obj.prev_version_uri
+
+
 class SourceVersionFieldMixin:
     """
     The source versions a concept or mapping is in, those the requester can view only. source_versions: their URIs.

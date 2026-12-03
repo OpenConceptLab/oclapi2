@@ -8,7 +8,8 @@ from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from core.collections.documents import CollectionDocument
-from core.collections.models import Collection
+from core.collections.models import Collection, CollectionReference, Expansion
+from core.collections.serializers import CollectionVersionExportSerializer
 from core.collections.tests.factories import OrganizationCollectionFactory, UserCollectionFactory, ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, HEAD
 from core.common.tests import OCLAPITestCase
@@ -18,8 +19,10 @@ from core.concepts.tests.factories import ConceptFactory
 from core.integration_tests.tests_access_control import AccessTestMixin
 from core.mappings.models import Mapping
 from core.mappings.tests.factories import MappingFactory
+from core.pins.models import Pin
 from core.sources.documents import SourceDocument
 from core.sources.models import Source
+from core.sources.serializers import SourceVersionExportSerializer
 from core.sources.tests.factories import OrganizationSourceFactory, UserSourceFactory
 
 
@@ -148,6 +151,46 @@ class VersionCountTest(ViewableVersionsMixin, OCLAPITestCase):
                         {'total': 4, 'released': 2} if is_insider else {'total': 3, 'released': 1})
 
 
+class NestedVersionsTest(ViewableVersionsMixin, OCLAPITestCase):
+    """What's said of a repository's versions where it's embedded in another answer, or written to a file."""
+    def test_a_pinned_repository_counts_the_versions_the_requester_can_view(self):
+        for repo in self.repos:
+            for owner in ({'user': self.member}, {'organization': self.org}):
+                Pin.objects.create(resource=repo, created_by=self.member, **owner)
+        for user, count in [(self.member, 4), (self.staff, 4), (self.outsider, 3)]:
+            for url in ('/user/pins/', self.org.uri + 'pins/', f'{self.member.uri}?includePins=true'):
+                if url.startswith('/user') and user == self.outsider:
+                    continue  # a user's pins are theirs
+                if url == '/user/pins/' and user != self.member:
+                    continue
+                with self.subTest(url=url, user=user):
+                    data = self.get(url, user).data
+                    pins = data if isinstance(data, list) else data['pins']
+                    self.assertEqual([pin['resource']['summary']['versions'] for pin in pins], [count, count])
+
+    def test_an_expansion_s_value_set_versions(self):
+        expansion = ExpansionFactory(collection_version=self.collection)
+        expansion.evaluated_collection_versions.add(self.collection.versions.get(version='3'))
+        for user, is_insider in self.others_and_insiders():
+            with self.subTest(user=user):
+                versions = self.get(expansion.uri, user).data['evaluated_collection_versions']
+                self.assertEqual([version['previous_version_url'] for version in versions], [
+                    self.collection.uri + ('2/' if is_insider else '1/')])
+
+    def test_an_export_names_the_previous_version_its_readers_can_view(self):
+        for repo, serializer in [
+                (self.source, SourceVersionExportSerializer), (self.collection, CollectionVersionExportSerializer)]:
+            for version, previous in [('3', '1/'), ('2', '1/'), ('1', '')]:
+                with self.subTest(repo=repo, version=version):
+                    self.assertEqual(
+                        serializer(repo.versions.get(version=version)).data['previous_version_url'],
+                        repo.uri + previous)
+            # only insiders read a private version's
+            version = repo.versions.get(version='3')
+            version.public_access = ACCESS_TYPE_NONE
+            self.assertEqual(serializer(version).data['previous_version_url'], repo.uri + '2/')
+
+
 class VersionFilterListTest(ViewableVersionsMixin, OCLAPITestCase):
     """The lists of every owner's, an org's or a member's sources and collections, for the version they name."""
     def setUp(self):
@@ -249,6 +292,18 @@ class LatestReleaseTest(LatestReleaseMixin, OCLAPITestCase):
                     self.get(f'{url}{release}/$cascade/', user)
                     self.get(f'{url}{other}/$cascade/', user, 404)
 
+    def test_a_collection_s_cascade_starts_from_a_concept_of_the_version_the_url_names(self):
+        head_expansion = ExpansionFactory(collection_version=self.collection)
+        Collection.objects.filter(id=self.collection.id).update(expansion_uri=head_expansion.uri)
+        head_expansion.concepts.add(Concept.objects.get(mnemonic='concept1', is_latest_version=True))
+        for user, _ in self.others_and_insiders():
+            for path, status_code in [
+                    ('concepts/concept1/', 200), ('concepts/concept2/', 404), ('1/concepts/concept1/', 200),
+                    ('1/concepts/concept2/', 404)]:
+                with self.subTest(user=user, path=path):
+                    self.get(f'{self.collection.uri}{path}$cascade/', user, status_code)
+        self.get(f'{self.collection.uri}2/concepts/concept2/$cascade/', self.outsider, 403)
+
     def test_a_version_named_in_the_query_string(self):
         for version in ('1', '2'):  # an item is read by its HEAD row there
             release = Source.objects.get(mnemonic='src', version=version)
@@ -335,6 +390,25 @@ class LatestReleaseTest(LatestReleaseMixin, OCLAPITestCase):
             expansion.concepts.add(ConceptFactory(parent=self.source, mnemonic=mnemonic))
         for url in ('/user/collections/own/latest/concepts/', collection.uri + 'latest/concepts/'):
             self.assertEqual([item['id'] for item in self.get(url, self.owner).data], ['in2'])
+
+    def test_a_write_under_latest_of_a_collection_with_no_release_is_refused(self):
+        collection = self.create_repo(
+            OrganizationCollectionFactory, 'unreleased', versions=[('1', ACCESS_TYPE_VIEW, False)],
+            organization=self.org)
+        reference = CollectionReference.objects.create(
+            collection=collection, expression=f'{self.source.uri}concepts/concept1/', reference_type='concepts')
+        for method, path in [
+                ('delete', '?version=latest'), ('put', '?version=latest'), ('post', 'latest/expansions/'),
+                ('delete', f'latest/references/{reference.id}/'), ('put', 'latest/references/')]:
+            with self.subTest(method=method, path=path):
+                response = self.request(method, collection.uri + path, self.member, {
+                    'description': 'Changed', 'mnemonic': 'new', 'parameters': {}})
+                self.assertIn(response.status_code, (404, 405))
+        self.assertEqual(
+            sorted(collection.versions.values_list('version', 'description')),
+            [('1', 'Notes of 1'), (HEAD, collection.description)])
+        self.assertEqual(list(collection.references.all()), [reference])
+        self.assertEqual(Expansion.objects.filter(collection_version__in=collection.versions).count(), 0)
 
     def test_only_those_who_can_edit_it_update_it(self):
         for repo in self.repos:

@@ -18,7 +18,7 @@ from core.common.constants import HEAD, DEFAULT_ACCESS_TYPE, NAMESPACE_REGEX, IN
     INCLUDE_CLIENT_CONFIGS, INVALID_EXPANSION_URL, INCLUDE_STATES, INCLUDE_TASKS, INCLUDE_RESOLVED_REPO_VERSIONS, \
     INCLUDE_EXTERNAL_EXPORTS, INCLUDE_LATEST_RELEASED_VERSION, VERSION_EXPORT_EXCLUDED_FIELDS
 from core.common.serializers import AbstractRepoResourcesSerializer, AbstractResourceSerializer, PublicAccessField, \
-    RepoVerificationSerializerMixin, RequesterVersionsMixin
+    RepoVerificationSerializerMixin, RequesterVersionsMixin, ExportedVersionMixin
 from core.common.utils import get_truthy_values
 from core.orgs.models import Organization
 from core.settings import DEFAULT_LOCALE
@@ -700,7 +700,7 @@ class CollectionReferenceDetailSerializer(CollectionReferenceSerializer):
         )
 
 
-class CollectionVersionExportSerializer(CollectionVersionDetailSerializer):
+class CollectionVersionExportSerializer(ExportedVersionMixin, CollectionVersionDetailSerializer):
     collection = JSONField(source='snapshot')
 
     class Meta:
@@ -824,7 +824,8 @@ class ExpansionDetailSerializer(ExpansionParametersValidationMixin, ValueSetAcce
         access.prime_versions(versions)
         # built without the request, as the nested lists always were: no external exports per row
         return CollectionVersionListSerializer(
-            [version for version in versions if access.can_view(version)], many=True).data
+            [version for version in versions if access.can_view(version)], many=True, context={'user': access.user}
+        ).data
 
     def get_explicit_collection_versions(self, obj):
         return self.get_viewable_collection_versions(obj.explicit_collection_versions.all())

@@ -14,7 +14,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.generics import (
     RetrieveAPIView, DestroyAPIView, UpdateAPIView, ListAPIView,
     CreateAPIView)
-from rest_framework.permissions import IsAuthenticated, IsAdminUser
+from rest_framework.permissions import IsAuthenticated, IsAdminUser, SAFE_METHODS
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -139,7 +139,9 @@ class CollectionBaseView(BaseAPIView):
                     **{'user__username': self.url_username, 'organization__mnemonic': self.kwargs.get('org')},
                     'mnemonic': self.kwargs['collection']
                 }, self.request.user)
-            version = get(version, 'version', HEAD)  # with no release they can view, HEAD
+            if not version and self.request.method not in SAFE_METHODS:
+                raise Http404()  # with no release, a write has nothing to write to
+            version = get(version, 'version', HEAD)  # and a read answers from HEAD
 
         kwargs = self.kwargs.copy()
         if self.user_is_self and self.request.user.is_authenticated:
@@ -1375,6 +1377,9 @@ class CollectionVersionConceptRetrieveView(CollectionVersionResourceRetrieveView
 
 
 class CollectionVersionConceptCascadeView(ConceptCascadeView, CollectionVersionConceptRetrieveView):
+    def get_queryset(self):  # the expansion's, as ConceptCascadeView's own is every version's
+        return CollectionVersionConceptRetrieveView.get_queryset(self)
+
     def get_object(self, queryset=None):
         return CollectionVersionConceptRetrieveView.get_object(self, queryset)
 
