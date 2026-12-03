@@ -7,7 +7,9 @@ from moto import mock_aws
 
 from celery_once import AlreadyQueued
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection
 from django.test import override_settings, tag
+from django.test.utils import CaptureQueriesContext
 from mock import patch, Mock, ANY
 from mock.mock import PropertyMock
 from rest_framework.exceptions import ErrorDetail
@@ -4523,6 +4525,39 @@ class CollectionVersionSummaryViewTest(OCLAPITestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['id'], collection.version)
+
+    def test_retired_members_of_its_default_expansion_are_counted(self):
+        collection = OrganizationCollectionFactory(version='v1')
+        self.assertEqual((collection.retired_concepts_count, collection.retired_mappings_count), (0, 0))
+
+        expansion = ExpansionFactory(mnemonic='default', collection_version=collection)
+        other = ExpansionFactory(mnemonic='other', collection_version=collection)
+        Collection.objects.filter(id=collection.id).update(expansion_uri=expansion.uri)
+        collection.refresh_from_db()
+        retired = [ConceptFactory(retired=True), ConceptFactory(retired=True)]
+        retired_mapping = MappingFactory(retired=True)
+        expansion.concepts.set([ConceptFactory(), *retired])
+        expansion.mappings.set([MappingFactory(), MappingFactory(), retired_mapping])
+        other.concepts.set([retired[0], ConceptFactory(retired=True)])
+        other.mappings.set([MappingFactory(retired=True), MappingFactory(retired=True)])
+
+        self.assertEqual((collection.retired_concepts_count, collection.retired_mappings_count), (2, 1))
+        with self.assertNumQueries(2):  # the expansion, then one count
+            collection.retired_mappings_count  # pylint: disable=pointless-statement
+
+    def test_retired_mappings_are_looked_up_from_the_members(self):
+        collection = OrganizationCollectionFactory(version='v1')
+        expansion = ExpansionFactory(mnemonic='default', collection_version=collection)
+        Collection.objects.filter(id=collection.id).update(expansion_uri=expansion.uri)
+        collection.refresh_from_db()
+
+        for count in ('retired_concepts_count', 'retired_mappings_count'):
+            with CaptureQueriesContext(connection) as queries:
+                getattr(collection, count)
+            sql = queries[-1]['sql']
+            # in the count's filter, not a join, so the planner can't start from every retired row
+            self.assertIn('FILTER (WHERE EXISTS', sql)
+            self.assertNotIn('JOIN', sql)
 
 
 class CollectionLatestVersionSummaryViewTest(OCLAPITestCase):

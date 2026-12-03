@@ -646,6 +646,24 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         expansion = self.expansion
         return expansion.mappings.filter() if expansion else Mapping.objects.none()
 
+    @property
+    def retired_concepts_count(self):
+        return self._count_retired_members(Concept)
+
+    @property
+    def retired_mappings_count(self):
+        return self._count_retired_members(Mapping)
+
+    def _count_retired_members(self, model):
+        # looks up each member: joined, the planner reads every retired row there is, whatever the collection's size
+        expansion = self.expansion
+        if not expansion:
+            return 0
+        resource = model.__name__.lower()
+        is_retired = Exists(model.objects.filter(id=OuterRef(f'{resource}_id'), retired=True))
+        return getattr(Expansion, f'{resource}s').through.objects.filter(expansion_id=expansion.id).aggregate(
+            count=models.Count('id', filter=is_retired))['count']
+
     @staticmethod
     def get_default_expansion_or_raise(version):
         expansion = version.expansion
