@@ -77,9 +77,9 @@ def check_import_size(user, size_bytes, owner=None):
         })
 
 
-def check_import_entitled(user):
+def check_import_entitled(user, owner=None):
     """Raises unless the user may bulk import at all (no limit configured, or -1 = blocked)."""
-    check_import_size(user, 0)
+    check_import_size(user, 0, owner)
 
 
 def check_advanced_import(user, feature):
@@ -155,37 +155,33 @@ def get_import_lines(content):
             yield line
 
 
-def is_organization_line(line):
-    return str(line.get('type')).lower() == 'organization'
-
-
 def get_import_line_org(line):
     """
     The mnemonic of the organization whose repository `line` writes to, as its importer finds that repository
-    (BaseResourceImporter.get_owner_type_filter, ReferenceImporter.get_queryset), or that the line itself is, since
-    deleting an organization deletes its repositories. None for a user's.
+    (BaseResourceImporter.get_owner_type_filter, ReferenceImporter.get_queryset). None for a user's.
     """
-    if is_organization_line(line):
-        return str(line.get('id'))
     if str(line.get('type')).lower() == 'reference' and not line.get('collection'):
         path = str(line.get('collection_url')).split('/')
         return path[2] if path[:2] == ['', 'orgs'] and len(path) > 2 else None
-    return None if str(line.get('owner_type')).lower() == 'user' else str(line.get('owner'))
+    owner = line.get('owner')
+    return None if owner is None or str(line.get('owner_type')).lower() == 'user' else str(owner)
 
 
 def get_import_owners(user, content):
     """
     Whose content an import writes: each of `user`'s organizations its lines name, and `user` for any other line, be it
-    their own content or a line they may not import. A line that creates an organization writes no content.
+    their own content, a line they may not import or the content of an organization the import itself creates. An
+    Organization line writes no content unless it deletes the organization, with its repositories.
     """
     organizations = {organization.mnemonic: organization for organization in user.organizations.all()}
     if not organizations:
         return [user]
     owners = {}
     for line in get_import_lines(content):
-        organization = organizations.get(get_import_line_org(line))
-        if organization or not is_organization_line(line):
-            owners[organization or user] = True
+        if str(line.get('type')).lower() != 'organization':
+            owners[organizations.get(get_import_line_org(line), user)] = True
+        elif str(line.get('__action')).lower() == 'delete' and str(line.get('id')) in organizations:
+            owners[organizations[str(line.get('id'))]] = True
     return list(owners) or [user]
 
 
@@ -219,11 +215,11 @@ def sanitize_import_threads(user, threads):
 
 def download_import_file(url, user=None, timeout=30, owner=None):
     """
-    Streams `url`, refusing as soon as it passes the user's import size limit (get_import_limit).
+    Streams `url`, refusing as soon as it passes the user's import size limit for `owner` (get_import_limit).
     Returns (response, content bytes); content is None when the response isn't OK.
     """
     if user is not None:
-        check_import_entitled(user)
+        check_import_entitled(user, owner)
     headers = {'User-Agent': 'OCL'}  # user-agent required by mod_security on some servers
     response = requests.get(url, headers=headers, stream=True, timeout=timeout)
     if not response.ok:

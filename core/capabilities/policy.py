@@ -74,7 +74,7 @@ class CapabilityPolicy(ABC):
         """
         The highest limit `user` could get for `capability_id` under any owner whose content they may edit, as
         get_limit() gives them: for a check that runs before a request shows whose content it writes. By default,
-        get_limit()'s answer with no owner.
+        get_limit()'s answer with no owner, so a policy whose get_limit() goes by `owner` overrides this too.
         """
         return self.get_limit(user, capability_id)
 

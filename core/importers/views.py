@@ -75,7 +75,7 @@ def get_seed_from_import_param(request, supported=True):
 def import_response(  # pylint: disable=too-many-arguments
         request, import_queue, data, threads=None, inline=False, deprecated=False, size_bytes=0
 ):
-    """`size_bytes` is the size of what was sent, before it was read as the lines in `data`."""
+    """`size_bytes` is the size of an inline import as it was sent, before it was read as the lines in `data`."""
     if not data:
         return Response({'exception': NO_CONTENT_TO_IMPORT}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -99,8 +99,6 @@ def import_response(  # pylint: disable=too-many-arguments
     data = data.decode('utf-8') if isinstance(data, bytes) else data
     if inline:
         check_import_owners(user, size_bytes, data)
-    elif size_bytes:  # the older importer also finds a line's owner in other fields: these go by the user's own limit
-        check_import_size(user, size_bytes, user)
     task = None
     try:
         task = queue_bulk_import(
@@ -360,7 +358,8 @@ class BulkImportFileUploadView(APIView):  # pragma: no cover
         deprecated=True
     )
     def post(self, request, import_queue=None):
-        size_bytes = enforce_import_request_limits(request)
+        # the older importer also finds a line's owner in other fields, so it goes by the user's own limit
+        check_import_size(request.user, enforce_import_request_limits(request), request.user)
         file = request.data.get('file', None)
 
         if not file:
@@ -377,9 +376,7 @@ class BulkImportFileUploadView(APIView):  # pragma: no cover
         else:
             data = file.read()
 
-        return import_response(
-            request=self.request, import_queue=import_queue, data=data, deprecated=self.deprecated,
-            size_bytes=size_bytes)
+        return import_response(request=self.request, import_queue=import_queue, data=data, deprecated=self.deprecated)
 
 
 # DEPRECATED
@@ -401,7 +398,7 @@ class BulkImportFileURLView(APIView):  # pragma: no cover
         file_url = request.data.get('file_url')
 
         try:
-            file, content = download_import_file(file_url, request.user)
+            file, content = download_import_file(file_url, request.user, owner=request.user)  # as for an upload, above
         except APIException:
             raise
         except:  # pylint: disable=bare-except
@@ -423,9 +420,7 @@ class BulkImportFileURLView(APIView):  # pragma: no cover
         else:
             data = text
 
-        return import_response(
-            request=self.request, import_queue=import_queue, data=data, deprecated=self.deprecated,
-            size_bytes=len(content))
+        return import_response(request=self.request, import_queue=import_queue, data=data, deprecated=self.deprecated)
 
 
 # DEPRECATED

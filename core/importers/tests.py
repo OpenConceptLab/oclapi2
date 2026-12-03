@@ -6929,6 +6929,9 @@ class BulkImportOwnerLimitsTest(OCLAPITestCase):
                 ({'type': 'Concept', 'id': 'c', 'source': 'S'}, 500),
         ]:
             self.assert_refused(self.upload(self.content(600, large, other)), *refusal)
+        # an Organization line that deletes nothing leaves an organization as it is
+        self.assertEqual(self.upload(self.content(
+            600, large, {'type': 'Organization', 'id': 'Small', 'name': 'Small'})).status_code, 202)
 
     def test_another_organization_or_no_organization_is_the_users_own_limit(self):
         OrganizationFactory(mnemonic='NotMine')
@@ -6937,9 +6940,13 @@ class BulkImportOwnerLimitsTest(OCLAPITestCase):
             self.upload(self.content(600, {'type': 'Organization', 'id': 'New', 'name': 'New'})), 500)
         self.assertEqual(self.upload(
             self.content(600, self.line('Large')), user=UserProfileFactory(username='other')).status_code, 403)
-        # a line that creates an organization writes no content
-        self.assertEqual(self.upload(self.content(
-            600, self.line('Large'), {'type': 'Organization', 'id': 'New', 'name': 'New'})).status_code, 202)
+        # a line that creates an organization writes no content, and what's written to it is the user's own limit
+        new = {'type': 'Organization', 'id': 'New', 'name': 'New'}
+        self.assertEqual(self.upload(self.content(600, self.line('Large'), new)).status_code, 202)
+        self.assert_refused(self.upload(self.content(600, self.line('Large'), new, self.line('New'))), 500)
+        # an organization's mnemonic isn't a missing owner
+        OrganizationFactory(mnemonic='None').members.add(self.user)
+        self.assert_refused(self.upload(self.content(600, self.line(None))), 500)
 
     def test_a_reference_is_its_collections_owners(self):
         def reference(**kwargs):
@@ -7029,6 +7036,16 @@ class BulkImportOwnerLimitsTest(OCLAPITestCase):
             {'file': SimpleUploadedFile('import.json', self.content(600, self.line('Large')).encode())},
             HTTP_AUTHORIZATION='Token ' + self.user.get_token())
         self.assert_refused(response, 500)
+
+        # a download stops at that limit
+        chunks = iter([b'x' * 300 * 1024] * 5)
+        with patch('core.importers.limits.requests.get', return_value=Mock(
+                ok=True, headers={}, iter_content=Mock(return_value=chunks))):
+            response = self.client.post(
+                '/importers/bulk-import/file-url/', {'file_url': 'https://example.org/import.json'},
+                HTTP_AUTHORIZATION='Token ' + self.user.get_token())
+        self.assert_refused(response, 500)
+        self.assertEqual(len(list(chunks)), 3)
 
     def test_the_raw_body_route_checks_no_limit(self):
         UserCapabilityOverride.objects.filter(user=self.user).update(limit=-1)
