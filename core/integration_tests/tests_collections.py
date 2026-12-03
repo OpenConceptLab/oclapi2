@@ -3345,7 +3345,7 @@ class CollectionVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
                 member.get_latest_version().sources.add(source_version)
             return source_version
 
-        release('v1')
+        v1 = release('v1')
         default = Expansion.persist(
             index=False, collection_version=self.collection, mnemonic='autoexpand-HEAD', claim_default=True)
         self.collection.refresh_from_db()
@@ -3355,7 +3355,10 @@ class CollectionVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
             Expansion.persist(
                 index=False, collection_version=self.collection, mnemonic=mnemonic,
                 parameters={'system-version': value})
-            for mnemonic, value in (('url', source.uri), ('canonical', source.canonical_url))]
+            for mnemonic, value in (
+                ('url', source.uri), ('canonical', source.canonical_url), ('no-slash', source.uri.rstrip('/')),
+                ('query', f'{source.uri}?verbose=true'), ('child', f'{source.uri}concepts/'),
+                ('named', v1.uri), ('named-query', f'{v1.uri}?verbose=true'), ('named-pipe', f'{source.uri}|v1'))]
         release('v2')  # without v1's members
 
         for expansion in [*expansions, default]:

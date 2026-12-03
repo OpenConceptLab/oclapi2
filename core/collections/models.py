@@ -2314,7 +2314,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """The version of the entry's source this expansion recorded, if the entry names none; else the one it
         resolves to now"""
         url, named_version = ExpansionEvaluation.split_version(entry)
-        if not named_version and (is_canonical_uri(url) or f"{url.rstrip('/')}/" == version.versioned_object_url):
+        path = to_parent_uri(url.split('?')[0])  # as the resolver reads it
+        if not named_version and (is_canonical_uri(url) or f"{path.rstrip('/')}/" == version.versioned_object_url):
             for relation in ('evaluated_source_versions', 'explicit_source_versions'):
                 recorded = getattr(self, relation).filter(
                     uri__startswith=version.versioned_object_url, is_active=True).order_by('-id').first()
