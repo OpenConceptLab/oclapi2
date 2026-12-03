@@ -32,7 +32,7 @@ from core.collections.constants import (
     REFERENCE_VALUESET_NOT_EXPANDED_FMT, REFERENCE_FILTER_NOT_APPLIED, REFERENCE_FILTER_NOT_APPLIED_FMT,
     REFERENCE_ADDED_AFTER_RELEASE_FMT, UNRESOLVED_NOT_IN_RELEASE, UNRESOLVED_NOT_FOUND, UNRESOLVED_REASON_CODES)
 from core.collections.documents import CollectionDocument
-from core.collections.health import ValueSetViewAccess
+from core.collections.health import ValueSetViewAccess, get_health_for
 from core.collections.models import Collection, CollectionReference, Expansion, ExpansionParameters
 from core.collections.search import CollectionFacetedSearch
 from core.collections.serializers import (
@@ -1052,7 +1052,13 @@ class CollectionVersionRetrieveUpdateDestroyView(CollectionBaseView, RetrieveAPI
         return Response({'detail': get(result, 'messages', [DELETE_FAILURE])}, status=status.HTTP_400_BAD_REQUEST)
 
 
-class CollectionVersionExpansionsView(CollectionBaseView, ListWithHeadersMixin, CreateAPIView):
+class ExpansionsCSVMixin:
+    def get_csv_field_serializers(self):
+        access = ValueSetViewAccess(self.request.user)
+        return {'health': lambda value: str(get_health_for(value, access))}
+
+
+class CollectionVersionExpansionsView(ExpansionsCSVMixin, CollectionBaseView, ListWithHeadersMixin, CreateAPIView):
     sync = False
 
     def get_serializer_class(self):
@@ -1121,7 +1127,7 @@ class CollectionVersionExpansionsView(CollectionBaseView, ListWithHeadersMixin, 
         ]
 
 
-class CollectionExpansionsView(CollectionBaseView, ListWithHeadersMixin):
+class CollectionExpansionsView(ExpansionsCSVMixin, CollectionBaseView, ListWithHeadersMixin):
     """List the expansions across the versions of a collection the requester can view."""
 
     def get_serializer_class(self):
