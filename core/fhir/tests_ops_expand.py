@@ -12,7 +12,8 @@ import re
 from itertools import compress, product
 from urllib.parse import quote
 
-from django.db import connection
+from django.db import connection, transaction
+from django.db.models import F
 from django.test.utils import CaptureQueriesContext, override_settings
 from lxml import etree
 from mock.mock import patch
@@ -25,11 +26,12 @@ from core.common.tests import OCLTestCase, OCLAPITransactionTestCase
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
 from core.fhir.outcomes import MESSAGE_ID_EXTENSION, TX_ISSUE_TYPE_SYSTEM
-from core.fhir.resolve import FhirResolver
+from core.fhir.resolve import FhirResolver, ROWS_CHECKED
 from core.fhir.tests_ops_lookup import CIEL, FEVERS, HIV, NEWEST_PRIVATE, OpsCorpusMixin, REST, name
 from core.fhir.tests_search import collection, source
 from core.fhir.xml import from_xml
 from core.orgs.tests.factories import OrganizationFactory
+from core.sources.models import Source
 from core.url_registry.factories import GlobalURLRegistryFactory
 from core.url_registry.tests_resolution import set_registry_toggle
 
@@ -434,6 +436,83 @@ class ExpandCases(OpsCorpusMixin):
         ConceptMembership.objects.create(expansion=expansion, concept=row, source_version=deleted)
         self.assertEqual(codes(), 1)  # a deleted public release that selected it too changes nothing
 
+    def test_members_kept_apart_are_listed_by_what_selected_them(self):  # pylint: disable=too-many-locals
+        """An expansion that keeps versions apart lists each member once for each live release the caller is shown that
+        selected it; once, in no release, where HEAD selected it and no other version they're shown did, or where no
+        version did; and not at all where only versions other than HEAD selected it, none of them live and shown. For
+        each way HEAD, a release, a private one, a deleted one, a draft and a retired one can have selected it"""
+        ciel, public = self.ciel_org, {'canonical_url': CIEL, 'released': True}
+        private, deleted, draft, retired = (
+            source(ciel, 'CIEL', 'private', public_access=ACCESS_TYPE_NONE, **public),
+            source(ciel, 'CIEL', 'deleted', is_active=False, **public),
+            source(ciel, 'CIEL', 'draft', canonical_url=CIEL), source(ciel, 'CIEL', 'retired', retired=True, **public))
+        versions = (self.ciel, self.ciel_v2, private, deleted, draft, retired)
+        expansion, selected = self.fevers_v1.expansion, {}
+        Expansion.objects.filter(id=expansion.id).update(versions_apart=True)
+        for picked in product((True, False), repeat=len(versions)):
+            row = ConceptFactory(parent=self.ciel, mnemonic=f's{len(selected):02}')
+            selected[row] = set(compress(versions, picked))
+        expansion.concepts.set(selected)
+        ConceptMembership.objects.bulk_create([
+            ConceptMembership(expansion=expansion, concept=row, source_version=version)
+            for row, picked in selected.items() for version in picked])
+
+        for base, user, live, shown in (
+                ('/fhir', None, {self.ciel_v2}, {self.ciel_v2, draft, retired}),
+                ('/orgs/Acme', self.outsider, {self.ciel_v2}, {self.ciel_v2, draft, retired}),
+                ('/orgs/Acme', self.admin, {self.ciel_v2, private}, {self.ciel_v2, private, draft, retired})):
+            listed = []
+            for row, picked in selected.items():
+                releases = sorted(picked & live, key=lambda version: version.id)
+                at_head = not picked & shown and (self.ciel in picked or not picked)
+                listed += [(row.mnemonic, version.version) for version in releases] or [(row.mnemonic, None)] * at_head
+            with self.subTest(base=base, user=user):
+                whole = self.expansion(self.expand(base, user, url=FEVERS))
+                page = self.expansion(self.expand(base, user, url=FEVERS, count='7', offset='10'))
+                found, paged = ([(member['code'], member.get('version')) for member in expansion['contains']]
+                                for expansion in (whole, page))
+                self.assertEqual(found, listed)
+                self.assertEqual((whole['total'], page['total'], paged), (len(listed), len(listed), listed[10:17]))
+                systems = [f'{CIEL}|{version}' for version in sorted({version for _, version in listed if version})]
+                self.assertEqual(whole['parameter'], used(CIEL, *systems))
+
+    def record_statistics(self, cursor):
+        """What the planner knows of a test's rows: as autovacuum can leave it, that there are none"""
+        cursor.execute(
+            "UPDATE pg_class SET reltuples = 0, relpages = 500 WHERE relnamespace = 'public'::regnamespace "
+            "AND relkind = 'r' AND relname ~ '^(concepts|sources|collection)'")
+
+    def test_an_expansion_of_many_members_kept_apart_is_answered_in_time(self):
+        """1,000 members, each selected at HEAD, or at HEAD and a few in a release as well, or in two releases: the
+        total, a page deep in, and activeOnly, each in a moment. Compared with each other in SQL, they took minutes"""
+        size, expansion = 1000, self.fevers_v1.expansion
+        rows = Concept.objects.bulk_create([
+            Concept(parent=self.ciel, mnemonic=f'{n:05}', version=f'{n:05}', uri=f'{self.ciel.uri}concepts/{n:05}/',
+                    concept_class='Diagnosis', datatype='N/A', retired=n % 10 == 0, created_by=self.admin,
+                    updated_by=self.admin) for n in range(size)])
+        Concept.objects.filter(id__in=[row.id for row in rows]).update(versioned_object_id=F('id'))
+        held, members = Source.concepts.through, Expansion.concepts.through
+        held.objects.bulk_create([held(source_id=version.id, concept_id=row.id)
+                                  for version in (self.ciel, self.ciel_v1, self.ciel_v2) for row in rows])
+        expansion.concepts.clear()
+        members.objects.bulk_create([members(expansion_id=expansion.id, concept_id=row.id) for row in rows])
+        Expansion.objects.filter(id=expansion.id).update(versions_apart=True)
+        for label, selected, total, active, page in (
+                ('at HEAD', {self.ciel: size}, size, 900, ['v2', 'v2', 'v2']),
+                ('at HEAD, 13 in a release too', {self.ciel: size, self.ciel_v1: 13}, size, 900, ['v2', 'v2', 'v2']),
+                ('in two releases', {self.ciel_v1: size, self.ciel_v2: size}, 2 * size, 1800, ['v1', 'v2', 'v1'])):
+            ConceptMembership.objects.all().delete()
+            ConceptMembership.objects.bulk_create([
+                ConceptMembership(expansion_id=expansion.id, concept_id=row.id, source_version_id=version.id)
+                for version, count in selected.items() for row in rows[:count]])
+            with self.subTest(selected=label), transaction.atomic(), connection.cursor() as cursor:
+                self.record_statistics(cursor)
+                cursor.execute("SET LOCAL statement_timeout = '3s'")
+                found = [self.expansion(self.expand(url=FEVERS, **params)) for params in (
+                    {'count': '0'}, {'count': '3', 'offset': '900'}, {'count': '0', 'activeOnly': 'true'})]
+                self.assertEqual([expansion['total'] for expansion in found], [total, total, active])
+                self.assertEqual([member['version'] for member in found[1]['contains']], page)
+
     def test_a_row_no_version_holds_stays_with_its_code_system(self):
         """An older row of a concept that no version holds any more, or only a deleted one (OCL keeps it for the value
         sets that took it), is a member wherever its code system is shown, as before"""
@@ -449,7 +528,7 @@ class ExpandCases(OpsCorpusMixin):
     def test_an_expansions_shown_rows_are_the_same_as_joins_and_row_by_row(self):
         """FhirResolver.shown_members, over a whole expansion, keeps the rows shown_concepts keeps, for each caller at
         each base, whichever versions hold a row: HEAD, a release they're shown, one they aren't, a deleted one, any of
-        them together, or none; and whether or not the row itself is deleted"""
+        them together, or none; whether or not the row itself is deleted; and in a small expansion or a large one"""
         hidden = source(self.ciel_org, 'CIEL', 'v3', released=True, canonical_url=CIEL, public_access=ACCESS_TYPE_NONE)
         deleted = source(self.ciel_org, 'CIEL', 'v4', released=True, canonical_url=CIEL, is_active=False)
         expansion, rows = self.fevers_v1.expansion, {}
@@ -459,21 +538,38 @@ class ExpandCases(OpsCorpusMixin):
             rows[row.id] = list(compress((self.ciel, self.ciel_v2, hidden, deleted), held))
             row.sources.set(rows[row.id])
         expansion.concepts.add(*rows)
-        members = Concept.objects.filter(expansion_set=expansion.id)
-        for kwargs in ({}, {'org': 'Acme'}):
-            for user in (None, self.outsider, self.moh_member, self.admin):
-                with self.subTest(base=kwargs, user=user):
-                    resolver = FhirResolver(kwargs, user)
-                    joined, by_row = (set(members.filter(shown).values_list('id', flat=True)) for shown in (
-                        resolver.shown_members(expansion.id), resolver.shown_concepts()))
-                    self.assertEqual(joined, by_row)
-        shown = set(members.filter(FhirResolver().shown_members(expansion.id)).values_list('id', flat=True))
-        self.assertCountEqual([rows[row] for row in set(rows) - shown], 2 * [[hidden], [hidden, deleted]])
 
-    def test_the_rows_shown_are_found_with_joins_alone(self):
-        """A statement over a whole expansion reads tens of thousands of rows. A condition the planner can't turn into a
-        join (a SubPlan) is checked row by row, and keeps the statement out of parallel workers"""
-        with CaptureQueriesContext(connection) as context:
+        def kept(condition):
+            return set(Concept.objects.filter(condition, expansion_set=expansion.id).values_list('id', flat=True))
+        for kwargs, user, limit in product(
+                ({}, {'org': 'Acme'}), (None, self.outsider, self.moh_member, self.admin), (ROWS_CHECKED, 0)):
+            with self.subTest(base=kwargs, user=user, limit=limit), patch('core.fhir.resolve.ROWS_CHECKED', limit):
+                resolver = FhirResolver(kwargs, user)
+                self.assertEqual(kept(resolver.shown_members(expansion.id)), kept(resolver.shown_concepts()))
+        with patch('core.fhir.resolve.ROWS_CHECKED', 0):
+            left_out = set(rows) - kept(FhirResolver().shown_members(expansion.id))
+        self.assertCountEqual([rows[row] for row in left_out], 2 * [[hidden], [hidden, deleted]])
+
+    def test_a_private_release_changes_no_answer_and_no_statement(self):
+        """A private release of a public code system changes nothing in an expansion, small or large, whether it has
+        rows of its own or the expansion's"""
+        def answered():
+            found = []
+            for limit in (ROWS_CHECKED, 0):
+                with patch('core.fhir.resolve.ROWS_CHECKED', limit):
+                    found.append(self.sent([('GET', '/fhir/ValueSet/$expand', {'url': FEVERS}, [('anonymous', None)])]))
+            return found
+        before = answered()
+        self.assertNotEqual(*before)  # their statements: the rows shown are found in two ways
+        hidden = source(self.ciel_org, 'CIEL', 'v3', released=True, canonical_url=CIEL, public_access=ACCESS_TYPE_NONE)
+        ConceptFactory(parent=self.ciel, mnemonic='own', sources=[hidden])
+        self.infectious.sources.add(hidden)
+        self.assertEqual(answered(), before)
+
+    def test_the_rows_shown_of_a_large_expansion_are_found_with_joins_alone(self):
+        """A statement over a whole expansion can read tens of thousands of rows. A condition the planner can't turn
+        into a join (a SubPlan) is checked row by row, and keeps the statement out of parallel workers"""
+        with patch('core.fhir.resolve.ROWS_CHECKED', 0), CaptureQueriesContext(connection) as context:
             self.expansion(self.expand(url=FEVERS, count='0'))
         rows = ' FROM "concepts" INNER JOIN'
         total, systems_used = (query['sql'][query['sql'].index(rows):] for query in context.captured_queries
@@ -482,6 +578,20 @@ class ExpandCases(OpsCorpusMixin):
             for found in (total, systems_used):
                 cursor.execute(f'EXPLAIN SELECT 1{found}')
                 self.assertNotIn('SubPlan', '\n'.join(line for line, in cursor.fetchall()), found)
+
+    def test_all_members_are_read_when_their_tables_are_recorded_as_empty(self):
+        """A test's rows are in an open transaction, so autovacuum can record its tables as empty while it runs.
+        Postgres then nests joins it thinks are of nothing: with the rows shown found by more of them, the statements
+        over all members take seconds for a hundred and don't end for more"""
+        for number in range(100):
+            self.fevers_v1.expansion.concepts.add(ConceptFactory(
+                parent=self.ciel, mnemonic=f'x{number}', sources=[self.ciel, self.ciel_v2]))
+        with connection.cursor() as cursor:
+            self.record_statistics(cursor)
+            cursor.execute("SET LOCAL statement_timeout = '3s'")
+        for params in ({}, {'activeOnly': 'true'}, {'filter': 'infect'}):
+            with self.subTest(params=params):
+                self.expansion(self.expand(url=FEVERS, count='0', **params))
 
     def test_a_value_set_the_caller_is_not_shown_answers_as_a_missing_one(self):
         url = 'https://example.org/hidden'
@@ -856,7 +966,7 @@ class ExpandCases(OpsCorpusMixin):
 
     def test_an_empty_filtered_page_reads_no_page_or_names(self):
         """A zero count, an offset past the matches and no matches read no page or names."""
-        resolution = 5 if self.registry else 3
+        resolution = 6 if self.registry else 4  # with whether the expansion is a large one (shown_members)
         for text, count, offset, total in (('infect', '0', '0', 1), ('infect', '2', '1', 1),
                                             ('missing', '1000', '0', 0)):
             with self.assertNumQueries(resolution + 3):
@@ -865,9 +975,10 @@ class ExpandCases(OpsCorpusMixin):
             self.assertNotIn('contains', expansion)
 
     def test_a_fixed_number_of_queries(self):
-        """Resolution, the stored expansion, the total, used-codesystem, one page and its names: whatever the size of
-        the expansion, and with count=0 no page."""
-        resolution = 5 if self.registry else 3  # the toggle, the repository, its release (+ the registry's two)
+        """Resolution, the stored expansion, whether it's a large one (FhirResolver.shown_members), the total,
+        used-codesystem, one page and its names: whatever the size of the expansion, and with count=0 no page."""
+        # the toggle, the repository, its release (+ the registry's two), and the expansion's rows, up to a limit
+        resolution = 6 if self.registry else 4
         with self.assertNumQueries(resolution + 5):
             self.expand(url=FEVERS)
         for number in range(30):
@@ -892,6 +1003,26 @@ class ExpandWithoutRegistryTest(ExpandCases, OCLTestCase):
 
 class ExpandWithRegistryTest(ExpandCases, OCLTestCase):
     registry = True
+
+
+class ExpandLargeTest(ExpandCases, OCLTestCase):
+    """The same cases where an expansion is a large one, whose rows shown are found with joins
+    (FhirResolver.shown_members)"""
+    registry = False
+    test_all_members_are_read_when_their_tables_are_recorded_as_empty = None  # a large one's aren't, as ANALYZE sees to
+
+    def setUp(self):
+        super().setUp()
+        large = patch('core.fhir.resolve.ROWS_CHECKED', 0)
+        large.start()
+        self.addCleanup(large.stop)
+        with connection.cursor() as cursor:
+            self.record_statistics(cursor)
+
+    def record_statistics(self, cursor):
+        """The rows the tables hold in this test's transaction, which keeps autovacuum off them until it ends"""
+        cursor.execute('ANALYZE concepts, concepts_sources, sources, collections, collection_expansions, '
+                       'collection_expansions_concepts, collection_expansions_concept_memberships')
 
 
 class ExpandTimeoutTest(OCLAPITransactionTestCase):
