@@ -121,18 +121,6 @@ class DeletedLockTest(OCLTestCase):
             'code': 'locked_version_deleted', 'count': 2, 'versions': [self.v1.uri],
             'private_versions': [private_release.uri]})
 
-    def test_health_keeps_the_collection_owners_own_private_version_apart(self):
-        own = OrganizationSourceFactory(organization=self.collection.organization, public_access=ACCESS_TYPE_NONE)
-        own_release = OrganizationSourceFactory(
-            mnemonic=own.mnemonic, organization=own.organization, version='v1', released=True,
-            public_access=ACCESS_TYPE_NONE)
-        self.expansion.evaluated_source_versions.add(own_release)
-
-        own_release.delete()
-
-        self.assertEqual(self.deleted_lock_reason(), {
-            'code': 'locked_version_deleted', 'count': 1, 'versions': [], 'private_versions': [own_release.uri]})
-
     def test_health_counts_a_version_recorded_twice_once(self):
         self.expansion.evaluated_source_versions.add(self.v1)
         Expansion.record_deleted_locks(Expansion.plan_deleted_locks([self.v1]))

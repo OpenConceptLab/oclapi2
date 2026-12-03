@@ -134,10 +134,13 @@ class ExpansionHealthNamesTest(AccessTestMixin, OCLAPITestCase):
             return len(queries)
 
         def create_expansion(index):
-            source = self.create_source(f'named{index}', ACCESS_TYPE_VIEW if index % 2 else ACCESS_TYPE_NONE)
+            source, source_of_deleted = [
+                self.create_source(f'{name}{index}', ACCESS_TYPE_VIEW if index % 2 else ACCESS_TYPE_NONE)
+                for name in ('named', 'deleted')]
             ExpansionFactory(collection_version=self.collection, mnemonic=f'e{index}', health={
                 'state': 'unhealthy', 'head_resolved_repositories': [source.uri], 'multiple_named_versions': [],
-                'reasons': [{'code': 'locked_version_deleted', 'count': 1, 'versions': [f'{source.uri}v1/']}],
+                'reasons': [{
+                    'code': 'locked_version_deleted', 'count': 1, 'versions': [f'{source_of_deleted.uri}v1/']}],
                 'rules_version': RULES_VERSION})
         create_expansion(0)
         count_queries()

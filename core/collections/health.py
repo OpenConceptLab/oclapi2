@@ -697,10 +697,10 @@ class ValueSetViewAccess:
         if not missing:
             return
         source_urls = {url for url in missing if url.split('/')[3:4] == ['sources']}
-        viewable_sources = set(Source.get_viewable(Source.objects.filter(
-            uri__in=source_urls, is_active=True), self.user).values_list('uri', flat=True)) if source_urls else set()
+        viewable_sources = set(Source.get_viewable(
+            Source.objects.filter(uri__in=source_urls, is_active=True), self.user).values_list('uri', flat=True))
         versions = {version.uri: version for version in Collection.objects.filter(
-            uri__in=missing - source_urls, is_active=True)} if missing - source_urls else {}
+            uri__in=missing - source_urls, is_active=True)}
         self.prime_versions(versions.values())
         for url in missing:
             self._by_url[url] = url in viewable_sources or (url in versions and self.can_view(versions[url]))
