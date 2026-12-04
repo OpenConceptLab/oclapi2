@@ -43,10 +43,13 @@ class TaskBriefSerializer(ModelSerializer):
                     instance.finished_at = import_task.time_finished
                     if not instance.finished_at:
                         instance.updated_at = timezone.now()
-                    instance.summary = {'total': instance.json_result.get('summary').get('total'), 'processed':
-                                        instance.json_result.get('summary').get('processed'),
-                                        'failed': instance.json_result.get('summary').get('failed'),
-                                        'dependencies': instance.json_result.get('summary').get('dependencies')}
+                    summary = instance.json_result.get('summary')
+                    instance.summary = {
+                        **{key: summary.get(key) for key in (
+                            'total', 'processed', 'created', 'updated', 'deleted', 'failed', 'permission_denied',
+                            'unchanged', 'dependencies')},
+                        'exists': summary.get('existing')
+                    }
 
         ret = super().to_representation(instance)
         return ret
@@ -56,7 +59,8 @@ class TaskListSerializer(TaskBriefSerializer):
     class Meta:
         model = Task
         fields = TaskBriefSerializer.Meta.fields + (
-            'created_at', 'started_at', 'finished_at', 'runtime', 'summary', 'children', 'message'
+            'created_at', 'started_at', 'finished_at', 'runtime', 'summary', 'children', 'message',
+            'file_name'
         )
 
 

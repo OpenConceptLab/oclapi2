@@ -39,7 +39,7 @@ from core.common.utils import decode_string, startswith_temp_version, get_bulk_i
     write_export_file
 from core.concepts.documents import ConceptDocument, MappedCodes
 from core.concepts.models import Concept, HierarchicalConcepts
-from core.concepts.tests.factories import ConceptFactory
+from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
 from core.importers.importer import ImporterSubtask, ImportTask, ImportTaskSummary, Importer, ResourceImporter
 from core.importers.input_parsers import ImportContentParser
 from core.importers.models import BulkImport, BulkImportInline, BulkImportParallelRunner, \
@@ -3187,7 +3187,27 @@ class ResourceImporterModelsTest(OCLTestCase):
     def test_handle_item_import_result_invalid(self):
         importer = BulkImportInline('', 'ocladmin', False, input_list=[{'type': 'noop'}])
         importer.handle_item_import_result(False, {'id': 'x'})
-        self.assertEqual(importer.invalid, [{'id': 'x'}])
+        self.assertEqual(importer.invalid, [{'id': 'x', 'errors': {'type': ['This field is required.']}}])
+
+    def test_an_invalid_line_says_which_fields_are_missing(self):
+        concept = {'type': 'Concept', 'id': 'T99', 'datatype': 'None', 'owner': 'O', 'source': 'S'}
+        mapping = {'type': 'Mapping', 'to_concept_url': '/orgs/O/sources/S/concepts/B/'}
+        deletion = {**concept, '__action': 'DELETE'}
+        required = ['This field is required.']
+
+        unknown = {**concept, 'type': 'Condept'}
+
+        importer = BulkImportInline('', 'ocladmin', False, input_list=[concept, mapping, deletion, unknown])
+        importer.run()
+
+        self.assertEqual(importer.result['json']['invalid'], [
+            {**concept, 'errors': {'concept_class': required}},
+            {**mapping, 'errors': {'from_concept_url': required, 'map_type': required}},
+            {**deletion, 'errors': {'concept_class': required}},
+            {**unknown, 'errors': {'type': ['"Condept" can\'t be imported.']}},
+        ])
+        self.assertEqual(importer.result['report']['invalid'], 4)
+        self.assertIn(' | Invalid: 4 | ', importer.result['detailed_summary'])
 
     def test_handle_item_import_result_failed(self):
         importer = BulkImportInline('', 'ocladmin', False, input_list=[{'type': 'noop'}])
@@ -3518,8 +3538,11 @@ class BulkImportParallelRunnerTest(OCLTestCase):
     def test_notify_progress(self):
         task = Task(id='task-id', name='bulk_import')
         task.save()
-        Task(id='task-1', name='sub_task', summary={'processed': 100, 'total': 200}).save()
-        Task(id='task-2', name='sub_task', summary={'processed': 50, 'total': 100}).save()
+        Task(id='task-1', name='sub_task', summary={
+            'processed': 100, 'total': 200, 'created': 90, 'invalid': 4, 'failed': 1, 'unchanged': 5}).save()
+        Task(id='task-2', name='sub_task', summary={
+            'processed': 50, 'total': 100, 'created': 30, 'updated': 18, 'deleted': 1, 'invalid': 1}).save()
+        Task(id='task-3', name='sub_task').save()  # not started yet
 
         importer = BulkImportParallelRunner(
             open(
@@ -3527,14 +3550,28 @@ class BulkImportParallelRunnerTest(OCLTestCase):
             ).read(),
             'ocladmin', True, None, 'task-id'
         )
-        importer.tasks = [Mock(task_id='task-1'), Mock(task_id='task-2')]
+        importer.tasks = [Mock(task_id='task-1'), Mock(task_id='task-2'), Mock(task_id='task-3')]
+        importer.isolated_version_results = {'invalid': [{'type': 'Source Version'}]}
         now = 1607346541.793877  # datetime.datetime(2020, 12, 7, 13, 09, 1, 793877) UTC
         importer.start_time = now
         importer.elapsed_seconds = 10.45
         importer.notify_progress()
 
         task.refresh_from_db()
-        self.assertEqual(task.summary, {'processed': 150, 'total': 64})
+        self.assertEqual(task.summary, {
+            'processed': 151, 'total': 64, 'created': 120, 'updated': 18, 'deleted': 1, 'invalid': 6, 'failed': 1,
+            'exists': 0, 'not_found': 0, 'permission_denied': 0, 'unchanged': 5})
+
+    def test_detailed_summary_counts_failed_and_invalid_lines(self):
+        importer = BulkImportParallelRunner(json.dumps({'type': 'Concept', 'id': 'A'}), 'ocladmin', True)
+        result = {
+            'total': 3, 'processed': 3, 'created': [{}], 'updated': [], 'invalid': [{}], 'exists': [], 'failed': [{}],
+            'exception': [], 'deleted': [], 'not_found': [{}], 'others': [], 'unknown': [], 'permission_denied': [],
+            'unchanged': [], 'elapsed_seconds': 1}
+        importer.tasks = [Mock(result={'json': result})]
+
+        self.assertIn(' | Processed: 3/3 | Created: 1 | Invalid: 1 | Failed: 1 | Time: ', importer.detailed_summary)
+        self.assertEqual(importer.report['not_found'], 1)
 
     def test_notify_progress_includes_hierarchy_reconciliation_step(self):
         task = Task(id='task-id', name='bulk_import')
@@ -3552,12 +3589,12 @@ class BulkImportParallelRunnerTest(OCLTestCase):
 
         importer.notify_progress()
         task.refresh_from_db()
-        self.assertEqual(task.summary, {'processed': 150, 'total': 2})
+        self.assertEqual(task.summary, {**task.summary, 'processed': 150, 'total': 2})
 
         importer.hierarchy_reconciliation_done = True
         importer.notify_progress()
         task.refresh_from_db()
-        self.assertEqual(task.summary, {'processed': 151, 'total': 2})
+        self.assertEqual(task.summary, {**task.summary, 'processed': 151, 'total': 2})
 
     @override_settings(IMPORT_INDEX_MAX_LINES=1)
     def test_index_defaults_to_whether_the_import_is_within_the_limit(self):
@@ -4081,6 +4118,7 @@ class BulkImportViewTest(OCLAPITestCase):
                  'finished_at': None,
                  'runtime': None,
                  'summary': None,
+                 'file_name': None,
                  'children': [],
                  'message': None
              }]
@@ -4107,6 +4145,7 @@ class BulkImportViewTest(OCLAPITestCase):
                 'finished_at': None,
                 'runtime': None,
                 'summary': None,
+                'file_name': None,
                 'children': [],
                 'message': None
             }, {
@@ -4121,6 +4160,7 @@ class BulkImportViewTest(OCLAPITestCase):
                 'finished_at': None,
                 'runtime': None,
                 'summary': None,
+                'file_name': None,
                 'children': [],
                 'message': None
             }], key= lambda x: x['id'])
@@ -4147,6 +4187,7 @@ class BulkImportViewTest(OCLAPITestCase):
                 'finished_at': None,
                 'runtime': None,
                 'summary': None,
+                'file_name': None,
                 'children': [],
                 'message': None
             }]
@@ -4196,6 +4237,7 @@ class BulkImportViewTest(OCLAPITestCase):
                 'finished_at': None,
                 'runtime': None,
                 'summary': None,
+                'file_name': None,
                 'children': [],
                 'message': None,
                 'kwargs': None,
@@ -4226,6 +4268,7 @@ class BulkImportViewTest(OCLAPITestCase):
                 'finished_at': None,
                 'runtime': None,
                 'summary': None,
+                'file_name': None,
                 'children': [],
                 'message': None,
                 'kwargs': None,
@@ -4372,6 +4415,7 @@ class BulkImportViewTest(OCLAPITestCase):
                 'finished_at': None,
                 'runtime': None,
                 'summary': None,
+                'file_name': None,
                 'children': [],
                 'message': None
             }
@@ -4407,6 +4451,7 @@ class BulkImportViewTest(OCLAPITestCase):
                 'finished_at': None,
                 'runtime': None,
                 'summary': None,
+                'file_name': None,
                 'children': [],
                 'message': None
             }
@@ -4441,6 +4486,7 @@ class BulkImportViewTest(OCLAPITestCase):
                 'finished_at': None,
                 'runtime': None,
                 'summary': None,
+                'file_name': None,
                 'children': [],
                 'message': None
             }
@@ -4495,6 +4541,59 @@ class BulkImportViewTest(OCLAPITestCase):
         self.assertEqual(response.data, {'exception': 'No content to import'})
 
     @patch('core.common.tasks.bulk_import_parallel_inline')
+    @patch('core.importers.input_parsers.download_import_file')
+    def test_post_inline_parallel_keeps_the_files_name(self, download_mock, bulk_import_mock):
+        bulk_import_mock.__name__ = 'bulk_import_parallel_inline'
+        content = '{"type": "Concept"}'
+        download_mock.return_value = (Mock(ok=True), content.encode())
+        for data, file_name in (
+                ({'file': SimpleUploadedFile('Version 1.json', content.encode())}, 'Version 1.json'),
+                ({'file_url': 'https://secret@example.org/a/Version%201.json?token=secret#top'}, 'Version 1.json'),
+                ({'file_url': 'https://example.org/a%00b.json'}, 'ab.json'),
+                ({'file_url': 'https://example.org/exports/'}, 'exports'),
+                ({'file_url': 'https://example.org'}, None),
+                ({'file_url': ' https://secret@example.org'}, None),
+                ({'file_url': 'https://example.org?next=https://example.com/secret'}, None),
+                ({'data': content}, None),
+        ):
+            with self.subTest(data=data):
+                response = self.client.post(
+                    '/importers/bulk-import-parallel-inline/', data, HTTP_AUTHORIZATION='Token ' + self.token)
+
+                self.assertEqual(response.status_code, 202, response.data)
+                self.assertEqual(response.data['file_name'], file_name)
+                tasks = self.client.get('/importers/bulk-import/', HTTP_AUTHORIZATION='Token ' + self.token).data
+                self.assertEqual(tasks[0]['id'], response.data['id'])
+                self.assertEqual(tasks[0]['file_name'], file_name)
+
+    @patch('core.importers.views.bulk_import_new')
+    def test_post_import_type_keeps_the_files_name(self, bulk_import_new_mock):
+        bulk_import_new_mock.apply_async = Mock(return_value=Mock(id='task-id', state='PENDING'))
+        for data, file_name in (
+                ({'file': SimpleUploadedFile('package.tgz', b'content')}, 'package.tgz'),
+                ({'file_url': 'https://packages.simplifier.net/hl7.fhir.us.core/5.0.0'}, 'hl7.fhir.us.core/5.0.0'),
+                ({'file_url': ' https://secret@example.org/core/5.0.0?token=secret'}, 'core/5.0.0'),
+                ({'file_url': 'secret@example.org/core/5.0.0'}, None),
+                ({'file_url': 'https://example.org/core/5.0.0-ballot'}, 'core/5.0.0-ballot'),
+                ({'file_url': 'https://example.org/core/5.0.0-ballot.1'}, 'core/5.0.0-ballot.1'),
+                ({'file_url': 'https://example.org/share/secret/core.tgz'}, 'core.tgz'),
+                ({'file_url': 'https://example.org/share/secret/5.0.0-ballot.tgz'}, '5.0.0-ballot.tgz'),
+                ({'file_url': 'https://example.org/share/secret/5.0.0.tgz'}, '5.0.0.tgz'),
+                ({'file_url': 'https://example.org/core/5.0.0', 'file': SimpleUploadedFile('not-used.tgz', b'a')},
+                 'core/5.0.0'),
+                ({'data': '{"resourceType": "CodeSystem"}', 'file': SimpleUploadedFile('not-used.tgz', b'a')}, None),
+                ({'data': '{"resourceType": "CodeSystem"}'}, None),
+        ):
+            with self.subTest(data=data), patch('core.importers.views.ImportView.store_upload', return_value='/a'):
+                response = self.client.post(
+                    '/importers/bulk-import/', {**data, 'import_type': 'npm'},
+                    HTTP_AUTHORIZATION='Token ' + self.token)
+
+                self.assertEqual(response.status_code, 202, response.data)
+                self.assertEqual(
+                    Task.objects.get(id=bulk_import_new_mock.apply_async.call_args[1]['task_id']).file_name, file_name)
+
+    @patch('core.common.tasks.bulk_import_parallel_inline')
     def test_post_inline_parallel_202(self, bulk_import_mock):
         bulk_import_mock.__name__ = 'bulk_import_parallel_inline'
         file = SimpleUploadedFile('file.json', b'{"key": "value"}', "application/json")
@@ -4518,6 +4617,7 @@ class BulkImportViewTest(OCLAPITestCase):
                 'finished_at': None,
                 'runtime': None,
                 'summary': None,
+                'file_name': 'file.json',
                 'children': [],
                 'message': None
             })
@@ -4552,6 +4652,7 @@ class BulkImportViewTest(OCLAPITestCase):
                 'finished_at': None,
                 'runtime': None,
                 'summary': None,
+                'file_name': None,
                 'children': [],
                 'message': None
             })
@@ -4807,6 +4908,48 @@ class BulkImportViewTest(OCLAPITestCase):
 
 
 class TasksTest(OCLTestCase):
+    def test_only_what_a_deletion_retires_is_deleted(self):
+        concept = ConceptFactory(names=[ConceptNameFactory.build()])
+        line = {
+            'type': 'Concept', 'id': concept.mnemonic, 'concept_class': concept.concept_class, '__action': 'DELETE',
+            'owner_type': 'Organization', 'owner': concept.parent.organization.mnemonic,
+            'source': concept.parent.mnemonic}
+
+        importer = BulkImportInline('', 'ocladmin', True, input_list=[line.copy()])
+        with patch.object(Concept, 'retire', return_value={'names': ['Not valid.']}):
+            importer.run()
+        self.assertEqual((importer.deleted, importer.failed), ([], [{**line, 'errors': {'names': ['Not valid.']}}]))
+
+        importer = BulkImportInline('', 'ocladmin', True, input_list=[line, line])
+        importer.run()
+        self.assertEqual((importer.deleted, importer.unchanged), ([line], [line]))
+        self.assertEqual(concept.versions.count(), 2)
+
+    def test_an_imports_deletions_are_counted(self):
+        source = OrganizationSourceFactory()
+        concept, other = ConceptFactory.create_batch(2, parent=source)
+        mapping = MappingFactory(parent=source, from_concept=concept, to_concept=other)
+        source.update_concepts_count()
+        source.update_mappings_count()
+        self.assertEqual((source.active_concepts, source.active_mappings), (2, 1))
+        line = {
+            'owner_type': 'Organization', 'owner': source.organization.mnemonic, 'source': source.mnemonic,
+            '__action': 'DELETE'}
+
+        importer = BulkImportInline('', 'ocladmin', True, input_list=[
+            {**line, 'type': 'Mapping', 'id': mapping.mnemonic, 'map_type': mapping.map_type,
+             'from_concept_url': concept.uri},
+            {**line, 'type': 'Concept', 'id': other.mnemonic, 'concept_class': other.concept_class},
+        ])
+        importer.run()
+        self.assertEqual(len(importer.deleted), 2, importer.result)
+        post_import_update_resource_counts.run()
+
+        source.refresh_from_db()
+        self.assertEqual((source.active_concepts, source.active_mappings), (1, 0))
+        self.assertFalse(Concept.objects.filter(_counted__isnull=True).exists())
+        self.assertFalse(Mapping.objects.filter(_counted__isnull=True).exists())
+
     @patch('core.common.tasks.update_active_count')
     def test_post_import_update_resource_counts(self, update_active_count_mock):
         source = OrganizationSourceFactory()
@@ -5135,6 +5278,16 @@ class ImportTaskTest(OCLTestCase):
         self.assertIsNotNone(import_task.report)
         self.assertGreaterEqual(import_task.elapsed_seconds, 0)
         self.assertIn('some failure', import_task.detailed_summary)
+
+    @patch('core.importers.importer.ResourceImporter.import_resource', return_value=False)
+    def test_an_invalid_resource_says_which_fields_are_missing(self, _):
+        subtask = ImporterSubtask('path', 'ocladmin', 'user', 'ocladmin', 'Concept', [])
+
+        results = subtask.import_resource(io.BytesIO(b'{"type": "Concept", "id": "T99"}'), 'file.json', 0, 1)
+
+        self.assertEqual(results, [
+            'Failed to import resource with id T99 from path/file.json to user/ocladmin by ocladmin due to: '
+            '{"concept_class": ["This field is required."]}'])
 
     def test_summary_returns_initial_summary_when_no_import_async_result(self):
         import_task = ImportTask(initial_summary=ImportTaskSummary(total=5))
