@@ -232,7 +232,7 @@ def expand(parameters, resolver, instance_id=None):
     if not instance_id and not parameters.text('url'):
         raise outcomes.InvalidError('url is required: the value set to expand.', expression='url')
     return within_search_timeout(
-        lambda: Expander(parameters, inputs, resolver, instance_id).answer(), EXPANSION_TOO_COSTLY, one_snapshot=True)
+        lambda: Expander(parameters, inputs, resolver, instance_id).answer(), EXPANSION_TOO_COSTLY, snapshot=True)
 
 
 def stored_expansion(value_set, resolver):
