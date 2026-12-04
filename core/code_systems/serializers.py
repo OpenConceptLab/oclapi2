@@ -13,7 +13,7 @@ from core.code_systems.constants import RESOURCE_TYPE, SUPPLEMENT_TYPE_EXTENSION
 from core.common.constants import HEAD
 from core.common.fhir_helpers import delete_empty_fields
 from core.common.serializers import ReadSerializerMixin, StatusField, IdentifierSerializer, LanguageTagField
-from core.concepts.models import Concept, ConceptName
+from core.concepts.models import Concept, ConceptName, in_order
 from core.concepts.serializers import ConceptDetailSerializer
 from core.fhir import search as fhir_search
 from core.fhir.serializers import CanonicalUrlField, FhirRepositorySerializerMixin, TitleField
@@ -36,6 +36,11 @@ class CodeSystemConceptDesignationUseSerializer(serializers.Field):
         return None
 
 
+class CodeSystemConceptDesignationsSerializer(ReadSerializerMixin, serializers.ListSerializer):
+    def to_representation(self, data):
+        return super().to_representation(in_order(data))
+
+
 class CodeSystemConceptDesignationSerializer(serializers.ModelSerializer):
     language = LanguageTagField(source='locale')
     value = CharField(source='name')
@@ -43,6 +48,7 @@ class CodeSystemConceptDesignationSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ConceptName
+        list_serializer_class = CodeSystemConceptDesignationsSerializer
         fields = ('language', 'value', 'use')
 
 
@@ -84,7 +90,7 @@ class CodeSystemConceptDefinitionSerializer(serializers.Field):
 
     def to_representation(self, value):
         """The first description in the default locale, from the descriptions a read prefetches."""
-        descriptions = [description.name for description in value.descriptions.all()
+        descriptions = [description.name for description in in_order(value.descriptions)
                         if description.locale == settings.DEFAULT_LOCALE and not description.retired]
         return descriptions[0] if descriptions else None
 
@@ -152,8 +158,8 @@ class CodeSystemSupplementConceptSerializer(CodeSystemConceptSerializer):
             ('code', instance.mnemonic),
             ('display', get(display, 'name')),
             ('definition', self.fields['definition'].to_representation(instance)),
-            ('designation', [
-                designation.to_representation(name) for name in instance.names.all() if name != display or name.type]),
+            ('designation', [designation.to_representation(name) for name in in_order(instance.names)
+                             if name != display or name.type]),
             ('property', [{'code': 'inactive', 'valueBoolean': True}] if instance.retired else []),
         ])
 
@@ -282,11 +288,12 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
     def to_internal_value(self, data):
         """
         Its concepts are written as the code system says (CodeSystemConceptField): whether it's a supplement, and its
-        language. An update that doesn't say keeps the stored ones.
+        language. An update that doesn't say keeps HEAD's, which it saves onto (update_head).
         """
+        head = get(self.instance, 'head')
         self.context.update(
-            supplement=get(data, 'content', get(self.instance, 'content_type')) == CONTENT_TYPE_SUPPLEMENT,
-            language=get(data, 'language') or get(self.instance, 'default_locale') or settings.DEFAULT_LOCALE)
+            supplement=get(data, 'content', get(head, 'content_type')) == CONTENT_TYPE_SUPPLEMENT,
+            language=get(data, 'language') or get(head, 'default_locale') or settings.DEFAULT_LOCALE)
         return super().to_internal_value(data)
 
     def get_total_count(self, obj):
@@ -410,26 +417,7 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
                                             f' {instance.mnemonic}.'})
             return instance
 
-        source = SourceCreateOrUpdateSerializer().prepare_object(validated_data, instance)
-
-        # Preserve version specific values
-        source_version = source.version
-        source_released = source.released
-
-        user = self.context['request'].user
-
-        # Update HEAD first
-        # Determine existing source ID
-        source_head = source.head
-        source.id = source_head.id
-        source.version = HEAD
-        source.released = False  # HEAD must never be released
-        source.custom_validation_schema = source_head.custom_validation_schema
-
-        # a FHIR resource carries no access: the update never makes a private HEAD viewable, but a private release's
-        # access goes onto a viewable HEAD with its other values, which asks make_private (ocl_online#698)
-        errors = Source.persist_changes(source, user, None, keep_private=True)
-
+        source, errors = self.update_head(instance, validated_data, SourceCreateOrUpdateSerializer().prepare_object)
         if errors:
             self._errors.update(errors)
             return source
@@ -446,11 +434,8 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
             else:
                 Concept.persist_new(concept_serializer.validated_data)
 
-        # Create new version
-        source.version = source_version
-        source.released = source_released
-        source.id = None
         # Make it synchronous for now so that the list of concepts is included in the response
-        errors = Source.persist_new_version(source, user, sync=True)
+        errors = Source.persist_new_version(
+            self.as_new_version(source, instance, validated_data), self.context['request'].user, sync=True)
         self._errors.update(errors)
         return source

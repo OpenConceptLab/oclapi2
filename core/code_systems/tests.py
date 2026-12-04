@@ -2,6 +2,7 @@ import json
 
 from django.conf import settings
 from django.test import override_settings
+from django.utils import timezone
 from fhir.resources.R4B.codesystem import CodeSystem
 from mock.mock import patch, Mock
 from rest_framework.test import APIClient
@@ -190,6 +191,26 @@ class CodeSystemTest(OCLTestCase):
 
         self.assertEqual(self.client.get(self.org_source_v2.uri).data['default_locale'], 'pt_BR')
         self.assertIn('pt_BR', [name['locale'] for name in self.client.get(concept.uri).data['names']])
+
+    def test_designations_and_the_definition_are_in_the_order_written(self):
+        """Whichever of a concept's names and descriptions was saved last: its rows move in their table."""
+        concept = self.org_source_v2.concepts.get(mnemonic=self.concept_1.mnemonic)
+        concept.names.all().delete()
+        for text in ('Cholera', 'Asiatic cholera', 'Epidemic cholera'):
+            concept.names.create(name=text, locale='en', type='Synonym')
+        concept.descriptions.all().delete()
+        for text in ('An infection of the gut', 'A water-borne infection'):
+            concept.descriptions.create(name=text, locale='en')
+
+        def read():
+            resource = self.client.get(f'/orgs/{self.org.mnemonic}/CodeSystem/{self.org_source.mnemonic}/').data
+            found = next(item for item in resource['concept'] if item['code'] == concept.mnemonic)
+            return found['definition'], [designation['value'] for designation in found['designation']]
+        written = ('An infection of the gut', ['Cholera', 'Asiatic cholera', 'Epidemic cholera'])
+        self.assertEqual(read(), written)
+        concept.names.filter(name='Cholera').update(created_at=timezone.now())
+        concept.descriptions.filter(name='An infection of the gut').update(created_at=timezone.now())
+        self.assertEqual(read(), written)
 
     def valid(self, concept):
         """$validate-code's answer for a valid code of the org source, at the version resolved (v2)."""
@@ -886,9 +907,11 @@ class CodeSystemSupplementTest(OCLTestCase):
         self.assertEqual(
             self.names('A00'),
             [('en', 'Cholera', False), ('fr', 'Choléra', True), ('fr', 'Choléra, sans précision', False)])
-        self.assertEqual(self.read()['concept'][0], {
-            'code': 'A00', 'display': 'Choléra', 'designation': [
-                {'language': 'fr', 'value': 'Choléra, sans précision'}, {'language': 'en', 'value': 'Cholera'}]})
+        concept = {'code': 'A00', 'display': 'Choléra', 'designation': [
+            {'language': 'fr', 'value': 'Choléra, sans précision'}, {'language': 'en', 'value': 'Cholera'}]}
+        self.assertEqual(self.read()['concept'][0], concept)
+        ConceptName.objects.filter(name='Choléra, sans précision').update(created_at=timezone.now())
+        self.assertEqual(self.read()['concept'][0], concept)  # as written, wherever its names' rows now are
 
     def test_a_designation_with_a_use_is_kept_when_it_is_also_the_display(self):
         designation = {'language': 'fr', 'value': 'Choléra', 'use': {'code': 'synonym'}}
@@ -955,15 +978,15 @@ class CodeSystemSupplementTest(OCLTestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(self.head().full_name, 'ICD-10 fr, edited')
 
-    def test_a_put_from_a_release_without_supplements_cant_clear_heads(self):
-        """A FHIR PUT starts from the latest release: one stored without supplements can't clear the one HEAD has."""
+    def test_a_put_keeps_head_s_supplements_whatever_the_release_s(self):
+        """A FHIR PUT starts from HEAD: a release stored without supplements doesn't clear the one HEAD has."""
         self.assertEqual(self.write().status_code, 201)
         Source.objects.filter(mnemonic='icd10-fr').exclude(version='HEAD').update(supplements=None)
 
         response = self.write('put', version='2', supplements=None)
-        self.assertEqual(response.status_code, 400)
-        self.assertIn('supplements', str(response.data))
+        self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(self.head().supplements, SUPPLEMENTED)
+        self.assertEqual(Source.objects.get(mnemonic='icd10-fr', version='2').supplements, SUPPLEMENTED)
 
     def test_a_supplement_without_a_language_keeps_its_display_in_the_default_locale(self):
         """
