@@ -685,6 +685,72 @@ class LockTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(Expansion.objects.values_list('deleted_locked_repo_versions', flat=True).get(
             id=self.expansion.id), [])  # HEAD's, not built with lock
 
+    def test_an_entry_that_named_no_version_on_head_leaves_its_references_unresolved(self):
+        """Not a deleted lock: a version that never existed gives the release the members HEAD has, at each build"""
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(self.expand(ON, **{'system-version': f'{CODE_SYSTEM}|9.9'}), set())
+        version, expansion = self.lock()
+        self.assertEqual(self.members(expansion), set())
+        self.assertEqual(expansion.unresolved_repo_versions, self.unresolved())
+        self.assertIsNone(version.references.get().resolve_system_version)
+        for _ in range(2):
+            self.assertEqual(self.rebuild(version, Expansion.objects.get(id=expansion.id)), set())
+
+    def test_an_entry_head_fell_back_for_falls_back_in_the_release(self):
+        """HEAD, built without the rules, has the latest release's members, so the release does under them"""
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(self.expand(OFF, **{'system-version': f'{CODE_SYSTEM}|9.9'}), self.EVERY_CODE)
+        version, expansion = self.lock()
+        self.assertEqual(self.members(expansion), self.EVERY_CODE)
+        self.assertEqual(self.rebuild(version, Expansion.objects.get(id=expansion.id)), self.EVERY_CODE)
+
+    def test_a_lock_deleted_after_the_release_falls_back_at_each_rebuild(self):
+        """The first rebuild clears the record of the deleted lock, and the next still gives the same members"""
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(self.expand(ON, **{'system-version': f'{CODE_SYSTEM}|1.0.0'}), {'code1', 'code2'})
+        version, expansion = self.lock()
+        with patch('core.common.models.delete_s3_objects'):
+            self.v100.delete()
+        for _ in range(2):
+            self.assertEqual(self.rebuild(version, Expansion.objects.get(id=expansion.id)), self.EVERY_CODE)
+
+    def test_a_deleted_lock_that_leaves_an_import_unresolved_still_falls_back(self):
+        """What the entry leaves unresolved inside an imported value set, recorded with it, says nothing of the
+        release's own references"""
+        value_set = OrganizationCollectionFactory(organization=self.source.organization, canonical_url=VALUE_SET)
+        imported = ExpansionFactory(collection_version=value_set, mnemonic='e1')
+        value_set.expansion_uri = imported.uri
+        value_set.save()
+        CollectionReference(collection=value_set, expression=CODE_SYSTEM, system=CODE_SYSTEM).save()
+        imported.add_references(
+            value_set.references.all(), index=False, is_adding_all=True, force_reevaluate=True, evaluation=ON)
+        self.reference(system=CODE_SYSTEM)
+        self.reference(valueset=[VALUE_SET])
+        self.assertEqual(self.expand(ON, **{'system-version': f'{CODE_SYSTEM}|1.0.0'}), {'code1', 'code2'})
+        version, expansion = self.lock()
+        with patch('core.common.models.delete_s3_objects'):
+            self.v100.delete()
+        for _ in range(3):
+            expansion = Expansion.objects.get(id=expansion.id)
+            self.assertEqual(self.rebuild(version, expansion), self.EVERY_CODE)
+        self.assertIn(VALUE_SET, [entry.get('via') for entry in expansion.unresolved_repo_versions])
+
+    def test_a_lock_deleted_before_the_release_falls_back(self):
+        """Even where HEAD was given a reference since, which the entry leaves unresolved there: HEAD still has what
+        the others selected"""
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(self.expand(ON, **{'system-version': f'{CODE_SYSTEM}|1.0.0'}), {'code1', 'code2'})
+        with patch('core.common.models.delete_s3_objects'):
+            self.v100.delete()
+        head = Expansion.objects.get(id=self.expansion.id)
+        head.add_references([self.reference(system=CODE_SYSTEM, code='code3')], index=False, evaluation=ON)
+        self.assertEqual(
+            [entry.get('parameter') for entry in head.unresolved_repo_versions], [f'{CODE_SYSTEM}|1.0.0'])
+        self.assertEqual(self.members(head), {'code1', 'code2'})
+        version, expansion = self.lock()
+        self.assertEqual(self.members(expansion), self.EVERY_CODE)
+        self.assertEqual(self.rebuild(version, Expansion.objects.get(id=expansion.id)), self.EVERY_CODE)
+
     def test_the_rebuild_diff_reads_a_wildcard_reference_in_its_owner_s_namespace(self):
         set_toggle(URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE, True)
         OrganizationURLRegistryFactory(

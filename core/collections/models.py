@@ -647,7 +647,10 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 created_by_id=self.created_by_id, updated_by_id=self.created_by_id,
                 # built under HEAD's locks, so it stands on HEAD's deleted ones too
                 deleted_locked_repo_versions=list(get(head_expansion, 'deleted_locked_repo_versions') or [])
-                if lock else [])
+                if lock else [],
+                # and leaves unresolved what HEAD's system-version does (system_versions_that_fall_back)
+                unresolved_repo_versions=head_expansion.get_unresolved_by_system_version()
+                if lock and head_expansion else [])
             expansion.clean()
             expansion.full_clean()
             expansion.save()
@@ -2959,6 +2962,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             self.built_with == VERSION_EXPANSION_LOCK and any(
                 ref.names_wildcard_version for ref in [*include_refs, *exclude_refs])) else []
         kept_valueset_locks = None
+        falls_back = self.system_versions_that_fall_back  # read before a rebuild clears what it's read from
         if force_reevaluate and is_adding_all:
             if self.built_with == VERSION_EXPANSION_LOCK:
                 # value set locks have no parameter, so a lock-built expansion keeps those it was created with
@@ -3048,16 +3052,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         for version in include_system_versions:
             for key in (repository_key(version), drop_version(version.uri)):
                 versions_by.setdefault(key, set()).add(version.id)
-        # built with lock, its system-version is the lock: an entry that no longer resolves (its version deleted)
-        # leaves references to their default under the rules too, as without them
-        is_lock_built = self.built_with == VERSION_EXPANSION_LOCK
-        system_version_differs = (bool(unresolved_system_versions) and not is_lock_built) or \
+        # one that falls back leaves references to their default under the rules too, as without them
+        system_version_differs = any(entry['url'] not in falls_back for entry in unresolved_system_versions) or \
             system_versions_held_apart or any(len(ids) > 1 for ids in versions_by.values())
         version_rules = VersionRules.of(
-            self, build_evaluation, system_version_differs, is_lock=is_lock_built) if should_reevaluate else None
+            self, build_evaluation, system_version_differs, falls_back) if should_reevaluate else None
         value_set_versions = version_rules.value_set_versions if version_rules else None
-        if not version_rules or is_lock_built:  # under the rules, one counts where it decides a reference's version
-            unresolved_repo_versions += unresolved_system_versions
+        # under the rules, one that doesn't fall back counts where it decides a reference's version
+        unresolved_repo_versions += [
+            entry for entry in unresolved_system_versions if not version_rules or entry['url'] in falls_back]
         kept.version_rules = version_rules
         # while kept is on: (version, concepts) for each version the last reference get_ref_results took selected in;
         # and the versions it was evaluated in
@@ -3517,6 +3520,39 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             spec, version.version)), None)
         return f"{url}|{encode_string(version.version, safe='')}" if version else entry  # read back decoded
 
+    @staticmethod
+    def is_unresolved_by_parameter(entry):
+        """An unresolved entry of one of its own references (not of one in a value set they import) whose version a
+        parameter's entry decided, naming none that exists"""
+        return entry.get('type') == 'reference.system' and bool(entry.get('parameter')) and not entry.get('via')
+
+    @property
+    def system_versions_that_fall_back(self):
+        """
+        Built with lock, its system-version is the lock: the entries that leave a reference to its default when they
+        don't resolve, under FHIR's rules too, as their version was deleted since. All but those that left one
+        unresolved when it was last built (or HEAD's was, when it was created): they named a version that never existed,
+        and still give it what HEAD has. Not read from deleted_locked_repo_versions, which a rebuild clears.
+        """
+        if self.built_with != VERSION_EXPANSION_LOCK:
+            return set()
+        return set(entries_of(ExpansionParameters.get_system_version(self.parameters))) - {
+            entry['parameter'] for entry in self.unresolved_repo_versions or []
+            if self.is_unresolved_by_parameter(entry)}
+
+    def get_unresolved_by_system_version(self):
+        """What this (HEAD's) expansion's parameters left unresolved under FHIR's rules, for a version built with lock
+        from it, without what an entry whose version was deleted did: that falls back there"""
+        unresolved = [entry for entry in self.unresolved_repo_versions or [] if self.is_unresolved_by_parameter(entry)]
+        if not unresolved or not self.deleted_locked_repo_versions:
+            return unresolved
+        deleted = {(lock['repo_url'], lock['version']) for lock in self.deleted_locked_repo_versions}
+        fallen_back = {entry for entry, repo_url, version in self.get_system_version_entry_repos(
+            ExpansionParameters.get_system_version(self.parameters),
+            self.get_system_version_namespace(self.collection_version.parent_url)
+        ) if (repo_url, decode_string(version or '')) in deleted}
+        return [entry for entry in unresolved if entry['parameter'] not in fallen_back]
+
     def get_locked_system_version_parameter(self):
         """This expansion's system-version, plus each source it locked that the parameter doesn't name yet.
         Entries resolve in the owner's namespace, as the expansion built from them will."""
@@ -3883,7 +3919,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """The version parameters a build given no evaluation applies under FHIR's rules, None when it applies none
         (core.collections.version_rules): what decides a reference's version, asked outside a build"""
         return VersionRules.of(
-            self, ExpansionEvaluation(), system_version_differs=True, is_lock=self.built_with == VERSION_EXPANSION_LOCK)
+            self, ExpansionEvaluation(), system_version_differs=True, falls_back=self.system_versions_that_fall_back)
 
     def get_source_versions_given(self, reference):
         """The source version FHIR's rules gave a reference when this was built, as recorded: by a version parameter ([]
