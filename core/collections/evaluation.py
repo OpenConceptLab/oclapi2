@@ -10,6 +10,7 @@ from psycopg2 import errorcodes
 from psycopg2.extensions import TRANSACTION_STATUS_INERROR
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE
+from core.common.models import ReferenceResolution
 from core.common.utils import is_canonical_uri, decode_string, drop_version
 from core.side_effects import refusing_side_effects, refuse, DeadlineExceeded, current_deadline
 from core.toggles.models import Toggle
@@ -86,7 +87,9 @@ class ExpansionEvaluation:
     read when first asked, so on one deployment a FHIR evaluation, which passes True, and an API request each get
     their own.
 
-    resolution: the ReferenceResolution stored repositories resolve under; None for the default rules.
+    resolution: the ReferenceResolution stored repositories resolve under; None for the default rules, which follow
+    the version rules (wildcards, a declared version algorithm) when fhir_rules does. A resolution given decides its
+    own version rules.
 
     caller: the user a request-time evaluation answers. What it resolves and what each reference finds is what they
     can view, not what the reference's creator can. None, or an anonymous user: public content only.
@@ -251,7 +254,8 @@ class ExpansionEvaluation:
         the shared resolver, which with the URL registry on answers a canonical with no registry entry as unresolved
         without asking its resolution. What a version found here may give is decided apart (can_view, hides).
         """
-        return klass.resolve_reference_expression(url, namespace, version, resolution=self.resolution)
+        return klass.resolve_reference_expression(
+            url, namespace, version, resolution=self.resolution or EvaluationResolution(self))
 
     @staticmethod
     def split_version(url, version=None):
@@ -341,3 +345,15 @@ class CodeReferenceBatch:
         for code, concept_id in concepts.values_list('mnemonic', 'id'):
             self.found[(version.id, code)] = max(concept_id, self.found.get((version.id, code), concept_id))
         self.searched[version.id] |= codes
+
+
+class EvaluationResolution(ReferenceResolution):
+    """The default rules, with the version rules when its evaluation follows FHIR's: asked only when a version needs
+    them, so an evaluation that meets no wildcard and no declared version algorithm never reads the toggle"""
+
+    def __init__(self, evaluation):
+        self.evaluation = evaluation
+
+    @property
+    def version_rules(self):
+        return self.evaluation.fhir_rules
