@@ -1374,6 +1374,78 @@ class TransitionsTest(MemberVersionsTestMixin, OCLTestCase):
         self.expansion.add_references([self.reference(version='1.0.0', code='code3')], index=False, evaluation=OFF)
         self.assertEqual(self.concepts(), {self.rows['code1'].id, self.rows['code2'].id, self.rows['code3'].id})
 
+    def locks(self, relation='evaluated_source_versions'):
+        return set(getattr(self.expansion, relation).values_list('version', flat=True))
+
+    def test_a_rebuild_for_the_rules_drops_the_locks_no_reference_used(self):
+        """Two versions recorded for one source, as its older builds left them: its references all take the newer, so
+        after the first edit under the rules it uses one version, and has nothing newer to move to"""
+        self.make_default()
+        self.reference()
+        self.build(OFF)
+        self.expansion.evaluated_source_versions.set([self.v1, self.v2])
+        self.expansion.add_references([self.reference(code='code4')], index=False, evaluation=ON)
+        self.assertEqual(self.locks(), {'2.0.0'})
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertNotIn(
+            'duplicate_repo_versions', [reason['code'] for reason in ExpansionHealth(expansion).compute()['reasons']])
+        self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
+
+    def test_a_rebuild_for_the_rules_keeps_the_lock_its_references_use(self):
+        self.reference()
+        self.build(OFF)
+        self.expansion.evaluated_source_versions.set([self.v1])
+        self.expansion.add_references([self.reference(version='2.0.0', code='code4')], index=False, evaluation=ON)
+        self.assertEqual((self.locks(), self.locks('explicit_source_versions')), ({'1.0.0'}, {'2.0.0'}))
+
+    def test_a_rebuild_for_the_rules_keeps_the_lock_a_concept_version_was_found_by(self):
+        """A reference to a concept version takes the locked release that holds it, and records it as its own: the lock
+        was used, so what's added next is evaluated in it too"""
+        code1 = self.rows['code1']
+        self.reference(code='code1', resource_version=code1.version)
+        self.build(OFF)
+        self.expansion.explicit_source_versions.clear()
+        self.expansion.evaluated_source_versions.set([self.v1])
+        self.expansion.add_references(
+            [self.reference(code='code3', resource_version=self.rows['code3'].version)], index=False, evaluation=ON)
+        self.assertEqual((self.locks(), self.locks('explicit_source_versions')), ({'1.0.0'}, {'1.0.0'}))
+
+    def test_a_concept_version_s_lock_goes_when_other_references_took_another(self):
+        self.reference(code='code3', resource_version=self.rows['code3'].version)  # only 1.0.0 holds it
+        self.reference(code='code1')
+        self.build(OFF)
+        self.expansion.evaluated_source_versions.set([self.v1, self.v2])
+        self.expansion.add_references([self.reference(code='code4')], index=False, evaluation=ON)
+        self.assertEqual((self.locks(), self.locks('explicit_source_versions')), ({'2.0.0'}, {'1.0.0'}))
+
+    def test_a_rebuild_for_the_rules_drops_the_value_set_locks_no_reference_used(self):
+        value_set, releases = self.value_set({'code': 'code1'}), []
+        for label in ('v1', 'v2'):
+            release = OrganizationCollectionFactory(
+                organization=value_set.organization, mnemonic=value_set.mnemonic, version=label, released=True,
+                canonical_url=VALUE_SET)
+            release.expansion_uri = ExpansionFactory(collection_version=release, mnemonic=f'autoexpand-{label}').uri
+            release.save()
+            self.reference(collection=release, code='code1')
+            self.build(ON, release.expansion)
+            releases.append(release)
+        self.reference(valueset=[VALUE_SET])
+        self.build(OFF)
+        self.expansion.evaluated_collection_versions.set(releases)
+        self.expansion.add_references([self.reference(code='code4')], index=False, evaluation=ON)
+        self.assertEqual(self.concepts(), {self.rows['code1'].id, self.rows['code4'].id})
+        self.assertEqual(self.locks('evaluated_collection_versions'), {'v2'})
+
+    def test_a_rebuild_without_the_rules_keeps_every_lock(self):
+        self.reference()
+        self.build(ON)
+        Expansion.objects.filter(id=self.expansion.id).update(versions_apart=True)
+        self.expansion.refresh_from_db()
+        self.expansion.evaluated_source_versions.set([self.v1, self.v2])
+        self.expansion.add_references([self.reference(code='code4')], index=False, evaluation=OFF)
+        self.assertIsNone(self.expansion.versions_apart)  # rebuilt
+        self.assertEqual(self.locks(), {'1.0.0', '2.0.0'})
+
     def test_an_import_s_default_value_set_version(self):
         """B, read again at 1.0.0, reads A in the version its own default-valueset-version names (v1), not the
         latest (v2)"""
