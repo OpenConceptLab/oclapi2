@@ -237,7 +237,7 @@ def timed_answer(operation, parameters, context):
     """answer_of, each database query it runs bounded by the time the request has left (its deadline): a query the
     database cancels makes it too costly."""
     return within_search_timeout(lambda: answer_of(operation, parameters, context), messages.text('too_slow'),
-                                 deadline=context.deadline)
+                                 deadline=context.deadline, parallel_hash=False)  # as stored $expand's are
 
 
 WORKSPACE_OFF = ("This server doesn't evaluate terminology resources carried in a request now (tx-resource, or an "
