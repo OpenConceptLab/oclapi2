@@ -2458,13 +2458,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     @classmethod
     def get_checksum_map(cls, version, resource):
-        """As VersionCompareMixin's, one entry a concept, by code. An expansion that keeps two versions of one source
-        apart (core.collections.member_versions) can hold two versions of a concept: the newest is compared, and its
-        versions are compared apart (with_concept_versions)"""
+        """As VersionCompareMixin's, one entry a concept, by source and code. An expansion that keeps two versions of a
+        source apart (core.collections.member_versions) can hold two versions of a concept: the newest is compared, and
+        its versions are compared apart (with_concept_versions)"""
         if resource != 'concepts' or not version.versions_apart:
             return super().get_checksum_map(version, resource)
         return ChecksumDiff.build_map(version.concepts.order_by('versioned_object_id', '-id').distinct(
-            'versioned_object_id').only('mnemonic', 'checksums', 'retired'))
+            'versioned_object_id').only('mnemonic', 'checksums', 'retired', 'parent'), by_source=cls.COMPARES_BY_SOURCE)
 
     def get_concept_versions(self):
         """{(the URL of a concept, the id of a source version it's a member in, or None when that isn't known)}: its
