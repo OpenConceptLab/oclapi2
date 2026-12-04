@@ -1,16 +1,23 @@
 """
 A FHIR update (PUT) of a CodeSystem, ValueSet or ConceptMap saves onto HEAD and adds a version. HEAD is the stored HEAD
 with what the resource says, whichever version the URL resolves, and the new version is made from that HEAD
-(FhirRepositorySerializerMixin.update_head and as_new_version).
+(FhirRepositorySerializerMixin.update_head and as_new_version). A FHIR write, a create or an update, changes only the
+repository it's sent to.
 """
 from unittest.mock import Mock, patch
 
-from core.collections.tests.factories import OrganizationCollectionFactory
-from core.common.constants import HEAD, OPENMRS_VALIDATION_SCHEMA
+from core.collections.models import Collection, CollectionReference, Expansion
+from core.collections.tests.factories import ExpansionFactory, OrganizationCollectionFactory, UserCollectionFactory
+from core.common.constants import ACCESS_TYPE_NONE, HEAD, OPENMRS_VALIDATION_SCHEMA
 from core.common.tests import OCLAPITestCase
+from core.concepts.models import Concept, ConceptDescription, ConceptName
+from core.concepts.tests.factories import ConceptDescriptionFactory, ConceptFactory, ConceptNameFactory
 from core.fhir.serializers import FhirRepositorySerializerMixin
+from core.mappings.models import Mapping
+from core.mappings.tests.factories import MappingFactory
 from core.orgs.tests.factories import OrganizationFactory
-from core.sources.tests.factories import OrganizationSourceFactory
+from core.sources.models import Source
+from core.sources.tests.factories import OrganizationSourceFactory, UserSourceFactory
 from core.users.tests.factories import UserProfileFactory
 
 # what a version takes from its HEAD; website and extras aren't FHIR elements, so a FHIR resource never carries them
@@ -202,3 +209,98 @@ class FhirUpdateOntoHeadTest(OCLAPITestCase):
                 version = head.versions.get(version='2')
                 self.assertEqual([version.description, version.purpose], ['Edited meanwhile', 'Meanwhile'])
                 self.assertEqual([version.released, version.retired], [True, False])  # the update's status, active
+
+
+class FhirWriteTest(OCLAPITestCase):
+    """A FHIR write changes only the repository it's sent to, whatever else its body names"""
+    MODELS = (Source, Collection, Concept, ConceptName, ConceptDescription, Mapping, CollectionReference, Expansion)
+    SYSTEM = 'http://example.org/fhir/letters'
+
+    def setUp(self):
+        super().setUp()
+        for task in ('index_source_concepts', 'index_source_mappings'):
+            patcher = patch(f'core.sources.models.{task}', Mock(__name__=task))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.user, self.other = UserProfileFactory(), UserProfileFactory()
+        letters = OrganizationSourceFactory(canonical_url=self.SYSTEM)
+        for code in ('A', 'B'):
+            ConceptFactory(parent=letters, mnemonic=code)
+        self.their_source = UserSourceFactory(user=self.other, public_access=ACCESS_TYPE_NONE)
+        self.their_concept = ConceptFactory(
+            parent=self.their_source, names=[ConceptNameFactory.build()],
+            descriptions=[ConceptDescriptionFactory.build()])
+        self.their_mapping = MappingFactory(parent=self.their_source, from_concept=self.their_concept).versioned_object
+        self.their_collection = UserCollectionFactory(user=self.other, public_access=ACCESS_TYPE_NONE)
+        self.their_expansion = ExpansionFactory(collection_version=self.their_collection)
+        self.their_reference = CollectionReference.objects.bulk_create([CollectionReference(
+            collection=self.their_collection, expression=self.their_concept.uri, created_by=self.other)])[0]
+
+    def rows(self):
+        return {model: {row['id']: row for row in model.objects.values()} for model in self.MODELS}
+
+    def naming(self, row):
+        """Another owner's row and its owner, under every name OCL has for them"""
+        return {
+            'id': str(row.id), 'pk': row.id, 'uuid': str(row.id), 'versioned_object_id': row.id,
+            'parent_id': self.their_source.id, 'source': self.their_source.uri, 'concept_id': self.their_concept.id,
+            'from_concept_id': self.their_concept.id, 'to_concept_id': self.their_concept.id,
+            'collection_id': self.their_collection.id, 'expansion_id': self.their_expansion.id,
+            'user_id': self.other.id, 'created_by_id': self.other.id, 'owner': self.other.username,
+            'owner_type': 'User', 'uri': self.their_concept.uri,
+            'names': [{'id': self.their_concept.names.first().id, 'name': 'Renamed', 'locale': 'en'}],
+            'mappings': [{'id': self.their_mapping.id, 'pk': self.their_mapping.id, 'action': '__delete'}]}
+
+    def resources(self):
+        """Each resource type and what it says, naming another owner's rows at every level"""
+        of_source, of_concept, of_mapping = [
+            self.naming(row) for row in (self.their_source, self.their_concept, self.their_mapping)]
+        of_collection, of_reference = [self.naming(row) for row in (self.their_collection, self.their_reference)]
+        for resource in (of_source, of_collection):
+            del resource['user_id']  # a create whose resource names another owner is refused
+        return (
+            ('CodeSystem', {**of_source, 'content': 'complete', 'concept': [{
+                **of_concept, 'code': code, 'display': f'Letter {code}', 'definition': 'A letter',
+                'designation': [{**of_concept, 'language': 'en', 'value': code}],
+                'property': [{**of_concept, 'code': 'inactive', 'valueBoolean': False}]
+            } for code in ('A', self.their_concept.mnemonic)]}),
+            ('ValueSet', {**of_collection, 'compose': {**of_collection, 'include': [{
+                **of_reference, 'system': self.SYSTEM, 'concept': [{**of_reference, 'code': 'A'}]}]}}),
+            ('ConceptMap', {**of_source, 'group': [{
+                **of_mapping, 'source': self.SYSTEM, 'target': self.SYSTEM, 'element': [{
+                    **of_mapping, 'code': 'A', 'target': [{
+                        **of_mapping, 'code': 'B', 'equivalence': 'equivalent'}]}]}]}),
+        )
+
+    def test_a_write_changes_only_the_repository_it_s_sent_to(self):
+        path, auth = f'/users/{self.user.mnemonic}', {'HTTP_AUTHORIZATION': 'Token ' + self.user.get_token()}
+        for resource_type, says in self.resources():
+            before = self.rows()
+            for method, version, url, status in (
+                    ('post', '1', f'{path}/{resource_type}/', 201),
+                    ('put', '2', f'{path}/{resource_type}/my-{resource_type}/', 200)):
+                with self.subTest(resource_type=resource_type, method=method):
+                    response = getattr(self.client, method)(url, {
+                        **says, 'resourceType': resource_type, 'id': f'my-{resource_type}', 'version': version,
+                        'url': f'http://example.org/fhir/my-{resource_type}', 'name': 'mine', 'status': 'active'
+                    }, format='json', **auth)
+
+                    self.assertEqual(response.status_code, status, response.content)
+                    after = self.rows()
+                    for model, rows in before.items():
+                        self.assertEqual({row_id: after[model].get(row_id) for row_id in rows}, rows)
+                    new = {model: [row for row_id, row in after[model].items() if row_id not in before[model]]
+                           for model in self.MODELS}
+                    repositories = {row['id'] for model in (Source, Collection) for row in new[model]}
+                    self.assertEqual(
+                        {(row['user_id'], row['mnemonic']) for model in (Source, Collection) for row in new[model]},
+                        {(self.user.id, f'my-{resource_type}')})
+                    self.assertTrue(new[{
+                        'CodeSystem': Concept, 'ValueSet': CollectionReference, 'ConceptMap': Mapping}[resource_type]])
+                    for model, repository in (
+                            (Concept, 'parent_id'), (Mapping, 'parent_id'), (CollectionReference, 'collection_id'),
+                            (Expansion, 'collection_version_id')):
+                        self.assertLessEqual({row[repository] for row in new[model]}, repositories)
+                    concepts = {row['id'] for row in new[Concept]}
+                    for model in (ConceptName, ConceptDescription):
+                        self.assertLessEqual({row['concept_id'] for row in new[model]}, concepts)
