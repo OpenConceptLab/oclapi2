@@ -714,6 +714,26 @@ class LockTest(VersionRulesTestMixin, OCLTestCase):
         for _ in range(2):
             self.assertEqual(self.rebuild(version, Expansion.objects.get(id=expansion.id)), self.EVERY_CODE)
 
+    def test_a_wildcard_s_version_deleted_before_the_release_falls_back(self):
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(self.expand(ON, **{'system-version': f'{CODE_SYSTEM}|1.0.x'}), {'code1', 'code2'})
+        with patch('core.common.models.delete_s3_objects'):
+            self.v100.delete()
+        Expansion.objects.get(id=self.expansion.id).add_references(
+            [self.reference(system=CODE_SYSTEM, code='code3')], index=False, evaluation=ON)
+        _, expansion = self.lock()
+        self.assertEqual(self.members(expansion), self.EVERY_CODE)
+
+    def test_evaluated_again_at_request_time_it_leaves_unresolved_what_it_did(self):
+        """As a value set that imports the release evaluates it, from its locks"""
+        self.reference(system=CODE_SYSTEM)
+        self.expand(ON, **{'system-version': f'{CODE_SYSTEM}|9.9'})
+        version, expansion = self.lock()
+        evaluation = ExpansionEvaluation(fhir_rules=True)
+        with evaluation.at_request_time(30):
+            built = Expansion.build_at_request_time(version, evaluation, expansion.parameters, locks_of=expansion)
+            self.assertEqual(self.members(built), set())
+
     def test_a_deleted_lock_that_leaves_an_import_unresolved_still_falls_back(self):
         """What the entry leaves unresolved inside an imported value set, recorded with it, says nothing of the
         release's own references"""

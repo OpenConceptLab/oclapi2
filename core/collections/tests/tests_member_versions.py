@@ -1398,6 +1398,26 @@ class TransitionsTest(MemberVersionsTestMixin, OCLTestCase):
         self.expansion.add_references([self.reference(version='2.0.0', code='code4')], index=False, evaluation=ON)
         self.assertEqual((self.locks(), self.locks('explicit_source_versions')), ({'1.0.0'}, {'2.0.0'}))
 
+    def test_a_rebuild_for_the_rules_keeps_the_lock_a_concept_version_was_found_by(self):
+        """A reference to a concept version takes the locked release that holds it, and records it as its own: the lock
+        was used, so what's added next is evaluated in it too"""
+        code1 = self.rows['code1']
+        self.reference(code='code1', resource_version=code1.version)
+        self.build(OFF)
+        self.expansion.explicit_source_versions.clear()
+        self.expansion.evaluated_source_versions.set([self.v1])
+        self.expansion.add_references(
+            [self.reference(code='code3', resource_version=self.rows['code3'].version)], index=False, evaluation=ON)
+        self.assertEqual((self.locks(), self.locks('explicit_source_versions')), ({'1.0.0'}, {'1.0.0'}))
+
+    def test_a_concept_version_s_lock_goes_when_other_references_took_another(self):
+        self.reference(code='code3', resource_version=self.rows['code3'].version)  # only 1.0.0 holds it
+        self.reference(code='code1')
+        self.build(OFF)
+        self.expansion.evaluated_source_versions.set([self.v1, self.v2])
+        self.expansion.add_references([self.reference(code='code4')], index=False, evaluation=ON)
+        self.assertEqual((self.locks(), self.locks('explicit_source_versions')), ({'2.0.0'}, {'1.0.0'}))
+
     def test_a_rebuild_for_the_rules_drops_the_value_set_locks_no_reference_used(self):
         value_set, releases = self.value_set({'code': 'code1'}), []
         for label in ('v1', 'v2'):

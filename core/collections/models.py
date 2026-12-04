@@ -2940,6 +2940,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         explicit_system_versions = []
         evaluated_valueset_versions = []
         evaluated_system_versions = []
+        pinned_system_versions = []  # those that concept and mapping versions were found in
         unresolved_repo_versions = []
         # what this add evaluated: earlier entries for these are replaced by what it finds now
         evaluated_entry_keys = set()
@@ -3257,6 +3258,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 evaluated_system_versions += ref_system_versions
             else:
                 explicit_system_versions += ref_system_versions
+                if ref.can_resolve_to_repo_version_with_resource_version:
+                    pinned_system_versions.extend(ref_system_versions)
             return _concepts, _mappings
 
         def defers(ref):
@@ -3341,9 +3344,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         self.evaluated_collection_versions.add(*compact(evaluated_valueset_versions))
         self.evaluated_source_versions.add(*compact(evaluated_system_versions))
         if keep_locks and kept.on:
-            # rebuilt from all its references: a lock none of them used goes, as it would count as a version in use
+            # rebuilt from all its references: a lock none of them used goes, as it would count as a version in use. One
+            # that only concept or mapping versions were found by was used, unless others took another of its source
+            others = set(map(repository_key, compact(evaluated_system_versions)))
             self.evaluated_collection_versions.set(compact(evaluated_valueset_versions))
-            self.evaluated_source_versions.set(compact(evaluated_system_versions))
+            self.evaluated_source_versions.set([*compact(evaluated_system_versions), *(
+                version for version in locked_system_versions
+                if version in pinned_system_versions and repository_key(version) not in others)])
         # merged into the stored row, not this copy, so what a delete dropped meanwhile stays dropped
         stored_unresolved_repo_versions = list(Expansion.objects.filter(id=self.id).values_list(
             'unresolved_repo_versions', flat=True).first() or [])
@@ -3520,11 +3527,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             spec, version.version)), None)
         return f"{url}|{encode_string(version.version, safe='')}" if version else entry  # read back decoded
 
-    @staticmethod
-    def is_unresolved_by_parameter(entry):
-        """An unresolved entry of one of its own references (not of one in a value set they import) whose version a
-        parameter's entry decided, naming none that exists"""
-        return entry.get('type') == 'reference.system' and bool(entry.get('parameter')) and not entry.get('via')
+    @property
+    def unresolved_by_parameters(self):
+        """The unresolved entries of its own references (not of those in value sets they import) whose version a
+        parameter's entry decided, naming none that existed"""
+        return [entry for entry in self.unresolved_repo_versions or []
+                if entry.get('type') == 'reference.system' and entry.get('parameter') and not entry.get('via')]
 
     @property
     def system_versions_that_fall_back(self):
@@ -3537,20 +3545,19 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         if self.built_with != VERSION_EXPANSION_LOCK:
             return set()
         return set(entries_of(ExpansionParameters.get_system_version(self.parameters))) - {
-            entry['parameter'] for entry in self.unresolved_repo_versions or []
-            if self.is_unresolved_by_parameter(entry)}
+            entry['parameter'] for entry in self.unresolved_by_parameters}
 
     def get_unresolved_by_system_version(self):
         """What this (HEAD's) expansion's parameters left unresolved under FHIR's rules, for a version built with lock
         from it, without what an entry whose version was deleted did: that falls back there"""
-        unresolved = [entry for entry in self.unresolved_repo_versions or [] if self.is_unresolved_by_parameter(entry)]
+        unresolved = self.unresolved_by_parameters
         if not unresolved or not self.deleted_locked_repo_versions:
             return unresolved
-        deleted = {(lock['repo_url'], lock['version']) for lock in self.deleted_locked_repo_versions}
         fallen_back = {entry for entry, repo_url, version in self.get_system_version_entry_repos(
             ExpansionParameters.get_system_version(self.parameters),
             self.get_system_version_namespace(self.collection_version.parent_url)
-        ) if (repo_url, decode_string(version or '')) in deleted}
+        ) if any(lock['repo_url'] == repo_url and matches(decode_string(version or ''), lock['version'])
+                 for lock in self.deleted_locked_repo_versions)}
         return [entry for entry in unresolved if entry['parameter'] not in fallen_back]
 
     def get_locked_system_version_parameter(self):
@@ -3840,7 +3847,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         expansion = cls(
             collection_version=collection_version, parameters=parameters or {}, mnemonic=generate_temp_version(),
             created_by=collection_version.updated_by, updated_by=collection_version.updated_by,
-            built_with=locks_of.built_with if locks_of else None)
+            built_with=locks_of.built_with if locks_of else None,
+            # which of its system-version entries fall back (system_versions_that_fall_back)
+            unresolved_repo_versions=locks_of.unresolved_by_parameters if locks_of else [])
         expansion.clean()
         expansion.save()
         if locks_of:
