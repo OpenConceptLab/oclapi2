@@ -1,3 +1,5 @@
+from itertools import product
+
 from mock.mock import patch, Mock
 
 from django.test import tag
@@ -1026,6 +1028,45 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
         self.assertEqual(self.update(whole).status_code, 200)
 
         self.assertEqual([self.members(self.head()), self.head().active_concepts], [{'A', 'R'}, 1])
+
+    @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
+    @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
+    def test_a_rebuild_after_head_s_default_expansion_is_switched_keeps_the_references_the_new_default_s(self):
+        """The references hold what the expansion that is now HEAD's default evaluates them to, after the switch and
+        after an update rebuilds it, whichever rules are on at each step"""
+        ConceptFactory(parent=self.source, mnemonic='B')  # in the newest release alone
+        Source.persist_new_version(OrganizationSourceFactory.build(
+            version='3', mnemonic=self.source.mnemonic, organization=self.source.organization, released=True),
+            self.source.created_by)
+        system, v1 = self.source.canonical_url, Source.objects.get(mnemonic=self.source.mnemonic, version='1')
+        whole = {'include': [{'system': system}]}
+
+        def found():
+            head = self.head()
+            return head.expansion.mnemonic, self.members(head), [
+                (reference.include, set(reference.concepts.values_list('mnemonic', flat=True)))
+                for reference in head.references.order_by('-include')]
+
+        for built, switched, rebuilt in product((False, True), repeat=3):
+            with self.subTest(fhir_rules=(built, switched, rebuilt)):
+                set_fhir_rules(built)
+                self.assertEqual(self.write({
+                    **whole, 'exclude': [{'system': system, 'concept': [{'code': 'A'}]}]}).status_code, 201)
+                self.assertEqual(found()[1:], ({'B', 'R'}, [(True, {'A', 'B', 'R'}), (False, {'A'})]))
+                of_v1 = Expansion.persist(
+                    index=False, collection_version=self.head(), mnemonic='v1', parameters={'system-version': v1.uri})
+
+                set_fhir_rules(switched)
+                response = self.client.put(
+                    f'/users/{self.user.mnemonic}/collections/vs/HEAD/', {'expansion_url': of_v1.uri},
+                    HTTP_AUTHORIZATION='Token ' + self.user.get_token(), format='json')
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertEqual(found(), ('v1', {'R'}, [(True, {'A', 'R'}), (False, {'A'})]))
+
+                set_fhir_rules(rebuilt)
+                self.assertEqual(self.update(whole).status_code, 200)
+                self.assertEqual(found(), ('v1', {'A', 'R'}, [(True, {'A', 'R'})]))
+                Collection.objects.filter(user=self.user, mnemonic='vs').delete()
 
     def test_an_update_s_filters_are_checked_in_its_head_s_namespace(self):
         """As adding a reference through the API checks them in the collection's: the code system its owner's URL
