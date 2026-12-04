@@ -21,7 +21,7 @@ from core.common.utils import get_export_service
 from core.events.models import Event
 from core.collections.models import Collection
 from core.map_projects.models import MapProject
-from core.orgs.constants import BANNER_INVALID
+from core.orgs.constants import BANNER_INVALID, BANNER_TOO_LARGE
 from core.orgs.models import Organization
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.documents import SourceDocument
@@ -1181,6 +1181,16 @@ class OrganizationBannerViewTest(OCLAPITestCase):
         self.assertEqual(response.data, {'base64': ['The image is too large. The limit is 2 MB.']})
         upload_base64_mock.assert_not_called()
         self.assertEqual(self.post({'base64': to_data_url(largest)}).status_code, 200)
+
+    def test_the_size_is_decided_before_decoding(self):
+        limit = 2 * 1024 * 1024
+        for size in (limit - 2, limit - 1, limit):
+            self.assertIsNone(Organization.validate_banner_data(to_data_url(self.PNG.ljust(size, b'.'))))
+        too_large = [to_data_url(self.PNG.ljust(size, b'.')) for size in (limit + 1, limit + 2, limit + 3)]
+        with patch('core.orgs.models.base64.b64decode') as decode_mock:
+            for data in too_large:
+                self.assertEqual(Organization.validate_banner_data(data), BANNER_TOO_LARGE)
+        decode_mock.assert_not_called()
 
     def test_post_403(self):
         response = self.post({'base64': self.IMAGE}, UserProfileFactory().get_token())

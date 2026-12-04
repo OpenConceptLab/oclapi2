@@ -73,18 +73,19 @@ class Organization(BaseResourceModel, SourceContainerMixin, ChecksumModel):
 
     @staticmethod
     def validate_banner_data(data):
-        """Why `data` can't be a banner, or None. It's read the way the storage services read it (upload_base64)."""
+        """
+        Why `data` can't be a banner, or None. It's read the way the storage services read it (upload_base64), once its
+        length shows that the image isn't too large.
+        """
         try:
             data_type, encoded = data.split(';base64,')
-            content = base64.b64decode(encoded)
-        except (AttributeError, ValueError):
+            _, start = BANNER_TYPES[data_type]
+            size = len(encoded) * 3 // 4 - encoded[-2:].count('=')  # what it decodes to
+            if size > BANNER_MAX_SIZE_MB * 1024 * 1024:
+                return BANNER_TOO_LARGE
+            return None if base64.b64decode(encoded).startswith(start) else BANNER_INVALID
+        except (AttributeError, KeyError, ValueError):
             return BANNER_INVALID
-        _, start = BANNER_TYPES.get(data_type, (None, None))
-        if not start or not content.startswith(start):
-            return BANNER_INVALID
-        if len(content) > BANNER_MAX_SIZE_MB * 1024 * 1024:
-            return BANNER_TOO_LARGE
-        return None
 
     @property
     def banner_folder(self):
