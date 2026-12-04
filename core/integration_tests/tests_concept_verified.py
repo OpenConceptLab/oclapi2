@@ -5,7 +5,7 @@ from core.sources.tests.factories import OrganizationSourceFactory
 
 
 class ConceptIsVerifiedTest(OCLTestCase):
-    """A concept is verified while it's in its source's latest release and that release has a record (ocl_issues#3027)"""
+    """A concept is verified while it's in its source's latest release, and that release has a record (#3027)"""
 
     def setUp(self):
         super().setUp()
