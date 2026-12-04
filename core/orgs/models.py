@@ -1,5 +1,5 @@
 import base64
-import re
+import logging
 import uuid
 
 from django.contrib.contenttypes.fields import GenericRelation
@@ -30,6 +30,8 @@ class OrganizationMember(models.Model):
     # A new member is a plain member. Only a row inserted without a role gets the column's default: code older than
     # this column, as during a rollout or after a rollback, where any member could do everything an admin can.
     role = models.ForeignKey(Role, on_delete=models.PROTECT, default=ROLE_MEMBER_ID, db_default=ROLE_ADMIN_ID)
+
+logger = logging.getLogger('oclapi')
 
 
 class Organization(BaseResourceModel, SourceContainerMixin, ChecksumModel):
@@ -106,7 +108,10 @@ class Organization(BaseResourceModel, SourceContainerMixin, ChecksumModel):
         uploads_url = service.public_url_for(self.banner_folder)
         if isinstance(url, str) and url.startswith(uploads_url):
             key = self.banner_folder + url[len(uploads_url):]
-            service.delete_objects(key, re.escape(key))
+            try:
+                service.remove(key)
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.warning('Could not delete the replaced or removed banner %s', key, exc_info=True)
 
     def set_banner_image(self, image, updated_by=None):
         with transaction.atomic():

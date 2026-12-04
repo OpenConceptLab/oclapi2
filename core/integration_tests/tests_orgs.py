@@ -1,5 +1,4 @@
 import base64
-import re
 import threading
 import time
 
@@ -1116,22 +1115,22 @@ class OrganizationBannerViewTest(OCLAPITestCase):
         self.assertEqual(self.organization.text, 'About')
         self.assertEqual(self.organization.updated_by, self.user)
 
-    @patch('core.services.storages.cloud.aws.S3.delete_objects')
+    @patch('core.services.storages.cloud.aws.S3.remove')
     @patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=lambda data, name, *_: name)
-    def test_post_200_gives_each_upload_a_new_name_and_deletes_the_replaced_file(self, upload_mock, delete_mock):
+    def test_post_200_gives_each_upload_a_new_name_and_deletes_the_replaced_file(self, upload_mock, remove_mock):
         self.assertEqual(self.post({'base64': self.IMAGE, 'name': 'banner.png'}).status_code, 200)
-        delete_mock.assert_not_called()
+        remove_mock.assert_not_called()
         self.assertEqual(self.post({'base64': self.IMAGE, 'name': 'banner.png'}).status_code, 200)
 
         first, second = [call[0][1] for call in upload_mock.call_args_list]
         self.assertNotEqual(first, second)
-        delete_mock.assert_called_once_with(first, re.escape(first))
+        remove_mock.assert_called_once_with(first)
         self.organization.refresh_from_db()
         self.assertTrue(self.organization.overview['background']['image'].endswith(second))
 
-    @patch('core.services.storages.cloud.aws.S3.delete_objects')
+    @patch('core.services.storages.cloud.aws.S3.remove')
     @patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=lambda data, name, *_: name)
-    def test_post_200_deletes_no_file_the_organization_did_not_upload(self, _, delete_mock):
+    def test_post_200_deletes_no_file_the_organization_did_not_upload(self, _, remove_mock):
         service = get_export_service()
         for previous in (
                 'https://example.com/banner.png', service.public_url_for('orgs/org-2/banner/theirs.png'),
@@ -1140,14 +1139,14 @@ class OrganizationBannerViewTest(OCLAPITestCase):
                 self.organization.set_banner_image(previous)
                 self.assertEqual(self.post({'base64': self.IMAGE}).status_code, 200)
 
-        delete_mock.assert_not_called()
+        remove_mock.assert_not_called()
 
     @patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=lambda data, name, *_: name)
     def test_post_200_each_image_type(self, upload_base64_mock):
         for data_type, content, extension in (
                 ('image/png', self.PNG, 'png'), ('image/jpeg', b'\xff\xd8\xff\xe0', 'jpg'),
                 ('image/gif', b'GIF87a', 'gif'), ('image/gif', b'GIF89a', 'gif')):
-            with self.subTest(content=content), patch('core.services.storages.cloud.aws.S3.delete_objects'):
+            with self.subTest(content=content), patch('core.services.storages.cloud.aws.S3.remove'):
                 self.assertEqual(self.post({'base64': to_data_url(content, data_type)}).status_code, 200)
                 self.assertTrue(upload_base64_mock.call_args[0][1].endswith(f'.{extension}'))
 
@@ -1218,8 +1217,8 @@ class OrganizationBannerViewTest(OCLAPITestCase):
                 self.assertEqual(list(response.data['overview']), ['background'])
                 self.assertEqual(list(response.data['overview']['background']), ['image'])
 
-    @patch('core.services.storages.cloud.aws.S3.delete_objects')
-    def test_delete_204(self, delete_mock):
+    @patch('core.services.storages.cloud.aws.S3.remove')
+    def test_delete_204(self, remove_mock):
         self.organization.set_banner_image(get_export_service().public_url_for('orgs/org-1/banner/old.png'))
 
         response = self.client.delete(
@@ -1231,7 +1230,22 @@ class OrganizationBannerViewTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 204)
         self.organization.refresh_from_db()
         self.assertEqual(self.organization.overview, {'background': {'color': '#fff'}, 'foo': 'bar'})
-        delete_mock.assert_called_once_with('orgs/org-1/banner/old.png', re.escape('orgs/org-1/banner/old.png'))
+        remove_mock.assert_called_once_with('orgs/org-1/banner/old.png')
+
+    @patch('core.services.storages.cloud.aws.S3.remove', side_effect=Exception('storage is down'))
+    @patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=lambda data, name, *_: name)
+    def test_a_file_that_cannot_be_deleted_does_not_fail_the_request(self, _, remove_mock):
+        self.post({'base64': self.IMAGE})
+
+        with self.assertLogs('oclapi', level='WARNING'):
+            self.assertEqual(self.post({'base64': self.IMAGE}).status_code, 200)
+            response = self.client.delete(
+                self.organization.uri + 'banner/', HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+        self.assertEqual(response.status_code, 204)
+        self.assertEqual(remove_mock.call_count, 2)
+        self.organization.refresh_from_db()
+        self.assertEqual(self.organization.overview, {'background': {'color': '#fff'}, 'foo': 'bar'})
 
     def test_delete_204_without_a_banner_changes_nothing(self):
         for overview in (
