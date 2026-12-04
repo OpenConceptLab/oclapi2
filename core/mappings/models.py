@@ -12,7 +12,7 @@ from core.common.mixins import SourceChildMixin
 from core.common.models import VersionedModel
 from core.common.tasks import batch_index_resources
 from core.common.utils import separate_version, to_parent_uri, generate_temp_version, \
-    encode_string, is_url_encoded_string
+    encode_string, is_url_encoded_string, decode_string
 from core.mappings.constants import MAPPING_TYPE, MAPPING_IS_ALREADY_RETIRED, MAPPING_WAS_RETIRED, \
     MAPPING_IS_ALREADY_NOT_RETIRED, MAPPING_WAS_UNRETIRED, ALREADY_EXISTS
 from core.mappings.mixins import MappingValidationMixin
@@ -406,10 +406,14 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
         self.from_source, self.from_source_url = get_source(from_source_url)
         self.to_source, self.to_source_url = get_source(to_source_url)
 
+        def with_last_slash(url):  # an OCL path that no repo has is kept as it was sent
+            return f'{url}/' if url.startswith('/') and not url.endswith('/') else url
+
         def has_moved(requested_url, previous_url, resolved_url):
             """Whether the data points this end of the mapping to another repo than it already had."""
             if not (requested_url and previous_url):
                 return False
+            resolved_url, previous_url = with_last_slash(resolved_url), with_last_slash(previous_url)
             resolved_url = separate_version(resolved_url)[1]
             if resolved_url == previous_url:
                 return False
@@ -446,6 +450,25 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
         from_concept = get_concept(from_concept_url) if from_concept_url else linked_from_concept
         to_concept = get_concept(to_concept_url) if to_concept_url else linked_to_concept
 
+        def keep_name(name, previous, current):
+            """
+            The name saved for a concept stays, unless the update makes that end of the mapping another concept's. An
+            end is its (concept, source URL, code): a linked concept's own source and code count, else the mapping's.
+            """
+            if not name or not self.versioned_object_id:  # none to keep, or a new mapping
+                return name
+            previous_id, concept_id = (get(concept, 'versioned_object_id') for concept, _, _ in (previous, current))
+            if previous_id and concept_id:
+                return name if previous_id == concept_id else None
+            (previous_url, previous_code), (url, code) = (
+                (concept.parent.uri, concept.mnemonic) if get(concept, 'parent_id') else (url, code)
+                for concept, url, code in (previous, current))
+            is_another_code = previous_code and code and all(  # a plus is one, or an older mapping's space
+                decode_string(previous_code, plus) != decode_string(code, plus) for plus in (False, True))
+            return None if is_another_code or has_moved(url, previous_url, url) else name
+
+        previous_from_concept, previous_to_concept = self.from_concept, self.to_concept
+
         self.from_concept_id = get(from_concept, 'id')
         self.to_concept_id = get(to_concept, 'id')
         self.from_source = self.from_source or get(from_concept, 'parent')
@@ -454,10 +477,14 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
         self.from_source_url = self.from_source_url or get(from_concept, 'parent.uri')
         self.from_concept_code = data.get(
             'from_concept_code', None) or get(from_concept, 'mnemonic') or self.from_concept_code
-        self.from_concept_name = data.get('from_concept_name', None) or self.from_concept_name
+        self.from_concept_name = data.get('from_concept_name', None) or keep_name(
+            self.from_concept_name, (previous_from_concept, previous_from_source_url, previous_from_concept_code),
+            (from_concept, self.from_source_url, self.from_concept_code))
         self.to_concept_code = data.get(
             'to_concept_code', None) or get(to_concept, 'mnemonic') or self.to_concept_code
-        self.to_concept_name = data.get('to_concept_name', None) or self.to_concept_name
+        self.to_concept_name = data.get('to_concept_name', None) or keep_name(
+            self.to_concept_name, (previous_to_concept, previous_to_source_url, previous_to_concept_code),
+            (to_concept, self.to_source_url, self.to_concept_code))
         if self.to_source_url:
             to_source_version, to_source_url = separate_version(self.to_source_url)
             if to_moved:
