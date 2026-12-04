@@ -468,12 +468,15 @@ class MemberVersions:
     def imported(self, reference):
         """The value sets a reference names, as an intersection reads them, those it can apply"""
         found = []
+        imports = reference.value_set_imports  # under the expansion's version parameters (core.collections.imports)
         for version in reference.resolve_valueset_versions:
             expansion = reference.valueset_expansions.get(version.id)
             if expansion:
-                if version.id not in self.imports:
-                    self.imports[version.id] = ImportedValueSet(self, version, expansion)
-                found.append(self.imports[version.id])
+                # by what it read, and how: one version can be read as built, or evaluated again under other parameters
+                key = (version.id, id(expansion), id(imports))
+                if key not in self.imports:
+                    self.imports[key] = ImportedValueSet(self, version, expansion, imports)
+                found.append(self.imports[key])
         return found
 
     def import_versions(self, reference):
@@ -512,8 +515,10 @@ class ImportedValueSet:
     """A value set version a reference names, with its default expansion, as an intersection under FHIR's rules reads
     it (the module says how)"""
 
-    def __init__(self, member_versions, collection_version, expansion):
+    def __init__(self, member_versions, collection_version, expansion, imports=None):
         self.member_versions, self.collection_version, self.expansion = member_versions, collection_version, expansion
+        # how its own references read their imports, as its evaluation under the expansion's version parameters would
+        self.imports = imports.inner(collection_version) if imports else None
         self.versions_match = versions_match(expansion.parameters)
         self.keeps_versions_apart = bool(expansion.versions_apart)
         self.by_code = {}  # version id: held_by_code's Q
@@ -523,14 +528,23 @@ class ImportedValueSet:
         return set(self.expansion.explicit_source_versions.values_list('id', flat=True)) | set(
             self.expansion.evaluated_source_versions.values_list('id', flat=True))
 
+    def membership_ids(self, field, **filters):
+        """`field` ('concept_id' or 'source_version_id') of the memberships its expansion records that match
+        `filters`: a subquery, or, for an import evaluated in a rolled-back transaction
+        (core.collections.imports.EvaluatedImport), what it read before the rollback"""
+        from core.collections.imports import EvaluatedImport
+        from core.collections.models import ConceptMembership
+        if isinstance(self.expansion, EvaluatedImport):
+            return {row[field] for row in self.expansion.memberships if all(
+                row[key] == value for key, value in filters.items())}
+        return ConceptMembership.objects.filter(expansion_id=self.expansion.id, **filters).values(field)
+
     @cached_property
     def versions(self):
         """The source versions it has members in"""
-        from core.collections.models import ConceptMembership
         from core.sources.models import Source
         if self.keeps_versions_apart:
-            return list(Source.objects.filter(id__in=ConceptMembership.objects.filter(
-                expansion_id=self.expansion.id).values('source_version_id')).order_by('id'))
+            return list(Source.objects.filter(id__in=self.membership_ids('source_version_id')).order_by('id'))
         members = self.expansion.concepts
         at_head, elsewhere = unrecorded_placements(members, self.recorded_ids)
         return list(Source.objects.filter(
@@ -539,11 +553,9 @@ class ImportedValueSet:
 
     def members_at(self, version):
         """Its concept members in `version` (legacy_memberships' versions for an expansion built without the rules)"""
-        from core.collections.models import ConceptMembership
         from core.concepts.models import Concept
         if self.keeps_versions_apart:
-            return Concept.objects.filter(id__in=ConceptMembership.objects.filter(
-                expansion_id=self.expansion.id, source_version_id=version.id).values('concept_id'))
+            return Concept.objects.filter(id__in=self.membership_ids('concept_id', source_version_id=version.id))
         members = self.expansion.concepts
         found = [members.filter(sources__id=version.id).values('id')] if version.id in self.recorded_ids else []
         at_head, elsewhere = unrecorded_placements(members, self.recorded_ids)
@@ -575,8 +587,8 @@ class ImportedValueSet:
             reference.set_evaluation(self.member_versions.evaluation)
             if not reference.namespace:
                 reference.__dict__['resolution_namespace'] = namespace
-            if locks is not None or value_set_versions:
-                reference.set_valueset_locks(locks, value_set_versions)
+            if locks is not None or value_set_versions or self.imports:
+                reference.set_valueset_locks(locks, value_set_versions, self.imports)
             if not reference.system:
                 if not reference.include and reference.valueset:
                     value_set_exclusions.append(reference)

@@ -30,7 +30,8 @@ from core.collections.constants import (
     REFERENCE_NAMED_VERSION_NOT_HELD_FMT, REFERENCE_EXCLUDED_BY_PARAMETERS_FMT, REFERENCE_EXCLUDED_BY_PARAMETERS,
     REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_VALUESET_NOT_FOUND_FMT,
     REFERENCE_VALUESET_NOT_EXPANDED_FMT, REFERENCE_FILTER_NOT_APPLIED, REFERENCE_FILTER_NOT_APPLIED_FMT,
-    REFERENCE_ADDED_AFTER_RELEASE_FMT, UNRESOLVED_NOT_IN_RELEASE, UNRESOLVED_NOT_FOUND, UNRESOLVED_REASON_CODES)
+    REFERENCE_ADDED_AFTER_RELEASE_FMT, UNRESOLVED_NOT_IN_RELEASE, UNRESOLVED_NOT_FOUND, UNRESOLVED_REASON_CODES,
+    REFERENCE_VALUESET_LOOP, REFERENCE_VALUESET_LOOP_FMT)
 from core.collections.documents import CollectionDocument
 from core.collections.health import ValueSetViewAccess
 from core.collections.models import Collection, CollectionReference, Expansion, ExpansionParameters
@@ -623,12 +624,14 @@ class CollectionReferencesView(
                 item['repo_versions'] = []
                 item['message'] = REFERENCE_FILTER_NOT_APPLIED_FMT.format(collection.name, ', '.join(
                     f"property '{entry['property']}' op '{entry['op']}'" for entry in reference.unapplied_filters))
-            elif reason in (REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED):
+            elif reason in (REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_VALUESET_LOOP):
                 item['repo_versions'] = [
                     valueset for valueset, _reason in reference.unapplied_valuesets if _reason == reason
                 ] or list(reference.valueset or [])
-                message_format = REFERENCE_VALUESET_NOT_FOUND_FMT if reason == REFERENCE_VALUESET_NOT_FOUND else \
-                    REFERENCE_VALUESET_NOT_EXPANDED_FMT
+                message_format = {
+                    REFERENCE_VALUESET_NOT_FOUND: REFERENCE_VALUESET_NOT_FOUND_FMT,
+                    REFERENCE_VALUESET_LOOP: REFERENCE_VALUESET_LOOP_FMT,
+                }.get(reason, REFERENCE_VALUESET_NOT_EXPANDED_FMT)
                 item['message'] = message_format.format(collection.name, ', '.join(item['repo_versions']))
             else:
                 item['repo_versions'] = reference.get_evaluated_repo_version_urls(
