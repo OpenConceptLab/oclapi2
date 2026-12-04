@@ -22,7 +22,9 @@ RULE = (
     'version-less reference records as evaluated the version its members came from: when members sit in several '
     'versions of the repo, a version the expansion already records that holds all of them (those in the list the '
     'reference reads first, then the others, each newest first), else the newest live release holding all of them, '
-    'else HEAD. When no one version holds them all, it records the recorded versions that between them hold the most, '
+    'else HEAD. HEAD evaluated beside a release comes last, also when recorded: a build reads one evaluated version of '
+    'a repo, the one added last, so the release would stand in for it and miss what only later releases hold. When no '
+    'one version holds them all, it records the recorded versions that between them hold the most, '
     'its own list first, each adding members the earlier ones lack. A reference with no members, or none held by a '
     'recorded version, keeps what the expansion records for its repo, unless the list it reads already holds that '
     'repo. The version-less references of a repo, includes and excludes together, then settle: each moves to the '
@@ -93,6 +95,17 @@ class ExpansionVersionLists:
                 owned = repo_version.user_id == version.user_id
             self._visible[key] = owned or repo_version.is_publicly_viewable
         return self._visible[key]
+
+    def get_candidates(self, recorded, repo_version, relation):
+        """(chosen by, candidates) in the order tried: the recorded versions, then releases and HEAD. HEAD recorded in
+        `relation` beside a release comes last"""
+        repo_uri = drop_version(repo_version.uri)
+        evaluated = [version for version in self.before[relation] if drop_version(version.uri) == repo_uri]
+        beside_release = any(not version.is_head for version in evaluated)
+        heads = [version for version in evaluated if version.is_head and beside_release]
+        yield 'recorded', [version for version in recorded if version not in heads]
+        releases = self.releases_then_head(repo_version)
+        yield 'release', [*releases, *(version for version in heads if version not in releases)]
 
     def releases_then_head(self, repo_version):
         """Candidates beyond what the expansion records: its releases, then HEAD, that the owner can view"""
@@ -354,12 +367,11 @@ class ExpansionVersionLists:
     def pick_versionless(self, pending, include, parent_id, totals, recorded, repo_version):  # pylint: disable=too-many-arguments
         """Each reference's version holding all its members: recorded ones first, then releases and HEAD"""
         picks = {}
-        for chosen_by in ('recorded', 'release'):
-            if not pending:
-                break
-            candidates = recorded if chosen_by == 'recorded' else self.releases_then_head(repo_version)
+        for chosen_by, candidates in self.get_candidates(recorded, repo_version, EVALUATED_SOURCES):
             pending, found = self.pick_holders(pending, include, parent_id, totals, candidates, chosen_by)
             picks.update(found)
+            if not pending:
+                break
         return pending, picks
 
     def get_held_members(self, reference, include, parent_id, versions):
@@ -496,8 +508,7 @@ class ExpansionVersionLists:
                 self.record(EVALUATED_COLLECTIONS, version)
                 self.note(reference, recorded=version.uri, chosen_by='resolved', reason='it has no members')
             return
-        for chosen_by in ('recorded', 'release'):
-            candidates = recorded if chosen_by == 'recorded' else self.releases_then_head(version)
+        for chosen_by, candidates in self.get_candidates(recorded, version, EVALUATED_COLLECTIONS):
             holder = next((
                 candidate for candidate in candidates if self.valueset_holds(candidate, reference, total)), None)
             if holder:
