@@ -342,11 +342,11 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
         initial_version.created_by = initial_version.updated_by = mapping.created_by
         initial_version.comment = mapping.comment
         initial_version.save(**kwargs)
-        initial_version.keep_source_access_on_commit()
         initial_version.version = initial_version.id
         initial_version.released = False
         initial_version.is_latest_version = True
         initial_version.save()
+        initial_version.keep_source_access_on_commit()
         return initial_version
 
     def populate_fields_from_relations(  # pylint: disable=too-many-locals,too-many-statements
@@ -495,7 +495,6 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
             self.full_clean()
             self.save()
             if self.id:
-                self.keep_source_access_on_commit()
                 next_valid_seq = parent.mapping_mnemonic_next  # returns str of int or None
                 if parent.is_sequential_mappings_mnemonic:
                     try:
@@ -510,6 +509,7 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
                 self.version = str(self.id)
                 self.external_id = parent.mapping_external_id_next
                 self.save()
+                self.keep_source_access_on_commit()
                 initial_version = Mapping.create_initial_version(self)
                 initial_version.sources.set([parent])
                 self.sources.set([parent])
