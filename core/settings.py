@@ -123,6 +123,7 @@ INSTALLED_APPS = [
     'rest_framework',
     'rest_framework.authtoken',
     'drf_yasg',
+    'core.indexes',  # before django_elasticsearch_dsl, whose search_index command it extends
     'django_elasticsearch_dsl',
     'corsheaders',
     'ordered_model',

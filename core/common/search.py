@@ -40,12 +40,41 @@ def get_visible_repo_criteria(user):
 
 
 class CustomESFacetedSearch(FacetedSearch):
-    def __init__(self, query=None, filters=None, sort=(), _search=None, extra_facets=None):  # pylint: disable=dangerous-default-value
-        """extra_facets: facets to compute alongside the class's, by name."""
+    def __init__(  # pylint: disable=dangerous-default-value,too-many-arguments
+            self, query=None, filters=None, sort=(), _search=None, extra_facets=None, only=None):
+        """
+        extra_facets: facets to compute alongside the class's, by name.
+        only: the names of the facets to compute, with no hits. The filters narrow the search itself, so none of these
+        facets can be filtered on.
+        """
         self._search = _search
+        self.only = only
         if extra_facets:
             self.facets = {**self.facets, **extra_facets}
+        if only and set(only) & set(filters or {}):
+            raise ValueError('A facet in only can not be filtered on.')
         super().__init__(query=query, filters=filters or {}, sort=sort)
+        if only:  # after the filters, which can be of any facet
+            self.facets = {name: self.facets[name] for name in only}
+
+    def filter(self, search):
+        if not self.only:
+            return super().filter(search)
+        search = search.extra(size=0, track_total_hits=False)
+        for criterion in self._filters.values():
+            search = search.filter(criterion)
+        return search
+
+    def aggregate(self, search):
+        if not self.only:
+            super().aggregate(search)
+            return
+        for name in self.only:  # named as the response reads them
+            search.aggs.bucket(f'_filter_{name}', 'filter', filter=Q('match_all')).bucket(
+                name, self.facets[name].get_aggregation())
+
+    def highlight(self, search):
+        return search if self.only else super().highlight(search)
 
     def add_filter(self, name, filter_values):
         """
