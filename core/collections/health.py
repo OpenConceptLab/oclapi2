@@ -387,11 +387,12 @@ class ExpansionHealth:
 
     @staticmethod
     def get_member_class(resource_type, judgements):
-        """The class its references give a member: {(class, is a mismatch by a reference that names its version)}. A
-        mapping is a member once, in its newest version, so a reference that names an older release doesn't disagree"""
+        """The class its references give a member: {(class, whether the reference names versions without it)}. A mapping
+        is a member once, in its newest version, so one that names an older release doesn't disagree with one whose
+        release holds it"""
         classes = {member_class for member_class, _ in judgements}
-        if resource_type == 'mappings' and RELEASE in classes and (MISMATCH, False) not in judgements:
-            classes.discard(MISMATCH)
+        if resource_type == 'mappings' and RELEASE in classes:
+            classes = {member_class for member_class, names_others in judgements if not names_others}
         if len(classes) > 1:
             return AMBIGUOUS
         return classes.pop() if classes else UNATTRIBUTED
@@ -417,8 +418,7 @@ class ExpansionHealth:
                 member_class, holder_keys = self.judge(member, reference_id, containments, released_or_head_ids)
                 if member_class is None:
                     continue
-                judgements.add((member_class, member_class == MISMATCH and self.names_versions(
-                    self.include_references[reference_id])))
+                judgements.add((member_class, not holder_keys and self.names_found_versions(reference_id)))
                 self.versions_used_by_reference.setdefault(reference_id, set()).update(holder_keys)
             classes[member[0]] = (
                 self.get_member_class(resource_type, judgements), reference_ids, member[0] == member[1])
@@ -443,6 +443,10 @@ class ExpansionHealth:
         does, as the build records it"""
         return not reference.is_versionless_expression or (not reference.system and all(
             reference.is_explicit_valueset(valueset) for valueset in reference.valueset or [] if valueset))
+
+    def names_found_versions(self, reference_id):
+        """Whether it names the versions it resolves to, and they're there: a named version can be deleted"""
+        return bool(self._resolved.get(reference_id)) and self.names_versions(self.include_references[reference_id])
 
     def get_inconsistent_repositories(self):
         """Repositories whose unversioned references took their members from versions no one version is common to;
