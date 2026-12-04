@@ -271,7 +271,7 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
 
     def test_a_stored_value_set_says_whether_it_holds_a_code_system_in_one_query(self):
         provider = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
-        with self.assertNumQueries(2):  # its stored expansion, then whether a member is of the code system
+        with self.assertNumQueries(3):  # its stored expansion, its size, then whether a member is of the code system
             self.assertTrue(provider.holds_system(SIMPLE))
         self.assertFalse(provider.holds_system(OTHER))
         self.v2_rows['code2'].sources.add(self.private_v1)  # a private release holding a member: not the caller's
