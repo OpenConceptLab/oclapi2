@@ -1,6 +1,6 @@
 from uuid import uuid4
 
-from django.test import tag
+from django.test import override_settings, tag
 
 from core.collections.documents import CollectionDocument
 from core.collections.tests.factories import OrganizationCollectionFactory
@@ -42,7 +42,9 @@ class RepoIsVerifiedTest(OCLTestCase):
 
 
 @tag('es')
+@override_settings(ES_SYNC=True, ELASTICSEARCH_DSL_AUTOSYNC=True, ELASTICSEARCH_DSL_AUTO_REFRESH=True)
 class RepoVerifiedSearchTest(OCLAPITestCase):
+    """Saves are indexed even after an earlier test's pause_indexing(), which resume_indexing can't undo in tests."""
     def setUp(self):
         super().setUp()
         stub_concept_index_tasks(self)
