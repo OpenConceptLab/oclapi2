@@ -9,7 +9,7 @@ Limits come from the capability policy, by default from the caller's groups, lik
   older importer find owners in more places, so they go by the user's own limit.
 - `users.bulk_import_advanced`: zip files, FHIR/NPM packages, OCL repository exports, imports from a URL.
 - `users.bulk_import_priority`: the `concurrent` queue and more than 5 threads.
-Staff and superusers are never limited.
+Staff and superusers are never limited here. The policy is asked about their imports too.
 """
 import json
 
@@ -180,8 +180,6 @@ def get_import_owners(user, content):
     Organization line writes no content: it creates an organization, or deletes one, which no file size changes.
     """
     organizations = {organization.mnemonic: organization for organization in user.organizations.all()}
-    if not organizations:
-        return [user]
     owners = {}
     for line in get_import_lines(content):
         if str(line.get('type')).lower() != 'organization':
@@ -191,11 +189,8 @@ def get_import_owners(user, content):
 
 def check_import_owners(user, size_bytes, content):
     """Once an import's content is read: whether the policy refuses it for the owners whose content its lines write."""
-    if not user or is_unrestricted(user):
-        return
-    refusal = get_capability_policy().get_import_refusal(
-        user, size_bytes, lambda: get_import_owners(user, content))
-    if refusal:
+    refusal = get_capability_policy().get_import_refusal(user, size_bytes, lambda: get_import_owners(user, content))
+    if refusal is not None:
         raise ImportLimitError(refusal)
 
 

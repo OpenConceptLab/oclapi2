@@ -6934,15 +6934,14 @@ class BulkImportOwnersTest(OCLAPITestCase):
         content = self.content(self.line('Mine'), size_kb=600)  # more than the user's own limit
         self.assert_asked(self.upload(content), self.org, size_bytes=len(content))
 
-        self.refusal = {'detail': 'Not into this one.', 'error_code': 'not_here', 'limit': 5}
-        response = self.upload(content)
-        self.assertEqual((response.status_code, response.data), (403, self.refusal))
+        for self.refusal in ({'detail': 'Not into this one.', 'error_code': 'not_here', 'limit': 5}, {}):
+            response = self.upload(content)
+            self.assertEqual((response.status_code, response.data), (403, self.refusal))
 
-    def test_staff_are_not_asked_about(self):
+    def test_the_policy_decides_for_staff_too(self):
         self.user.is_staff = True
         self.user.save()
-        self.assertEqual(self.upload(self.content(self.line('Mine'))).status_code, 202)
-        self.assertEqual(self.asked, [])
+        self.assert_asked(self.upload(self.content(self.line('Mine'))), self.org)
 
     def test_every_owner_the_lines_name(self):
         own = self.line('importer', 'User')
