@@ -469,10 +469,14 @@ class ReservedEditsTest(ReservedMembersMixin, OCLTestCase):
         defined.get_latest_version().sources.add(self.version2)
         self.expansion.parameters = {'versionsMatch': 'true'}
         self.expansion.save()
-        self.stored_from({'code': 'X99', 'version': '1.0'}, {'code': 'X99', 'version': '2.0'})
-        self.assertEqual(self.reserved(), [])
-        self.remove(version='2.0')
-        self.assertEqual(self.reserved(), [('X99', '1.0')])
+        for newer in ({'code': 'X99'}, {'filter': [{'property': 'code', 'op': 'in', 'value': 'X99'}]}):
+            with self.subTest(newer), transaction.atomic():
+                self.stored_from({'code': 'X99', 'version': '1.0'}, {'version': '2.0', **newer})
+                self.assertEqual(self.reserved(), [])
+                self.assertEqual(self.expansion.concepts.count(), 1)
+                self.remove(version='2.0')
+                self.assertEqual(self.reserved(), [('X99', '1.0')])
+                transaction.set_rollback(True)
 
     def test_removals_whose_tasks_run_late(self):
         """Each works them out from the references left, not from what it read before"""
@@ -485,6 +489,29 @@ class ReservedEditsTest(ReservedMembersMixin, OCLTestCase):
         for each in reversed(args):
             readd_references_to_expansion_on_references_removal(*each)
         self.assertEqual(self.reserved(), [])
+
+    def test_a_removal_while_another_s_task_runs(self):
+        """The first task read XB's reference before it went"""
+        self.stored_from({'code': 'A1'}, {'code': 'XA'}, {'code': 'XB'})
+        add_references, removed = Expansion.add_references, []
+
+        def removed_meanwhile(expansion, references, *args, **kwargs):
+            if not removed:
+                removed.append(CollectionReference.objects.filter(code='XB').delete())
+            return add_references(expansion, references, *args, **kwargs)
+        with patch.object(Expansion, 'add_references', removed_meanwhile):
+            self.remove(code='XA')
+        self.assertTrue(removed)
+        self.assertEqual(self.reserved(), [])
+
+    def test_with_the_rules_off(self):
+        """An edit leaves them"""
+        self.stored_from({'code': 'A1'}, {'code': 'XA'}, {})
+        before = self.reserved()
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        self.edit(code='XC', include=False)
+        self.edit(code='XB')
+        self.assertEqual(self.reserved(), before)
 
     def test_a_removal_with_the_rules_off(self):
         """No concept version goes with a reserved code's reference"""

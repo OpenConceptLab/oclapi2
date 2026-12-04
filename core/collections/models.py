@@ -2922,9 +2922,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             ).union(includes.filter(id__in=ReferencedMapping.objects.filter(
                 reference__in=includes, mapping__versioned_object_id__in=selected['mappings']).values('reference_id'))),
                 *references.exclude(include=True)], is_adding_all=True, only=only)
-        if selected.get('reserved') and ExpansionEvaluation().fhir_rules:
-            self.add_references(list(filter(can_hold, references)), is_adding_all=True, only={
+        is_current = not (selected.get('reserved') and ExpansionEvaluation().fhir_rules)
+        while not is_current:
+            given = list(references.all())
+            self.add_references(list(filter(can_hold, given)), is_adding_all=True, only={
                 'concepts': [], 'mappings': [], 'reserved': True})
+            # another edit can have added or removed some meanwhile, and its own task finished first
+            is_current = {reference.id for reference in given} == set(references.values_list('id', flat=True))
 
     @staticmethod
     def save_selected(reference, concepts, mappings, only):

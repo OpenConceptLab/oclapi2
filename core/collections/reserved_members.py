@@ -88,11 +88,13 @@ def can_hold(reference):
 
 
 def may_hold(expansion, references):
-    """Whether any of these references holds or takes away reserved codes of a source version the expansion recorded"""
-    references = [reference for reference in references if can_hold(reference)]
+    """Whether any of these includes can hold reserved codes of a source version the expansion recorded; with
+    versionsMatch true, or keep them out: a newer version's concept outranks an older one's reserved code"""
+    is_ranked = versions_match(expansion.parameters) == 'true'
+    references = [reference for reference in references if is_ranked or can_hold(reference)]
     versions = [version for relation in ('explicit_source_versions', 'evaluated_source_versions')
                 for version in getattr(expansion, relation).all() if code_spaces(version)] if references else []
-    return any(not reference.code or space_of(version, decode_string(reference.code))
+    return any(is_ranked or not reference.code or space_of(version, decode_string(reference.code))
                for version in versions for reference in references)
 
 
@@ -215,7 +217,8 @@ class ReservedMembers:
         """A reference added to a default expansion that reads what was saved for it, which is concepts alone: what it
         holds here, as take_codes and take_whole have it. One built without the rules (`kept`: the build's
         MemberVersions) has none until it's rebuilt"""
-        if not ((any(map(self.reserves, versions)) if include else self.entries) and kept.is_built_under):
+        if not ((any(map(self.reserves, versions)) if include else self.entries and self.evaluation.fhir_rules) and
+                kept.is_built_under):
             return
         self.take_whole(reference, versions, include)
         if not reference.is_plain_code_reference:
