@@ -399,8 +399,8 @@ class ExpansionVersionLists:
             'partial': partial, 'references': {reference.id: reference for reference in references}}
 
     def pick_versionless(self, pending, include, parent_id, totals, recorded, repo_version):  # pylint: disable=too-many-arguments
-        """Each reference's version holding all its members: recorded ones first, then releases and HEAD. With HEAD last,
-        the closest release first, then HEAD, then recorded ones"""
+        """Each reference's version holding all its members: recorded ones first, then releases and HEAD. With HEAD
+        last, the closest release first, then HEAD, then recorded ones"""
         picks = {}
         is_head_last = drop_version(repo_version.uri) in self.heads_last
         for chosen_by in ('release', 'recorded') if is_head_last else ('recorded', 'release'):
