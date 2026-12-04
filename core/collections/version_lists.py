@@ -30,8 +30,9 @@ RULE = (
     'the same ones. The rebuild is then repeated on its own result until a repeat changes nothing, so a second rebuild '
     'changes nothing. HEAD left beside a release of its repo is then tried last: a build reads one of the two, the '
     'release, and would miss members only later versions hold. Each version-less reference of that repo records the '
-    'release holding all its members, and of several the one holding the most members of them all, else HEAD, and the '
-    'rebuild is repeated again. A version both kinds of reference use is in both lists. Members are never changed.')
+    'live release holding all its members: of several, the one holding the most members of them all, then the one '
+    'recorded, then the newest. Without one it records a recorded version, else HEAD, and the rebuild is repeated '
+    'again. A version both kinds of reference use is in both lists. Members are never changed.')
 
 
 class ExpansionVersionLists:
@@ -51,6 +52,7 @@ class ExpansionVersionLists:
         self._visible = {}
         self._visible_filters = {}
         self.heads_last = set()
+        self.versionless = {}
         self.built_from = None
         self.passes = 0
         self.settled = False
@@ -101,12 +103,31 @@ class ExpansionVersionLists:
     def get_candidates(self, recorded, repo_version):
         """(chosen by, versions) to try in turn for a version-less reference"""
         if drop_version(repo_version.uri) in self.heads_last:
-            versions = {version.id: version for version in [*recorded, *self.releases_then_head(repo_version)]}.values()
-            yield 'closest', [version for version in versions if not version.is_head]
-            yield 'HEAD', [version for version in versions if version.is_head]
+            candidates = [*self.releases_then_head(repo_version), *recorded]
+            yield 'release', self.closest_first(repo_version, [
+                version for version in self.releases_then_head(repo_version) if not version.is_head])
+            yield 'recorded', [version for version in recorded if not version.is_head]
+            yield 'HEAD', [version for version in candidates if version.is_head][:1]
         else:
             yield 'recorded', recorded
             yield 'release', self.releases_then_head(repo_version)
+
+    def closest_first(self, repo_version, releases):
+        """The release holding the most members of the source's version-less references first, HEAD's own rows counted
+        as their latest version. A value set's aren't counted. Of equals, the one evaluated now, then the newest"""
+        evaluated = {version.uri for relation in (EVALUATED_SOURCES, EVALUATED_COLLECTIONS)
+                     for version in self.before[relation]}
+        held = Counter()
+        version_ids = [release.id for release in releases]
+        for (parent_id, include), (version, references) in self.versionless.items():
+            if drop_version(version.uri) == drop_version(repo_version.uri):
+                reference_ids = [reference.id for reference in references]
+                for (_, version_id), count in self.count_members(
+                        reference_ids, include, parent_id, version_ids).items():
+                    held[version_id] += count
+                held += self.count_latest_versions(reference_ids, include, parent_id, version_ids)
+        return sorted(
+            releases, key=lambda release: (held[release.id], release.uri in evaluated), reverse=True)
 
     def releases_then_head(self, repo_version):
         """Candidates beyond what the expansion records: its releases, then HEAD, that the owner can view"""
@@ -250,7 +271,7 @@ class ExpansionVersionLists:
     def build_pass(self):
         self.after = {relation: {} for relation in self.RELATIONS}
         self.notes, self.fallbacks = [], []
-        versionless = {}
+        self.versionless = versionless = {}
         for reference in self.references:
             self.add_system_versions(reference, versionless)
             self.add_valueset_versions(reference)
@@ -349,6 +370,19 @@ class ExpansionVersionLists:
                 counts[tuple(key) if version_ids is not None else key[0]] += total
         return counts
 
+    def count_latest_versions(self, reference_ids, include, parent_id, version_ids):
+        """Per version, how many of the references' members that are HEAD's own rows it holds the latest version of"""
+        counts = Counter()
+        for through, field in ((ReferencedConcept, 'concept'), (ReferencedMapping, 'mapping')):
+            latest = f'{field}__versions_set'
+            for version_id, total in self.member_rows(through, field, reference_ids, include).filter(**{
+                    f'{field}__parent_id': parent_id, f'{latest}__is_latest_version': True,
+                    f'{latest}__sources__id__in': version_ids
+            }).values(f'{latest}__sources__id').annotate(total=Count('id')).values_list(
+                    f'{latest}__sources__id', 'total'):
+                counts[version_id] += total
+        return counts
+
     def add_versionless_system_versions(self, repo_version, references, include):
         repo_uri = drop_version(repo_version.uri)
         head = self.get_head(repo_version)
@@ -415,11 +449,6 @@ class ExpansionVersionLists:
             return references, {}
         held = self.count_members(
             [reference.id for reference in references], include, parent_id, [version.id for version in candidates])
-        if chosen_by == 'closest':  # all of the repo's references are still pending, so this counts all their members
-            held_by_version = Counter()
-            for (_, version_id), count in held.items():
-                held_by_version[version_id] += count
-            candidates = sorted(candidates, key=lambda version: held_by_version[version.id], reverse=True)
         left, picks = [], {}
         for reference in references:
             holders = [version for version in candidates if held[(reference.id, version.id)] == totals[reference.id]]
@@ -438,7 +467,9 @@ class ExpansionVersionLists:
         would pick: each whole holder the newest of those recorded for the repo holding all its members, each partial
         one the versions covering its members, read evaluated first. Recorded once nothing moves"""
         repo_uri, parent_id = groups[0]['repo_uri'], groups[0]['parent_id']
-        recorded_evaluated = self.recorded_versions_of((EVALUATED_SOURCES,), repo_uri)
+        # with HEAD last, the picks alone: the lock they replace may be newer than the release that holds more
+        recorded_evaluated = [] if repo_uri in self.heads_last else self.recorded_versions_of(
+            (EVALUATED_SOURCES,), repo_uri)
         explicit = self.newest_first(
             [version for version in self.after[EXPLICIT_SOURCES].values() if drop_version(version.uri) == repo_uri])
         picks = {key: version for group in groups for key, version in group['picks'].items()}
