@@ -577,13 +577,14 @@ def page_size(query):
     return settings.FHIR_SEARCH_MAX_COUNT if count is None else min(count, settings.FHIR_SEARCH_MAX_COUNT)
 
 
-def within_search_timeout(build, too_costly=SEARCH_TOO_COSTLY, deadline=None):
+def within_search_timeout(build, too_costly=SEARCH_TOO_COSTLY, deadline=None, one_snapshot=False):
     """
     build() within FHIR_SEARCH_TIMEOUT_MS in all (or by `deadline`, a time.monotonic() one): each query it runs may
     take only the time the search has left, so a search of several queries is bounded as a whole. A query the database
     cancels, or one with no time left, makes the answer too costly (422), saying `too_costly`: the search's wording by
     default (an operation passes its own). Inside a transaction (tests) the timeout would outlive the search, so it
     isn't set there.
+    one_snapshot: every query reads the database as it was at the first one, whatever is saved meanwhile.
     """
     if connection.vendor != 'postgresql' or connection.in_atomic_block:
         return build()
@@ -600,6 +601,9 @@ def within_search_timeout(build, too_costly=SEARCH_TOO_COSTLY, deadline=None):
 
     try:
         with transaction.atomic(), connection.execute_wrapper(within_time_left):
+            if one_snapshot:
+                with connection.cursor() as cursor:
+                    cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
             return build()
     except OperationalError as ex:
         if getattr(ex.__cause__, 'pgcode', None) != errorcodes.QUERY_CANCELED:
