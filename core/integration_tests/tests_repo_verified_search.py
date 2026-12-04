@@ -94,6 +94,21 @@ class RepoVerifiedSearchTest(OCLAPITestCase):
             with self.subTest(path=path):
                 self.assertEqual(len(self.get_ids(path, sortDesc='score,name')), total)
 
+    def test_the_verified_repos_come_first_in_a_fuzzy_search(self):
+        self.make_repos()
+
+        self.assertEqual(self.get_ids('/sources/', fuzzy='true')[0], 'source-c')
+        self.assertEqual(self.get_ids('/collections/', fuzzy='true')[0], 'collection-c')
+        self.assertEqual(set(self.get_ids('/repos/', fuzzy='true')[:2]), {'source-c', 'collection-c'})
+
+    def test_a_fuzzy_sort_by_score_and_another_field_is_accepted(self):
+        self.make_repos()
+
+        expected_total = {'/sources/': 3, '/collections/': 3, '/repos/': 6}
+        for path, total in expected_total.items():
+            with self.subTest(path=path):
+                self.assertEqual(len(self.get_ids(path, sortDesc='score,name', fuzzy='true')), total)
+
     def test_an_exact_id_match_ranks_above_the_verified_repos(self):
         for key, (factory, _) in REPOS.items():
             with self.subTest(repo=key):

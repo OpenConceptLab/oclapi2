@@ -1338,7 +1338,10 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
             results = results.extra(min_score=score)
 
         if sort:
-            results = results.sort(*self._get_sort_attribute())
+            sort_attrs = self._get_sort_attribute()
+            if self.get_search_string() and self.is_sorted_by_score_only(sort_attrs):  # same rule as the exact search
+                results = self.apply_repo_rescore(results)
+            results = results.sort(*sort_attrs)
 
         if self.request.query_params.get(INCLUDE_SEARCH_META_PARAM) in get_truthy_values():
             results = results.highlight(
