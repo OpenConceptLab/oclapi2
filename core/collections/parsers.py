@@ -317,14 +317,14 @@ class CollectionReferenceExpressionStringParser(CollectionReferenceAbstractParse
             self.set_version()
             self.system = to_parent_uri(self.expression)
             if self.version:
-                self.system = self.system.replace(self.version, '').replace('//', '/')
+                self.system = drop_version(self.system)
 
     def set_valueset(self):
         if self.is_collection_expression():
             valueset = to_parent_uri(self.expression)
             version = get(self.kwargs, 'version')
             if version:
-                valueset = valueset.replace(version, '').replace('//', '/')
+                valueset = drop_version(valueset)
                 valueset += f"|{version}"
             self.valueset = [valueset]
 

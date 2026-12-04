@@ -712,6 +712,7 @@ class VersionCompareMixin:
     MD_FORMAT = 'markdown'
     JSON_FORMAT = 'json'
     PERSIST_CHANGELOG = True  # expansions are too dynamic/rebuilt-in-place to persist; see Expansion override
+    COMPARES_HEAD_AS_NEWEST = True  # whatever its date; not for expansions, see Expansion override
 
     @classmethod
     def get_checksum_map(cls, version, resource):
@@ -949,8 +950,9 @@ class VersionCompareMixin:
                 raise ValueError(f"Version not found: {missing[0]}")
             return None, None
 
-        if (version1.created_at and version2.created_at and version1.created_at > version2.created_at) or (
-                version1.is_head and not version2.is_head):
+        is_first_head = cls.COMPARES_HEAD_AS_NEWEST and version1.is_head and not version2.is_head
+        if is_first_head or (
+                version1.created_at and version2.created_at and version1.created_at > version2.created_at):
             version1, version2 = version2, version1
 
         return version1, version2
