@@ -2539,9 +2539,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     HEALTH_FIELDS = ('health', 'health_is_current', 'health_revision', 'health_checked_at')
     # the locked repo versions deleted since it was built, recorded at delete time: the delete drops the lock itself
     deleted_locked_repo_versions = ArrayField(models.JSONField(), default=list, null=True, blank=True)
-    # which rules it was built under (core.collections.member_versions). Null: not FHIR's. Under FHIR's: True when its
-    # concept members are recorded by the source version that selected each (ConceptMembership), as two versions of a
-    # source are kept apart; False when it has met one version of each source, so there was nothing to keep apart
+    # which rules it was built under (core.collections.member_versions). Null: not FHIR's. False: FHIR's, with one
+    # version of each source. True: FHIR's, with its concept members recorded by source version (ConceptMembership)
     versions_apart = models.BooleanField(null=True, blank=True)
     SEPARATELY_WRITTEN_FIELDS = (*HEALTH_FIELDS, 'deleted_locked_repo_versions', 'versions_apart')
 
@@ -2795,11 +2794,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         removed_reference_ids = [ref.id for ref in self.to_ref_list(references)]
         readd_args = (self.id, removed_reference_ids)
         readd_task = readd_references_to_expansion_on_references_removal
-        if self.versions_apart is not None and (concept_ids or mapping_ids) and ExpansionEvaluation().fhir_rules:
-            # built under them: only these are added again, so no other member changes
-            readd_args = (*readd_args, {
-                rel: list(klass.objects.filter(id__in=ids).values_list('versioned_object_id', flat=True).distinct())
-                for rel, klass, ids in (('concepts', Concept, concept_ids), ('mappings', Mapping, mapping_ids))})
+        if self.versions_apart is not None and (concept_ids or mapping_ids):
+            # built under FHIR's rules: these go in every version, and only these are added again (readd_selected)
+            readd_args = (*readd_args, self.with_other_versions(concept_ids, mapping_ids))
         readd_record = None
         if bool(concept_ids or mapping_ids) and not is_test_mode and \
                 CollectionReference.is_expansion_locked_repo_version_on():
@@ -2809,8 +2806,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
         process(self.concepts, 'concept', concept_ids)
         process(self.mappings, 'mapping', mapping_ids)
-        if self.versions_apart and len(readd_args) > 2:
-            # their memberships go with them, and the re-add records them again
+        if self.versions_apart and concept_ids and ExpansionEvaluation().fhir_rules:
+            # their memberships go with them, and the re-add records them again. Without the rules the re-add rebuilds
+            # it as OCL builds, and nothing touches its memberships
             ConceptMembership.objects.filter(expansion_id=self.id, concept_id__in=set(concept_ids)).delete()
 
         if bool(concept_ids or mapping_ids):
@@ -2823,10 +2821,19 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             else:
                 readd_task.apply_async(readd_args, queue='default', permanent=False)
 
+    def with_other_versions(self, concept_ids, mapping_ids):
+        """{'concepts': versioned object ids, 'mappings': the same} of these, with their other versions that are members
+        added to them"""
+        selected = {}
+        for rel, klass, ids in (('concepts', Concept, concept_ids), ('mappings', Mapping, mapping_ids)):
+            selected[rel] = list(
+                klass.objects.filter(id__in=ids).values_list('versioned_object_id', flat=True).distinct())
+            ids.extend(getattr(self, rel).filter(versioned_object_id__in=selected[rel]).values_list('id', flat=True))
+        return selected
+
     def readd_selected(self, selected, removed_ids):
-        """After references were removed from an expansion built under FHIR's rules: the concepts and mappings they
-        selected ({'concepts': versioned object ids, 'mappings': the same}) are added again, as the includes that
-        selected them too select them now"""
+        """After references were removed from an expansion built under FHIR's rules: what they selected
+        (with_other_versions) is added again, as the includes that selected it too select it now"""
         references = self.collection_version.references.exclude(id__in=removed_ids)
         includes = references.filter(include=True)
         self.add_references([*includes.filter(id__in=ReferencedConcept.objects.filter(

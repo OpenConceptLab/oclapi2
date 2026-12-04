@@ -391,6 +391,54 @@ class RemovalTest(EditsTestMixin, OCLTestCase):
         self.remove(code='other')
         self.assertEqual(set(whole.concepts.values_list('id', flat=True)), {self.kept.id, self.other.id})
 
+    def test_a_value_set_that_changed_since(self):
+        """It listed code2 in 1.0.0, and lists it in 2.0.0 now. Once code2's own reference goes, the value set's brings
+        it in there, and takes it along when it goes"""
+        value_set = self.value_set({'version': '1.0.0', 'code': 'code2'})
+        self.stored_from({'system': None, 'valueset': [VALUE_SET]}, {'version': '1.0.0', 'code': 'code2'})
+        value_set.references.update(version='2.0.0')
+        self.build(None, value_set.expansion)
+        self.remove(code='code2')
+        self.assertEqual(self.memberships(), {('code2', '2.0.0')})
+        self.assertEqual(set(self.collection.references.get().concepts.values_list('id', flat=True)), {
+            self.code2_v2.id})
+        self.remove(system=None)
+        self.assertEqual((self.rows_now(), self.memberships()), (set(), set()))
+
+    def test_a_release_since(self):
+        """The reference left selects code2 in the newest version with that concept version: there alone"""
+        self.stored_from({'version': '1.0.0', 'code': 'code2'}, {
+            'code': 'code2', 'resource_version': self.code2_v2.version})
+        self.assertEqual(self.memberships(), {('code2', '1.0.0'), ('code2', '2.0.0')})
+        self.release('3.0.0', self.rows['code1'], self.code2_v2)
+        self.remove(version='1.0.0')
+        self.assertEqual(self.memberships(), {('code2', '3.0.0')})
+
+    def test_an_excluded_concept_when_the_reference_left_no_longer_resolves(self):
+        """What was saved for it still joins the members, and the exclusion still takes code1 from that"""
+        self.stored_from({'version': '1.0.0'}, {'system': self.source.uri, 'version': '1.0.0', 'code': 'code1'}, {
+            'version': '1.0.0', 'code': 'code1', 'include': False})
+        self.assertIs(self.state, False)
+        before = self.rows_now()
+        self.assertNotIn(self.rows['code1'].id, before)
+        Source.objects.filter(mnemonic=self.source.mnemonic).update(canonical_url='http://example.org/moved')
+        self.remove(code='code1', include=True)
+        self.assertEqual(self.rows_now(), before)
+
+    def test_with_the_switch_off_and_its_task_with_it_on(self):
+        """The same as with it on: `since` isn't selected by what's removed"""
+        self.live_source()
+        self.stored_from(*TWO_VERSIONS, {'system': LIVE}, {'version': '1.0.0', 'code': 'code1'})
+        before = self.rows_now(), self.memberships()
+        self.live_source_changes()
+        self.rules(False)
+        with patch(READD_TASK.replace('core.common.tasks', 'core.collections.models')) as readd:
+            readd.name = READD_TASK
+            self.remove(code='code1')
+        self.rules()
+        readd_references_to_expansion_on_references_removal(*readd.call_args.args)
+        self.assertEqual((self.rows_now(), self.memberships()), before)
+
     def test_a_re_add_that_fails_part_way_can_run_again(self):
         """The include that's left still says what it selected of the concepts and mappings removed, as it did before"""
         self.live_source()
@@ -505,6 +553,7 @@ class RandomEditsTest(EditsTestMixin, OCLTestCase):
       switch off, and it stays one built before;
     - of one built under them, an edit changes only the concepts and mappings the references it adds or removes select
       (an exclusion in any version it applies to), and each member of one that keeps versions apart has a membership;
+    - once all its references are removed, one at a time, nothing is left of one built under them;
     - while its sources stay as they were, a removal leaves what a rebuild from the references left gives.
     RUNS and FIRST can be larger elsewhere: a run is one expansion and its edits, the same for the same number.
     """
@@ -539,7 +588,8 @@ class RandomEditsTest(EditsTestMixin, OCLTestCase):
         if kind == 'cascade':
             fields['cascade'] = rng.choice(['sourcetoconcepts', 'sourcemappings'])
         if kind == 'concept version':
-            row = rng.choice(self.concept_versions(rng.choice(heads)))
+            head = rng.choice(heads)
+            row = rng.choice(Concept.objects.filter(versioned_object_id=head.id).exclude(id=head.id).order_by('id'))
             fields.update(code=row.mnemonic, resource_version=row.version)
         if kind == 'mappings':
             fields['reference_type'] = 'mappings'
@@ -548,10 +598,6 @@ class RandomEditsTest(EditsTestMixin, OCLTestCase):
             if rng.random() < .5:
                 fields['system'] = fields['version'] = None
         return fields
-
-    @staticmethod
-    def concept_versions(head):
-        return list(Concept.objects.filter(versioned_object_id=head.id).exclude(id=head.id).order_by('id'))
 
     def new_reference(self, fields, include):
         reference = CollectionReference(include=include, created_by=self.user, **fields)
@@ -579,13 +625,16 @@ class RandomEditsTest(EditsTestMixin, OCLTestCase):
             Collection.objects.filter(id=self.collection.id).update(active_concepts=None, active_mappings=None)
 
     def source_changes(self, rng):
-        """A concept added, with a mapping to it, or one edited"""
+        """A concept added, with a mapping to it; one edited; or a release of the concepts as they are"""
         source, heads = rng.choice(self.sources)
-        if rng.random() < .5:
+        change = rng.choice(['concept', 'edit', 'release'])
+        if change == 'concept':
             since = ConceptFactory(parent=source, mnemonic=f'{heads[0].mnemonic}-{rng.random()}')
             MappingFactory(parent=source, from_concept=rng.choice(heads), to_concept=since, map_type='Same As')
-        else:
+        elif change == 'edit':
             new_version(rng.choice(heads))
+        else:
+            self.release(f'since-{rng.random()}', *(head.get_latest_version() for head in heads[1:]), source=source)
 
     def everything(self):
         expansion = self.stored_expansion()
@@ -659,6 +708,11 @@ class RandomEditsTest(EditsTestMixin, OCLTestCase):
             else:
                 self.assertEqual((self.everything(), self.state), (off, None))
             seen.add((kind, state, self.state))
+        if self.state is not None:  # (one built before can keep what its references no longer select, as it does now)
+            references = list(self.collection.references.order_by('id'))
+            for reference in rng.sample(references, len(references)):
+                self.remove(id=reference.id)
+            self.assertEqual((self.rows_now(), self.mappings_now(), self.memberships()), (set(), set(), set()))
 
     def run_each(self, run):
         for number in range(self.FIRST, self.FIRST + self.RUNS):

@@ -44,8 +44,8 @@ expansion that already keeps versions apart. Until then, an exclusion removes th
   an edit of it keeps no versions apart, as without them. False: under them, with one version of each source. An edit
   that meets a second one records each member in the one its source had; the expansion keeps them apart from then on.
 - An edit of an expansion built under them leaves what it doesn't select. The collection's other exclusions take away
-  only what an add brings in. A removal takes away what the references removed selected, and then adds again only those
-  concepts and mappings, as the includes that selected them too do now.
+  only what an add brings in. A removal takes away what the references removed selected, in every version, and then adds
+  again only those concepts and mappings, as the includes that selected them too do now.
 - Without the rules, nothing touches the memberships of an expansion built under them: a build, or an edit that meets
   two versions of a source, clears versions_apart. Its members are then one version a concept, and the next build under
   the rules clears what's left.
@@ -278,15 +278,15 @@ class MemberVersions:
         """The members an edit finds, each in the one version its source had (legacy_memberships). Those it added before
         it met a second one are recorded where they were evaluated (captured)"""
         from core.collections.models import ConceptMembership
-        added = {concept_id for _, ids in self.captured for concept_id in ids}
+        added = {concept_id for version, ids in self.captured if version for concept_id in ids}
         ConceptMembership.objects.bulk_create([
             ConceptMembership(expansion_id=self.expansion.id, concept_id=concept_id, source_version_id=version_id)
             for concept_id, version_id in legacy_memberships(self.expansion) if concept_id not in added
         ], ignore_conflicts=True, batch_size=MEMBERSHIP_BATCH_SIZE)
 
     def leaves_found(self, exclusion):
-        """Whether an exclusion leaves the members an edit found: one it doesn't add"""
-        return self.leaves_others and exclusion.id not in self.given_ids
+        """Whether a reference is an exclusion that leaves the members an edit found: one it doesn't add"""
+        return self.leaves_others and not exclusion.include and exclusion.id not in self.given_ids
 
     def within_reach(self, exclusion):
         """The memberships an exclusion may take away"""
@@ -383,9 +383,9 @@ class MemberVersions:
     # --- recording ---
     def capture(self, versions, concepts_updated):
         """What an include evaluated in `versions` added while undecided (concepts_updated: the queryset it added, or
-        False), for decide()"""
-        if self.on is None and versions and concepts_updated is not False:
-            self.captured.append((versions[0], {concept.pk for concept in concepts_updated}))
+        False), for decide(). One that no longer resolves has no version, and adds what was saved for it"""
+        if self.on is None and concepts_updated is not False:
+            self.captured.append((versions[0] if versions else None, {concept.pk for concept in concepts_updated}))
 
     def record(self, version, concept_ids):
         """Concepts `version` selected that the build included: written when on, captured while undecided"""
@@ -406,9 +406,10 @@ class MemberVersions:
             self.record(version, concept_ids)
 
     def write(self, version, concept_ids):
-        """Memberships in `version` of these concepts; a concept of another source at that source's HEAD"""
+        """Memberships in `version` of these concepts (none when it's None, as capture can say); a concept of another
+        source at that source's HEAD"""
         from core.concepts.models import Concept
-        if not concept_ids:
+        if not concept_ids or not version:
             return
         from core.collections.models import ConceptMembership
         head_id = self.head_id(version)
