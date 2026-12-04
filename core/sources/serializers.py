@@ -59,7 +59,8 @@ class SourceListSerializer(AbstractResourceSerializer):
         model = Source
         fields = AbstractResourceSerializer.Meta.fields + (
             'short_code', 'name', 'url', 'owner', 'owner_type', 'owner_url', 'version', 'created_at', 'id',
-            'source_type', 'updated_at', 'canonical_url', 'summary', 'type', 'checksums', 'latest_released_version', 'verified'
+            'source_type', 'updated_at', 'canonical_url', 'summary', 'type', 'checksums', 'latest_released_version',
+            'verified'
         )
 
     def __init__(self, *args, **kwargs):
