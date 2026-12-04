@@ -37,7 +37,7 @@ from core.collections.version_rules import DEFAULT_VALUESET_VERSION, FORCE_SYSTE
     canonical_key, entries_of, held_apart, repository_key, repository_of
 from core.collections import filters as database_filters
 from core.collections.member_versions import MemberVersions, VERSIONS_MATCH, holdable
-from core.collections.reserved_members import ReservedMembers
+from core.collections.reserved_members import ReservedMembers, reserved_holders, take_back
 from core.sources.supplements import concepts_of as supplement_concepts_of, spellings
 from core.common.versions import is_wildcard, matches, newest
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
@@ -2869,11 +2869,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         removed_reference_ids = [ref.id for ref in self.to_ref_list(references)]
         readd_args = (self.id, removed_reference_ids)
         readd_task = readd_references_to_expansion_on_references_removal
-        if self.versions_apart is not None and (concept_ids or mapping_ids):
+        is_readding = bool(concept_ids or mapping_ids)
+        if self.versions_apart is not None:
             # built under FHIR's rules: these go in every version, and only these are added again (readd_selected)
-            readd_args = (*readd_args, self.with_other_versions(concept_ids, mapping_ids))
+            reserved = take_back(self, refs)
+            is_readding = is_readding or bool(reserved)
+            readd_args = (*readd_args, {
+                **self.with_other_versions(concept_ids, mapping_ids), **({'reserved': reserved} if reserved else {})})
         readd_record = None
-        if bool(concept_ids or mapping_ids) and not is_test_mode and \
+        if is_readding and not is_test_mode and \
                 CollectionReference.is_expansion_locked_repo_version_on():
             # recorded before members go, so new versions don't copy this expansion until the re-add succeeds
             readd_record = Task.new(
@@ -2886,7 +2890,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             # it as OCL builds, and nothing touches its memberships
             ConceptMembership.objects.filter(expansion_id=self.id, concept_id__in=set(concept_ids)).delete()
 
-        if bool(concept_ids or mapping_ids):
+        if is_readding:
             if is_test_mode:
                 readd_task(*readd_args)
             elif readd_record:
@@ -2911,7 +2915,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         (with_other_versions) is added again, as the includes that selected it too select it now"""
         references = self.collection_version.references.exclude(id__in=removed_ids)
         includes = references.filter(include=True)
-        self.add_references([*includes.filter(id__in=ReferencedConcept.objects.filter(
+        reserved = reserved_holders(includes, selected['reserved']) if selected.get('reserved') else []
+        includes = includes.exclude(id__in=[reference.id for reference in reserved])
+        self.add_references([*reserved, *includes.filter(id__in=ReferencedConcept.objects.filter(
             reference__in=includes, concept__versioned_object_id__in=selected['concepts']).values('reference_id')
         ).union(includes.filter(id__in=ReferencedMapping.objects.filter(
             reference__in=includes, mapping__versioned_object_id__in=selected['mappings']).values('reference_id'))),
@@ -3133,9 +3139,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         system_versions_held_apart = False
         # one evaluation for the build's own questions, so OCL's toggle is read once at most
         build_evaluation = evaluation or ExpansionEvaluation()
-        if attempt_reevaluate and not should_reevaluate and VersionRules.of(
-                self, build_evaluation, system_version_differs=True):
-            should_reevaluate = True  # an auto-generated one too, where a version parameter decides what's recorded
+        if attempt_reevaluate and not should_reevaluate and (get(only, 'reserved') or VersionRules.of(
+                self, build_evaluation, system_version_differs=True)):
+            # an auto-generated one too, where a version parameter decides what's recorded, or for reserved codes, which
+            # have no saved results
+            should_reevaluate = True
         # under FHIR's rules, the source version that selected each concept member (core.collections.member_versions)
         kept = MemberVersions(
             self, build_evaluation, [*include_refs, *exclude_refs], from_scratch=force_reevaluate and is_adding_all,
@@ -3443,6 +3451,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     reference.unresolved_reason = REFERENCE_EXCLUDED_BY_PARAMETERS if found else REFERENCE_FOUND_NOTHING
                 if index and mappings_updated is not False:
                     index_mappings = [*index_mappings, *mappings_updated.values_list('id', flat=True)]
+                if kept.is_add and not should_reevaluate:
+                    reserved.take_saved(reference, evaluated_in, include=True, kept=kept)
             apply_code_batch(include=True)
 
             for reference in exclude_refs:
@@ -3453,6 +3463,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     continue  # in the code batch
                 if should_reevaluate:
                     reserved.take_whole(reference, evaluated_in, include=False)
+                elif kept.is_add:
+                    reserved.take_saved(reference, evaluated_in, include=False, kept=kept)
                 if kept.on and not reference.is_mapping:
                     concepts_updated = kept.exclude(reference, selection)
                 else:

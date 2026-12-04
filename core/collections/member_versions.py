@@ -328,6 +328,11 @@ class MemberVersions:
             version.active_concepts or version.active_mappings or
             version.references.exclude(id__in=self.given_ids).exists())
 
+    @property
+    def is_built_under(self):
+        """Whether the expansion is one built under FHIR's rules, when the build follows them"""
+        return self.expansion.versions_apart is not None or self.is_whole
+
     def finish(self):
         """Of a whole build that met nothing the rules could change, records whether it followed them"""
         if self.on is None and not self.evaluation.is_request_time and self.is_whole:

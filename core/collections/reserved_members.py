@@ -30,7 +30,7 @@ with the concept members of the same code.
 
 Nothing is read or recorded under OCL's own rules, nor for a version with no reserved code space.
 """
-from django.db.models import F
+from django.db.models import F, Q
 from django.db.models.functions import Lower
 from django.db.models.lookups import In
 
@@ -80,6 +80,32 @@ def unheld_codes(version, codes):
         version) else concepts.filter(mnemonic__in=codes)
     is_held = held_by(version, set(held.values_list('mnemonic', flat=True)))
     return sorted(code for code in set(codes) if not is_held(code))
+
+
+def take_back(expansion, references):
+    """
+    Before references are removed from an expansion: the entries the includes among them can hold go. What the includes
+    left hold of those is added again (reserved_holders): {'codes': the codes, 'all': whether one selected all of a code
+    system}, or None when no entry goes
+    """
+    codes = {decode_string(reference.code).lower() for reference in references if reference.is_plain_code_reference}
+    taken = {'codes': sorted(codes), 'all': any(whole_code_system(reference) for reference in references)}
+    entries = expansion.reserved_codes or []
+    left = [entry for entry in entries if not (taken['all'] if entry.get('all') else entry['code'].lower() in codes)]
+    if left == entries:
+        return None
+    expansion.reserved_codes = left
+    expansion.save(update_fields=['reserved_codes', 'updated_at'])
+    return taken
+
+
+def reserved_holders(references, taken):
+    """Of these references (a queryset), those that can hold an entry of `taken` (take_back)"""
+    forms = {form.lower() for code in taken['codes'] for form in holdable(spellings(code))}
+    found = list(references.filter(In(Lower('code'), forms))) if forms else []
+    if taken['all']:
+        found += references.filter(Q(code__isnull=True) | Q(code=''), system__isnull=False)
+    return [reference for reference in found if reference.is_plain_code_reference or whole_code_system(reference)]
 
 
 class ReservedMembers:
@@ -195,6 +221,25 @@ class ReservedMembers:
                 for code in unheld_codes(version, self.evaluation.codes):
                     if space_of(version, code):
                         self.add(self.entry(version, code))
+
+    def take_saved(self, reference, versions, include, kept):
+        """A reference added to a default expansion that reads what was saved for it, which is concepts alone: what it
+        holds here, as take_codes and take_whole have it. One built without the rules (`kept`: the build's
+        MemberVersions) has none until it's rebuilt"""
+        if include and not (any(map(self.reserves, versions)) and kept.is_built_under):
+            return
+        self.take_whole(reference, versions, include)
+        if not reference.is_plain_code_reference:
+            return
+        code = decode_string(reference.code)
+        for version in versions:
+            if not include:
+                if self.entries and reference.evaluation.can_view(version, reference):
+                    self.remove(reference, version, code)
+            elif self.reserves(version) and space_of(version, code) and reference.evaluation.can_view(
+                    version, reference) and code in unheld_codes(version, holdable(spellings(code))):
+                self.add(self.entry(version, code))
+                reference.unresolved_reason = None
 
     def merge_versions(self):
         """
