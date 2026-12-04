@@ -49,5 +49,10 @@ ALREADY_EXISTS = "Concept ID must be unique within a source."
 PERSIST_CLONE_SPECIFY_USER_ERROR = "Must specify which user is attempting to create a new version."
 PERSIST_CLONE_ERROR = 'An error occurred while saving new version.'
 PARENT_VERSION_NOT_LATEST_CANNOT_UPDATE_CONCEPT = 'Parent version is not the latest. Cannot update concept.'
+# what a caller may set on a mapping created inside its concept; the concept sets where it's from and its source
+NESTED_MAPPING_FIELDS = (
+    'mnemonic', 'external_id', 'map_type', 'sort_weight', 'extras', 'comment', 'retired', 'retire_reason',
+    'to_concept', 'to_concept_url', 'to_concept_code', 'to_concept_name', 'to_source_url', 'to_source_version',
+)
 CONCEPT_PATTERN = r'[a-zA-Z0-9\-\.\_\@\+\%\s]+'
 CONCEPT_REGEX = re.compile(r'^' + CONCEPT_PATTERN + '$')
