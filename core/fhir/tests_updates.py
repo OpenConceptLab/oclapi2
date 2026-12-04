@@ -272,7 +272,7 @@ class FhirWriteTest(OCLAPITestCase):
                         **of_mapping, 'code': 'B', 'equivalence': 'equivalent'}]}]}]}),
         )
 
-    def test_a_write_changes_only_the_repository_it_s_sent_to(self):
+    def test_a_write_changes_only_the_repository_it_s_sent_to(self):  # pylint: disable=too-many-locals
         path, auth = f'/users/{self.user.mnemonic}', {'HTTP_AUTHORIZATION': 'Token ' + self.user.get_token()}
         for resource_type, says in self.resources():
             before = self.rows()
