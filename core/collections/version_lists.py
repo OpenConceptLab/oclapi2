@@ -100,15 +100,6 @@ class ExpansionVersionLists:
             self._visible[key] = owned or repo_version.is_publicly_viewable
         return self._visible[key]
 
-    def get_candidates(self, recorded, source_version):
-        """(chosen by, versions) to try in turn for a source's version-less references"""
-        if drop_version(source_version.uri) in self.heads_last:
-            yield 'release', self.closest_then_head(source_version)
-            yield 'recorded', recorded
-        else:
-            yield 'recorded', recorded
-            yield 'release', self.releases_then_head(source_version)
-
     def closest_then_head(self, source_version):
         """Its releases, then HEAD, that the owner can view. The release holding the most members of the version-less
         references comes first, HEAD's own rows counted as their latest version. Of equals, the one evaluated now, then
@@ -408,13 +399,19 @@ class ExpansionVersionLists:
             'partial': partial, 'references': {reference.id: reference for reference in references}}
 
     def pick_versionless(self, pending, include, parent_id, totals, recorded, repo_version):  # pylint: disable=too-many-arguments
-        """Each reference's version holding all its members: recorded ones first, then releases and HEAD"""
+        """Each reference's version holding all its members: recorded ones first, then releases and HEAD. With HEAD last,
+        the closest release first, then HEAD, then recorded ones"""
         picks = {}
-        for chosen_by, candidates in self.get_candidates(recorded, repo_version):
-            pending, found = self.pick_holders(pending, include, parent_id, totals, candidates, chosen_by)
-            picks.update(found)
+        is_head_last = drop_version(repo_version.uri) in self.heads_last
+        for chosen_by in ('release', 'recorded') if is_head_last else ('recorded', 'release'):
             if not pending:
                 break
+            if chosen_by == 'recorded':
+                candidates = recorded
+            else:
+                candidates = (self.closest_then_head if is_head_last else self.releases_then_head)(repo_version)
+            pending, found = self.pick_holders(pending, include, parent_id, totals, candidates, chosen_by)
+            picks.update(found)
         return pending, picks
 
     def get_held_members(self, reference, include, parent_id, versions):
