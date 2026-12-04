@@ -6,6 +6,7 @@ one merged view of a concept (D5), and what an expansion records. Under OCL's ow
 """
 from django.core.exceptions import ValidationError
 from django.db import connection
+from django.utils import timezone
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE
 from core.collections.evaluation import ExpansionEvaluation
@@ -368,6 +369,27 @@ class MergeTest(SupplementsTestMixin, OCLTestCase):
         concept = self.concept('c1')
         merged = merge([concept], [SupplementUse(nl, NAMED), SupplementUse(de, DEFAULT)])[concept.id]
         self.assertEqual([item.item.name for item in merged.names], ['Code c1', 'Code Een', 'Code Eins'])
+
+    def test_a_concepts_and_a_supplements_names_and_descriptions_are_in_the_order_written(self):
+        """Whichever was saved last: its row moves in its table."""
+        de = self.supplement(DE, concepts={'c1': ([
+            ConceptNameFactory.build(name=name, locale='de') for name in ('Code Eins', 'Erster Code')], {})})
+        added = de.concepts.get(mnemonic='c1')
+        ConceptNameFactory(concept=self.concept('c1'), name='First code', locale='en')
+        for concept, descriptions in ((self.concept('c1'), ('One', 'The first')), (added, ('Eins', 'Der erste'))):
+            for description in descriptions:
+                ConceptDescriptionFactory(concept=concept, name=description)
+
+        def listed():
+            concept = self.concept('c1')
+            merged = merge([concept], [SupplementUse(de, NAMED)])[concept.id]
+            return [item.item.name for item in merged.names], [item.item.name for item in merged.descriptions]
+        written = (['Code c1', 'First code', 'Code Eins', 'Erster Code'], ['One', 'The first', 'Eins', 'Der erste'])
+        self.assertEqual(listed(), written)
+        for concept, name, description in ((self.concept('c1'), 'Code c1', 'One'), (added, 'Code Eins', 'Eins')):
+            concept.names.filter(name=name).update(created_at=timezone.now())
+            concept.descriptions.filter(name=description).update(created_at=timezone.now())
+        self.assertEqual(listed(), written)
 
     def test_a_nameless_supplement_concept_adds_its_extras_only(self):
         de = self.supplement(DE, concepts={'c2': ([], {'prop1': 'value1'})})

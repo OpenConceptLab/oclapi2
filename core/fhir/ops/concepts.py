@@ -19,7 +19,7 @@ from django.db.models import F, Q
 from core.common.constants import HEAD
 from core.common.fhir_helpers import bcp47, language_key, to_ocl_path
 from core.common.utils import to_parent_uri
-from core.concepts.models import Concept
+from core.concepts.models import Concept, in_order
 from core.fhir import outcomes
 from core.fhir.parameters import Coding
 from core.fhir.resolve import REPO_PATHS, UnresolvedError
@@ -171,4 +171,4 @@ def has_name(concept, display):
 def designations(concept):
     """Each of the concept's names as a designation: its language tag, its OCL name type as `use`, and its text."""
     return [{'language': bcp47(name.locale), 'use': {'code': name.type} if name.type else None, 'value': name.name}
-            for name in concept.names.all()]
+            for name in in_order(concept.names)]
