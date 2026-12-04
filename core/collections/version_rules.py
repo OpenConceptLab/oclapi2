@@ -98,15 +98,15 @@ class Rules(dict):
 class VersionRules:
     """The version parameters an expansion applies, each {repository key: VersionRule}"""
 
-    def __init__(self, evaluation, namespace, parameters, is_lock=False):  # pylint: disable=too-many-arguments
+    def __init__(self, evaluation, namespace, parameters, falls_back=()):  # pylint: disable=too-many-arguments
         self.evaluation, self.namespace, self.parameters = evaluation, namespace, parameters
-        # an expansion built with lock: its system-version is the lock, and an entry that doesn't resolve (a locked
-        # version deleted) decides no reference's version, as without the rules
-        self.is_lock = is_lock
+        # the system-version entries that decide no reference's version when they don't resolve, as without the rules:
+        # a lock's, whose version was deleted (Expansion.system_versions_that_fall_back)
+        self.falls_back = falls_back
         self.repositories = {}  # by what a reference names, so references to one code system resolve it once
 
     @classmethod
-    def of(cls, expansion, evaluation, system_version_differs=False, is_lock=False):
+    def of(cls, expansion, evaluation, system_version_differs=False, falls_back=()):
         """
         The rules an expansion's parameters give under the evaluation, or None: when it gives none the rules apply
         differently (system-version only when `system_version_differs`: an entry doesn't resolve, or two name one
@@ -120,7 +120,8 @@ class VersionRules:
         if not any(given[name] for name in differs) or not evaluation.fhir_rules:
             return None
         return cls(
-            evaluation, expansion.get_system_version_namespace(expansion.collection_version.parent_url), given, is_lock)
+            evaluation, expansion.get_system_version_namespace(expansion.collection_version.parent_url), given,
+            falls_back)
 
     @cached_property
     def system_version(self):
@@ -154,7 +155,7 @@ class VersionRules:
             spec = decode_string(spec) if spec else (version.version if version.id else None)
             # a lock whose version is gone: it still decides before check-system-version, by falling back
             rule = VersionRule(entry, spec, version if version.id else None, index, falls_back=(
-                name == SYSTEM_VERSION and self.is_lock and not version.id))
+                name == SYSTEM_VERSION and entry in self.falls_back and not version.id))
             for key in filter(None, (repository, canonical_key(url, alone))):
                 rules.setdefault(key, rule)
         return rules
