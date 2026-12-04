@@ -284,7 +284,7 @@ class OrganizationMemberView(generics.GenericAPIView):
         if joined:
             # ES Index
             self.organization.save_only()
-            self.userprofile.save()
+            self.userprofile.save_only()
             from core.events.models import Event
             Event.record(self.organization, Event.JOINED, self.userprofile, request.user)
 
@@ -314,7 +314,7 @@ class OrganizationMemberView(generics.GenericAPIView):
 
         # ES Index
         self.organization.save_only()
-        self.userprofile.save()
+        self.userprofile.save_only()
 
         return Response(status=status.HTTP_204_NO_CONTENT)
 

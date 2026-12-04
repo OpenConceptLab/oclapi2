@@ -23,6 +23,7 @@ from core.orgs.models import Organization
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory, UserSourceFactory
+from core.users.models import UserProfile
 from core.users.tests.factories import UserProfileFactory
 
 PRIVATE_GATE_POLICY = 'core.capabilities.tests.test_make_private.PrivateGatePolicy'
@@ -550,6 +551,19 @@ class ConcurrentMakePrivateTest(MakePrivateTestMixin, OCLAPITestCase):
                 self.assertEqual({field: getattr(self.org, field) for field in others}, {**others, **changed})
                 if changed:
                     self.assertEqual(self.org.updated_by, self.user)
+
+    def test_joining_or_leaving_an_org_keeps_what_was_saved_for_the_person_meanwhile(self):
+        from core.orgs.views import OrganizationMemberView
+        member = UserProfileFactory()
+        for method in ('put', 'delete'):
+            UserProfile.objects.filter(id=member.id).update(
+                public_access=ACCESS_TYPE_VIEW, company='Company', is_active=True)
+            with self.subTest(method=method), self.made_private_after(
+                    OrganizationMemberView, member, 'initial', company='New company', is_active=False):
+                response = self.request(method, f'{self.org.uri}members/{member.username}/')
+                self.assert_kept_private(member, response, 204)
+                self.assertEqual((member.company, member.is_active), ('New company', False))
+                self.assertEqual(self.org.is_member(member), method == 'put')
 
     def test_an_org_update_that_sends_no_access_keeps_an_org_made_private_after_it_was_read(self):
         from core.orgs.views import OrganizationDetailView
