@@ -29,6 +29,7 @@ from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
 from core.fhir.ops.expand import Expander
 from core.fhir.outcomes import MESSAGE_ID_EXTENSION, TX_ISSUE_TYPE_SYSTEM
 from core.fhir.resolve import FhirResolver, ROWS_CHECKED
+from core.fhir.search import within_search_timeout
 from core.fhir.tests_ops_lookup import CIEL, FEVERS, HIV, NEWEST_PRIVATE, OpsCorpusMixin, REST, name
 from core.fhir.tests_search import collection, source
 from core.fhir.xml import from_xml
@@ -1132,16 +1133,21 @@ class ExpandSnapshotTest(OCLAPITransactionTestCase):
         self.assertEqual([item['code'] for item in response.data['expansion']['contains']], ['first'])
 
 
+def add_empty_value_set():
+    """FEVERS, whose default expansion holds nothing"""
+    set_registry_toggle(False)
+    org = OrganizationFactory(mnemonic='Acme')
+    value_set = collection(org, 'fevers', 'v1', released=True, canonical_url=FEVERS)
+    collection(org, 'fevers', canonical_url=FEVERS)
+    value_set.expansion_uri = ExpansionFactory(mnemonic='autoexpand-v1', collection_version=value_set).uri
+    value_set.save()
+
+
 class ExpandTimeoutTest(OCLAPITransactionTestCase):
     """$expand's statements are bounded as a search's are: one the database cancels is too costly (422)."""
 
     def test_a_cancelled_statement_is_too_costly(self):
-        set_registry_toggle(False)
-        org = OrganizationFactory(mnemonic='Acme')
-        value_set = collection(org, 'fevers', 'v1', released=True, canonical_url=FEVERS)
-        collection(org, 'fevers', canonical_url=FEVERS)
-        value_set.expansion_uri = ExpansionFactory(mnemonic='autoexpand-v1', collection_version=value_set).uri
-        value_set.save()
+        add_empty_value_set()
 
         def slow(*_):
             with connection.cursor() as cursor:
@@ -1156,3 +1162,25 @@ class ExpandTimeoutTest(OCLAPITransactionTestCase):
         self.assertIn('expansion', issue['details']['text'])
         self.assertEqual(json.loads(APIClient().get('/fhir/ValueSet/$expand', {'url': FEVERS}).content)['expansion'][
             'total'], 0)
+
+
+class ExpandSharedMemoryTest(OCLAPITransactionTestCase):
+    """PostgreSQL keeps the hash tables a query's parallel workers share in shared memory, which can run out."""
+
+    def test_its_queries_share_no_hash_tables_and_the_setting_ends_with_it(self):
+        add_empty_value_set()
+        seen, used_by = [], Expander.used
+
+        def setting():
+            with connection.cursor() as cursor:
+                cursor.execute('SHOW enable_parallel_hash')
+                return cursor.fetchone()[0]
+
+        def look_first(expander):
+            seen.append(setting())
+            return used_by(expander)
+        with patch.object(Expander, 'used', autospec=True, side_effect=look_first):
+            response = APIClient().get('/fhir/ValueSet/$expand', {'url': FEVERS})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual((seen, setting()), (['off'], 'on'))
+        self.assertEqual(within_search_timeout(setting), 'on')  # a search's, or another operation's
