@@ -43,11 +43,12 @@ expansion that already keeps versions apart. Until then, an exclusion removes th
   release, a new expansion) or it's given its first: Expansion.versions_apart says which. None: without these rules, and
   an edit of it keeps no versions apart, as without them. False: under them, with one version of each source. An edit
   that meets a second one records each member in the one its source had; the expansion keeps them apart from then on.
-- An edit of an expansion that keeps versions apart leaves what it doesn't select. An add evaluates the references it
-  adds, and the collection's other exclusions take away only what it brings in. A removal takes away what the references
-  removed selected, and then adds again only those concepts and mappings, as the includes that selected them too do now.
-- Without the rules, nothing touches the memberships of an expansion built under them: a build or an edit clears
-  versions_apart, its members are then one version a concept, and the next build under the rules clears what's left.
+- An edit of an expansion built under them leaves what it doesn't select. The collection's other exclusions take away
+  only what an add brings in. A removal takes away what the references removed selected, and then adds again only those
+  concepts and mappings, as the includes that selected them too do now.
+- Without the rules, nothing touches the memberships of an expansion built under them: a build, or an edit that meets
+  two versions of a source, clears versions_apart. Its members are then one version a concept, and the next build under
+  the rules clears what's left.
 """
 from functools import reduce
 from operator import or_

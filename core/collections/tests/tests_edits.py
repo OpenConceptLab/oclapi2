@@ -13,6 +13,7 @@ import random
 from functools import partial
 
 from django.db import connection, transaction
+from django.db.models import Q
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from mock import Mock, patch
@@ -299,6 +300,19 @@ class BuiltUnderTest(EditsTestMixin, OCLTestCase):
         self.assertFalse([query for query in queries.captured_queries if MEMBERSHIPS_TABLE in query['sql']])
 
 
+    def test_edited_while_they_were_off(self):
+        """In the one version it has, so each member's version is still known once they're on again"""
+        self.stored_from({'version': '1.0.0', 'code': 'code1'}, {'version': '1.0.0', 'code': 'code3'})
+        self.rules(False)
+        self.add(('1.0.0', 'code2'))
+        self.remove(code='code3')
+        self.assertIs(self.state, False)
+        self.rules()
+        self.add(('2.0.0', 'code2'))
+        self.assertEqual((self.state, self.memberships()), (
+            True, {('code1', '1.0.0'), ('code2', '1.0.0'), ('code2', '2.0.0')}))
+
+
 class RemovalTest(EditsTestMixin, OCLTestCase):
     """A removal from an expansion built under the rules"""
 
@@ -329,6 +343,16 @@ class RemovalTest(EditsTestMixin, OCLTestCase):
         self.stored_from(*TWO_VERSIONS)
         self.assertNotIn(('code2', '1.0.0'), self.memberships())
         self.remove(version='2.0.0')
+        self.assertEqual(self.memberships(), {('code1', '1.0.0'), ('code2', '1.0.0'), ('code3', '1.0.0')})
+
+    def test_with_version_parameters_the_version_they_give_comes_back(self):
+        """force-system-version reads every reference in 1.0.0"""
+        self.with_parameters(**{'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
+        self.stored_from({'version': '2.0.0'}, {'version': '1.0.0', 'code': 'code2'})
+        before = self.rows_now()
+        self.assertIn(self.rows['code2'].id, before)
+        self.remove(code='code2')
+        self.assertEqual(self.rows_now(), before)
         self.assertEqual(self.memberships(), {('code1', '1.0.0'), ('code2', '1.0.0'), ('code3', '1.0.0')})
 
     def test_a_reference_with_value_sets_alone(self):
@@ -366,6 +390,36 @@ class RemovalTest(EditsTestMixin, OCLTestCase):
         self.live_source_changes()
         self.remove(code='other')
         self.assertEqual(set(whole.concepts.values_list('id', flat=True)), {self.kept.id, self.other.id})
+
+    def test_a_re_add_that_fails_part_way_can_run_again(self):
+        """The include that's left still says what it selected of the concepts and mappings removed, as it did before"""
+        self.live_source()
+        self.stored_from(*TWO_VERSIONS, {'system': LIVE, 'code': 'kept', 'cascade': 'sourcetoconcepts'}, {
+            'system': LIVE, 'code': 'other'}, {'system': LIVE, 'reference_type': 'mappings'})
+        before, mappings = self.rows_now(), self.mappings_now()
+        cascade = self.collection.references.get(code='kept')
+        saved = [set(saved.values_list('id', flat=True)) for saved in (cascade.concepts, cascade.mappings)]
+        removed = self.collection.references.filter(Q(code='other') | Q(reference_type='mappings', system=LIVE))
+        removed_ids = list(removed.values_list('id', flat=True))
+        with patch(READD_TASK.replace('core.common.tasks', 'core.collections.models')) as readd:
+            readd.name = READD_TASK
+            self.collection_now().remove_references(removed)
+        selected = readd.call_args.args[2]
+        self.assertTrue(selected['concepts'] and selected['mappings'])
+        with patch.object(type(cascade.mappings), 'add', side_effect=ValueError), self.assertRaises(ValueError):
+            Expansion.save_selected(cascade, [self.kept.id], [1], selected)
+        self.assertEqual(saved, [set(saved.values_list('id', flat=True)) for saved in (
+            cascade.concepts, cascade.mappings)])
+        readd_references_to_expansion_on_references_removal(self.expansion.id, removed_ids, selected)
+        self.assertEqual((self.rows_now(), self.mappings_now()), (before, mappings))
+
+    def test_a_concept_with_no_versioned_object(self):
+        """As a few old ones have none: the removal works, and takes it"""
+        self.stored_from(*TWO_VERSIONS, {'version': '2.0.0', 'code': 'code4'}, {'version': '2.0.0', 'code': 'code1'})
+        Concept.objects.filter(id=self.rows['code4'].id).update(versioned_object_id=None)
+        before = self.rows_now()
+        self.remove(code__in=['code4', 'code1'])
+        self.assertEqual(self.rows_now(), before - {self.rows['code4'].id})
 
     def test_a_code_that_finds_another_concept_now(self):
         """kept, and KEPT, which found it where codes ignore case. Once the source has a KEPT, the removal of the first
@@ -510,7 +564,9 @@ class RandomEditsTest(EditsTestMixin, OCLTestCase):
         self.value_set(*({**fields, 'reference_type': 'concepts'} for fields in (
             self.random_fields(rng, **versions) for _ in range(4)) if not fields.get('valueset')))
         self.with_parameters(**rng.choice([
-            {}, {}, {}, {VERSIONS_MATCH: 'true'}, {VERSIONS_MATCH: 'false'}] if under else [{}]))
+            {}, {}, {}, {VERSIONS_MATCH: 'true'}, {VERSIONS_MATCH: 'false'},
+            {'system-version': 'http://example.org/CodeSystem/alpha|2.0'},
+            {'force-system-version': 'http://example.org/CodeSystem/beta|1.0'}] if under else [{}]))
         for _ in range(rng.randint(1, 5)):
             reference = self.new_reference(self.random_fields(rng, **versions), include=rng.random() > .2)
             if not self.collection.references.filter(expression=reference.expression).exists():

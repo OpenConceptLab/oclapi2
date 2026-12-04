@@ -2798,7 +2798,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         if self.versions_apart is not None and (concept_ids or mapping_ids) and ExpansionEvaluation().fhir_rules:
             # built under them: only these are added again, so no other member changes
             readd_args = (*readd_args, {
-                rel: sorted(klass.objects.filter(id__in=ids).values_list('versioned_object_id', flat=True).distinct())
+                rel: list(klass.objects.filter(id__in=ids).values_list('versioned_object_id', flat=True).distinct())
                 for rel, klass, ids in (('concepts', Concept, concept_ids), ('mappings', Mapping, mapping_ids))})
         readd_record = None
         if bool(concept_ids or mapping_ids) and not is_test_mode and \
@@ -2833,15 +2833,20 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             reference__in=includes, concept__versioned_object_id__in=selected['concepts']).values('reference_id')
         ).union(includes.filter(id__in=ReferencedMapping.objects.filter(
             reference__in=includes, mapping__versioned_object_id__in=selected['mappings']).values('reference_id'))),
-            *references.exclude(include=True)], is_adding_all=True, attempt_reevaluate=False, only=selected)
+            *references.exclude(include=True)], is_adding_all=True, only=selected)
 
     @staticmethod
     def save_selected(reference, concepts, mappings, only):
         """What a reference selected, saved for it; of `only` some concepts and mappings, those alone"""
-        for rel, selected in (('concepts', concepts), ('mappings', mappings)):
-            saved = getattr(reference, rel)
-            saved.set(selected if only is None else [
-                *selected, *saved.exclude(versioned_object_id__in=only[rel])])  # (one transaction)
+        if only is None:
+            reference.concepts.set(concepts)
+            reference.mappings.set(mappings)
+            return
+        with transaction.atomic():  # a re-add that runs again finds its includes by what's saved for them
+            for saved, selected, roots in (
+                    (reference.concepts, concepts, only['concepts']), (reference.mappings, mappings, only['mappings'])):
+                saved.remove(*saved.filter(versioned_object_id__in=roots))
+                saved.add(*selected)
 
     def delete_expressions(self, expressions):  # Deprecated: Old way, must use delete_references instead
         concepts_filters = None
@@ -3052,8 +3057,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         # under FHIR's rules, the source version that selected each concept member (core.collections.member_versions)
         kept = MemberVersions(
             self, build_evaluation, [*include_refs, *exclude_refs], from_scratch=force_reevaluate and is_adding_all,
-            is_edit=not (is_adding_all and attempt_reevaluate or is_new),
-            is_add=not (is_adding_all or force_reevaluate or only), given_ids=given_ids, only=only)
+            is_edit=bool(only) or not (is_adding_all and attempt_reevaluate or is_new),
+            is_add=not (is_adding_all or force_reevaluate), given_ids=given_ids, only=only)
         if kept.on and not should_reevaluate:
             # saved results don't say which version selected what (and one with value sets held them by concept
             # version): evaluated again, with the expansion's parameters
