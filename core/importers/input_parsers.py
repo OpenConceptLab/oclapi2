@@ -29,6 +29,7 @@ class ImportContentParser:
         self.kwargs = kwargs
         self.file_name = get(self, 'file.name') if self.file else None
         self.errors = []
+        self.downloaded_bytes = 0  # the size of the file at file_url, as downloaded
         self.extracted_file = None
         self.is_zip_file = False
         self.is_csv_file = False
@@ -60,7 +61,7 @@ class ImportContentParser:
 
     def fetch_file_from_url(self):
         try:
-            return download_import_file(self.file_url, self.user)
+            return download_import_file(self.file_url, self.user, any_owner=True)
         except APIException:
             raise
         except Exception as e:
@@ -69,6 +70,7 @@ class ImportContentParser:
 
     def set_file_from_response(self, response, content):
         if get(response, 'ok'):
+            self.downloaded_bytes = len(content)
             self.file = io.BytesIO(content) if self.is_zip_file else io.StringIO(content.decode('utf-8'))
         elif response:
             self.errors.append(f'Failed to download file from {self.file_url}, Status: {response.status_code}.')
