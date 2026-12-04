@@ -26,7 +26,8 @@ from core.collections.constants import (
     VERSION_EXPANSION_LATEST, REFERENCE_FOUND_NOTHING, REFERENCE_VERSION_NOT_HELD, REFERENCE_EXCLUDED_BY_PARAMETERS,
     REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_NOT_SAVED_VALUESET_NOT_FOUND_FMT,
     REFERENCE_NOT_SAVED_VALUESET_NOT_EXPANDED_FMT, REFERENCE_FILTER_NOT_APPLIED, UNRESOLVED_FILTER_TYPE,
-    EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS)
+    EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS,
+    REFERENCE_SEARCH_OPTIONS_TOGGLE)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
 from core.collections.parsers import CollectionReferenceParser
@@ -43,7 +44,8 @@ from core.common.es import ESScript
 from core.common.models import ConceptContainerModel, BaseResourceModel
 from core.common.search import CustomESSearch
 from core.common.tasks import seed_children_to_expansion, batch_index_resources, index_expansion_concepts, \
-    index_expansion_mappings, readd_references_to_expansion_on_references_removal, compute_expansion_health
+    index_expansion_mappings, readd_references_to_expansion_on_references_removal, compute_expansion_health, \
+    refresh_reference_results
 from core.common.utils import drop_version, to_owner_uri, generate_temp_version, es_id_in, \
     get_resource_class_from_resource_name, to_snake_case, \
     es_to_pks, id_batches, split_list_by_condition, decode_string, is_canonical_uri, encode_string, \
@@ -204,6 +206,10 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def post_create_actions(self):
         if self.should_auto_expand:
             self.cascade_children_to_expansion(index=False)
+
+    def post_default_expansion_switch(self):
+        self.update_children_counts()
+        Expansion.queue_reference_results_refresh(self.id)
 
     def validate(self, reference):
         if self.should_auto_expand:
@@ -423,6 +429,7 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                     expansion.drop_unresolved_entries_of_deleted_references()
                     expansion.mark_health_out_of_date()
                 Expansion.mark_health_not_current_for_value_set(self)
+            self.update_children_counts()
             return
 
         self.remove_references(self.references.filter(expression__in=expressions))
@@ -433,12 +440,15 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             expansion = self.expansion if self.expansion_uri else None
             if expansion:
                 expansion.delete_references(references)
-            if references.delete()[0]:  # an export lists references too, even one that has no members
+            is_removed = bool(references.delete()[0])
+            if is_removed:  # an export lists references too, even one that has no members
                 self.mark_own_child_removal()
             if expansion:
                 expansion.drop_unresolved_entries_of_deleted_references()
                 expansion.mark_health_out_of_date()
             Expansion.mark_health_not_current_for_value_set(self)
+        if is_removed:
+            self.update_children_counts()
 
     def get_cascaded_mapping_uris_from_concept_expressions(self, expressions):
         mapping_uris = []
@@ -640,6 +650,24 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def get_mappings_queryset(self):
         expansion = self.expansion
         return expansion.mappings.filter() if expansion else Mapping.objects.none()
+
+    @property
+    def retired_concepts_count(self):
+        return self._count_retired_members(Concept)
+
+    @property
+    def retired_mappings_count(self):
+        return self._count_retired_members(Mapping)
+
+    def _count_retired_members(self, model):
+        # looks up each member: joined, the planner reads every retired row there is, whatever the collection's size
+        expansion = self.expansion
+        if not expansion:
+            return 0
+        resource = model.__name__.lower()
+        is_retired = Exists(model.objects.filter(id=OuterRef(f'{resource}_id'), retired=True))
+        return getattr(Expansion, f'{resource}s').through.objects.filter(expansion_id=expansion.id).aggregate(
+            count=models.Count('id', filter=is_retired))['count']
 
     @staticmethod
     def get_default_expansion_or_raise(version):
@@ -1177,20 +1205,64 @@ class CollectionReference(models.Model):
         return cascade_params
 
     def has_param_in_filter(self, param, expected_values):
-        return bool(next(
-            (filter_def for filter_def in self.filter if  # pylint:disable=not-an-iterable
-             filter_def['property'].lower() == param and filter_def['value'] in expected_values),
-            False
-        ))
+        """Whether the filter sets the search option `param`, in either spelling, to one of `expected_values`: its last
+        value, as the search API reads a repeated parameter"""
+        modifier = self.get_search_modifier(param)
+        if not modifier:
+            return False
+        values = [
+            value for filter_def in self.filter or []  # pylint:disable=not-an-iterable
+            if self.get_search_modifier(filter_def.get('property')) == modifier
+            for value in self.get_filter_values(filter_def)]
+        return bool(values) and values[-1] in expected_values
 
     def _apply_search(self, search, val, document):
         criterion = self._get_search_criterion(val, document)
         return search.query(criterion) if criterion is not None else search
 
     def _get_search_criterion(self, val, document):
-        include_wildcard = self.has_param_in_filter(EXCLUDE_WILDCARD_SEARCH_PARAM.lower(), FALSEY)
-        include_fuzzy = self.has_param_in_filter(EXCLUDE_FUZZY_SEARCH_PARAM.lower(), FALSEY)
-        exclude_search_map_codes = self.has_param_in_filter(SEARCH_MAP_CODES_PARAM.lower(), FALSEY)
+        """What a `q` value matches, with the filter's search options applied as the search API applies them: exact
+        matches, or wildcard matches too when excludeWildcard is false, or fuzzy matches too when excludeFuzzy is
+        false (a reference matches exactly unless its filter says otherwise); searchMapCodes false leaves out map
+        codes. A filter with search options came from a search URL, so its text is read as the search API reads its
+        own (trimmed, quotes dropped), as are wildcard and fuzzy matches; a `q` alone is matched as it is. With
+        REFERENCE_SEARCH_OPTIONS_TOGGLE off, or no search option, as before"""
+        if not (self.has_search_option() and self.is_search_options_on()):
+            return self._get_search_criterion_as_before(val, document)
+        text = str(val).strip().replace('"', '').replace("'", '')
+        include_wildcard = self.has_param_in_filter(EXCLUDE_WILDCARD_SEARCH_PARAM, FALSEY)
+        include_fuzzy = self.has_param_in_filter(EXCLUDE_FUZZY_SEARCH_PARAM, FALSEY)
+        exclude_search_map_codes = self.has_param_in_filter(SEARCH_MAP_CODES_PARAM, FALSEY)
+
+        def clean_fields(_fields):
+            if exclude_search_map_codes:
+                return {key: value for key, value in _fields.items() if not key.endswith('map_codes')}
+            return _fields
+
+        criteria = [CustomESSearch.get_exact_match_criterion(
+            text, document.get_match_phrase_attrs(), clean_fields(document.get_exact_match_attrs()))]
+        if include_wildcard:
+            criteria.append(CustomESSearch.get_wildcard_match_criterion(
+                CustomESSearch.get_search_string(text), clean_fields(document.get_wildcard_search_attrs())))
+        if include_fuzzy:
+            criteria.append(CustomESSearch.get_fuzzy_match_criterion(
+                CustomESSearch.get_search_string(text, decode=False), document.get_fuzzy_search_attrs(), 10000, 2))
+        criterion = None
+        for _criterion in compact(criteria):
+            criterion = _criterion if criterion is None else criterion | _criterion
+        return criterion
+
+    def _get_search_criterion_as_before(self, val, document):
+        """_get_search_criterion with REFERENCE_SEARCH_OPTIONS_TOGGLE off: an option read in the search API's spelling
+        (any case), the text as it is, the matches AND-ed"""
+        def has_param(param):
+            return any(
+                filter_def['property'].lower() == param.lower() and filter_def['value'] in FALSEY
+                for filter_def in self.filter)  # pylint:disable=not-an-iterable
+
+        include_wildcard = has_param(EXCLUDE_WILDCARD_SEARCH_PARAM)
+        include_fuzzy = has_param(EXCLUDE_FUZZY_SEARCH_PARAM)
+        exclude_search_map_codes = has_param(SEARCH_MAP_CODES_PARAM)
 
         def clean_fields(_fields):
             if exclude_search_map_codes:
@@ -1210,26 +1282,46 @@ class CollectionReference(models.Model):
             criterion = _criterion if criterion is None else criterion & _criterion
         return criterion
 
+    # a pasted search URL's search options: with REFERENCE_SEARCH_OPTIONS_TOGGLE on, they change how `q` matches, or
+    # what each result shows, never which field a filter matches, so a filter of search options alone selects what a
+    # reference with no filter selects, retired content included, as references did before Jul 2025
     SEARCH_MODIFIER_FILTER_PROPERTIES = (
-        EXCLUDE_WILDCARD_SEARCH_PARAM, EXCLUDE_FUZZY_SEARCH_PARAM, SEARCH_MAP_CODES_PARAM, INCLUDE_SEARCH_META_PARAM,
-        VERBOSE_PARAM)
+        'exactMatch', EXCLUDE_WILDCARD_SEARCH_PARAM, EXCLUDE_FUZZY_SEARCH_PARAM, SEARCH_MAP_CODES_PARAM,
+        INCLUDE_SEARCH_META_PARAM, VERBOSE_PARAM)
 
     # a pasted search URL's parameters that aren't filters (paging, sorting, what each result shows): set aside
     NON_FILTER_SEARCH_PARAMS = (
         'page', LIMIT_PARAM, OFFSET_PARAM, 'sortAsc', 'sortDesc', FACETS_ONLY, BRIEF_PARAM, RAW_PARAM,
         INCLUDE_RETIRED_PARAM, INCLUDE_MAPPINGS_PARAM, INCLUDE_INVERSE_MAPPINGS_PARAM, INCLUDE_EXTRAS_PARAM)
 
+    @classmethod
+    def get_search_modifier(cls, prop):
+        """The search option a filter property names, as the search API spells it or snake_cased (excludeWildcard,
+        exclude_wildcard: older references store some so), else None"""
+        return next((modifier for modifier in cls.SEARCH_MODIFIER_FILTER_PROPERTIES
+                     if prop in (modifier, to_snake_case(modifier))), None)
+
+    def has_search_option(self):
+        """Whether any filter entry names a search option, in either spelling"""
+        return any(
+            self.get_search_modifier(filter_def.get('property'))
+            for filter_def in self.filter or [])  # pylint:disable=not-an-iterable
+
     def get_filter_clause_property(self, filter_def):
         """The property a filter entry matches on; None for a search modifier (exact_match, verbose and the like) or
-        a parameter set aside; False for one that can't be applied: a property not allowed, or an op not allowed"""
+        a parameter set aside; False for one that can't be applied: a property not allowed, or an op not allowed.
+        With REFERENCE_SEARCH_OPTIONS_TOGGLE on, every search option is set aside, in either spelling (applied to
+        `q`); with it off, excludeWildcard and the like are matched as fields, as before"""
         prop = filter_def.get('property')
         if filter_def.get('op') not in self.ALLOWED_FILTER_OPS or (
                 filter_def.get('op') == self.OPERATOR_IN and not self.get_filter_values(filter_def)):
             return False
-        if prop in self.NON_FILTER_SEARCH_PARAMS:
+        if prop in self.NON_FILTER_SEARCH_PARAMS or (self.get_search_modifier(prop) and self.is_search_options_on()):
             return None
         is_modifier = bool(prop) and (
             to_snake_case(prop) == 'exact_match' or prop in self.SEARCH_MODIFIER_FILTER_PROPERTIES)
+        if is_modifier and not self.get_search_modifier(prop) and self.is_search_options_on():
+            return False  # another spelling of exactMatch (ExactMatch): only the two spellings count
         if is_modifier or not prop or (
                 not prop.startswith('extras.') and prop not in self.get_allowed_filter_properties()):
             if prop and prop in self.get_allowed_filter_properties_but_need_case_switch():
@@ -1277,6 +1369,7 @@ class CollectionReference(models.Model):
             document = resource_klass.get_search_document()
             search = document.search()
             has_unapplied = False
+            is_searched = False
             for filter_def in self.filter:  # pylint: disable=not-an-iterable
                 prop = self.get_filter_clause_property(filter_def)
                 if not prop:
@@ -1287,12 +1380,16 @@ class CollectionReference(models.Model):
                     criteria = compact([self._get_search_criterion(val, document) for val in values])
                     if criteria:
                         search = search.query(Q('bool', should=criteria, minimum_should_match=1))
+                        is_searched = True
                 else:
                     field = prop if prop.startswith('extras.') else to_snake_case(prop)
                     search = search.filter(Q('bool', should=[
                         Q('match', **{field: val}) for val in values], minimum_should_match=1))
+                    is_searched = True
             if has_unapplied:
                 return resource_klass.objects.none()  # an entry it can't apply never leaves the others to widen it
+            if not is_searched and self.has_search_option() and self.is_search_options_on():
+                return queryset  # search options alone: all it has, as with no filter, indexed or not
             for ids in id_batches(queryset, 500):
                 # iterating on queryset because ES has max_clause limit default to 1024
                 pks += es_to_pks(es_id_in(search, ids).params(request_timeout=ES_REQUEST_TIMEOUT_ASYNC), len(ids))
@@ -1412,6 +1509,10 @@ class CollectionReference(models.Model):
     @staticmethod
     def is_expansion_locked_repo_version_on():
         return bool(Toggle.get(EXPANSION_LOCKED_REPO_VERSION_TOGGLE))
+
+    @staticmethod
+    def is_search_options_on():
+        return bool(Toggle.get(REFERENCE_SEARCH_OPTIONS_TOGGLE))
 
     @classmethod
     def atomic_when_locked(cls):
@@ -1897,6 +1998,7 @@ def default_expansion_parameters():
 class Expansion(VersionCompareMixin, BaseResourceModel):
     # expansions are rebuilt in place and are too dynamic to be worth persisting a changelog for
     PERSIST_CHANGELOG = False
+    COMPARES_HEAD_AS_NEWEST = False  # an expansion's is_head means it's the default, which can be the older one
     SYSTEM_VERSION_UNRESOLVED_TYPE = SYSTEM_VERSION_PARAMETER_TYPE
     REPO_VERSION_RELATIONS = (
         'explicit_source_versions', 'evaluated_source_versions',
@@ -1980,6 +2082,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     @property
     def is_default(self):
         return self.uri == self.collection_version.expansion_uri
+
+    def update_collection_counts(self):
+        # read again: this may have become the default expansion since it was loaded
+        version = Collection.objects.filter(id=self.collection_version_id, expansion_uri=self.uri).first()
+        if version:
+            version.update_children_counts()
 
     @property
     def expansion(self):
@@ -2203,6 +2311,19 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             entries.append((entry, evaluation.resolve(Source, url, namespace, version)[0]))
         return entries
 
+    def get_recorded_system_version(self, entry, version):
+        """The version of the entry's source this expansion recorded, if the entry names none; else the one it
+        resolves to now"""
+        url, named_version = ExpansionEvaluation.split_version(entry)
+        path = to_parent_uri(url.split('?')[0])  # as the resolver reads it
+        if not named_version and (is_canonical_uri(url) or f"{path.rstrip('/')}/" == version.versioned_object_url):
+            for relation in ('evaluated_source_versions', 'explicit_source_versions'):
+                recorded = getattr(self, relation).filter(
+                    uri__startswith=version.versioned_object_url, is_active=True).order_by('-id').first()
+                if recorded:
+                    return recorded
+        return version
+
     @classmethod
     def get_system_version_entry_repos(cls, value, namespace=None):
         """Each system-version entry with the repository it names and the version it asks for.
@@ -2318,6 +2439,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             for _system, version in self.resolve_system_version_entries(system_versions, namespace, evaluation):
                 # one an evaluation hides is answered as one not found
                 found = version if version.id and not (evaluation and evaluation.hides(version)) else None
+                if found and force_reevaluate and not is_adding_all:  # recorded versions are kept, so they apply
+                    found = self.get_recorded_system_version(_system, found)
                 # unresolved is None here too, as a reference resolving the same URL itself would get
                 _system_version_cache[f"{namespace or 'NONE'}-{_system}-NONE"] = found
                 if found:
@@ -3253,6 +3376,91 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 Expansion.objects.filter(id=expansion_id, health_is_current=False).update(health_is_current=None)
 
         transaction.on_commit(queue_recompute)
+
+    @staticmethod
+    def queue_reference_results_refresh(collection_version_id):
+        if get(settings, 'TEST_MODE', False):
+            refresh_reference_results(collection_version_id)
+            return
+
+        def queue_refresh():
+            try:
+                refresh_reference_results.apply_async((collection_version_id,), queue='indexing')
+            except Exception:  # pylint: disable=broad-except
+                logger.exception('Could not queue reference results of collection version %s', collection_version_id)
+
+        transaction.on_commit(queue_refresh)
+
+    @classmethod
+    def get_default_of(cls, collection_version_id):
+        return cls.objects.filter(
+            collection_version_id=collection_version_id, collection_version__expansion_uri=F('uri')
+        ).select_related('collection_version').first()
+
+    REFERENCE_RESULTS_ATTEMPTS = 3
+
+    def refresh_reference_results(self):
+        """The version's references get what this expansion, its default, evaluates them to under the versions it
+        recorded. Its members and records stay as they are"""
+        if not CollectionReference.is_expansion_locked_repo_version_on() and not self.built_with:
+            return  # references then keep the results they were saved with, whatever the default
+        for _ in range(self.REFERENCE_RESULTS_ATTEMPTS):
+            revision = Expansion.objects.filter(id=self.id).values_list('health_revision', flat=True).first()
+            results, resolved_at = self.evaluate_reference_results()
+            with transaction.atomic():
+                # locked in the order a switch takes them, so a switch or a build's start waits or is seen here
+                version = Collection.objects.select_for_update(no_key=True).filter(
+                    id=self.collection_version_id).first()
+                current = Expansion.objects.select_for_update(no_key=True).filter(id=self.id).values_list(
+                    'uri', 'health_revision', 'is_processing').first()
+                if not version or not current or version.expansion_uri != current[0] or current[2]:
+                    return  # no longer the default, or being built: the switch or the build writes them
+                if current[1] == revision:
+                    self.save_reference_results(results, resolved_at)
+                    # bumped, so a run that read the old results can't store its health as current
+                    Expansion.mark_health_not_current([self.id])
+                    break
+        else:
+            logger.warning('%s kept changing, so its references keep their results', self.uri)
+            return
+        self.update_health()
+
+    def evaluate_reference_results(self):
+        """({field: {reference id: resource ids}}, {reference id: last resolved at}), as an evaluation here writes them
+        back. Rolled back, so nothing is saved"""
+        version = self.collection_version
+        swap_head = bool(self.built_with) and not version.is_head
+        references = list(version.references.all())
+        for reference in references:
+            reference._async = swap_head  # pylint: disable=protected-access
+        with transaction.atomic():
+            self.add_references(references, index=False, force_reevaluate=True)
+            if swap_head:
+                version.replace_head_resources(self)
+            results = {field: self.get_stored_reference_results(field) for field in ('concepts', 'mappings')}
+            resolved_at = dict(version.references.values_list('id', 'last_resolved_at'))
+            transaction.set_rollback(True)
+        self.refresh_from_db()
+        return results, resolved_at
+
+    def get_stored_reference_results(self, field):
+        results = {}
+        for reference_id, resource_id in getattr(CollectionReference, field).through.objects.filter(
+                reference__collection_id=self.collection_version_id).values_list('reference_id', f'{field[:-1]}_id'):
+            results.setdefault(reference_id, set()).add(resource_id)
+        return results
+
+    def save_reference_results(self, results, resolved_at):
+        references = CollectionReference.objects.filter(
+            collection_id=self.collection_version_id).in_bulk(list(resolved_at))
+        for field, evaluated in results.items():
+            stored = self.get_stored_reference_results(field)
+            for reference_id, reference in references.items():
+                if stored.get(reference_id) != evaluated.get(reference_id):
+                    getattr(reference, field).set(evaluated.get(reference_id, ()))
+        for reference_id, reference in references.items():
+            if reference.last_resolved_at != resolved_at[reference_id]:
+                CollectionReference.objects.filter(id=reference_id).update(last_resolved_at=resolved_at[reference_id])
 
     @classmethod
     def mark_health_not_current(cls, expansion_ids):

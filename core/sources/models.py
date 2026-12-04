@@ -1,7 +1,9 @@
+import logging
 import uuid
 from collections import OrderedDict
+from datetime import timedelta
 
-from celery.states import FAILURE
+from celery.states import FAILURE, UNREADY_STATES
 from celery_once import AlreadyQueued
 from dirtyfields import DirtyFieldsMixin
 from django.conf import settings
@@ -19,7 +21,8 @@ from core.common.constants import HEAD, LATEST, VERSION_UNCOPYABLE_EXTRAS
 from core.common.fields import URIField
 from core.common.models import ConceptContainerModel, on_commit_reaching_write
 from core.common.tasks import update_mappings_source, index_source_concepts, index_source_mappings, \
-    sync_source_concept_vectors, index_source_public_access, index_dropped_source_children, update_active_count
+    sync_source_concept_vectors, index_source_public_access, index_dropped_source_children, update_active_count, \
+    populate_indexes, rebuild_indexes
 from core.common.utils import split_canonical, to_camel_case, chunks
 from core.common.validators import validate_non_negative
 from core.concepts.models import ConceptName, Concept, HierarchicalConcepts
@@ -31,6 +34,8 @@ from core.sources.constants import SOURCE_TYPE, SOURCE_VERSION_TYPE, HIERARCHY_R
     ISOLATED_VERSION_TARGET_MISMATCH, CONTENT_TYPE_SUPPLEMENT, SUPPLEMENTS_REQUIRED, SUPPLEMENTS_FORMAT, \
     SEED_MEMBERS_WRITTEN, SEED_RELEASE_INDEXED, SEED_STAGE
 from core.tasks.models import Task
+
+logger = logging.getLogger('oclapi')
 
 
 class CloneLimitExceeded(Exception):
@@ -1490,18 +1495,91 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             id__in=Mapping.sources.through.objects.filter(source_id=self.id).values_list('mapping_id', flat=True)
         )
 
+    MAPPING_BREAKDOWN_FACETS = ('mapType', 'toConceptSource', 'fromConceptSource', 'updatedBy')
+    ABANDONED_TASK_AGE = timedelta(days=1)
+    INDEX_REFILL_TASKS = (populate_indexes.name, rebuild_indexes.name)
+
+    @property
+    def concepts_distribution(self):
+        return {'active': self.active_concepts, **self.get_cached_breakdown('concepts')}
+
     @property
     def mappings_distribution(self):
-        facets = self.get_mapping_facets()
+        return {'active': self.active_mappings, **self.get_cached_breakdown('mappings')}
 
+    def get_mappings_breakdown(self):
+        facets = self.get_mapping_facets(only=self.MAPPING_BREAKDOWN_FACETS)
         return {
-            'active': self.active_mappings,
             'retired': self.retired_mappings_count,
             'map_type': self._to_clean_facets(facets.mapType or []),
             'to_concept_source': self._to_clean_facets(facets.toConceptSource or []),
             'from_concept_source': self._to_clean_facets(facets.fromConceptSource or []),
             'contributors': self._to_clean_facets(facets.updatedBy or [])
         }
+
+    @property
+    def is_breakdown_cacheable(self):
+        return bool(self.released and not self.is_head)
+
+    def get_breakdown_cache(self, resources):
+        from core.repos.models import RepoCache
+        # the version's list cache key, so whatever clears its lists drops this too
+        return RepoCache(getattr(self, f'get_{resources}_cache_keys')()[0])
+
+    def get_cached_breakdown(self, resources):
+        """A release's breakdown is the same for every viewer until its members are recounted or indexed again."""
+        if not self.is_breakdown_cacheable:
+            return self.compute_breakdown(resources)
+        repo_cache = self.get_breakdown_cache(resources)
+        key = repo_cache.get_key()  # before anything it's computed from
+        cached = repo_cache.get(key) or {}
+        if cached and cached['active'] == getattr(self, f'active_{resources}'):
+            return cached['breakdown']
+        if self.is_index_changing(resources):  # read first: indexing can end while this is computed
+            return self.compute_breakdown(resources)
+        return self.compute_and_cache_breakdown(resources, key)
+
+    def compute_breakdown(self, resources):
+        return getattr(self, f'get_{resources}_breakdown')()
+
+    def compute_and_cache_breakdown(self, resources, key):
+        """Saves the breakdown, at a key read before it was computed, unless part of the index didn't answer"""
+        self.has_partial_facets = False
+        breakdown = self.compute_breakdown(resources)
+        if not self.has_partial_facets:
+            self.get_breakdown_cache(resources).save(
+                key, {'active': getattr(self, f'active_{resources}'), 'breakdown': breakdown})
+        return breakdown
+
+    def is_index_changing(self, resources):
+        """Whether the version, the index of these members or a whole index is still being written"""
+        if self.is_processing:
+            return True
+        task = getattr(self, f'get_index_{resources}_task')()
+        if task and task.state in UNREADY_STATES and task.created_at > timezone.now() - self.ABANDONED_TASK_AGE:
+            return True
+        return self.is_any_index_refilling()
+
+    @classmethod
+    def is_any_index_refilling(cls):
+        return Task.objects.filter(
+            name__in=cls.INDEX_REFILL_TASKS, state__in=UNREADY_STATES,
+            created_at__gt=timezone.now() - cls.ABANDONED_TASK_AGE).exists()
+
+    def warm_breakdown(self, resources):
+        """Caches a release's breakdown once its members are indexed, so its first viewer doesn't wait for it."""
+        try:
+            key = self.get_breakdown_cache(resources).get_key()
+            self.refresh_from_db(fields=['released', f'active_{resources}'])
+            if key and self.is_breakdown_cacheable and not self.is_any_index_refilling():
+                self.compute_and_cache_breakdown(resources, key)
+        except Exception:  # pylint: disable=broad-except
+            logger.exception('Could not cache the %s summary of source %s', resources, self.id)
+
+    @classmethod
+    def forget_breakdown(cls, resources, source_ids):
+        for source in cls.objects.filter(id__in=source_ids):
+            source.get_breakdown_cache(resources).forget()
 
     def _get_resource_facet_filters(self, filters=None):
         _filters = {

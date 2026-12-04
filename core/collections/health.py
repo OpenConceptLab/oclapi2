@@ -11,7 +11,7 @@ from core.collections.constants import REFERENCE_VALUESET_NOT_EXPANDED, UNRESOLV
 from core.common.constants import HEAD
 from core.common.utils import drop_version
 
-RULES_VERSION = 2
+RULES_VERSION = 3
 
 # member classes
 RELEASE = 'release'
@@ -35,6 +35,8 @@ UNRESOLVED_REFERENCES = 'unresolved_references'
 # the reasons get_reasons adds before unresolved_references, in its order
 REASONS_BEFORE_UNRESOLVED = (
     'inconsistent_resolution', 'duplicate_repo_versions', 'locked_version_deleted', 'resource_versioned_references')
+# reasons listed as information: they don't make an expansion unhealthy
+INFORMATION_REASONS = ('resource_versioned_references',)
 RESOURCE_TYPES = ('concepts', 'mappings')
 MEMBER_REASONS = (
     # references can't resolve to an unreleased version yet, so its owner needs to see it
@@ -55,6 +57,8 @@ class ExpansionHealth:
         self.collection_version = expansion.collection_version
         # {include reference id: keys of the resolved repo versions its classified members came from}
         self.versions_used_by_reference = {}
+        # repositories of the members a resource-versioned reference names that only HEAD, and no release, holds
+        self.pinned_head_repositories = set()
         # {include reference id: the repo versions it resolved to}, filled for the references a classification needs
         self._resolved = {}
         self._pinned_versions = {}
@@ -375,6 +379,8 @@ class ExpansionHealth:
         if holders:
             # a pinned member is in HEAD if HEAD is among its repository's holders; a resolved one if all are HEAD
             in_head = (any if is_pinned else all)(version.version == HEAD for version in holders)
+            if is_pinned and in_head:
+                self.pinned_head_repositories.update(drop_version(version.uri) for version in holders)
             return HEAD_MEMBER if in_head else UNRELEASED, holder_keys
         # a pinned member's repository versions are all candidates, so none holding it leaves it interim
         return (MISMATCH if not is_pinned and member_id in released_or_head_ids else INTERIM), holder_keys
@@ -444,7 +450,8 @@ class ExpansionHealth:
             if len(used_keys) > 1 and not set.intersection(*used_keys))
 
     def get_head_resolved_repositories(self):
-        return sorted({
+        """Those references resolved to at HEAD, or pin a version of that no release holds; read after classify"""
+        return sorted(self.pinned_head_repositories | {
             drop_version(version.uri) for versions in self.resolved_versions.values() for version in versions
             if version.version == HEAD
         })
@@ -518,7 +525,7 @@ class ExpansionHealth:
         head_resolved = self.get_head_resolved_repositories()
         if not total:
             state = EMPTY
-        elif reasons:
+        elif has_problem(reasons):
             state = UNHEALTHY
         elif head_resolved:
             state = HEAD_RESOLVED
@@ -533,6 +540,10 @@ class ExpansionHealth:
             'rules_version': RULES_VERSION,
             'computed_at': timezone.now().isoformat(),
         }
+
+
+def has_problem(reasons):
+    return any(reason.get('code') not in INFORMATION_REASONS for reason in reasons)
 
 
 def count_value_set_references(value_sets):
@@ -586,7 +597,7 @@ def get_health_for(health, access):
             ), len(kept))
             kept.insert(position, {'code': UNRESOLVED_REFERENCES, 'count': hidden_entries})
     state = health.get('state')
-    if state == UNHEALTHY and not kept:
+    if state == UNHEALTHY and not has_problem(kept):
         state = HEAD_RESOLVED if health.get('head_resolved_repositories') else HEALTHY
     return {**health, 'state': state, 'reasons': kept}
 
