@@ -846,7 +846,7 @@ class CodeReferenceBatchTest(OCLTestCase):
         self.assertEqual(one_by_one, [])
         self.assertTrue(snapshot['indexed_excluded'])
 
-    def test_code_references_ask_for_the_rules_only_for_a_code_with_no_exact_match(self):
+    def test_code_references_ask_for_the_rules_once(self):
         collection = OrganizationCollectionFactory()
         expansion = ExpansionFactory(collection_version=collection, mnemonic='e1')
 
@@ -868,9 +868,9 @@ class CodeReferenceBatchTest(OCLTestCase):
         add('b')
         build()  # later builds clear what the one before found
         reads, queries, codes = build()
-        self.assertEqual((reads, codes), (0, {'a', 'b'}))
+        self.assertEqual((reads, codes), (1, {'a', 'b'}))  # to record which rules it was built under
         Source.objects.filter(id=self.v1.id).update(case_sensitive=False)
-        self.assertEqual(build(), (0, queries, {'a', 'b'}))  # every code matches exactly: nothing more is asked
+        self.assertEqual(build(), (1, queries, {'a', 'b'}))  # every code matches exactly: nothing more is asked
         add('A')
         reads, _, codes = build()
         self.assertEqual((reads, codes), (1, {'a', 'b'}))  # the rules are off: no match ignoring case
