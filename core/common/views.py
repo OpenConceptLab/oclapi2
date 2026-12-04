@@ -1423,12 +1423,7 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         results = self.__apply_scope_filters(results)
 
         sort_attrs = self._get_sort_attribute()
-        is_ranked_by_score = has_search_string and (
-            not sort_attrs or (
-                '_score' in get(sort_attrs, '0', {}) and
-                get(sort_attrs, '0._score.order') == 'desc'
-            )
-        )
+        is_ranked_by_score = has_search_string and self.is_sorted_by_score_only(sort_attrs)
         if is_ranked_by_score and self.is_concept_document():
             search_str = self.get_search_string(lower=False)
             results = results.extra(
@@ -1460,14 +1455,24 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
                   }
                 }, self.get_verified_concept_rescore()]
             )
-        if sort and is_ranked_by_score and (
-                self.is_concept_container_document_model() or self.is_repo_document_model()):
-            results = results.extra(rescore=self.get_repo_rescore())
+        if sort and is_ranked_by_score:
+            results = self.apply_repo_rescore(results)
         if fields and highlight and self.request.query_params.get(INCLUDE_SEARCH_META_PARAM) in get_truthy_values():
             results = results.highlight(*self.clean_fields_for_highlight(fields))
         results = self.scope_map_codes(
             results.source(excludes=['_synonyms_embeddings', '_embeddings']), self.map_codes_release)
         return results.sort(*sort_attrs) if sort else results
+
+    @staticmethod
+    def is_sorted_by_score_only(sort_attrs):
+        """ES accepts a rescore only when the whole sort is the descending score, so another sort entry rules it out"""
+        return len(sort_attrs) == 1 and get(sort_attrs, '0._score.order') == 'desc'
+
+    def apply_repo_rescore(self, results):
+        """Ranks the verified repositories first (ocl_issues#3027); a no-op for any other document"""
+        if self.is_concept_container_document_model() or self.is_repo_document_model():
+            return results.extra(rescore=self.get_repo_rescore())
+        return results
 
     @staticmethod
     def get_verified_concept_rescore():

@@ -85,6 +85,15 @@ class RepoVerifiedSearchTest(OCLAPITestCase):
 
         self.assertEqual(self.get_ids('/sources/', sortDesc='name'), ['source-b', 'source-a', 'source-c'])
 
+    def test_a_sort_by_score_and_another_field_is_accepted(self):
+        """ES rejects a rescore beside a sort that is not the score alone, so the ranking steps aside"""
+        self.make_repos()
+
+        expected_total = {'/sources/': 3, '/collections/': 3, '/repos/': 6}
+        for path, total in expected_total.items():
+            with self.subTest(path=path):
+                self.assertEqual(len(self.get_ids(path, sortDesc='score,name')), total)
+
     def test_an_exact_id_match_ranks_above_the_verified_repos(self):
         for key, (factory, _) in REPOS.items():
             with self.subTest(repo=key):
