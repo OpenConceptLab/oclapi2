@@ -49,7 +49,7 @@ from core.common.constants import HEAD
 from core.common.db_functions import ImmutableUnaccent
 from core.common.fhir_helpers import language_key, repository_prefixes
 from core.common.mixins import CustomPaginator
-from core.common.utils import split_canonical, to_int
+from core.common.utils import one_snapshot, split_canonical, to_int
 from core.concepts.models import Concept
 from core.fhir import mapping_index, outcomes
 from core.fhir.constants import CONTROL_PARAMETERS, SEARCH_TOO_COSTLY
@@ -577,7 +577,7 @@ def page_size(query):
     return settings.FHIR_SEARCH_MAX_COUNT if count is None else min(count, settings.FHIR_SEARCH_MAX_COUNT)
 
 
-def within_search_timeout(build, too_costly=SEARCH_TOO_COSTLY, deadline=None, margin=0, one_snapshot=False):
+def within_search_timeout(build, too_costly=SEARCH_TOO_COSTLY, deadline=None, margin=0, snapshot=False):
     """
     build() within FHIR_SEARCH_TIMEOUT_MS in all (or by `deadline`, a time.monotonic() one): each query it runs may
     take only the time the search has left, so a search of several queries is bounded as a whole. With `margin`
@@ -588,7 +588,7 @@ def within_search_timeout(build, too_costly=SEARCH_TOO_COSTLY, deadline=None, ma
     which may undo it, has it set again. A query the database cancels, or one with no time left, makes the answer too
     costly (422), saying `too_costly`: the search's wording by default (an operation passes its own). Inside a
     transaction (tests) the timeout would outlive the search, so it isn't set there.
-    one_snapshot: every query reads the database as it was at the first one, whatever is saved meanwhile.
+    With `snapshot`, its queries all read the database as it was at the first one (one_snapshot).
     """
     if connection.vendor != 'postgresql' or connection.in_atomic_block:
         return build()
@@ -615,10 +615,7 @@ def within_search_timeout(build, too_costly=SEARCH_TOO_COSTLY, deadline=None, ma
 
     connection.evaluation_statement_timeout = None
     try:
-        with transaction.atomic(), connection.execute_wrapper(within_time_left):
-            if one_snapshot:
-                with connection.cursor() as cursor:
-                    cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+        with one_snapshot() if snapshot else transaction.atomic(), connection.execute_wrapper(within_time_left):
             return build()
     except OperationalError as ex:
         if getattr(ex.__cause__, 'pgcode', None) != errorcodes.QUERY_CANCELED:
