@@ -120,6 +120,14 @@ class AbstractLocalizedText(ChecksumModel):
         return self.type in LOCALES_SEARCH_INDEX_TERM
 
 
+def in_order(locales):
+    """
+    A concept's names or descriptions as written, by id. Read without an order they come in the table's, which changes
+    when one is written again. From those a list prefetched, if it did.
+    """
+    return sorted(locales.all(), key=lambda locale: locale.id)
+
+
 class ConceptDescription(AbstractLocalizedText):
     concept = models.ForeignKey('concepts.Concept', on_delete=models.CASCADE, related_name='descriptions')
 
@@ -382,7 +390,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
 
     def preferred_name_in(self, locale):
         """Its preferred name in `locale` that isn't retired, else None: from its names, which a list can prefetch."""
-        return next((name for name in self.names.all()
+        return next((name for name in in_order(self.names)
                      if name.locale_preferred and not name.retired and name.locale == locale), None)
 
     @property
