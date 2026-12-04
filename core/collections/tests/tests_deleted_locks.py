@@ -106,7 +106,8 @@ class DeletedLockTest(OCLTestCase):
         health = Expansion.objects.get(id=self.expansion.id).update_health()
         return next(reason for reason in health['reasons'] if reason['code'] == 'locked_version_deleted')
 
-    def test_health_counts_but_does_not_name_another_owners_private_version(self):
+    def test_health_keeps_a_private_version_apart(self):
+        """Who reads it decides whether it's named (tests_expansion_health_names.py)."""
         private = OrganizationSourceFactory(public_access=ACCESS_TYPE_NONE)
         private_release = OrganizationSourceFactory(
             mnemonic=private.mnemonic, organization=private.organization, version='v1', released=True,
@@ -116,19 +117,9 @@ class DeletedLockTest(OCLTestCase):
         private_release.delete()
         self.v1.delete()
 
-        self.assertEqual(
-            self.deleted_lock_reason(), {'code': 'locked_version_deleted', 'count': 2, 'versions': [self.v1.uri]})
-
-    def test_health_names_the_collection_owners_own_private_version(self):
-        own = OrganizationSourceFactory(organization=self.collection.organization, public_access=ACCESS_TYPE_NONE)
-        own_release = OrganizationSourceFactory(
-            mnemonic=own.mnemonic, organization=own.organization, version='v1', released=True,
-            public_access=ACCESS_TYPE_NONE)
-        self.expansion.evaluated_source_versions.add(own_release)
-
-        own_release.delete()
-
-        self.assertEqual(self.deleted_lock_reason()['versions'], [own_release.uri])
+        self.assertEqual(self.deleted_lock_reason(), {
+            'code': 'locked_version_deleted', 'count': 2, 'versions': [self.v1.uri],
+            'private_versions': [private_release.uri]})
 
     def test_health_counts_a_version_recorded_twice_once(self):
         self.expansion.evaluated_source_versions.add(self.v1)

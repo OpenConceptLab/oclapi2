@@ -11,7 +11,7 @@ from core.collections.constants import REFERENCE_VALUESET_NOT_EXPANDED, UNRESOLV
 from core.common.constants import HEAD
 from core.common.utils import drop_version
 
-RULES_VERSION = 3
+RULES_VERSION = 4
 
 # member classes
 RELEASE = 'release'
@@ -457,13 +457,11 @@ class ExpansionHealth:
         })
 
     def get_deleted_locks(self):
-        """How many locked versions were deleted, each once, and the URLs of those the collection's owner could see.
-        Health is stored, not computed per viewer, so another owner's private version is counted, not named"""
-        entries = {entry['url']: entry for entry in self.expansion.deleted_locked_repo_versions or []}
-        owner_url = self.collection_version.parent_url
-        named = sorted(
-            url for url, entry in entries.items() if entry.get('public') or entry.get('owner_url') == owner_url)
-        return len(entries), named
+        """The URLs of the locked versions that were deleted, each once: those that were public, and the others. Health
+        is stored, not computed per viewer, so who reads it decides which it names (name_deleted_versions)"""
+        is_public = {entry['url']: entry.get('public') for entry in self.expansion.deleted_locked_repo_versions or []}
+        return [url for url in sorted(is_public) if is_public[url]], [
+            url for url in sorted(is_public) if not is_public[url]]
 
     def get_reasons(self, member_counts, head_counts):
         reasons = []
@@ -479,8 +477,9 @@ class ExpansionHealth:
             uri for uri, (version_ids, from_unversioned) in repositories.items()
             if len(version_ids) > 1 and from_unversioned)
         add('duplicate_repo_versions', len(duplicates), repositories=duplicates)
-        deleted_count, deleted_named = self.get_deleted_locks()
-        add('locked_version_deleted', deleted_count, versions=deleted_named)
+        public, private = self.get_deleted_locks()
+        add('locked_version_deleted', len(public + private), versions=public,
+            **({'private_versions': private} if private else {}))
         add('resource_versioned_references', len(
             [reference for reference in self.references if reference.is_resource_versioned]))
         unresolved = self.expansion.unresolved_repo_versions or []
@@ -558,6 +557,49 @@ def get_health_value_set_urls(health):
         for url in value_set.get('version_urls') or []]
 
 
+def get_health_repository_urls(health):
+    """URLs of the repositories a stored health names: those it resolved at HEAD or at several versions"""
+    health = health or {}
+    return [
+        *(health.get('head_resolved_repositories') or []), *(health.get('multiple_named_versions') or []),
+        *(url for reason in health.get('reasons') or [] for url in reason.get('repositories') or [])]
+
+
+def get_health_urls(health):
+    """Every URL whose access decides what a stored health names, for ValueSetViewAccess to read at once"""
+    return get_health_value_set_urls(health) + get_health_repository_urls(health) + [
+        drop_version(url) for reason in (health or {}).get('reasons') or [] for url in reason.get('versions') or []]
+
+
+def without_hidden_repositories(health, access):
+    """A stored health that names the repositories the reader can view. Its state and counts are the expansion's own"""
+    urls = get_health_repository_urls(health)
+    access.prime_urls(urls)
+    if all(access.can_view_url(url) for url in urls):
+        return health
+
+    def keep(named):
+        return [url for url in named or [] if access.can_view_url(url)]
+    return {
+        **health,
+        'head_resolved_repositories': keep(health.get('head_resolved_repositories')),
+        'multiple_named_versions': keep(health.get('multiple_named_versions')),
+        'reasons': [
+            {**reason, 'repositories': keep(reason['repositories'])} if 'repositories' in reason else reason
+            for reason in health.get('reasons') or []]}
+
+
+def name_deleted_versions(reason, access, rules_version):
+    """The reason that counts deleted versions, with those the reader may know. They can't be asked any more: one that
+    was public shows to who can view its repository, and any to its repository's owner or organization's members"""
+    versions = reason.get('versions') or []
+    public = versions if (rules_version or 0) >= 4 else []  # before, they were one list, whatever their access was
+    return {
+        **{key: value for key, value in reason.items() if key != 'private_versions'},
+        'versions': sorted(url for url in versions + (reason.get('private_versions') or []) if access.is_staff or (
+            url in public and access.can_view_url(drop_version(url))) or access.is_insider_of_url(url))}
+
+
 def can_view_value_set(value_set, access):
     """Only if the reader can view every version it names, as the unresolved entry's reason is shown"""
     urls = value_set.get('version_urls') or []
@@ -568,8 +610,20 @@ def get_health_for(health, access):
     """Stored health as one reader may see it: a value set they can't view answers as not found, so it isn't counted
     as one without expansion, and any unresolved entry it left counts as unresolved. The state follows the reasons
     left. Health stored before it named its value sets counts none, except for staff"""
-    reasons = (health or {}).get('reasons')
-    if not reasons or access.is_staff or all(reason.get('code') != VALUE_SET_WITHOUT_EXPANSION for reason in reasons):
+    if not health:
+        return health
+    if any(reason.get('code') == 'locked_version_deleted' for reason in health.get('reasons') or []):
+        health = {**health, 'reasons': [
+            name_deleted_versions(reason, access, health.get('rules_version'))
+            if reason.get('code') == 'locked_version_deleted' else reason for reason in health['reasons']]}
+    if access.is_staff:
+        return health
+    return without_hidden_repositories(with_hidden_value_sets_unresolved(health, access), access)
+
+
+def with_hidden_value_sets_unresolved(health, access):
+    reasons = health.get('reasons')
+    if not reasons or all(reason.get('code') != VALUE_SET_WITHOUT_EXPANSION for reason in reasons):
         return health
     access.prime_urls(get_health_value_set_urls(health))
     kept, hidden_entries = [], 0
@@ -613,6 +667,7 @@ class ValueSetViewAccess:
         self._by_id = {}
         self._head_public = {}
         self._organization_ids = None
+        self._owner_urls = None
 
     @classmethod
     def for_context(cls, context):
@@ -635,15 +690,20 @@ class ValueSetViewAccess:
         return self._organization_ids
 
     def prime_urls(self, urls):
-        """Reads the active versions at these URLs; one not found can't be viewed"""
+        """Reads the active versions at these URLs, of collections and sources; one not found can't be viewed"""
         from core.collections.models import Collection
+        from core.sources.models import Source
         missing = {url for url in urls if url and url not in self._by_url}
         if not missing:
             return
-        versions = {version.uri: version for version in Collection.objects.filter(uri__in=missing, is_active=True)}
+        source_urls = {url for url in missing if url.split('/')[3:4] == ['sources']}
+        viewable_sources = set(Source.get_viewable(
+            Source.objects.filter(uri__in=source_urls, is_active=True), self.user).values_list('uri', flat=True))
+        versions = {version.uri: version for version in Collection.objects.filter(
+            uri__in=missing - source_urls, is_active=True)}
         self.prime_versions(versions.values())
         for url in missing:
-            self._by_url[url] = url in versions and self.can_view(versions[url])
+            self._by_url[url] = url in viewable_sources or (url in versions and self.can_view(versions[url]))
 
     @staticmethod
     def head_key(version):
@@ -680,17 +740,23 @@ class ValueSetViewAccess:
 
     def can_view(self, version):
         if version.id not in self._by_id:
-            user = self.user
-            if self.is_staff or self.is_publicly_viewable(version):
-                can_view = True
-            elif not getattr(user, 'is_authenticated', False):
-                can_view = False
-            elif version.organization_id:
-                can_view = version.organization_id in self.organization_ids
-            else:
-                can_view = version.user_id == user.id
-            self._by_id[version.id] = can_view
+            self._by_id[version.id] = self.is_staff or self.is_publicly_viewable(version) or self.is_insider(version)
         return self._by_id[version.id]
+
+    def is_insider(self, version):
+        """Whether they own the version's repository, or belong to the organization that does"""
+        if not getattr(self.user, 'is_authenticated', False):
+            return False
+        return version.organization_id in self.organization_ids if version.organization_id else (
+            version.user_id == self.user.id)
+
+    def is_insider_of_url(self, url):
+        """The same for the URL of a repository that can be gone"""
+        if not getattr(self.user, 'is_authenticated', False):
+            return False
+        if self._owner_urls is None:
+            self._owner_urls = {self.user.uri, *self.user.organizations.values_list('uri', flat=True)}
+        return '/'.join([*url.split('/')[:3], '']) in self._owner_urls
 
     def can_view_url(self, url):
         if not url:
