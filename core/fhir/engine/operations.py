@@ -239,7 +239,8 @@ def timed_answer(operation, parameters, context):
     again only once that has dropped by the evaluation's margin (STATEMENT_TIMEOUT_MARGIN): a query the database
     cancels makes it too costly."""
     return within_search_timeout(lambda: answer_of(operation, parameters, context), messages.text('too_slow'),
-                                 deadline=context.deadline, margin=STATEMENT_TIMEOUT_MARGIN)
+                                 deadline=context.deadline, margin=STATEMENT_TIMEOUT_MARGIN,
+                                 parallel_hash=False)  # as stored $expand's are
 
 
 WORKSPACE_OFF = ("This server doesn't evaluate terminology resources carried in a request now (tx-resource, or an "
