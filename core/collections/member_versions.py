@@ -40,8 +40,9 @@ expansion that already keeps versions apart. Until then, an exclusion removes th
 - Readers (health, comparison, FHIR's $expand) take a member with no membership left (its source version was
   deleted) as one whose version isn't known.
 - An add to an expansion built under other rules (the switch turned on or off since) rebuilds it, keeping the versions
-  it locked: an add alone would keep what the other rules made. A build without the rules never touches the memberships
-  of one built under them: it clears versions_apart, and the next build under the rules clears them.
+  it locked (under the rules, those its references still use): an add alone would keep what the other rules made. A
+  build without the rules never touches the memberships of one built under them: it clears versions_apart, and the next
+  build under the rules clears them.
 """
 from functools import reduce
 from operator import or_

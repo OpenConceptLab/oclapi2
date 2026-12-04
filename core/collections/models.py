@@ -2927,7 +2927,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """`evaluation`, an ExpansionEvaluation, is what its references and parameters resolve under while it
         evaluates them. Without one, each resolves under its own default, as before. One open at request time
         indexes nothing and writes nothing back to the references or to health. `keep_locks`: rebuilt from scratch,
-        it keeps the versions it evaluated, as an add would"""
+        it keeps the versions it evaluated, as an add would; keeping versions apart, those its references still use"""
         is_request_time = bool(evaluation and evaluation.is_request_time)
         if is_request_time:
             evaluation.check_own(self)
@@ -3337,6 +3337,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         self.explicit_source_versions.add(*compact(explicit_system_versions))
         self.evaluated_collection_versions.add(*compact(evaluated_valueset_versions))
         self.evaluated_source_versions.add(*compact(evaluated_system_versions))
+        if keep_locks and kept.on:
+            # rebuilt from all its references: a lock none of them used goes, as it would count as a version in use
+            self.evaluated_collection_versions.set(compact(evaluated_valueset_versions))
+            self.evaluated_source_versions.set(compact(evaluated_system_versions))
         # merged into the stored row, not this copy, so what a delete dropped meanwhile stays dropped
         stored_unresolved_repo_versions = list(Expansion.objects.filter(id=self.id).values_list(
             'unresolved_repo_versions', flat=True).first() or [])
