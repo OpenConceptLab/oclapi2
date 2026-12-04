@@ -540,7 +540,7 @@ class ConcurrentMakePrivateTest(MakePrivateTestMixin, OCLAPITestCase):
                 ('delete', f'members/{member.username}/', None, OrganizationMemberView, {})):
             Organization.objects.filter(id=self.org.id).update(
                 public_access=ACCESS_TYPE_VIEW, name='Name', text='Text', overview={'a': 1}, logo_path='logo.png',
-                extras={'k': 'v'})
+                extras={'k': 'v'}, updated_by=member)
             loads = 'initial' if view_class is OrganizationMemberView else 'get_object'
             with self.subTest(method=method, path=path), self.made_private_after(
                     view_class, self.org, loads, **others):
@@ -548,6 +548,8 @@ class ConcurrentMakePrivateTest(MakePrivateTestMixin, OCLAPITestCase):
                 self.assertIn(response.status_code, (200, 204))
                 self.assert_kept_private(self.org, response, response.status_code)
                 self.assertEqual({field: getattr(self.org, field) for field in others}, {**others, **changed})
+                if changed:
+                    self.assertEqual(self.org.updated_by, self.user)
 
     def test_an_org_update_that_sends_no_access_keeps_an_org_made_private_after_it_was_read(self):
         from core.orgs.views import OrganizationDetailView
