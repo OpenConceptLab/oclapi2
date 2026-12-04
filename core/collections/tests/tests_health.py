@@ -89,7 +89,7 @@ class ExpansionHealthTest(OCLTestCase):
         self.assertEqual(health['reasons'], [])
         self.assertEqual(health['members']['concepts'][RELEASE], 1)
         # a literal, so a change of rules has to bump it knowingly
-        self.assertEqual(health['rules_version'], 4)
+        self.assertEqual(health['rules_version'], 5)
 
     def test_member_of_head_makes_the_expansion_head_resolved(self):
         concept = ConceptFactory(parent=self.source)
@@ -359,6 +359,39 @@ class ExpansionHealthTest(OCLTestCase):
         self.assertNotIn('inconsistent_resolution', reasons)
         self.assertEqual(health['multiple_named_versions'], [])
 
+    def test_a_version_a_reference_names_beside_the_one_ocl_chose_is_information_only(self):
+        concept, other = ConceptFactory(parent=self.source), ConceptFactory(parent=self.source)
+        version, other_version = concept.get_latest_version(), other.get_latest_version()
+        v1, v2 = self.release('v1', version), self.release('v2', version, other_version)
+        self.expansion.explicit_source_versions.add(v1)
+        self.expansion.evaluated_source_versions.add(v2)
+        self.reference(concept, version, version='v1')
+        self.reference(other, other_version)
+
+        health = self.health()
+        self.assertEqual(health['state'], HEALTHY)
+        self.assertEqual(health['reasons'], [])
+        self.assertEqual(health['multiple_named_versions'], [self.source.uri])
+
+        # a second version OCL chose is recorded twice, whatever the references name
+        self.expansion.evaluated_source_versions.add(v1)
+        health = self.health()
+        self.assertEqual(self.reason_codes(health), {'duplicate_repo_versions': 1})
+        self.assertEqual(health['multiple_named_versions'], [])
+
+    def test_a_value_set_version_a_reference_names_beside_the_one_ocl_chose_is_information_only(self):
+        version = ConceptFactory(parent=self.source).get_latest_version()
+        value_set = OrganizationCollectionFactory(organization=self.source.organization)
+        v1, v2 = self.value_set_release(value_set, 'v1', version), self.value_set_release(value_set, 'v2', version)
+        self.expansion.explicit_collection_versions.add(v1)
+        self.expansion.evaluated_collection_versions.add(v2)
+        self.value_set_reference(v1.uri, version)
+        self.value_set_reference(value_set.uri, version)
+
+        health = self.health()
+        self.assertEqual(health['reasons'], [])
+        self.assertEqual(health['multiple_named_versions'], [value_set.uri])
+
     def test_unversioned_references_taking_members_from_different_versions_are_inconsistent(self):
         first, second = ConceptFactory(parent=self.source), ConceptFactory(parent=self.source)
         first_version, second_version = first.get_latest_version(), second.get_latest_version()
@@ -386,10 +419,10 @@ class ExpansionHealthTest(OCLTestCase):
         self.assertEqual(health['state'], UNHEALTHY)
         self.assertEqual(self.reason_codes(health), {'unreleased_versions': 1})
 
-    def mapping_reference(self, mapping, *members):
+    def mapping_reference(self, mapping, *members, **kwargs):
         reference = CollectionReference(
             expression=f'{self.source.uri}mappings/{mapping.mnemonic}/', collection=self.collection,
-            system=self.source.uri, code=mapping.mnemonic, reference_type='mappings')
+            system=self.source.uri, code=mapping.mnemonic, reference_type='mappings', **kwargs)
         reference.save()
         reference.mappings.add(*members)
         self.expansion.mappings.add(*members)
@@ -414,6 +447,56 @@ class ExpansionHealthTest(OCLTestCase):
         self.assertEqual(health['members']['mappings'][RELEASE], 1)
         mismatch = next(reason for reason in health['reasons'] if reason['code'] == 'version_mismatches')
         self.assertEqual((mismatch['head_concept'], mismatch['head_mapping']), (0, 1))
+
+    def changed_mapping(self):
+        """A mapping that changed between two releases: its old version is in v1, its new one in v2"""
+        from_concept, to_concept = ConceptFactory(parent=self.source), ConceptFactory(parent=self.source)
+        mapping = MappingFactory(parent=self.source, from_concept=from_concept, to_concept=to_concept)
+        old, new = (MappingFactory(
+            parent=self.source, versioned_object=mapping, mnemonic=mapping.mnemonic, version=version,
+            from_concept=from_concept, to_concept=to_concept) for version in ('old', 'new'))
+        return mapping, old, new, self.release('v1', old), self.release('v2', new)
+
+    def test_references_that_name_two_releases_of_a_changed_mapping_do_not_disagree(self):
+        mapping, old, new, v1, v2 = self.changed_mapping()
+        self.expansion.explicit_source_versions.add(v1, v2)
+        self.mapping_reference(mapping, old, version='v1')
+        self.mapping_reference(mapping, new, version='v2')
+        # an expansion keeps a mapping once, in its newest version
+        self.expansion.mappings.remove(old)
+
+        health = self.health()
+        self.assertEqual(health['reasons'], [])
+        self.assertEqual(health['state'], HEALTHY)
+        self.assertEqual(health['members']['mappings'][RELEASE], 1)
+
+    def test_a_reference_that_names_an_older_release_does_not_disagree_with_the_one_ocl_chose(self):
+        mapping, old, new, v1, v2 = self.changed_mapping()
+        self.expansion.explicit_source_versions.add(v1)
+        self.expansion.evaluated_source_versions.add(v2)
+        self.mapping_reference(mapping, old, version='v1')
+        self.mapping_reference(mapping, new)
+        self.expansion.mappings.remove(old)
+
+        self.assertEqual(self.health()['reasons'], [])
+
+    def test_a_reference_ocl_resolved_to_an_older_release_still_disagrees_about_a_changed_mapping(self):
+        mapping, old, new, v1, v2 = self.changed_mapping()
+        self.expansion.evaluated_source_versions.add(v1)
+        self.expansion.explicit_source_versions.add(v2)
+        self.mapping_reference(mapping, old)
+        self.mapping_reference(mapping, new, version='v2')
+        self.expansion.mappings.remove(old)
+
+        # a rebuild moves it to the newer release
+        self.assertEqual(self.reason_codes(self.health()), {'ambiguous_members': 1})
+
+    def test_a_mapping_no_named_release_holds_stays_a_mismatch(self):
+        mapping, _, new, v1, _ = self.changed_mapping()
+        self.expansion.explicit_source_versions.add(v1)
+        self.mapping_reference(mapping, new, version='v1')
+
+        self.assertEqual(self.reason_codes(self.health()), {'version_mismatches': 1})
 
     def test_two_versions_named_by_versioned_references_are_information_only(self):
         concept = ConceptFactory(parent=self.source)
@@ -577,6 +660,30 @@ class ExpansionHealthTest(OCLTestCase):
         self.assertIn(release.id, expansion.evaluated_source_versions.values_list('id', flat=True))
         classes = ExpansionHealth(expansion).classify('concepts')
         self.assertEqual({member_class for member_class, _, _ in classes.values()}, {RELEASE})
+
+    def test_a_build_from_references_that_name_releases_beside_one_that_names_none_is_healthy(self):
+        mapping, old, new, v1, v2 = self.changed_mapping()
+        concept = ConceptFactory(parent=self.source)
+        for release in (v1, v2):
+            concept.get_latest_version().sources.add(release)
+        collection = OrganizationCollectionFactory(organization=self.source.organization)
+        expansion = Expansion.persist(index=False, collection_version=collection, mnemonic='e1')
+        collection.expansion_uri = expansion.uri
+        collection.save()
+
+        collection.add_expressions({'expressions': [
+            f'{v1.uri}mappings/{mapping.mnemonic}/', f'{v2.uri}mappings/{mapping.mnemonic}/', concept.uri,
+        ]}, collection.created_by)
+
+        self.assertEqual(
+            [list(reference.mappings.all()) for reference in collection.references.order_by('id')], [[old], [new], []])
+        self.assertEqual(list(expansion.mappings.all()), [new])
+        self.assertEqual(set(expansion.explicit_source_versions.all()), {v1, v2})
+        self.assertEqual(list(expansion.evaluated_source_versions.all()), [v2])
+        health = ExpansionHealth(expansion).compute()
+        self.assertEqual(health['reasons'], [])
+        self.assertEqual(health['state'], HEALTHY)
+        self.assertEqual(health['multiple_named_versions'], [self.source.uri])
 
     def test_a_reference_with_a_system_and_value_sets_is_judged_against_its_system(self):
         concept = ConceptFactory(parent=self.source)
