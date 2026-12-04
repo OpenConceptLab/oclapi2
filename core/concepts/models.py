@@ -390,7 +390,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
 
     def preferred_name_in(self, locale):
         """Its preferred name in `locale` that isn't retired, else None: from its names, which a list can prefetch."""
-        return next((name for name in self.names.all()
+        return next((name for name in in_order(self.names)
                      if name.locale_preferred and not name.retired and name.locale == locale), None)
 
     @property

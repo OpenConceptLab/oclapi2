@@ -13,7 +13,7 @@ from core.code_systems.constants import RESOURCE_TYPE, SUPPLEMENT_TYPE_EXTENSION
 from core.common.constants import HEAD
 from core.common.fhir_helpers import delete_empty_fields
 from core.common.serializers import ReadSerializerMixin, StatusField, IdentifierSerializer, LanguageTagField
-from core.concepts.models import Concept, ConceptName
+from core.concepts.models import Concept, ConceptName, in_order
 from core.concepts.serializers import ConceptDetailSerializer
 from core.fhir import search as fhir_search
 from core.fhir.serializers import CanonicalUrlField, FhirRepositorySerializerMixin, TitleField
@@ -36,6 +36,11 @@ class CodeSystemConceptDesignationUseSerializer(serializers.Field):
         return None
 
 
+class CodeSystemConceptDesignationsSerializer(ReadSerializerMixin, serializers.ListSerializer):
+    def to_representation(self, data):
+        return super().to_representation(in_order(data))
+
+
 class CodeSystemConceptDesignationSerializer(serializers.ModelSerializer):
     language = LanguageTagField(source='locale')
     value = CharField(source='name')
@@ -43,6 +48,7 @@ class CodeSystemConceptDesignationSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ConceptName
+        list_serializer_class = CodeSystemConceptDesignationsSerializer
         fields = ('language', 'value', 'use')
 
 
@@ -84,7 +90,7 @@ class CodeSystemConceptDefinitionSerializer(serializers.Field):
 
     def to_representation(self, value):
         """The first description in the default locale, from the descriptions a read prefetches."""
-        descriptions = [description.name for description in value.descriptions.all()
+        descriptions = [description.name for description in in_order(value.descriptions)
                         if description.locale == settings.DEFAULT_LOCALE and not description.retired]
         return descriptions[0] if descriptions else None
 
@@ -152,8 +158,8 @@ class CodeSystemSupplementConceptSerializer(CodeSystemConceptSerializer):
             ('code', instance.mnemonic),
             ('display', get(display, 'name')),
             ('definition', self.fields['definition'].to_representation(instance)),
-            ('designation', [
-                designation.to_representation(name) for name in instance.names.all() if name != display or name.type]),
+            ('designation', [designation.to_representation(name) for name in in_order(instance.names)
+                             if name != display or name.type]),
             ('property', [{'code': 'inactive', 'valueBoolean': True}] if instance.retired else []),
         ])
 

@@ -2,6 +2,7 @@ import json
 
 from django.conf import settings
 from django.test import override_settings
+from django.utils import timezone
 from fhir.resources.R4B.codesystem import CodeSystem
 from mock.mock import patch, Mock
 from rest_framework.test import APIClient
@@ -190,6 +191,26 @@ class CodeSystemTest(OCLTestCase):
 
         self.assertEqual(self.client.get(self.org_source_v2.uri).data['default_locale'], 'pt_BR')
         self.assertIn('pt_BR', [name['locale'] for name in self.client.get(concept.uri).data['names']])
+
+    def test_designations_and_the_definition_are_in_the_order_written(self):
+        """Whichever of a concept's names and descriptions was saved last: its rows move in their table."""
+        concept = self.org_source_v2.concepts.get(mnemonic=self.concept_1.mnemonic)
+        concept.names.all().delete()
+        for text in ('Cholera', 'Asiatic cholera', 'Epidemic cholera'):
+            concept.names.create(name=text, locale='en', type='Synonym')
+        concept.descriptions.all().delete()
+        for text in ('An infection of the gut', 'A water-borne infection'):
+            concept.descriptions.create(name=text, locale='en')
+
+        def read():
+            resource = self.client.get(f'/orgs/{self.org.mnemonic}/CodeSystem/{self.org_source.mnemonic}/').data
+            found = next(item for item in resource['concept'] if item['code'] == concept.mnemonic)
+            return found['definition'], [designation['value'] for designation in found['designation']]
+        written = ('An infection of the gut', ['Cholera', 'Asiatic cholera', 'Epidemic cholera'])
+        self.assertEqual(read(), written)
+        concept.names.filter(name='Cholera').update(created_at=timezone.now())
+        concept.descriptions.filter(name='An infection of the gut').update(created_at=timezone.now())
+        self.assertEqual(read(), written)
 
     def valid(self, concept):
         """$validate-code's answer for a valid code of the org source, at the version resolved (v2)."""
@@ -907,9 +928,11 @@ class CodeSystemSupplementTest(OCLTestCase):
         self.assertEqual(
             self.names('A00'),
             [('en', 'Cholera', False), ('fr', 'Choléra', True), ('fr', 'Choléra, sans précision', False)])
-        self.assertEqual(self.read()['concept'][0], {
-            'code': 'A00', 'display': 'Choléra', 'designation': [
-                {'language': 'fr', 'value': 'Choléra, sans précision'}, {'language': 'en', 'value': 'Cholera'}]})
+        concept = {'code': 'A00', 'display': 'Choléra', 'designation': [
+            {'language': 'fr', 'value': 'Choléra, sans précision'}, {'language': 'en', 'value': 'Cholera'}]}
+        self.assertEqual(self.read()['concept'][0], concept)
+        ConceptName.objects.filter(name='Choléra, sans précision').update(created_at=timezone.now())
+        self.assertEqual(self.read()['concept'][0], concept)  # as written, wherever its names' rows now are
 
     def test_a_designation_with_a_use_is_kept_when_it_is_also_the_display(self):
         designation = {'language': 'fr', 'value': 'Choléra', 'use': {'code': 'synonym'}}
