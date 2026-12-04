@@ -613,6 +613,42 @@ class ReposListViewLatestReleasedVersionTest(OCLAPITestCase):
         )
 
 
+class RepoListsPublicAccessTest(OCLAPITestCase):  # OpenConceptLab/ocl_online#886
+    def assert_lists(self, owner_uri, expected, **headers):
+        def get(url):
+            response = self.client.get(url, **headers)
+            self.assertEqual(response.status_code, 200)
+            return response.data
+
+        for path in ['sources', 'collections', 'repos']:
+            of_path = {url: access for url, access in expected.items() if path in ('repos', url.split('/')[3])}
+            for url in [f'{owner_uri}{path}/', f'/{path}/']:
+                listed = {repo['url']: repo['public_access'] for repo in get(url)}
+                self.assertEqual(listed, of_path, url)
+        for url, access in expected.items():
+            self.assertEqual(get(url)['public_access'], access)
+
+    def assert_owner_sees_access(self, owner_uri, source_factory, collection_factory, token, **owner):
+        public = [factory(public_access='View', **owner).uri for factory in (source_factory, collection_factory)]
+        private = [factory(public_access='None', **owner).uri for factory in (source_factory, collection_factory)]
+
+        self.assert_lists(
+            owner_uri, {**dict.fromkeys(public, 'View'), **dict.fromkeys(private, 'None')},
+            HTTP_AUTHORIZATION='Token ' + token)
+        self.assert_lists(owner_uri, dict.fromkeys(public, 'View'))
+
+    def test_user_repos(self):
+        user = UserProfileFactory()
+        self.assert_owner_sees_access(user.uri, UserSourceFactory, UserCollectionFactory, user.get_token(), user=user)
+
+    def test_org_repos(self):
+        org = OrganizationFactory()
+        member = UserProfileFactory()
+        org.members.add(member)
+        self.assert_owner_sees_access(
+            org.uri, OrganizationSourceFactory, OrganizationCollectionFactory, member.get_token(), organization=org)
+
+
 class OrganizationRepoListViewDbFirstTest(OCLAPITestCase):
     def test_member_org_repo_appears_without_es_indexing(self):
         user = UserProfileFactory(username='db-first-member')
