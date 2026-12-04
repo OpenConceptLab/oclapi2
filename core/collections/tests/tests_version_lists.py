@@ -115,7 +115,7 @@ class ExpansionVersionListsTest(OCLTestCase):
         # with HEAD recorded beside it, v2 would be the lock, and a build that keeps the locks would lose c2
         self.assertEqual(self.ids(lists, 'evaluated_source_versions'), {self.v2.id, v3.id})
         self.assertEqual(self.ids(lists, 'explicit_source_versions'), set())
-        self.assertEqual([note['chosen_by'] for note in lists.notes if note['recorded'] == v3.uri], ['release'])
+        self.assertEqual([note['chosen_by'] for note in lists.notes if note['recorded'] == v3.uri], ['closest'])
 
     def test_references_settle_on_the_release_that_replaces_recorded_head(self):
         v3 = self.release('v3')
@@ -125,6 +125,35 @@ class ExpansionVersionListsTest(OCLTestCase):
 
         self.assertEqual(self.ids(self.rebuild(), 'evaluated_source_versions'), {v3.id})
         self.assert_a_second_rebuild_changes_nothing()
+
+    def test_the_release_holding_the_most_members_replaces_recorded_head(self):
+        v3, v4 = self.release('v3'), self.release('v4')
+        self.member.sources.add(v3)
+        self.added_after_v2(v3, v4)
+        self.expansion.explicit_source_versions.set([self.v2, self.source])
+
+        # v4 is newer, but a build from it would change c1
+        self.assertEqual(self.ids(self.rebuild(), 'evaluated_source_versions'), {v3.id})
+
+    def test_a_version_another_reference_names_does_not_replace_recorded_head_when_one_holds_more(self):
+        v3, v4 = self.release('v3'), self.release('v4')
+        self.member.sources.add(v4)
+        self.added_after_v2(v3, v4)
+        self.reference([], version='v3')
+        self.expansion.evaluated_source_versions.set([self.v2, self.source])
+        self.expansion.explicit_source_versions.set([v3])
+
+        self.assertEqual(self.ids(self.rebuild(), 'evaluated_source_versions'), {v4.id})
+
+    def test_head_stays_when_no_reference_uses_the_release_recorded_beside_it(self):
+        v3 = self.release('v3')
+        later = ConceptFactory(parent=self.source, mnemonic='c2').get_latest_version()
+        later.sources.add(v3)
+        self.expansion.concepts.set([later])
+        self.reference([later])
+        self.expansion.evaluated_source_versions.set([self.v2, self.source])
+
+        self.assertEqual(self.ids(self.rebuild(), 'evaluated_source_versions'), {self.source.id})
 
     def test_head_recorded_without_a_release_is_kept(self):
         # no lock on a release can stand in for it, and the next add still finds what the source has now
