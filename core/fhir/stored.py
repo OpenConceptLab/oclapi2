@@ -21,7 +21,7 @@ from django.db.models import Exists, F, OuterRef, Q
 
 from core.common.fhir_helpers import bcp47
 from core.collections.models import Expansion
-from core.concepts.models import Concept
+from core.concepts.models import Concept, in_order
 from core.fhir.engine import api, messages
 from core.fhir.engine.context import StoredContent
 from core.fhir.engine.designations import DesignationUse
@@ -185,7 +185,7 @@ class StoredCodeSystemProvider(api.CodeSystemProvider):  # pylint: disable=too-m
         preferred-for-language designation, so the engine picks it for that language before other names, as the
         stored operations do; then each of its names in its own language, with its OCL name type as its use.
         """
-        designations = []
+        designations, names = [], in_order(concept.names)
         display = display_of(concept)
         if display:
             designations.append(api.Designation(True, 'active', bcp47(concept.display_locale) or None, None, display,
@@ -193,9 +193,9 @@ class StoredCodeSystemProvider(api.CodeSystemProvider):  # pylint: disable=too-m
         # hl7TermMaintInfra#preferredForLanguage, but the display's own, which the engine already treats as one
         shown = (bcp47(concept.display_locale) or None, display)
         designations += [api.Designation(False, 'active', bcp47(name.locale) or '', dict(DesignationUse.DISPLAY),
-                                         name.name, []) for name in concept.names.all()
+                                         name.name, []) for name in names
                          if name.locale_preferred and not name.retired and (bcp47(name.locale), name.name) != shown]
-        for name in concept.names.all():
+        for name in names:
             designations.append(api.Designation(
                 False, 'withdrawn' if name.retired else 'active', bcp47(name.locale) or '',
                 {'code': name.type} if name.type else None, name.name, []))
