@@ -69,7 +69,8 @@ class CollectionMinimalSerializer(AbstractResourceSerializer):
 
     class Meta:
         model = Collection
-        fields = AbstractResourceSerializer.Meta.fields + ('id', 'url', 'type', 'name', 'description')
+        fields = AbstractResourceSerializer.Meta.fields + (
+            'id', 'url', 'type', 'name', 'description', 'public_access')
 
 
 class CollectionVersionMinimalSerializer(ModelSerializer):
@@ -104,7 +105,7 @@ class CollectionListSerializer(AbstractResourceSerializer):
         fields = AbstractResourceSerializer.Meta.fields + (
             'short_code', 'name', 'url', 'owner', 'owner_type', 'owner_url', 'version', 'created_at', 'id',
             'collection_type', 'updated_at', 'canonical_url', 'autoexpand_head',
-            'summary', 'type', 'checksums', 'latest_released_version'
+            'summary', 'type', 'checksums', 'latest_released_version', 'public_access'
         )
 
     def __init__(self, *args, **kwargs):
