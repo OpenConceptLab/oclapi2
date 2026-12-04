@@ -228,11 +228,11 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         return 'source'
 
     @classmethod
-    def get_url_versions(cls, mnemonic, version, owner_filters):
+    def get_url_versions(cls, mnemonic, version, owner_filters, user):  # pylint: disable=too-many-arguments
         """
-        The versions a URL under a source answers from: the source's HEAD, and the version the URL names or, for
-        `latest`, the newest released version as well as any version named `latest` (a source with no released
-        version has only its HEAD). None when the source, or the version the URL names, doesn't exist.
+        The versions a URL under a source answers `user` from: the source's HEAD, and the version the URL names or, for
+        `latest`, the newest released version they can view as well as any version named `latest` (a source with no
+        such release has only its HEAD). None when the source, or the version the URL names, doesn't exist.
         """
         head = cls.get_version(mnemonic, HEAD, owner_filters)
         if not head:
@@ -240,7 +240,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         versions = [head]
         if version == LATEST:
             versions += compact([
-                cls.find_latest_released_version_by({**owner_filters, 'mnemonic': mnemonic}),
+                cls.find_latest_release_for({**owner_filters, 'mnemonic': mnemonic}, user),
                 cls.get_version(mnemonic, LATEST, owner_filters)])
         elif version and version != HEAD:
             named_version = cls.get_version(mnemonic, version, owner_filters)

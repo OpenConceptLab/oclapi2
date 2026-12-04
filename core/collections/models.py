@@ -1969,10 +1969,10 @@ class CollectionReference(models.Model):
         data = []
         if system_versions:
             from core.sources.serializers import SourceVersionListSerializer
-            data += SourceVersionListSerializer(system_versions, many=True).data
+            data += SourceVersionListSerializer(system_versions, many=True, context={'user': user}).data
         if valueset_versions:
             from core.collections.serializers import CollectionVersionListSerializer
-            data += CollectionVersionListSerializer(valueset_versions, many=True).data
+            data += CollectionVersionListSerializer(valueset_versions, many=True, context={'user': user}).data
         return data
 
 

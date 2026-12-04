@@ -716,10 +716,6 @@ class VersionedModel(BaseResourceModel):
         return self.versions.count()
 
     @property
-    def released_versions_count(self):
-        return self.versions.filter(released=True).count()
-
-    @property
     def sibling_versions(self):
         return self.versions.exclude(id=self.id)
 
@@ -1285,11 +1281,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         """
         if get(user, 'is_staff'):
             return None
-        # A version shares its mnemonic and owner with its HEAD (its active one, as `head` reads it). One of
-        # organization_id and user_id is NULL, and NULL never equals, so the OR matches on the owner that is set.
-        private_head = cls.objects.filter(
-            Q(organization_id=OuterRef('organization_id')) | Q(user_id=OuterRef('user_id')),
-            mnemonic=OuterRef('mnemonic'), version=HEAD, is_active=True).exclude(
+        private_heads = cls.objects.filter(version=HEAD, is_active=True).exclude(
             public_access__in=cls.PUBLIC_ACCESS_VALUES)
         criteria = Q(public_access__in=cls.PUBLIC_ACCESS_VALUES)
         if get(user, 'is_authenticated'):
@@ -1297,14 +1289,59 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             criteria |= own
             # Their own and their orgs' versions have their own or their orgs' HEADs, which the check leaves out.
             # That keeps the check outside the OR, where the database can run it once for all versions.
-            private_head = private_head.exclude(own)
-        return Q(is_active=True) & criteria & ~Exists(private_head)
+            private_heads = private_heads.exclude(own)
+        criteria &= Q(is_active=True)
+        # A version shares its mnemonic and owner with its HEAD (its active one, as `head` reads it). The owner is an
+        # org or a user: one check each, as the database can join on either and not on one or the other.
+        for owner in ('organization_id', 'user_id'):
+            criteria &= ~Exists(private_heads.filter(mnemonic=OuterRef('mnemonic'), **{owner: OuterRef(owner)}))
+        return criteria
 
     @classmethod
     def get_viewable(cls, queryset, user):
         """The repositories of `queryset` `user` can view (get_viewable_versions_criteria)."""
         criteria = cls.get_viewable_versions_criteria(user)
         return queryset if criteria is None else queryset.filter(criteria)
+
+    def get_viewable_versions(self, user):
+        """Its repository's versions that `user` can view."""
+        return self.get_viewable(self.versions, user)
+
+    def get_viewable_version_counts(self, user):
+        return self.get_viewable_versions(user).aggregate(
+            total=Count('id'), released=Count('id', filter=Q(released=True)))
+
+    def get_latest_viewable_release(self, user):
+        """get_latest_released_version, of the versions `user` can view."""
+        return self.get_viewable_versions(user).filter(is_active=True, released=True, retired=False).first()
+
+    @classmethod
+    def find_latest_release_for(cls, filters, user):
+        """find_latest_released_version_by, of the versions `user` can view: what `latest` in a URL names to them."""
+        return cls.get_viewable(cls.objects.filter(**filters, released=True), user).order_by('-created_at').first()
+
+    @classmethod
+    def load_previous_version_uris(cls, versions, user):
+        """Sets each version's _prev_version_uri, as get_previous_version_uri finds it, from one query for the page."""
+        repo_fields = ('organization_id', 'user_id', 'mnemonic')
+        repos = {tuple(getattr(version, field) for field in repo_fields) for version in versions}
+        siblings = {}
+        for *repo, version_id, created_at, uri in cls.get_viewable(cls.objects.filter(
+                Q(organization_id__in={repo[0] for repo in repos}) | Q(user_id__in={repo[1] for repo in repos}),
+                mnemonic__in={repo[2] for repo in repos}, is_active=True
+        ), user).order_by('-created_at').values_list(*repo_fields, 'id', 'created_at', 'uri'):
+            siblings.setdefault(tuple(repo), []).append((version_id, created_at, uri))
+        for version in versions:
+            repo = tuple(getattr(version, field) for field in repo_fields)
+            version._prev_version_uri = next((  # pylint: disable=protected-access
+                uri for version_id, created_at, uri in siblings.get(repo, [])
+                if version_id != version.id and created_at <= version.created_at), None)
+
+    def get_previous_version_uri(self, user):
+        """The URI of the newest version before this one that `user` can view."""
+        if not hasattr(self, '_prev_version_uri'):  # loaded for a whole page by load_previous_version_uris
+            self.load_previous_version_uris([self], user)
+        return self._prev_version_uri
 
     @staticmethod
     def get_version_url_kwarg():
@@ -2083,13 +2120,6 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             'retired': self.retired_mappings_count,
             'map_type': self._to_clean_facets(facets.mapType or []),
             'contributors': self._to_clean_facets(facets.updatedBy or [])
-        }
-
-    @property
-    def versions_distribution(self):
-        return {
-            'total': self.num_versions,
-            'released': self.released_versions_count
         }
 
     def get_concepts_extras_distribution(self):
