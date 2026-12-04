@@ -885,9 +885,11 @@ class SourceVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
         self.assertEqual(version.id, self.source_v1.id)
         self.assertTrue(version.is_latest_released)
         index_source_concepts_task_mock.apply_async.assert_called_once_with(
-            (version.id, {'is_in_latest_source_version': True}), queue='indexing', persist_args=True, task_id=ANY)
+            (version.id, {'is_in_latest_source_version': True, 'verified': False}),
+            queue='indexing', persist_args=True, task_id=ANY)
         index_source_mappings_task_mock.apply_async.assert_called_once_with(
-            (version.id, {'is_in_latest_source_version': True}), queue='indexing', persist_args=True, task_id=ANY)
+            (version.id, {'is_in_latest_source_version': True, 'verified': False}),
+            queue='indexing', persist_args=True, task_id=ANY)
 
     @patch('core.sources.models.index_source_mappings')
     @patch('core.sources.models.index_source_concepts')
@@ -938,10 +940,10 @@ class SourceVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
         self.source_v1.refresh_from_db()
         self.assertFalse(self.source_v1.released)
         index_source_concepts_task_mock.apply_async.assert_called_once_with(
-            (self.source_v1.id, {'is_in_latest_source_version': False}),
+            (self.source_v1.id, {'is_in_latest_source_version': False, 'verified': False}),
             queue='indexing', persist_args=True, task_id=ANY)
         index_source_mappings_task_mock.apply_async.assert_called_once_with(
-            (self.source_v1.id, {'is_in_latest_source_version': False}),
+            (self.source_v1.id, {'is_in_latest_source_version': False, 'verified': False}),
             queue='indexing', persist_args=True, task_id=ANY)
 
     @patch('core.sources.models.index_source_mappings')
@@ -983,18 +985,18 @@ class SourceVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
         self.assertEqual(
             index_source_concepts_task_mock.apply_async.mock_calls,
             [
-                call((source_v2.id, {'is_in_latest_source_version': False}), {'exclude_members_of': self.source_v1.id},
-                     queue='indexing', persist_args=True, task_id=ANY),
-                call((self.source_v1.id, {'is_in_latest_source_version': True}),
+                call((source_v2.id, {'is_in_latest_source_version': False, 'verified': False}),
+                     {'exclude_members_of': self.source_v1.id}, queue='indexing', persist_args=True, task_id=ANY),
+                call((self.source_v1.id, {'is_in_latest_source_version': True, 'verified': False}),
                      queue='indexing', persist_args=True, task_id=ANY)
             ]
         )
         self.assertEqual(
             index_source_mappings_task_mock.apply_async.mock_calls,
             [
-                call((source_v2.id, {'is_in_latest_source_version': False}), {'exclude_members_of': self.source_v1.id},
-                     queue='indexing', persist_args=True, task_id=ANY),
-                call((self.source_v1.id, {'is_in_latest_source_version': True}),
+                call((source_v2.id, {'is_in_latest_source_version': False, 'verified': False}),
+                     {'exclude_members_of': self.source_v1.id}, queue='indexing', persist_args=True, task_id=ANY),
+                call((self.source_v1.id, {'is_in_latest_source_version': True, 'verified': False}),
                      queue='indexing', persist_args=True, task_id=ANY)
             ]
         )
@@ -1039,19 +1041,19 @@ class SourceVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
             index_source_concepts_task_mock.apply_async.mock_calls,
             [
                 call(
-                    (self.source_v1.id, {'is_in_latest_source_version': False}), {'exclude_members_of': source_v2.id},
-                    queue='indexing', persist_args=True, task_id=ANY),
+                    (self.source_v1.id, {'is_in_latest_source_version': False, 'verified': False}),
+                    {'exclude_members_of': source_v2.id}, queue='indexing', persist_args=True, task_id=ANY),
                 call(
-                    (source_v2.id, {'is_in_latest_source_version': True}),
+                    (source_v2.id, {'is_in_latest_source_version': True, 'verified': False}),
                     queue='indexing', persist_args=True, task_id=ANY)
             ]
         )
         self.assertEqual(
             index_source_mappings_task_mock.apply_async.mock_calls,
             [
-                call((self.source_v1.id, {'is_in_latest_source_version': False}), {'exclude_members_of': source_v2.id},
-                     queue='indexing', persist_args=True, task_id=ANY),
-                call((source_v2.id, {'is_in_latest_source_version': True}),
+                call((self.source_v1.id, {'is_in_latest_source_version': False, 'verified': False}),
+                     {'exclude_members_of': source_v2.id}, queue='indexing', persist_args=True, task_id=ANY),
+                call((source_v2.id, {'is_in_latest_source_version': True, 'verified': False}),
                      queue='indexing', persist_args=True, task_id=ANY)
             ]
         )
@@ -3604,8 +3606,9 @@ class SourceReleaseWhileSeedingTest(OCLAPITestCase):
             self.run_seed_task()
 
         self.assertEqual(writes, [
-            (self.previous.id, {'is_in_latest_source_version': False}, self.version.id, 1),
-            (self.version.id, {'_append_source_version': 'v2', 'is_in_latest_source_version': True}, None, 1),
+            (self.previous.id, {'is_in_latest_source_version': False, 'verified': False}, self.version.id, 1),
+            (self.version.id,
+             {'_append_source_version': 'v2', 'is_in_latest_source_version': True, 'verified': False}, None, 1),
         ])
 
     @patch.object(Source, 'index_children', Mock())
