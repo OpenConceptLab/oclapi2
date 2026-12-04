@@ -1459,13 +1459,17 @@ class SourceChildMixin(ChecksumModel):
             self.index()
 
     def lock_versioned_object(self):
-        """Holds the versioned object's row until the transaction ends, so new versions of it run one at a time."""
-        if self.versioned_object_id:
-            list(self.__class__.objects.select_for_update().filter(id=self.versioned_object_id).only('id'))
+        """
+        Holds the versioned object's row until the transaction ends, so new versions of it run one at a time. Returns
+        the row, with its external ID, if there's one.
+        """
+        return get(list(self.__class__.objects.select_for_update().filter(
+            id=self.versioned_object_id).only('id', 'external_id')), 0)
 
     def keep_source_access_on_commit(self):
         """Once this row commits, takes any access an open edit of its source sets: that edit's cascade can't reach a
-        row inserted after the cascade began. It runs after the commit, so it waits holding no lock of the caller's."""
+        row inserted after the cascade began. It runs after the commit, so it waits holding no lock of the caller's.
+        Call it after the row's last full save, which would write the access it was loaded with."""
         transaction.on_commit(self._take_committed_source_access, robust=True)
 
     def _take_committed_source_access(self):
@@ -1474,22 +1478,50 @@ class SourceChildMixin(ChecksumModel):
             with connection.cursor() as cursor:
                 cursor.execute('SELECT public_access FROM sources WHERE id = %s FOR SHARE', [self.parent_id])
                 row = cursor.fetchone()
-            if not row or not self.__class__.objects.filter(id=self.id).exclude(
-                    public_access=row[0]).update(public_access=row[0]):
+            if not row:
                 return
+            is_updated = self.__class__.objects.filter(id=self.id).exclude(
+                public_access=row[0]).update(public_access=row[0])
         self.public_access = row[0]
-        if self.should_index:
+        if is_updated and self.should_index:
             self.index()
 
     def _lock_and_get_latest_versions(self):
         """
         Locks the versioned object so concurrent new versions of it run one at a time, then returns its versions flagged
-        latest, highest id first (only one unless an earlier race left more), or [None] when there are none.
+        latest, highest id first (only one unless an earlier race left more), or [None] when there are none. Keeps what
+        take_back goes back to.
         """
-        self.lock_versioned_object()
-        return list(
+        versioned_object = self.lock_versioned_object()
+        latest_versions = list(
             self.versions.exclude(id=self.id).filter(is_latest_version=True).order_by('-id')
         ) or [None]
+        self.replaced = get(latest_versions[0], 'id'), get(versioned_object, 'external_id')
+        return latest_versions
+
+    def take_back(self):
+        """
+        Deletes this version, saved by an update that then failed. The version it replaced is the latest again and HEAD
+        is as it was, unless another update has made a newer version since.
+        """
+        replaced_id, external_id = self.replaced
+        with transaction.atomic():
+            # the source first, as an edit of its access takes them: the delete updates the source too
+            list(self.parent.__class__.objects.select_for_update(no_key=True).filter(id=self.parent_id).only('id'))
+            self.lock_versioned_object()
+            # it's gone when its own update failed too
+            replaced = self.versions.filter(id=replaced_id).first() or self.versions.filter(
+                id__lt=self.id).order_by('-id').first()
+            if not replaced:
+                return
+            is_latest = self.versions.filter(id=self.id, is_latest_version=True).exists()
+            self.remove_locales()
+            self.delete()
+            if is_latest:
+                # update_versioned_object keeps HEAD's external ID when the version has none
+                self.__class__.objects.filter(id=self.versioned_object_id).update(external_id=external_id)
+                replaced.mark_latest_version(True, replaced.parent)
+                replaced.update_versioned_object()
 
     def remove_locales(self):
         pass
