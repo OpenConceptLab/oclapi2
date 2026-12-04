@@ -491,6 +491,33 @@ class ExpansionHealthTest(OCLTestCase):
         # a rebuild moves it to the newer release
         self.assertEqual(self.reason_codes(self.health()), {'ambiguous_members': 1})
 
+    def test_a_reference_whose_named_release_is_gone_still_disagrees_about_a_mapping(self):
+        mapping, _, new, v1, v2 = self.changed_mapping()
+        new.sources.add(v1)
+        self.expansion.explicit_source_versions.add(v1, v2)
+        self.mapping_reference(mapping, new, version='v1')
+        self.mapping_reference(mapping, new, version='v2')
+        self.assertEqual(self.health()['reasons'], [])
+
+        v1.delete()
+        self.expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertIn('ambiguous_members', self.reason_codes(self.health()))
+
+    def test_references_that_name_two_value_set_releases_of_a_changed_mapping_do_not_disagree(self):
+        _, old, new, _, v2 = self.changed_mapping()
+        value_set = OrganizationCollectionFactory(organization=self.source.organization)
+        first, second = self.value_set_release(value_set, 'v1'), self.value_set_release(value_set, 'v2')
+        for release, version in ((first, old), (second, new)):
+            Expansion.objects.get(uri=release.expansion_uri).mappings.add(version)
+            self.value_set_reference(release.uri).mappings.add(version)
+        self.expansion.explicit_collection_versions.add(first, second)
+        self.expansion.mappings.add(new)
+        self.assertEqual(self.health()['reasons'], [])
+
+        # nor once no release of its source, nor HEAD, holds the newer version
+        new.sources.remove(v2, self.source)
+        self.assertEqual(self.health()['reasons'], [])
+
     def test_a_mapping_no_named_release_holds_stays_a_mismatch(self):
         mapping, _, new, v1, _ = self.changed_mapping()
         self.expansion.explicit_source_versions.add(v1)
