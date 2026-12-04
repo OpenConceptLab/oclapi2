@@ -570,7 +570,7 @@ def es_get(url, **kwargs):
 
 def queue_bulk_import(  # pylint: disable=too-many-arguments,too-many-locals
         to_import, import_queue, username, update_if_exists, threads=None, inline=False, sub_task=False, index=None,
-        isolated_version=False
+        isolated_version=False, file_name=None
 ):
     """
     Used to queue bulk imports. It assigns a bulk import task to a specified import queue or a random one.
@@ -585,6 +585,7 @@ def queue_bulk_import(  # pylint: disable=too-many-arguments,too-many-locals
     :param sub_task:
     :param index: inline imports only: whether to index the imported concepts and mappings when each part finishes
         (None: whether the import is small enough, see should_index_import)
+    :param file_name: the name of the file it came from, for the list of imports
     :return: task
     """
 
@@ -602,7 +603,7 @@ def queue_bulk_import(  # pylint: disable=too-many-arguments,too-many-locals
         args = (*args, index, True) if isolated_version else (*args, index)
     else:
         task_func = bulk_import
-    task = get_queue_task_names(import_queue, username, name=task_func.__name__)
+    task = get_queue_task_names(import_queue, username, name=task_func.__name__, file_name=file_name)
 
     try:
         task_func.apply_async(args, task_id=task.id, queue=task.queue)

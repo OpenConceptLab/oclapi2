@@ -33,6 +33,7 @@ class Task(models.Model):
     traceback = models.TextField(null=True, blank=True)
     retry = models.IntegerField(default=0)
     queue = models.TextField(default='default')
+    file_name = models.TextField(null=True, blank=True)  # an import's
     created_by = models.ForeignKey(
         'users.UserProfile',
         on_delete=models.CASCADE,
