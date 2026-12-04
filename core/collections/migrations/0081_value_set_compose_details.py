@@ -5,12 +5,14 @@ extensions. Both columns are nullable with no default, which PostgreSQL adds by 
 row is read or rewritten.
 
 Its lock waits are bounded (LOCK_TIMEOUT), as phase C's storage migrations' are: behind a long transaction on a table it
-alters (collection_references, collections), it fails in seconds and changes nothing, instead of holding its locks,
-and every query queued behind them, until that transaction ends. Run it again once that transaction is over.
+alters (collection_references, collections), it fails within a second and changes nothing, instead of holding its locks,
+and every query queued behind them, until that transaction ends. Run it again once that transaction is over. Its two
+waits together are below PostgreSQL's deadlock_timeout (1 s), so in a deadlock this migration gives up, and the other
+transaction goes on.
 """
 from django.db import migrations, models
 
-LOCK_TIMEOUT = "SET LOCAL lock_timeout = '5s'"  # within the migration's own transaction
+LOCK_TIMEOUT = "SET LOCAL lock_timeout = '300ms'"  # within the migration's own transaction
 
 
 class Migration(migrations.Migration):
