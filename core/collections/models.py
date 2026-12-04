@@ -37,7 +37,7 @@ from core.collections.version_rules import DEFAULT_VALUESET_VERSION, FORCE_SYSTE
     canonical_key, entries_of, held_apart, repository_key, repository_of
 from core.collections import filters as database_filters
 from core.collections.member_versions import MemberVersions, VERSIONS_MATCH, holdable
-from core.collections.reserved_members import ReservedMembers, reserved_holders, take_back
+from core.collections.reserved_members import ReservedMembers, can_hold, may_hold
 from core.sources.supplements import concepts_of as supplement_concepts_of, spellings
 from core.common.versions import is_wildcard, matches, newest
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
@@ -2872,10 +2872,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         is_readding = bool(concept_ids or mapping_ids)
         if self.versions_apart is not None:
             # built under FHIR's rules: these go in every version, and only these are added again (readd_selected)
-            reserved = take_back(self, refs)
-            is_readding = is_readding or bool(reserved)
-            readd_args = (*readd_args, {
-                **self.with_other_versions(concept_ids, mapping_ids), **({'reserved': reserved} if reserved else {})})
+            selected = self.with_other_versions(concept_ids, mapping_ids)
+            if may_hold(self, refs):
+                is_readding = selected['reserved'] = True
+            readd_args = (*readd_args, selected)
         readd_record = None
         if is_readding and not is_test_mode and \
                 CollectionReference.is_expansion_locked_repo_version_on():
@@ -2912,16 +2912,19 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def readd_selected(self, selected, removed_ids):
         """After references were removed from an expansion built under FHIR's rules: what they selected
-        (with_other_versions) is added again, as the includes that selected it too select it now"""
+        (with_other_versions) is added again, as the includes that selected it too select it now. `reserved`, when they
+        can have held reserved codes: those are worked out again from all the references left"""
         references = self.collection_version.references.exclude(id__in=removed_ids)
-        includes = references.filter(include=True)
-        reserved = reserved_holders(includes, selected['reserved']) if selected.get('reserved') else []
-        includes = includes.exclude(id__in=[reference.id for reference in reserved])
-        self.add_references([*reserved, *includes.filter(id__in=ReferencedConcept.objects.filter(
-            reference__in=includes, concept__versioned_object_id__in=selected['concepts']).values('reference_id')
-        ).union(includes.filter(id__in=ReferencedMapping.objects.filter(
-            reference__in=includes, mapping__versioned_object_id__in=selected['mappings']).values('reference_id'))),
-            *references.exclude(include=True)], is_adding_all=True, only=selected)
+        includes, only = references.filter(include=True), {rel: selected[rel] for rel in ('concepts', 'mappings')}
+        if any(only.values()):
+            self.add_references([*includes.filter(id__in=ReferencedConcept.objects.filter(
+                reference__in=includes, concept__versioned_object_id__in=selected['concepts']).values('reference_id')
+            ).union(includes.filter(id__in=ReferencedMapping.objects.filter(
+                reference__in=includes, mapping__versioned_object_id__in=selected['mappings']).values('reference_id'))),
+                *references.exclude(include=True)], is_adding_all=True, only=only)
+        if selected.get('reserved') and ExpansionEvaluation().fhir_rules:
+            self.add_references(list(filter(can_hold, references)), is_adding_all=True, only={
+                'concepts': [], 'mappings': [], 'reserved': True})
 
     @staticmethod
     def save_selected(reference, concepts, mappings, only):
@@ -2942,6 +2945,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         if expressions == ALL:
             concept_ids = list(self.concepts.values_list('id', flat=True))
             mapping_ids = list(self.mappings.values_list('id', flat=True))
+            if self.reserved_codes:
+                self.reserved_codes = []
+                self.save(update_fields=['reserved_codes', 'updated_at'])
             if concept_ids:
                 concepts_filters = {'id__in': concept_ids}
                 self.concepts.clear()
@@ -3155,7 +3161,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             should_reevaluate = True
         kept.reevaluating = should_reevaluate
         # under FHIR's rules, the codes in reserved code spaces it holds that no concept defines
-        reserved = ReservedMembers(self, build_evaluation, from_scratch=force_reevaluate and is_adding_all)
+        reserved = ReservedMembers(
+            self, build_evaluation, from_scratch=force_reevaluate and is_adding_all or bool(get(only, 'reserved')))
         system_versions = ExpansionParameters.get_system_version(self.parameters)
         if should_reevaluate and system_versions:
             namespace = owner_namespace

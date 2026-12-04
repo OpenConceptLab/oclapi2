@@ -30,7 +30,7 @@ with the concept members of the same code.
 
 Nothing is read or recorded under OCL's own rules, nor for a version with no reserved code space.
 """
-from django.db.models import F, Q
+from django.db.models import F
 from django.db.models.functions import Lower
 from django.db.models.lookups import In
 
@@ -82,30 +82,18 @@ def unheld_codes(version, codes):
     return sorted(code for code in set(codes) if not is_held(code))
 
 
-def take_back(expansion, references):
-    """
-    Before references are removed from an expansion: the entries the includes among them can hold go. What the includes
-    left hold of those is added again (reserved_holders): {'codes': the codes, 'all': whether one selected all of a code
-    system}, or None when no entry goes
-    """
-    codes = {decode_string(reference.code).lower() for reference in references if reference.is_plain_code_reference}
-    taken = {'codes': sorted(codes), 'all': any(whole_code_system(reference) for reference in references)}
-    entries = expansion.reserved_codes or []
-    left = [entry for entry in entries if not (taken['all'] if entry.get('all') else entry['code'].lower() in codes)]
-    if left == entries:
-        return None
-    expansion.reserved_codes = left
-    expansion.save(update_fields=['reserved_codes', 'updated_at'])
-    return taken
+def can_hold(reference):
+    """Whether a reference can hold reserved codes, or take them away"""
+    return reference.is_plain_code_reference or whole_code_system(reference)
 
 
-def reserved_holders(references, taken):
-    """Of these references (a queryset), those that can hold an entry of `taken` (take_back)"""
-    forms = {form.lower() for code in taken['codes'] for form in holdable(spellings(code))}
-    found = list(references.filter(In(Lower('code'), forms))) if forms else []
-    if taken['all']:
-        found += references.filter(Q(code__isnull=True) | Q(code=''), system__isnull=False)
-    return [reference for reference in found if reference.is_plain_code_reference or whole_code_system(reference)]
+def may_hold(expansion, references):
+    """Whether any of these references holds or takes away reserved codes of a source version the expansion recorded"""
+    references = [reference for reference in references if can_hold(reference)]
+    versions = [version for relation in ('explicit_source_versions', 'evaluated_source_versions')
+                for version in getattr(expansion, relation).all() if code_spaces(version)] if references else []
+    return any(not reference.code or space_of(version, decode_string(reference.code))
+               for version in versions for reference in references)
 
 
 class ReservedMembers:
@@ -137,7 +125,8 @@ class ReservedMembers:
         return {**found, 'code': code} if code is not None else {**found, 'all': True}
 
     def add(self, entry):
-        if entry not in self.entries:
+        # (one for all of a version's can leave some out: except)
+        if entry not in ({key: value for key, value in held.items() if key != 'except'} for held in self.entries):
             self.entries.append(entry)
 
     def reaches(self, reference, own, version, code=None):
@@ -226,7 +215,7 @@ class ReservedMembers:
         """A reference added to a default expansion that reads what was saved for it, which is concepts alone: what it
         holds here, as take_codes and take_whole have it. One built without the rules (`kept`: the build's
         MemberVersions) has none until it's rebuilt"""
-        if include and not (any(map(self.reserves, versions)) and kept.is_built_under):
+        if not ((any(map(self.reserves, versions)) if include else self.entries) and kept.is_built_under):
             return
         self.take_whole(reference, versions, include)
         if not reference.is_plain_code_reference:

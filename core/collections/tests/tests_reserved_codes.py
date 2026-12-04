@@ -4,12 +4,15 @@ space of a source version (core.sources.reserved_codes) is a member when a refer
 member of a reference to all of the code system (which can't list them), and a filter never selects one.
 """
 from django.db import connection, transaction
+from django.db.models import F
+from mock import patch
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, EXPANSION_LOCKED_REPO_VERSION_TOGGLE
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.models import Collection, CollectionReference, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE
+from core.common.tasks import readd_references_to_expansion_on_references_removal
 from core.common.tests import OCLTestCase
 from core.concepts.tests.factories import ConceptFactory
 from core.sources.models import Source
@@ -457,6 +460,60 @@ class ReservedEditsTest(ReservedMembersMixin, OCLTestCase):
         self.assertCountEqual(self.reserved(), [before[0], before[2]])
         self.remove(system=OTHER, code=None)
         self.assertCountEqual(self.reserved(), [before[2]])
+
+    def test_a_code_a_newer_version_defined(self):
+        """With versionsMatch true the newest version that holds it keeps it: a concept there, then the older's
+        reserved code once that goes"""
+        self.release_two()
+        defined = ConceptFactory(parent=self.head, mnemonic='X99')
+        defined.get_latest_version().sources.add(self.version2)
+        self.expansion.parameters = {'versionsMatch': 'true'}
+        self.expansion.save()
+        self.stored_from({'code': 'X99', 'version': '1.0'}, {'code': 'X99', 'version': '2.0'})
+        self.assertEqual(self.reserved(), [])
+        self.remove(version='2.0')
+        self.assertEqual(self.reserved(), [('X99', '1.0')])
+
+    def test_removals_whose_tasks_run_late(self):
+        """Each works them out from the references left, not from what it read before"""
+        self.stored_from({'code': 'A1'}, {'code': 'XA'}, {'code': 'XB'})
+        args = []
+        with patch('core.collections.models.readd_references_to_expansion_on_references_removal') as readd:
+            for code in ('XA', 'XB'):
+                self.remove(code=code)
+                args.append(readd.call_args.args)
+        for each in reversed(args):
+            readd_references_to_expansion_on_references_removal(*each)
+        self.assertEqual(self.reserved(), [])
+
+    def test_a_removal_with_the_rules_off(self):
+        """No concept version goes with a reserved code's reference"""
+        self.release_two()
+        newer = ConceptFactory(
+            parent=self.head, mnemonic='A1', version='newer', versioned_object=self.head.concepts_set.get(
+                mnemonic='A1', id=F('versioned_object_id')), is_latest_version=False)
+        self.version2.concepts.remove(*self.version2.concepts.filter(mnemonic='A1'))
+        newer.sources.add(self.version2)
+        self.stored_from({'code': 'A1', 'version': '1.0'}, {'code': 'A1', 'version': '2.0'}, {'code': 'XA'})
+        members = set(self.expansion.concepts.values_list('id', flat=True))
+        self.assertEqual(len(members), 2)
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        self.remove(code='XA')
+        self.assertEqual(set(self.expansion.concepts.values_list('id', flat=True)), members)
+
+    def test_a_second_reference_to_all_of_it(self):
+        """One entry, with what's excluded from it"""
+        self.stored_from({'version': '1.0'}, {'code': 'XC', 'include': False})
+        before = self.reserved()
+        self.assertEqual(before, [(('all', 'XC'), '1.0')])
+        self.edit()
+        self.assertEqual(self.reserved(), before)
+
+    def test_every_reference_removed(self):
+        self.stored_from({'code': 'A1'}, {'code': 'XA'}, {})
+        self.assertEqual(len(self.reserved()), 2)
+        Collection.objects.get(id=self.collection.id).delete_references('*')
+        self.assertEqual(self.reserved(), [])
 
     def test_a_removal_of_something_else_leaves_them(self):
         self.stored_from({'code': 'A1'}, {'code': 'XA'}, {})
