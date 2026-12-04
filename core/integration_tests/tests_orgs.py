@@ -1077,6 +1077,7 @@ class OrganizationLogoViewTest(OCLAPITestCase):
         self.organization.refresh_from_db()
         self.assertEqual(self.organization.logo_url.replace('https://', 'http://'), expected_logo_url)
         self.assertEqual(self.organization.logo_path, 'orgs/org-1/logo.png')
+        self.assertEqual(self.organization.updated_by, self.user)
         upload_base64_mock.assert_called_once_with('base64-data', 'orgs/org-1/logo.png', False, True)
 
 

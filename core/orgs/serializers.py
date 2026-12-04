@@ -130,23 +130,15 @@ class OrganizationDetailSerializer(AbstractResourceSerializer):
         return obj.get_member_role(get(self, 'context.request.user'))
 
     def update(self, instance, validated_data):
-        request_user = self.context['request'].user
-        sets_access = 'public_access' in validated_data and not instance.is_same_access(validated_data['public_access'])
-        instance.description = validated_data.get('description', instance.description)
-        instance.public_access = validated_data.get('public_access', instance.public_access)
-        instance.name = validated_data.get('name', instance.name)
-        instance.company = validated_data.get('company', instance.company)
-        instance.website = validated_data.get('website', instance.website)
-        instance.location = validated_data.get('location', instance.location)
-        instance.extras = validated_data.get('extras', instance.extras)
-        instance.text = validated_data.get('text', instance.text)
-        instance.updated_by = request_user
-        if sets_access:
-            instance.save()
-        else:  # sends no access, or the one it loaded: a concurrent write's access stays
-            instance.save_keeping_access()
-        if instance.id:
-            instance.set_checksums()
+        fields = [field for field in (
+            'description', 'public_access', 'name', 'company', 'website', 'location', 'extras', 'text'
+        ) if field in validated_data]
+        if 'public_access' in fields and instance.is_same_access(validated_data['public_access']):
+            fields.remove('public_access')  # sends the access it loaded: a concurrent write's access stays
+        for field in fields:
+            setattr(instance, field, validated_data[field])
+        instance.save_only(*fields, updated_by=self.context['request'].user)
+        instance.set_checksums()
         return instance
 
 
@@ -160,11 +152,10 @@ class OrganizationOverviewSerializer(serializers.ModelSerializer):
         fields = ('id', 'name', 'url', 'overview', 'text', 'logo_url', 'description')
 
     def update(self, instance, validated_data):
-        request_user = self.context['request'].user
-        overview = validated_data.get('overview', instance.overview)
-        if instance.gets_banner(overview):
-            check_write(request_user, instance, WRITE_ACTION_SET_BANNER)
-        instance.overview = overview
-        instance.updated_by = request_user
-        instance.save()
+        if 'overview' in validated_data:
+            request_user = self.context['request'].user
+            if instance.gets_banner(validated_data['overview']):
+                check_write(request_user, instance, WRITE_ACTION_SET_BANNER)
+            instance.overview = validated_data['overview']
+            instance.save_only('overview', updated_by=request_user)
         return instance
