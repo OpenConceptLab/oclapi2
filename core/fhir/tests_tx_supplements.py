@@ -5,10 +5,13 @@ presenting OCL's merged concept (core.fhir.engine.supplemented). OpenConceptLab/
 """
 import json
 
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from core.common.tests import OCLTestCase
+from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
 from core.fhir.engine.r4 import EXT_CONTAINS_PROPERTY
+from core.fhir.engine.supplemented import SupplementedCodeSystem
 from core.fhir.tests_ops_hierarchy import HierarchyCorpusMixin, SIMPLE as STORED_SIMPLE
 
 COLOURS = 'http://example.org/fhir/CodeSystem/colours'
@@ -471,6 +474,13 @@ class ReservedCodesTest(Helpers, OCLTestCase):
             self.assertEqual(self.by_name(response)['display']['valueString'], display)
         response = self.lookup('U2', parameter('useSupplement', valueCanonical=HERE['url']))
         self.assertEqual(self.by_name(response)['display']['valueString'], 'Heart')
+
+    def test_the_first_name_written_is_a_code_s_display_whichever_was_saved_last(self):
+        definition = ConceptFactory(names=[
+            ConceptNameFactory.build(name=name, locale_preferred=False) for name in ('Star', 'Five-pointed star')])
+        self.assertEqual(SupplementedCodeSystem.preferred_name(definition), 'Star')
+        definition.names.filter(name='Star').update(created_at=timezone.now())  # its row moves in its table
+        self.assertEqual(SupplementedCodeSystem.preferred_name(definition), 'Star')
 
     def test_a_code_outside_the_reserved_spaces_is_unknown(self):
         self.assertEqual(self.lookup('triangle').status_code, 404)

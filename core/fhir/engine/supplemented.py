@@ -25,6 +25,7 @@ extensions (itemWeight, codesystem-label, rendering-*), as a carried code system
   so any display is valid.
 """
 from core.common.fhir_helpers import bcp47
+from core.concepts.models import in_order
 from core.fhir.engine import api, messages
 from core.fhir.engine.designations import Designations
 from core.fhir.properties import typed_values
@@ -129,7 +130,7 @@ class SupplementedCodeSystem(api.CodeSystemProvider):  # pylint: disable=too-man
     @staticmethod
     def preferred_name(definition):
         """An extension-codes supplement concept's display: its first preferred name, else its first name"""
-        names = [name for name in definition.names.all() if name.name and not name.retired]
+        names = [name for name in in_order(definition.names) if name.name and not name.retired]
         return next((name.name for name in names if name.locale_preferred), names[0].name if names else None)
 
     def reserved_designations(self, concept):
@@ -138,7 +139,7 @@ class SupplementedCodeSystem(api.CodeSystemProvider):  # pylint: disable=too-man
             language = self.base.default_language()
             return [api.Designation(True, 'active', language, None, reserved.default_display, [], False)]
         display = self.preferred_name(reserved.definition)
-        found = self.named(reserved.use, reserved.code, list(reserved.definition.names.all()))
+        found = self.named(reserved.use, reserved.code, in_order(reserved.definition.names))
         shown = next((item for item in found if item.value == display), None)
         return [item._replace(is_display=True) if item is shown else item for item in found]
 
@@ -226,7 +227,7 @@ class SupplementedCodeSystem(api.CodeSystemProvider):  # pylint: disable=too-man
     def definition(self, concept):
         if isinstance(concept, ReservedConcept):
             definition = concept.reserved.definition
-            described = [(concept.reserved.use, list(definition.descriptions.all()))] if definition is not None else []
+            described = [(concept.reserved.use, in_order(definition.descriptions))] if definition is not None else []
         else:
             own = self.base.definition(concept)
             if own:
