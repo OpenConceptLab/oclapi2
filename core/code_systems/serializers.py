@@ -13,7 +13,7 @@ from core.code_systems.constants import RESOURCE_TYPE, SUPPLEMENT_TYPE_EXTENSION
 from core.common.constants import HEAD
 from core.common.fhir_helpers import delete_empty_fields
 from core.common.serializers import ReadSerializerMixin, StatusField, IdentifierSerializer, LanguageTagField
-from core.concepts.models import Concept, ConceptName
+from core.concepts.models import Concept, ConceptName, in_order
 from core.concepts.serializers import ConceptDetailSerializer
 from core.fhir import search as fhir_search
 from core.fhir.properties import (
@@ -38,6 +38,11 @@ class CodeSystemConceptDesignationUseSerializer(serializers.Field):
         return None
 
 
+class CodeSystemConceptDesignationsSerializer(ReadSerializerMixin, serializers.ListSerializer):
+    def to_representation(self, data):
+        return super().to_representation(in_order(data))
+
+
 class CodeSystemConceptDesignationSerializer(serializers.ModelSerializer):
     language = LanguageTagField(source='locale')
     value = CharField(source='name')
@@ -45,6 +50,7 @@ class CodeSystemConceptDesignationSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ConceptName
+        list_serializer_class = CodeSystemConceptDesignationsSerializer
         fields = ('language', 'value', 'use')
 
 
@@ -164,8 +170,8 @@ class CodeSystemSupplementConceptSerializer(CodeSystemConceptSerializer):
             ('code', instance.mnemonic),
             ('display', get(display, 'name')),
             ('definition', self.fields['definition'].to_representation(instance)),
-            ('designation', [
-                designation.to_representation(name) for name in instance.names.all() if name != display or name.type]),
+            ('designation', [designation.to_representation(name) for name in in_order(instance.names)
+                             if name != display or name.type]),
             ('property', [{'code': 'inactive', 'valueBoolean': True}] if instance.retired else []),
         ])
 
