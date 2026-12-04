@@ -10,6 +10,7 @@ import json
 import random
 import re
 from itertools import compress, product
+from threading import Thread
 from urllib.parse import quote
 
 from django.db import connection, transaction
@@ -539,6 +540,11 @@ class ExpandCases(OpsCorpusMixin):
         Expansion.objects.filter(id=expansion.id).update(versions_apart=True)
         expansion.concepts.set(rows)
         self.assertEqual([item['code'] for item in self.expansion(self.expand(url=FEVERS))['contains']], ['n1', 'n2'])
+        expansion.concepts.add(self.infectious)
+        ConceptMembership.objects.create(expansion=expansion, concept=rows[0], source_version=self.ciel_v2)
+        ConceptMembership.objects.create(expansion=expansion, concept=self.infectious, source_version=self.ciel)
+        self.assertEqual(sorted(item['code'] for item in self.expansion(self.expand(url=FEVERS))['contains']),
+                         ['117053', 'n1', 'n2'])  # one selected in a release leaves the others as they were
 
     def record_statistics(self, cursor):
         """What the planner knows of a test's rows: as autovacuum can leave it, that there are none"""
@@ -1087,6 +1093,43 @@ class ExpandLargeTest(ExpandCases, OCLTestCase):
         """The rows the tables hold in this test's transaction, which keeps autovacuum off them until it ends"""
         cursor.execute('ANALYZE concepts, concepts_sources, sources, collections, collection_expansions, '
                        'collection_expansions_concepts, collection_expansions_concept_memberships')
+
+
+class ExpandSnapshotTest(OCLAPITransactionTestCase):
+    def test_a_member_added_while_a_request_is_answered_is_in_none_of_the_answer(self):
+        """In an expansion that keeps versions apart, whose rows and what selected them are read in two statements: a
+        row added between them, which only a private release selected, would be listed as HEAD's"""
+        set_registry_toggle(False)
+        org = OrganizationFactory(mnemonic='Acme')
+        head = source(org, 'CIEL', canonical_url=CIEL)
+        release, private = (source(org, 'CIEL', version, released=True, canonical_url=CIEL, public_access=access)
+                            for version, access in (('v1', 'View'), ('v2', ACCESS_TYPE_NONE)))
+        first, second = (ConceptFactory(parent=head, mnemonic=code, sources=[head, version])
+                         for code, version in (('first', release), ('second', private)))
+        value_set = collection(org, 'fevers', 'v1', released=True, canonical_url=FEVERS)
+        collection(org, 'fevers', canonical_url=FEVERS)
+        expansion = ExpansionFactory(mnemonic='autoexpand-v1', collection_version=value_set, versions_apart=True)
+        Collection.objects.filter(id=value_set.id).update(expansion_uri=expansion.uri)
+
+        def select(row, version):
+            ConceptMembership.objects.create(expansion=expansion, concept=row, source_version=version)
+            expansion.concepts.add(row)
+            connection.close()
+        select(first, release)
+        shown_rows, reads = Expander.shown_rows, []
+
+        def another_request_first(expander):
+            reads.append(expander)
+            if len(reads) == 2:  # what matches, then the rows: after what selected them
+                other = Thread(target=select, args=(second, private))
+                other.start()
+                other.join()
+            return shown_rows(expander)
+        with patch.object(Expander, 'shown_rows', autospec=True, side_effect=another_request_first):
+            response = APIClient().get('/fhir/ValueSet/$expand', {'url': FEVERS})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(expansion.concepts.filter(id=second.id).exists())
+        self.assertEqual([item['code'] for item in response.data['expansion']['contains']], ['first'])
 
 
 class ExpandTimeoutTest(OCLAPITransactionTestCase):
