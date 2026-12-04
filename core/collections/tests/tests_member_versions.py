@@ -24,6 +24,7 @@ from core.collections.member_versions import VERSIONS_MATCH, ImportedValueSet, M
 from core.collections.models import CollectionReference, ConceptMembership, Expansion, ExpansionParameters
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.collections.tests.tests_version_rules import HoldersEvaluation
+from core.common.checksums import get_source_key
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
@@ -1020,9 +1021,9 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
         self.reference(collection=newer, version='2.0.0')
         self.build(ON, expansion)
 
-        # by code as before, the newest version of each concept
-        self.assertEqual(Expansion.get_checksum_map(self.expansion, 'concepts')['active']['code2']['id'],
-                         self.code2_v2.id)
+        # by source and code, as any comparison of expansions: the newest version of each concept
+        compared = Expansion.get_checksum_map(self.expansion, 'concepts')['active']
+        self.assertEqual(compared[get_source_key(self.source.id, 'code2')]['id'], self.code2_v2.id)
         result = Expansion.compare(self.expansion, expansion, verbosity=2)
         self.assertEqual((result['meta']['version1']['concepts'], result['meta']['version2']['concepts']), (4, 3))
         self.assertEqual(result['concept_versions'], {'added': [], 'removed': [
@@ -1043,6 +1044,20 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
                       Expansion.compare(self.expansion, expansion)['concept_versions']['removed'])
         self.build(OFF, expansion)
         self.assertNotIn('concept_versions', Expansion.compare(self.expansion, expansion))
+
+    def test_a_comparison_tells_apart_concepts_of_two_sources_with_one_code(self):
+        other = OrganizationSourceFactory(organization=self.source.organization)
+        shared = ConceptFactory(parent=other, mnemonic='code2').get_latest_version()
+        self.reference(version='1.0.0')
+        self.reference(version='2.0.0')
+        self.build(ON)
+        self.expansion.concepts.add(shared)
+        newer = ExpansionFactory(collection_version=self.collection, mnemonic='e2')
+        self.build(ON, newer)
+        result = Expansion.compare(self.expansion, newer, verbosity=2)
+        self.assertEqual((result['meta']['version1']['concepts'], result['meta']['version2']['concepts']), (5, 4))
+        self.assertEqual(
+            result['concepts']['removed'], {'total': 1, 'mnemonic': [f'{other.uri}concepts/code2/']})
 
     def test_a_comparison_names_only_public_versions(self):
         self.build(ON)
