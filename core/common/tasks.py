@@ -530,10 +530,23 @@ def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False)
     from core.collections.models import Expansion
     expansion = Expansion.objects.filter(id=expansion_id).first()
     if expansion:
+        was_default = expansion.is_default
         expansion.seed_children(index=index, force_reevaluate=force_reevaluate)
         expansion.clear_processing(True)
         expansion.update_health()
         expansion.update_collection_counts()
+        default = Expansion.get_default_of(expansion.collection_version_id)
+        if default and was_default != (default.id == expansion.id):
+            # switched while it was built, so the build wrote the references' results, or didn't, as it began
+            default.refresh_reference_results()
+
+
+@app.task(ignore_result=True)
+def refresh_reference_results(collection_version_id):
+    from core.collections.models import Expansion
+    expansion = Expansion.get_default_of(collection_version_id)
+    if expansion:
+        expansion.refresh_reference_results()
 
 
 @app.task(ignore_result=True)
@@ -848,6 +861,7 @@ def index_source_concepts(  # pylint: disable=too-many-arguments,too-many-locals
                 index_concepts(source, queryset, partial_doc, single_batch, parallel, prefetch, select_related)
         finally:
             source.clear_concepts_cache()
+        source.warm_breakdown('concepts')
 
 
 @app.task(bind=True, ignore_result=True)
@@ -1040,6 +1054,7 @@ def index_source_mappings(
                 parallel=parallel)
         finally:
             source.clear_mappings_cache()
+        source.warm_breakdown('mappings')
 
 
 @app.task(
