@@ -31,12 +31,13 @@ from core.collections.constants import (
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
 from core.collections.version_rules import DEFAULT_VALUESET_VERSION, FORCE_SYSTEM_VERSION, VersionRules, \
     canonical_key, entries_of, held_apart, repository_key, repository_of
+from core.collections.member_versions import MemberVersions, VERSIONS_MATCH
 from core.common.versions import is_wildcard, matches, newest
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
 from core.collections.parsers import CollectionReferenceParser
 from core.collections.translators import CollectionReferenceTranslator
 from core.collections.utils import is_concept, is_mapping
-from core.common.checksums import VersionCompareMixin
+from core.common.checksums import VersionCompareMixin, ChecksumDiff
 from core.common.constants import (
     ES_REQUEST_TIMEOUT, ES_REQUEST_TIMEOUT_ASYNC, HEAD, ALL, EXCLUDE_WILDCARD_SEARCH_PARAM, EXCLUDE_FUZZY_SEARCH_PARAM,
     SEARCH_MAP_CODES_PARAM, INCLUDE_SEARCH_META_PARAM, VERBOSE_PARAM, NAMESPACE_INVALID_CHAR_REGEX, LIMIT_PARAM,
@@ -621,6 +622,8 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                     through.objects.filter(reference__collection_id=self.id), 'reference', field, klass)
             through = getattr(Expansion, f'{field}s').through
             Expansion.replace_head_rows(through.objects.filter(expansion_id=expansion.id), 'expansion', field, klass)
+        if expansion.versions_apart:
+            Expansion.replace_head_memberships(expansion)
 
     @property
     def active_references(self):
@@ -801,6 +804,28 @@ class ReferencedMapping(models.Model):
     mapping = models.ForeignKey('mappings.Mapping', on_delete=models.CASCADE)
 
 
+class ConceptMembership(models.Model):
+    """
+    A concept member of an expansion as one version of its own source selected it (core.collections.member_versions).
+    Only a build that follows FHIR's rules records these, so a concept version two releases share is a member of each
+    one it was included from. The database deletes a row with its expansion, concept or source version (the foreign
+    keys cascade there, so a delete through Django never reads this table).
+    """
+    class Meta:
+        db_table = 'collection_expansions_concept_memberships'
+        constraints = [UniqueConstraint(
+            fields=['expansion', 'concept', 'source_version'], name='expansion_concept_membership_unique')]
+
+    id = models.BigAutoField(primary_key=True)
+    expansion = models.ForeignKey(
+        'collections.Expansion', on_delete=models.DO_NOTHING, db_constraint=False, db_index=False,
+        related_name='concept_memberships')
+    concept = models.ForeignKey(
+        'concepts.Concept', on_delete=models.DO_NOTHING, db_constraint=False, related_name='expansion_memberships')
+    source_version = models.ForeignKey(
+        'sources.Source', on_delete=models.DO_NOTHING, db_constraint=False, related_name='+')
+
+
 class CollectionReference(models.Model):
     class Meta:
         db_table = 'collection_references'
@@ -814,6 +839,10 @@ class CollectionReference(models.Model):
     _valueset_locks = None
     _value_set_versions = None
     _evaluation = None
+    # while a build that keeps versions apart evaluates it, that build's MemberVersions
+    # (core.collections.member_versions), and, for one with value sets and no system, the version it's evaluated in
+    _member_versions = None
+    _member_version = None
     # set when an expansion evaluates it as an include: why it added nothing, if so
     unresolved_reason = None
     original_expression = None
@@ -1391,16 +1420,25 @@ class CollectionReference(models.Model):
         return queryset
 
     # returns intersection of system and valueset resources considering its viewer's permissions
+    def get_system_queryset(self, resource_relation, system_version):
+        """What it selects from in its system's version, if its viewer can view that version; else None"""
+        if not system_version or not self.evaluation.can_view(system_version, self):
+            return None
+        queryset = get(system_version, resource_relation).filter()
+        if system_version.is_head and not self.resource_version:
+            queryset = queryset.filter(
+                is_latest_version=True
+            ) if self.is_static_transform else queryset.filter(id=F('versioned_object_id'))
+        return queryset
+
     def get_resource_queryset_from_system_and_valueset(self, resource_relation, system_version=None):
         system_version = system_version or self.resolve_system_version
+        if self._member_versions is not None and self.valueset and resource_relation == 'concepts' and (
+                system_version or self._member_version):
+            # value sets hold concepts in a version, under FHIR's rules (core.collections.member_versions)
+            return self._member_versions.candidates(self, system_version, self._member_version)
         valueset_versions = self.resolve_valueset_versions
-        queryset = None
-        if system_version and self.evaluation.can_view(system_version, self):
-            queryset = get(system_version, resource_relation).filter()
-            if system_version.is_head and not self.resource_version:
-                queryset = queryset.filter(
-                    is_latest_version=True
-                ) if self.is_static_transform else queryset.filter(id=F('versioned_object_id'))
+        queryset = self.get_system_queryset(resource_relation, system_version)
 
         if self.unapplied_valuesets:
             return None  # a value set that can't narrow the reference never widens it to the whole system
@@ -2074,7 +2112,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     HEALTH_FIELDS = ('health', 'health_is_current', 'health_revision', 'health_checked_at')
     # the locked repo versions deleted since it was built, recorded at delete time: the delete drops the lock itself
     deleted_locked_repo_versions = ArrayField(models.JSONField(), default=list, null=True, blank=True)
-    SEPARATELY_WRITTEN_FIELDS = (*HEALTH_FIELDS, 'deleted_locked_repo_versions')
+    # True when its concept members are recorded by the source version that selected each (ConceptMembership), as a
+    # build under FHIR's rules records them (core.collections.member_versions); null otherwise
+    versions_apart = models.BooleanField(null=True, blank=True)
+    SEPARATELY_WRITTEN_FIELDS = (*HEALTH_FIELDS, 'deleted_locked_repo_versions', 'versions_apart')
 
     @property
     def is_head(self):
@@ -2123,6 +2164,58 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def get_mappings_queryset(self):
         return self.mappings.filter()
+
+    @classmethod
+    def compare(cls, version1, version2, verbosity=0):
+        return cls.with_concept_versions(super().compare(version1, version2, verbosity), version1, version2)
+
+    @classmethod
+    def changelog(cls, version1, version2, verbosity=0):
+        return cls.with_concept_versions(super().changelog(version1, version2, verbosity), version1, version2)
+
+    @classmethod
+    def get_checksum_map(cls, version, resource):
+        """As VersionCompareMixin's, one entry a concept, by code. An expansion that keeps two versions of one source
+        apart (core.collections.member_versions) can hold two versions of a concept: the newest is compared, and its
+        versions are compared apart (with_concept_versions)"""
+        if resource != 'concepts' or not version.versions_apart:
+            return super().get_checksum_map(version, resource)
+        return ChecksumDiff.build_map(version.concepts.order_by('versioned_object_id', '-id').distinct(
+            'versioned_object_id').only('mnemonic', 'checksums', 'retired'))
+
+    def get_concept_versions(self):
+        """{(the URL of a concept, the id of a source version it's a member in, or None when that isn't known)}: its
+        memberships, or, built without FHIR's rules, the versions it recorded that contain each member"""
+        from core.collections.member_versions import legacy_memberships
+        members = dict(self.concepts.values_list('id', 'versioned_object__uri'))
+        pairs = set(ConceptMembership.objects.filter(
+            expansion_id=self.id, concept_id__in=list(members)).values_list('concept_id', 'source_version_id')) \
+            if self.versions_apart else legacy_memberships(self)
+        held = {concept_id for concept_id, _ in pairs}
+        return {(members[concept_id], version_id) for concept_id, version_id in pairs} | {
+            (uri, None) for concept_id, uri in members.items() if concept_id not in held}
+
+    @staticmethod
+    def with_concept_versions(result, version1, version2):
+        """
+        A comparison of two expansions, one of which keeps versions apart, also lists in concept_versions the
+        (concept, version) memberships each has that the other hasn't: each as its concept's URL and the version, which
+        is named only when it's a public release
+        """
+        if not (version1.versions_apart or version2.versions_apart):
+            return result
+        from core.sources.models import Source
+        before, after = version1.get_concept_versions(), version2.get_concept_versions()
+        labels = dict(Source.objects.filter(
+            Source.get_viewable_versions_criteria(None),
+            id__in={version_id for _, version_id in before | after if version_id}).values_list('id', 'version'))
+
+        def entries(pairs):
+            named = {(uri, labels.get(version_id)) for uri, version_id in pairs}
+            return [{'concept': uri, 'version': version}
+                    for uri, version in sorted(named, key=lambda entry: (entry[0], entry[1] or ''))]
+        result['concept_versions'] = {'removed': entries(before - after), 'added': entries(after - before)}
+        return result
 
     def get_member_counts(self):
         """Its summary: how many of its concepts and of its mappings are active (not retired), and retired."""
@@ -2277,6 +2370,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
         process(self.concepts, 'concept', concept_ids)
         process(self.mappings, 'mapping', mapping_ids)
+        if self.versions_apart and concept_ids and ExpansionEvaluation().fhir_rules:
+            # their memberships go with them, and the re-add records them again. Without the rules the re-add rebuilds
+            # it as OCL builds, and nothing touches its memberships
+            ConceptMembership.objects.filter(expansion_id=self.id, concept_id__in=set(concept_ids)).delete()
 
         if bool(concept_ids or mapping_ids):
             if is_test_mode:
@@ -2297,6 +2394,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if concept_ids:
                 concepts_filters = {'id__in': concept_ids}
                 self.concepts.clear()
+                if self.versions_apart:
+                    self.forget_memberships(lambda: ConceptMembership.objects.filter(expansion_id=self.id).delete())
             if mapping_ids:
                 mappings_filters = {'id__in': mapping_ids}
                 self.mappings.clear()
@@ -2306,6 +2405,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if concept_expressions:
                 concepts_filters = {'uri__in': concept_expressions}
                 self.concepts.set(self.concepts.exclude(**concepts_filters))
+                if self.versions_apart:
+                    self.forget_memberships(lambda: ConceptMembership.objects.filter(
+                        expansion_id=self.id, concept__uri__in=concept_expressions).delete())
             if mapping_expressions:
                 mappings_filters = {'uri__in': mapping_expressions}
                 self.mappings.set(self.mappings.exclude(**mappings_filters))
@@ -2318,6 +2420,16 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if mappings_filters:
                 CollectionReference.on_commit_when_locked(lambda: batch_index_resources.apply_async(
                     ('mapping', mappings_filters), queue='indexing', permanent=False))
+
+    def forget_memberships(self, delete):
+        """Members taken out of an expansion that keeps versions apart: their memberships deleted (`delete`) under
+        FHIR's rules; without them nothing touches its memberships, and it no longer keeps versions apart, so the next
+        build under the rules clears them"""
+        if ExpansionEvaluation().fhir_rules:
+            delete()
+        else:
+            self.versions_apart = None
+            Expansion.objects.filter(id=self.id).update(versions_apart=None)
 
     @staticmethod
     def get_system_version_namespace(owner_url):
@@ -2368,10 +2480,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def add_references(  # pylint: disable=too-many-locals,too-many-statements,too-many-branches,too-many-arguments
             self, references, index=True, is_adding_all=False, attempt_reevaluate=True, force_reevaluate=False,
-            evaluation=None):
+            evaluation=None, keep_locks=False):
         """`evaluation`, an ExpansionEvaluation, is what its references and parameters resolve under while it
         evaluates them. Without one, each resolves under its own default, as before. One open at request time
-        indexes nothing and writes nothing back to the references or to health"""
+        indexes nothing and writes nothing back to the references or to health. `keep_locks`: rebuilt from scratch,
+        it keeps the versions it evaluated, as an add would"""
         is_request_time = bool(evaluation and evaluation.is_request_time)
         if is_request_time:
             evaluation.check_own(self)
@@ -2414,8 +2527,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             self.mappings.clear()
             self.explicit_collection_versions.clear()
             self.explicit_source_versions.clear()
-            self.evaluated_collection_versions.clear()
-            self.evaluated_source_versions.clear()
+            if not keep_locks:
+                self.evaluated_collection_versions.clear()
+                self.evaluated_source_versions.clear()
             self.unresolved_repo_versions = []
 
         # attempt_reevaluate is False for delete reference(s)
@@ -2429,6 +2543,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         valueset_locks = None
         valueset_locked_refs = []
         evaluated_refs = []
+        member_refs = []  # those a build that keeps versions apart evaluated
         if use_any_lock:
             # this expansion's own value set locks, not the default expansion's
             valueset_locks = list(self.evaluated_collection_versions.filter(is_active=True).order_by('-id')) \
@@ -2453,6 +2568,14 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         system_versions_held_apart = False
         # one evaluation for the build's own questions, so OCL's toggle is read once at most
         build_evaluation = evaluation or ExpansionEvaluation()
+        # under FHIR's rules, the source version that selected each concept member (core.collections.member_versions)
+        kept = MemberVersions(
+            self, build_evaluation, [*include_refs, *exclude_refs], from_scratch=force_reevaluate and is_adding_all)
+        if kept.on and not should_reevaluate:
+            # saved results don't say which version selected what (and one with value sets held them by concept
+            # version): evaluated again, with the expansion's parameters
+            should_reevaluate = True
+        kept.reevaluating = should_reevaluate
         system_versions = ExpansionParameters.get_system_version(self.parameters)
         if should_reevaluate and system_versions:
             namespace = owner_namespace
@@ -2487,6 +2610,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         value_set_versions = version_rules.value_set_versions if version_rules else None
         if not version_rules or is_lock_built:  # under the rules, one counts where it decides a reference's version
             unresolved_repo_versions += unresolved_system_versions
+        kept.version_rules = version_rules
+        # while kept is on: (version, concepts) for each version the last reference get_ref_results took selected in;
+        # and the versions it was evaluated in
+        selection = []
+        evaluated_in = []
 
         def get_ref_system_version(ref):
             if ref.system:
@@ -2590,6 +2718,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 ref_system_versions = [version for version in ref_system_versions if not evaluation.hides(version)]
             if version_rules:  # checked against the versions it uses, once those it may not view are left out
                 unresolved_repo_versions += version_rules.failed_checks(ref, ref_system_versions)
+            kept.meet(ref_system_versions)
+            selection.clear()
+            evaluated_in[:] = ref_system_versions
+            if kept.on:
+                ref._member_versions = kept  # pylint: disable=protected-access
+                member_refs.append(ref)
 
             _concepts = Concept.objects.none()
             _mappings = Mapping.objects.none()
@@ -2608,11 +2742,23 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 # with no system, a reference evaluates against the value sets it names
                 is_valueset_only = not ref.system and bool(ref.valueset) and (
                     use_any_lock or build_evaluation.fhir_rules)
-                for _system_version in ([None] if is_valueset_only else ref_system_versions):
+                # keeping versions apart, one with no system is evaluated in each version its first value set has
+                # members in
+                member_versions = kept.import_versions(ref) if kept.on and is_valueset_only and \
+                    not ref.is_mapping else None
+                for _system_version in ([None] if is_valueset_only else ref_system_versions) \
+                        if member_versions is None else member_versions:
                     if ref.is_mapping:
                         _mappings = _mappings.union(ref.get_mappings(_system_version))
                     else:
-                        __concepts, __mappings = ref.get_concepts(_system_version)
+                        if member_versions is None:
+                            __concepts, __mappings = ref.get_concepts(_system_version)
+                        else:
+                            ref._member_version = _system_version  # pylint: disable=protected-access
+                            __concepts, __mappings = ref.get_concepts(None)
+                            ref._member_version = None  # pylint: disable=protected-access
+                        if kept.on:
+                            selection.append((_system_version, __concepts))
                         _concepts = Concept.objects.filter(
                             id__in=_concepts.union(__concepts).values_list('id', flat=True)
                         )
@@ -2658,7 +2804,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             read what's in the expansion by then, and once the last is evaluated"""
             nonlocal index_concepts
             resolved, unresolved, changed = self.__apply_code_references(
-                code_batch.take(), should_write_back, include, index)
+                code_batch.take(), should_write_back, include, index, kept, code_batch)
             resolved_ref_ids.extend(resolved)
             unresolved_ref_ids.extend(unresolved)
             if index and changed:
@@ -2675,7 +2821,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 concepts, mappings = get_ref_results(reference)
                 if concepts is None:
                     continue  # in the code batch
-                concepts_updated = self.__include_resources(self.concepts, concepts, True)
+                if kept.on and not reference.is_mapping:
+                    concepts_updated = kept.include(selection, self.apply_parameters)
+                else:
+                    concepts_updated = self.__include_resources(self.concepts, concepts, True)
+                    kept.capture(evaluated_in, concepts_updated)
                 if index and concepts_updated is not False:
                     index_concepts = [*index_concepts, *concepts_updated.values_list('id', flat=True)]
                 mappings_updated = self.__include_resources(self.mappings, mappings, False)
@@ -2694,7 +2844,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 concepts, mappings = get_ref_results(reference)
                 if concepts is None:
                     continue  # in the code batch
-                concepts_updated = self.__exclude_resources(reference, self.concepts, concepts, Concept)
+                if kept.on and not reference.is_mapping:
+                    concepts_updated = kept.exclude(reference, selection)
+                else:
+                    concepts_updated = self.__exclude_resources(reference, self.concepts, concepts, Concept)
                 mappings_updated = self.__exclude_resources(reference, self.mappings, mappings, Mapping)
                 if index:
                     if concepts_updated is not False:
@@ -2709,6 +2862,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 reference.set_valueset_locks(None)
             for reference in evaluated_refs:
                 reference.set_evaluation(None)
+            for reference in member_refs:
+                reference._member_versions = None  # pylint: disable=protected-access
         CollectionReference.objects.filter(id__in=resolved_ref_ids).update(last_resolved_at=timezone.now())
         CollectionReference.objects.filter(id__in=unresolved_ref_ids).update(last_resolved_at=None)
         self.explicit_collection_versions.add(*compact(explicit_valueset_versions))
@@ -2727,7 +2882,17 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if not is_request_time:
                 # health counts these entries, and an add that accepted no reference doesn't mark it otherwise
                 Expansion.mark_health_not_current([self.id])
-        self.dedupe_resources()
+        if kept.on:
+            kept.dedupe()
+            self.__dedupe_mappings()
+        else:
+            self.dedupe_resources()
+        if kept.rebuild:
+            # the rules changed for it: an add would keep what the other rules made. Rebuilt, with its version locks,
+            # from the references it was given when they're all of them
+            self.seed_children(index=index, force_reevaluate=True, evaluation=evaluation, keep_locks=True,
+                               references=[*include_refs, *exclude_refs] if is_adding_all else None)
+            return
         if force_reevaluate and is_adding_all:
             # rebuilt without the deleted locks, so it no longer stands on them; cleared only once that's done
             self.deleted_locked_repo_versions = []
@@ -2765,9 +2930,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     def __dedupe_mappings(self):
         self.mappings.set(self.mappings.order_by('versioned_object_id', '-id').distinct('versioned_object_id'))
 
-    def __apply_code_references(self, results, should_write_back, include, index=False):  # pylint: disable=too-many-locals
-        """Code references a CodeReferenceBatch evaluated, written back and included, or excluded, as each would be on
-        its own: (ids of those resolved, of those not, of the concepts to index: included, or excluded)"""
+    def __apply_code_references(  # pylint: disable=too-many-locals,too-many-arguments
+            self, results, should_write_back, include, index=False, kept=None, batch=None):
+        """Code references a CodeReferenceBatch (`batch`) evaluated, written back and included, or excluded, as each
+        would be on its own: (ids of those resolved, of those not, of the concepts to index: included, or excluded).
+        `kept`: the build's MemberVersions, which records each version's members, and takes exclusions when on"""
         resolved, unresolved = [], []
         for reference, versions, concept_ids in results:
             if should_write_back and reference.id:
@@ -2775,6 +2942,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 reference.mappings.set([])
                 (resolved if versions else unresolved).append(reference.id)
         found = set().union(*(concept_ids for _, _, concept_ids in results))
+        if not include and kept and kept.on:  # each as an exclusion of what it names (core.collections.member_versions)
+            return resolved, unresolved, kept.exclude_found(results, batch)
         if not include:  # every version of what they found goes
             excluded = set(Concept.objects.filter(versioned_object_id__in=Concept.objects.filter(
                 id__in=found).values('versioned_object_id')).values_list('id', flat=True)) if found else set()
@@ -2790,6 +2959,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             included = set(queryset.values_list('id', flat=True)) if found else set()
             if included:
                 self.concepts.add(*included)
+            if kept and included:
+                kept.record_found(run, included, batch)
             if index and reads_members and found:
                 # as one at a time, its query re-read once added: such a parameter can now exclude what it let in
                 to_index |= set(queryset.values_list('id', flat=True))
@@ -2937,7 +3108,38 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if len(batch) < cls.REPLACE_HEAD_ROWS_BATCH_SIZE:
                 break
 
-    def seed_children(self, index=True, force_reevaluate=False, evaluation=None):
+    @classmethod
+    def replace_head_memberships(cls, expansion):
+        """Its memberships of HEAD concepts point at each one's latest concept version, as replace_head_rows points its
+        members, in the same source version; one that version already holds goes"""
+        memberships = ConceptMembership.objects.filter(expansion_id=expansion.id)
+        last_id = 0
+        while True:
+            batch = list(memberships.filter(concept_id=F('concept__versioned_object_id'), id__gt=last_id).order_by(
+                'id').values_list('id', 'concept_id', 'source_version_id')[:cls.REPLACE_HEAD_ROWS_BATCH_SIZE])
+            if not batch:
+                break
+            last_id = batch[-1][0]
+            latest = cls.get_latest_version_ids(Concept, {head_id for _, head_id, _ in batch})
+            held = set(memberships.filter(concept_id__in=set(latest.values())).values_list(
+                'concept_id', 'source_version_id'))
+            duplicate_ids, updates = [], []
+            for row_id, head_id, version_id in batch:
+                if head_id not in latest:
+                    continue
+                if (latest[head_id], version_id) in held:
+                    duplicate_ids.append(row_id)
+                else:
+                    updates.append(ConceptMembership(id=row_id, concept_id=latest[head_id]))
+                    held.add((latest[head_id], version_id))
+            memberships.filter(id__in=duplicate_ids).delete()
+            ConceptMembership.objects.bulk_update(updates, ['concept'], batch_size=1000)
+            if len(batch) < cls.REPLACE_HEAD_ROWS_BATCH_SIZE:
+                break
+
+    def seed_children(  # pylint: disable=too-many-arguments
+            self, index=True, force_reevaluate=False, evaluation=None, keep_locks=False, references=None):
+        """Builds it from its collection version's references (or those given)"""
         version = self.collection_version
         is_request_time = bool(evaluation and evaluation.is_request_time)
         index = index and not is_request_time
@@ -2949,9 +3151,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         swap_head = force_reevaluate and not version.is_head and bool(self.built_with)
         previous_concept_ids = set(self.concepts.values_list('id', flat=True)) if swap_head and index else set()
         previous_mapping_ids = set(self.mappings.values_list('id', flat=True)) if swap_head and index else set()
-        references = version.references
+        references = version.references if references is None else references
         if swap_head:
-            references = list(references.all())
+            references = list(references.all() if isinstance(references, models.Manager) else references)
             for reference in references:
                 reference._async = True  # pylint: disable=protected-access
         self.add_references(
@@ -2959,7 +3161,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             index=index and not swap_head,
             is_adding_all=True,
             force_reevaluate=force_reevaluate,
-            evaluation=evaluation
+            evaluation=evaluation,
+            keep_locks=keep_locks
         )
         if swap_head:
             # the version's references follow its default expansion
@@ -3376,8 +3579,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         return {'expansion': self.uri, 'seconds': seconds, **self.diff_rebuild_snapshots(before, after)}
 
     def get_rebuild_snapshot(self):
-        return {
-            'concepts': dict(self.concepts.values_list('versioned_object_id', 'uri')),
+        """Its members, one per concept (the newest version of it), the versions it recorded and what it couldn't
+        resolve; and, when it keeps two versions of one source apart, each concept's (source version, concept version)
+        memberships"""
+        snapshot = {
+            'concepts': dict(self.concepts.order_by('id').values_list('versioned_object_id', 'uri')),
             'mappings': dict(self.mappings.values_list('versioned_object_id', 'uri')),
             **{
                 relation: sorted(get(self, relation).values_list('uri', flat=True))
@@ -3385,11 +3591,20 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             },
             'unresolved_repo_versions': list(self.unresolved_repo_versions or []),
         }
+        if self.versions_apart:
+            versions = {}
+            for versioned_object_id, version_uri, uri in ConceptMembership.objects.filter(
+                    expansion_id=self.id).values_list('concept__versioned_object_id', 'source_version__uri',
+                                                      'concept__uri'):
+                versions.setdefault(versioned_object_id, []).append([version_uri, uri])
+            snapshot['concept_versions'] = {key: sorted(entries) for key, entries in versions.items()}
+        return snapshot
 
     def diff_rebuild_snapshots(self, before, after):
         diff = {'references': {}, 'unattributed': []}
-        for resource_type in ('concepts', 'mappings'):
-            changes = self.diff_members(before[resource_type], after[resource_type])
+        apart = 'concept_versions' in before or 'concept_versions' in after
+        for resource_type in ('concepts', 'mappings', *(['concept_versions'] if apart else [])):
+            changes = self.diff_members(before.get(resource_type, {}), after.get(resource_type, {}))
             references = self.get_references_by_versioned_object(resource_type, list(changes))
             for versioned_object_id, change in changes.items():
                 change = {'type': resource_type, **change}
@@ -3419,7 +3634,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def get_references_by_versioned_object(self, resource_type, versioned_object_ids):
         """Expressions of this collection version's references whose resolved resources hold each versioned object"""
-        resource = 'concept' if resource_type == 'concepts' else 'mapping'
+        resource = 'mapping' if resource_type == 'mappings' else 'concept'
         through = ReferencedConcept if resource == 'concept' else ReferencedMapping
         rows = through.objects.filter(
             reference__collection_id=self.collection_version_id,
@@ -3685,7 +3900,7 @@ class ExpansionParameters:
     # the keys an expansion stores by default; any other key is rejected on create
     SUPPORTED = tuple(default_expansion_parameters())
     # keys only FHIR's rules apply (core.collections.version_rules), so accepted only under them
-    FHIR_RULES_ONLY = (DEFAULT_VALUESET_VERSION,)
+    FHIR_RULES_ONLY = (DEFAULT_VALUESET_VERSION, VERSIONS_MATCH)
 
     def __init__(self, parameters, is_concept_queryset=True):
         self.parameters = parameters or {}

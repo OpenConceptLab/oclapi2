@@ -1,7 +1,9 @@
 """Expansion health: the class of each member, and the expansion's state, reasons and counts.
 
 A member is judged against the repo version each of its references resolved to, from what the
-expansion already recorded. Nothing is resolved anew and no member changes.
+expansion already recorded. Nothing is resolved anew and no member changes. A member of an expansion
+that keeps two versions of one source apart is judged by the references that resolved to a version
+it's a member in (get_selecting_references).
 """
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
@@ -65,6 +67,8 @@ class ExpansionHealth:
         self._pinned_versions = {}
         self._repo_versions = {}
         self._system_version_cache, self._valueset_version_cache = {}, {}
+        # {concept id: ids of the source versions it's a member in}, for the members classify judges last
+        self.member_versions = {}
 
     @cached_property
     def references(self):
@@ -399,9 +403,11 @@ class ExpansionHealth:
             self.get_pinned_member_ids(member_rows, attributions))
         released_or_head_ids = self.get_released_or_head_member_ids(
             resource_type, self.get_unheld_member_ids(member_rows, attributions, containments))
+        self.member_versions = self.get_member_versions(resource_type, member_ids)
         classes = {}
         for member in member_rows:
-            reference_ids = sorted(attributions.get(member[1], set()))
+            reference_ids = self.get_selecting_references(
+                sorted(attributions.get(member[1], set())), self.member_versions.get(member[0]))
             judgements = set()
             for reference_id in reference_ids:
                 member_class, holder_keys = self.judge(member, reference_id, containments, released_or_head_ids)
@@ -417,6 +423,32 @@ class ExpansionHealth:
                 member_class = judgements.pop()
             classes[member[0]] = (member_class, reference_ids, member[0] == member[1])
         return classes
+
+    def get_member_versions(self, resource_type, member_ids=None):
+        """{concept id: ids of the source versions it's a member in}, for an expansion that keeps two versions of one
+        source apart (core.collections.member_versions); {} for any other"""
+        from core.collections.models import ConceptMembership
+        if resource_type != 'concepts' or not self.expansion.versions_apart:
+            return {}
+        memberships = ConceptMembership.objects.filter(expansion_id=self.expansion.id)
+        if member_ids is not None:
+            memberships = memberships.filter(concept_id__in=member_ids)
+        versions = {}
+        for concept_id, version_id in memberships.values_list('concept_id', 'source_version_id'):
+            versions.setdefault(concept_id, set()).add(version_id)
+        return versions
+
+    def get_selecting_references(self, reference_ids, version_ids):
+        """Of the references a member is attributed to, those that resolved to a version it's a member in, when it
+        records its versions and some did: a member a reference took from the older version it names is judged by
+        that reference, not by one that resolved to a newer version without it"""
+        if not version_ids:
+            return reference_ids
+        selecting = [
+            reference_id for reference_id in reference_ids if any(
+                self.version_key(version) == ('source', version_id)
+                for version in self._resolved.get(reference_id, []) for version_id in version_ids)]
+        return selecting or reference_ids
 
     def get_repository_versions(self):
         """{repository URL: ({ids of its recorded versions}, came from an unversioned reference)}"""
