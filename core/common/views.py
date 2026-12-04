@@ -1042,7 +1042,8 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         if user.is_authenticated:
             if self.is_org_document():
                 criteria |= (Q('term', public_can_view=False) & Q('term', user=user.username))
-            if self.is_concept_container_document_model() or self.is_source_child_document_model():
+            if (self.is_concept_container_document_model() or self.is_repo_document_model() or
+                    self.is_source_child_document_model()):
                 member_criteria = self.get_member_owner_criteria()
                 if member_criteria is not None:
                     criteria |= member_criteria

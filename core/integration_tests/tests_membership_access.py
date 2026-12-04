@@ -8,7 +8,7 @@ from django.test import tag, override_settings
 
 from core.collections.documents import CollectionDocument
 from core.collections.models import Collection
-from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
+from core.collections.tests.factories import OrganizationCollectionFactory, UserCollectionFactory, ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
 from core.common.tests import OCLAPITestCase
 from core.concepts.documents import ConceptDocument
@@ -40,6 +40,7 @@ class SearchMembershipAccessTest(AccessTestMixin, OCLAPITestCase):
         self.former.organizations.remove(self.org)
         self.own_source = UserSourceFactory(
             user=self.owner, mnemonic=self.token + 'ownsrc', public_access=ACCESS_TYPE_NONE)
+        UserCollectionFactory(user=self.owner, mnemonic=self.token + 'owncoll', public_access=ACCESS_TYPE_NONE)
         self.own_concept = ConceptFactory(
             parent=self.own_source, mnemonic=self.token + 'ownconcept', public_access=ACCESS_TYPE_NONE)
         self.index(self.own_source)
@@ -72,6 +73,7 @@ class SearchMembershipAccessTest(AccessTestMixin, OCLAPITestCase):
         """Each global search's URL, and the id its hit has."""
         token = token or self.token
         return [(f'/sources/?q={token}src', f'{token}src'), (f'/collections/?q={token}coll', f'{token}coll'),
+                (f'/repos/?q={token}src', f'{token}src'), (f'/repos/?q={token}coll', f'{token}coll'),
                 (f'/concepts/?q={token}concept', f'{token}concept'), (f'/mappings/?q={token}map', f'{token}map')]
 
     def search(self, url, user):
@@ -93,7 +95,9 @@ class SearchMembershipAccessTest(AccessTestMixin, OCLAPITestCase):
     def test_facets_count_a_private_repository_s_content_for_current_members_only(self):
         token = self.token
         searches = [(f'/concepts/?q={token}concept', 'conceptClass', f'{token}class'),
-                    (f'/mappings/?q={token}map', 'mapType', f'{token}type')]
+                    (f'/mappings/?q={token}map', 'mapType', f'{token}type'),
+                    (f'/repos/?q={token}src', 'owner', self.org.mnemonic.lower()),
+                    (f'/repos/?q={token}coll', 'owner', self.org.mnemonic.lower())]
         for url, facet, name in searches:
             for user, found in [(None, False), (self.outsider, False), (self.former, False), (self.member, True),
                                 (self.staff, True)]:
@@ -104,12 +108,15 @@ class SearchMembershipAccessTest(AccessTestMixin, OCLAPITestCase):
                     self.assertEqual(name in names, found)
 
     def test_a_user_finds_their_own_private_content(self):
-        url = f'/concepts/?q={self.token}ownconcept'
-        for user, found in [(None, False), (self.outsider, False), (self.member, False), (self.owner, True),
-                            (self.staff, True)]:
-            with self.subTest(user=user):
-                ids, _ = self.search(url, user)
-                self.assertEqual(f'{self.token}ownconcept' in ids, found)
+        for path, name in [('concepts', 'ownconcept'), ('repos', 'ownsrc'), ('repos', 'owncoll')]:
+            url = f'/{path}/?q={self.token}{name}'
+            for user, found in [(None, False), (self.outsider, False), (self.member, False), (self.owner, True),
+                                (self.staff, True)]:
+                with self.subTest(url=url, user=user):
+                    self.assertEqual(self.search(url, user), ([self.token + name], '1') if found else ([], '0'))
+                    facets = self.request('get', url + '&facetsOnly=true', user).data['facets']['fields']
+                    self.assertEqual([bucket[:2] for bucket in facets['owner']],
+                                     [(self.owner.username.lower(), 1)] if found else [])
 
     def test_an_org_whose_name_another_org_has_in_another_case_doesn_t_match_the_other_s_content(self):
         """
