@@ -23,6 +23,7 @@ from core.common.constants import HEAD
 from core.common.utils import split_canonical, decode_string, is_canonical_uri
 from core.common.versions import matches, newest
 from core.concepts.constants import ANY_LANGUAGE
+from core.concepts.models import in_order
 from core.sources.constants import CONTENT_TYPE_SUPPLEMENT
 
 NAMED, DECLARED, DEFAULT = 'named', 'declared', 'default'  # how a supplement applies (SupplementUse.how)
@@ -176,8 +177,8 @@ def merge(concepts, uses, case_sensitive=True, codes_as_written=False, supplemen
 
     concepts = list(concepts)
     merged = {concept.id: MergedConcept(
-        concept, concept.mnemonic, [Merged(name, None) for name in concept.names.all()],
-        [Merged(description, None) for description in concept.descriptions.all()],
+        concept, concept.mnemonic, [Merged(name, None) for name in in_order(concept.names)],
+        [Merged(description, None) for description in in_order(concept.descriptions)],
         [Merged(item, None) for item in (concept.extras or {}).items()]) for concept in concepts}
     if not concepts:
         return merged
@@ -202,6 +203,6 @@ def merge(concepts, uses, case_sensitive=True, codes_as_written=False, supplemen
 
 def add_items(merged, row, use):
     """A supplement concept's names, descriptions and extras added to a merged concept, each marked with its use"""
-    merged.names.extend(Merged(name, use) for name in row.names.all())
-    merged.descriptions.extend(Merged(description, use) for description in row.descriptions.all())
+    merged.names.extend(Merged(name, use) for name in in_order(row.names))
+    merged.descriptions.extend(Merged(description, use) for description in in_order(row.descriptions))
     merged.extras.extend(Merged(item, use) for item in (row.extras or {}).items())
