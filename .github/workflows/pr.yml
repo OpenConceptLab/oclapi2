@@ -87,6 +87,25 @@ jobs:
             sleep 2
           done
           echo "Postgres did not start!" && exit 1
+      # A test keeps its rows in a transaction that never commits. Autovacuum can't see them, so when it passes during a
+      # test it records the tables as empty, and Postgres then plans joins that can take minutes or never end. This
+      # database is thrown away after the run, so nothing in it needs vacuuming. See OpenConceptLab/ocl_issues#3098.
+      - name: Turn autovacuum off
+        env:
+          PGHOST: 0.0.0.0
+          PGUSER: postgres
+          PGPASSWORD: Postgres123
+        run: |
+          # Two -c: ALTER SYSTEM can't run in a transaction, and psql runs one -c as a single transaction
+          psql -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET autovacuum = off" -c "SELECT pg_reload_conf()"
+          # The server reloads its settings a moment later
+          for i in {1..10}; do
+            autovacuum=$(psql -At -c "SHOW autovacuum")
+            echo "autovacuum is $autovacuum"
+            [ "$autovacuum" = "off" ] && exit 0
+            sleep 1
+          done
+          exit 1
       - name: Wait for Elasticsearch HTTP
         run: |
           echo "Waiting for Elasticsearch..."
