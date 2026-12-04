@@ -584,6 +584,9 @@ class OrganizationBannerTestMixin(WriteCheckpointTestMixin):
     def put_overview(self, overview):
         return self.request('put', self.url, {'overview': overview})
 
+    def upload_banner(self):
+        return self.request('post', self.org.uri + 'banner/', {'base64': 'data:image/png;base64,iVBORw0KGgo='})
+
     def assert_banner(self, banner):
         self.org.refresh_from_db()
         self.assertEqual(self.org.overview, {'background': {'image': banner}} if banner else {})
@@ -647,12 +650,25 @@ class OrganizationBannerWriteCheckpointTest(OrganizationBannerTestMixin, OCLAPIT
         self.assertEqual(self.request('delete', self.url).status_code, 204)
         self.assertEqual(ReadOnlyPolicy.calls, [])
 
+    def test_an_upload_is_refused_before_it_is_stored_and_a_removal_is_not_asked_about(self):
+        self.org.overview = {'background': {'image': self.BANNER}}
+        self.org.save()
+
+        with patch('core.services.storages.cloud.aws.S3.upload_base64') as upload_mock:
+            self.assert_refused(self.upload_banner(), self.org, WRITE_ACTION_SET_BANNER)
+        upload_mock.assert_not_called()
+        self.assert_banner(self.BANNER)
+
+        ReadOnlyPolicy.calls = []
+        self.assertEqual(self.request('delete', self.org.uri + 'banner/').status_code, 204)
+        self.assert_banner(None)
+        self.assertEqual(ReadOnlyPolicy.calls, [])
+
     def test_someone_who_may_not_edit_the_organization_is_not_asked_about(self):
         self.org.set_member_role(self.user, ROLE_MEMBER)
-        response = self.put_overview({'background': {'image': self.BANNER}})
-
-        self.assertEqual(response.status_code, 403)
-        self.assertNotEqual(response.json(), ReadOnlyPolicy.body)
+        for response in (self.put_overview({'background': {'image': self.BANNER}}), self.upload_banner()):
+            self.assertEqual(response.status_code, 403)
+            self.assertNotEqual(response.json(), ReadOnlyPolicy.body)
         self.assertEqual(ReadOnlyPolicy.calls, [])
 
 

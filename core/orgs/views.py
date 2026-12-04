@@ -10,7 +10,9 @@ from rest_framework.permissions import IsAuthenticatedOrReadOnly, IsAuthenticate
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from core.capabilities.constants import WRITE_ACTION_SET_BANNER
 from core.capabilities.policy import get_capability_policy
+from core.capabilities.writes import check_write
 from core.client_configs.views import ResourceClientConfigsView
 from core.collections.views import CollectionListView
 from core.common.constants import NOT_FOUND, MUST_SPECIFY_EXTRA_PARAM_IN_BODY, HEAD, UPDATED_BY_USERNAME_PARAM, \
@@ -23,9 +25,7 @@ from core.common.throttling import ThrottleUtil
 from core.common.utils import parse_updated_since_param, get_truthy_values
 from core.common.views import BaseAPIView, BaseLogoView
 from core.map_projects.views import MapProjectListView
-from core.orgs.banner_limits import check_banner_size
-from core.orgs.constants import NO_MEMBERS, CANNOT_REMOVE_ONLY_MEMBER, CANNOT_REMOVE_LAST_ADMIN, INVALID_ROLE, \
-    BANNER_INVALID
+from core.orgs.constants import NO_MEMBERS, CANNOT_REMOVE_ONLY_MEMBER, CANNOT_REMOVE_LAST_ADMIN, INVALID_ROLE
 from core.orgs.documents import OrganizationDocument
 from core.orgs.models import Organization
 from core.orgs.serializers import OrganizationDetailSerializer, OrganizationListSerializer, \
@@ -143,13 +143,12 @@ class OrganizationBannerView(OrganizationBaseView):
 
     def post(self, request, *args, **kwargs):  # pylint: disable=unused-argument
         org = self.get_object()
+        check_write(request.user, org, WRITE_ACTION_SET_BANNER)
         data = request.data.get('base64')
         error = Organization.validate_banner_data(data)
         if error:
             return Response({'base64': [error]}, status=status.HTTP_400_BAD_REQUEST)
-        check_banner_size(request.user, Organization.banner_data_size(data), owner=org)
-        if not org.upload_base64_banner(data, request.data.get('name'), request.user):
-            return Response({'base64': [BANNER_INVALID]}, status=status.HTTP_400_BAD_REQUEST)
+        org.upload_base64_banner(data, request.user)
 
         return Response(self.get_serializer_class()(org).data, status=status.HTTP_200_OK)
 

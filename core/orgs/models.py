@@ -1,5 +1,5 @@
-import os
-import re
+import base64
+import uuid
 
 from django.contrib.contenttypes.fields import GenericRelation
 from django.core.validators import RegexValidator
@@ -12,7 +12,9 @@ from core.common.constants import NAMESPACE_REGEX, ACCESS_TYPE_VIEW, ROLE_ADMIN_
 from core.common.mixins import SourceContainerMixin
 from core.common.models import BaseResourceModel, Role
 from core.common.utils import get_export_service
-from core.orgs.constants import ORG_OBJECT_TYPE, BANNER_EXTENSIONS, BANNER_INVALID
+from core.orgs.constants import (
+    ORG_OBJECT_TYPE, BANNER_INVALID, BANNER_MAX_SIZE_MB, BANNER_TOO_LARGE, BANNER_TYPES
+)
 from core.users.models import Follow
 
 
@@ -67,44 +69,39 @@ class Organization(BaseResourceModel, SourceContainerMixin, ChecksumModel):
 
     @staticmethod
     def validate_banner_data(data):
-        header, _, encoded = (data or '').partition(';base64,')
-        if not encoded or header.replace('data:', '', 1) not in BANNER_EXTENSIONS:
+        """Why `data` can't be a banner, or None. It's read the way the storage services read it (upload_base64)."""
+        try:
+            data_type, encoded = data.split(';base64,')
+            content = base64.b64decode(encoded)
+        except (AttributeError, ValueError):
             return BANNER_INVALID
+        _, start = BANNER_TYPES.get(data_type, (None, None))
+        if not start or not content.startswith(start):
+            return BANNER_INVALID
+        if len(content) > BANNER_MAX_SIZE_MB * 1024 * 1024:
+            return BANNER_TOO_LARGE
         return None
-
-    @staticmethod
-    def banner_data_size(data):
-        return len(data.partition(';base64,')[2]) * 3 // 4
 
     @property
     def banner_folder(self):
         return f'orgs/{self.mnemonic}/banner/'
 
-    def banner_key(self, data, name):
-        extension = BANNER_EXTENSIONS[data.partition(';base64,')[0].replace('data:', '', 1)]
-        stem = re.sub(r'[^A-Za-z0-9._-]+', '-', os.path.splitext(os.path.basename(name or ''))[0]).strip('.-_')[:100]
-        return f'{self.banner_folder}{stem or "banner"}.{extension}'
-
-    def upload_base64_banner(self, data, name=None, updated_by=None):
+    def upload_base64_banner(self, data, updated_by):
+        """Stores valid banner `data` under a new name each time, so browsers never show the banner it replaces."""
+        extension, _ = BANNER_TYPES[data.split(';base64,')[0]]
         service = get_export_service()
-        path = service.upload_base64(data, self.banner_key(data, name), False, True)
-        if not path:
-            return False
-        previous = self.set_banner_image(service.public_url_for(path), updated_by)
-        self.delete_banner_file(previous, keep=path)
-        return True
+        path = service.upload_base64(data, f'{self.banner_folder}{uuid.uuid4().hex}.{extension}', False, True)
+        self.delete_banner_file(self.set_banner_image(service.public_url_for(path), updated_by))
 
-    def remove_banner(self, updated_by=None):
+    def remove_banner(self, updated_by):
         self.delete_banner_file(self.set_banner_image(None, updated_by))
 
-    def delete_banner_file(self, url, keep=None):
-        if not url:
-            return
+    def delete_banner_file(self, url):
+        """Deletes the file at `url` if it's one this organization uploaded: a banner can be an image from anywhere."""
         service = get_export_service()
-        base = service.public_url_for('')
-        key = url[len(base):] if url.startswith(base) else None
-        if key and key.startswith(self.banner_folder) and key != keep:
-            service.delete_objects(key)
+        uploads_url = service.public_url_for(self.banner_folder)
+        if isinstance(url, str) and url.startswith(uploads_url):
+            service.remove(self.banner_folder + url[len(uploads_url):])
 
     def set_banner_image(self, image, updated_by=None):
         with transaction.atomic():
