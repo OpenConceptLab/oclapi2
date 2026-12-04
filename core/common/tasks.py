@@ -530,9 +530,23 @@ def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False)
     from core.collections.models import Expansion
     expansion = Expansion.objects.filter(id=expansion_id).first()
     if expansion:
+        was_default = expansion.is_default
         expansion.seed_children(index=index, force_reevaluate=force_reevaluate)
         expansion.clear_processing(True)
         expansion.update_health()
+        expansion.update_collection_counts()
+        default = Expansion.get_default_of(expansion.collection_version_id)
+        if default and was_default != (default.id == expansion.id):
+            # switched while it was built, so the build wrote the references' results, or didn't, as it began
+            default.refresh_reference_results()
+
+
+@app.task(ignore_result=True)
+def refresh_reference_results(collection_version_id):
+    from core.collections.models import Expansion
+    expansion = Expansion.get_default_of(collection_version_id)
+    if expansion:
+        expansion.refresh_reference_results()
 
 
 @app.task(ignore_result=True)
@@ -847,6 +861,7 @@ def index_source_concepts(  # pylint: disable=too-many-arguments,too-many-locals
                 index_concepts(source, queryset, partial_doc, single_batch, parallel, prefetch, select_related)
         finally:
             source.clear_concepts_cache()
+        source.warm_breakdown('concepts')
 
 
 @app.task(bind=True, ignore_result=True)
@@ -1039,6 +1054,7 @@ def index_source_mappings(
                 parallel=parallel)
         finally:
             source.clear_mappings_cache()
+        source.warm_breakdown('mappings')
 
 
 @app.task(
@@ -1105,6 +1121,7 @@ def update_active_count(model, instance_id, field):
             if before != getattr(instance, field):
                 # an update, not a save: search documents hold no counts, so there's nothing to index
                 model.objects.filter(id=instance_id).update(**{field: getattr(instance, field)})
+                transaction.on_commit(lambda: instance.clear_counted_cache(field))
 
 
 @app.task(base=QueueOnceCustomTask, once=COUNT_TASK_ONCE)
@@ -1319,6 +1336,7 @@ def readd_references_to_expansion_on_references_removal(expansion_id, removed_re
         current = Task.objects.filter(id=get(current_task, 'request.id')).first()
         if current:
             current.clear_superseded_readd_references_tasks()
+        expansion.update_collection_counts()
 
 
 @app.task(ignore_result=True)

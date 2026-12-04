@@ -22,7 +22,7 @@ from core.common.utils import generate_temp_version, drop_version, \
 from core.concepts.constants import CONCEPT_TYPE, LOCALES_FULLY_SPECIFIED, LOCALES_SHORT, LOCALES_SEARCH_INDEX_TERM, \
     CONCEPT_WAS_RETIRED, CONCEPT_IS_ALREADY_RETIRED, CONCEPT_IS_ALREADY_NOT_RETIRED, CONCEPT_WAS_UNRETIRED, \
     ALREADY_EXISTS, CONCEPT_REGEX, MAX_LOCALES_LIMIT, \
-    MAX_NAMES_LIMIT, MAX_DESCRIPTIONS_LIMIT
+    MAX_NAMES_LIMIT, MAX_DESCRIPTIONS_LIMIT, NESTED_MAPPING_FIELDS
 from core.concepts.mixins import ConceptValidationMixin
 from core.services.storages.postgres import PostgresQL
 
@@ -831,31 +831,22 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
 
         return results, any_with_errors
 
-    def _create_mapping_from_self(self, mapping_data, user):
-        from core.mappings.models import Mapping
-        data = {
-            key: value for key, value in mapping_data.items()
-            if not key.startswith('from_') and key not in ['id', 'uuid', 'action']
-        }
-        data['from_concept_url'] = drop_version(self.uri)
-        if data.get('to_concept') == '__parent_concept':
-            data['to_concept_url'] = self.uri
-            data.pop('to_concept')
-
-        return Mapping.persist_new({**data, 'parent_id': self.parent_id}, user)
-
-    def _validate_mapping_create_from_self(self, mapping_data, user):
-        from core.mappings.models import Mapping
-        data = {
-            key: value for key, value in mapping_data.items()
-            if not key.startswith('from_') and key not in ['id', 'uuid', 'action']
-        }
+    def _get_new_mapping_data(self, mapping_data):
+        data = {key: value for key, value in mapping_data.items() if key in NESTED_MAPPING_FIELDS}
         data['from_concept_url'] = drop_version(self.uri)
         if data.get('to_concept') == '__parent_concept':
             data['to_concept_url'] = self.uri
             data.pop('to_concept')
         data['parent_id'] = self.parent_id
+        return data
 
+    def _create_mapping_from_self(self, mapping_data, user):
+        from core.mappings.models import Mapping
+        return Mapping.persist_new(self._get_new_mapping_data(mapping_data), user)
+
+    def _validate_mapping_create_from_self(self, mapping_data, user):
+        from core.mappings.models import Mapping
+        data = self._get_new_mapping_data(mapping_data)
         related_fields = ['from_concept_url', 'to_concept_url', 'to_source_url', 'from_source_url']
         field_data = {k: v for k, v in data.items() if k not in related_fields}
         url_params = {k: v for k, v in data.items() if k in related_fields}
@@ -1166,7 +1157,8 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         mappings_result = []
         has_mapping_errors = False
         initial_version = None
-        concept = Concept(**data)
+        # the database gives a new row its id, so a failure below deletes only the row made here
+        concept = Concept(**{key: value for key, value in data.items() if key not in ('id', 'pk')})
         temp_version = generate_temp_version()
         concept.version = temp_version
         if user:
