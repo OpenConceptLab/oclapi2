@@ -12,7 +12,7 @@ from zipfile import ZipFile
 import fakeredis
 import responses
 from celery_once import AlreadyQueued
-from django.contrib.auth.models import Group
+from django.contrib.auth.models import Group, Permission
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
@@ -65,6 +65,7 @@ from core.url_registry.factories import GlobalURLRegistryFactory
 from core.tasks.models import Task
 from core.capabilities.constants import IMPORTS_FILE_SIZE_CAPABILITY_ID
 from core.capabilities.models import UserCapabilityOverride
+from core.capabilities.policy import GroupLimitPolicy
 from core.users.constants import PREVIEW_GROUP, PREVIEW_GRANDFATHERED_GROUP
 from core.users.models import UserProfile
 from core.users.tests.factories import UserProfileFactory
@@ -6862,34 +6863,48 @@ class BulkImportLimitsTest(OCLAPITestCase):
         self.assertEqual(response.data['error_code'], 'imports_file_size_limit_reached')
 
 
-@override_settings(CAPABILITY_POLICY='core.capabilities.tests.tests.OrgContentPolicy')
-class BulkImportOwnerLimitsTest(OCLAPITestCase):
+class BulkImportOwnersTest(OCLAPITestCase):
     """
-    Under a policy that decides by the organization: 2,000 KB into Large, 100 KB into Small, and the user's own 500 KB
-    anywhere else.
+    Under a policy that answers by whose content an import writes: `self.asked` is what it was asked, and it answers
+    `self.refusal`. Until an import's lines are read it may have 2,000 KB; the user's own limit is 500.
     """
     url = '/importers/bulk-import/'
+    refusal = None
 
     def setUp(self):
         super().setUp()
         self.user = UserProfileFactory(username='importer')
-        self.user.groups.add(Group.objects.get(name=PREVIEW_GRANDFATHERED_GROUP))  # may import packages and from a URL
+        self.user.user_permissions.add(Permission.objects.get(
+            content_type__app_label='users', codename='bulk_import_advanced'))
         UserCapabilityOverride.objects.create(
             user=self.user, capability_id=IMPORTS_FILE_SIZE_CAPABILITY_ID, limit=500)
-        self.large = OrganizationFactory(mnemonic='Large')
-        self.small = OrganizationFactory(mnemonic='Small')
-        for organization in (self.large, self.small):
+        self.org = OrganizationFactory(mnemonic='Mine')
+        self.org2 = OrganizationFactory(mnemonic='Mine2')
+        for organization in (self.org, self.org2):
             organization.members.add(self.user)
+
+        self.asked = []
+        self.patch_policy('get_import_refusal', side_effect=self.get_import_refusal)
+        self.patch_policy('get_highest_limit', return_value=2000)
+
+    def patch_policy(self, method, **kwargs):
+        patcher = patch.object(GroupLimitPolicy, method, **kwargs)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def get_import_refusal(self, user, size_bytes, owners):
+        self.asked.append((user, size_bytes, set(owners())))
+        return self.refusal
 
     @staticmethod
     def line(owner, owner_type='Organization', **kwargs):
         return {'type': 'Concept', 'id': 'c', 'owner': owner, 'owner_type': owner_type, 'source': 'S', **kwargs}
 
     @staticmethod
-    def content(size_kb, *lines):
-        """The lines, the first one repeated until there are `size_kb`."""
+    def content(*lines, size_kb=0):
+        """The lines, with the first one repeated until there are `size_kb`."""
         lines = [json.dumps(line) + '\n' for line in lines]
-        return ''.join([*lines[1:], lines[0] * (size_kb * 1024 // len(lines[0]) + 1)])
+        return ''.join([*lines, lines[0] * (size_kb * 1024 // len(lines[0]) + 1 if size_kb else 0)])
 
     def post(self, data, **kwargs):
         with patch('core.common.tasks.bulk_import_parallel_inline') as task_mock:
@@ -6902,94 +6917,100 @@ class BulkImportOwnerLimitsTest(OCLAPITestCase):
     def upload(self, content, name='import.json', **kwargs):
         return self.post({'file': SimpleUploadedFile(name, content.encode())}, **kwargs)
 
-    def assert_refused(self, response, limit, organization_url=None):
-        self.assertEqual(response.status_code, 403)
-        self.assertEqual(response.data['error_code'], 'imports_file_size_limit_reached')
-        self.assertEqual(response.data['limit'], limit)
-        into = f' into {organization_url}' if organization_url else ''
-        self.assertIn(f'Your limit is {limit:,} KB per import{into}.', response.data['detail'])
+    def assert_asked(self, response, *owners, size_bytes=None):
+        self.assertEqual(response.status_code, 202)
+        user, asked_size, asked_owners = self.asked.pop()
+        self.assertEqual((user, asked_owners, self.asked), (self.user, set(owners), []))
+        if size_bytes is not None:
+            self.assertEqual(asked_size, size_bytes)
 
-    def test_an_import_goes_by_the_limit_of_the_organization_its_lines_name(self):
-        self.assertEqual(self.upload(self.content(1500, self.line('Large'))).status_code, 202)
-        self.assert_refused(self.upload(self.content(200, self.line('Small'))), 100, '/orgs/Small/')
+    def assert_over_own_limit(self, response):
+        self.assertEqual(
+            (response.status_code, response.data['error_code'], response.data['limit']),
+            (403, 'imports_file_size_limit_reached', 500))
+        self.assertEqual(self.asked, [])
 
-    def test_the_users_own_content_goes_by_their_own_limit(self):
-        self.assertEqual(self.upload(self.content(400, self.line('importer', 'User'))).status_code, 202)
-        self.assert_refused(self.upload(self.content(600, self.line('importer', 'User'))), 500)
+    def test_the_policy_decides_once_the_lines_are_read(self):
+        content = self.content(self.line('Mine'), size_kb=600)  # more than the user's own limit
+        self.assert_asked(self.upload(content), self.org, size_bytes=len(content))
 
-    def test_an_import_that_names_several_owners_fits_every_one_of_their_limits(self):
-        large = self.line('Large')
-        for other, *refusal in [
-                (self.line('importer', 'User'), 500),
-                (self.line('Small'), 100, '/orgs/Small/'),
-                (self.line('NotMine'), 500),
-                ({'type': 'Concept', 'id': 'c', 'source': 'S'}, 500),
-        ]:
-            self.assert_refused(self.upload(self.content(600, large, other)), *refusal)
+        self.refusal = {'detail': 'Not into this one.', 'error_code': 'not_here', 'limit': 5}
+        response = self.upload(content)
+        self.assertEqual((response.status_code, response.data), (403, self.refusal))
+
+    def test_staff_are_not_asked_about(self):
+        self.user.is_staff = True
+        self.user.save()
+        self.assertEqual(self.upload(self.content(self.line('Mine'))).status_code, 202)
+        self.assertEqual(self.asked, [])
+
+    def test_every_owner_the_lines_name(self):
+        own = self.line('importer', 'User')
+        org, org2 = self.line('Mine'), self.line('Mine2')
+        self.assert_asked(self.upload(self.content(own)), self.user)
+        self.assert_asked(self.upload(self.content(org, org2, org)), self.org, self.org2)
+        self.assert_asked(self.upload(self.content(org, own)), self.org, self.user)
         # an Organization line writes no content
-        for action in ({'name': 'Small'}, {'__action': 'DELETE'}):
-            self.assertEqual(self.upload(self.content(
-                600, large, {'type': 'Organization', 'id': 'Small', **action})).status_code, 202)
+        for action in ({'name': 'Mine2'}, {'__action': 'DELETE'}):
+            self.assert_asked(
+                self.upload(self.content(org, {'type': 'Organization', 'id': 'Mine2', **action})), self.org)
 
-    def test_another_organization_or_no_organization_is_the_users_own_limit(self):
+    def test_another_organization_or_no_organization_is_the_user(self):
         OrganizationFactory(mnemonic='NotMine')
-        self.assert_refused(self.upload(self.content(600, self.line('NotMine'))), 500)
-        self.assert_refused(
-            self.upload(self.content(600, {'type': 'Organization', 'id': 'New', 'name': 'New'})), 500)
-        # a line that creates an organization writes no content, and what's written to it is the user's own limit
         new = {'type': 'Organization', 'id': 'New', 'name': 'New'}
-        self.assertEqual(self.upload(self.content(600, self.line('Large'), new)).status_code, 202)
-        self.assert_refused(self.upload(self.content(600, self.line('Large'), new, self.line('New'))), 500)
         # an organization's mnemonic isn't a missing owner
         OrganizationFactory(mnemonic='None').members.add(self.user)
-        self.assert_refused(self.upload(self.content(600, self.line(None))), 500)
+        for lines in [
+                [self.line('NotMine')], [new], [new, self.line('New')], [self.line(None)],
+                [{'type': 'Concept', 'id': 'c', 'source': 'S'}],
+        ]:
+            self.assert_asked(self.upload(self.content(*lines)), self.user)
+
+        self.user.organizations.clear()
+        self.assert_asked(self.upload(self.content(self.line('Mine'))), self.user)
 
     def test_a_reference_is_its_collections_owners(self):
         def reference(**kwargs):
             return {'type': 'Reference', 'data': {'expressions': ['/orgs/X/sources/Y/concepts/1/']}, **kwargs}
 
-        self.assertEqual(
-            self.upload(self.content(600, reference(collection_url='/orgs/Large/collections/C/'))).status_code, 202)
-        self.assertEqual(self.upload(self.content(
-            600, reference(collection='C', owner='Large', owner_type='Organization'))).status_code, 202)
+        for line in [
+                reference(collection_url='/orgs/Mine/collections/C/'),
+                reference(collection='C', owner='Mine', owner_type='Organization'),
+        ]:
+            self.assert_asked(self.upload(self.content(line)), self.org)
         for line in [
                 reference(collection_url='/users/importer/collections/C/'),
                 # `collection` is what the importer goes by when a line has both
                 reference(collection='C', owner='importer', owner_type='User',
-                          collection_url='/orgs/Large/collections/C/'),
-                reference(collection_url='Large'),
+                          collection_url='/orgs/Mine/collections/C/'),
+                reference(collection_url='Mine'),
                 # and only a reference has a collection
-                self.line('importer', 'User', collection_url='/orgs/Large/collections/C/'),
+                self.line('importer', 'User', collection_url='/orgs/Mine/collections/C/'),
         ]:
-            self.assert_refused(self.upload(self.content(600, line)), 500)
+            self.assert_asked(self.upload(self.content(line)), self.user)
 
     def test_json_and_csv_content_are_read_alike(self):
-        rows = [self.line('Large', name='x' * 1000)] * 600
-        self.assertEqual(self.post({'data': rows}, format='json').status_code, 202)
-        rows.append(self.line('Small'))
-        self.assert_refused(self.post({'data': rows}, format='json'), 100, '/orgs/Small/')
+        rows = [self.line('Mine'), self.line('Mine2')]
+        size_bytes = len(json.dumps(rows, separators=(',', ':')))
+        self.assert_asked(self.post({'data': rows}, format='json'), self.org, self.org2, size_bytes=size_bytes)
 
-        def csv(owner):
-            row = f'Concept,c,{owner},Organization,S,Misc,N/A,{"x" * 1000}\n'
-            return 'resource_type,id,owner_id,owner_type,source,concept_class,datatype,name\n' + row * 600
+        csv = 'resource_type,id,owner_id,owner_type,source,concept_class,datatype,name\n' \
+              'Concept,c,Mine,Organization,S,Misc,N/A,c\n'
+        self.assert_asked(self.upload(csv, name='import.csv'), self.org, size_bytes=len(csv))
 
-        self.assertEqual(self.upload(csv('Large'), name='import.csv').status_code, 202)
-        self.assert_refused(self.upload(csv('Small'), name='import.csv'), 100, '/orgs/Small/')
-
-    def test_content_the_importer_cannot_read_is_the_users_own(self):
-        for content in ['not json\n', '"Large"\n', '5\n', '{"type": null, "owner": ["Large"]}\n']:
-            self.assert_refused(
-                self.upload(content * (600 * 1024 // len(content) + 1)), 500)
+    def test_content_the_importer_cannot_read_is_the_users(self):
+        for content in ['not json\n', '"Mine"\n', '5\n', '{"type": null, "owner": ["Mine"]}\n']:
+            self.assert_asked(self.upload(content), self.user)
 
     def test_a_line_nested_too_deeply_to_read_is_refused(self):
-        deep = json.dumps(self.line('Small'))[:-1] + ', "extras": ' + '[' * 100000 + ']' * 100000 + '}\n'
-        response = self.upload(self.content(600, self.line('Large')) + deep)
+        deep = json.dumps(self.line('Mine2'))[:-1] + ', "extras": ' + '[' * 100000 + ']' * 100000 + '}\n'
+        response = self.upload(self.content(self.line('Mine')) + deep)
         self.assertEqual((response.status_code, str(response.data['detail'])), (400, 'A line is nested too deeply.'))
 
     def test_a_line_without_an_owner_writes_to_no_repository(self):
-        source = OrganizationSourceFactory(organization=self.large, mnemonic='S', version='HEAD')
+        source = OrganizationSourceFactory(organization=self.org, mnemonic='S', version='HEAD')
         own_source = UserSourceFactory(user=self.user, mnemonic='S2', version='HEAD')
-        collection = OrganizationCollectionFactory(organization=self.large, mnemonic='C', version='HEAD')
+        collection = OrganizationCollectionFactory(organization=self.org, mnemonic='C', version='HEAD')
         concept = {
             'type': 'Concept', 'id': 'c', 'concept_class': 'Misc', 'datatype': 'N/A',
             'names': [{'name': 'c', 'locale': 'en', 'locale_preferred': True, 'name_type': 'Fully Specified'}]}
@@ -7009,17 +7030,13 @@ class BulkImportOwnerLimitsTest(OCLAPITestCase):
         self.assertFalse(collection.references.exists())
 
     @patch('core.importers.limits.requests.get')
-    def test_a_downloaded_file_is_held_to_its_owners_limit_too(self, get_mock):
-
-        def post(content, **kwargs):
-            get_mock.return_value = Mock(
-                ok=True, headers={}, iter_content=Mock(return_value=[content.encode()]))
-            return self.post({'file_url': 'https://example.org/import.json', **kwargs}, format='json')
-
-        self.assertEqual(post(self.content(600, self.line('Large'))).status_code, 202)
-        self.assert_refused(post(self.content(600, self.line('Small'))), 100, '/orgs/Small/')
+    def test_a_downloaded_files_size_is_passed_too(self, get_mock):
+        content = self.content(self.line('Mine'), size_kb=600)
+        get_mock.return_value = Mock(ok=True, headers={}, iter_content=Mock(return_value=[content.encode()]))
+        data = {'file_url': 'https://example.org/import.json'}
         # a value the parser ignores doesn't stand in for the size of what's downloaded
-        self.assert_refused(post(self.content(600, self.line('Small')), data=0), 100, '/orgs/Small/')
+        for extra in ({}, {'data': 0}):
+            self.assert_asked(self.post({**data, **extra}, format='json'), self.org, size_bytes=len(content))
 
     @patch('core.importers.views.get_export_service', Mock())
     @patch('core.importers.views.bulk_import_new')
@@ -7031,11 +7048,11 @@ class BulkImportOwnerLimitsTest(OCLAPITestCase):
             package = SimpleUploadedFile('package.tgz', b'x' * size_kb * 1024)
             return self.client.post(
                 self.url,
-                {'import_type': 'npm', 'owner_type': 'organization', 'owner': 'Large', 'file': package, **kwargs},
+                {'import_type': 'npm', 'owner_type': 'organization', 'owner': 'Mine', 'file': package, **kwargs},
                 HTTP_AUTHORIZATION='Token ' + self.user.get_token())
 
         self.assertEqual(post(400).status_code, 202)
-        self.assert_refused(post(600), 500)
+        self.assert_over_own_limit(post(600))
 
         with patch('core.importers.limits.requests.get') as get_mock:
             for size_kb in (400, 600):
@@ -7045,7 +7062,7 @@ class BulkImportOwnerLimitsTest(OCLAPITestCase):
                 if size_kb == 400:
                     self.assertEqual(response.status_code, 202)
                 else:
-                    self.assert_refused(response, 500)
+                    self.assert_over_own_limit(response)
 
         # someone who may not import, whatever their organization allows, is refused before anything is queued
         self.user.capability_overrides.update(limit=-1)
@@ -7058,16 +7075,16 @@ class BulkImportOwnerLimitsTest(OCLAPITestCase):
         # it also finds a line's owner in owner_url and source_url
         response = self.client.post(
             '/importers/bulk-import/upload/',
-            {'file': SimpleUploadedFile('import.json', self.content(600, self.line('Large')).encode())},
+            {'file': SimpleUploadedFile('import.json', self.content(self.line('Mine'), size_kb=600).encode())},
             HTTP_AUTHORIZATION='Token ' + self.user.get_token())
-        self.assert_refused(response, 500)
+        self.assert_over_own_limit(response)
 
         # and so does the rest of the body, before it's parsed
         response = self.client.post(
             '/importers/bulk-import/upload/',
             {'file': SimpleUploadedFile('import.json', b'{}'), 'other': 'x' * 1000 * 1024},
             HTTP_AUTHORIZATION='Token ' + self.user.get_token())
-        self.assert_refused(response, 500)
+        self.assert_over_own_limit(response)
 
         # a download stops at that limit
         chunks = iter([b'x' * 300 * 1024] * 5)
@@ -7076,17 +7093,8 @@ class BulkImportOwnerLimitsTest(OCLAPITestCase):
             response = self.client.post(
                 '/importers/bulk-import/file-url/', {'file_url': 'https://example.org/import.json'},
                 HTTP_AUTHORIZATION='Token ' + self.user.get_token())
-        self.assert_refused(response, 500)
+        self.assert_over_own_limit(response)
         self.assertEqual(len(list(chunks)), 3)
-
-    def test_the_raw_body_route_checks_no_limit(self):
-        UserCapabilityOverride.objects.filter(user=self.user).update(limit=-1)
-        with patch('core.importers.views.queue_bulk_import') as queue_mock:
-            queue_mock.return_value = Task.new(queue='default', user=self.user, name='bulk_import')
-            response = self.client.post(
-                '/manage/bulkimport/', json.dumps(self.line('importer', 'User')), content_type='application/json',
-                HTTP_AUTHORIZATION='Token ' + self.user.get_token())
-        self.assertEqual(response.status_code, 202)
 
 
 LOINC_HEAD_SEED = {'type': 'repo_version', 'url': '/orgs/Regen/sources/LOINC/HEAD/'}

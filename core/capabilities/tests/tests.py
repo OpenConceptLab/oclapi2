@@ -1,7 +1,7 @@
 import json
 from datetime import datetime, timezone as dt_timezone
 from io import StringIO
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from django.contrib.auth.models import Group, Permission
 from django.core.checks.registry import registry
@@ -990,18 +990,15 @@ class PolicyPermissionTest(OCLAPITestCase):
             UserProfileFactory(is_staff=True), 'users.mapper_custom_algorithms', OrganizationFactory()))
 
 
+class PolicyImportTest(OCLAPITestCase):
+    def test_every_import_is_allowed_without_reading_its_lines(self):
+        owners = Mock()
+        self.assertIsNone(get_capability_policy().get_import_refusal(UserProfileFactory(), 1024, owners))
+        owners.assert_not_called()
+
+
 class OrgContentPolicy(GroupLimitPolicy):
-    """
-    Decides by the organization: its members have every permission on its content, and the limits in `limits`, by its
-    mnemonic. Everything else is the user's own.
-    """
-    limits = {'Large': 2000, 'Small': 100}
-
-    def get_limit(self, user, capability_id, owner=None):
-        return self.limits.get(getattr(owner, 'mnemonic', None)) or super().get_limit(user, capability_id, owner=owner)
-
-    def get_highest_limit(self, user, capability_id):
-        return max(self.get_limit(user, capability_id, owner=owner) for owner in [user, *user.organizations.all()])
+    """An organization's members have every permission on its content. On anything else, they have their own."""
 
     def has_permission(self, user, permission, owner):
         return isinstance(owner, Organization) or super().has_permission(user, permission, owner)

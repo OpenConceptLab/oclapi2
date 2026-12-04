@@ -85,6 +85,17 @@ class CapabilityPolicy(ABC):
         """
         return user.has_own_permission(permission)
 
+    def get_import_refusal(self, user, size_bytes, owners):  # pylint: disable=unused-argument
+        """
+        Whether an import may write to the content its lines name, asked once they can be read and before anything is
+        queued. `size_bytes` is the size of its data, which get_highest_limit()'s answer has allowed. `owners` is a
+        function that reads every line, so call it only if the answer depends on it: it returns `user` and those of
+        `user`'s organizations whose repositories the lines write to (core.importers.limits.get_import_owners).
+
+        Returns None to allow the import, or the refusal body to send. By default, allows every import.
+        """
+        return None
+
     def listed_capabilities(self, user):  # pylint: disable=unused-argument
         """The capabilities a user detail with `includeCapabilities` lists for `user`: by default, all of them."""
         return Capability.objects.all()

@@ -61,7 +61,7 @@ class ImportContentParser:
 
     def fetch_file_from_url(self):
         try:
-            return download_import_file(self.file_url, self.user)
+            return download_import_file(self.file_url, self.user, any_owner=True)
         except APIException:
             raise
         except Exception as e:
