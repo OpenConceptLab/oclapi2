@@ -104,14 +104,15 @@ class Organization(BaseResourceModel, SourceContainerMixin, ChecksumModel):
         Deletes the file at `url` if it's one this organization uploaded: a banner can be an image from anywhere. If the
         file can't be deleted it stays in storage: by then the organization has its new banner, or none.
         """
-        service = get_export_service()
-        uploads_url = service.public_url_for(self.banner_folder)
-        if isinstance(url, str) and url.startswith(uploads_url):
-            key = self.banner_folder + url[len(uploads_url):]
-            try:
-                service.remove(key)
-            except Exception:  # pylint: disable=broad-exception-caught
-                logger.warning('Could not delete the replaced or removed banner %s', key, exc_info=True)
+        if not isinstance(url, str):
+            return
+        try:
+            service = get_export_service()
+            uploads_url = service.public_url_for(self.banner_folder)
+            if url.startswith(uploads_url):
+                service.remove(self.banner_folder + url[len(uploads_url):])
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.warning('Could not delete the replaced or removed banner %s', url, exc_info=True)
 
     def set_banner_image(self, image, updated_by=None):
         with transaction.atomic():

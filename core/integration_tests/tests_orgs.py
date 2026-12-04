@@ -1247,6 +1247,18 @@ class OrganizationBannerViewTest(OCLAPITestCase):
         self.organization.refresh_from_db()
         self.assertEqual(self.organization.overview, {'background': {'color': '#fff'}, 'foo': 'bar'})
 
+    @patch('core.orgs.models.get_export_service', side_effect=Exception('storage is down'))
+    def test_a_banner_can_be_removed_while_storage_is_down(self, _):
+        self.organization.set_banner_image('http://foo/bar.png')
+
+        with self.assertLogs('oclapi', level='WARNING'):
+            response = self.client.delete(
+                self.organization.uri + 'banner/', HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+        self.assertEqual(response.status_code, 204)
+        self.organization.refresh_from_db()
+        self.assertEqual(self.organization.overview, {'background': {'color': '#fff'}, 'foo': 'bar'})
+
     def test_delete_204_without_a_banner_changes_nothing(self):
         for overview in (
                 {}, [], {'background': None}, {'background': 'blue', 'foo': 'bar'}, {'background': {'image': ''}}):
