@@ -17,6 +17,10 @@ VALID = {'verified_at': '2026-11-20T14:02:11Z', 'process': 'ocl-verification-v1'
 class RepoVerificationTestsMixin:
     def setUp(self):
         super().setUp()
+        for task in ('index_source_concepts', 'index_source_mappings'):  # CI has no redis for the tasks' lock
+            patcher = patch(f'core.sources.models.{task}', Mock(__name__=task))
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.organization = Organization.objects.first()
         self.staff_token = UserProfile.objects.filter(is_superuser=True).first().get_token()
         self.member = UserProfileFactory()
