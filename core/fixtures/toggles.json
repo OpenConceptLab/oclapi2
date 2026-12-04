@@ -104,5 +104,19 @@
       "who_staging": true,
       "production": true
     }
+  },
+  {
+    "pk": 16,
+    "model": "toggles.toggle",
+    "fields": {
+      "is_active": true,
+      "name": "EXPANSION_MARKS_TOGGLE",
+      "dev": true,
+      "qa": true,
+      "demo": false,
+      "staging": true,
+      "who_staging": false,
+      "production": false
+    }
   }
 ]
