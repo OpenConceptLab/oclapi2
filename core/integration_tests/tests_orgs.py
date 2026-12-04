@@ -1087,6 +1087,7 @@ def to_data_url(content, data_type='image/png'):
 class OrganizationBannerViewTest(OCLAPITestCase):
     PNG = b'\x89PNG\r\n\x1a\n'
     IMAGE = to_data_url(PNG)
+    FILE = 'a' * 32 + '.png'
 
     def setUp(self):
         super().setUp()
@@ -1133,8 +1134,11 @@ class OrganizationBannerViewTest(OCLAPITestCase):
     def test_post_200_deletes_no_file_the_organization_did_not_upload(self, _, remove_mock):
         service = get_export_service()
         for previous in (
-                'https://example.com/banner.png', service.public_url_for('orgs/org-2/banner/theirs.png'),
-                service.public_url_for('orgs/org-1/logo.png'), ['not-an-address']):
+                f'https://example.com/orgs/org-1/banner/{self.FILE}', ['not-an-address'],
+                service.public_url_for(f'orgs/org-2/banner/{self.FILE}'),
+                service.public_url_for(f'orgs/org-1/banner/../../org-2/banner/{self.FILE}'),
+                service.public_url_for('orgs/org-1/banner/../logo.png'),
+                service.public_url_for(f'orgs/org-1/banner/{self.FILE}\n')):
             with self.subTest(previous=previous):
                 self.organization.set_banner_image(previous)
                 self.assertEqual(self.post({'base64': self.IMAGE}).status_code, 200)
@@ -1219,7 +1223,7 @@ class OrganizationBannerViewTest(OCLAPITestCase):
 
     @patch('core.services.storages.cloud.aws.S3.remove')
     def test_delete_204(self, remove_mock):
-        self.organization.set_banner_image(get_export_service().public_url_for('orgs/org-1/banner/old.png'))
+        self.organization.set_banner_image(get_export_service().public_url_for(f'orgs/org-1/banner/{self.FILE}'))
 
         response = self.client.delete(
             self.organization.uri + 'banner/',
@@ -1230,7 +1234,7 @@ class OrganizationBannerViewTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 204)
         self.organization.refresh_from_db()
         self.assertEqual(self.organization.overview, {'background': {'color': '#fff'}, 'foo': 'bar'})
-        remove_mock.assert_called_once_with('orgs/org-1/banner/old.png')
+        remove_mock.assert_called_once_with(f'orgs/org-1/banner/{self.FILE}')
 
     @patch('core.services.storages.cloud.aws.S3.remove', side_effect=Exception('storage is down'))
     @patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=lambda data, name, *_: name)
@@ -1249,7 +1253,7 @@ class OrganizationBannerViewTest(OCLAPITestCase):
 
     @patch('core.orgs.models.get_export_service', side_effect=Exception('storage is down'))
     def test_a_banner_can_be_removed_while_storage_is_down(self, _):
-        self.organization.set_banner_image('http://foo/bar.png')
+        self.organization.set_banner_image(f'http://foo/{self.FILE}')
 
         with self.assertLogs('oclapi', level='WARNING'):
             response = self.client.delete(

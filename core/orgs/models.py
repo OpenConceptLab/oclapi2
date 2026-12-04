@@ -1,5 +1,6 @@
 import base64
 import logging
+import re
 import uuid
 
 from django.contrib.contenttypes.fields import GenericRelation
@@ -14,7 +15,7 @@ from core.common.mixins import SourceContainerMixin
 from core.common.models import BaseResourceModel, Role
 from core.common.utils import get_export_service
 from core.orgs.constants import (
-    ORG_OBJECT_TYPE, BANNER_INVALID, BANNER_MAX_SIZE_MB, BANNER_TOO_LARGE, BANNER_TYPES
+    ORG_OBJECT_TYPE, BANNER_FILE_NAME_REGEX, BANNER_INVALID, BANNER_MAX_SIZE_MB, BANNER_TOO_LARGE, BANNER_TYPES
 )
 from core.users.models import Follow
 
@@ -101,18 +102,20 @@ class Organization(BaseResourceModel, SourceContainerMixin, ChecksumModel):
 
     def delete_banner_file(self, url):
         """
-        Deletes the file at `url` if it's one this organization uploaded: a banner can be an image from anywhere. If the
-        file can't be deleted it stays in storage: by then the organization has its new banner, or none.
+        Deletes the file at `url` if it's one this organization uploaded: its admins can make any text the banner's
+        address, so it has to be exactly the address that an upload gets. If the file can't be deleted it stays in
+        storage: by then the organization has its new banner, or none.
         """
-        if not isinstance(url, str):
+        name = url.split('/')[-1] if isinstance(url, str) else ''
+        if not re.fullmatch(BANNER_FILE_NAME_REGEX, name):
             return
+        key = self.banner_folder + name
         try:
             service = get_export_service()
-            uploads_url = service.public_url_for(self.banner_folder)
-            if url.startswith(uploads_url):
-                service.remove(self.banner_folder + url[len(uploads_url):])
+            if service.public_url_for(key) == url:
+                service.remove(key)
         except Exception:  # pylint: disable=broad-exception-caught
-            logger.warning('Could not delete the replaced or removed banner %s', url, exc_info=True)
+            logger.warning('Could not delete the replaced or removed banner %s', key, exc_info=True)
 
     def set_banner_image(self, image, updated_by=None):
         with transaction.atomic():

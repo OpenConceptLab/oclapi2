@@ -14,6 +14,7 @@ BANNER_TYPES = {
     'data:image/jpeg': ('jpg', b'\xff\xd8\xff'),
     'data:image/gif': ('gif', b'GIF8'),
 }
+BANNER_FILE_NAME_REGEX = r'[0-9a-f]{32}\.(png|jpg|gif)'
 BANNER_MAX_SIZE_MB = 2
 BANNER_INVALID = 'A valid PNG, JPEG or GIF image as base64 data is required.'
 BANNER_TOO_LARGE = f'The image is too large. The limit is {BANNER_MAX_SIZE_MB} MB.'
