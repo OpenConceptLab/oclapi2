@@ -478,15 +478,15 @@ class ConcurrentMakePrivateTest(MakePrivateTestMixin, OCLAPITestCase):
         self.org.members.add(self.user, through_defaults={'role_id': ROLE_ADMIN_ID})  # org writes need an admin
 
     @staticmethod
-    def made_private_after(view_class, row):
-        """`view_class`'s get_object, after which a concurrent write makes `row` private."""
-        original = view_class.get_object
+    def made_private_after(view_class, row, loads='get_object', **changes):
+        """`view_class`'s method `loads`, after which a concurrent write makes `row` private, with other `changes`."""
+        original = getattr(view_class, loads)
 
-        def get_object(view, *args, **kwargs):
+        def load(view, *args, **kwargs):
             obj = original(view, *args, **kwargs)
-            type(row).objects.filter(id=row.id).update(public_access=ACCESS_TYPE_NONE)
+            type(row).objects.filter(id=row.id).update(public_access=ACCESS_TYPE_NONE, **changes)
             return obj
-        return patch.object(view_class, 'get_object', get_object)
+        return patch.object(view_class, loads, load)
 
     def assert_kept_private(self, row, response, status=200):
         self.assertEqual(response.status_code, status, getattr(response, 'data', response))
@@ -511,13 +511,43 @@ class ConcurrentMakePrivateTest(MakePrivateTestMixin, OCLAPITestCase):
         user_source = UserSourceFactory(user=self.user)
         for row in (self.source, self.collection, user_source, self.org):
             def upload(*args, _row=row, **kwargs):  # pylint: disable=unused-argument
-                type(_row).objects.filter(id=_row.id).update(public_access=ACCESS_TYPE_NONE)
+                type(_row).objects.filter(id=_row.id).update(public_access=ACCESS_TYPE_NONE, text='New text')
                 return 'logo/path.png'
             type(row).objects.filter(id=row.id).update(public_access=ACCESS_TYPE_VIEW)
             service = Mock(upload_base64=Mock(side_effect=upload), public_url_for=Mock(return_value='https://logo'))
             with self.subTest(uri=row.uri), patch('core.common.models.get_export_service', return_value=service):
-                self.assert_kept_private(row, self.request('post', row.uri + 'logo/', {'base64': 'abc'}))
-                self.assertEqual(row.logo_path, 'logo/path.png')
+                response = self.request('post', row.uri + 'logo/', {'base64': 'abc'})
+                self.assert_kept_private(row, response)
+                self.assertEqual((row.logo_path, row.text), ('logo/path.png', 'New text'))
+                self.assertEqual(row.updated_by, self.user)
+
+    def test_an_org_write_saves_only_what_it_changes(self):
+        from core.orgs.views import (
+            OrganizationDetailView, OrganizationExtraRetrieveUpdateDestroyView, OrganizationLogoView,
+            OrganizationMemberView, OrganizationOverviewView)
+        member = UserProfileFactory()
+        others = {'name': 'New name', 'text': 'New text', 'overview': {'b': 2}, 'logo_path': 'new.png',
+                  'extras': {'n': 'new'}}
+        for method, path, data, view_class, changed in (
+                ('put', 'overview/', {'overview': {'c': 3}}, OrganizationOverviewView, {'overview': {'c': 3}}),
+                ('patch', 'overview/', {}, OrganizationOverviewView, {}),
+                ('delete', 'overview/', None, OrganizationOverviewView, {'overview': {}}),
+                ('delete', 'logo/', None, OrganizationLogoView, {'logo_path': None}),
+                ('put', '', {'name': 'Renamed'}, OrganizationDetailView, {'name': 'Renamed'}),
+                ('put', 'extras/k/', {'k': 'w'}, OrganizationExtraRetrieveUpdateDestroyView, {'extras': {'k': 'w'}}),
+                ('delete', 'extras/k/', None, OrganizationExtraRetrieveUpdateDestroyView, {'extras': {}}),
+                ('put', f'members/{member.username}/', None, OrganizationMemberView, {}),
+                ('delete', f'members/{member.username}/', None, OrganizationMemberView, {})):
+            Organization.objects.filter(id=self.org.id).update(
+                public_access=ACCESS_TYPE_VIEW, name='Name', text='Text', overview={'a': 1}, logo_path='logo.png',
+                extras={'k': 'v'})
+            loads = 'initial' if view_class is OrganizationMemberView else 'get_object'
+            with self.subTest(method=method, path=path), self.made_private_after(
+                    view_class, self.org, loads, **others):
+                response = self.request(method, self.org.uri + path, data)
+                self.assertIn(response.status_code, (200, 204))
+                self.assert_kept_private(self.org, response, response.status_code)
+                self.assertEqual({field: getattr(self.org, field) for field in others}, {**others, **changed})
 
     def test_an_org_update_that_sends_no_access_keeps_an_org_made_private_after_it_was_read(self):
         from core.orgs.views import OrganizationDetailView
