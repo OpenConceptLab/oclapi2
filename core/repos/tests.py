@@ -622,7 +622,7 @@ class RepoListsPublicAccessTest(OCLAPITestCase):  # OpenConceptLab/ocl_online#88
 
         for path in ['sources', 'collections', 'repos']:
             of_path = {url: access for url, access in expected.items() if path in ('repos', url.split('/')[3])}
-            for url in [f'{owner_uri}{path}/', f'/{path}/']:
+            for url in [f'{owner_uri}{path}/', f'/{path}/', f'{owner_uri}{path}/?brief=true', f'/{path}/?brief=true']:
                 listed = {repo['url']: repo['public_access'] for repo in get(url)}
                 self.assertEqual(listed, of_path, url)
         for url, access in expected.items():

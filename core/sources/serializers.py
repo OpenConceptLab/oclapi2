@@ -29,7 +29,8 @@ class SourceMinimalSerializer(AbstractResourceSerializer):
 
     class Meta:
         model = Source
-        fields = AbstractResourceSerializer.Meta.fields + ('id', 'url', 'type', 'name', 'description')
+        fields = AbstractResourceSerializer.Meta.fields + (
+            'id', 'url', 'type', 'name', 'description', 'public_access')
 
 
 class SourceVersionMinimalSerializer(ModelSerializer):

@@ -69,7 +69,8 @@ class CollectionMinimalSerializer(AbstractResourceSerializer):
 
     class Meta:
         model = Collection
-        fields = AbstractResourceSerializer.Meta.fields + ('id', 'url', 'type', 'name', 'description')
+        fields = AbstractResourceSerializer.Meta.fields + (
+            'id', 'url', 'type', 'name', 'description', 'public_access')
 
 
 class CollectionVersionMinimalSerializer(ModelSerializer):
