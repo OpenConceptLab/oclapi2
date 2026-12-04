@@ -1571,7 +1571,7 @@ class ConceptRetrieveUpdateDestroyViewTest(OCLAPITestCase):
                     'owner', 'owner_type', 'owner_url', 'display_name', 'display_locale', 'version', 'update_comment',
                     'locale', 'version_created_by', 'version_created_on', 'is_latest_version', 'latest_source_version',
                     'versions_url', 'version_url', 'type', 'versioned_object_id',
-                    'version_updated_on', 'version_updated_by', 'checksums', 'property', 'retire_reason'])
+                    'version_updated_on', 'version_updated_by', 'checksums', 'property', 'retire_reason', 'verified'])
         )
 
         response = self.client.get(
