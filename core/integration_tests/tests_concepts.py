@@ -1,7 +1,9 @@
+import csv
+import io
 import json
 import uuid
 import zipfile
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 import factory
 import fakeredis
@@ -24,10 +26,10 @@ from core.capacity.config import clear_cache, save_config
 from core.capacity.constants import HEADER_DECISION
 from core.capacity.limiter import RedisLanes
 from core.sources.models import CloneLimitExceeded
-from core.collections.models import CollectionReference
+from core.collections.models import Collection, CollectionReference
 from core.collections.views import CollectionVersionResourceRetrieveView
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
-from core.common.constants import ACCESS_TYPE_NONE, OPENMRS_VALIDATION_SCHEMA
+from core.common.constants import ACCESS_TYPE_NONE, OPENMRS_VALIDATION_SCHEMA, HEAD
 from core.common.mixins import FACETS_CACHE_SUFFIX
 from core.common.tests import OCLAPITestCase, PREVIEW_GROUP_NAME
 from core.concepts.constants import CONCEPT_HARD_DELETE_REQUIRES_HEAD_ONLY
@@ -4703,6 +4705,258 @@ class ConceptCollectionMembershipViewTest(OCLAPITestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(response.data), 0)
+
+
+class ConceptCollectionMembershipFiltersTest(OCLAPITestCase):
+    """A concept's collection versions by owner, released state and concept version (ownerUrl, released,
+    anyConceptVersion), each saying which of the concept's rows it holds."""
+    def setUp(self):
+        super().setUp()
+        self.org = OrganizationFactory(mnemonic='MemberOrg')
+        self.other_org = OrganizationFactory(mnemonic='OtherOrg')
+        self.source = OrganizationSourceFactory(organization=self.org, mnemonic='MemberSource')
+        self.concept = ConceptFactory(parent=self.source, mnemonic='c1')
+        self.latest = self.concept.get_latest_version()
+        self.old = ConceptFactory(
+            parent=self.source, mnemonic='c1', version='old', versioned_object=self.concept, is_latest_version=False)
+
+    @staticmethod
+    def make_version(concepts, owner=None, mnemonic='coll', version='v1', released=True, **kwargs):
+        collection_factory = UserCollectionFactory if isinstance(owner, UserProfile) else OrganizationCollectionFactory
+        owner_kwargs = {'user': owner} if isinstance(owner, UserProfile) else {'organization': owner}
+        collection_version = collection_factory(
+            **owner_kwargs, mnemonic=mnemonic, version=version, released=released, **kwargs)
+        expansion = ExpansionFactory(collection_version=collection_version)
+        expansion.concepts.add(*concepts)
+        collection_version.expansion_uri = expansion.uri
+        collection_version.save()
+        return collection_version
+
+    def get(self, url, user=None, **params):
+        headers = {'HTTP_AUTHORIZATION': 'Token ' + user.get_token()} if user else {}
+        response = self.client.get(url + 'collection-versions/', params, **headers)
+        self.assertEqual(response.status_code, 200, response.data)
+        return sorted((data['version_url'], data['concept_version_url']) for data in response.data)
+
+    def test_default_lists_the_source_owner_s_versions_holding_this_content(self):
+        """A version pinned to a source release holds the latest version row, which has HEAD's content."""
+        pinned = self.make_version([self.latest], self.org, 'pinned')
+        live = self.make_version([self.concept], self.org, 'live', version=HEAD, released=False)
+        self.make_version([self.old], self.org, 'older')
+        self.make_version([self.concept], self.other_org, 'elsewhere')
+
+        self.assertEqual(self.get(self.concept.uri), sorted([
+            (pinned.uri, self.latest.uri), (live.uri, self.concept.uri)]))
+        self.assertEqual(self.get(self.latest.uri), self.get(self.concept.uri))
+
+    def test_an_older_version_matches_only_versions_holding_it(self):
+        older = self.make_version([self.old], self.org, 'older')
+        self.make_version([self.latest], self.org, 'pinned')
+
+        self.assertEqual(self.get(self.old.uri), [(older.uri, self.old.uri)])
+
+    def test_any_concept_version_adds_versions_holding_its_other_rows(self):
+        pinned = self.make_version([self.latest], self.org, 'pinned')
+        older = self.make_version([self.old], self.org, 'older')
+
+        expected = sorted([(pinned.uri, self.latest.uri), (older.uri, self.old.uri)])
+        self.assertEqual(self.get(self.concept.uri, anyConceptVersion='true'), expected)
+        self.assertEqual(self.get(self.old.uri, anyConceptVersion='true'), expected)
+
+    def test_a_version_holding_several_rows_names_the_one_with_this_content(self):
+        both = self.make_version([self.old, self.latest], self.org, 'both')
+
+        self.assertEqual(self.get(self.concept.uri, anyConceptVersion='true'), [(both.uri, self.latest.uri)])
+        self.assertEqual(self.get(self.old.uri, anyConceptVersion='true'), [(both.uri, self.old.uri)])
+
+    def test_released_keeps_released_or_unreleased_versions(self):
+        released = self.make_version([self.concept], self.org, 'coll', version='v1')
+        unreleased = self.make_version([self.concept], self.org, 'coll', version='v2', released=False)
+        head = self.make_version([self.concept], self.org, 'coll', version=HEAD, released=False)
+
+        self.assertEqual(self.get(self.concept.uri, released='true'), [(released.uri, self.concept.uri)])
+        self.assertEqual(self.get(self.concept.uri, released='false'), sorted([
+            (unreleased.uri, self.concept.uri), (head.uri, self.concept.uri)]))
+        self.assertEqual(len(self.get(self.concept.uri)), 3)
+
+    def test_head_is_unreleased_whatever_its_stored_flag(self):
+        head = self.make_version([self.concept], self.org, 'coll', version=HEAD, released=True)
+        unset = self.make_version([self.concept], self.org, 'coll', version='v1', released=None)
+
+        self.assertEqual(self.get(self.concept.uri, released='true'), [])
+        self.assertEqual(self.get(self.concept.uri, released='false'), sorted([
+            (head.uri, self.concept.uri), (unset.uri, self.concept.uri)]))
+
+    def test_q_narrows_the_list_to_collections_matching_it_newest_first(self):
+        older = self.make_version([self.concept], self.other_org, 'diabetes-set', version='v1')
+        newer = self.make_version([self.concept], self.org, 'lab', version='v1', name='Diabetes labs')
+        self.make_version([self.concept], self.org, 'other', version='v1')
+
+        response = self.client.get(self.concept.uri + 'collection-versions/', {'ownerUrl': '*', 'q': 'diab'})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [(data['version_url'], data['concept_version_url']) for data in response.data],
+            [(newer.uri, self.concept.uri), (older.uri, self.concept.uri)])
+
+    def test_q_also_matches_the_owner(self):
+        other = self.make_version([self.concept], self.other_org, 'labs', version='v1')
+        self.make_version([self.concept], self.org, 'labs', version='v1')
+
+        self.assertEqual(self.get(self.concept.uri, ownerUrl='*', q='otherorg'), [(other.uri, self.concept.uri)])
+
+    def test_any_concept_version_leaves_out_a_deleted_row(self):
+        self.make_version([self.old], self.org, 'older')
+        Concept.objects.filter(id=self.old.id).update(is_active=False)
+
+        self.assertEqual(self.get(self.concept.uri, anyConceptVersion='true'), [])
+
+    def csv_export(self, **params):
+        """The rows of the CSV export of this concept's collection versions, its header first."""
+        exports = {}
+
+        def upload(key, file_path=None, **kwargs):  # pylint: disable=unused-argument
+            with open(file_path, 'rb') as file:
+                exports[key] = file.read()
+
+        export_service = Mock(upload_file=upload, url_for=lambda key: 'https://exports.test/' + key)
+        with patch('core.common.utils.get_export_service', return_value=export_service):
+            response = self.client.get(self.concept.uri + 'collection-versions/', {'csv': 'true', **params})
+        self.assertEqual(response.status_code, 200, response.data)
+        with zipfile.ZipFile(io.BytesIO(exports[response.data['url'].removeprefix('https://exports.test/')])) \
+                as zip_file, zip_file.open(zip_file.namelist()[0]) as csv_file:
+            return list(csv.reader(io.TextIOWrapper(csv_file, 'utf-8-sig')))
+
+    def test_any_concept_version_keeps_what_this_version_lists(self):
+        """HEAD dropped by an import is inactive, but a collection version can still hold it."""
+        release = OrganizationSourceFactory(version='v1', mnemonic=self.source.mnemonic, organization=self.org)
+        release.seed_concepts(index=False)
+        live = self.make_version([self.concept], self.org, 'live')
+        Concept.objects.filter(id=self.concept.id).update(is_active=False)
+
+        url = f'{release.uri}concepts/{self.concept.mnemonic}/'
+        self.assertEqual(self.get(url), [(live.uri, self.concept.uri)])
+        self.assertEqual(self.get(url, anyConceptVersion='true'), [(live.uri, self.concept.uri)])
+
+    def test_a_csv_export_lists_the_versions(self):
+        self.make_version([self.concept], self.org, 'coll', version='v1')
+        self.make_version([self.concept], self.other_org, 'coll', version='v1')
+
+        header, *rows = self.csv_export(ownerUrl='*', released='true')
+
+        self.assertEqual(sorted(row[header.index('uri')] for row in rows), sorted([
+            '/orgs/MemberOrg/collections/coll/v1/', '/orgs/OtherOrg/collections/coll/v1/']))
+
+    def test_a_source_release_lists_versions_holding_the_row_it_holds(self):
+        release = OrganizationSourceFactory(version='v1', mnemonic=self.source.mnemonic, organization=self.org)
+        release.seed_concepts(index=False)
+        pinned = self.make_version([self.latest], self.org, 'pinned')
+        older = self.make_version([self.old], self.org, 'older')
+
+        url = f'{release.uri}concepts/{self.concept.mnemonic}/'
+        self.assertEqual(self.get(url), [(pinned.uri, self.latest.uri)])
+        self.assertEqual(self.get(url, anyConceptVersion='true'), sorted([
+            (pinned.uri, self.latest.uri), (older.uri, self.old.uri)]))
+
+    def test_newest_first_whatever_was_updated_last(self):
+        older = self.make_version([self.concept], self.org, 'coll', version='v1')
+        newer = self.make_version([self.concept], self.org, 'coll', version='v2')
+        older.save()  # updated after the newer one was made
+
+        response = self.client.get(self.concept.uri + 'collection-versions/', {'limit': 1})
+
+        self.assertEqual([data['version_url'] for data in response.data], [newer.uri])
+        response = self.client.get(self.concept.uri + 'collection-versions/', {'limit': 1, 'page': 2})
+        self.assertEqual([data['version_url'] for data in response.data], [older.uri])
+
+    def test_a_search_pages_in_the_database_and_reports_no_concept_facets_or_stats(self):
+        for index in range(3):
+            self.make_version([self.concept], self.org, 'diabetes', version=f'v{index}')
+
+        with CaptureQueriesContext(connection) as context:
+            response = self.client.get(self.concept.uri + 'collection-versions/', {'q': 'diab', 'limit': 2})
+        self.assertEqual(len(response.data), 2)
+        self.assertEqual(response['num_found'], '3')
+        self.assertTrue(any(
+            'FROM "collections"' in query['sql'] and 'LIMIT 2' in query['sql'] for query in context.captured_queries))
+
+        response = self.client.get(self.concept.uri + 'collection-versions/', {'q': 'diab'}, HTTP_INCLUDEFACETS='true')
+        self.assertEqual(response.data['facets'], {'fields': {}})
+        response = self.client.get(
+            self.concept.uri + 'collection-versions/', {'q': 'diab'}, HTTP_INCLUDESEARCHSTATS='true')
+        self.assertEqual(len(response.data), 3)
+
+    def test_an_empty_typed_csv_export_has_collection_columns(self):
+        self.assertIn('collection type', self.csv_export(type='Collection Version')[0])
+
+    def test_owner_url_names_an_owner_or_every_owner(self):
+        user = UserProfileFactory(username='memberuser')
+        own = self.make_version([self.concept], self.org, 'own')
+        other = self.make_version([self.concept], self.other_org, 'other')
+        users = self.make_version([self.concept], user, 'mine')
+
+        self.assertEqual(self.get(self.concept.uri, ownerUrl='/orgs/OtherOrg/'), [(other.uri, self.concept.uri)])
+        self.assertEqual(self.get(self.concept.uri, ownerUrl='/users/memberuser/'), [(users.uri, self.concept.uri)])
+        self.assertEqual(self.get(self.concept.uri, ownerUrl='*'), sorted([
+            (own.uri, self.concept.uri), (other.uri, self.concept.uri), (users.uri, self.concept.uri)]))
+        self.assertEqual(self.get(self.concept.uri, ownerUrl='/orgs/NoSuchOrg/'), [])
+
+        response = self.client.get(self.concept.uri + 'collection-versions/', {'ownerUrl': 'OtherOrg'})
+        self.assertEqual(response.status_code, 400)
+
+    def test_an_expansion_the_version_no_longer_uses_is_left_out(self):
+        collection_version = self.make_version([], self.org, 'rebuilt')
+        ExpansionFactory(collection_version=collection_version).concepts.add(self.concept)
+
+        self.assertEqual(self.get(self.concept.uri), [])
+
+    def test_a_private_collection_version_only_for_those_who_can_view_it(self):
+        member = UserProfileFactory(username='othermember')
+        self.other_org.members.add(member)
+        outsider = UserProfileFactory(username='outsider')
+        private = self.make_version([self.concept], self.other_org, 'private', public_access=ACCESS_TYPE_NONE)
+
+        for user, expected in [(None, []), (outsider, []), (member, [(private.uri, self.concept.uri)])]:
+            self.assertEqual(self.get(self.concept.uri, user, ownerUrl='*'), expected, user)
+
+    def test_the_field_is_left_out_of_other_version_lists(self):
+        self.make_version([self.concept], self.org, 'coll', version=HEAD, released=False)
+        self.make_version([self.concept], self.org, 'coll', version='v1')
+
+        response = self.client.get('/orgs/MemberOrg/collections/coll/versions/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data)
+        self.assertTrue(all('concept_version_url' not in data for data in response.data))
+
+    def test_each_version_names_its_previous_version_as_its_own_page_does(self):
+        self.make_version([], self.org, 'coll', version=HEAD, released=False)
+        for version in ['v1', 'v2']:
+            self.make_version([self.concept], self.org, 'coll', version=version)
+        self.make_version([self.concept], self.other_org, 'coll', version='v3')
+
+        response = self.client.get(self.concept.uri + 'collection-versions/', {'ownerUrl': '*'})
+
+        self.assertEqual(
+            sorted((data['version_url'], data['previous_version_url']) for data in response.data),
+            sorted((version.uri, version.prev_version_uri) for version in Collection.objects.filter(
+                mnemonic='coll').exclude(version=HEAD)))
+        self.assertEqual(
+            [data['previous_version_url'] for data in response.data if data['id'] == 'v2'],
+            ['/orgs/MemberOrg/collections/coll/v1/'])
+
+    def test_the_list_s_queries_do_not_grow_with_its_rows(self):
+        def count_queries(size):
+            for index in range(size):
+                self.make_version([self.concept], self.org, f'coll{size}', version=f'v{index}')
+            with CaptureQueriesContext(connection) as context:
+                response = self.client.get(
+                    self.concept.uri + 'collection-versions/', {'ownerUrl': '*', 'released': 'true'})
+            self.assertEqual(len(response.data), size)
+            Collection.objects.filter(mnemonic=f'coll{size}').update(is_active=False)
+            return len(context.captured_queries)
+
+        self.assertEqual(count_queries(2), count_queries(6))
 
 
 class ConceptSummaryViewTest(OCLAPITestCase):

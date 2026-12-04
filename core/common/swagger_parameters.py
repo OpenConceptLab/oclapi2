@@ -7,7 +7,8 @@ from core.common.constants import RELEASED_PARAM, VERBOSE_PARAM, INCLUDE_RETIRED
     LAST_LOGIN_BEFORE_PARAM, LAST_LOGIN_SINCE_PARAM, DATE_JOINED_SINCE_PARAM, DATE_JOINED_BEFORE_PARAM, \
     CASCADE_HIERARCHY_PARAM, CASCADE_METHOD_PARAM, MAP_TYPES_PARAM, EXCLUDE_MAP_TYPES_PARAM, CASCADE_MAPPINGS_PARAM, \
     INCLUDE_MAPPINGS_PARAM, CASCADE_LEVELS_PARAM, CASCADE_DIRECTION_PARAM, ALL, RETURN_MAP_TYPES, OMIT_IF_EXISTS_IN, \
-    EQUIVALENCY_MAP_TYPES, CANONICAL_URL_REQUEST_PARAM, INCLUDE_SUMMARY, INCLUDE_HEALTH
+    EQUIVALENCY_MAP_TYPES, CANONICAL_URL_REQUEST_PARAM, INCLUDE_SUMMARY, INCLUDE_HEALTH, OWNER_URL_PARAM, \
+    ANY_CONCEPT_VERSION_PARAM
 # HEADERS
 from core.orgs.constants import NO_MEMBERS
 
@@ -72,6 +73,18 @@ all_versions_param = openapi.Parameter(
 
 released_param = openapi.Parameter(
     RELEASED_PARAM, openapi.IN_QUERY, type=openapi.TYPE_BOOLEAN, default=False,
+)
+owner_url_param = openapi.Parameter(
+    OWNER_URL_PARAM, openapi.IN_QUERY, type=openapi.TYPE_STRING,
+    description=f"The owner's URL, such as /orgs/CIEL/, or {ALL} for every owner (default: the concept's source's)"
+)
+any_concept_version_param = openapi.Parameter(
+    ANY_CONCEPT_VERSION_PARAM, openapi.IN_QUERY, type=openapi.TYPE_BOOLEAN, default=False,
+    description='Also collection versions holding other versions of the concept'
+)
+membership_released_param = openapi.Parameter(
+    RELEASED_PARAM, openapi.IN_QUERY, type=openapi.TYPE_BOOLEAN,
+    description='Only released (true) or unreleased (false) collection versions; HEAD is unreleased (default: both)'
 )
 processing_param = openapi.Parameter(
     PROCESSING_PARAM, openapi.IN_QUERY, type=openapi.TYPE_BOOLEAN, default=False,

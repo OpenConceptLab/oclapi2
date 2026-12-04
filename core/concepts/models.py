@@ -1472,8 +1472,8 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         return self.get_version_hierarchy_queryset(  # deleted rows are no part of a version's hierarchy here
             relation, repo_version, Concept.objects.filter(**filters, is_active=True), as_at_head=is_collection)
 
-    def get_hierarchy_ids(self):
-        """This concept's rows whose hierarchy links count as its own: itself, its HEAD and its latest version."""
+    def get_same_content_ids(self):
+        """This concept's rows with its content: itself, and for HEAD or the latest version, both of them."""
         ids = {self.id}
         if self.is_latest_version:
             ids.add(self.versioned_object_id)
@@ -1483,13 +1483,47 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                 ids.add(latest_version.id)
         return ids
 
+    def get_collection_versions_holding(  # pylint: disable=too-many-arguments
+            self, user, owner_filters=None, released=None, any_version=False, annotate=True):
+        """
+        The collection versions `user` can view whose default expansion holds this concept's content
+        (get_same_content_ids), or with any_version any row of it. An expansion a version no longer uses isn't its
+        content. owner_filters narrows them to an owner (None: every owner); released keeps released versions, or
+        unreleased ones and HEAD. With annotate, each carries concept_version_url, the uri of the row it holds (one
+        with this content if it holds several, else the newest), and its previous version's uri.
+        """
+        from core.collections.models import Collection, Expansion
+        same_ids = self.get_same_content_ids()
+        held_ids = same_ids
+        if any_version:  # this content's rows, and the other rows still active: a deleted version can't be opened
+            held_ids = list(same_ids | set(Concept.objects.filter(
+                versioned_object_id=self.versioned_object_id, is_active=True).values_list('id', flat=True)))
+        held_rows = Expansion.concepts.through.objects.filter(concept_id__in=held_ids)
+        # from the rows held to their expansions: a join on the expansion's version and uri together is misestimated
+        default_expansion = Expansion.objects.filter(
+            collection_version_id=OuterRef('id'), uri=OuterRef('expansion_uri'),
+            id__in=held_rows.values('expansion_id'))
+        held = held_rows.filter(
+            expansion__collection_version_id=OuterRef('id'), expansion__uri=OuterRef('expansion_uri')
+        ).order_by(
+            models.Case(models.When(concept_id__in=same_ids, then=0), default=1), '-concept_id'
+        ).values('concept__uri')[:1]
+        queryset = Collection.objects.filter(Exists(default_expansion), **(owner_filters or {}))
+        if annotate:  # a CSV export writes values(), which can't carry annotations
+            queryset = Collection.annotate_prev_version_uri(queryset.select_related('organization', 'user').annotate(
+                concept_version_url=Subquery(held)))
+        if released is not None:
+            is_released = Q(released=True) & ~Q(version=HEAD)
+            queryset = queryset.filter(is_released if released else ~is_released)
+        return Collection.get_viewable(queryset, user)
+
     def get_hierarchy_related_queryset(self, relation):
         """
         The HEADs of the concepts linked through relation, in one query. Read from HEAD, concepts dropped from HEAD
         are left out.
         """
         own, other = {'child_concepts': ('parent', 'child'), 'parent_concepts': ('child', 'parent')}[relation]
-        links = HierarchicalConcepts.objects.filter(**{f'{own}_id__in': self.get_hierarchy_ids()})
+        links = HierarchicalConcepts.objects.filter(**{f'{own}_id__in': self.get_same_content_ids()})
         queryset = Concept.objects.filter(id__in=links.values(f'{other}__versioned_object_id'))
         return queryset.filter(is_active=True) if self.is_versioned_object else queryset
 
@@ -1562,7 +1596,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         whichever row the link names. Children: the version's rows that link to any row of this concept. Parents:
         those the version's rows of this concept link to; in the version views (no `members`, a source version's
         concepts), those its first row links to. `members`: the concepts the cascade walks. With as_at_head (a
-        collection's expansion, which can hold HEAD rows), each member's links are those get_hierarchy_ids reads for
+        collection's expansion, which can hold HEAD rows), each member's links are those get_same_content_ids reads for
         it: a latest version also has its HEAD's, and a HEAD its latest version's; a reverse cascade also reads this
         concept's own row, which can come from another expansion. Each set of rows is a union, not an OR, so each part
         is read through its index.
@@ -1577,7 +1611,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         if relation == 'parent_concepts':
             own_rows = members.filter(versioned_object_id=self.versioned_object_id)
             linking_rows = own_rows.values('id')
-            if as_at_head:  # each row's links as get_hierarchy_ids reads them, this concept's own row's too
+            if as_at_head:  # each row's links as get_same_content_ids reads them, this concept's own row's too
                 parts = []
                 for rows in (own_rows, Concept.objects.filter(id=self.id, is_active=True)):
                     parts += [rows.values('id'), rows.filter(is_latest_version=True).values('versioned_object_id'),
@@ -1588,7 +1622,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                 child_id__in=linking_rows).values('parent__versioned_object_id'))
         links = HierarchicalConcepts.objects.filter(parent__versioned_object_id=self.versioned_object_id)
         linking_rows = links.values('child_id')
-        if as_at_head:  # the rows whose links these are, as get_hierarchy_ids reads them
+        if as_at_head:  # the rows whose links these are, as get_same_content_ids reads them
             # a HEAD row's are its newest active latest version's: a link whose child row is an active latest version
             # with no newer one (two with one created_at both count). A join and NOT EXISTS, which reads the latest
             # versions only, not a subquery per link: a wide LOINC parent has links from every row of each child.
