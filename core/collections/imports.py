@@ -20,6 +20,8 @@ import. Without those rules a value set reference reads the imported version's d
   (4) it read no other value set. An expansion records which value set versions it read, not what they held then, so
       nothing about what it took from them, however deep (the versions they used, their loops), can be checked: such
       an expansion is always evaluated again, from what those value sets hold now.
+  Of an expansion OCL built before it recorded what it used, the references say: for (3), of a source it recorded no
+  version of, the versions they resolve to; for (4), whether one names a value set it recorded nothing about.
   Otherwise the imported version's references are evaluated again, in an expansion that isn't kept
   (Expansion.build_at_request_time). Within an evaluation open at request time that expansion lasts as long as the
   evaluation; otherwise it's built in one opened for it, rolled back once its members are read (EvaluatedImport). What
@@ -41,6 +43,7 @@ import json
 from django.utils.functional import cached_property
 
 from core.collections.constants import VERSION_CHECK_FAILED_TYPE
+from core.collections.evaluation import narrowing_of
 from core.collections.version_rules import DEFAULT_VALUESET_VERSION, FORCE_SYSTEM_VERSION, PARAMETERS, VersionRules, \
     canonical_key, entries_of, repository_key, repository_of
 from core.common.utils import split_canonical
@@ -143,7 +146,9 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         self.root = root or self
         # the versions being evaluated, outermost first: an import leading back to one loops
         self.chain = tuple(chain) if chain else (*evaluation.import_chain, collection_version.id)
-        self.read = {}  # version id: what its importers read (its default expansion, or one evaluated here), or None
+        # (version id, the codes the evaluation was narrowed to): what its importers read (its default expansion, or one
+        # evaluated here), or None
+        self.read = {}
         # those of them built under these parameters by this evaluation: what the parameters caused there counts here
         self.reporting_ids = set()
         self._children, self._inner, self._looping, self._imports = {}, {}, {}, None
@@ -332,33 +337,64 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
     def expansion_of(self, version):
         """What an import of `version` that doesn't loop reads: its default expansion when that may be read as it is
         (or when this only checks for loops), else one evaluated here; None when it has no default expansion"""
-        if version.id not in self.read:
+        key = (version.id, narrowing_of(self.evaluation))
+        if key not in self.read:
             stored = self.default_expansion(version)
             built_with = self.evaluation.built.get(stored.id) if stored else None
             if stored is None or not self.evaluates:
-                self.read[version.id] = stored
-            elif built_with is not None and built_with == self.signature:  # a carried one, built for the request
-                self.read[version.id] = stored
+                self.read[key] = stored
+            elif built_with is not None and built_with == (self.signature, narrowing_of(self.evaluation)):
+                # a carried one, built for the request under the same parameters and narrowing
+                self.read[key] = stored
                 self.reporting_ids.add(version.id)
             elif built_with is None and self.is_stable(version, stored):
-                self.read[version.id] = stored
+                self.read[key] = stored
             else:
-                self.read[version.id] = self.evaluate(version)
+                self.read[key] = self.evaluate(version)
                 self.reporting_ids.add(version.id)
-        return self.read[version.id]
+        return self.read[key]
+
+    def read_of(self, version):
+        """What its importers read of `version` under the evaluation's narrowing, else as not narrowed (as a reference
+        with a cascade reads it)"""
+        return self.read.get((version.id, narrowing_of(self.evaluation)), self.read.get((version.id, None)))
 
     def is_stable(self, version, stored):
         """Whether a version's default expansion may be read as it is: (1) to (4) in the module's list"""
-        return not stored.recorded_explicit_collection_versions and not stored.recorded_evaluated_collection_versions \
-            and (stored.versions_apart or self.uses_one_version_per_source(stored)) and \
+        return not self.read_value_sets(version, stored) and \
+            (stored.versions_apart or self.uses_one_version_per_source(version, stored)) and \
             not self.uses_own_url(version, stored) and \
             self.versions_hold(version, stored) and not self.resolves_now(stored)
 
     @staticmethod
-    def uses_one_version_per_source(expansion):
+    def read_value_sets(version, stored):
+        """(4): whether its default expansion read another value set: one it recorded, or, when it recorded nothing
+        about any, one its references name"""
+        if stored.recorded_explicit_collection_versions or stored.recorded_evaluated_collection_versions:
+            return True
+        return not any(entry.get('type') == 'reference.valueset' for entry in stored.unresolved_repo_versions or []) \
+            and any(url for valueset in version.references.filter(valueset__len__gt=0).values_list(
+                'valueset', flat=True).order_by().distinct() for url in valueset)
+
+    def source_versions_used(self, version, stored):
+        """The source versions its default expansion used: those it recorded, and, of a source it recorded nothing
+        about (neither a version nor that it couldn't be resolved), those its references resolve to"""
+        from core.collections.member_versions import ImportedValueSet
+        from core.sources.models import Source
+        used = stored.recorded_source_versions
+        known = {repository_key(used_version) for used_version in used} | {
+            repository_of(Source, entry['url'], entry.get('namespace'), self.evaluation)
+            for entry in stored.unresolved_repo_versions or [] if entry.get('type') == 'reference.system'}
+        named = version.references.filter(system__isnull=False).values('system', 'namespace').order_by().distinct()
+        if named.count() <= len(known):
+            return used
+        return used + [resolved for resolved in ImportedValueSet(None, version, stored).resolve_references()
+                       if repository_key(resolved) not in known]
+
+    def uses_one_version_per_source(self, version, stored):
         versions = {}
-        for version in expansion.recorded_source_versions:
-            versions.setdefault(repository_key(version), set()).add(version.id)
+        for used in self.source_versions_used(version, stored):
+            versions.setdefault(repository_key(used), set()).add(used.id)
         return all(len(ids) == 1 for ids in versions.values())
 
     def uses_own_url(self, version, stored):
@@ -452,7 +488,8 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         stored = self.default_expansion(version)
         parameters = self.parameters_for(version)
         if self.evaluation.is_request_time:
-            key = (version.id, json.dumps(parameters, sort_keys=True, default=str))
+            # what it holds, narrowed to the codes its evaluation is (ExpansionEvaluation.narrowed_to)
+            key = (version.id, json.dumps(parameters, sort_keys=True, default=str), narrowing_of(self.evaluation))
             if key not in self.evaluation.imports:  # not again for another expansion of this evaluation
                 with self.evaluation.importing((*self.chain, version.id)):
                     self.evaluation.imports[key] = Expansion.build_at_request_time(
@@ -486,7 +523,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         for valueset, version in reference.resolved_valuesets:
             if version.id not in self.reporting_ids:
                 continue
-            for entry in self.read[version.id].unresolved_repo_versions or []:
+            for entry in self.read_of(version).unresolved_repo_versions or []:
                 if entry.get('type') not in PROPAGATED_TYPES:
                     continue
                 if entry.get('type') == VERSION_CHECK_FAILED_TYPE:

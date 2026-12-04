@@ -58,7 +58,7 @@ from core.sources.constants import AUTO_ID_SEQUENTIAL, AUTO_ID_UUID, ISOLATED_VE
     ISOLATED_VERSION_LARGE_DROP, ISOLATED_VERSION_TARGET_MISMATCH, ISOLATED_VERSION_DELETE_LINE, \
     ISOLATED_VERSION_META_INVALID, SEED_FROM_IMPORT_NEEDS_UPDATE
 from core.sources.models import Source
-from core.sources.tests.factories import OrganizationSourceFactory
+from core.sources.tests.factories import OrganizationSourceFactory, UserSourceFactory
 from core.toggles.models import Toggle
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
 from core.url_registry.factories import GlobalURLRegistryFactory
@@ -556,6 +556,41 @@ class BulkImportInlineTest(OCLTestCase):
         mapping = Mapping.objects.filter(parent=source, id=F('versioned_object_id')).first()
         self.assertIsNotNone(mapping)
         self.assertEqual(mapping.to_concept_code, 'Food')
+
+    @patch('core.importers.models.batch_index_resources', Mock())
+    def test_concept_import_nested_mappings_take_only_their_own_fields(self):
+        """What picks a row isn't taken from the line: a concept's nested mapping is always a new one."""
+        user = UserProfileFactory()
+        source = UserSourceFactory(user=user, mnemonic='DemoSource', version='HEAD')
+        target = ConceptFactory(parent=source, mnemonic='Food')
+        other_mapping = MappingFactory().versioned_object
+        self.assertFalse(other_mapping.parent.has_edit_access(user))
+        rows = Mapping.objects.filter(versioned_object_id=other_mapping.id).order_by('id')
+        other_rows = list(rows.values())
+        self.assertEqual(len(other_rows), 2)
+        line = {
+            "type": "Concept", "id": "Papaya", "concept_class": "Root",
+            "datatype": "None", "source": "DemoSource", "owner": user.username, "owner_type": "User",
+            "names": [{"name": "Papaya", "locale": "en", "locale_preferred": "True", "name_type": "Fully Specified"}],
+        }
+        fields = {
+            'pk': other_mapping.id, 'versioned_object_id': other_mapping.id, 'parent_id': other_mapping.parent_id}
+
+        for is_update, map_type in ((False, 'Same As'), (True, 'Broader Than')):
+            for nested, is_valid in (({'to_concept_url': target.uri}, False),  # no map type
+                                     ({'to_concept_url': target.uri, 'map_type': map_type}, True)):
+                with self.subTest(is_update=is_update, is_valid=is_valid):
+                    importer = BulkImportInline(
+                        json.dumps({
+                            **line, 'datatype': 'Rule' if is_update else 'None', 'mappings': [{**nested, **fields}]}),
+                        user.username, True)
+                    importer.run()
+
+                    self.assertEqual(len(importer.failed), 0 if is_valid else 1)
+                    self.assertEqual(len(importer.updated if is_update else importer.created), 1 if is_valid else 0)
+                    self.assertEqual(list(rows.values()), other_rows)
+                    made = source.mappings_set.filter(id=F('versioned_object_id'), map_type=map_type)
+                    self.assertEqual(made.count(), 1 if is_valid else 0)
 
     def test_concept_import_with_failing_nested_mapping_is_not_silent(self):
         """A nested mapping that fails validation must fail the concept line, not report a silent success."""

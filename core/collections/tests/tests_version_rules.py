@@ -5,8 +5,10 @@ force- and check-system-version, and default-valueset-version. Each is checked w
 where an expansion evaluates as it always has. The code system is the HL7 Terminology Ecosystem IG's version case:
 1.0.0 has code1 and code2, 1.2.0 adds code3.
 """
+import importlib
 from functools import partial
 
+from django.db.migrations import RunSQL
 from mock import patch
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, VERSION_CHECK_FAILED_TYPE, VERSION_EXPANSION_LOCK
@@ -224,6 +226,16 @@ class VersionAlgorithmTest(VersionRulesTestMixin, OCLTestCase):
         Source.objects.filter(id=self.source.id).update(version_algorithm='semver')
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
         self.assertEqual(self.expand(), {'code1', 'code2', 'code3'})
+
+
+class VersionAlgorithmMigrationTest(OCLTestCase):
+    def test_it_bounds_its_lock_wait_first_both_ways(self):
+        """Reversed, its operations run last first"""
+        migration = importlib.import_module('core.sources.migrations.0052_source_version_algorithm').Migration
+        operations = migration.operations
+        timeout = "SET LOCAL lock_timeout = '300ms'"
+        self.assertEqual((operations[0].sql, operations[0].reverse_sql), (timeout, RunSQL.noop))
+        self.assertEqual((operations[-1].sql, operations[-1].reverse_sql), (RunSQL.noop, timeout))
 
 
 class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
@@ -672,6 +684,92 @@ class LockTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual([entry['version'] for entry in recorded], ['1.2.0'])
         self.assertEqual(Expansion.objects.values_list('deleted_locked_repo_versions', flat=True).get(
             id=self.expansion.id), [])  # HEAD's, not built with lock
+
+    def test_an_entry_that_named_no_version_on_head_leaves_its_references_unresolved(self):
+        """Not a deleted lock: a version that never existed gives the release the members HEAD has, at each build"""
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(self.expand(ON, **{'system-version': f'{CODE_SYSTEM}|9.9'}), set())
+        version, expansion = self.lock()
+        self.assertEqual(self.members(expansion), set())
+        self.assertEqual(expansion.unresolved_repo_versions, self.unresolved())
+        self.assertIsNone(version.references.get().resolve_system_version)
+        for _ in range(2):
+            self.assertEqual(self.rebuild(version, Expansion.objects.get(id=expansion.id)), set())
+
+    def test_an_entry_head_fell_back_for_falls_back_in_the_release(self):
+        """HEAD, built without the rules, has the latest release's members, so the release does under them"""
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(self.expand(OFF, **{'system-version': f'{CODE_SYSTEM}|9.9'}), self.EVERY_CODE)
+        version, expansion = self.lock()
+        self.assertEqual(self.members(expansion), self.EVERY_CODE)
+        self.assertEqual(self.rebuild(version, Expansion.objects.get(id=expansion.id)), self.EVERY_CODE)
+
+    def test_a_lock_deleted_after_the_release_falls_back_at_each_rebuild(self):
+        """The first rebuild clears the record of the deleted lock, and the next still gives the same members"""
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(self.expand(ON, **{'system-version': f'{CODE_SYSTEM}|1.0.0'}), {'code1', 'code2'})
+        version, expansion = self.lock()
+        with patch('core.common.models.delete_s3_objects'):
+            self.v100.delete()
+        for _ in range(2):
+            self.assertEqual(self.rebuild(version, Expansion.objects.get(id=expansion.id)), self.EVERY_CODE)
+
+    def test_a_wildcard_s_version_deleted_before_the_release_falls_back(self):
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(self.expand(ON, **{'system-version': f'{CODE_SYSTEM}|1.0.x'}), {'code1', 'code2'})
+        with patch('core.common.models.delete_s3_objects'):
+            self.v100.delete()
+        Expansion.objects.get(id=self.expansion.id).add_references(
+            [self.reference(system=CODE_SYSTEM, code='code3')], index=False, evaluation=ON)
+        _, expansion = self.lock()
+        self.assertEqual(self.members(expansion), self.EVERY_CODE)
+
+    def test_evaluated_again_at_request_time_it_leaves_unresolved_what_it_did(self):
+        """As a value set that imports the release evaluates it, from its locks"""
+        self.reference(system=CODE_SYSTEM)
+        self.expand(ON, **{'system-version': f'{CODE_SYSTEM}|9.9'})
+        version, expansion = self.lock()
+        evaluation = ExpansionEvaluation(fhir_rules=True)
+        with evaluation.at_request_time(30):
+            built = Expansion.build_at_request_time(version, evaluation, expansion.parameters, locks_of=expansion)
+            self.assertEqual(self.members(built), set())
+
+    def test_a_deleted_lock_that_leaves_an_import_unresolved_still_falls_back(self):
+        """What the entry leaves unresolved inside an imported value set, recorded with it, says nothing of the
+        release's own references"""
+        value_set = OrganizationCollectionFactory(organization=self.source.organization, canonical_url=VALUE_SET)
+        imported = ExpansionFactory(collection_version=value_set, mnemonic='e1')
+        value_set.expansion_uri = imported.uri
+        value_set.save()
+        CollectionReference(collection=value_set, expression=CODE_SYSTEM, system=CODE_SYSTEM).save()
+        imported.add_references(
+            value_set.references.all(), index=False, is_adding_all=True, force_reevaluate=True, evaluation=ON)
+        self.reference(system=CODE_SYSTEM)
+        self.reference(valueset=[VALUE_SET])
+        self.assertEqual(self.expand(ON, **{'system-version': f'{CODE_SYSTEM}|1.0.0'}), {'code1', 'code2'})
+        version, expansion = self.lock()
+        with patch('core.common.models.delete_s3_objects'):
+            self.v100.delete()
+        for _ in range(3):
+            expansion = Expansion.objects.get(id=expansion.id)
+            self.assertEqual(self.rebuild(version, expansion), self.EVERY_CODE)
+        self.assertIn(VALUE_SET, [entry.get('via') for entry in expansion.unresolved_repo_versions])
+
+    def test_a_lock_deleted_before_the_release_falls_back(self):
+        """Even where HEAD was given a reference since, which the entry leaves unresolved there: HEAD still has what
+        the others selected"""
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(self.expand(ON, **{'system-version': f'{CODE_SYSTEM}|1.0.0'}), {'code1', 'code2'})
+        with patch('core.common.models.delete_s3_objects'):
+            self.v100.delete()
+        head = Expansion.objects.get(id=self.expansion.id)
+        head.add_references([self.reference(system=CODE_SYSTEM, code='code3')], index=False, evaluation=ON)
+        self.assertEqual(
+            [entry.get('parameter') for entry in head.unresolved_repo_versions], [f'{CODE_SYSTEM}|1.0.0'])
+        self.assertEqual(self.members(head), {'code1', 'code2'})
+        version, expansion = self.lock()
+        self.assertEqual(self.members(expansion), self.EVERY_CODE)
+        self.assertEqual(self.rebuild(version, Expansion.objects.get(id=expansion.id)), self.EVERY_CODE)
 
     def test_the_rebuild_diff_reads_a_wildcard_reference_in_its_owner_s_namespace(self):
         set_toggle(URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE, True)

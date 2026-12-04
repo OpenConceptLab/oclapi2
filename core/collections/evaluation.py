@@ -4,6 +4,8 @@ from contextlib import contextmanager
 
 from django.db import connection, connections, transaction, OperationalError, DEFAULT_DB_ALIAS
 from django.db.models import F
+from django.db.models.functions import Lower
+from django.db.models.lookups import In
 from django.utils.functional import cached_property
 from elastic_transport import ConnectionTimeout
 from psycopg2 import errorcodes
@@ -79,6 +81,11 @@ def refusing_on_commit():
             wrapper.on_commit = outer
 
 
+def narrowing_of(evaluation):
+    """The codes an evaluation is narrowed to (ExpansionEvaluation.narrowed_to), as a key: None when it isn't"""
+    return None if evaluation.codes is None else frozenset(evaluation.codes)
+
+
 class ExpansionEvaluation:
     """
     How one expansion is evaluated. A caller that passes none gets this default, which evaluates as OCL always has.
@@ -95,9 +102,15 @@ class ExpansionEvaluation:
     can view, not what the reference's creator can. None, or an anonymous user: public content only.
 
     at_request_time() opens it for one request.
+
+    codes: None, or the codes every reference evaluated under it is narrowed to, while narrowed_to() sets them. They're
+    compared with concepts' codes as OCL stores them (a reference's own code decoded), so a caller with a code spelled
+    otherwise gives each form OCL may store it in (FHIR's: core.fhir.ops.concepts.stored_codes).
     """
     is_request_time = False
     deadline = None  # time.monotonic() by which a request-time evaluation ends
+    codes = None
+    _folded = None  # its codes in lower case, while narrowed
     answers_caller = False  # while open at request time for its caller (at_request_time's for_caller)
     # the collection versions being evaluated under it, outermost first, as one's imports are (core.collections.imports)
     import_chain = ()
@@ -108,8 +121,10 @@ class ExpansionEvaluation:
         self.caller = caller if getattr(caller, 'is_authenticated', False) else None
         self.own_expansion_ids = set()  # those built under it at request time (Expansion.build_at_request_time)
         self.viewable = {}  # (version class, version id, viewer id): what can_view answered while it's open
-        self.built = {}  # expansion id: the version parameters it was built under at request time under this
-        self.imports = {}  # (collection version id, parameters): an import evaluated at request time under this
+        # expansion id: (the version parameters, the codes it's narrowed to) it was built under at request time under it
+        self.built = {}
+        # (collection version id, parameters, the codes it's narrowed to): an import evaluated at request time under it
+        self.imports = {}
 
     def has_own(self, klass, url):  # pylint: disable=unused-argument
         """
@@ -234,6 +249,30 @@ class ExpansionEvaluation:
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise EvaluationTooCostly()
 
+    @contextmanager
+    def narrowed_to(self, codes):  # (None: not narrowed)
+        """
+        While open, each reference evaluated under it selects only its concepts with one of these codes, as if what it
+        selects were then narrowed to them (CollectionReference.narrow_to_evaluation_codes; CodeReferenceBatch for a
+        reference to one code), so asking whether a few codes are members never reads or writes the whole of a source.
+        It never leaves out a member whose code is one of them as the reference compares codes. A reference with a
+        cascade is evaluated whole, its value sets too, and what it reaches is narrowed. Where no one source says how
+        to compare codes (a reference to one code, to value sets alone, what a cascade reaches, an exclusion), it keeps
+        any case, so it may keep a member whose code differs only in case: the caller matches the case it means.
+        """
+        outer = self.codes, self._folded
+        self.codes = None if codes is None else set(codes)
+        self._folded = None if codes is None else {code.lower() for code in self.codes}
+        try:
+            yield self
+        finally:
+            self.codes, self._folded = outer
+
+    def keeps_code(self, code):
+        """Whether a reference to one code (decoded) is kept as it's narrowed (narrowed_to): it isn't narrowed, or the
+        code is one of its codes, in any case"""
+        return self.codes is None or code.lower() in self._folded
+
     def check_own(self, expansion):
         """At request time it evaluates only expansions built under it: a stored one's rows would be locked, and its
         members cleared, until it rolls back"""
@@ -314,15 +353,24 @@ class CodeReferenceBatch:
     time; later runs reuse what was found.
     """
 
-    def __init__(self, references=()):
+    def __init__(self, references=(), evaluation=None):
         # the codes of every reference it may be given, decoded, by the repository its system names (repository_key)
         self.codes = {}
         for reference in references:
             self.codes.setdefault(self.repository_key(reference.system), set()).add(decode_string(reference.code))
+        # the build's evaluation: under its rules (FHIR's) a code with no exact match is found ignoring case in a
+        # source that isn't case-sensitive, so neither is asked about a code that has an exact match
+        self.evaluation = evaluation
         self.references = []  # (reference, the source versions it's evaluated in), in order
         self.viewable = {}  # (version id, viewer id): whether the viewer can view all of the version
-        self.searched = {}  # version id: the codes it was searched for
+        self.searched = {}  # version id: the codes it was searched for exactly
+        self.folded = {}  # version id: the codes with no exact match it was searched for ignoring case
+        self.ignore_case = {}  # version id: whether its codes are matched ignoring case (ignores_case)
         self.found = {}  # (version id, code): the concept it finds
+
+    @property
+    def fhir_rules(self):
+        return bool(self.evaluation and self.evaluation.fhir_rules)
 
     @staticmethod
     def repository_key(url):
@@ -334,10 +382,12 @@ class CodeReferenceBatch:
 
     def told_codes(self, version, systems):
         """The codes it was told of that may resolve to the version: of references naming its repository by its
-        OCL path or canonical URL, or as `systems` do. Another source's are left out"""
+        OCL path or canonical URL, or as `systems` do. Another source's are left out, and any its evaluation is
+        narrowed away from (narrowed_out)"""
         keys = {self.repository_key(system) for system in systems}
         keys |= {self.repository_key(version.uri), version.canonical_url}
-        return set().union(*(self.codes.get(key, ()) for key in keys if key))
+        return {code for code in set().union(*(self.codes.get(key, ()) for key in keys if key))
+                if not self.narrowed_out(code)}
 
     def add(self, reference, system_versions):
         self.references.append((reference, system_versions))
@@ -354,12 +404,17 @@ class CodeReferenceBatch:
             self.viewable[key] = reference.evaluation.can_view(version, reference)
         return self.viewable[key]
 
+    def narrowed_out(self, code):
+        """Whether its evaluation is narrowed away from a code (decoded; ExpansionEvaluation.keeps_code): a reference to
+        it then selects nothing, as one whose selection is narrowed would"""
+        return self.evaluation is not None and not self.evaluation.keeps_code(code)
+
     def evaluate(self):
         """[(reference, its source versions, the ids of the concepts it finds)], in the order added"""
         needed = {}
         for reference, versions in self.references:
             for version in versions:
-                if self.can_view(version, reference):
+                if self.can_view(version, reference) and not self.narrowed_out(decode_string(reference.code)):
                     _, codes, systems = needed.setdefault(version.id, (version, set(), set()))
                     codes.add(decode_string(reference.code))
                     systems.add(reference.system)
@@ -367,11 +422,33 @@ class CodeReferenceBatch:
             searched = self.searched.setdefault(version.id, set())
             if codes - searched:
                 self.search(version, (codes | self.told_codes(version, systems)) - searched)
-        return [
-            (reference, versions, {
+            folded = self.folded.setdefault(version.id, set())
+            if any((version.id, code) not in self.found for code in codes - folded) and self.ignores_case(version):
+                # every code it was searched for that has no exact match, at once
+                self.search_folded(version, {
+                    code for code in self.searched[version.id] - folded if (version.id, code) not in self.found})
+        return [  # a code narrowed away finds nothing, though a search under another narrowing found it
+            (reference, versions, set() if self.narrowed_out(decode_string(reference.code)) else {
                 self.found[key] for key in ((version.id, decode_string(reference.code)) for version in versions)
                 if key in self.found and self.viewable[(key[0], reference.evaluation.viewer_id(reference))]})
             for reference, versions in self.references]
+
+    def ignores_case(self, version):
+        """
+        Whether a version's codes are matched ignoring case: under the evaluation's rules (read at most once a build),
+        in a source that isn't case-sensitive (core.collections.filters.codes_ignore_case, asked once a version). Asked
+        only for a code with no exact match, so a build whose codes all match reads neither, and a source is asked only
+        under the rules.
+        """
+        if version.id not in self.ignore_case:
+            from core.collections.filters import codes_ignore_case
+            self.ignore_case[version.id] = self.fhir_rules and codes_ignore_case(version)
+        return self.ignore_case[version.id]
+
+    @staticmethod
+    def concepts_of(version):
+        concepts = version.concepts.all()
+        return concepts.filter(id=F('versioned_object_id')) if version.is_head else concepts
 
     def found_by_version(self, reference, versions):
         """[(version, the id of the concept it finds there)] for a reference evaluate() took, in the versions it found
@@ -383,12 +460,24 @@ class CodeReferenceBatch:
                 (version.id, reference.evaluation.viewer_id(reference)))]
 
     def search(self, version, codes):
-        concepts = version.concepts.filter(mnemonic__in=codes)
-        if version.is_head:
-            concepts = concepts.filter(id=F('versioned_object_id'))
-        for code, concept_id in concepts.values_list('mnemonic', 'id'):
+        """Each code's concept in the version, exactly: the newest, if it holds more than one"""
+        for code, concept_id in self.concepts_of(version).filter(mnemonic__in=codes).values_list('mnemonic', 'id'):
             self.found[(version.id, code)] = max(concept_id, self.found.get((version.id, code), concept_id))
         self.searched[version.id] |= codes
+
+    def search_folded(self, version, codes):
+        """Codes with no exact match: the newest concept with the code itself, if one has come since, else the newest
+        whose code differs only in case"""
+        newest, newest_folded = {}, {}
+        for code, concept_id in self.concepts_of(version).filter(
+                In(Lower('mnemonic'), {code.lower() for code in codes})).values_list('mnemonic', 'id'):
+            newest[code] = max(concept_id, newest.get(code, concept_id))
+            newest_folded[code.lower()] = max(concept_id, newest_folded.get(code.lower(), concept_id))
+        for code in codes:
+            found = newest.get(code) or newest_folded.get(code.lower())
+            if found:
+                self.found[(version.id, code)] = found
+        self.folded[version.id] |= codes
 
 
 class EvaluationResolution(ReferenceResolution):

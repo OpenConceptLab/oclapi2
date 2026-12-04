@@ -195,8 +195,7 @@ def member(value_set, coding, resolver):
         return None
     concepts_named, versions_named = named_by(coding.system, resolver.viewable_rows(Source))
     concepts = dict(Concept.objects.filter(
-        code_q('mnemonic', coding.code), concepts_named,
-        Exists(resolver.viewable_rows(Source).filter(id=OuterRef('parent_id'))), is_active=True).values_list(
+        code_q('mnemonic', coding.code), concepts_named, resolver.shown_concepts(), is_active=True).values_list(
         'id', 'versioned_object_id'))
     concept_ids = list(Expansion.concepts.through.objects.filter(
         expansion__uri=value_set.expansion_uri, concept_id__in=concepts).values_list('concept_id', flat=True))

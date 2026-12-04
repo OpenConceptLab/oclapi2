@@ -7,17 +7,21 @@ it always has. The code system is the HL7 Terminology Ecosystem IG's version cas
 adds code3. The imported value set includes the whole code system, and its stored expansion holds code1 only, so what
 an outer expansion holds tells whether it was read (code1) or evaluated again.
 """
+from unittest.mock import patch
+
 from core.collections.constants import (
     EXPANSION_FHIR_RULES_TOGGLE, REFERENCE_VALUESET_LOOP, VERSION_CHECK_FAILED_TYPE, VERSION_EXPANSION_LOCK)
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.health import ExpansionHealth
 from core.collections.imports import ValueSetImports
+from core.collections.member_versions import ImportedValueSet
 from core.collections.models import Collection, CollectionReference, ConceptMembership, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.collections.tests.tests_version_rules import VersionRulesTestMixin, CODE_SYSTEM, set_toggle
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
 from core.concepts.tests.factories import ConceptFactory
+from core.mappings.tests.factories import MappingFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.users.models import UserProfile
@@ -330,6 +334,27 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
             self.assertEqual(len(evaluation.imports), 1)  # evaluated once for both
         self.assertEqual(Expansion.objects.count(), expansions)
 
+    def test_a_build_evaluates_a_private_import_again_as_its_importer_s_creator_views_it(self):
+        """Not at request time: the import, private, is evaluated again in a rollback that answers no caller, so its
+        importing reference's creator, a member of its organization, is who views what it finds"""
+        creator = UserProfileFactory()
+        self.organization.members.add(creator)
+        Collection.objects.filter(id=self.value_set_version.id).update(public_access=ACCESS_TYPE_NONE)
+        CollectionReference.objects.filter(collection=self.collection).update(created_by=creator)
+        self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2', 'code3'})
+
+    def test_at_request_time_an_import_is_kept_for_the_codes_it_is_narrowed_to(self):
+        """One evaluated narrowed to some codes isn't what an expansion narrowed to others, or to none, reads"""
+        evaluation = on()
+        parameters = {'system-version': f'{CODE_SYSTEM}|1.2.0'}
+        with evaluation.at_request_time(30):
+            for codes in ({'code2'}, {'code3'}, None):
+                with evaluation.narrowed_to(codes):
+                    expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
+                self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)),
+                                 codes or {'code1', 'code2', 'code3'})
+            self.assertEqual(len(evaluation.imports), 3)
+
     def test_one_built_under_the_evaluation_with_the_same_parameters_is_read(self):
         """A carried value set's expansion, built at request time under the request's parameters"""
         evaluation = on()
@@ -345,6 +370,52 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
             expansion = Expansion.build_at_request_time(
                 self.collection, evaluation, {'system-version': f'{CODE_SYSTEM}|1.0.0'})
             self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'code1', 'code2'})
+
+    def test_one_built_under_another_narrowing_is_evaluated_again(self):
+        """A carried value set's expansion built narrowed to code2 isn't what its importer, narrowed to code3, reads"""
+        evaluation = on()
+        parameters = {'system-version': f'{CODE_SYSTEM}|1.2.0'}
+        with evaluation.at_request_time(30):
+            with evaluation.narrowed_to({'code2'}):
+                built = Expansion.build_at_request_time(self.value_set_version, evaluation, parameters)
+            self.assertEqual(set(built.concepts.values_list('mnemonic', flat=True)), {'code2'})
+            Collection.objects.filter(id=self.value_set_version.id).update(expansion_uri=built.uri)
+            with evaluation.narrowed_to({'code3'}):
+                expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
+            self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'code3'})
+            with evaluation.narrowed_to({'code2'}):
+                expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
+            self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'code2'})
+
+
+
+class NarrowedCascadeTest(ImportsTestMixin, OCLTestCase):
+    def test_a_cascade_through_an_import_evaluated_again_starts_from_all_it_holds(self):
+        """The import, stale, is evaluated again under system-version 1.2.0, where it holds code1. The reference selects
+        code1 through it and cascades to code3, which code1's mapping reaches. Narrowed to code3, the import is still
+        evaluated whole for the cascade, so code3 is reached"""
+        self.value_set(VALUE_SET, [{'system': CODE_SYSTEM, 'code': 'code1'}], ['code1'], evaluated=[self.v100])
+        mapping = MappingFactory(from_concept=self.concepts['code1'], to_concept=self.concepts['code3'],
+                                 parent=self.source)
+        mapping.get_latest_version().sources.add(self.v120)
+        self.import_reference(system=CODE_SYSTEM, cascade='sourcetoconcepts')
+        evaluation = on()
+        parameters = {'system-version': f'{CODE_SYSTEM}|1.2.0'}
+        narrowings = []
+        original = ValueSetImports.evaluate
+
+        def evaluate(imports, version):
+            narrowings.append(imports.evaluation.codes)
+            return original(imports, version)
+
+        with evaluation.at_request_time(30), patch.object(ValueSetImports, 'evaluate', evaluate):
+            for codes, members in ((None, {'code1', 'code3'}), ({'code3'}, {'code3'}), ({'code1'}, {'code1'})):
+                with self.subTest(codes=codes):
+                    with evaluation.narrowed_to(codes):
+                        expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
+                    self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), members)
+        self.assertTrue(narrowings)
+        self.assertEqual(narrowings, [None] * len(narrowings))  # the import, read for the cascade, is never narrowed
 
 
 class ReadAsItIsTest(ImportsTestMixin, OCLTestCase):
@@ -546,6 +617,86 @@ class ReadAsItIsTest(ImportsTestMixin, OCLTestCase):
                 self.assertEqual(self.expansion.unresolved_repo_versions, [{
                     'url': VALUE_SET, 'namespace': None, 'type': 'reference.valueset',
                     'reason': 'valueset_not_expanded'}])
+
+
+class UnrecordedVersionsTest(ImportsTestMixin, OCLTestCase):
+    """An import whose default expansion recorded no versions, as those OCL built before it recorded them: its
+    references say whether it may be read as it is"""
+
+    def test_one_whose_references_use_one_version_of_each_source_is_read_as_it_is(self):
+        """Even when a newer release came out since"""
+        self.value_set(VALUE_SET, [{'system': CODE_SYSTEM}], ['code1'])
+        self.import_reference()
+        self.assertEqual(self.build(on()), {'code1'})
+        self.release('1.3.0', 'code2')
+        self.assertEqual(self.build(on()), {'code1'})
+
+    def test_one_whose_references_use_two_versions_of_a_source_is_evaluated_again(self):
+        for references in ([{'version': '1.0.0'}, {'version': '1.2.0'}], [{'version': '1.0.0'}, {'code': 'code3'}]):
+            with self.subTest(references=references):
+                Collection.objects.filter(canonical_url=VALUE_SET).update(canonical_url=None)
+                self.value_set(VALUE_SET, [{'system': CODE_SYSTEM, **reference} for reference in references], ['code1'])
+                self.collection.references.all().delete()
+                self.import_reference()
+                self.assertEqual(self.build(on()), {'code1', 'code2', 'code3'})
+                self.assertEqual(self.build(off()), {'code1'})
+
+    def test_it_is_decided_by_source(self):
+        """As an expansion given a reference to another source once OCL recorded versions"""
+        other = OrganizationSourceFactory(organization=self.organization, canonical_url=OTHER_SYSTEM)
+        self.value_set(
+            VALUE_SET, [{'system': OTHER_SYSTEM}, {'system': CODE_SYSTEM, 'version': '1.0.0'},
+                        {'system': CODE_SYSTEM, 'version': '1.2.0'}], ['code1'], evaluated=[other])
+        self.import_reference()
+        self.assertEqual(self.build(on()), {'code1', 'code2', 'code3'})
+
+    def test_a_source_it_recorded_as_unresolved_is_not_one_it_recorded_nothing_about(self):
+        """Whose releases were published since"""
+        self.value_set(
+            VALUE_SET, [{'system': CODE_SYSTEM, 'version': '1.0.0'}, {'system': OTHER_SYSTEM, 'version': '1'},
+                        {'system': OTHER_SYSTEM, 'version': '2'}], ['code1'], explicit=[self.v100])
+        Expansion.objects.filter(collection_version__canonical_url=VALUE_SET).update(unresolved_repo_versions=[
+            {'type': 'reference.system', 'url': f'{OTHER_SYSTEM}|{version}', 'namespace': None}
+            for version in ('1', '2')])
+        other = OrganizationSourceFactory(organization=self.organization, canonical_url=OTHER_SYSTEM)
+        for version in ('1', '2'):
+            OrganizationSourceFactory(
+                mnemonic=other.mnemonic, organization=self.organization, version=version, released=True,
+                canonical_url=OTHER_SYSTEM)
+        self.import_reference()
+        self.assertEqual(self.build(on()), {'code1'})
+
+    def test_nothing_is_resolved_for_one_that_recorded_a_version_of_each_source(self):
+        other = OrganizationSourceFactory(organization=self.organization, canonical_url=OTHER_SYSTEM)
+        self.value_set(
+            VALUE_SET, [{'system': CODE_SYSTEM}, {'system': OTHER_SYSTEM}], ['code1'], evaluated=[self.v100, other])
+        self.import_reference()
+        with patch.object(ImportedValueSet, 'resolve_references', autospec=True) as resolve_references:
+            self.assertEqual(self.build(on()), {'code1'})
+        resolve_references.assert_not_called()
+
+    def test_an_empty_value_set_is_not_one_its_references_name(self):
+        self.value_set(VALUE_SET, [{'system': CODE_SYSTEM, 'valueset': ['']}], ['code1'], evaluated=[self.v100])
+        self.import_reference()
+        self.assertEqual(self.build(on()), {'code1'})
+
+    def test_one_that_recorded_its_value_set_as_unresolved_is_read_as_it_is(self):
+        inner_url = 'http://example.org/ValueSet/inner'
+        expansion = self.value_set(VALUE_SET, [{'valueset': [inner_url]}], ['code3']).expansion
+        expansion.unresolved_repo_versions = [{'type': 'reference.valueset', 'url': inner_url, 'namespace': None}]
+        expansion.save()
+        self.value_set(inner_url, [{'system': CODE_SYSTEM}], ['code1'])
+        self.import_reference()
+        self.assertEqual(self.build(on()), {'code3'})
+
+    def test_one_that_read_a_value_set_is_evaluated_again(self):
+        """So the version parameters reach what that one includes"""
+        self.value_set('http://example.org/ValueSet/inner', [{'system': CODE_SYSTEM}], ['code1'])
+        self.value_set(VALUE_SET, [{'system': None, 'valueset': ['http://example.org/ValueSet/inner']}], ['code3'])
+        self.import_reference()
+        self.assertEqual(self.build(on()), {'code1'})
+        self.assertEqual(self.build(on(), **{'force-system-version': f'{CODE_SYSTEM}|1.0.0'}), {'code1', 'code2'})
+        self.assertEqual(self.build(off()), {'code3'})
 
 
 class VersionsApartTest(ImportsTestMixin, OCLTestCase):

@@ -33,19 +33,23 @@ expansion that already keeps versions apart. Until then, an exclusion removes th
   code system a request carries beside a stored one is loaded as such a copy, its concepts new rows. A reference with
   value sets and no system takes the first one's members, each in its version, that the others hold there.
 - A value set whose expansion was built without these rules holds each member in the versions it recorded for its
-  source that contain that concept version; one none of them holds, by who holds it (unrecorded_placements): its
-  source's HEAD, else each live release, else each draft or retired release, else HEAD. A reference with value sets is
-  always evaluated: what was saved for it held them by concept version.
+  source that contain that concept version; for a source it recorded none of, as before OCL recorded them, in those its
+  references resolve to now. One none of them holds is held by who holds it (unrecorded_placements): its source's HEAD,
+  else each live release, else each draft or retired release, else HEAD. A reference with value sets is always
+  evaluated: what was saved for it held them by concept version.
 - Readers (health, comparison, FHIR's $expand) take a member with no membership left (its source version was
   deleted) as one whose version isn't known.
 - An add to an expansion built under other rules (the switch turned on or off since) rebuilds it, keeping the versions
-  it locked: an add alone would keep what the other rules made. A build without the rules never touches the memberships
-  of one built under them: it clears versions_apart, and the next build under the rules clears them.
+  it locked (under the rules, those its references still use): an add alone would keep what the other rules made. A
+  build without the rules never touches the memberships of one built under them: it clears versions_apart, and the next
+  build under the rules clears them.
 """
 from functools import reduce
 from operator import or_
 
 from django.db.models import Exists, F, OuterRef, Q
+from django.db.models.functions import Lower
+from django.db.models.lookups import In
 from django.utils.functional import cached_property
 
 from core.common.constants import HEAD
@@ -525,8 +529,53 @@ class ImportedValueSet:
 
     @cached_property
     def recorded_ids(self):
-        return set(self.expansion.explicit_source_versions.values_list('id', flat=True)) | set(
+        """The source versions its expansion recorded and, for its members of sources it recorded none of (OCL built it
+        before it recorded them), those its references resolve to, but one the creator of the collection importing it
+        (at request time, the caller) can't view"""
+        from core.collections.models import CollectionReference
+        from core.sources.models import Source
+        recorded = set(self.expansion.explicit_source_versions.values_list('id', flat=True)) | set(
             self.expansion.evaluated_source_versions.values_list('id', flat=True))
+        head_id, can_view = self.member_versions.head_id, self.member_versions.evaluation.can_view
+        head_ids = {head_id(version) for version in Source.objects.filter(id__in=recorded)}
+        if self.expansion.concepts.exclude(parent_id__in=head_ids).exists():
+            importer = CollectionReference(
+                created_by_id=self.member_versions.expansion.collection_version.created_by_id)
+            recorded |= {version.id for version in self.resolve_references() if
+                         head_id(version) not in head_ids and can_view(version, importer)}
+        return recorded
+
+    def resolve_references(self):  # pylint: disable=too-many-locals
+        """
+        The source versions a build without the rules would record for its references now, resolved as it would: the one
+        each states; for one that states none, the one its system-version gives, else the latest release, else HEAD; and
+        for a concept version, the one those used, else the same. Each way of naming a source is resolved once, however
+        many references use it.
+        """
+        from core.collections.evaluation import ExpansionEvaluation
+        from core.collections.models import CollectionReference, Expansion, ExpansionParameters
+        evaluation = ExpansionEvaluation(fhir_rules=False)
+        namespace = Expansion.get_system_version_namespace(self.collection_version.parent_url)
+        given = {
+            source_key(version): version for _, version in Expansion.resolve_system_version_entries(
+                ExpansionParameters.get_system_version(self.expansion.parameters), namespace, evaluation) if version.id}
+        references = self.collection_version.references.filter(system__isnull=False)
+        no_concept_version = Q(resource_version__isnull=True) | Q(resource_version='')
+        used, found = {}, []
+        for names_concept_version, named in (
+                (False, references.filter(no_concept_version)), (True, references.exclude(no_concept_version))):
+            for fields in named.values('system', 'version', 'namespace').order_by().distinct():
+                reference = CollectionReference(**fields)
+                reference.set_evaluation(evaluation)
+                reference.__dict__['resolution_namespace'] = reference.namespace or namespace
+                resolved = reference.resolve_expression_system_version
+                if resolved and not reference.names_repo_version:
+                    key = source_key(resolved)
+                    resolved = used.get(key, resolved) if names_concept_version else given.get(key, resolved)
+                    used[key] = resolved
+                if resolved:
+                    found.append(resolved)
+        return found
 
     def membership_ids(self, field, **filters):
         """`field` ('concept_id' or 'source_version_id') of the memberships its expansion records that match
@@ -706,11 +755,32 @@ class ImportedValueSet:
                 held.append(self.leaving(self.evaluated(reference, version), version, head_id))
         for reference, viewer_codes in codes.values():
             if reference.evaluation.can_view(version, reference):
-                concepts = version.concepts.filter(mnemonic__in=viewer_codes)
+                concepts = version.concepts.filter(self.with_codes(version, viewer_codes))
                 if version.is_head:
                     concepts = concepts.filter(id=F('versioned_object_id'))
                 held.append(self.leaving(concepts, version, head_id))
         return concepts_q(held)
+
+    @staticmethod
+    def with_codes(version, codes):
+        """A Q for the concepts of `version` with these codes (decoded), as a reference to one code finds it there
+        (CodeReferenceBatch): exactly, or in a source that ignores case, for a code with no exact match, the newest
+        concept whose code differs from it only in case"""
+        from core.collections.filters import codes_ignore_case
+        exact = Q(mnemonic__in=codes)
+        if not codes_ignore_case(version):
+            return exact
+        matched = set(version.concepts.filter(exact).values_list('mnemonic', flat=True))
+        folded = {code.lower() for code in codes if code not in matched}
+        if not folded:
+            return exact
+        concepts = version.concepts.filter(In(Lower('mnemonic'), folded))
+        if version.is_head:
+            concepts = concepts.filter(id=F('versioned_object_id'))
+        newest = {}
+        for code, concept_id in concepts.values_list('mnemonic', 'id'):
+            newest[code.lower()] = max(concept_id, newest.get(code.lower(), concept_id))
+        return exact | Q(id__in=newest.values())
 
     def evaluated(self, reference, version):
         """What one of its references selects in `version`, its own value sets read as this module reads them"""
@@ -725,7 +795,7 @@ class ImportedValueSet:
         concepts = self.expansion.apply_parameters(concepts, True)
         for exclusion in [reference for reference, source in self.references[1] if source == head_id]:
             rule = self.forced(exclusion)
-            own = rule.version if rule is not None else exclusion.resolve_system_version
+            own = rule.version if rule is not None else exclusion.own_system_version
             if not own:
                 continue
             if own.id == version.id or (

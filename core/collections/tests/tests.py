@@ -3653,6 +3653,7 @@ class TasksTest(OCLTestCase):
                 self.assertIsNone(references[0]._valueset_locks)  # pylint: disable=protected-access
 
     @patch('core.collections.models.Expansion.is_health_on', Mock(return_value=False))
+    @patch('core.collections.models.Collection.update_children_counts', Mock())
     @override_settings(TEST_MODE=False)
     @patch('core.collections.models.batch_index_resources')
     @patch('core.collections.models.readd_references_to_expansion_on_references_removal')
@@ -3702,10 +3703,12 @@ class TasksTest(OCLTestCase):
             CollectionReference.objects.filter(id=reference.id).exists())
 
         with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False), \
+                patch.object(Collection, 'update_children_counts') as recount_mock, \
                 self.captureOnCommitCallbacks() as callbacks:
             collection.remove_references(collection.references.all())
 
         self.assertEqual(callbacks, [])
+        recount_mock.assert_called_once()
         self.assertTrue(batch_index_mock.apply_async.called)
         readd_mock.apply_async.assert_called_once_with(
             (collection.expansion.id, [reference.id]), queue='default', permanent=False)
@@ -6330,6 +6333,34 @@ class CollectionReferenceExpressionStringParserTest(OCLTestCase):
             '/orgs/MyOrg/sources/MySource/concepts/?q=fever&concept_class=Diagnosis&concept_class=Procedure'
             '&datatype=N/A&external_id=a%26b%3Dc d&name=SYS%3F123&locale=en')
         self.assertEqual(self.get_structure(expression=expression)['filter'], filters)
+
+    def test_parse_removes_only_the_version_part_of_the_address(self):
+        for owner, repo, version in [
+                ('users/jontest1', 'Dict', '1'), ('orgs/WHO', 'ICD-10', '10'), ('users/jontest1', 'Dict-1', '1'),
+                ('orgs/1', '1', '1'), ('orgs/OCL', 'CIEL', 'v1'), ('orgs/v1', 'CIEL', 'HEAD'),
+                ('users/HEAD', 'HEAD', 'HEAD')]:
+            for suffix in ('', 'concepts/', 'concepts/1/', 'concepts/1/1/', 'mappings/', 'mappings/1/'):
+                with self.subTest(owner=owner, repo=repo, version=version, suffix=suffix):
+                    source = f'/{owner}/sources/{repo}/'
+                    reference = self.get_structure(expression=f'{source}{version}/{suffix}')
+                    self.assertEqual((reference['system'], reference['version']), (source, version))
+                    self.assertIsNone(reference['valueset'])
+
+                    collection = f'/{owner}/collections/{repo}/'
+                    reference = self.get_structure(expression=f'{collection}{version}/{suffix}')
+                    self.assertEqual(reference['valueset'], [f'{collection}|{version}'])
+                    self.assertIsNone(reference['system'])
+
+    def test_parse_keeps_an_address_without_a_version(self):
+        for owner, repo in [('users/jontest1', 'Dict'), ('orgs/WHO', 'ICD-10'), ('orgs/1', '1')]:
+            for suffix in ('concepts/', 'concepts/1/', 'mappings/', 'mappings/1/'):
+                with self.subTest(owner=owner, repo=repo, suffix=suffix):
+                    source = f'/{owner}/sources/{repo}/'
+                    reference = self.get_structure(expression=f'{source}{suffix}')
+                    self.assertEqual((reference['system'], reference['version']), (source, None))
+
+                    collection = f'/{owner}/collections/{repo}/'
+                    self.assertEqual(self.get_structure(expression=f'{collection}{suffix}')['valueset'], [collection])
 
     def test_parse_concept_expressions(self):
         reference = self.get_structure(expression='/concepts/')

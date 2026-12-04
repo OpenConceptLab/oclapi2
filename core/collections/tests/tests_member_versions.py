@@ -6,9 +6,12 @@ evaluates as it always has and nothing reads or writes the memberships table. Th
 Ecosystem IG's overload case: 1.0.0 has code1, code2 and code3; 2.0.0 has code1 (the same concept version), a new
 version of code2, and code4.
 """
+import importlib
 import re
 
 from django.db import connection
+from django.db.migrations import AddField, RunSQL
+from django.db.migrations.executor import MigrationExecutor
 from django.test.utils import CaptureQueriesContext
 from mock import patch
 from rest_framework.test import APIClient
@@ -29,6 +32,7 @@ from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.toggles.models import Toggle
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
+from core.users.tests.factories import UserProfileFactory
 
 CODE_SYSTEM = 'http://example.org/CodeSystem/overload'
 VALUE_SET = 'http://example.org/ValueSet/overload-import'
@@ -245,7 +249,7 @@ class ExclusionsTest(MemberVersionsTestMixin, OCLTestCase):
         self.reference(version='1.0.0', filter=[{'property': 'concept_class', 'op': '=', 'value': 'Other'}],
                        include=False)
         with patch('core.collections.models.CollectionReference._apply_filters',
-                   lambda reference, queryset, _: queryset.filter(concept_class='Other')):
+                   lambda reference, queryset, *_: queryset.filter(concept_class='Other')):
             self.assertEqual(self.members(ON), ALL - {('code3', '1.0.0')})
 
     def test_an_exclusion_of_a_concept_version(self):
@@ -295,6 +299,32 @@ class ValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
         self.value_set({}, {'code': 'code1', 'include': False})
         self.reference(version='1.0.0', valueset=[VALUE_SET])
         self.assertEqual(self.members(ON), {('code2', '1.0.0'), ('code3', '1.0.0')})
+
+    def test_an_import_s_code_in_another_case_where_the_source_ignores_case(self):
+        """Its unversioned CODE3 expands at 2.0.0, which hasn't code3, but can be at 1.0.0, which has it: in a source
+        that isn't case-sensitive the code matches there ignoring case, as a code reference matches it"""
+        self.source.__class__.objects.filter(id=self.source.id).update(case_sensitive=False)
+        self.value_set({'code': 'CODE3'})
+        self.reference(version='1.0.0', valueset=[VALUE_SET])
+        self.assertEqual(self.members(ON), {('code3', '1.0.0')})
+
+    def test_an_import_s_code_held_as_given_where_the_source_ignores_case(self):
+        """Where the version holds the code as it's given, that's the concept it is, not one in another case, as a code
+        reference finds it"""
+        self.source.__class__.objects.filter(id=self.source.id).update(case_sensitive=False)
+        ConceptFactory(parent=self.source, mnemonic='CODE3').get_latest_version().sources.add(self.v1)
+        self.value_set({'code': 'CODE3'})
+        self.reference(version='1.0.0', valueset=[VALUE_SET])
+        self.assertEqual(self.members(ON), {('CODE3', '1.0.0')})
+
+    def test_an_import_s_code_in_two_other_cases_is_the_newest_of_them(self):
+        """With no concept holding CODE3 as given, and two whose codes differ from it only in case, an import of CODE3
+        is the newer one, as a code reference finds it"""
+        self.source.__class__.objects.filter(id=self.source.id).update(case_sensitive=False)
+        ConceptFactory(parent=self.source, mnemonic='Code3').get_latest_version().sources.add(self.v1)
+        self.value_set({'code': 'CODE3'})
+        self.reference(version='1.0.0', valueset=[VALUE_SET])
+        self.assertEqual(self.members(ON), {('Code3', '1.0.0')})
 
     def test_value_sets_without_a_system(self):
         self.value_set({'version': '1.0.0'}, {'version': '2.0.0'})
@@ -577,6 +607,153 @@ class MoreValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
                       Expansion.compare(expansion, self.expansion)['concept_versions']['removed'])
 
 
+class UnrecordedImportTest(MemberVersionsTestMixin, OCLTestCase):
+    """An import whose expansion recorded no versions, as those OCL built before it recorded them, gives what it gives
+    with them: the versions its references resolve to stand in"""
+    FROM_1 = {'version': '1.0.0'}
+    CODE4 = {'code': 'code4'}
+
+    def members_importing(self, importers, references, is_recorded, **parameters):
+        """{(code, version)} of a build under the rules whose references import a value set with these references,
+        built without them"""
+        self.imports = getattr(self, 'imports', 0) + 1
+        url = f'{VALUE_SET}-{self.imports}'
+        collection = self.value_set(*references, evaluation=OFF, url=url, **parameters)
+        if not is_recorded:
+            for relation in Expansion.REPO_VERSION_RELATIONS:
+                getattr(collection.expansion, relation).clear()
+        self.collection = OrganizationCollectionFactory(organization=self.source.organization)
+        self.expansion = ExpansionFactory(collection_version=self.collection, mnemonic='e1')
+        for fields in importers:
+            self.reference(**{'valueset': [url], **fields})
+        return self.members(ON)
+
+    def assertSameUnrecorded(self, expected, importers, *references, **parameters):
+        for is_recorded in (True, False):
+            with self.subTest(references=references, is_recorded=is_recorded):
+                self.assertEqual(self.members_importing(importers, references, is_recorded, **parameters), expected)
+
+    def test_with_a_version_of_its_source(self):
+        """The versions its own include states too"""
+        all_of_1 = {('code1', '1.0.0'), ('code2', '1.0.0'), ('code3', '1.0.0')}
+        self.assertSameUnrecorded(all_of_1, [self.FROM_1], self.FROM_1)
+        self.assertSameUnrecorded({('code2', '1.0.0')}, [self.FROM_1], {**self.FROM_1, 'code': 'code2'})
+        self.assertSameUnrecorded(
+            {('code1', '1.0.0'), ('code2', '1.0.0')}, [self.FROM_1], self.FROM_1,
+            {**self.FROM_1, 'code': 'code3', 'include': False})
+        # one that used two versions of a source is evaluated again (core.collections.imports)
+        self.assertSameUnrecorded({('code4', '2.0.0')}, [{'version': '2.0.0'}], self.FROM_1, self.CODE4)
+
+    def test_with_references_to_concept_versions(self):
+        pin = {'code': 'code1', 'resource_version': self.rows['code1'].version}
+        self.assertSameUnrecorded({('code1', '2.0.0'), ('code4', '2.0.0')}, [{'version': '2.0.0'}], pin, self.CODE4)
+        self.assertSameUnrecorded({('code1', '2.0.0')}, [{'system': None}], pin)
+        # system-version leaves them alone, but they prefer the version a reference it moved used
+        system_version = {'system-version': f'{CODE_SYSTEM}|1.0.0'}
+        self.assertSameUnrecorded({('code1', '2.0.0')}, [{'system': None}], pin, **system_version)
+        self.assertSameUnrecorded({('code1', '1.0.0')}, [{'system': None}], pin, self.CODE4, **system_version)
+
+    def test_excluded(self):
+        everything = [{**self.FROM_1, 'valueset': None}, {'version': '2.0.0', 'valueset': None}]
+        self.assertSameUnrecorded({('code4', '2.0.0')}, [*everything, {'system': None, 'include': False}], self.FROM_1)
+        self.assertSameUnrecorded(set(), [everything[0], {**self.FROM_1, 'include': False}], self.FROM_1)
+
+    def test_alone(self):
+        """Its members are in those versions, not in HEAD"""
+        alone = [{'system': None}]
+        all_of_1 = {('code1', '1.0.0'), ('code2', '1.0.0'), ('code3', '1.0.0')}
+        all_of_2 = {('code1', '2.0.0'), ('code2', '2.0.0'), ('code4', '2.0.0')}
+        self.assertSameUnrecorded(all_of_1, alone, self.FROM_1)
+        self.assertSameUnrecorded(all_of_2, alone, {})  # stating none, its latest release
+        self.assertSameUnrecorded(all_of_1, alone, {}, **{'system-version': f'{CODE_SYSTEM}|1.0.0'})
+        # stored and not applied without the rules
+        self.assertSameUnrecorded(
+            all_of_2, alone, {'version': '2.0.0'}, **{'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
+
+    def importing(self, collection, importers, **kwargs):
+        """The members of a build under the rules, by `created_by` when given, whose references import it"""
+        self.collection = OrganizationCollectionFactory(organization=self.source.organization, **kwargs)
+        self.expansion = ExpansionFactory(collection_version=self.collection, mnemonic='e1')
+        for fields in importers:
+            self.reference(**{'valueset': [collection.canonical_url], **kwargs, **fields})
+        return self.members(ExpansionEvaluation(fhir_rules=True))  # its own, as what may be viewed is read once
+
+    def test_a_source_it_recorded_none_of(self):
+        """By source: one it recorded a version of is read as recorded"""
+        other = OrganizationSourceFactory(canonical_url='http://example.org/CodeSystem/other')
+        row = ConceptFactory(parent=other, mnemonic='other1').get_latest_version()
+        release = OrganizationSourceFactory(
+            mnemonic=other.mnemonic, organization=other.organization, version='7.0', released=True,
+            canonical_url=other.canonical_url)
+        row.sources.add(release)
+        collection = self.value_set(
+            {'version': '1.0.0'}, {'system': other.canonical_url}, {'code': 'code4'}, evaluation=OFF)
+        expansion = collection.expansion
+        self.assertEqual(set(expansion.evaluated_source_versions.all()), {release, self.v2})
+        expansion.evaluated_source_versions.clear()  # code4's 2.0.0 too, of a source it still records 1.0.0 of
+        alone = self.importing(collection, [{'system': None}])
+        self.assertEqual(alone, {('code1', '1.0.0'), ('code2', '1.0.0'), ('code3', '1.0.0'), ('code4', 'HEAD'),
+                                 ('other1', '7.0')})
+        self.assertEqual(self.importing(collection, [{'system': other.canonical_url, 'version': '7.0'}]), {
+            ('other1', '7.0')})
+
+    def test_a_release_since_it_was_built(self):
+        """Its reference resolves to the new release now: a member that holds no more stays one, as placed before"""
+        collection = self.value_set({}, evaluation=OFF)
+        collection.expansion.evaluated_source_versions.clear()
+        self.rows['code2'].sources.remove(self.source)
+        self.release('3.0.0', self.rows['code1'])
+        self.assertEqual(self.importing(collection, [{'system': None}]), {
+            ('code1', '3.0.0'), ('code2', 'HEAD'), ('code4', 'HEAD')})
+        for version, expected in (('2.0.0', {'code1', 'code2', 'code4'}), ('3.0.0', {'code1'})):
+            self.assertEqual(self.importing(collection, [{'version': version}]), {(code, version) for code in expected})
+
+    def test_resolved_as_a_build_without_the_rules(self):
+        """Not by the version algorithm its source declares, nor by the importing evaluation's own content"""
+        Source.objects.filter(id__in=[self.source.id, self.v1.id, self.v2.id]).update(version_algorithm='semver')
+        self.release('1.1.0', self.rows['code1'])  # a fix, created after 2.0.0
+        self.assertSameUnrecorded({('code1', '1.1.0')}, [{'system': None}], {})
+        collection = self.value_set({}, evaluation=OFF)
+        collection.expansion.evaluated_source_versions.clear()
+        evaluation = ExpansionEvaluation(fhir_rules=True)
+        with patch.object(evaluation, 'resolve', side_effect=AssertionError('asked')):
+            imported = ImportedValueSet(
+                MemberVersions(self.expansion, evaluation, []), collection, collection.expansion)
+            self.assertEqual([version.version for version in imported.versions], ['1.1.0'])
+
+    def test_a_release_the_importing_collection_s_creator_can_t_view(self):
+        """It's neither used nor named"""
+        user = UserProfileFactory()
+        collection = self.value_set({}, evaluation=OFF)
+        collection.expansion.evaluated_source_versions.clear()
+        alone = [{'system': None}]
+        self.assertEqual(self.importing(collection, alone, created_by=user), {
+            ('code1', '2.0.0'), ('code2', '2.0.0'), ('code4', '2.0.0')})
+        Source.objects.filter(id=self.v2.id).update(public_access=ACCESS_TYPE_NONE)
+        self.assertEqual(self.importing(collection, alone, created_by=user), {
+            ('code1', 'HEAD'), ('code2', 'HEAD'), ('code4', 'HEAD')})
+
+    def test_its_references_are_read_by_how_they_name_their_sources(self):
+        """However many they are"""
+        def queries(*codes):
+            url = f'{VALUE_SET}-of-{len(codes)}'
+            collection = self.value_set(*({'code': code} for code in codes), evaluation=OFF, url=url)
+            collection.expansion.evaluated_source_versions.clear()
+            imported = ImportedValueSet(
+                MemberVersions(self.expansion, ExpansionEvaluation(fhir_rules=True), []), collection,
+                Expansion.objects.get(id=collection.expansion.id))
+            with CaptureQueriesContext(connection) as captured:
+                self.assertEqual(imported.recorded_ids, {self.v2.id})
+            return len(captured)
+
+        self.assertEqual(queries('code1'), queries('code1', 'code2', 'code4'))
+
+    def test_a_source_with_no_release(self):
+        source = OrganizationSourceFactory(canonical_url='http://example.org/CodeSystem/unreleased')
+        ConceptFactory(parent=source, mnemonic='only')
+        self.assertSameUnrecorded({('only', 'HEAD')}, [{'system': None}], {'system': source.canonical_url})
+
+
 class SavedResultsTest(MemberVersionsTestMixin, OCLTestCase):
     def test_an_auto_expansion_is_evaluated_again(self):
         """An auto-generated expansion reads its references' saved results; under the rules they're evaluated again,
@@ -730,6 +907,60 @@ class StoredExpansionTest(MemberVersionsTestMixin, OCLTestCase):
             expansion = Expansion.build_at_request_time(self.collection, evaluation)
             self.assertEqual(ConceptMembership.objects.filter(expansion_id=expansion.id).count(), 6)
         self.assertFalse(ConceptMembership.objects.exists())
+
+
+class MigrationTest(OCLTestCase):
+    @staticmethod
+    def stored():
+        """Whether the database has the memberships' table and the expansions' column, and its foreign keys' tables"""
+        with connection.cursor() as cursor:
+            cursor.execute("select to_regclass('collection_expansions_concept_memberships') is not null, exists("
+                           "select 1 from information_schema.columns where table_name = 'collection_expansions' and "
+                           "column_name = 'versions_apart')")
+            table, column = cursor.fetchone()
+            cursor.execute("select confrelid::regclass::text from pg_constraint where contype = 'f' and confdeltype = "
+                           "'c' and conname like 'collection_expansions_concept_memberships_%'")
+            return table, column, sorted(row[0] for row in cursor.fetchall())
+
+    @staticmethod
+    def migrate(targets):
+        executor = MigrationExecutor(connection)
+        executor.loader.build_graph()
+        executor.migrate(targets)
+
+    @staticmethod
+    def migration():
+        return importlib.import_module('core.collections.migrations.0078_concept_memberships').Migration
+
+    def test_it_reverses_and_applies_again(self):
+        leaves = MigrationExecutor(connection).loader.graph.leaf_nodes()
+        applied = (True, True, ['collection_expansions', 'concepts', 'sources'])
+        self.assertEqual(self.stored(), applied)
+        with connection.cursor() as cursor:  # the fixtures' deferred checks, run now: a table with pending ones
+            cursor.execute('set constraints all immediate')  # can't be altered
+            cursor.execute('set constraints all deferred')
+
+        self.migrate([('collections', '0077_last_child_removal_at')])
+        self.assertEqual(self.stored(), (False, False, []))
+        self.migrate(leaves)
+        self.assertEqual(self.stored(), applied)
+
+    def test_it_bounds_its_lock_waits_first_both_ways(self):
+        """Three waits, below deadlock_timeout together. Reversed, its operations run last first"""
+        operations = self.migration().operations
+        timeout = "SET LOCAL lock_timeout = '300ms'"
+        self.assertEqual((operations[0].sql, operations[0].reverse_sql), (timeout, RunSQL.noop))
+        self.assertEqual((operations[-1].sql, operations[-1].reverse_sql), (RunSQL.noop, timeout))
+
+    def test_it_locks_the_expansions_last_and_once(self):
+        """Not while it waits for another table, and never first with a weaker lock than it ends with"""
+        foreign_keys, column = self.migration().operations[-3:-1]
+        tables = [re.search(r'REFERENCES (\w+)|LOCK TABLE (\w+)', sql).group(0) for sql in foreign_keys.sql]
+        self.assertEqual(tables, ['REFERENCES concepts', 'REFERENCES sources', 'LOCK TABLE collection_expansions',
+                                  'REFERENCES collection_expansions'])
+        self.assertIn('ACCESS EXCLUSIVE', foreign_keys.sql[2])
+        self.assertIsInstance(column, AddField)
+        self.assertEqual([op for op in self.migration().operations if isinstance(op, AddField)], [column])
 
 
 class HelpersTest(OCLTestCase):
@@ -1142,6 +1373,78 @@ class TransitionsTest(MemberVersionsTestMixin, OCLTestCase):
         self.expansion.evaluated_source_versions.set([self.v1])
         self.expansion.add_references([self.reference(version='1.0.0', code='code3')], index=False, evaluation=OFF)
         self.assertEqual(self.concepts(), {self.rows['code1'].id, self.rows['code2'].id, self.rows['code3'].id})
+
+    def locks(self, relation='evaluated_source_versions'):
+        return set(getattr(self.expansion, relation).values_list('version', flat=True))
+
+    def test_a_rebuild_for_the_rules_drops_the_locks_no_reference_used(self):
+        """Two versions recorded for one source, as its older builds left them: its references all take the newer, so
+        after the first edit under the rules it uses one version, and has nothing newer to move to"""
+        self.make_default()
+        self.reference()
+        self.build(OFF)
+        self.expansion.evaluated_source_versions.set([self.v1, self.v2])
+        self.expansion.add_references([self.reference(code='code4')], index=False, evaluation=ON)
+        self.assertEqual(self.locks(), {'2.0.0'})
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertNotIn(
+            'duplicate_repo_versions', [reason['code'] for reason in ExpansionHealth(expansion).compute()['reasons']])
+        self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
+
+    def test_a_rebuild_for_the_rules_keeps_the_lock_its_references_use(self):
+        self.reference()
+        self.build(OFF)
+        self.expansion.evaluated_source_versions.set([self.v1])
+        self.expansion.add_references([self.reference(version='2.0.0', code='code4')], index=False, evaluation=ON)
+        self.assertEqual((self.locks(), self.locks('explicit_source_versions')), ({'1.0.0'}, {'2.0.0'}))
+
+    def test_a_rebuild_for_the_rules_keeps_the_lock_a_concept_version_was_found_by(self):
+        """A reference to a concept version takes the locked release that holds it, and records it as its own: the lock
+        was used, so what's added next is evaluated in it too"""
+        code1 = self.rows['code1']
+        self.reference(code='code1', resource_version=code1.version)
+        self.build(OFF)
+        self.expansion.explicit_source_versions.clear()
+        self.expansion.evaluated_source_versions.set([self.v1])
+        self.expansion.add_references(
+            [self.reference(code='code3', resource_version=self.rows['code3'].version)], index=False, evaluation=ON)
+        self.assertEqual((self.locks(), self.locks('explicit_source_versions')), ({'1.0.0'}, {'1.0.0'}))
+
+    def test_a_concept_version_s_lock_goes_when_other_references_took_another(self):
+        self.reference(code='code3', resource_version=self.rows['code3'].version)  # only 1.0.0 holds it
+        self.reference(code='code1')
+        self.build(OFF)
+        self.expansion.evaluated_source_versions.set([self.v1, self.v2])
+        self.expansion.add_references([self.reference(code='code4')], index=False, evaluation=ON)
+        self.assertEqual((self.locks(), self.locks('explicit_source_versions')), ({'2.0.0'}, {'1.0.0'}))
+
+    def test_a_rebuild_for_the_rules_drops_the_value_set_locks_no_reference_used(self):
+        value_set, releases = self.value_set({'code': 'code1'}), []
+        for label in ('v1', 'v2'):
+            release = OrganizationCollectionFactory(
+                organization=value_set.organization, mnemonic=value_set.mnemonic, version=label, released=True,
+                canonical_url=VALUE_SET)
+            release.expansion_uri = ExpansionFactory(collection_version=release, mnemonic=f'autoexpand-{label}').uri
+            release.save()
+            self.reference(collection=release, code='code1')
+            self.build(ON, release.expansion)
+            releases.append(release)
+        self.reference(valueset=[VALUE_SET])
+        self.build(OFF)
+        self.expansion.evaluated_collection_versions.set(releases)
+        self.expansion.add_references([self.reference(code='code4')], index=False, evaluation=ON)
+        self.assertEqual(self.concepts(), {self.rows['code1'].id, self.rows['code4'].id})
+        self.assertEqual(self.locks('evaluated_collection_versions'), {'v2'})
+
+    def test_a_rebuild_without_the_rules_keeps_every_lock(self):
+        self.reference()
+        self.build(ON)
+        Expansion.objects.filter(id=self.expansion.id).update(versions_apart=True)
+        self.expansion.refresh_from_db()
+        self.expansion.evaluated_source_versions.set([self.v1, self.v2])
+        self.expansion.add_references([self.reference(code='code4')], index=False, evaluation=OFF)
+        self.assertIsNone(self.expansion.versions_apart)  # rebuilt
+        self.assertEqual(self.locks(), {'1.0.0', '2.0.0'})
 
     def test_an_import_s_default_value_set_version(self):
         """B, read again at 1.0.0, reads A in the version its own default-valueset-version names (v1), not the

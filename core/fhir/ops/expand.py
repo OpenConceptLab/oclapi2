@@ -11,7 +11,9 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
   a GET does. A version without one, or whose expansion is still being computed, can't be expanded (422); so can't one
   whose references named a code system, value set, or pinned version of a concept or mapping OCL didn't hold when it
   was computed (422 not-found, as FHIR answers a value set that draws on an unknown code system, naming what wasn't
-  found), because its stored expansion is incomplete.
+  found), because its stored expansion is incomplete. The 422 names what the base hides from the caller as it names
+  what doesn't exist (as_shown): a value set it couldn't apply as it has no default expansion is one not found, and a
+  pinned concept or mapping, or a filter, of a code system the caller isn't shown is that code system not found.
 - Members: the expansion's concepts (not deleted) whose code system the caller is shown (core.fhir.resolve's
   viewable_rows), as ValueSet $validate-code counts them. A member of a code system the caller isn't shown leaves no
   trace: not in contains, total or used-codesystem, and no other statement runs.
@@ -39,23 +41,28 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
 - Cost: a fixed number of queries whatever the size of the expansion; for members whose rows no release holds,
   links of each repository's newest live release the caller is shown are read as a set, then older holding releases
   probed per member only for those still unresolved. Full concepts and names are read for the page alone. A filtered
-  expansion reads the ids of its matching members once, and its total and page come from them. All queries within
-  FHIR_SEARCH_TIMEOUT_MS together, past which the expansion is too costly (422).
+  expansion reads the ids of its matching members once, and its total and page come from them. One that keeps versions
+  apart reads its members, and what selected each, once (Expander.entries), and everything comes from those. All queries
+  within FHIR_SEARCH_TIMEOUT_MS together, past which the expansion is too costly (422), and of one snapshot of the
+  database: what is saved meanwhile is in all of the answer or in none of it.
 """
 import re
+from collections import defaultdict
+from functools import cached_property
 
 from django.conf import settings
-from django.db.models import BigIntegerField, BooleanField, Case, Exists, ExpressionWrapper, F, Func, IntegerField, \
-    JSONField, OuterRef, Q, Subquery, Value, When
+from django.db.models import BooleanField, Case, Exists, ExpressionWrapper, F, Func, IntegerField, JSONField, \
+    OuterRef, Q, Subquery, Value, When
 from django.db.models.functions import Coalesce, JSONObject
 from django.db.models.lookups import Regex
 
 from core.collections.constants import UNRESOLVED_RESOURCE_VERSION_TYPE, REFERENCE_VALUESET_NOT_EXPANDED, \
     UNRESOLVED_FILTER_TYPE
-from core.collections.models import Expansion, ConceptMembership
+from core.collections.models import Collection, CollectionReference, Expansion, ConceptMembership
 from core.collections.utils import is_mapping
 from core.common.constants import HEAD
 from core.common.serializers import IdentifierSerializer
+from core.common.utils import drop_version, is_canonical_uri, split_canonical
 from core.concepts.models import Concept, ConceptName
 from core.fhir import outcomes
 from core.fhir.constants import EXPANSION_TOO_COSTLY
@@ -225,11 +232,15 @@ def expand(parameters, resolver, instance_id=None):
     if not instance_id and not parameters.text('url'):
         raise outcomes.InvalidError('url is required: the value set to expand.', expression='url')
     return within_search_timeout(
-        lambda: Expander(parameters, inputs, resolver, instance_id).answer(), EXPANSION_TOO_COSTLY)
+        lambda: Expander(parameters, inputs, resolver, instance_id).answer(), EXPANSION_TOO_COSTLY, snapshot=True,
+        parallel_hash=False)  # over a large expansion they'd take tens of megabytes of shared memory a request
 
 
-def stored_expansion(value_set, user=None):
-    """The value set version's default stored expansion, when it is one that can be served; else the 422 why not."""
+def stored_expansion(value_set, resolver):
+    """
+    The value set version's default stored expansion, when it is one that can be served; else the 422 why not, as the
+    request's base (the resolver's) shows it to its caller.
+    """
     name = f'{value_set.canonical_url or value_set.uri}|{value_set.version}'
     expansion = Expansion.objects.filter(uri=value_set.expansion_uri).only(
         'id', 'uri', 'created_at', 'is_processing', 'unresolved_repo_versions', 'versions_apart').first() if \
@@ -241,8 +252,55 @@ def stored_expansion(value_set, user=None):
     if expansion.is_processing:
         raise outcomes.ProcessingError(f'The expansion of the value set {name} is being computed: try again shortly.')
     if expansion.unresolved_repo_versions:
-        raise unresolved(expansion.get_unresolved_repo_versions_for(user)[0], value_set)
+        raise unresolved(as_shown(
+            expansion.get_unresolved_repo_versions_for(resolver.user)[0], expansion, value_set, resolver), value_set)
     return expansion
+
+
+def as_shown(entry, expansion, value_set, resolver):
+    """
+    An unresolved entry of the value set version's expansion, as OCL gives it to the caller
+    (Expansion.get_unresolved_repo_versions_for), as the request's base shows it, so that its 422 reads the same for
+    what the base hides from the caller as for what doesn't exist:
+    - a value set that couldn't be applied keeps why only when the base shows the caller each version of it the
+      expansion recorded that its URL may name (valueset_versions); else it answers as one not found;
+    - a pinned concept or mapping, or a filter, of a reference whose code system (as it resolves now) the base doesn't
+      show the caller, for any of the version's references with that expression, answers as that code system not
+      found: the entry the expansion records first for a code system that doesn't exist.
+    At /fhir/ only public content is shown, whatever the caller's access to private content elsewhere.
+    """
+    kind = entry.get('type')
+    if kind == 'reference.valueset' and entry.get('reason'):
+        ids = {version.id for version in valueset_versions(entry, expansion)}
+        if not ids or resolver.viewable_rows(Collection).filter(id__in=ids).count() < len(ids):
+            return {key: value for key, value in entry.items() if key != 'reason'}
+    elif kind in (UNRESOLVED_RESOURCE_VERSION_TYPE, UNRESOLVED_FILTER_TYPE):
+        for reference in value_set.references.filter(expression=entry.get('url')).exclude(system=None).exclude(
+                system='').order_by('-include', 'id'):  # as the expansion evaluates them: includes, then excludes
+            system = reference.resolve_expression_system_version
+            if not (system and resolver.viewable_rows(Source).filter(id=system.id).exists()):
+                return {'url': reference.system, 'namespace': reference.resolution_namespace,
+                        'version': reference.version, 'type': 'reference.system'}
+    return entry
+
+
+def valueset_versions(entry, expansion):
+    """
+    The value set versions the expansion recorded that an unresolved entry's URL may name: the one it resolves to now
+    when it names a version, else each version of that value set; and, as a canonical URL may since have come to name
+    another value set, each with that canonical URL, its own or its value set's (and the version, when it names one).
+    None when it names none of them.
+    """
+    url = entry.get('url') or ''
+    version, _ = Collection.resolve_reference_expression(url, entry.get('namespace'))
+    named = CollectionReference.is_explicit_valueset(url)
+    canonical, canonical_version = split_canonical(url) if is_canonical_uri(url) else (None, None)
+    heads = set(Collection.objects.filter(version=HEAD, canonical_url=canonical).values_list(
+        'uri', flat=True)) if canonical else set()
+    return [recorded for recorded in expansion.get_recorded_collection_versions() if (version.id and (
+        recorded.id == version.id or (not named and drop_version(recorded.uri) == drop_version(version.uri)))) or (
+            canonical and (recorded.canonical_url == canonical or drop_version(recorded.uri) in heads) and
+            canonical_version in (None, recorded.version))]
 
 
 def unresolved(reference, value_set):
@@ -290,18 +348,22 @@ class Expander:
     def __init__(self, parameters, inputs, resolver, instance_id):
         self.inputs = inputs
         self.value_set = value_set_version(parameters, resolver, instance_id)
-        self.expansion = stored_expansion(self.value_set, resolver.user)
+        self.expansion = stored_expansion(self.value_set, resolver)
         self.resolver = resolver
 
-    def members(self):
-        """The expansion's concepts that are its members for the caller: not deleted, of a code system it is shown."""
-        return Concept.objects.filter(
-            Exists(self.resolver.viewable_rows(Source).filter(id=OuterRef('parent_id'))),
-            expansion_set=self.expansion.id, is_active=True)
+    @cached_property
+    def shown_condition(self):
+        """The condition on a concept row that it's shown to the caller (FhirResolver.shown_members)"""
+        return self.resolver.shown_members(self.expansion.id)
+
+    def shown_rows(self):
+        """The expansion's concepts the caller is shown: not deleted, of a code system they are shown, in a version of
+        it they are shown. Its members, unless it keeps versions apart: then `entries`"""
+        return Concept.objects.filter(self.shown_condition, expansion_set=self.expansion.id, is_active=True)
 
     def matching(self):
-        """The members activeOnly and filter keep."""
-        members = self.members()
+        """The shown rows activeOnly and filter keep."""
+        members = self.shown_rows()
         if self.inputs.active_only:
             members = members.filter(retired=False)
         # \m: a word starts here; \w characters need no escaping in a regex
@@ -368,49 +430,68 @@ class Expander:
                 output_field=JSONField())).values_list('id', 'release'))
         return found
 
-    def entries(self, members):
+    @cached_property
+    def rows(self):
+        """(id, versioned-object id, parent id, release, the parent's canonical URL and URI) of each shown row"""
+        return list(self.shown_rows().annotate(release=self.release()).values_list(
+            'id', 'versioned_object_id', 'parent_id', 'release', 'parent__canonical_url', 'parent__uri').order_by())
+
+    @cached_property
+    def selected_releases(self):
+        """{source version id: release} of the live releases the caller is shown that selected any of the expansion's
+        rows, where it keeps versions apart"""
+        return dict(self.live_releases().filter(id__in=self.memberships().values('source_version_id')).annotate(
+            release=JSONObject(version='version', url='canonical_url')).values_list('id', 'release'))
+
+    def memberships(self):
+        return ConceptMembership.objects.filter(expansion_id=self.expansion.id)
+
+    @cached_property
+    def entries(self):
         """
-        An expansion that keeps versions apart: one entry for each of `members` and each live release the caller is
-        shown that selected it; none for a member only releases the caller isn't shown selected; and one for a member
-        no release selected (HEAD did, or its version was deleted), reported as any other member is. (concept id,
-        source version id or None) in a fixed order. None for any other expansion
+        An expansion that keeps versions apart: one entry for each concept the caller is shown and each live release
+        they're shown that selected it; none for a concept only other releases selected; and one for a concept no
+        release they're shown selected (HEAD did, beside releases they aren't shown or none, or its version was
+        deleted), by its newest version, reported as any other member is. (concept id, source version id or None) in a
+        fixed order, before activeOnly and filter. None for any other expansion.
+
+        The rows and what selected them are read in one plain statement each, and compared here. In SQL each row would
+        be compared with the others, which takes a large expansion longer than a request may. They're of one snapshot
+        (expand): a row read without what selected it would be listed as HEAD's. Which versions the caller isn't shown
+        selected a row changes no statement.
         """
         if not self.expansion.versions_apart:
             return None
-        memberships = ConceptMembership.objects.filter(expansion_id=self.expansion.id)
-        # whether a concept has a member in a shown release is decided over all members, before activeOnly and filter
-        shown = memberships.filter(
-            concept_id__in=self.members().values('id'), source_version_id__in=self.live_releases().values('id'))
-        unselected = ~Q(id__in=memberships.exclude(source_version__version=HEAD).values('concept_id')) & ~Q(
-            versioned_object_id__in=shown.values('concept__versioned_object_id'))
-        newer = self.members().filter(
-            unselected, versioned_object_id=OuterRef('versioned_object_id'), id__gt=OuterRef('id'))
-        return shown.filter(concept_id__in=members.values('id')).values_list(
-            'concept_id', 'source_version_id').union(
-            members.filter(unselected).exclude(Exists(newer)).annotate(  # one a concept, its newest version
-                source_version_id=Value(None, output_field=BigIntegerField())).values_list('id', 'source_version_id'),
-            all=True).order_by('concept_id', 'source_version_id')
-
-    def shown(self, entries):
-        """{source version id: release} for the releases of these entries"""
-        version_ids = {version_id for _, version_id in entries if version_id}
-        return dict(self.live_releases().filter(id__in=version_ids).annotate(
-            release=JSONObject(version='version', url='canonical_url')).values_list('id', 'release'))
+        live = set(self.selected_releases)
+        heads, shown = (
+            set(versions.filter(id__in=self.memberships().values('source_version_id')).values_list('id', flat=True))
+            for versions in (Source.objects.filter(version=HEAD), self.resolver.viewable_rows(Source).filter(
+                is_active=True).exclude(version=HEAD)))
+        selected = defaultdict(set)  # read after the versions: one deleted meanwhile takes its memberships with it
+        for concept_id, version_id in self.memberships().values_list('concept_id', 'source_version_id'):
+            selected[concept_id].add(version_id)
+        entries, released, newest = [], set(), {}
+        for concept_id, versioned_object_id, *_ in self.rows:
+            picked, root = selected[concept_id], versioned_object_id or concept_id
+            if picked & live:
+                released.add(root)
+                entries += [(concept_id, version_id) for version_id in picked & live]
+            elif not picked & shown and (not picked or picked & heads):
+                newest[root] = max(concept_id, newest.get(root, concept_id))
+        entries += [(concept_id, None) for root, concept_id in newest.items() if root not in released]
+        return sorted(entries, key=lambda entry: (entry[0], entry[1] or 0))
 
     def used(self):
         """Each code system and release of all members, including those held only in other versions: system|version."""
-        members = self.members()
-        rows = list(members.annotate(release=self.release()).values_list(
-            'id', 'versioned_object_id', 'parent_id', 'release', 'parent__canonical_url', 'parent__uri').order_by())
-        releases = self.releases(members, (row[:4] for row in rows))
-        entries = self.entries(members)
-        if entries is None:
-            used = {code_system(url, uri, releases[member]) for member, _, _, _, url, uri in rows}
+        if self.entries is None:
+            releases = self.releases(self.shown_rows(), (row[:4] for row in self.rows))
+            used = {code_system(url, uri, releases[member]) for member, _, _, _, url, uri in self.rows}
         else:
-            entries = list(entries)
-            shown, parents = self.shown(entries), {row[0]: row[4:] for row in rows}
-            used = {code_system(*parents[member], shown[version_id] if version_id else releases[member])
-                    for member, version_id in entries}
+            parents = {row[0]: row[4:] for row in self.rows}
+            unselected = {member for member, version_id in self.entries if version_id is None}
+            releases = self.releases(self.shown_rows(), (row[:4] for row in self.rows if row[0] in unselected))
+            used = {code_system(*parents[member], self.selected_releases.get(version_id) or releases[member])
+                    for member, version_id in self.entries}
         return sorted(f'{system}|{version}' if version else system for system, version in used)
 
     def page(self, ids, entries=None):
@@ -425,7 +506,6 @@ class Expander:
             'parent__default_locale', 'parent__supported_locales').prefetch_related('names').order_by('id')
         releases = self.releases(page, (
             (concept.id, concept.versioned_object_id, concept.parent_id, concept.release) for concept in concepts))
-        shown = self.shown(entries) if entries is not None else {}
 
         def member(concept, release):
             parent = concept.parent
@@ -438,15 +518,18 @@ class Expander:
         if entries is None:
             return [member(concept, releases[concept.id]) for concept in concepts]
         by_id = {concept.id: concept for concept in concepts}
-        return [member(by_id[concept_id], shown[version_id] if version_id else releases[concept_id])
-                for concept_id, version_id in entries]
+        return [member(by_id[concept_id], self.selected_releases.get(version_id) or releases[concept_id])
+                for concept_id, version_id in entries if concept_id in by_id]  # else deleted since they were read
 
     def answer(self):
         matching = self.matching()
         offset = self.inputs.offset or 0
-        entries = self.entries(matching)
+        entries = self.entries
         if entries is not None:  # a member for each version that selected a concept
-            total = entries.count()
+            if self.inputs.active_only or self.inputs.filter:
+                kept = set(matching.values_list('id', flat=True))
+                entries = [entry for entry in entries if entry[0] in kept]
+            total = len(entries)
         elif self.inputs.filter:
             ids = list(matching.order_by('id').values_list('id', flat=True))
             total = len(ids)
@@ -457,7 +540,7 @@ class Expander:
         if not self.inputs.count:
             contains = []
         elif entries is not None:
-            page = list(entries[offset:offset + self.inputs.count])
+            page = entries[offset:offset + self.inputs.count]
             contains = self.page({concept_id for concept_id, _ in page}, page) if page else []
         else:
             contains = self.page(ids[offset:offset + self.inputs.count])
