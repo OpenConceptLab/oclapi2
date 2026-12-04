@@ -88,10 +88,10 @@ class CapabilityPolicy(ABC):
     def get_import_refusal(self, user, size_bytes, owners):  # pylint: disable=unused-argument
         """
         Whether an import may write to the content its lines name, asked once they can be read and before anything is
-        queued. `size_bytes` is its size as sent (a zip file's own), which get_highest_limit()'s answer has allowed.
-        `owners` is a function that reads every line, so call it only if the answer depends on it: it returns `user`
-        and those of `user`'s organizations whose repositories the lines write to
-        (core.importers.limits.get_import_owners).
+        queued. `size_bytes` is its size as the size check measured it (a zip file's own), which get_highest_limit()'s
+        answer has allowed, except for staff: that check exempts them. `owners` is a function that reads every line, so
+        call it only if the answer depends on it: it returns those of `user`'s organizations whose repositories the
+        lines write to, and `user` for any other line (core.importers.limits.get_import_owners).
 
         Returns None to allow the import, or the refusal body to send. By default, allows every import.
         """
