@@ -7,6 +7,7 @@ OpenConceptLab/ocl_online#452.
 from unittest.mock import patch
 
 from django.test import override_settings
+from django.utils import timezone
 
 from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
@@ -78,6 +79,20 @@ class StoredProviderTest(HierarchyCorpusMixin, OCLTestCase):
                          (True, 'retired', None))
         self.v1.case_sensitive = False
         self.assertEqual(provider.code(provider.locate('CODE2')), 'code2')
+
+    def test_a_concept_s_designations_are_in_the_order_written(self):
+        """Whichever of its names was saved last: its row moves in its table."""
+        names = self.provider().locate('code2').names
+        for text, locale in (('Deuxième code', 'fr'), ('Zweiter Code', 'de')):
+            names.create(name=text, locale=locale, locale_preferred=True)
+
+        def listed():
+            provider = self.provider()
+            return [designation.value for designation in provider.designations(provider.locate('code2'))]
+        written = ['Display code2', 'Deuxième code', 'Zweiter Code', 'Display code2', 'Deuxième code', 'Zweiter Code']
+        self.assertEqual(listed(), written)
+        names.filter(name='Deuxième code').update(created_at=timezone.now())
+        self.assertEqual(listed(), written)
 
     def test_no_hierarchy_of_its_own(self):
         """What an include selects is OCL's references' (core.fhir.workspace); the provider only reads concepts."""
