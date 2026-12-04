@@ -1,4 +1,5 @@
 import base64
+import re
 import threading
 import time
 
@@ -1115,22 +1116,22 @@ class OrganizationBannerViewTest(OCLAPITestCase):
         self.assertEqual(self.organization.text, 'About')
         self.assertEqual(self.organization.updated_by, self.user)
 
-    @patch('core.services.storages.cloud.aws.S3.remove')
+    @patch('core.services.storages.cloud.aws.S3.delete_objects')
     @patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=lambda data, name, *_: name)
-    def test_post_200_gives_each_upload_a_new_name_and_deletes_the_replaced_file(self, upload_mock, remove_mock):
+    def test_post_200_gives_each_upload_a_new_name_and_deletes_the_replaced_file(self, upload_mock, delete_mock):
         self.assertEqual(self.post({'base64': self.IMAGE, 'name': 'banner.png'}).status_code, 200)
-        remove_mock.assert_not_called()
+        delete_mock.assert_not_called()
         self.assertEqual(self.post({'base64': self.IMAGE, 'name': 'banner.png'}).status_code, 200)
 
         first, second = [call[0][1] for call in upload_mock.call_args_list]
         self.assertNotEqual(first, second)
-        remove_mock.assert_called_once_with(first)
+        delete_mock.assert_called_once_with(first, re.escape(first))
         self.organization.refresh_from_db()
         self.assertTrue(self.organization.overview['background']['image'].endswith(second))
 
-    @patch('core.services.storages.cloud.aws.S3.remove')
+    @patch('core.services.storages.cloud.aws.S3.delete_objects')
     @patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=lambda data, name, *_: name)
-    def test_post_200_deletes_no_file_the_organization_did_not_upload(self, _, remove_mock):
+    def test_post_200_deletes_no_file_the_organization_did_not_upload(self, _, delete_mock):
         service = get_export_service()
         for previous in (
                 'https://example.com/banner.png', service.public_url_for('orgs/org-2/banner/theirs.png'),
@@ -1139,14 +1140,14 @@ class OrganizationBannerViewTest(OCLAPITestCase):
                 self.organization.set_banner_image(previous)
                 self.assertEqual(self.post({'base64': self.IMAGE}).status_code, 200)
 
-        remove_mock.assert_not_called()
+        delete_mock.assert_not_called()
 
     @patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=lambda data, name, *_: name)
     def test_post_200_each_image_type(self, upload_base64_mock):
         for data_type, content, extension in (
                 ('image/png', self.PNG, 'png'), ('image/jpeg', b'\xff\xd8\xff\xe0', 'jpg'),
                 ('image/gif', b'GIF87a', 'gif'), ('image/gif', b'GIF89a', 'gif')):
-            with self.subTest(content=content), patch('core.services.storages.cloud.aws.S3.remove'):
+            with self.subTest(content=content), patch('core.services.storages.cloud.aws.S3.delete_objects'):
                 self.assertEqual(self.post({'base64': to_data_url(content, data_type)}).status_code, 200)
                 self.assertTrue(upload_base64_mock.call_args[0][1].endswith(f'.{extension}'))
 
@@ -1161,7 +1162,9 @@ class OrganizationBannerViewTest(OCLAPITestCase):
 
                 self.assertEqual(response.status_code, 400)
                 self.assertEqual(response.data, {'base64': [BANNER_INVALID]})
-        self.assertEqual(self.post({}).status_code, 400)
+        for body in ({}, [], [self.IMAGE], self.IMAGE, 1):
+            with self.subTest(body=body):
+                self.assertEqual(self.post(body).status_code, 400)
 
         upload_base64_mock.assert_not_called()
 
@@ -1203,17 +1206,20 @@ class OrganizationBannerViewTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 200)
 
     @patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=lambda data, name, *_: name)
-    def test_post_200_org_without_overview(self, _):
-        self.organization.overview = {}
-        self.organization.save()
+    def test_post_200_whatever_the_overview_holds(self, _):
+        for overview in ({}, [], 'text', {'background': None}, {'background': 'blue'}):
+            with self.subTest(overview=overview):
+                self.organization.overview = overview
+                self.organization.save()
 
-        response = self.post({'base64': self.IMAGE})
+                response = self.post({'base64': self.IMAGE})
 
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(list(response.data['overview'].keys()), ['background'])
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(list(response.data['overview']), ['background'])
+                self.assertEqual(list(response.data['overview']['background']), ['image'])
 
-    @patch('core.services.storages.cloud.aws.S3.remove')
-    def test_delete_204(self, remove_mock):
+    @patch('core.services.storages.cloud.aws.S3.delete_objects')
+    def test_delete_204(self, delete_mock):
         self.organization.set_banner_image(get_export_service().public_url_for('orgs/org-1/banner/old.png'))
 
         response = self.client.delete(
@@ -1225,7 +1231,21 @@ class OrganizationBannerViewTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 204)
         self.organization.refresh_from_db()
         self.assertEqual(self.organization.overview, {'background': {'color': '#fff'}, 'foo': 'bar'})
-        remove_mock.assert_called_once_with('orgs/org-1/banner/old.png')
+        delete_mock.assert_called_once_with('orgs/org-1/banner/old.png', re.escape('orgs/org-1/banner/old.png'))
+
+    def test_delete_204_without_a_banner_changes_nothing(self):
+        for overview in (
+                {}, [], {'background': None}, {'background': 'blue', 'foo': 'bar'}, {'background': {'image': ''}}):
+            with self.subTest(overview=overview):
+                self.organization.overview = overview
+                self.organization.save()
+
+                response = self.client.delete(
+                    self.organization.uri + 'banner/', HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+                self.assertEqual(response.status_code, 204)
+                self.organization.refresh_from_db()
+                self.assertEqual(self.organization.overview, overview)
 
     def test_delete_204_only_image(self):
         self.organization.overview = {}

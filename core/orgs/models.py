@@ -1,4 +1,5 @@
 import base64
+import re
 import uuid
 
 from django.contrib.contenttypes.fields import GenericRelation
@@ -97,18 +98,25 @@ class Organization(BaseResourceModel, SourceContainerMixin, ChecksumModel):
         self.delete_banner_file(self.set_banner_image(None, updated_by))
 
     def delete_banner_file(self, url):
-        """Deletes the file at `url` if it's one this organization uploaded: a banner can be an image from anywhere."""
+        """
+        Deletes the file at `url` if it's one this organization uploaded: a banner can be an image from anywhere. If the
+        file can't be deleted it stays in storage: by then the organization has its new banner, or none.
+        """
         service = get_export_service()
         uploads_url = service.public_url_for(self.banner_folder)
         if isinstance(url, str) and url.startswith(uploads_url):
-            service.remove(self.banner_folder + url[len(uploads_url):])
+            key = self.banner_folder + url[len(uploads_url):]
+            service.delete_objects(key, re.escape(key))
 
     def set_banner_image(self, image, updated_by=None):
         with transaction.atomic():
             org = Organization.objects.select_for_update().get(id=self.id)
-            overview = dict(org.overview or {})
-            background = dict(overview.get('background') or {})
+            # the overview is whatever JSON its admins saved
+            overview = dict(org.overview) if isinstance(org.overview, dict) else {}
+            background = dict(overview['background']) if isinstance(overview.get('background'), dict) else {}
             previous = background.get('image')
+            if not image and not previous:
+                return None
             if image:
                 background['image'] = image
             else:

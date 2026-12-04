@@ -144,7 +144,7 @@ class OrganizationBannerView(OrganizationBaseView):
     def post(self, request, *args, **kwargs):  # pylint: disable=unused-argument
         org = self.get_object()
         check_write(request.user, org, WRITE_ACTION_SET_BANNER)
-        data = request.data.get('base64')
+        data = get(request.data, 'base64')
         error = Organization.validate_banner_data(data)
         if error:
             return Response({'base64': [error]}, status=status.HTTP_400_BAD_REQUEST)
