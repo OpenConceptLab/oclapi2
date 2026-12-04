@@ -44,7 +44,8 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
   probed per member only for those still unresolved. Full concepts and names are read for the page alone. A filtered
   expansion reads the ids of its matching members once, and its total and page come from them. One that keeps versions
   apart reads its members, and what selected each, once (Expander.entries), and everything comes from those. All queries
-  within FHIR_SEARCH_TIMEOUT_MS together, past which the expansion is too costly (422).
+  within FHIR_SEARCH_TIMEOUT_MS together, past which the expansion is too costly (422), and of one snapshot of the
+  database: what is saved meanwhile is in all of the answer or in none of it.
 - A request that carries terminology resources (tx-resource, an inline valueSet) is answered by the request-scoped
   engine (core.fhir.engine.expand), which computes the expansion for the request; a url naming a stored value set that
   none of them has comes back here. Every other request is answered here, as before.
@@ -257,7 +258,7 @@ def expand(parameters, resolver, instance_id=None):
     if not instance_id and not parameters.text('url'):
         raise outcomes.InvalidError('url is required: the value set to expand.', expression='url')
     return within_search_timeout(
-        lambda: Expander(parameters, inputs, resolver, instance_id).answer(), EXPANSION_TOO_COSTLY)
+        lambda: Expander(parameters, inputs, resolver, instance_id).answer(), EXPANSION_TOO_COSTLY, one_snapshot=True)
 
 
 def stored_expansion(value_set, resolver):
@@ -504,8 +505,9 @@ class Expander:
         source version id or None) in a fixed order, before activeOnly and filter. None for any other expansion.
 
         The rows and what selected them are read in one plain statement each, and compared here. In SQL each row would
-        be compared with the others, which takes a large expansion longer than a request may. No statement's text
-        depends on what a version the caller isn't shown selected.
+        be compared with the others, which takes a large expansion longer than a request may. They're of one snapshot
+        (expand): a row read without what selected it would be listed as HEAD's. Which versions the caller isn't shown
+        selected a row changes no statement.
         """
         if not self.expansion.versions_apart:
             return None
