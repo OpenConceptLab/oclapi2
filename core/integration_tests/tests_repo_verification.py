@@ -14,13 +14,18 @@ from core.users.tests.factories import UserProfileFactory
 VALID = {'verified_at': '2026-11-20T14:02:11Z', 'process': 'ocl-verification-v1', 'hash': f'sha256:{"a" * 64}'}
 
 
+def stub_concept_index_tasks(test_case):
+    """CI has no redis for the index tasks' lock, and saving a release's record reschedules its concepts."""
+    for task in ('index_source_concepts', 'index_source_mappings'):
+        patcher = patch(f'core.sources.models.{task}', Mock(__name__=task))
+        patcher.start()
+        test_case.addCleanup(patcher.stop)
+
+
 class RepoVerificationTestsMixin:
     def setUp(self):
         super().setUp()
-        for task in ('index_source_concepts', 'index_source_mappings'):  # CI has no redis for the tasks' lock
-            patcher = patch(f'core.sources.models.{task}', Mock(__name__=task))
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        stub_concept_index_tasks(self)
         self.organization = Organization.objects.first()
         self.staff_token = UserProfile.objects.filter(is_superuser=True).first().get_token()
         self.member = UserProfileFactory()

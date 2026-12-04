@@ -5,7 +5,7 @@ from django.test import tag
 from core.collections.documents import CollectionDocument
 from core.collections.tests.factories import OrganizationCollectionFactory
 from core.common.tests import OCLAPITestCase, OCLTestCase
-from core.integration_tests.tests_repo_verification import VALID
+from core.integration_tests.tests_repo_verification import VALID, stub_concept_index_tasks
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.documents import SourceDocument
 from core.sources.tests.factories import OrganizationSourceFactory
@@ -45,6 +45,7 @@ class RepoIsVerifiedTest(OCLTestCase):
 class RepoVerifiedSearchTest(OCLAPITestCase):
     def setUp(self):
         super().setUp()
+        stub_concept_index_tasks(self)
         self.staff_token = UserProfile.objects.filter(is_superuser=True).first().get_token()
         self.organization = OrganizationFactory()
         self.word = f'zz{uuid4().hex[:12]}'  # the index outlives a test, so each run searches its own word
