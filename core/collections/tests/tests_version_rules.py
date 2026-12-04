@@ -5,8 +5,10 @@ force- and check-system-version, and default-valueset-version. Each is checked w
 where an expansion evaluates as it always has. The code system is the HL7 Terminology Ecosystem IG's version case:
 1.0.0 has code1 and code2, 1.2.0 adds code3.
 """
+import importlib
 from functools import partial
 
+from django.db.migrations import RunSQL
 from mock import patch
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, VERSION_CHECK_FAILED_TYPE, VERSION_EXPANSION_LOCK
@@ -224,6 +226,16 @@ class VersionAlgorithmTest(VersionRulesTestMixin, OCLTestCase):
         Source.objects.filter(id=self.source.id).update(version_algorithm='semver')
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
         self.assertEqual(self.expand(), {'code1', 'code2', 'code3'})
+
+
+class VersionAlgorithmMigrationTest(OCLTestCase):
+    def test_it_bounds_its_lock_wait_first_both_ways(self):
+        """Reversed, its operations run last first"""
+        migration = importlib.import_module('core.sources.migrations.0052_source_version_algorithm').Migration
+        operations = migration.operations
+        timeout = "SET LOCAL lock_timeout = '300ms'"
+        self.assertEqual((operations[0].sql, operations[0].reverse_sql), (timeout, RunSQL.noop))
+        self.assertEqual((operations[-1].sql, operations[-1].reverse_sql), (RunSQL.noop, timeout))
 
 
 class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
