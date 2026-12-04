@@ -6,9 +6,12 @@ evaluates as it always has and nothing reads or writes the memberships table. Th
 Ecosystem IG's overload case: 1.0.0 has code1, code2 and code3; 2.0.0 has code1 (the same concept version), a new
 version of code2, and code4.
 """
+import importlib
 import re
 
 from django.db import connection
+from django.db.migrations import AddField, RunSQL
+from django.db.migrations.executor import MigrationExecutor
 from django.test.utils import CaptureQueriesContext
 from mock import patch
 from rest_framework.test import APIClient
@@ -904,6 +907,60 @@ class StoredExpansionTest(MemberVersionsTestMixin, OCLTestCase):
             expansion = Expansion.build_at_request_time(self.collection, evaluation)
             self.assertEqual(ConceptMembership.objects.filter(expansion_id=expansion.id).count(), 6)
         self.assertFalse(ConceptMembership.objects.exists())
+
+
+class MigrationTest(OCLTestCase):
+    @staticmethod
+    def stored():
+        """Whether the database has the memberships' table and the expansions' column, and its foreign keys' tables"""
+        with connection.cursor() as cursor:
+            cursor.execute("select to_regclass('collection_expansions_concept_memberships') is not null, exists("
+                           "select 1 from information_schema.columns where table_name = 'collection_expansions' and "
+                           "column_name = 'versions_apart')")
+            table, column = cursor.fetchone()
+            cursor.execute("select confrelid::regclass::text from pg_constraint where contype = 'f' and confdeltype = "
+                           "'c' and conname like 'collection_expansions_concept_memberships_%'")
+            return table, column, sorted(row[0] for row in cursor.fetchall())
+
+    @staticmethod
+    def migrate(targets):
+        executor = MigrationExecutor(connection)
+        executor.loader.build_graph()
+        executor.migrate(targets)
+
+    @staticmethod
+    def migration():
+        return importlib.import_module('core.collections.migrations.0078_concept_memberships').Migration
+
+    def test_it_reverses_and_applies_again(self):
+        leaves = MigrationExecutor(connection).loader.graph.leaf_nodes()
+        applied = (True, True, ['collection_expansions', 'concepts', 'sources'])
+        self.assertEqual(self.stored(), applied)
+        with connection.cursor() as cursor:  # the fixtures' deferred checks, run now: a table with pending ones
+            cursor.execute('set constraints all immediate')  # can't be altered
+            cursor.execute('set constraints all deferred')
+
+        self.migrate([('collections', '0077_last_child_removal_at')])
+        self.assertEqual(self.stored(), (False, False, []))
+        self.migrate(leaves)
+        self.assertEqual(self.stored(), applied)
+
+    def test_it_bounds_its_lock_waits_first_both_ways(self):
+        """Three waits, below deadlock_timeout together. Reversed, its operations run last first"""
+        operations = self.migration().operations
+        timeout = "SET LOCAL lock_timeout = '300ms'"
+        self.assertEqual((operations[0].sql, operations[0].reverse_sql), (timeout, RunSQL.noop))
+        self.assertEqual((operations[-1].sql, operations[-1].reverse_sql), (RunSQL.noop, timeout))
+
+    def test_it_locks_the_expansions_last_and_once(self):
+        """Not while it waits for another table, and never first with a weaker lock than it ends with"""
+        foreign_keys, column = self.migration().operations[-3:-1]
+        tables = [re.search(r'REFERENCES (\w+)|LOCK TABLE (\w+)', sql).group(0) for sql in foreign_keys.sql]
+        self.assertEqual(tables, ['REFERENCES concepts', 'REFERENCES sources', 'LOCK TABLE collection_expansions',
+                                  'REFERENCES collection_expansions'])
+        self.assertIn('ACCESS EXCLUSIVE', foreign_keys.sql[2])
+        self.assertIsInstance(column, AddField)
+        self.assertEqual([op for op in self.migration().operations if isinstance(op, AddField)], [column])
 
 
 class HelpersTest(OCLTestCase):

@@ -26,6 +26,7 @@ from pydash import get
 
 from core import settings
 from core.common.fhir_helpers import language_key
+from core.concepts.models import in_order
 from core.fhir.ops.concepts import fhir_code
 
 CONCEPT_PROPERTIES = 'http://hl7.org/fhir/concept-properties'
@@ -193,7 +194,7 @@ def definition_of(concept, *languages):
     gives it. With languages ($lookup: the display language, its code system's), the first in the first of them it
     has, else in the default locale, else in any.
     """
-    descriptions = [description for description in concept.descriptions.all() if not description.retired]
+    descriptions = [description for description in in_order(concept.descriptions) if not description.retired]
     keys = [language_key(language) for language in languages if language] + [language_key(settings.DEFAULT_LOCALE)]
     for key in keys:
         found = [description.name for description in descriptions if language_key(description.locale) == key]
