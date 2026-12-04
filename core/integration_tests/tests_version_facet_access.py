@@ -1,6 +1,9 @@
+import json
 import uuid
+from unittest.mock import patch
 
 from django.test import tag
+from elastic_transport import Transport
 
 from core.collections.documents import CollectionDocument
 from core.collections.models import Collection
@@ -86,6 +89,47 @@ class SourceVersionFacetAccessTest(AccessTestMixin, OCLAPITestCase):
                 with self.subTest(kind=kind, user=user):
                     self.assertEqual(self.get_facet(url + '&facetsOnly=true', user), counts)
                     self.assertEqual(self.get_facet(url, user, HTTP_INCLUDEFACETS='true'), counts)
+
+    def test_private_sources_with_a_version_of_the_same_name(self):
+        """
+        A search outside a collection matches nothing in them, so they add no request, and nothing to the one that counts
+        a name again without a public source's private version.
+        """
+        public_source = self.create_source('open', [('1', ACCESS_TYPE_VIEW)], organization=self.other_org)
+        versions = [('1', ACCESS_TYPE_VIEW), ('2', ACCESS_TYPE_NONE)]
+        private_sources = [
+            self.create_source('hidden1', versions, public_access=ACCESS_TYPE_NONE, organization=OrganizationFactory()),
+            self.create_source('hidden2', versions, public_access=ACCESS_TYPE_NONE, organization=self.other_org),
+            self.create_source(
+                'hidden3', versions, public_access=ACCESS_TYPE_NONE, factory=UserSourceFactory, user=self.owner)]
+        self.index(public_source, *private_sources)
+        for kind in ('concepts', 'mappings'):
+            for user in (None, self.outsider):
+                with self.subTest(kind=kind, user=user):
+                    counts, requests = self.get_facet_and_requests(
+                        f'/{kind}/?source={public_source.mnemonic}&facetsOnly=true', user)
+                    self.assertEqual(counts, {'1': 1})
+                    self.assertEqual(len(requests), 1)
+                    counts, requests = self.get_facet_and_requests(f'/{kind}/?q={self.token}&facetsOnly=true', user)
+                    self.assertEqual(counts, {'1': 2, '2': 1})
+                    self.assertIn(self.source.mnemonic, requests[-1])
+                    self.assertNotIn(self.token + 'hidden', ''.join(requests))
+
+    def get_facet_and_requests(self, url, user):
+        """The facet, and the requests to Elasticsearch it took."""
+        with patch.object(
+                Transport, 'perform_request', autospec=True, side_effect=Transport.perform_request) as perform_request:
+            facet = self.get_facet(url, user)
+        return facet, [json.dumps(call.kwargs['body']) for call in perform_request.call_args_list]
+
+    def test_an_inactive_source_s_versions_aren_t_counted(self):
+        """Its matches stay in the index, and it has no HEAD to tell whether the search matches them."""
+        source = self.create_source('old', [('1', ACCESS_TYPE_VIEW)], organization=self.other_org)
+        self.index(source)
+        url = f'/concepts/?q={self.token}&facetsOnly=true'
+        self.assertEqual(self.get_facet(url, None), {'1': 2, '2': 1})
+        Source.objects.filter(mnemonic=source.mnemonic).update(is_active=False)
+        self.assertEqual(self.get_facet(url, None), {'1': 1, '2': 1})
 
     def test_a_search_of_one_source_or_owner(self):
         for kind in ('concepts', 'mappings'):

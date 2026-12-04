@@ -882,6 +882,8 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         The source_version facet counts the matches in each source version name, whichever source's, as the index has
         them. A name of no version the requester can view is left out. One that a version they can't view has too counts
         only the matches in the others', by source and owner as their URLs and the index name them, in one more request.
+        Outside a collection, a search matches nothing of a source whose HEAD they can't view, so its versions don't add
+        to that request.
         """
         from core.sources.models import Source
         buckets = facets.get('source_version')
@@ -891,7 +893,13 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         names = {name for name, _, _ in buckets}
         if 'collection' not in self.kwargs or self.get_search_visibility_criteria() is not None:
             names.discard(HEAD)  # the search matches only what's in a HEAD they can view
-        shown, hidden = self.get_source_version_names_by_access(names, viewable)
+        versions = Source.objects.filter(version__in=names)
+        if 'collection' not in self.kwargs:
+            hidden_heads = Source.objects.filter(version=HEAD, is_active=True).exclude(viewable)
+            for owner in ('organization_id', 'user_id'):
+                versions = versions.exclude(models.Exists(hidden_heads.filter(
+                    mnemonic=models.OuterRef('mnemonic'), **{owner: models.OuterRef(owner)})))
+        shown, hidden = self.get_source_version_names_by_access(versions, viewable)
         counts = {
             **{name: 0 for name in names - shown},
             **self.count_facet_matches({
@@ -904,14 +912,13 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
                 [(name, counts.get(name, count), selected) for name, count, selected in buckets])
 
     @staticmethod
-    def get_source_version_names_by_access(names, viewable):
+    def get_source_version_names_by_access(versions, viewable):
         """
-        Of these names of source versions, those a version `viewable` admits has, and by name, the sources whose version
+        Of these source versions' names, those a version `viewable` admits has, and by name, the sources whose version
         of that name it doesn't admit, by owner: {name: {(owner type, owner): sources}}.
         """
-        from core.sources.models import Source
         shown, hidden = set(), {}
-        for is_viewable, name, uri in Source.objects.filter(version__in=names).annotate(
+        for is_viewable, name, uri in versions.annotate(
                 _viewable=models.ExpressionWrapper(viewable, output_field=models.BooleanField())
         ).values_list('_viewable', 'version', 'uri'):
             if is_viewable:
