@@ -825,6 +825,7 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         if not get(self.request.user, 'is_authenticated'):
             facets.pop('updatedBy', None)
         self.keep_collection_facets_viewable(facets, search)
+        self.keep_source_version_facet_viewable(facets, search)
         self.keep_repo_facets_viewable(facets, search)
         return facets
 
@@ -845,24 +846,88 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         if not present or viewable is None:
             return
         urls = self.get_viewable_collection_facet_urls(present, collections, viewable)
-        counts = {}
-        if urls:
-            search = (search or self.get_facets_search()).extra(size=0).params(request_timeout=ES_REQUEST_TIMEOUT)
-            retired_criterion = self.get_retired_criterion()  # the facets count within it (get_facets)
-            if retired_criterion is not None:
-                search = search.filter(retired_criterion)
-            search.aggs.bucket('viewable', 'filters', filters={
-                str(i): Q('terms', **{self.collection_url_facets[facet]: sorted(values)})
-                for i, ((facet, _), values) in enumerate(urls.items())})
-            try:
-                buckets = search.execute().aggregations.viewable.buckets
-            except TransportError as ex:  # pragma: no cover
-                raise Http400(detail=get(ex, 'info') or get(ex, 'error') or str(ex)) from ex
-            counts = {key: buckets[str(i)].doc_count for i, key in enumerate(urls)}
+        counts = self.count_facet_matches({
+            (facet, name): Q('terms', **{self.collection_url_facets[facet]: sorted(values)})
+            for (facet, name), values in urls.items()}, search)
         for facet in present:
-            facets[facet] = sorted(
-                [(name, count, False) for (_facet, name), count in counts.items() if _facet == facet and count],
-                key=lambda bucket: (-bucket[1], bucket[0]))[:FACET_SIZE]
+            facets[facet] = self.sort_facet_buckets(
+                [(name, count, False) for (_facet, name), count in counts.items() if _facet == facet])
+
+    def count_facet_matches(self, criteria, search=None):
+        """
+        How many of the search's matches each of these criteria has, by its key, in one request: counted as the facets
+        count, within the retired rule. `search`: get_facets_search's.
+        """
+        if not criteria:
+            return {}
+        search = (search or self.get_facets_search()).extra(size=0).params(request_timeout=ES_REQUEST_TIMEOUT)
+        retired_criterion = self.get_retired_criterion()  # the facets count within it (get_facets)
+        if retired_criterion is not None:
+            search = search.filter(retired_criterion)
+        search.aggs.bucket(
+            'viewable', 'filters', filters={str(i): criterion for i, criterion in enumerate(criteria.values())})
+        try:
+            buckets = search.execute().aggregations.viewable.buckets
+        except TransportError as ex:  # pragma: no cover
+            raise Http400(detail=get(ex, 'info') or get(ex, 'error') or str(ex)) from ex
+        return {key: buckets[str(i)].doc_count for i, key in enumerate(criteria)}
+
+    @staticmethod
+    def sort_facet_buckets(buckets):
+        return sorted(
+            [bucket for bucket in buckets if bucket[1]], key=lambda bucket: (-bucket[1], bucket[0]))[:FACET_SIZE]
+
+    def keep_source_version_facet_viewable(self, facets, search=None):
+        """
+        The source_version facet counts the matches in each source version name, whichever source's, as the index has
+        them. A name of no version the requester can view is left out. One that a version they can't view has too counts
+        only the matches in the others', by source and owner as their URLs and the index name them, in one more request.
+        Outside a collection, a search matches nothing of a source whose HEAD they can't view, so its versions don't add
+        to that request.
+        """
+        from core.sources.models import Source
+        buckets = facets.get('source_version')
+        viewable = Source.get_viewable_versions_criteria(self.request.user)
+        if not buckets or viewable is None:
+            return
+        names = {name for name, _, _ in buckets}
+        if 'collection' not in self.kwargs or self.get_search_visibility_criteria() is not None:
+            names.discard(HEAD)  # the search matches only what's in a HEAD they can view
+        versions = Source.objects.filter(version__in=names)
+        if 'collection' not in self.kwargs:
+            hidden_heads = Source.objects.filter(version=HEAD, is_active=True).exclude(viewable)
+            for owner in ('organization_id', 'user_id'):
+                versions = versions.exclude(models.Exists(hidden_heads.filter(
+                    mnemonic=models.OuterRef('mnemonic'), **{owner: models.OuterRef(owner)})))
+        shown, hidden = self.get_source_version_names_by_access(versions, viewable)
+        counts = {
+            **{name: 0 for name in names - shown},
+            **self.count_facet_matches({
+                version: Q('term', source_version=version) & ~Q('bool', should=[
+                    Q('term', owner_type=owner_type) & Q('term', owner=owner) & Q('terms', source=sorted(sources))
+                    for (owner_type, owner), sources in hidden[version].items()])
+                for version in sorted(shown & hidden.keys())}, search)}
+        if counts:
+            facets['source_version'] = self.sort_facet_buckets(
+                [(name, counts.get(name, count), selected) for name, count, selected in buckets])
+
+    @staticmethod
+    def get_source_version_names_by_access(versions, viewable):
+        """
+        Of these source versions' names, those a version `viewable` admits has, and by name, the sources whose version
+        of that name it doesn't admit, by owner: {name: {(owner type, owner): sources}}.
+        """
+        shown, hidden = set(), {}
+        for is_viewable, name, uri in versions.annotate(
+                _viewable=models.ExpressionWrapper(viewable, output_field=models.BooleanField())
+        ).values_list('_viewable', 'version', 'uri'):
+            if is_viewable:
+                shown.add(name)
+            elif uri:
+                _, owner_kind, owner, _, source, *_ = uri.split('/')
+                owner_type = ORG_OBJECT_TYPE if owner_kind == 'orgs' else USER_OBJECT_TYPE
+                hidden.setdefault(name, {}).setdefault((owner_type, owner), set()).add(source)
+        return shown, hidden
 
     # the facets that name repositories, by what they hold: their names, their owners' names or their URLs
     repo_name_facets = {

@@ -1285,11 +1285,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         """
         if get(user, 'is_staff'):
             return None
-        # A version shares its mnemonic and owner with its HEAD (its active one, as `head` reads it). One of
-        # organization_id and user_id is NULL, and NULL never equals, so the OR matches on the owner that is set.
-        private_head = cls.objects.filter(
-            Q(organization_id=OuterRef('organization_id')) | Q(user_id=OuterRef('user_id')),
-            mnemonic=OuterRef('mnemonic'), version=HEAD, is_active=True).exclude(
+        private_heads = cls.objects.filter(version=HEAD, is_active=True).exclude(
             public_access__in=cls.PUBLIC_ACCESS_VALUES)
         criteria = Q(public_access__in=cls.PUBLIC_ACCESS_VALUES)
         if get(user, 'is_authenticated'):
@@ -1297,8 +1293,13 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             criteria |= own
             # Their own and their orgs' versions have their own or their orgs' HEADs, which the check leaves out.
             # That keeps the check outside the OR, where the database can run it once for all versions.
-            private_head = private_head.exclude(own)
-        return Q(is_active=True) & criteria & ~Exists(private_head)
+            private_heads = private_heads.exclude(own)
+        criteria &= Q(is_active=True)
+        # A version shares its mnemonic and owner with its HEAD (its active one, as `head` reads it). The owner is an
+        # org or a user: one check each, as the database can join on either and not on one or the other.
+        for owner in ('organization_id', 'user_id'):
+            criteria &= ~Exists(private_heads.filter(mnemonic=OuterRef('mnemonic'), **{owner: OuterRef(owner)}))
+        return criteria
 
     @classmethod
     def get_viewable(cls, queryset, user):
