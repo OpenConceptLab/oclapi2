@@ -2099,8 +2099,17 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """
         # read again: this may have become the default expansion since it was loaded
         version = Collection.objects.filter(id=self.collection_version_id, expansion_uri=self.uri).first()
-        if version and not version.is_head:
+        if not version or version.is_head:
+            return
+        try:
             version.delete_export_keys()
+            if not version.has_export():
+                return
+        except Exception:  # pylint: disable=broad-except
+            logger.exception('Deleting the export of %s failed', version.uri)
+        # the storage failed or reported nothing: deleted again apart, so the re-evaluation still ends
+        logger.error('The export of %s outlived its re-evaluated default expansion: deleting it again', version.uri)
+        version.delete_export_paths(version.get_export_key_prefixes())
 
     @property
     def expansion(self):
