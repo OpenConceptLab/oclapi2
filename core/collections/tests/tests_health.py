@@ -1,6 +1,6 @@
 from datetime import timedelta
 
-from django.db import connection
+from django.db import connection, transaction
 from django.db.models.signals import pre_delete
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
@@ -491,33 +491,40 @@ class ExpansionHealthTest(OCLTestCase):
         # a rebuild moves it to the newer release
         self.assertEqual(self.reason_codes(self.health()), {'ambiguous_members': 1})
 
-    def test_a_reference_the_system_version_gives_an_older_release_does_not_disagree_about_a_changed_mapping(self):
+    def changed_mapping_with_system_version(self, system_version):
+        """A changed mapping: a reference that names no version holds the old one, from v1, and one that names v2 the
+        new one. The expansion's system-version is the one given"""
         mapping, old, new, v1, v2 = self.changed_mapping()
-        # as a release made with a lock writes it: a rebuild picks v1 again
-        self.expansion.parameters = {**self.expansion.parameters, 'system-version': f'{self.source.uri}|v1'}
+        self.expansion.parameters = {**self.expansion.parameters, 'system-version': system_version(v1, v2)}
         self.expansion.save()
         self.expansion.evaluated_source_versions.add(v1)
         self.expansion.explicit_source_versions.add(v2)
         self.mapping_reference(mapping, old)
         self.mapping_reference(mapping, new, version='v2')
         self.expansion.mappings.remove(old)
+        return self.health()
 
-        self.assertEqual(self.health()['reasons'], [])
+    def test_a_reference_the_system_version_gives_an_older_release_does_not_disagree_about_a_changed_mapping(self):
+        # as a release made with a lock writes it, or as a path the build reads: a rebuild picks v1 again
+        for system_version in ('{uri}|v1', '{uri}v1/', '{uri}v1/?q=a'):
+            with self.subTest(system_version), transaction.atomic():
+                health = self.changed_mapping_with_system_version(lambda *_: system_version.format(uri=self.source.uri))
+                self.assertEqual(health['reasons'], [])
+                transaction.set_rollback(True)
 
     def test_a_system_version_entry_that_names_no_version_does_not_count_as_naming_one(self):
-        mapping, old, new, v1, v2 = self.changed_mapping()
-        v2.retired = True
-        v2.save()
-        # it gives v1, the latest release that isn't retired, until a newer one comes
-        self.expansion.parameters = {**self.expansion.parameters, 'system-version': self.source.uri}
-        self.expansion.save()
-        self.expansion.evaluated_source_versions.add(v1)
-        self.expansion.explicit_source_versions.add(v2)
-        self.mapping_reference(mapping, old)
-        self.mapping_reference(mapping, new, version='v2')
-        self.expansion.mappings.remove(old)
+        def bare_entry(_, v2):
+            # it gives v1, the latest release that isn't retired, until a newer one comes
+            v2.retired = True
+            v2.save()
+            return self.source.uri
 
-        self.assertEqual(self.reason_codes(self.health()), {'ambiguous_members': 1})
+        for organization in (self.source.organization, OrganizationFactory(mnemonic='sources')):
+            with self.subTest(organization.mnemonic), transaction.atomic():
+                self.source = OrganizationSourceFactory(organization=organization)
+                self.assertEqual(
+                    self.reason_codes(self.changed_mapping_with_system_version(bare_entry)), {'ambiguous_members': 1})
+                transaction.set_rollback(True)
 
     def test_a_system_version_entry_does_not_count_for_a_value_set_reference(self):
         mapping, old, new, _, v2 = self.changed_mapping()
