@@ -64,6 +64,7 @@ from core.common.versions import is_wildcard, matches, order_key
 
 VERSIONS_MATCH = 'versionsMatch'
 MEMBERSHIP_BATCH_SIZE = 5000
+MAX_ROOTS_IN_QUERY = 1000
 
 
 def fhir_spelling(code):
@@ -74,6 +75,14 @@ def fhir_spelling(code):
 def holdable(codes):
     """The codes PostgreSQL can hold: none with a NUL, which a decoded %00 gives"""
     return [code for code in codes if '\x00' not in code]
+
+
+def ids_of(resources, roots):
+    """The ids of the concepts or mappings (a queryset) whose versioned object is one of these. Many are compared here:
+    sent with the queries of each reference a build evaluates, they took minutes"""
+    if len(roots) <= MAX_ROOTS_IN_QUERY:
+        return list(resources.filter(versioned_object_id__in=roots).values_list('id', flat=True))
+    return [resource_id for resource_id, root in resources.values_list('id', 'versioned_object_id') if root in roots]
 
 
 def versions_match(parameters):
@@ -221,7 +230,7 @@ class MemberVersions:
         self.given_ids = set(given_ids)  # an add's own references: the others are the collection's other exclusions
         self.kept_to = None  # an edit's, under the rules: the last id of the memberships it found
         # after a removal, {'concepts': versioned object ids, 'mappings': the same}: the only ones its includes bring in
-        self.only = only
+        self.only = only and {rel: set(only[rel]) - {None} for rel in ('concepts', 'mappings')}
         self.version_rules = None  # the build's VersionRules, once it has them
         self.on = None
         # an add under rules other than those it was built under: Expansion.add_references rebuilds it
@@ -255,7 +264,10 @@ class MemberVersions:
             if self.from_scratch or not expansion.versions_apart:  # none kept from before, or left from before
                 self.memberships.delete()
             else:  # none of a concept no longer a member
-                self.memberships.exclude(concept_id__in=expansion.concepts.values('id')).delete()
+                members = set(expansion.concepts.values_list('id', flat=True))  # (not a NOT IN: see dedupe)
+                self.memberships.filter(id__in=[
+                    membership_id for membership_id, concept_id in self.memberships.values_list('id', 'concept_id')
+                    if concept_id not in members]).delete()
             if not expansion.versions_apart:
                 if self.is_edit:
                     self.record_members()
@@ -309,14 +321,14 @@ class MemberVersions:
 
     def wanted(self, concepts, mappings):
         """Of what an include selected (querysets), what the build takes (`only`)"""
-        return (concepts, mappings) if self.only is None else (
-            concepts.filter(versioned_object_id__in=self.only['concepts']),
-            mappings.filter(versioned_object_id__in=self.only['mappings']))
+        return (concepts, mappings) if self.only is None else tuple(
+            found.model.objects.filter(id__in=ids_of(found, self.only[rel]))
+            for rel, found in (('concepts', concepts), ('mappings', mappings)))
 
     def wanted_ids(self, concept_ids):
         from core.concepts.models import Concept
-        return concept_ids if self.only is None else set(Concept.objects.filter(
-            id__in=concept_ids, versioned_object_id__in=self.only['concepts']).values_list('id', flat=True))
+        return concept_ids if self.only is None else set(
+            ids_of(Concept.objects.filter(id__in=concept_ids), self.only['concepts']))
 
     @cached_property
     def is_whole(self):
@@ -536,23 +548,27 @@ class MemberVersions:
         """One membership per concept per version, the newest concept version; with versionsMatch true, each concept
         once, in its newest version. The expansion's concepts are then those that have one"""
         from core.sources.models import Source
-        memberships = self.memberships
-        # a member with no membership (its version was deleted) stays, its version not known
-        unknown = list(self.expansion.concepts.exclude(id__in=memberships.values('concept_id')).values_list(
-            'id', flat=True)) if not self.from_scratch else []
-        newest = memberships.order_by(
-            'source_version_id', 'concept__versioned_object_id', '-concept_id').distinct(
-            'source_version_id', 'concept__versioned_object_id').values('id')
-        memberships.exclude(id__in=newest).delete()
+        # worked out here from one read. A NOT IN or a join over them can take PostgreSQL minutes: past its work_mem
+        # (130,000 memberships at its default), or while it has no statistics of a new expansion's
+        rows = list(self.memberships.values_list(
+            'id', 'concept_id', 'source_version_id', 'concept__versioned_object_id'))
+        kept = {}
+        for row in rows:
+            if row[2:] not in kept or row[1] > kept[row[2:]][1]:
+                kept[row[2:]] = row
         if self.versions_match == 'true':
-            rows = list(memberships.values_list('id', 'concept__versioned_object_id', 'source_version_id'))
-            rank = rank_versions(Source.objects.filter(id__in={row[2] for row in rows}))
-            kept = {}
-            for membership_id, concept, version_id in rows:
-                if concept not in kept or rank[version_id] < rank[kept[concept][1]]:
-                    kept[concept] = (membership_id, version_id)
-            memberships.exclude(id__in=[membership_id for membership_id, _ in kept.values()]).delete()
-        self.expansion.concepts.set(list(memberships.values_list('concept_id', flat=True).distinct()) + unknown)
+            rank = rank_versions(Source.objects.filter(id__in={version_id for version_id, _ in kept}))
+            newest = {}
+            for (version_id, concept), row in kept.items():
+                if concept not in newest or rank[version_id] < rank[newest[concept][2]]:
+                    newest[concept] = row
+            kept = newest
+        kept_ids = {row[0] for row in kept.values()}
+        # a member with no membership (its version was deleted) stays, its version not known
+        unknown = set() if self.from_scratch else set(self.expansion.concepts.values_list('id', flat=True)) - {
+            row[1] for row in rows}
+        self.memberships.filter(id__in=[row[0] for row in rows if row[0] not in kept_ids]).delete()
+        self.expansion.concepts.set(unknown.union(self.memberships.values_list('concept_id', flat=True)))
 
     # --- value sets ---
     def imported(self, reference):
