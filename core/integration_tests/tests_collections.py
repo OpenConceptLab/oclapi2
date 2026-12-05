@@ -6409,23 +6409,18 @@ class ExportAfterReEvaluationTest(OCLAPITestCase):
         self.assertEqual(processing, [True])
         self.assertFalse(Expansion.objects.get(id=self.release_expansion.id).is_processing)
 
-    @patch('core.common.models.delete_s3_objects')
-    def test_an_export_the_storage_fails_to_delete_is_deleted_again_apart(self, delete_mock):
+    def test_an_export_the_storage_fails_to_delete_is_logged_and_the_re_evaluation_still_ends(self):
         keys = self.upload_release_exports()
         self.release_expansion.is_processing = True
         self.release_expansion.save()
-        prefixes = [prefix for prefix, _ in self.release.get_export_key_prefixes()]
-        for failure in (Exception('storage down'), None):  # one storage raises, another reports nothing
-            with self.subTest(failure), patch(
-                    'core.services.storages.cloud.aws.S3.delete_objects', side_effect=failure):
-                delete_mock.reset_mock()
 
-                seed_children_to_expansion(self.release_expansion.id, False, True)
+        with patch('core.services.storages.cloud.aws.S3.delete_objects', side_effect=Exception('storage down')), \
+                self.assertLogs('oclapi', level='ERROR') as logs:
+            seed_children_to_expansion(self.release_expansion.id, False, True)
 
-                # the re-evaluation still ends, so the expansion doesn't stay marked as processing
-                self.assertFalse(Expansion.objects.get(id=self.release_expansion.id).is_processing)
-                self.assertEqual(self.stored_keys(), keys)
-                self.assertEqual([call.args[0][0] for call in delete_mock.apply_async.call_args_list], prefixes)
+        self.assertIn(self.release.uri, logs.output[0])
+        self.assertFalse(Expansion.objects.get(id=self.release_expansion.id).is_processing)
+        self.assertEqual(self.stored_keys(), keys)
 
     def test_re_evaluating_another_expansion_of_a_release_keeps_its_export(self):
         keys = self.upload_release_exports()
@@ -6464,6 +6459,20 @@ class ExportAfterReEvaluationTest(OCLAPITestCase):
         self.assertTrue(before is None or head.last_child_removal_at > before)
         self.assertFalse(head.has_export())
         self.assertEqual(self.stored_keys(), keys)
+
+    @patch('core.collections.views.seed_children_to_expansion', Mock(__name__='seed_children_to_expansion'))
+    def test_a_request_that_loses_the_race_leaves_the_other_s_mark(self):
+        # both read the expansion before either marked it
+        stale = Expansion.objects.get(id=self.release_expansion.id)
+        Expansion.objects.filter(id=stale.id).update(is_processing=True)
+
+        with patch('core.collections.views.CollectionVersionExpansionReEvaluateView.get_object', return_value=stale), \
+                patch('core.collections.models.Collection.is_exporting', new_callable=PropertyMock, return_value=True):
+            response = self.client.post(
+                self.release_expansion.url + 're-evaluate/', HTTP_AUTHORIZATION='Token ' + self.token)
+
+        self.assertEqual(response.status_code, 409)
+        self.assertTrue(Expansion.objects.get(id=stale.id).is_processing)
 
     @patch('core.collections.views.seed_children_to_expansion', Mock(__name__='seed_children_to_expansion'))
     def test_re_evaluate_answers_409_while_the_version_is_exporting(self):
