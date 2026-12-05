@@ -444,9 +444,22 @@ class ExpansionHealth:
         return not reference.is_versionless_expression or (not reference.system and all(
             reference.is_explicit_valueset(valueset) for valueset in reference.valueset or [] if valueset))
 
+    @cached_property
+    def versions_given(self):
+        """{(repository URL, version)} that the expansion's system-version gives references that name no version, at
+        every build: a release made with a lock writes its locks there"""
+        from core.collections.models import Expansion, ExpansionParameters
+        value = str(ExpansionParameters.get_system_version(self.expansion.parameters) or '')
+        namespace = Expansion.get_system_version_namespace(self.collection_version.parent_url)
+        return {(repo_url, requested) for _, repo_url, requested in Expansion.get_system_version_entry_repos(
+            value, namespace) if requested}
+
     def names_found_versions(self, reference_id):
-        """Whether it names the versions it resolves to, and they're there: a named version can be deleted"""
-        return bool(self._resolved.get(reference_id)) and self.names_versions(self.include_references[reference_id])
+        """Whether it names the versions it resolves to, or the expansion's system-version gives it them, and they're
+        there: a named version can be deleted"""
+        versions = self._resolved.get(reference_id)
+        return bool(versions) and (self.names_versions(self.include_references[reference_id]) or all(
+            (drop_version(version.uri), version.version) in self.versions_given for version in versions))
 
     def get_inconsistent_repositories(self):
         """Repositories whose unversioned references took their members from versions no one version is common to;

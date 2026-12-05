@@ -491,6 +491,19 @@ class ExpansionHealthTest(OCLTestCase):
         # a rebuild moves it to the newer release
         self.assertEqual(self.reason_codes(self.health()), {'ambiguous_members': 1})
 
+    def test_a_reference_the_system_version_gives_an_older_release_does_not_disagree_about_a_changed_mapping(self):
+        mapping, old, new, v1, v2 = self.changed_mapping()
+        # as a release made with a lock writes it: a rebuild picks v1 again
+        self.expansion.parameters = {**self.expansion.parameters, 'system-version': f'{self.source.uri}|v1'}
+        self.expansion.save()
+        self.expansion.evaluated_source_versions.add(v1)
+        self.expansion.explicit_source_versions.add(v2)
+        self.mapping_reference(mapping, old)
+        self.mapping_reference(mapping, new, version='v2')
+        self.expansion.mappings.remove(old)
+
+        self.assertEqual(self.health()['reasons'], [])
+
     @patch('core.common.models.delete_s3_objects', Mock())
     def test_a_reference_whose_named_release_is_gone_still_disagrees_about_a_mapping(self):
         mapping, _, new, v1, v2 = self.changed_mapping()
