@@ -14,7 +14,7 @@ from core.collections.health import (
 from core.collections.constants import EXPANSION_HEALTH_RECHECK_WINDOW_SECONDS
 from core.collections.models import Collection, CollectionReference, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
-from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
+from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, HEAD
 from core.common.tasks import seed_children_to_new_version, recheck_expansion_health, compute_expansion_health
 from core.common.tests import OCLTestCase, OCLAPITestCase
 from core.concepts.models import Concept
@@ -525,6 +525,19 @@ class ExpansionHealthTest(OCLTestCase):
                 self.assertEqual(
                     self.reason_codes(self.changed_mapping_with_system_version(bare_entry)), {'ambiguous_members': 1})
                 transaction.set_rollback(True)
+
+    def test_a_bare_system_version_entry_that_resolves_to_head_names_no_version(self):
+        self.source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='sources'))
+        release = self.release('v1')
+        release.retired = True
+        release.save()
+        for entry in (self.source.uri, f'{self.source.uri}?q=/test'):
+            with self.subTest(entry):
+                self.assertEqual(
+                    [version.version for _, version in Expansion.resolve_system_version_entries(entry)], [HEAD])
+                self.expansion.parameters = {**self.expansion.parameters, 'system-version': entry}
+                self.expansion.save()
+                self.assertEqual(ExpansionHealth(self.expansion).versions_given, set())
 
     def test_a_system_version_entry_does_not_count_for_a_value_set_reference(self):
         mapping, old, new, _, v2 = self.changed_mapping()
