@@ -1205,6 +1205,9 @@ class CollectionVersionExpansionReEvaluateView(CollectionVersionExpansionBaseVie
 
         if obj.is_processing:
             return Response({'detail': 'Expansion is already being processed'}, status=status.HTTP_409_CONFLICT)
+        # an export being written would list members from before and after, and be uploaded after the clean-up
+        if obj.is_default and obj.collection_version.is_exporting:
+            return Response({'detail': 'Collection version is being exported'}, status=status.HTTP_409_CONFLICT)
 
         obj.is_processing = True
         obj.save(update_fields=['is_processing', 'updated_at'])

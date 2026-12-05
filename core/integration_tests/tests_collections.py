@@ -6349,3 +6349,88 @@ class CollectionVersionPrivateHeadAccessTest(PrivateHeadVersionAccessMixin, OCLA
             response = self.client.head(
                 expansion.uri + suffix, HTTP_AUTHORIZATION=f'Token {self.outsider.get_token()}')
             self.assertEqual(response.status_code, 200, suffix)
+
+
+class ExportAfterReEvaluationTest(OCLAPITestCase):
+    """A re-evaluated default expansion can hold other members than its version's export file"""
+    def setUp(self):
+        super().setUp()
+        self.head = UserCollectionFactory(mnemonic='coll')
+        self.head_expansion = ExpansionFactory(collection_version=self.head)
+        self.head.expansion_uri = self.head_expansion.uri
+        self.head.save()
+        self.release = UserCollectionFactory(mnemonic='coll', user=self.head.user, version='r1', released=True)
+        self.release_expansion = ExpansionFactory(collection_version=self.release)
+        self.release.expansion_uri = self.release_expansion.uri
+        self.release.save()
+        self.token = self.head.created_by.get_token()
+
+    @staticmethod
+    def deleted_prefixes(service_mock):
+        return [call.args[0] for call in service_mock.return_value.delete_objects.call_args_list]
+
+    @patch('core.common.models.get_export_service')
+    def test_re_evaluating_a_release_s_default_expansion_deletes_its_export(self, service_mock):
+        seed_children_to_expansion(self.release_expansion.id, False, True)
+
+        # a release's export is served whatever its date, so the next request builds a new one
+        self.assertEqual(
+            self.deleted_prefixes(service_mock), [prefix for prefix, _ in self.release.get_export_key_prefixes()])
+
+    def test_the_export_is_deleted_while_the_expansion_is_still_processing(self):
+        # an export requested meanwhile waits until the expansion is processed, so the file it uploads then is kept
+        processing = []
+        self.release_expansion.is_processing = True  # as the re-evaluate view marks it
+        self.release_expansion.save()
+        with patch('core.collections.models.Collection.delete_export_keys', autospec=True, side_effect=lambda _: (
+                processing.append(Expansion.objects.get(id=self.release_expansion.id).is_processing))):
+            seed_children_to_expansion(self.release_expansion.id, False, True)
+
+        self.assertEqual(processing, [True])
+        self.assertFalse(Expansion.objects.get(id=self.release_expansion.id).is_processing)
+
+    @patch('core.common.models.get_export_service')
+    def test_re_evaluating_another_expansion_of_a_release_keeps_its_export(self, service_mock):
+        expansion = ExpansionFactory(collection_version=self.release, mnemonic='other')
+
+        seed_children_to_expansion(expansion.id, False, True)
+
+        self.assertEqual(self.deleted_prefixes(service_mock), [])
+
+    @patch('core.common.models.get_export_service')
+    def test_building_a_new_default_expansion_keeps_the_export(self, service_mock):
+        # only a re-evaluation can change what an existing export lists
+        seed_children_to_expansion(self.release_expansion.id, False)
+
+        self.assertEqual(self.deleted_prefixes(service_mock), [])
+
+    @patch('core.common.models.get_export_service')
+    def test_a_dry_run_of_a_rebuild_keeps_the_export(self, service_mock):
+        self.release_expansion.dry_run_rebuild()
+
+        self.assertEqual(self.deleted_prefixes(service_mock), [])
+
+    @patch('core.common.models.get_export_service')
+    def test_re_evaluating_head_s_default_expansion_moves_its_export_key(self, service_mock):
+        before = Collection.objects.get(id=self.head.id).last_child_removal_at
+
+        seed_children_to_expansion(self.head_expansion.id, False, True)
+
+        # HEAD's export is keyed on its last change, which the re-evaluation moves, so the old file stops being served
+        after = Collection.objects.get(id=self.head.id).last_child_removal_at
+        self.assertIsNotNone(after)
+        self.assertTrue(before is None or after > before)
+        self.assertEqual(self.deleted_prefixes(service_mock), [])
+
+    @patch('core.collections.views.seed_children_to_expansion', Mock(__name__='seed_children_to_expansion'))
+    def test_re_evaluate_answers_409_while_the_version_is_exporting(self):
+        other = ExpansionFactory(collection_version=self.release, mnemonic='other')
+        with patch('core.collections.models.Collection.is_exporting', new_callable=PropertyMock, return_value=True):
+            response = self.client.post(
+                self.release_expansion.url + 're-evaluate/', HTTP_AUTHORIZATION='Token ' + self.token)
+            other_response = self.client.post(other.url + 're-evaluate/', HTTP_AUTHORIZATION='Token ' + self.token)
+
+        # the export would be written from the members before and after, and uploaded after the clean-up
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(Expansion.objects.get(id=self.release_expansion.id).is_processing)
+        self.assertEqual(other_response.status_code, 204)

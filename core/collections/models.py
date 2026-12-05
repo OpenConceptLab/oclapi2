@@ -2091,6 +2091,17 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         if version:
             version.update_children_counts()
 
+    def delete_version_export(self):
+        """
+        After this default expansion is re-evaluated, its released version's export file may list other members, and
+        it's served whatever its date, so it's deleted and the next request builds a new one. HEAD's file is keyed on
+        its last change, which the re-evaluation's removals move.
+        """
+        # read again: this may have become the default expansion since it was loaded
+        version = Collection.objects.filter(id=self.collection_version_id, expansion_uri=self.uri).first()
+        if version and not version.is_head:
+            version.delete_export_keys()
+
     @property
     def expansion(self):
         return self.mnemonic
