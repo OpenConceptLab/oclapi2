@@ -36,7 +36,7 @@ from core.collections.imports import ValueSetImports, version_parameters, PROPAG
 from core.collections.version_rules import DEFAULT_VALUESET_VERSION, FORCE_SYSTEM_VERSION, VersionRules, \
     canonical_key, entries_of, held_apart, repository_key, repository_of
 from core.collections import filters as database_filters
-from core.collections.member_versions import MemberVersions, VERSIONS_MATCH
+from core.collections.member_versions import MemberVersions, VERSIONS_MATCH, ids_of
 from core.common.versions import is_wildcard, matches, newest
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
 from core.collections.parsers import CollectionReferenceParser
@@ -2852,7 +2852,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         with transaction.atomic():  # a re-add that runs again finds its includes by what's saved for them
             for saved, selected, roots in (
                     (reference.concepts, concepts, only['concepts']), (reference.mappings, mappings, only['mappings'])):
-                saved.remove(*saved.filter(versioned_object_id__in=roots))
+                saved.remove(*ids_of(saved, roots))
                 saved.add(*selected)
 
     def delete_expressions(self, expressions):  # Deprecated: Old way, must use delete_references instead
@@ -3289,7 +3289,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 # an exclusion that leaves the members found keeps what's saved: without the rules that applies to all
                 is_saved = should_write_back and ref.id and not kept.leaves_found(ref)
                 if is_saved and (ref_system_versions or ref.system or is_valueset_only):
-                    self.save_selected(ref, _concepts, _mappings, only)
+                    self.save_selected(ref, _concepts, _mappings, kept.only)
                     is_resolved = not ref.unapplied_valuesets and not unapplied_filters and (ref_system_versions or (
                         is_valueset_only and (_explicit_valueset_versions or _evaluated_valueset_versions)))
                     (resolved_ref_ids if is_resolved else unresolved_ref_ids).append(ref.id)

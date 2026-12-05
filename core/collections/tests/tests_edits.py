@@ -10,6 +10,7 @@ an expansion can record. `live` has no release, so it's read at its HEAD, which 
 filter or a cascade there, would select more if it were evaluated again.
 """
 import random
+import re
 from functools import partial
 
 from django.db import connection, transaction
@@ -455,7 +456,8 @@ class RemovalTest(EditsTestMixin, OCLTestCase):
         selected = readd.call_args.args[2]
         self.assertTrue(selected['concepts'] and selected['mappings'])
         with patch.object(type(cascade.mappings), 'add', side_effect=ValueError), self.assertRaises(ValueError):
-            Expansion.save_selected(cascade, [self.kept.id], [1], selected)
+            Expansion.save_selected(cascade, [self.kept.id], [1], {
+                rel: set(roots) for rel, roots in selected.items()})
         self.assertEqual(saved, [set(saved.values_list('id', flat=True)) for saved in (
             cascade.concepts, cascade.mappings)])
         readd_references_to_expansion_on_references_removal(self.expansion.id, removed_ids, selected)
@@ -522,6 +524,38 @@ class RemovalTest(EditsTestMixin, OCLTestCase):
         self.assertTrue(Task.objects.filter(id=failed.id).exists())
         whole.clear_superseded_readd_references_tasks()
         self.assertFalse(Task.objects.filter(id=failed.id).exists())
+
+
+class LargeExpansionTest(EditsTestMixin, OCLTestCase):
+    """What a query sends or reads must not grow with the square of the members (200,000 memberships took minutes)"""
+
+    def statements(self, edit):
+        with CaptureQueriesContext(connection) as queries:
+            edit()
+        return [query['sql'] for query in queries.captured_queries]
+
+    def test_no_statement_compares_the_memberships_with_each_other(self):
+        self.stored_from(*TWO_VERSIONS, {'version': '1.0.0', 'code': 'code1'})
+        for edit in (lambda: self.add(('2.0.0', 'code2')), lambda: self.remove(code='code1'), self.rebuild):
+            statements = [sql for sql in self.statements(edit) if MEMBERSHIPS_TABLE in sql]
+            self.assertTrue(statements)
+            self.assertEqual([sql for sql in statements if 'NOT (' in sql or 'EXISTS' in sql], [])
+
+    def test_a_removal_s_task_sends_its_list_once(self):
+        """Not with the queries of each reference left that it evaluates: none of these selects `alone`"""
+        self.live_source()
+        alone = ConceptFactory(parent=self.live, mnemonic='alone')
+        cascades = [{'system': LIVE, 'code': 'kept', 'cascade': cascade} for cascade in (
+            'sourcetoconcepts', 'sourcemappings', {'method': 'sourcetoconcepts', 'cascade_levels': 1})]
+        sent = []
+        for others in (cascades[:1], cascades):
+            with transaction.atomic():
+                self.stored_from(*TWO_VERSIONS, {'system': LIVE}, *others)
+                sent.append(len([sql for sql in self.statements(lambda: self.remove(system=LIVE, code=None))
+                                 if re.search(rf'versioned_object_id" IN \([^)]*\b{alone.id}\b', sql)]))
+                transaction.set_rollback(True)
+        self.assertTrue(sent[0])
+        self.assertEqual(sent[0], sent[1])
 
 
 class SwitchOffTest(EditsTestMixin, OCLTestCase):

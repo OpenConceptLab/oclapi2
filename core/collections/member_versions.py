@@ -76,6 +76,11 @@ def holdable(codes):
     return [code for code in codes if '\x00' not in code]
 
 
+def ids_of(resources, roots):
+    """The ids of the concepts or mappings (a queryset) whose versioned object is one of these"""
+    return [resource_id for resource_id, root in resources.values_list('id', 'versioned_object_id') if root in roots]
+
+
 def versions_match(parameters):
     """An expansion's versionsMatch: 'true', 'false', or None when it gives neither"""
     from core.collections.models import ExpansionParameters
@@ -221,7 +226,7 @@ class MemberVersions:
         self.given_ids = set(given_ids)  # an add's own references: the others are the collection's other exclusions
         self.kept_to = None  # an edit's, under the rules: the last id of the memberships it found
         # after a removal, {'concepts': versioned object ids, 'mappings': the same}: the only ones its includes bring in
-        self.only = only
+        self.only = only and {rel: set(roots) - {None} for rel, roots in only.items()}
         self.version_rules = None  # the build's VersionRules, once it has them
         self.on = None
         # an add under rules other than those it was built under: Expansion.add_references rebuilds it
@@ -311,15 +316,16 @@ class MemberVersions:
             'id', flat=True)) if concept_ids and self.leaves_found(exclusion) else concept_ids
 
     def wanted(self, concepts, mappings):
-        """Of what an include selected (querysets), what the build takes (`only`)"""
-        return (concepts, mappings) if self.only is None else (
-            concepts.filter(versioned_object_id__in=self.only['concepts']),
-            mappings.filter(versioned_object_id__in=self.only['mappings']))
+        """Of what an include selected (querysets), what the build takes (`only`: it can be most of a large source's, so
+        it's compared here, not sent with each reference's query)"""
+        return (concepts, mappings) if self.only is None else tuple(
+            found.model.objects.filter(id__in=ids_of(found, self.only[rel]))
+            for rel, found in (('concepts', concepts), ('mappings', mappings)))
 
     def wanted_ids(self, concept_ids):
         from core.concepts.models import Concept
-        return concept_ids if self.only is None else set(Concept.objects.filter(
-            id__in=concept_ids, versioned_object_id__in=self.only['concepts']).values_list('id', flat=True))
+        return concept_ids if self.only is None else set(
+            ids_of(Concept.objects.filter(id__in=concept_ids), self.only['concepts']))
 
     @cached_property
     def is_whole(self):
@@ -550,11 +556,11 @@ class MemberVersions:
                     newest[concept] = row
             kept = newest
         kept_ids = {row[0] for row in kept.values()}
-        self.memberships.filter(id__in=[row[0] for row in rows if row[0] not in kept_ids]).delete()
         # a member with no membership (its version was deleted) stays, its version not known
         unknown = set() if self.from_scratch else set(self.expansion.concepts.values_list('id', flat=True)) - {
             row[1] for row in rows}
-        self.expansion.concepts.set({row[1] for row in kept.values()} | unknown)
+        self.memberships.filter(id__in=[row[0] for row in rows if row[0] not in kept_ids]).delete()
+        self.expansion.concepts.set(unknown.union(self.memberships.values_list('concept_id', flat=True)))
 
     # --- value sets ---
     def imported(self, reference):
