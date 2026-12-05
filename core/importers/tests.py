@@ -5275,6 +5275,45 @@ class ImportTaskTest(OCLTestCase):
         self.assertEqual(result.id, 'task-id')
         self.assertIs(import_task.import_async_result, result)  # cached on second access
 
+    def test_time_finished_from_ready_import_async_result(self):
+        import_task = ImportTask()
+        import_task.import_async_result = Mock(
+            ready=Mock(return_value=True), result={'time_finished': 'sometime'}
+        )
+        self.assertEqual(import_task.time_finished, 'sometime')
+
+    def test_an_import_the_previous_finisher_ended_keeps_its_summary(self):
+        import_task = ImportTask(subtask_ids=['a'])
+        import_task.import_async_result = Mock(ready=Mock(return_value=True), result={
+            'time_finished': 'sometime', 'final_summary': {'total': 2, 'processed': 2, 'created': 2}})
+
+        self.assertEqual((import_task.summary.processed, import_task.summary.created), (2, 2))
+
+    @patch('core.importers.importer.AsyncResult')
+    def test_a_finisher_run_again_counts_the_subtasks_whatever_the_previous_one_returned(self, async_result_mock):
+        subtasks = {'a': Mock(ready=Mock(return_value=True), result=[CREATED, CREATED]),
+                    'b': Mock(ready=Mock(return_value=False))}
+        async_result_mock.side_effect = lambda task_id: subtasks[task_id]
+        for subtask_ids, state in ((['a'], SUCCESS), (['a', 'b'], FAILURE)):  # all ended, or one never started
+            lines = [[['Concept', '', 0, 2]], [['Mapping', '', 0, 1]]][:len(subtask_ids)]
+            import_task = ImportTask(subtask_ids=subtask_ids, subtask_lines=lines)
+            import_task.import_async_result = Mock(ready=Mock(return_value=True), result={
+                'time_finished': 'sometime', 'final_summary': {'total': 2, 'processed': 2, 'created': 2}})
+            task = Task.new(username='ocladmin', state=SUCCESS)
+
+            import_task.finish(task)  # as a redelivered message would run it
+
+            task.refresh_from_db()
+            self.assertEqual((task.state, task.json_result['summary']['created']), (state, 2))
+        self.assertIn('The import stopped before Mapping 1 to 1.', task.report_result)
+
+    def test_time_finished_of_a_lost_finisher(self):
+        import_task = ImportTask()
+        import_task.import_async_result = Mock(ready=Mock(return_value=True), result=WorkerLostError('Lost'))
+
+        self.assertIsNone(import_task.time_finished)
+        self.assertEqual(import_task.summary.processed, 0)
+
     def test_time_finished_setter(self):
         import_task = ImportTask()
         import_task.time_finished = 'explicit-value'

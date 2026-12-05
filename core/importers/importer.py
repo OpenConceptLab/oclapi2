@@ -137,6 +137,7 @@ class ImportTask(BaseModel):
     initial_summary: ImportTaskSummary = ImportTaskSummary()
     _ready_subtasks: int = PrivateAttr(default=0)  # counted with the summary, as is whether one of them failed
     _has_failed_subtask: bool = PrivateAttr(default=False)
+    _ending: bool = PrivateAttr(default=False)  # finish() counts the subtasks, whatever an earlier finisher returned
 
     @staticmethod
     def import_task_from_async_result(async_result: AsyncResult):
@@ -176,7 +177,12 @@ class ImportTask(BaseModel):
     @computed_field
     @property
     def time_finished(self) -> datetime:
-        return self._time_finished
+        if self._time_finished:
+            return self._time_finished
+        if self.import_async_result and self.import_async_result.ready():  # an import the previous finisher ended
+            self._time_finished = get(self.import_async_result.result, 'time_finished')
+            return self._time_finished
+        return None
 
     @time_finished.setter
     def time_finished(self, value):
@@ -185,6 +191,9 @@ class ImportTask(BaseModel):
     @computed_field
     @cached_property
     def summary(self) -> ImportTaskSummary:  # pylint: disable=too-many-branches
+        if not self._ending and self.import_async_result and self.import_async_result.ready() and \
+                get(self.import_async_result.result, 'final_summary'):  # the previous finisher's, while it's kept
+            return ImportTaskSummary(**self.import_async_result.result['final_summary'])
         summary = self.initial_summary.copy()
 
         if not self.import_async_result:
@@ -257,6 +266,7 @@ class ImportTask(BaseModel):
         Ends the import: its result is saved with its task, since the subtasks' expire. It failed if a subtask did: no
         later group was scheduled then, and the report names the lines left out. A cancelled import stays cancelled.
         """
+        self._ending = True
         self.time_finished = timezone.now()
         summary = self.summary
         if self._ready_subtasks < len(self.subtask_ids):
