@@ -6,6 +6,7 @@ from django.db import IntegrityError
 from django.db.models import Q
 from django.http import Http404
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from drf_yasg import openapi
 from drf_yasg.utils import swagger_auto_schema
 from pydash import get
@@ -1203,11 +1204,24 @@ class CollectionVersionExpansionReEvaluateView(CollectionVersionExpansionBaseVie
     def post(self, request, **kwargs):  # pylint: disable=unused-argument
         obj = self.get_object()
 
-        if obj.is_processing:
+        # marked in one update, so of two requests only one goes on, and only it can take the mark off
+        expansions = Expansion.objects.filter(id=obj.id)
+        if obj.is_processing or not expansions.filter(is_processing=False).update(
+                is_processing=True, updated_at=timezone.now()):
             return Response({'detail': 'Expansion is already being processed'}, status=status.HTTP_409_CONFLICT)
-
         obj.is_processing = True
-        obj.save(update_fields=['is_processing', 'updated_at'])
+        # an export being written would list members from before and after, and be uploaded after the clean-up. Marked
+        # first, and the version read after: an export marks itself before it waits for the expansion, so one of the
+        # two sees the other
+        try:
+            version = Collection.objects.get(id=obj.collection_version_id)
+            exporting = version.expansion_uri == obj.uri and version.is_exporting
+        except Exception:
+            expansions.update(is_processing=False)
+            raise
+        if exporting:
+            expansions.update(is_processing=False)
+            return Response({'detail': 'Collection version is being exported'}, status=status.HTTP_409_CONFLICT)
 
         result = self.perform_task(seed_children_to_expansion, (obj.id, True, True), queue='indexing')
 
