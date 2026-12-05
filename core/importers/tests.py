@@ -5644,6 +5644,22 @@ class ImportTypeTasksTest(OCLTestCase):
         self.assertEqual(resources['Source Version'], {'/a': 2})  # each version line seen, and built whole
         self.assertEqual([line['id'] for line in seed.version_lines], ['v9', 'v1'])
 
+    def test_a_seed_s_preflight_reads_a_line_s_values_as_its_subtasks_do(self):
+        line = b'{"type": "Source Version", "id": 1e2, "owner": "Regen", "source": 1.50}'
+        seed = Importer('id', '/a', 'ocladmin', 'Organization', 'Regen', 'default', isolated_version=True)
+        seed.categorize_resources(io.BytesIO(line), '/a', '', ['Source Version'], {})
+
+        subtask_line = next(ijson.items(io.BytesIO(line), '', multiple_values=True, use_float=True))
+        self.assertEqual(Source.get_import_target(seed.version_lines[0]), Source.get_import_target(subtask_line))
+        self.assertEqual(str(seed.version_lines[0]['source']), str(subtask_line['source']))
+        self.assertEqual(str(seed.version_lines[0]['id']), str(subtask_line['id']))
+
+        resources = {}  # a package's manifest can hold an integer no float holds
+        Importer('id', '/a', 'ocladmin', 'Organization', 'Regen', 'npm').categorize_resources(
+            io.BytesIO(b'{"resourceType": "CodeSystem", "buildId": 18446744073709551615}'), '/a', '', ['CodeSystem'],
+            resources)
+        self.assertEqual(resources['CodeSystem'], {'/a': 1})
+
     def test_only_a_seed_s_subtask_imports_an_ocl_line(self):
         content = '\n'.join(json.dumps(line) for line in (
             IsolatedVersionImportTest.concept('A'), {'resourceType': '', **IsolatedVersionImportTest.concept('B')},

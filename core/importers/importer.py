@@ -663,7 +663,9 @@ class Importer:
                 resources.update({resource_type: {}})
 
         try:
-            parser = ijson.parse(json_file, multiple_values=True, allow_comments=True)
+            # a seed's lines are built as its subtasks read them, for its preflight to check the values they import
+            parser = ijson.parse(
+                json_file, multiple_values=True, allow_comments=True, use_float=bool(self.isolated_version))
             builder = None  # the current resource, built whole only for a seeding import
             # Expect {"resourceType": ""}{"resourceType": ""} or {"type": ""}{"type": ""}
             kind = ResourceKind()
