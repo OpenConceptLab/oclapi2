@@ -491,6 +491,7 @@ class ExpansionHealthTest(OCLTestCase):
         # a rebuild moves it to the newer release
         self.assertEqual(self.reason_codes(self.health()), {'ambiguous_members': 1})
 
+    @patch('core.common.models.delete_s3_objects', Mock())
     def test_a_reference_whose_named_release_is_gone_still_disagrees_about_a_mapping(self):
         mapping, _, new, v1, v2 = self.changed_mapping()
         new.sources.add(v1)
