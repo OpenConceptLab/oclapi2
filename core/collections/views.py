@@ -1211,8 +1211,15 @@ class CollectionVersionExpansionReEvaluateView(CollectionVersionExpansionBaseVie
             return Response({'detail': 'Expansion is already being processed'}, status=status.HTTP_409_CONFLICT)
         obj.is_processing = True
         # an export being written would list members from before and after, and be uploaded after the clean-up. Marked
-        # first: an export marks itself before it waits for the expansion, so one of the two sees the other
-        if obj.is_default and obj.collection_version.is_exporting:
+        # first, and the version read after: an export marks itself before it waits for the expansion, so one of the
+        # two sees the other
+        try:
+            version = Collection.objects.get(id=obj.collection_version_id)
+            exporting = version.expansion_uri == obj.uri and version.is_exporting
+        except Exception:
+            expansions.update(is_processing=False)
+            raise
+        if exporting:
             expansions.update(is_processing=False)
             return Response({'detail': 'Collection version is being exported'}, status=status.HTTP_409_CONFLICT)
 

@@ -6430,6 +6430,19 @@ class ExportAfterReEvaluationTest(OCLAPITestCase):
 
         self.assertEqual(self.stored_keys(), keys)
 
+    def test_re_evaluating_an_expansion_that_was_the_default_deletes_its_own_export(self):
+        own = self.upload_release_exports()
+        other = ExpansionFactory(collection_version=self.release, mnemonic='other')
+        self.release.expansion_uri = other.uri
+        self.release.save()
+        kept = self.upload_release_exports()
+
+        seed_children_to_expansion(self.release_expansion.id, False, True)
+
+        # its files are served again whenever it's the default
+        self.assertNotEqual(own, kept)
+        self.assertEqual(self.stored_keys(), kept)
+
     def test_building_a_new_default_expansion_keeps_the_export(self):
         keys = self.upload_release_exports()
 
@@ -6473,6 +6486,28 @@ class ExportAfterReEvaluationTest(OCLAPITestCase):
 
         self.assertEqual(response.status_code, 409)
         self.assertTrue(Expansion.objects.get(id=stale.id).is_processing)
+
+    @patch('core.collections.views.seed_children_to_expansion', Mock(__name__='seed_children_to_expansion'))
+    def test_the_export_check_reads_the_version_after_the_mark(self):
+        stale = Expansion.objects.select_related('collection_version').get(id=self.release_expansion.id)
+        # an export that marks the version after the request loaded it
+        self.release.add_processing('export-task')
+        exporting = property(lambda version: 'export-task' in (version._background_process_ids or []))  # pylint: disable=protected-access
+
+        with patch('core.collections.views.CollectionVersionExpansionReEvaluateView.get_object', return_value=stale), \
+                patch.object(Collection, 'is_exporting', exporting):
+            response = self.client.post(
+                self.release_expansion.url + 're-evaluate/', HTTP_AUTHORIZATION='Token ' + self.token)
+
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(Expansion.objects.get(id=stale.id).is_processing)
+
+    def test_a_failed_export_check_takes_the_mark_off(self):
+        with patch('core.collections.models.Collection.is_exporting', new_callable=PropertyMock,
+                   side_effect=ConnectionError('backend down')), self.assertRaises(ConnectionError):
+            self.client.post(self.release_expansion.url + 're-evaluate/', HTTP_AUTHORIZATION='Token ' + self.token)
+
+        self.assertFalse(Expansion.objects.get(id=self.release_expansion.id).is_processing)
 
     @patch('core.collections.views.seed_children_to_expansion', Mock(__name__='seed_children_to_expansion'))
     def test_re_evaluate_answers_409_while_the_version_is_exporting(self):
