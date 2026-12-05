@@ -504,6 +504,36 @@ class ExpansionHealthTest(OCLTestCase):
 
         self.assertEqual(self.health()['reasons'], [])
 
+    def test_a_system_version_entry_that_names_no_version_does_not_count_as_naming_one(self):
+        mapping, old, new, v1, v2 = self.changed_mapping()
+        v2.retired = True
+        v2.save()
+        # it gives v1, the latest release that isn't retired, until a newer one comes
+        self.expansion.parameters = {**self.expansion.parameters, 'system-version': self.source.uri}
+        self.expansion.save()
+        self.expansion.evaluated_source_versions.add(v1)
+        self.expansion.explicit_source_versions.add(v2)
+        self.mapping_reference(mapping, old)
+        self.mapping_reference(mapping, new, version='v2')
+        self.expansion.mappings.remove(old)
+
+        self.assertEqual(self.reason_codes(self.health()), {'ambiguous_members': 1})
+
+    def test_a_system_version_entry_does_not_count_for_a_value_set_reference(self):
+        mapping, old, new, _, v2 = self.changed_mapping()
+        value_set = OrganizationCollectionFactory(organization=self.source.organization)
+        first = self.value_set_release(value_set, 'v1')
+        Expansion.objects.get(uri=first.expansion_uri).mappings.add(old)
+        self.value_set_reference(value_set.uri).mappings.add(old)
+        self.expansion.evaluated_collection_versions.add(first)
+        self.expansion.explicit_source_versions.add(v2)
+        self.mapping_reference(mapping, new, version='v2')
+        # system-version steers sources, not value sets
+        self.expansion.parameters = {**self.expansion.parameters, 'system-version': f'{value_set.uri}|v1'}
+        self.expansion.save()
+
+        self.assertEqual(self.reason_codes(self.health()), {'ambiguous_members': 1})
+
     @patch('core.common.models.delete_s3_objects', Mock())
     def test_a_reference_whose_named_release_is_gone_still_disagrees_about_a_mapping(self):
         mapping, _, new, v1, v2 = self.changed_mapping()

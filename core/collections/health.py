@@ -9,7 +9,7 @@ from django.utils.functional import cached_property
 
 from core.collections.constants import REFERENCE_VALUESET_NOT_EXPANDED, UNRESOLVED_FILTER_TYPE
 from core.common.constants import HEAD
-from core.common.utils import drop_version
+from core.common.utils import drop_version, is_canonical_uri
 
 RULES_VERSION = 5
 
@@ -444,21 +444,33 @@ class ExpansionHealth:
         return not reference.is_versionless_expression or (not reference.system and all(
             reference.is_explicit_valueset(valueset) for valueset in reference.valueset or [] if valueset))
 
+    @staticmethod
+    def names_entry_version(entry):
+        """Whether a system-version entry names its version (url|version, or an OCL path with one), which every build
+        then takes, rather than leaving it to the latest release"""
+        from core.collections.evaluation import ExpansionEvaluation
+        url, version = ExpansionEvaluation.split_version(entry)
+        if version or is_canonical_uri(url):
+            return bool(version)
+        path = url if url.endswith('/') else url + '/'
+        return drop_version(path) != path
+
     @cached_property
     def versions_given(self):
-        """{(repository URL, version)} that the expansion's system-version gives references that name no version, at
-        every build: a release made with a lock writes its locks there"""
+        """{(repository URL, version)} that the expansion's system-version names for references that name no version: a
+        release made with a lock writes its locks there"""
         from core.collections.models import Expansion, ExpansionParameters
         value = str(ExpansionParameters.get_system_version(self.expansion.parameters) or '')
         namespace = Expansion.get_system_version_namespace(self.collection_version.parent_url)
-        return {(repo_url, requested) for _, repo_url, requested in Expansion.get_system_version_entry_repos(
-            value, namespace) if requested}
+        return {(repo_url, requested) for entry, repo_url, requested in Expansion.get_system_version_entry_repos(
+            value, namespace) if requested and self.names_entry_version(entry)}
 
     def names_found_versions(self, reference_id):
-        """Whether it names the versions it resolves to, or the expansion's system-version gives it them, and they're
-        there: a named version can be deleted"""
+        """Whether it names the versions it resolves to, or it has a system and the expansion's system-version names
+        them, and they're there: a named version can be deleted"""
         versions = self._resolved.get(reference_id)
-        return bool(versions) and (self.names_versions(self.include_references[reference_id]) or all(
+        reference = self.include_references[reference_id]
+        return bool(versions) and (self.names_versions(reference) or bool(reference.system) and all(
             (drop_version(version.uri), version.version) in self.versions_given for version in versions))
 
     def get_inconsistent_repositories(self):
