@@ -46,7 +46,8 @@ from core.common.utils import decode_string, startswith_temp_version, get_bulk_i
 from core.concepts.documents import ConceptDocument, MappedCodes
 from core.concepts.models import Concept, HierarchicalConcepts
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
-from core.importers.constants import IMPORT_TYPE_DELETE_LINE, IMPORT_TYPE_OCL_LINES
+from core.importers.constants import IMPORT_STOPPED_WHILE_PREPARED, IMPORT_TYPE_LINE_TYPE, IMPORT_TYPE_DELETE_LINE, \
+    IMPORT_TYPE_OCL_LINES
 from core.importers.importer import ImporterSubtask, ImportTask, ImportTaskSummary, Importer, ResourceImporter
 from core.importers.input_parsers import ImportContentParser
 from core.importers.models import BulkImport, BulkImportInline, BulkImportParallelRunner, \
@@ -4898,6 +4899,8 @@ class BulkImportViewTest(OCLAPITestCase):
         self.assertEqual(post(b'{"resourceType": "CodeSystem"}', 'default').status_code, 202)
         self.assertEqual(
             post(b'{"type": "Organization", "resourceType": "StructureDefinition"}', 'default').status_code, 202)
+        for content in (b'{"type": "concept"}', b'{"type": "Concept", "resourceType": ""}'):
+            self.assertEqual(post(content, 'default').status_code, 400)
         self.assertEqual(post(b'PK\x03\x04 a package', 'npm').status_code, 202)
 
     @patch('core.importers.views.bulk_import_new')
@@ -5378,6 +5381,8 @@ class ImportTypeTasksTest(OCLTestCase):
             bulk_import_new.push_request(id=task.id)  # as a worker runs it, but for its lock, which needs Redis
             try:
                 with patch('core.importers.importer.bulk_import_queue') as queue_mock:
+                    queue_mock.si.return_value.apply_async.side_effect = lambda **_: setattr(
+                        self, 'recorded_plan', Task.objects.get(id=task.id).result_all)
                     result = bulk_import_new.run(*args)
             finally:
                 bulk_import_new.pop_request()
@@ -5455,21 +5460,49 @@ class ImportTypeTasksTest(OCLTestCase):
         self.assertEqual(data['summary']['failed'], 2)
         self.assertIn('Worker exited prematurely', data['message'])
 
-    def test_an_import_whose_own_task_loses_its_worker_fails(self):
+    @patch('core.tasks.models.QueueOnce.once_backend', new_callable=PropertyMock)
+    def test_an_import_whose_own_task_loses_its_worker_fails(self, once_backend_mock):
         task = Task.new(username='ocladmin', state=STARTED)
         other = Task.new(username='ocladmin', state=STARTED)
         lost = WorkerLostError('Worker exited prematurely: signal 9 (SIGKILL) Job: 1.')
+        args = ['/a.json', 'ocladmin', 'Organization', 'Regen', 'default', None, True]
 
-        task_failure.send(sender=bulk_import_new, task_id=task.id, exception=lost, args=[], kwargs={}, einfo=None)
+        task_failure.send(sender=bulk_import_new, task_id=task.id, exception=lost, args=args, kwargs={}, einfo=None)
         task_failure.send(sender=bulk_import_new, task_id=other.id, exception=Exception('x'), args=[], kwargs={})
         task_failure.send(sender=import_finisher, task_id=other.id, exception=lost, args=[], kwargs={})
+
+        once_backend_mock.return_value.clear_lock.assert_called_once_with(bulk_import_new.get_key(args, {}))
 
         task.refresh_from_db()
         self.assertEqual(task.state, FAILURE)
         self.assertIsNotNone(task.finished_at)
         self.assertEqual(task.error_message, str(lost))
+        self.assertEqual(task.message, IMPORT_STOPPED_WHILE_PREPARED.format(lost))
+        self.assertEqual(task.report_result, task.message)
         other.refresh_from_db()
         self.assertEqual(other.state, STARTED)  # its own process records any other failure, with Task.on_failure
+
+    def test_the_import_s_task_records_its_plan_before_any_subtask_is_queued(self):
+        task = self.run_import(self.get_lines(['A', 'B'], 'v1'), finish=False)
+
+        for key in ('import_task', 'subtask_ids', 'subtask_lines'):
+            self.assertEqual(self.recorded_plan[key], task.result_all[key])
+        self.assertEqual(len(self.recorded_plan['subtask_ids']), 4)
+
+    @patch('core.tasks.models.QueueOnce.once_backend', Mock())
+    def test_an_import_whose_own_task_loses_its_worker_after_queuing_its_subtasks_ends_with_them(self):
+        task = self.run_import(self.get_lines(['A', 'B'], 'v1'), finish=False)
+        Task.objects.filter(id=task.id).update(state=STARTED, result=json.dumps(self.recorded_plan))
+        lost = WorkerLostError('Worker exited prematurely: signal 9 (SIGKILL) Job: 1.')
+
+        task_failure.send(sender=bulk_import_new, task_id=task.id, exception=lost, args=['/a.json', 'ocladmin',
+                                                                                       'Organization', 'Regen'], kwargs={})
+        import_finisher.si(task.id)()
+
+        task.refresh_from_db()
+        self.assertEqual(task.state, SUCCESS)
+        self.assertEqual(task.json_result['summary']['created'], 5)
+        self.assertTrue(Source.objects.filter(mnemonic='LOINC', version='v1').exists())
 
     def test_an_import_scheduled_before_its_lines_were_recorded_still_ends(self):
         task = Task.new(username='ocladmin', state=SUCCESS)
@@ -5515,13 +5548,15 @@ class ImportTypeTasksTest(OCLTestCase):
         task.refresh_from_db()
         self.assertEqual(task.state, REVOKED)
 
-    def test_the_finisher_waits_until_the_import_s_task_has_recorded_its_parts(self):
-        task = Task.new(username='ocladmin', state=STARTED)
+    def test_the_finisher_waits_until_the_import_s_own_task_has_ended(self):
+        task = self.run_import(self.get_lines(['A', 'B'], 'v1'), finish=False)
+        Task.objects.filter(id=task.id).update(state=STARTED)  # with its plan recorded
 
         with patch.object(import_finisher, 'retry', side_effect=Retry()) as retry_mock, self.assertRaises(Retry):
             import_finisher.si(task.id)()
 
         retry_mock.assert_called_once()
+        task = Task.new(username='ocladmin', state=STARTED)
         for state in (FAILURE, SUCCESS):  # the import ended before it scheduled any part
             Task.objects.filter(id=task.id).update(state=state)
             self.assertIsNone(import_finisher.si(task.id)())
@@ -5538,8 +5573,9 @@ class ImportTypeTasksTest(OCLTestCase):
         self.assertFalse(Source.objects.filter(mnemonic='LOINC').exists())
 
     def test_fhir_resources_are_not_taken_for_ocl_lines(self):
-        """resourceType makes a resource FHIR's, before or after its type"""
-        for import_type, resource_types in (('default', ['CodeSystem', 'Concept']), ('npm', ['CodeSystem'])):
+        """A non-empty resourceType makes a resource FHIR's, before or after its type"""
+        resource_types = ['CodeSystem', 'ValueSet', 'ConceptMap', *ResourceImporter.get_resource_types()]
+        for import_type in ('default', 'npm'):
             for profile in (b'{"resourceType": "StructureDefinition", "type": "Organization"}',
                             b'{"type": "Organization", "resourceType": "StructureDefinition"}'):
                 importer = Importer('id', '/a', 'ocladmin', 'Organization', 'Regen', import_type)
@@ -5548,15 +5584,46 @@ class ImportTypeTasksTest(OCLTestCase):
                 importer.categorize_resources(
                     io.BytesIO(profile + b'{"resourceType": "CodeSystem"}'), '/a', '', resource_types, resources)
 
+                self.assertEqual(resources['Organization'], {})  # nor taken for an OCL organization
                 self.assertEqual(resources['CodeSystem'], {} if import_type == 'npm' else {'/a': 1})
                 self.assertFalse(Importer.starts_with_ocl_line(io.BytesIO(profile)))
 
-        for line in (b'{"id": "A", "type": "Concept"}', b'{"type": "Concept", "extras": {"resourceType": "x"}}'):
+    def test_ocl_lines_are_known_by_their_type_whatever_its_case_and_an_empty_resource_type(self):
+        for line in (b'{"id": "A", "type": "Concept"}', b'{"type": "Concept", "extras": {"resourceType": "x"}}',
+                     b'{"type": "concept"}', b'{"type": "Concept", "resourceType": ""}',
+                     b'{"resourceType": null, "type": "Concept"}'):
             self.assertTrue(Importer.starts_with_ocl_line(io.BytesIO(line + b'{"resourceType": "CodeSystem"}')))
             for import_type in ('default', 'npm'):
                 with self.assertRaisesMessage(ValidationError, IMPORT_TYPE_OCL_LINES):
                     Importer('id', '/a', 'ocladmin', 'Organization', 'Regen', import_type).categorize_resources(
                         io.BytesIO(line), '/a', '', ['CodeSystem'], {})
+
+    def test_a_seed_refuses_an_ocl_line_whose_type_is_written_otherwise(self):
+        self.run_import(self.get_lines(['A', 'B'], 'v1'))
+        lines = self.get_lines(['A', 'C'], 'v2')
+        lines.insert(2, {**IsolatedVersionImportTest.concept('B'), 'type': 'concept', '__action': 'DELETE'})
+
+        with self.assertRaisesMessage(ValidationError, IMPORT_TYPE_LINE_TYPE):
+            self.run_import(lines)
+
+        self.assertFalse(Source.objects.filter(mnemonic='LOINC', version='v2').exists())
+        self.assertEqual(
+            sorted(Source.objects.get(mnemonic='LOINC', version='HEAD').concepts.filter(
+                id=F('versioned_object_id')).values_list('mnemonic', flat=True)),
+            ['A', 'B'])
+
+    def test_a_subtask_reads_each_resource_by_its_kind(self):
+        content = '\n'.join(json.dumps(line) for line in (
+            {'resourceType': 'StructureDefinition', 'type': 'Concept', 'id': 'profile'},
+            IsolatedVersionImportTest.concept('A'), {'type': 'Concept', 'resourceType': 'CodeSystem', 'id': 'cs'},
+            IsolatedVersionImportTest.concept('B'), IsolatedVersionImportTest.concept('C')))
+        subtask = ImporterSubtask('path', 'ocladmin', 'Organization', 'Regen', 'Concept', [])
+
+        with patch.object(ResourceImporter, 'import_resource', return_value=CREATED) as import_resource_mock:
+            results = subtask.import_resource(io.BytesIO(content.encode()), 'a.json', 1, 3)
+
+        self.assertEqual(results, [CREATED, CREATED])
+        self.assertEqual([call[0][0]['id'] for call in import_resource_mock.call_args_list], ['B', 'C'])
 
     def test_a_delete_line_fails_and_counts_as_one_of_its_part_s_lines(self):
         lines = [json.dumps(line) for line in (
@@ -5888,9 +5955,10 @@ class ImporterTest(OCLTestCase):
         # exclude `summary`) evaluates both import_async_result (reconstructed via result_from_tuple)
         # and, for each subtask id, AsyncResult(...).ready() -- both would hit a real celery result
         # backend (redis) if not mocked, and CI doesn't run redis.
-        task_result = Mock()
-        task_result.as_tuple.return_value = (('the-id', None), None)
-        schedule_tasks_mock.return_value = (task_result, ['sub-1'])
+        def schedule_tasks(_, import_task):
+            import_task.import_task, import_task.subtask_ids = (('the-id', None), None), ['sub-1']
+
+        schedule_tasks_mock.side_effect = schedule_tasks
         result_from_tuple_mock.return_value = Mock(ready=Mock(return_value=False))
         async_result_mock.return_value = Mock(ready=Mock(return_value=False))
 

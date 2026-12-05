@@ -37,7 +37,7 @@ from core.sources.constants import ISOLATED_VERSION_NEEDS_ONE_SOURCE_VERSION
 from core.common.tasks import import_finisher
 from core.code_systems.converter import CodeSystemConverter
 from core.common.utils import get_export_service
-from core.importers.constants import IMPORT_TYPE_DELETE_LINE, IMPORT_TYPE_OCL_LINES
+from core.importers.constants import IMPORT_TYPE_DELETE_LINE, IMPORT_TYPE_LINE_TYPE, IMPORT_TYPE_OCL_LINES
 from core.importers.models import SourceImporter, SourceVersionImporter, ConceptImporter, OrganizationImporter, \
     CollectionImporter, CollectionVersionImporter, MappingImporter, ReferenceImporter, ImportIndexer, CREATED, \
     UPDATED, FAILED, DELETED, NOT_FOUND, PERMISSION_DENIED, UNCHANGED, should_index_import, IsolatedVersionCommit, \
@@ -46,6 +46,7 @@ from core.orgs.models import Organization
 from core.sources.models import Source
 from core.users.models import UserProfile
 from core.collections.models import Collection
+from core.tasks.models import Task
 from core.code_systems.serializers import CodeSystemDetailSerializer
 from core.concept_maps.serializers import ConceptMapDetailSerializer
 from core.value_sets.serializers import ValueSetDetailSerializer
@@ -88,6 +89,39 @@ class ImportTaskSummary(BaseModel):
     failures: list = []
     dependencies: list = []
     dropped: dict | None = None
+
+
+def get_resource_kind(resource):
+    """A resource's type: its resourceType if it has one, a FHIR resource's, else its type, an OCL line's"""
+    resource_type = resource.get('resourceType')
+    return resource_type if resource_type and isinstance(resource_type, str) else resource.get('type')
+
+
+class ResourceKind:
+    """get_resource_kind, read from a stream of ijson events, one top-level resource after another"""
+    def __init__(self):
+        self.fhir_type = self.type = None
+
+    def read(self, prefix, event, value):
+        """Takes in an event. Returns whether it ends a resource, whose kind is then known."""
+        if not prefix and event == 'start_map':
+            self.fhir_type = self.type = None
+        elif event == 'string' and prefix == 'resourceType' and value:
+            self.fhir_type = value
+        elif event == 'string' and prefix == 'type':
+            self.type = value
+        return not prefix and event == 'end_map'
+
+    @property
+    def value(self):
+        return self.fhir_type or self.type
+
+    def get_ocl_type(self):
+        """The OCL type this resource is a line of, whatever the case it's written in, or None"""
+        if self.fhir_type or not self.type:
+            return None
+        return next((ocl_type for ocl_type in ResourceImporter.get_resource_types()
+                     if ocl_type.lower() == self.type.lower()), None)
 
 
 class ImportTask(BaseModel):
@@ -384,21 +418,20 @@ class Importer:
         self.index = should_index_import(self.index, sum(sum(files.values()) for files in resources.values()))
         tasks = self.prepare_tasks(resource_types, dependencies, resources)
         if tasks:
-            # In the future we will let the user approve the import before scheduling tasks.
-            task, subtask_ids = self.schedule_tasks(tasks)
-
             # Return the task id of the chain to track the end of execution.
             # We do not wait for the end of execution of tasks here to free up worker and memory.
             # It is also to be able to pick up running tasks in the event of restart and not having to handle restarting
             # the main task.
-            result = ImportTask(import_task=task.as_tuple(), subtask_ids=subtask_ids, time_started=time_started,
-                                subtask_lines=self.get_subtask_lines(tasks), dependencies=dependencies)
+            result = ImportTask(time_started=time_started, subtask_lines=self.get_subtask_lines(tasks),
+                                dependencies=dependencies)
 
             for _, files in resources.items():
                 for _, count in files.items():
                     result.initial_summary.total += count
 
             result.initial_summary.dependencies = dependencies
+            # In the future we will let the user approve the import before scheduling tasks.
+            self.schedule_tasks(tasks, result)
             return result.model_dump(exclude={'summary'})
 
         import_task = ImportTask(time_started=time_started, dependencies=dependencies)
@@ -555,7 +588,11 @@ class Importer:
             task_batch_size = self.MIN_BATCH_SIZE
         return task_batch_size
 
-    def schedule_tasks(self, tasks):
+    def schedule_tasks(self, tasks, import_task=None):
+        """
+        Queues the import's subtasks, and with them import_finisher. The import's task records its plan, `import_task`,
+        before any of it runs, so the finisher can end the import even if the process running this one is lost.
+        """
         subtask_ids = []
         group_queue = []
         for task in tasks:
@@ -581,12 +618,18 @@ class Importer:
         finisher.link_error(finisher.clone())  # once more if its own worker is lost
         group_queue.append(finisher)
 
+        # We pass the final task id to be able to track the end of execution and track progress.
+        final_task = AsyncResult(final_task_id)
+        if import_task:
+            import_task.import_task = final_task.as_tuple()
+            import_task.subtask_ids = subtask_ids
+            Task.objects.filter(id=self.task_id).update(
+                result=json.dumps(import_task.model_dump(exclude={'summary'}), default=str))
+
         # Celery cannot handle chain of groups that have hundreds of tasks thus we use a task that schedules
         # a group of tasks once the previous group is done.
         bulk_import_queue.si(group_queue).apply_async(queue='concurrent', link_error=finisher)
 
-        # We pass the final task id to be able to track the end of execution and track progress.
-        final_task = AsyncResult(final_task_id)
         return final_task, subtask_ids
 
     def is_importable_file(self, file_name):
@@ -602,53 +645,39 @@ class Importer:
         try:
             parser = ijson.parse(json_file, multiple_values=True, allow_comments=True)
             builder = None  # the current resource, built whole only for a seeding import
-            ocl_type = None  # of the current resource, unless a resourceType, before or after it, makes it FHIR's
-            is_fhir = is_counted = False
+            # Expect {"resourceType": ""}{"resourceType": ""} or {"type": ""}{"type": ""}
+            kind = ResourceKind()
             for prefix, event, value in parser:
                 builder = self.collect_seeding_line(builder, prefix, event, value)
-                if not prefix and event == 'start_map':
-                    ocl_type, is_fhir, is_counted = None, False, False
-                elif not prefix and event == 'end_map':
-                    if ocl_type and not self.isolated_version:
-                        raise ValidationError(IMPORT_TYPE_OCL_LINES)
+                is_read = kind.read(prefix, event, value)
+                if is_read or (kind.fhir_type and self.is_npm_import()):  # a package's file is one resource
+                    if is_read:
+                        self.check_line(kind)
+                    # Remember count of resources of the given type within a file
+                    if kind.value in resource_types:
+                        path_key = path + '/' + file_path if file_path else path
+                        resources[kind.value][path_key] = resources[kind.value].get(path_key, 0) + 1
                     if self.is_npm_import():
-                        break
-                # Expect {"resourceType": ""}{"resourceType": ""} or {"type": ""}{"type": ""}
-                if event == 'string' and (prefix in {'resourceType', 'type'}):
-                    if prefix == 'resourceType':
-                        ocl_type, is_fhir = None, True
-                    elif not is_fhir and value in ResourceImporter.get_resource_types():
-                        ocl_type = value
-                    # Categorize files based on resourceType
-                    if is_counted and self.is_npm_import():
-                        pass  # a package's file is one resource, read on only to see whether it's an OCL line
-                    elif value in resource_types:
-                        resource_type = resources.get(value)
-                        # Remember count of resources of the given type within a file
-                        if file_path:
-                            path_key = path + '/' + file_path
-                        else:
-                            path_key = path
-                        resource_type.update({path_key: resource_type.get(path_key, 0) + 1})
-                    is_counted = True
-
-                    if self.is_npm_import() and not ocl_type:  # Expect only one resource per file for npm
                         break
         except JSONError as json_error:
             raise JSONError(f'Failed to process {path}/{file_path}') from json_error
 
+    def check_line(self, kind):
+        """Refuses an OCL line, unless the import seeds a version and its type is written as the importers read it."""
+        ocl_type = kind.get_ocl_type()
+        if ocl_type and not self.isolated_version:
+            raise ValidationError(IMPORT_TYPE_OCL_LINES)
+        if ocl_type and ocl_type != kind.value:
+            raise ValidationError(IMPORT_TYPE_LINE_TYPE)
+
     @staticmethod
     def starts_with_ocl_line(file):
         """Whether a file's first resource is an OCL line: not a FHIR resource, nor a package, which isn't JSON."""
-        ocl_type = None
+        kind = ResourceKind()
         try:
             for prefix, event, value in ijson.parse(file, multiple_values=True, allow_comments=True):
-                if prefix == 'resourceType':
-                    return False
-                if prefix == 'type' and value in ResourceImporter.get_resource_types():
-                    ocl_type = value
-                elif not prefix and event == 'end_map':
-                    return bool(ocl_type)
+                if kind.read(prefix, event, value) or kind.fhir_type:
+                    return bool(kind.get_ocl_type())
         except (JSONError, UnicodeDecodeError):
             pass
         finally:
@@ -667,9 +696,9 @@ class Importer:
         if prefix or event != 'end_map':
             return builder
         line = builder.value
-        if line.get('type') == 'Source Version':
+        if get_resource_kind(line) == 'Source Version':
             self.version_lines.append(line)
-        elif line.get('type') in ('Concept', 'Mapping'):
+        elif get_resource_kind(line) in ('Concept', 'Mapping'):
             self.content_targets.add(Source.get_import_target(line))
             self.content_lines.append({key: line.get(key) for key in IsolatedVersionCommit.CONTENT_LINE_KEYS})
         return None
@@ -1043,8 +1072,7 @@ class ImporterSubtask:
         results = []
         write_refusals = BatchWriteRefusals()
         for resource in ijson.items(parse, '', multiple_values=True, allow_comments=True, use_float=True):
-            if resource.get('resourceType', None) == self.resource_type \
-                    or resource.get('type', None) == self.resource_type:
+            if get_resource_kind(resource) == self.resource_type:
 
                 error = f'Failed to import resource with id {resource.get("id", None)} from {self.path}/' \
                         f'{filepath} to {self.owner_type}/{self.owner} by {self.username}'
@@ -1089,14 +1117,12 @@ class ImporterSubtask:
         if start_index != 0:
             index = 0
             parse_events = ijson.parse(json_file, multiple_values=True, allow_comments=True, use_float=True)
+            kind = ResourceKind()
             for prefix, event, value in parse_events:
-                if event == 'string' and prefix in ('resourceType', 'type') and value == self.resource_type:
+                if kind.read(prefix, event, value) and kind.value == self.resource_type:
                     index += 1
-                    if index == start_index:
-                        # Move the pointer to the next json top-level object
-                        for prefix_inner, event_inner, _ in parse_events:
-                            if event_inner == 'end_map' and prefix_inner == '':
-                                return parse_events
+                    if index == start_index:  # the pointer is at the next json top-level object
+                        return parse_events
             # We should end up here only if no resources of the specified type
             return parse_events
 

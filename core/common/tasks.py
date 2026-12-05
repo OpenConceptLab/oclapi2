@@ -372,11 +372,11 @@ def import_finisher(self, task_id):
     task = Task.objects.filter(id=task_id).exclude(state=REVOKED).first()
     if not task:
         return
+    if task.state == STARTED:  # bulk_import_new still runs, and saves its result as it ends: subtasks can end before
+        raise self.retry()
     import_task = ImportTask.import_task_from_json(task.result_all)
     if import_task:
         import_task.finish(task)
-    elif task.state == STARTED:  # small subtasks can end before bulk_import_new has recorded which ones it scheduled
-        raise self.retry()
 
 
 @app.task(bind=True, retry_kwargs={'max_retries': 0})
