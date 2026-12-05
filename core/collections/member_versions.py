@@ -64,6 +64,7 @@ from core.common.versions import is_wildcard, matches, order_key
 
 VERSIONS_MATCH = 'versionsMatch'
 MEMBERSHIP_BATCH_SIZE = 5000
+MAX_ROOTS_IN_QUERY = 1000
 
 
 def fhir_spelling(code):
@@ -77,7 +78,10 @@ def holdable(codes):
 
 
 def ids_of(resources, roots):
-    """The ids of the concepts or mappings (a queryset) whose versioned object is one of these"""
+    """The ids of the concepts or mappings (a queryset) whose versioned object is one of these. Many are compared here:
+    sent with the queries of each reference a build evaluates, they took minutes"""
+    if len(roots) <= MAX_ROOTS_IN_QUERY:
+        return list(resources.filter(versioned_object_id__in=roots).values_list('id', flat=True))
     return [resource_id for resource_id, root in resources.values_list('id', 'versioned_object_id') if root in roots]
 
 
@@ -316,8 +320,7 @@ class MemberVersions:
             'id', flat=True)) if concept_ids and self.leaves_found(exclusion) else concept_ids
 
     def wanted(self, concepts, mappings):
-        """Of what an include selected (querysets), what the build takes (`only`: it can be most of a large source's, so
-        it's compared here, not sent with each reference's query)"""
+        """Of what an include selected (querysets), what the build takes (`only`)"""
         return (concepts, mappings) if self.only is None else tuple(
             found.model.objects.filter(id__in=ids_of(found, self.only[rel]))
             for rel, found in (('concepts', concepts), ('mappings', mappings)))
