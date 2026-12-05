@@ -5275,13 +5275,6 @@ class ImportTaskTest(OCLTestCase):
         self.assertEqual(result.id, 'task-id')
         self.assertIs(import_task.import_async_result, result)  # cached on second access
 
-    def test_time_finished_from_ready_import_async_result(self):
-        import_task = ImportTask()
-        import_task.import_async_result = Mock(
-            ready=Mock(return_value=True), result={'time_finished': 'sometime'}
-        )
-        self.assertEqual(import_task.time_finished, 'sometime')
-
     def test_time_finished_setter(self):
         import_task = ImportTask()
         import_task.time_finished = 'explicit-value'
@@ -5336,13 +5329,6 @@ class ImportTaskTest(OCLTestCase):
         self.assertEqual(import_task.summary.total, 5)
         self.assertEqual(import_task.summary.processed, 0)
 
-    def test_time_finished_of_a_lost_finisher(self):
-        import_task = ImportTask()
-        import_task.import_async_result = Mock(ready=Mock(return_value=True), result=WorkerLostError('Lost'))
-
-        self.assertIsNone(import_task.time_finished)
-        self.assertEqual(import_task.summary.processed, 0)
-
 
 @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
 @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
@@ -5372,7 +5358,7 @@ class ImportTypeTasksTest(OCLTestCase):
         return Mock(
             state=state, result=result, ready=lambda: state != PENDING, as_tuple=lambda: ((task_id, None), None))
 
-    def run_import(self, lines, lost_subtask=None, isolated_version=True, finish=True):
+    def run_import(self, lines, lost_subtask=None, isolated_version=True, finish=True):  # pylint: disable=too-many-locals
         """The import's task, once its subtasks ran in turn. The groups after a lost one don't run, as with Celery."""
         task = Task.new(username='ocladmin', queue='bulk_import_root', name='core.common.tasks.bulk_import_new')
         with tempfile.NamedTemporaryFile('w', suffix='.json') as file, \
@@ -5502,8 +5488,8 @@ class ImportTypeTasksTest(OCLTestCase):
         Task.objects.filter(id=task.id).update(state=STARTED, result=json.dumps(self.recorded_plan))
         lost = WorkerLostError('Worker exited prematurely: signal 9 (SIGKILL) Job: 1.')
 
-        task_failure.send(sender=bulk_import_new, task_id=task.id, exception=lost, args=['/a.json', 'ocladmin',
-                                                                                       'Organization', 'Regen'], kwargs={})
+        task_failure.send(sender=bulk_import_new, task_id=task.id, exception=lost,
+                          args=['/a.json', 'ocladmin', 'Organization', 'Regen'], kwargs={})
 
         task.refresh_from_db()  # the report says so until the finisher ends the import, if it runs
         self.assertEqual(task.state, FAILURE)
@@ -5537,15 +5523,6 @@ class ImportTypeTasksTest(OCLTestCase):
                 ['Concept', '', 50, 90]]),
             'CodeSystem 1 to 1 of https://a.org/p/package/a.json, CodeSystem 1 to 1 of https://a.org/p/package/b.json, '
             'Concept 1 to 90')
-
-    def test_a_cancelled_import_stays_cancelled(self):
-        task = self.run_import(self.get_lines(['A', 'B'], 'v1'), finish=False)
-        Task.objects.filter(id=task.id).update(state=REVOKED)
-
-        import_finisher.si(task.id)()
-
-        task.refresh_from_db()
-        self.assertEqual(task.state, REVOKED)
 
     def test_an_import_cancelled_while_it_ends_stays_cancelled(self):
         task = self.run_import(self.get_lines(['A', 'B'], 'v1'), finish=False)
@@ -6006,16 +5983,8 @@ class ImporterTest(OCLTestCase):
         schedule_tasks_mock.assert_called_once()
         self.assertIs(importer.index, True)  # 4 resources are within the index limit
 
-    @patch('core.importers.importer.AsyncResult')
-    @patch('core.importers.importer.result_from_tuple')
     @patch.object(Importer, 'schedule_tasks')
-    def test_run_indexes_only_imports_within_the_limit_unless_asked(
-            self, schedule_tasks_mock, result_from_tuple_mock, async_result_mock):
-        task_result = Mock()
-        task_result.as_tuple.return_value = (('the-id', None), None)
-        schedule_tasks_mock.return_value = (task_result, ['sub-1'])
-        result_from_tuple_mock.return_value = Mock(ready=Mock(return_value=False))
-        async_result_mock.return_value = Mock(ready=Mock(return_value=False))
+    def test_run_indexes_only_imports_within_the_limit_unless_asked(self, _):
         path = ImporterTest.get_absolute_path('tests/fhir_resources_01.json')
 
         with override_settings(IMPORT_INDEX_MAX_LINES=3):

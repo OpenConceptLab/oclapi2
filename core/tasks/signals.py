@@ -22,11 +22,11 @@ def on_task_done(sender=None, headers=None, body=None, **kwargs):  # pylint: dis
 
 
 @task_failure.connect
-def on_import_worker_lost(sender=None, task_id=None, exception=None, args=None, kwargs=None, einfo=None, **_):
+def on_import_worker_lost(sender=None, task_id=None, exception=None, args=None, kwargs=None, **_):
     """
     The worker's main process sends this when the process running an import's own task is lost, as Task.on_failure,
-    which runs in that process, can't record it: the import then fails, rather than staying STARTED. Its lock, which that
-    process would have released, is released too, so the same import can be sent again.
+    which runs in that process, can't record it: the import then fails, rather than staying STARTED. Its lock, which
+    that process would have released, is released too, so the same import can be sent again.
     """
     from core.common.tasks import bulk_import_new
     from core.importers.constants import IMPORT_STOPPED_WHILE_PREPARED
@@ -42,5 +42,5 @@ def on_import_worker_lost(sender=None, task_id=None, exception=None, args=None, 
                 task.result = json.dumps({**result, 'detailed_summary': message, 'report': message}, default=str)
                 task.state = FAILURE
                 task.finished_at = timezone.now()
-                task.record_exception(einfo or exception)
+                task.record_exception(exception)
         bulk_import_new.once_backend.clear_lock(bulk_import_new.get_key(args, kwargs))

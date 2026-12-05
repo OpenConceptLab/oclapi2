@@ -176,12 +176,7 @@ class ImportTask(BaseModel):
     @computed_field
     @property
     def time_finished(self) -> datetime:
-        if self._time_finished:
-            return self._time_finished
-        if self.import_async_result and self.import_async_result.ready():
-            self._time_finished = get(self.import_async_result.result, 'time_finished')
-            return self._time_finished
-        return None
+        return self._time_finished
 
     @time_finished.setter
     def time_finished(self, value):
@@ -652,10 +647,8 @@ class Importer:
             is_package_file = self.is_npm_import() and file_path  # one resource, as a package's file
             for prefix, event, value in parser:
                 builder = self.collect_seeding_line(builder, prefix, event, value)
-                is_read = kind.read(prefix, event, value)
-                if is_read or (kind.fhir_type and is_package_file):
-                    if is_read:
-                        self.check_line(kind)
+                if kind.read(prefix, event, value) or (kind.fhir_type and is_package_file):
+                    self.check_line(kind)
                     # Remember count of resources of the given type within a file
                     if kind.value in resource_types:
                         path_key = path + '/' + file_path if file_path else path
@@ -1114,7 +1107,6 @@ class ImporterSubtask:
                         break
         return results
 
-    # pylint: disable=too-many-nested-blocks
     def move_to_start_index(self, json_file, start_index):
         json_file.seek(0)  # position at the beginning of file
         if start_index != 0:
