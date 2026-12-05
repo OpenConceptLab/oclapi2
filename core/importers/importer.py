@@ -21,6 +21,7 @@ from packaging.version import Version
 from pydantic import BaseModel, computed_field, PrivateAttr
 
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from django.utils import timezone
 from pydash import get
 from rest_framework.exceptions import ValidationError
@@ -169,7 +170,7 @@ class ImportTask(BaseModel):
                     summary.processed += count
                     summary.failed += count
                     summary.failures.append(
-                        f'{self.name_lines(lines)} may not have been imported, due to: {results}')
+                        f'{self.name_lines(lines) or "Some lines"} may not have been imported, due to: {results}')
                     continue
                 if not isinstance(results, list):
                     results = [child.result]
@@ -223,17 +224,19 @@ class ImportTask(BaseModel):
     def finish(self, task):
         """
         Ends the import: its result is saved with its task, since the subtasks' expire. It failed if a subtask did: no
-        later group was scheduled then, and the report names the lines left out.
+        later group was scheduled then, and the report names the lines left out. A cancelled import stays cancelled.
         """
         self.time_finished = timezone.now()
         summary = self.summary
         if self._ready_subtasks < len(self.subtask_ids):
             lines = self.name_lines(chain(*self.subtask_lines[self._ready_subtasks:]))
-            summary.failures.append(f'The import stopped before {lines}.')
+            summary.failures.append(f'The import stopped before {lines or "its last lines"}.')
         self.set_result(task)
         task.state = states.FAILURE if self._has_failed_subtask or self._ready_subtasks < len(self.subtask_ids) \
             else states.SUCCESS
-        task.save()
+        with transaction.atomic():
+            if type(task).objects.select_for_update().filter(id=task.id).exclude(state=states.REVOKED).exists():
+                task.save()
 
     @computed_field
     def json(self) -> str:  # pylint: disable=arguments-differ
@@ -599,18 +602,27 @@ class Importer:
         try:
             parser = ijson.parse(json_file, multiple_values=True, allow_comments=True)
             builder = None  # the current resource, built whole only for a seeding import
-            is_fhir = False
+            ocl_type = None  # of the current resource, unless a resourceType, before or after it, makes it FHIR's
+            is_fhir = is_counted = False
             for prefix, event, value in parser:
                 builder = self.collect_seeding_line(builder, prefix, event, value)
                 if not prefix and event == 'start_map':
-                    is_fhir = False
+                    ocl_type, is_fhir, is_counted = None, False, False
+                elif not prefix and event == 'end_map':
+                    if ocl_type and not self.isolated_version:
+                        raise ValidationError(IMPORT_TYPE_OCL_LINES)
+                    if self.is_npm_import():
+                        break
                 # Expect {"resourceType": ""}{"resourceType": ""} or {"type": ""}{"type": ""}
                 if event == 'string' and (prefix in {'resourceType', 'type'}):
-                    is_fhir = is_fhir or prefix == 'resourceType'
-                    if not is_fhir and not self.isolated_version and value in ResourceImporter.get_resource_types():
-                        raise ValidationError(IMPORT_TYPE_OCL_LINES)
+                    if prefix == 'resourceType':
+                        ocl_type, is_fhir = None, True
+                    elif not is_fhir and value in ResourceImporter.get_resource_types():
+                        ocl_type = value
                     # Categorize files based on resourceType
-                    if value in resource_types:
+                    if is_counted and self.is_npm_import():
+                        pass  # a package's file is one resource, read on only to see whether it's an OCL line
+                    elif value in resource_types:
                         resource_type = resources.get(value)
                         # Remember count of resources of the given type within a file
                         if file_path:
@@ -618,8 +630,9 @@ class Importer:
                         else:
                             path_key = path
                         resource_type.update({path_key: resource_type.get(path_key, 0) + 1})
+                    is_counted = True
 
-                    if self.is_npm_import():  # Expect only one resource per file for npm
+                    if self.is_npm_import() and not ocl_type:  # Expect only one resource per file for npm
                         break
         except JSONError as json_error:
             raise JSONError(f'Failed to process {path}/{file_path}') from json_error
@@ -627,10 +640,15 @@ class Importer:
     @staticmethod
     def starts_with_ocl_line(file):
         """Whether a file's first resource is an OCL line: not a FHIR resource, nor a package, which isn't JSON."""
+        ocl_type = None
         try:
-            for prefix, _, value in ijson.parse(file, multiple_values=True, allow_comments=True):
-                if prefix in {'resourceType', 'type'}:
-                    return prefix == 'type' and value in ResourceImporter.get_resource_types()
+            for prefix, event, value in ijson.parse(file, multiple_values=True, allow_comments=True):
+                if prefix == 'resourceType':
+                    return False
+                if prefix == 'type' and value in ResourceImporter.get_resource_types():
+                    ocl_type = value
+                elif not prefix and event == 'end_map':
+                    return bool(ocl_type)
         except (JSONError, UnicodeDecodeError):
             pass
         finally:
