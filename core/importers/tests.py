@@ -26,6 +26,7 @@ from django.http import QueryDict
 from django.test import override_settings, tag
 from django.test.utils import CaptureQueriesContext
 from elasticsearch.helpers import streaming_bulk
+import ijson
 from ijson import JSONError
 from mock import patch, Mock, ANY, PropertyMock, call
 from ocldev.oclcsvtojsonconverter import OclStandardCsvToJsonConverter
@@ -48,7 +49,8 @@ from core.concepts.models import Concept, HierarchicalConcepts
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
 from core.importers.constants import IMPORT_STOPPED_WHILE_PREPARED, IMPORT_TYPE_LINE_TYPE, IMPORT_TYPE_DELETE_LINE, \
     IMPORT_TYPE_OCL_LINES
-from core.importers.importer import ImporterSubtask, ImportTask, ImportTaskSummary, Importer, ResourceImporter
+from core.importers.importer import ImporterSubtask, ImportTask, ImportTaskSummary, Importer, ResourceImporter, \
+    ResourceKind, get_resource_kind
 from core.importers.input_parsers import ImportContentParser
 from core.importers.models import BulkImport, BulkImportInline, BulkImportParallelRunner, \
     CREATED, UPDATED, DELETED, PERMISSION_DENIED, UNCHANGED, FAILED, NOT_FOUND, \
@@ -5479,6 +5481,11 @@ class ImportTypeTasksTest(OCLTestCase):
         self.assertEqual(task.error_message, str(lost))
         self.assertEqual(task.message, IMPORT_STOPPED_WHILE_PREPARED.format(lost))
         self.assertEqual(task.report_result, task.message)
+        for state in (SUCCESS, REVOKED):  # its process lost once it had ended, or once it was cancelled
+            ended = Task.new(username='ocladmin', state=state, result=json.dumps({'report': 'Processed: 1/1'}))
+            task_failure.send(sender=bulk_import_new, task_id=ended.id, exception=lost, args=args, kwargs={})
+            ended.refresh_from_db()
+            self.assertEqual((ended.state, ended.report_result), (state, 'Processed: 1/1'))
         other.refresh_from_db()
         self.assertEqual(other.state, STARTED)  # its own process records any other failure, with Task.on_failure
 
@@ -5497,6 +5504,12 @@ class ImportTypeTasksTest(OCLTestCase):
 
         task_failure.send(sender=bulk_import_new, task_id=task.id, exception=lost, args=['/a.json', 'ocladmin',
                                                                                        'Organization', 'Regen'], kwargs={})
+
+        task.refresh_from_db()  # the report says so until the finisher ends the import, if it runs
+        self.assertEqual(task.state, FAILURE)
+        self.assertEqual(task.message, IMPORT_STOPPED_WHILE_PREPARED.format(lost))
+        self.assertEqual(task.result_all['subtask_ids'], self.recorded_plan['subtask_ids'])
+
         import_finisher.si(task.id)()
 
         task.refresh_from_db()
@@ -5578,15 +5591,36 @@ class ImportTypeTasksTest(OCLTestCase):
         for import_type in ('default', 'npm'):
             for profile in (b'{"resourceType": "StructureDefinition", "type": "Organization"}',
                             b'{"type": "Organization", "resourceType": "StructureDefinition"}'):
-                importer = Importer('id', '/a', 'ocladmin', 'Organization', 'Regen', import_type)
-                resources = {}
+                for file_path in ('', 'package/a.json'):
+                    importer = Importer('id', '/a', 'ocladmin', 'Organization', 'Regen', import_type)
+                    resources = {}
 
-                importer.categorize_resources(
-                    io.BytesIO(profile + b'{"resourceType": "CodeSystem"}'), '/a', '', resource_types, resources)
+                    importer.categorize_resources(io.BytesIO(profile + b'{"resourceType": "CodeSystem"}'),
+                                                  '/a', file_path, resource_types, resources)
 
-                self.assertEqual(resources['Organization'], {})  # nor taken for an OCL organization
-                self.assertEqual(resources['CodeSystem'], {} if import_type == 'npm' else {'/a': 1})
+                    self.assertEqual(resources['Organization'], {})  # nor taken for an OCL organization
+                    path_key = '/a/' + file_path if file_path else '/a'
+                    self.assertEqual(  # a package's file is one resource
+                        resources['CodeSystem'], {} if import_type == 'npm' and file_path else {path_key: 1})
                 self.assertFalse(Importer.starts_with_ocl_line(io.BytesIO(profile)))
+
+    def test_a_file_that_isn_t_a_package_s_is_read_whole(self):
+        content = b'{"resourceType": "CodeSystem"}{"type": "Concept", "id": "A", "__action": "DELETE"}'
+        for import_type in ('default', 'npm'):
+            with self.assertRaisesMessage(ValidationError, IMPORT_TYPE_OCL_LINES):
+                Importer('id', '/a', 'ocladmin', 'Organization', 'Regen', import_type).categorize_resources(
+                    io.BytesIO(content), '/a', '', ['CodeSystem'], {})
+
+    def test_a_resource_s_kind_is_read_from_a_stream_as_from_its_dict(self):
+        for line in ('{"resourceType": "StructureDefinition", "type": "Concept", "resourceType": ""}',
+                     '{"resourceType": "", "type": "Concept", "resourceType": "CodeSystem"}',
+                     '{"type": "Concept", "type": {"a": "Mapping"}}', '{"type": "Concept", "type": 1}',
+                     '{"resourceType": ["CodeSystem"], "type": "Concept"}', '{"type": "Concept"}'):
+            kind = ResourceKind()
+            for prefix, event, value in ijson.parse(io.BytesIO(line.encode())):
+                kind.read(prefix, event, value)
+            expected = get_resource_kind(json.loads(line))  # a dict keeps a repeated key's last value
+            self.assertEqual(kind.value, expected if isinstance(expected, str) else None, line)
 
     def test_ocl_lines_are_known_by_their_type_whatever_its_case_and_an_empty_resource_type(self):
         for line in (b'{"id": "A", "type": "Concept"}', b'{"type": "Concept", "extras": {"resourceType": "x"}}',

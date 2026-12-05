@@ -106,10 +106,12 @@ class ResourceKind:
         """Takes in an event. Returns whether it ends a resource, whose kind is then known."""
         if not prefix and event == 'start_map':
             self.fhir_type = self.type = None
-        elif event == 'string' and prefix == 'resourceType' and value:
-            self.fhir_type = value
-        elif event == 'string' and prefix == 'type':
-            self.type = value
+        elif prefix in {'resourceType', 'type'} and event not in {'map_key', 'end_map', 'end_array'}:
+            value = value if event == 'string' else None  # the last value of a key repeated, as a dict keeps it
+            if prefix == 'type':
+                self.type = value
+            else:
+                self.fhir_type = value or None
         return not prefix and event == 'end_map'
 
     @property
@@ -647,17 +649,18 @@ class Importer:
             builder = None  # the current resource, built whole only for a seeding import
             # Expect {"resourceType": ""}{"resourceType": ""} or {"type": ""}{"type": ""}
             kind = ResourceKind()
+            is_package_file = self.is_npm_import() and file_path  # one resource, as a package's file
             for prefix, event, value in parser:
                 builder = self.collect_seeding_line(builder, prefix, event, value)
                 is_read = kind.read(prefix, event, value)
-                if is_read or (kind.fhir_type and self.is_npm_import()):  # a package's file is one resource
+                if is_read or (kind.fhir_type and is_package_file):
                     if is_read:
                         self.check_line(kind)
                     # Remember count of resources of the given type within a file
                     if kind.value in resource_types:
                         path_key = path + '/' + file_path if file_path else path
                         resources[kind.value][path_key] = resources[kind.value].get(path_key, 0) + 1
-                    if self.is_npm_import():
+                    if is_package_file:
                         break
         except JSONError as json_error:
             raise JSONError(f'Failed to process {path}/{file_path}') from json_error
