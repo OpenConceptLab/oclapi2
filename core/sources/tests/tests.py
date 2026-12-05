@@ -361,6 +361,14 @@ class SourceSerializersTest(OCLTestCase):
         request.path = '/sources/'
         return request
 
+    def test_source_list_includes_public_access(self):
+        from core.sources.serializers import SourceListSerializer
+        public = OrganizationSourceFactory(public_access='View')
+        private = OrganizationSourceFactory(public_access='None')
+
+        self.assertEqual(SourceListSerializer(public).data['public_access'], 'View')
+        self.assertEqual(SourceListSerializer(private).data['public_access'], 'None')
+
     def test_source_list_get_summary(self):
         from core.sources.serializers import SourceListSerializer
         source = OrganizationSourceFactory()

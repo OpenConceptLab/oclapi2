@@ -2875,6 +2875,13 @@ class CollectionSerializersTest(OCLTestCase):
         collection = OrganizationCollectionFactory()
         self.assertEqual(CollectionVersionListSerializer.get_external_exports(collection), [])
 
+    def test_collection_list_includes_public_access(self):
+        public = OrganizationCollectionFactory(public_access='View')
+        private = OrganizationCollectionFactory(public_access='None')
+
+        self.assertEqual(CollectionListSerializer(public).data['public_access'], 'View')
+        self.assertEqual(CollectionListSerializer(private).data['public_access'], 'None')
+
     def test_collection_list_get_latest_released_version(self):
         collection = OrganizationCollectionFactory()
         OrganizationCollectionFactory(
