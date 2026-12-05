@@ -39,15 +39,21 @@ expansion that already keeps versions apart. Until then, an exclusion removes th
   evaluated: what was saved for it held them by concept version.
 - Readers (health, comparison, FHIR's $expand) take a member with no membership left (its source version was
   deleted) as one whose version isn't known.
-- An add to an expansion built under other rules (the switch turned on or off since) rebuilds it, keeping the versions
-  it locked (under the rules, those its references still use): an add alone would keep what the other rules made. A
-  build without the rules never touches the memberships of one built under them: it clears versions_apart, and the next
-  build under the rules clears them.
+- An expansion keeps the rules it was built under until something builds it from all its references (a rebuild, a
+  release, a new expansion) or it's given its first: Expansion.versions_apart says which. None: without these rules, and
+  an edit of it keeps no versions apart, as without them. False: under them, with one version of each source. An edit
+  that meets a second one records each member in the one its source had; the expansion keeps them apart from then on.
+- An edit of an expansion built under them leaves what it doesn't select. The collection's other exclusions take away
+  only what an add brings in. A removal takes away what the references removed selected, in every version, and then adds
+  again only those concepts and mappings, as the includes that selected them too do now.
+- Without the rules, nothing touches the memberships of an expansion built under them: a build, or an edit that meets
+  two versions of a source, clears versions_apart. Its members are then one version a concept, and the next build under
+  the rules clears what's left.
 """
 from functools import reduce
 from operator import or_
 
-from django.db.models import Exists, F, OuterRef, Q
+from django.db.models import Exists, F, Max, OuterRef, Q
 from django.db.models.functions import Lower
 from django.db.models.lookups import In
 from django.utils.functional import cached_property
@@ -58,6 +64,7 @@ from core.common.versions import is_wildcard, matches, order_key
 
 VERSIONS_MATCH = 'versionsMatch'
 MEMBERSHIP_BATCH_SIZE = 5000
+MAX_ROOTS_IN_QUERY = 1000
 
 
 def fhir_spelling(code):
@@ -68,6 +75,14 @@ def fhir_spelling(code):
 def holdable(codes):
     """The codes PostgreSQL can hold: none with a NUL, which a decoded %00 gives"""
     return [code for code in codes if '\x00' not in code]
+
+
+def ids_of(resources, roots):
+    """The ids of the concepts or mappings (a queryset) whose versioned object is one of these. Many are compared here:
+    sent with the queries of each reference a build evaluates, they took minutes"""
+    if len(roots) <= MAX_ROOTS_IN_QUERY:
+        return list(resources.filter(versioned_object_id__in=roots).values_list('id', flat=True))
+    return [resource_id for resource_id, root in resources.values_list('id', 'versioned_object_id') if root in roots]
 
 
 def versions_match(parameters):
@@ -207,8 +222,15 @@ class MemberVersions:
     memory, so turning on later records it too.
     """
 
-    def __init__(self, expansion, evaluation, references, from_scratch=False):
+    def __init__(  # pylint: disable=too-many-arguments
+            self, expansion, evaluation, references, from_scratch=False, is_edit=False, is_add=False, given_ids=(),
+            only=None):
         self.expansion, self.evaluation, self.from_scratch = expansion, evaluation, from_scratch
+        self.is_edit, self.is_add = is_edit, is_add  # an edit can also be a removal's re-add, or a refresh of results
+        self.given_ids = set(given_ids)  # an add's own references: the others are the collection's other exclusions
+        self.kept_to = None  # an edit's, under the rules: the last id of the memberships it found
+        # after a removal, {'concepts': versioned object ids, 'mappings': the same}: the only ones its includes bring in
+        self.only = only and {rel: set(roots) - {None} for rel, roots in only.items()}
         self.version_rules = None  # the build's VersionRules, once it has them
         self.on = None
         # an add under rules other than those it was built under: Expansion.add_references rebuilds it
@@ -223,6 +245,8 @@ class MemberVersions:
         if expansion.versions_apart or evaluation.knows_fhir_rules or self.versions_match or any(
                 reference.valueset for reference in references):
             self.decide()
+        # whether it's an edit of an expansion built under the rules, which leaves the members it doesn't select
+        self.leaves_others = is_edit and expansion.versions_apart is not None and bool(evaluation.fhir_rules)
 
     @property
     def memberships(self):
@@ -232,18 +256,26 @@ class MemberVersions:
     def decide(self):
         if self.on is not None:
             return
-        self.on = bool(self.evaluation.fhir_rules)
         expansion = self.expansion
-        if self.on:
+        self.on = bool(self.evaluation.fhir_rules)
+        if self.on and expansion.versions_apart is None and not self.is_whole:
+            self.on, self.captured = False, []  # built without the rules: an edit of it follows OCL's own
+        elif self.on:
             if self.from_scratch or not expansion.versions_apart:  # none kept from before, or left from before
                 self.memberships.delete()
             else:  # none of a concept no longer a member
-                self.memberships.exclude(concept_id__in=expansion.concepts.values('id')).delete()
+                members = set(expansion.concepts.values_list('id', flat=True))  # (not a NOT IN: see dedupe)
+                self.memberships.filter(id__in=[
+                    membership_id for membership_id, concept_id in self.memberships.values_list('id', 'concept_id')
+                    if concept_id not in members]).delete()
             if not expansion.versions_apart:
-                # what it held was kept by concept version, so an add can't tell which version selected it; and one
-                # that started reading saved results has nothing to record: rebuilt
-                self.rebuild = not self.from_scratch and (not self.reevaluating or expansion.concepts.exists())
+                if self.is_edit:
+                    self.record_members()
+                else:  # one that started reading saved results has nothing to record: rebuilt
+                    self.rebuild = not self.reevaluating
                 self.set_versions_apart(True)
+            if self.is_edit:
+                self.kept_to = self.memberships.aggregate(last=Max('id'))['last'] or 0
             captured, self.captured = self.captured, []
             still = set(expansion.concepts.filter(
                 id__in={concept_id for _, ids in captured for concept_id in ids}).values_list('id', flat=True))
@@ -251,9 +283,69 @@ class MemberVersions:
                 self.write(version, ids & still)
         else:
             self.captured = []
-            if expansion.versions_apart:  # built under the rules before: no longer, and its memberships are left
-                self.set_versions_apart(None)  # unread (a build under the rules clears them)
-                self.rebuild = not self.from_scratch
+            if expansion.versions_apart is not None:  # built under the rules before: no longer, and its memberships are
+                self.set_versions_apart(None)  # left unread (a build under the rules clears them)
+
+    def record_members(self):
+        """The members an edit finds, each in the one version its source had (legacy_memberships). Those it added before
+        it met a second one are recorded where they were evaluated (captured)"""
+        from core.collections.models import ConceptMembership
+        added = {concept_id for version, ids in self.captured if version for concept_id in ids}
+        ConceptMembership.objects.bulk_create([
+            ConceptMembership(expansion_id=self.expansion.id, concept_id=concept_id, source_version_id=version_id)
+            for concept_id, version_id in legacy_memberships(self.expansion) if concept_id not in added
+        ], ignore_conflicts=True, batch_size=MEMBERSHIP_BATCH_SIZE)
+
+    def leaves_found(self, exclusion):
+        """Whether a reference is an exclusion that leaves the members an edit found: one it doesn't add"""
+        return self.leaves_others and not exclusion.include and exclusion.id not in self.given_ids
+
+    def within_reach(self, exclusion):
+        """The memberships an exclusion may take away"""
+        if not self.leaves_found(exclusion):
+            return self.memberships
+        return self.memberships.filter(id__gt=self.kept_to) if self.only is None else self.memberships.filter(
+            concept__versioned_object_id__in=self.only['concepts'])
+
+    def brought_in(self, exclusion, concepts):
+        """within_reach while undecided, when nothing is recorded: of the concepts (a queryset) it selects"""
+        from core.concepts.models import Concept
+        return concepts.filter(versioned_object_id__in=Concept.objects.filter(
+            id__in=set().union(*(ids for _, ids in self.captured))).values('versioned_object_id')
+        ) if self.leaves_found(exclusion) else concepts
+
+    def brought_in_ids(self, exclusion, concept_ids):
+        from core.concepts.models import Concept
+        return set(self.brought_in(exclusion, Concept.objects.filter(id__in=concept_ids)).values_list(
+            'id', flat=True)) if concept_ids and self.leaves_found(exclusion) else concept_ids
+
+    def wanted(self, concepts, mappings):
+        """Of what an include selected (querysets), what the build takes (`only`)"""
+        return (concepts, mappings) if self.only is None else tuple(
+            found.model.objects.filter(id__in=ids_of(found, self.only[rel]))
+            for rel, found in (('concepts', concepts), ('mappings', mappings)))
+
+    def wanted_ids(self, concept_ids):
+        from core.concepts.models import Concept
+        return concept_ids if self.only is None else set(
+            ids_of(Concept.objects.filter(id__in=concept_ids), self.only['concepts']))
+
+    @cached_property
+    def is_whole(self):
+        """Whether what the expansion holds after the build is all this build's: it's built from all its references, or
+        for a request, or given its first. The collection's counts, which its row holds, only spare an add to one with
+        members the question whether it has other references"""
+        version = self.expansion.collection_version
+        return not self.is_edit or self.evaluation.is_request_time or self.is_add and not (
+            version.active_concepts or version.active_mappings or
+            version.references.exclude(id__in=self.given_ids).exists())
+
+    def finish(self):
+        """Of a whole build that met nothing the rules could change, records whether it followed them"""
+        if self.on is None and not self.evaluation.is_request_time and self.is_whole:
+            built_under = False if self.evaluation.fhir_rules else None
+            if self.expansion.versions_apart is not built_under:
+                self.set_versions_apart(built_under)
 
     def set_versions_apart(self, value):
         from core.collections.models import Expansion
@@ -303,9 +395,9 @@ class MemberVersions:
     # --- recording ---
     def capture(self, versions, concepts_updated):
         """What an include evaluated in `versions` added while undecided (concepts_updated: the queryset it added, or
-        False), for decide()"""
-        if self.on is None and versions and concepts_updated is not False:
-            self.captured.append((versions[0], {concept.pk for concept in concepts_updated}))
+        False), for decide(). One that no longer resolves has no version, and adds what was saved for it"""
+        if self.on is None and concepts_updated is not False:
+            self.captured.append((versions[0] if versions else None, {concept.pk for concept in concepts_updated}))
 
     def record(self, version, concept_ids):
         """Concepts `version` selected that the build included: written when on, captured while undecided"""
@@ -326,9 +418,10 @@ class MemberVersions:
             self.record(version, concept_ids)
 
     def write(self, version, concept_ids):
-        """Memberships in `version` of these concepts; a concept of another source at that source's HEAD"""
+        """Memberships in `version` of these concepts (none when it's None, as capture can say); a concept of another
+        source at that source's HEAD"""
         from core.concepts.models import Concept
-        if not concept_ids:
+        if not concept_ids or not version:
             return
         from core.collections.models import ConceptMembership
         head_id = self.head_id(version)
@@ -379,7 +472,7 @@ class MemberVersions:
         else:
             doomed = self.removed_by(reference, selection)
         memberships = self.memberships
-        doomed = memberships.filter(doomed)
+        doomed = self.within_reach(reference).filter(doomed)
         concept_ids = set(doomed.values_list('concept_id', flat=True))
         doomed.delete()
         gone = concept_ids - set(memberships.filter(concept_id__in=concept_ids).values_list('concept_id', flat=True))
@@ -397,7 +490,7 @@ class MemberVersions:
         doomed = ~repository_q(source, 'source_version__') & concepts_q(
             list(own.values()), 'concept__versioned_object_id')
         for version in Source.objects.filter(
-                repository_q(source), id__in=self.memberships.values('source_version_id')):
+                repository_q(source), id__in=self.within_reach(reference).values('source_version_id')):
             if version.id in own:
                 held = [own[version.id]]
             elif scoped:
@@ -414,7 +507,7 @@ class MemberVersions:
         every value set it names holds there"""
         from core.concepts.models import Concept
         from core.sources.models import Source
-        memberships, doomed = self.memberships, Q(pk__in=[])
+        memberships, doomed = self.within_reach(reference), Q(pk__in=[])
         for version in Source.objects.filter(id__in=memberships.values('source_version_id')):
             held = self.held_by_value_sets(reference, version, Concept.objects.filter(
                 id__in=memberships.filter(source_version_id=version.id).values('concept_id')))
@@ -450,23 +543,27 @@ class MemberVersions:
         """One membership per concept per version, the newest concept version; with versionsMatch true, each concept
         once, in its newest version. The expansion's concepts are then those that have one"""
         from core.sources.models import Source
-        memberships = self.memberships
-        # a member with no membership (its version was deleted) stays, its version not known
-        unknown = list(self.expansion.concepts.exclude(id__in=memberships.values('concept_id')).values_list(
-            'id', flat=True)) if not self.from_scratch else []
-        newest = memberships.order_by(
-            'source_version_id', 'concept__versioned_object_id', '-concept_id').distinct(
-            'source_version_id', 'concept__versioned_object_id').values('id')
-        memberships.exclude(id__in=newest).delete()
+        # worked out here from one read. A NOT IN or a join over them can take PostgreSQL minutes: past its work_mem
+        # (130,000 memberships at its default), or while it has no statistics of a new expansion's
+        rows = list(self.memberships.values_list(
+            'id', 'concept_id', 'source_version_id', 'concept__versioned_object_id'))
+        kept = {}
+        for row in rows:
+            if row[2:] not in kept or row[1] > kept[row[2:]][1]:
+                kept[row[2:]] = row
         if self.versions_match == 'true':
-            rows = list(memberships.values_list('id', 'concept__versioned_object_id', 'source_version_id'))
-            rank = rank_versions(Source.objects.filter(id__in={row[2] for row in rows}))
-            kept = {}
-            for membership_id, concept, version_id in rows:
-                if concept not in kept or rank[version_id] < rank[kept[concept][1]]:
-                    kept[concept] = (membership_id, version_id)
-            memberships.exclude(id__in=[membership_id for membership_id, _ in kept.values()]).delete()
-        self.expansion.concepts.set(list(memberships.values_list('concept_id', flat=True).distinct()) + unknown)
+            rank = rank_versions(Source.objects.filter(id__in={version_id for version_id, _ in kept}))
+            newest = {}
+            for (version_id, concept), row in kept.items():
+                if concept not in newest or rank[version_id] < rank[newest[concept][2]]:
+                    newest[concept] = row
+            kept = newest
+        kept_ids = {row[0] for row in kept.values()}
+        # a member with no membership (its version was deleted) stays, its version not known
+        unknown = set() if self.from_scratch else set(self.expansion.concepts.values_list('id', flat=True)) - {
+            row[1] for row in rows}
+        self.memberships.filter(id__in=[row[0] for row in rows if row[0] not in kept_ids]).delete()
+        self.expansion.concepts.set(unknown.union(self.memberships.values_list('concept_id', flat=True)))
 
     # --- value sets ---
     def imported(self, reference):
