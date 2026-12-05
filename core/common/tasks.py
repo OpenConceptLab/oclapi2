@@ -5,8 +5,8 @@ from datetime import datetime
 from json import JSONDecodeError
 
 from billiard.exceptions import WorkerLostError
-from celery import chord, current_task
-from celery.states import STARTED
+from celery import chord, current_task, signature
+from celery.states import REVOKED, STARTED
 from celery.utils.log import get_task_logger
 from celery_once import AlreadyQueued
 from dateutil.relativedelta import relativedelta
@@ -348,8 +348,15 @@ def bulk_import_subtask(  # pylint: disable=too-many-arguments
 
 @app.task(retry_kwargs={'max_retries': 0}, compression='gzip')
 def bulk_import_queue(task_queue):
+    """
+    Schedules an import's next group of subtasks and, after the last group, import_finisher, the end of the queue. That
+    also runs when a group, or this task, fails, since no later group is scheduled then.
+    """
     tasks = task_queue.pop(0)
-    return chord(tasks, bulk_import_queue.si(task_queue)).apply_async(queue='concurrent')
+    if not task_queue:
+        return signature(tasks).apply_async()
+    return chord(
+        tasks, bulk_import_queue.si(task_queue).on_error(signature(task_queue[-1]))).apply_async(queue='concurrent')
 
 
 @app.task(retry_kwargs={'max_retries': 0})
@@ -358,24 +365,18 @@ def bulk_import_subtask_empty():
     return []
 
 
-@app.task
-def import_finisher(task_id):
-    """Persist final import results so that they can be retrieved instantly"""
+@app.task(bind=True, default_retry_delay=5, max_retries=12)
+def import_finisher(self, task_id):
+    """Ends an import once its subtasks are done, or one of them failed (ImportTask.finish)."""
     from core.importers.importer import ImportTask
-    task = Task.objects.filter(id=task_id).first()
-    if task:
-        if task.result_all:
-            import_task = ImportTask.import_task_from_json(task.result_all)
-            if import_task:
-                # Persist final results
-                import_task.final_summary = import_task.summary
-                import_task.time_finished = timezone.now()
-                return import_task.model_dump(exclude={'summary'})
-
-            task.json_result['time_finished'] = timezone.now()
-            return task.json_result
-
-    return {'time_finished': timezone.now()}
+    task = Task.objects.filter(id=task_id).exclude(state=REVOKED).first()
+    if not task:
+        return
+    import_task = ImportTask.import_task_from_json(task.result_all)
+    if import_task:
+        import_task.finish(task)
+    elif task.state == STARTED:  # small subtasks can end before bulk_import_new has recorded which ones it scheduled
+        raise self.retry()
 
 
 @app.task(bind=True, retry_kwargs={'max_retries': 0})

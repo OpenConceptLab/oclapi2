@@ -11,6 +11,9 @@ from zipfile import ZipFile
 
 import fakeredis
 import responses
+from billiard.exceptions import WorkerLostError
+from celery.exceptions import Retry
+from celery.states import FAILURE, PENDING, REVOKED, STARTED, SUCCESS
 from celery_once import AlreadyQueued
 from django.contrib.auth.models import Group, Permission
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -18,6 +21,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.db import connection, DatabaseError
 from django.db.models import F
+from django.http import QueryDict
 from django.test import override_settings, tag
 from django.test.utils import CaptureQueriesContext
 from elasticsearch.helpers import streaming_bulk
@@ -32,7 +36,8 @@ from core.collections.tests.factories import OrganizationCollectionFactory
 from core.common.constants import OPENMRS_VALIDATION_SCHEMA, DEPRECATED_API_HEADER, ACCESS_TYPE_NONE
 from core.common.tasks import post_import_update_resource_counts, bulk_import_parts_inline, bulk_import_inline, \
     bulk_import, batch_index_resources, bulk_import_parallel_inline, bulk_import_new, index_concepts_mapped_codes, \
-    index_dropped_source_children, try_job_lock, POST_IMPORT_COUNTS_LOCK, POST_IMPORT_COUNTS_REQUEUE_SECONDS
+    index_dropped_source_children, try_job_lock, POST_IMPORT_COUNTS_LOCK, POST_IMPORT_COUNTS_REQUEUE_SECONDS, \
+    import_finisher
 from core.common.backends import QueueOnceRedisBackend
 from core.common.tests import OCLAPITestCase, OCLTestCase
 from core.common.utils import decode_string, startswith_temp_version, get_bulk_import_celery_once_lock_key, \
@@ -40,6 +45,7 @@ from core.common.utils import decode_string, startswith_temp_version, get_bulk_i
 from core.concepts.documents import ConceptDocument, MappedCodes
 from core.concepts.models import Concept, HierarchicalConcepts
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
+from core.importers.constants import IMPORT_TYPE_DELETE_LINE, IMPORT_TYPE_OCL_LINES
 from core.importers.importer import ImporterSubtask, ImportTask, ImportTaskSummary, Importer, ResourceImporter
 from core.importers.input_parsers import ImportContentParser
 from core.importers.models import BulkImport, BulkImportInline, BulkImportParallelRunner, \
@@ -63,6 +69,7 @@ from core.toggles.models import Toggle
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
 from core.url_registry.factories import GlobalURLRegistryFactory
 from core.tasks.models import Task
+from core.tasks.serializers import TaskDetailSerializer, TaskListSerializer
 from core.capabilities.constants import IMPORTS_FILE_SIZE_CAPABILITY_ID
 from core.capabilities.models import UserCapabilityOverride
 from core.capabilities.policy import GroupLimitPolicy
@@ -3833,8 +3840,9 @@ class BulkImportParallelRunnerTest(OCLTestCase):
                           content_type='application/json', stream=True)
 
             org_result = ImporterSubtask('http://fetch.com/some/npm/package', 'ocladmin', 'organization',
-                                         'OCL', 'Organization', [{'start_index': 0, 'end_index': 1}]).run()
-            self.assertEqual(org_result, [1])
+                                         'OCL', 'Organization', [{'start_index': 0, 'end_index': 2}]).run()
+            self.assertIn(IMPORT_TYPE_DELETE_LINE, org_result[0])
+            self.assertEqual(org_result[1:], [1])
 
             source_result = ImporterSubtask('http://fetch.com/some/npm/package', 'ocladmin', 'organization',
                                             'OCL', 'Source', [{'start_index': 0, 'end_index': 1}]).run()
@@ -4863,6 +4871,32 @@ class BulkImportViewTest(OCLAPITestCase):
         self.assertEqual(call_args[0], 'http://fetch/package.zip')
         self.assertIsNone(call_args[-1])  # not given: the import's size decides
 
+    @patch('core.importers.views.get_export_service')
+    @patch('core.importers.views.bulk_import_new')
+    def test_post_import_type_refuses_ocl_lines_unless_they_seed_a_version(self, bulk_import_new_mock, _):
+        bulk_import_new_mock.apply_async = Mock(return_value=Mock(id='task-id', state='PENDING'))
+        line = b'{"id": "A", "extras": {"resourceType": "x"}, "type": "Concept"}'
+
+        def post(content, import_type, params=''):
+            return self.client.post(
+                f'/importers/bulk-import/{params}',
+                {'import_type': import_type, 'file': SimpleUploadedFile('lines.json', content)},
+                HTTP_AUTHORIZATION='Token ' + self.token, format='multipart')
+
+        for import_type in ('default', 'npm'):
+            response = post(line, import_type)
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.data, {'exception': IMPORT_TYPE_OCL_LINES})
+        response = self.client.post(
+            '/importers/bulk-import/', {'import_type': 'default', 'data': line.decode()},
+            HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+        self.assertEqual(response.status_code, 400)
+        bulk_import_new_mock.apply_async.assert_not_called()
+
+        self.assertEqual(post(line, 'default', '?seed_from_import=true').status_code, 202)
+        self.assertEqual(post(b'{"resourceType": "CodeSystem"}', 'default').status_code, 202)
+        self.assertEqual(post(b'PK\x03\x04 a package', 'npm').status_code, 202)
+
     @patch('core.importers.views.bulk_import_new')
     def test_post_import_type_with_file_upload_debug_true(self, bulk_import_new_mock):
         bulk_import_new_mock.__name__ = 'bulk_import_new'
@@ -5294,14 +5328,196 @@ class ImportTaskTest(OCLTestCase):
         self.assertEqual(import_task.summary.total, 5)
         self.assertEqual(import_task.summary.processed, 0)
 
-    def test_summary_returns_final_summary_when_ready(self):
+    def test_time_finished_of_a_lost_finisher(self):
         import_task = ImportTask()
-        import_task.import_async_result = Mock(
-            ready=Mock(return_value=True),
-            result={'final_summary': {'total': 9, 'processed': 9}}
-        )
-        self.assertEqual(import_task.summary.total, 9)
-        self.assertEqual(import_task.summary.processed, 9)
+        import_task.import_async_result = Mock(ready=Mock(return_value=True), result=WorkerLostError('Lost'))
+
+        self.assertIsNone(import_task.time_finished)
+        self.assertEqual(import_task.summary.processed, 0)
+
+
+@patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
+@patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
+@patch('core.importers.models.index_concepts_mapped_codes', Mock())
+@patch('core.importers.models.batch_index_resources', Mock(__name__='batch_index_resources'))
+class ImportTypeTasksTest(OCLTestCase):
+    """
+    An import with `import_type`, run through its tasks. `results` stands in for Redis: what each task returned, or the
+    error its worker was lost with.
+    """
+    def setUp(self):
+        super().setUp()
+        OrganizationFactory(mnemonic='Regen')
+        self.results = {}
+        for target, replacement in (
+                ('core.importers.importer.AsyncResult', self.get_result),
+                ('core.importers.importer.result_from_tuple', lambda as_tuple: self.get_result(as_tuple[0][0])),
+                ('core.importers.importer.Importer.MIN_BATCH_SIZE', 2),
+        ):
+            patcher = patch(target, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def get_result(self, task_id):
+        result = self.results.get(task_id)
+        state = PENDING if task_id not in self.results else FAILURE if isinstance(result, Exception) else SUCCESS
+        return Mock(
+            state=state, result=result, ready=lambda: state != PENDING, as_tuple=lambda: ((task_id, None), None))
+
+    def run_import(self, lines, lost_subtask=None, isolated_version=True, finish=True):
+        """The import's task, once its subtasks ran in turn. The groups after a lost one don't run, as with Celery."""
+        task = Task.new(username='ocladmin', queue='bulk_import_root', name='core.common.tasks.bulk_import_new')
+        with tempfile.NamedTemporaryFile('w', suffix='.json') as file, \
+                self.captureOnCommitCallbacks(execute=True):
+            file.write('\n'.join(json.dumps(line) for line in lines))
+            file.flush()
+            with patch('core.importers.importer.bulk_import_queue') as queue_mock:
+                result = Importer(
+                    task.id, file.name, 'ocladmin', 'Organization', 'Regen', 'default', False, isolated_version).run()
+            Task.on_success(result, task.id, [], {})
+            *groups, finisher = queue_mock.si.call_args[0][0]
+            lost_id = 'none' if lost_subtask is None else result['subtask_ids'][lost_subtask]
+            for group in groups:
+                for part in group.tasks:
+                    task_id = part.options.get('task_id')
+                    self.results[task_id] = \
+                        WorkerLostError('Worker exited prematurely: signal 9 (SIGKILL) Job: 1.') \
+                        if task_id == lost_id else json.loads(json.dumps(part()))
+                if lost_id in self.results:
+                    break
+        if finish:
+            finisher()
+        task.refresh_from_db()
+        return task
+
+    @staticmethod
+    def get_lines(mnemonics, version):
+        source = {
+            'type': 'Source', 'id': 'LOINC', 'name': 'LOINC', 'owner_type': 'Organization', 'owner': 'Regen',
+            'default_locale': 'en', 'supported_locales': 'en'}
+        return [
+            source, IsolatedVersionImportTest.version(version, released=False),
+            *[IsolatedVersionImportTest.concept(mnemonic) for mnemonic in mnemonics],
+            IsolatedVersionImportTest.mapping('M1', mnemonics[0], mnemonics[1])]
+
+    def test_the_result_is_kept_with_the_import_s_task(self):
+        first_task = self.run_import(self.get_lines(['A', 'B', 'C'], 'v1'))
+        task = self.run_import(self.get_lines(['A', 'B'], 'v2')[1:])
+        self.results.clear()  # Redis keeps them for CELERY_RESULT_EXPIRES
+
+        data = TaskDetailSerializer(
+            task, context={'request': Mock(query_params=QueryDict('result=json'))}).data
+
+        self.assertEqual(first_task.json_result['summary']['failures'], [])
+        self.assertEqual(first_task.json_result['summary']['created'], 6)
+        self.assertEqual(data['state'], SUCCESS)
+        self.assertIsNotNone(data['finished_at'])
+        self.assertEqual(data['summary'], {
+            'total': 4, 'processed': 4, 'created': 1, 'updated': 0, 'deleted': 0, 'exists': 0, 'failed': 0,
+            'permission_denied': 0, 'unchanged': 3, 'dependencies': ANY})
+        self.assertEqual(data['result']['summary']['dropped'], {'concepts': 1, 'mappings': 0})
+        self.assertIn('Processed: 4/4', data['report'])
+        self.assertIn("Dropped: {'concepts': 1, 'mappings': 0}", data['report'])
+        self.assertEqual(data['message'], data['report'])
+
+    def test_a_lost_worker_fails_the_import_and_the_report_names_the_lines_left_out(self):
+        task = self.run_import(self.get_lines(['A', 'B', 'C', 'D', 'E'], 'v1'), lost_subtask=2)
+        self.results.clear()
+
+        self.assertEqual(task.state, FAILURE)
+        self.assertIsNotNone(task.finished_at)
+        self.assertEqual(Concept.objects.filter(id=F('versioned_object_id')).count(), 3)
+        self.assertFalse(Source.objects.filter(mnemonic='LOINC', version='v1').exists())
+        data = TaskListSerializer(task).data
+        self.assertEqual(data['state'], FAILURE)
+        self.assertEqual(data['summary'], {
+            'total': 8, 'processed': 6, 'created': 4, 'updated': 0, 'deleted': 0, 'exists': 0, 'failed': 2,
+            'permission_denied': 0, 'unchanged': 0, 'dependencies': ANY})
+        self.assertEqual(task.json_result['summary']['failures'], [
+            'Concept 3 to 4 may not have been imported, due to: '
+            'Worker exited prematurely: signal 9 (SIGKILL) Job: 1.',
+            'The import stopped before Mapping 1 to 1, Source Version 1 to 1.'])
+        self.assertIn('The import stopped before Mapping 1 to 1, Source Version 1 to 1.', data['message'])
+
+    def test_an_import_with_a_lost_worker_still_lists_before_it_ends(self):
+        task = self.run_import(self.get_lines(['A', 'B', 'C', 'D', 'E'], 'v1'), lost_subtask=2, finish=False)
+
+        data = json.loads(json.dumps(TaskListSerializer(task).data, default=str))
+
+        self.assertEqual(data['state'], STARTED)
+        self.assertEqual(data['summary']['failed'], 2)
+        self.assertIn('Worker exited prematurely', data['message'])
+
+    def test_the_lines_of_each_package_file_are_named(self):
+        self.assertEqual(
+            ImportTask.name_lines([
+                ['CodeSystem', 'https://a.org/p/package/a.json', 0, 1],
+                ['CodeSystem', 'https://a.org/p/package/b.json', 0, 1], ['Concept', '', 0, 50],
+                ['Concept', '', 50, 90]]),
+            'CodeSystem 1 to 1 of https://a.org/p/package/a.json, CodeSystem 1 to 1 of https://a.org/p/package/b.json, '
+            'Concept 1 to 90')
+
+    def test_a_cancelled_import_stays_cancelled(self):
+        task = self.run_import(self.get_lines(['A', 'B'], 'v1'), finish=False)
+        Task.objects.filter(id=task.id).update(state=REVOKED)
+
+        import_finisher.si(task.id)()
+
+        task.refresh_from_db()
+        self.assertEqual(task.state, REVOKED)
+
+    def test_the_finisher_waits_until_the_import_s_task_has_recorded_its_parts(self):
+        task = Task.new(username='ocladmin', state=STARTED)
+
+        with patch.object(import_finisher, 'retry', side_effect=Retry()) as retry_mock, self.assertRaises(Retry):
+            import_finisher.si(task.id)()
+
+        retry_mock.assert_called_once()
+        for state in (FAILURE, SUCCESS):  # the import ended before it scheduled any part
+            Task.objects.filter(id=task.id).update(state=state)
+            self.assertIsNone(import_finisher.si(task.id)())
+        self.assertIsNone(import_finisher.si('unknown')())
+
+    def test_ocl_lines_are_refused_unless_they_seed_a_version(self):
+        lines = self.get_lines(['A', 'B'], 'v1')
+        fhir = {'resourceType': 'StructureDefinition', 'type': 'Organization'}
+
+        for content in (lines, [{**lines[2], '__action': 'DELETE'}], [fhir, *lines]):
+            with self.assertRaisesMessage(ValidationError, IMPORT_TYPE_OCL_LINES):
+                self.run_import(content, isolated_version=False)
+
+        self.assertFalse(Source.objects.filter(mnemonic='LOINC').exists())
+
+    def test_fhir_resources_are_not_taken_for_ocl_lines(self):
+        importer = Importer('id', '/a', 'ocladmin', 'Organization', 'Regen', 'default')
+        resources = {}
+
+        importer.categorize_resources(
+            io.BytesIO(
+                b'{"resourceType": "StructureDefinition", "type": "Organization"}{"resourceType": "CodeSystem"}'),
+            '/a', '', ['CodeSystem'], resources)
+
+        self.assertEqual(resources, {'CodeSystem': {'/a': 1}})
+
+    def test_a_delete_line_fails_and_counts_as_one_of_its_part_s_lines(self):
+        lines = [json.dumps(line) for line in (
+            {**IsolatedVersionImportTest.concept('A'), '__action': 'DELETE'}, IsolatedVersionImportTest.concept('B'),
+            IsolatedVersionImportTest.concept('C'))]
+        subtask = ImporterSubtask('path', 'ocladmin', 'Organization', 'Regen', 'Concept', [])
+
+        with patch.object(ResourceImporter, 'import_resource', return_value=CREATED) as import_resource_mock:
+            results = subtask.import_resource(io.BytesIO('\n'.join(lines).encode()), 'a.json', 0, 2)
+
+        self.assertEqual(results, [
+            'Failed to import resource with id A from path/a.json to Organization/Regen by ocladmin due to: '
+            f'{IMPORT_TYPE_DELETE_LINE}', CREATED])
+        import_resource_mock.assert_called_once()
+
+    def test_collection_versions_import_after_references(self):
+        resource_types = ResourceImporter.get_resource_types()
+
+        self.assertLess(resource_types.index('Collection'), resource_types.index('Reference'))
+        self.assertLess(resource_types.index('Reference'), resource_types.index('Collection Version'))
 
 
 class ImporterTest(OCLTestCase):
@@ -5787,7 +6003,10 @@ class ImporterTest(OCLTestCase):
         self.assertIsNotNone(final_task)
         subtask_mock.si.assert_called_once_with('p', 'root', 'users', 'root', 'ValueSet', [], True)
         queue_mock.si.assert_called_once()
-        queue_mock.si.return_value.apply_async.assert_called_once_with(queue='concurrent')
+        finisher = finisher_mock.si.return_value.set.return_value
+        self.assertIs(queue_mock.si.call_args[0][0][-1], finisher)
+        finisher.link_error.assert_called_once_with(finisher.clone.return_value)
+        queue_mock.si.return_value.apply_async.assert_called_once_with(queue='concurrent', link_error=finisher)
         empty_mock.si.assert_called_once()  # single-task group padded to avoid celery collapsing it
 
         subtask_mock.si.reset_mock()
