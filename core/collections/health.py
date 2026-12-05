@@ -9,9 +9,9 @@ from django.utils.functional import cached_property
 
 from core.collections.constants import REFERENCE_VALUESET_NOT_EXPANDED, UNRESOLVED_FILTER_TYPE
 from core.common.constants import HEAD
-from core.common.utils import drop_version
+from core.common.utils import drop_version, is_canonical_uri, to_parent_uri
 
-RULES_VERSION = 4
+RULES_VERSION = 5
 
 # member classes
 RELEASE = 'release'
@@ -385,6 +385,18 @@ class ExpansionHealth:
         # a pinned member's repository versions are all candidates, so none holding it leaves it interim
         return (MISMATCH if not is_pinned and member_id in released_or_head_ids else INTERIM), holder_keys
 
+    @staticmethod
+    def get_member_class(resource_type, judgements):
+        """The class its references give a member: {(class, whether the reference names versions without it)}. A mapping
+        is a member once, in its newest version, so one that names an older release doesn't disagree with one whose
+        release holds it"""
+        classes = {member_class for member_class, _ in judgements}
+        if resource_type == 'mappings' and RELEASE in classes:
+            classes = {member_class for member_class, names_others in judgements if not names_others}
+        if len(classes) > 1:
+            return AMBIGUOUS
+        return classes.pop() if classes else UNATTRIBUTED
+
     def classify(self, resource_type, member_ids=None):
         """{member id: (class, ids of the references that judged it, is a HEAD object)}, all members or those given.
         Only the references the members are attributed to are resolved"""
@@ -406,37 +418,69 @@ class ExpansionHealth:
                 member_class, holder_keys = self.judge(member, reference_id, containments, released_or_head_ids)
                 if member_class is None:
                     continue
-                judgements.add(member_class)
+                judgements.add((member_class, not holder_keys and self.names_found_versions(reference_id)))
                 self.versions_used_by_reference.setdefault(reference_id, set()).update(holder_keys)
-            if not judgements:
-                member_class = UNATTRIBUTED
-            elif len(judgements) > 1:
-                member_class = AMBIGUOUS
-            else:
-                member_class = judgements.pop()
-            classes[member[0]] = (member_class, reference_ids, member[0] == member[1])
+            classes[member[0]] = (
+                self.get_member_class(resource_type, judgements), reference_ids, member[0] == member[1])
         return classes
 
     def get_repository_versions(self):
-        """{repository URL: ({ids of its recorded versions}, came from an unversioned reference)}"""
+        """{repository URL: (ids of its recorded versions, ids of those OCL chose, for references that name none)}"""
         repositories = {}
         for relation, is_evaluated in (
                 ('explicit_source_versions', False), ('evaluated_source_versions', True),
                 ('explicit_collection_versions', False), ('evaluated_collection_versions', True)):
             for version_id, uri in getattr(self.expansion, relation).values_list('id', 'uri'):
-                version_ids, from_unversioned = repositories.get(drop_version(uri), (set(), False))
-                repositories[drop_version(uri)] = (version_ids | {version_id}, from_unversioned or is_evaluated)
+                version_ids, chosen_ids = repositories.setdefault(drop_version(uri), (set(), set()))
+                version_ids.add(version_id)
+                if is_evaluated:
+                    chosen_ids.add(version_id)
         return repositories
+
+    @staticmethod
+    def names_versions(reference):
+        """Whether it names the versions it resolves to. A value-set-only reference that names each value set's version
+        does, as the build records it"""
+        return not reference.is_versionless_expression or (not reference.system and all(
+            reference.is_explicit_valueset(valueset) for valueset in reference.valueset or [] if valueset))
+
+    @staticmethod
+    def names_entry_version(entry):
+        """Whether a system-version entry names its version, as the resolver reads a reference's system
+        (CollectionReference.names_repo_version): url|version, or a relative URL's fifth segment, query dropped, but
+        HEAD. One that names none follows the latest release"""
+        from core.collections.evaluation import ExpansionEvaluation
+        url, named = ExpansionEvaluation.split_version(entry)
+        if named or is_canonical_uri(url):
+            return bool(named)
+        path = to_parent_uri(url.split('?')[0]).strip('/').split('/')
+        return len(path) > 4 and path[4] not in ('', HEAD)
+
+    @cached_property
+    def versions_given(self):
+        """{(repository URL, version)} that the expansion's system-version names for references that name no version: a
+        release made with a lock writes its locks there"""
+        from core.collections.models import Expansion, ExpansionParameters
+        value = str(ExpansionParameters.get_system_version(self.expansion.parameters) or '')
+        namespace = Expansion.get_system_version_namespace(self.collection_version.parent_url)
+        return {(version.versioned_object_url, version.version)
+                for entry, version in Expansion.resolve_system_version_entries(value, namespace)
+                if version.id and self.names_entry_version(entry)}
+
+    def names_found_versions(self, reference_id):
+        """Whether it names the versions it resolves to, or it has a system and the expansion's system-version names
+        them, and they're there: a named version can be deleted"""
+        versions = self._resolved.get(reference_id)
+        reference = self.include_references[reference_id]
+        return bool(versions) and (self.names_versions(reference) or bool(reference.system) and all(
+            (drop_version(version.uri), version.version) in self.versions_given for version in versions))
 
     def get_inconsistent_repositories(self):
         """Repositories whose unversioned references took their members from versions no one version is common to;
         read from the members classified, so it follows classify"""
         used_by_repository = {}
         for reference_id, versions in self.resolved_versions.items():
-            reference = self.include_references[reference_id]
-            # a value-set-only reference that names each value set's version is explicit, as the build records it
-            if not reference.is_versionless_expression or (not reference.system and all(
-                    reference.is_explicit_valueset(valueset) for valueset in reference.valueset or [] if valueset)):
+            if self.names_versions(self.include_references[reference_id]):
                 continue
             used = self.versions_used_by_reference.get(reference_id, set())
             keys_by_repository = {}
@@ -473,9 +517,8 @@ class ExpansionHealth:
         inconsistent = self.get_inconsistent_repositories()
         add('inconsistent_resolution', len(inconsistent), repositories=inconsistent)
         repositories = self.get_repository_versions()
-        duplicates = sorted(
-            uri for uri, (version_ids, from_unversioned) in repositories.items()
-            if len(version_ids) > 1 and from_unversioned)
+        # a version that references name on purpose, beside the one OCL chose, is information
+        duplicates = sorted(uri for uri, (_, chosen_ids) in repositories.items() if len(chosen_ids) > 1)
         add('duplicate_repo_versions', len(duplicates), repositories=duplicates)
         public, private = self.get_deleted_locks()
         add('locked_version_deleted', len(public + private), versions=public,
@@ -503,8 +546,8 @@ class ExpansionHealth:
             else:
                 add(code, count)
         multiple_named = sorted(
-            uri for uri, (version_ids, from_unversioned) in repositories.items()
-            if len(version_ids) > 1 and not from_unversioned)
+            uri for uri, (version_ids, chosen_ids) in repositories.items()
+            if len(version_ids) > 1 and len(chosen_ids) < 2)
         return reasons, multiple_named
 
     def compute(self):
