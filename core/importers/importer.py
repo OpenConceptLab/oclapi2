@@ -98,21 +98,34 @@ def get_resource_kind(resource):
 
 
 class ResourceKind:
-    """get_resource_kind, read from a stream of ijson events, one top-level resource after another"""
+    """
+    get_resource_kind, read from a stream of ijson events, one top-level resource after another. A resource starts and
+    ends at the top level, as ijson.items reads it: an object held by a key "" has a resource's prefix, ''.
+    """
     def __init__(self):
         self.fhir_type = self.type = None
+        self.depth = 0
+
+    def starts(self, event):
+        """Whether an event, not read yet, starts a resource"""
+        return not self.depth and event == 'start_map'
 
     def read(self, prefix, event, value):
         """Takes in an event. Returns whether it ends a resource, whose kind is then known."""
-        if not prefix and event == 'start_map':
+        if event in {'end_map', 'end_array'}:
+            self.depth -= 1
+            return not self.depth and event == 'end_map'
+        if self.starts(event):
             self.fhir_type = self.type = None
-        elif prefix in {'resourceType', 'type'} and event not in {'map_key', 'end_map', 'end_array'}:
+        elif self.depth == 1 and prefix in {'resourceType', 'type'} and event != 'map_key':
             value = value if event == 'string' else None  # the last value of a key repeated, as a dict keeps it
             if prefix == 'type':
                 self.type = value
             else:
                 self.fhir_type = value or None
-        return not prefix and event == 'end_map'
+        if event in {'start_map', 'start_array'}:
+            self.depth += 1
+        return False
 
     @property
     def value(self):
@@ -656,8 +669,10 @@ class Importer:
             kind = ResourceKind()
             is_package_file = self.is_npm_import() and file_path  # one resource, as a package's file
             for prefix, event, value in parser:
-                builder = self.collect_seeding_line(builder, prefix, event, value)
-                if kind.read(prefix, event, value) or (kind.fhir_type and is_package_file):
+                starts = kind.starts(event)
+                is_read = kind.read(prefix, event, value)
+                builder = self.collect_seeding_line(builder, starts, is_read, event, value)
+                if is_read or (kind.fhir_type and is_package_file):
                     self.check_line(kind)
                     # Remember count of resources of the given type within a file
                     if kind.value in resource_types:
@@ -690,16 +705,16 @@ class Importer:
             file.seek(0)
         return False
 
-    def collect_seeding_line(self, builder, prefix, event, value):
+    def collect_seeding_line(self, builder, starts, ends, event, value):  # pylint: disable=too-many-arguments
         """Builds each resource of a seeding import whole, for preflight to read as the importers will."""
         if not self.isolated_version:
             return None
-        if not prefix and event == 'start_map':
+        if starts:
             builder = ijson.ObjectBuilder()
         if builder is None:
             return None
         builder.event(event, value)
-        if prefix or event != 'end_map':
+        if not ends:
             return builder
         line = builder.value
         if get_resource_kind(line) == 'Source Version':
@@ -963,7 +978,7 @@ class ImporterSubtask:
     def collect_hierarchy_map(self, temp, is_zipped, is_tarred):
         def collect(json_file):
             for item in ijson.items(json_file, '', multiple_values=True, allow_comments=True, use_float=True):
-                if isinstance(item, dict) and item.get('type') == 'Concept':
+                if isinstance(item, dict) and get_resource_kind(item) == 'Concept':
                     self.hierarchy_map.update(Concept.get_import_hierarchy_map([item], include_parentless=True))
 
         temp.seek(0)
@@ -1090,6 +1105,8 @@ class ImporterSubtask:
                             resource['owner'] = self.owner
                     if str(resource.get('__action')).lower() == 'delete':
                         resource_importer, result = None, IMPORT_TYPE_DELETE_LINE
+                    elif not resource.get('resourceType') and not self.isolated:  # an OCL line: only a seed's
+                        resource_importer, result = None, IMPORT_TYPE_OCL_LINES
                     elif self.isolated_version and self.resource_type == 'Source Version':
                         resource_importer = None
                         result = self.commit_isolated_version(resource)

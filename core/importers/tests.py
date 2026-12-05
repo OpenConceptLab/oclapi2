@@ -3846,15 +3846,17 @@ class BulkImportParallelRunnerTest(OCLTestCase):
             org_result = ImporterSubtask('http://fetch.com/some/npm/package', 'ocladmin', 'organization',
                                          'OCL', 'Organization', [{'start_index': 0, 'end_index': 2}]).run()
             self.assertIn(IMPORT_TYPE_DELETE_LINE, org_result[0])
-            self.assertEqual(org_result[1:], [1])
+            self.assertIn(IMPORT_TYPE_OCL_LINES, org_result[1])  # only a seed imports OCL lines
 
             source_result = ImporterSubtask('http://fetch.com/some/npm/package', 'ocladmin', 'organization',
                                             'OCL', 'Source', [{'start_index': 0, 'end_index': 1}]).run()
-            self.assertEqual(source_result, [1])
+            self.assertEqual(len(source_result), 1)
+            self.assertIn(IMPORT_TYPE_OCL_LINES, source_result[0])
 
             concept_result = ImporterSubtask('http://fetch.com/some/npm/package', 'ocladmin', 'organization',
                                              'OCL', 'Concept', [{'start_index': 5, 'end_index': 10}]).run()
-            self.assertEqual(concept_result, [1, 1, 1, 1, 1])
+            self.assertEqual(len(concept_result), 5)
+            self.assertTrue(all(IMPORT_TYPE_OCL_LINES in result for result in concept_result))
 
     # ── collect_concept_hierarchy_map ────────────────────────────────────────
 
@@ -5355,7 +5357,7 @@ class ImportTaskTest(OCLTestCase):
 
     @patch('core.importers.importer.ResourceImporter.import_resource', return_value=False)
     def test_an_invalid_resource_says_which_fields_are_missing(self, _):
-        subtask = ImporterSubtask('path', 'ocladmin', 'user', 'ocladmin', 'Concept', [])
+        subtask = ImporterSubtask('path', 'ocladmin', 'user', 'ocladmin', 'Concept', [], isolated=True)
 
         results = subtask.import_resource(io.BytesIO(b'{"type": "Concept", "id": "T99"}'), 'file.json', 0, 1)
 
@@ -5627,11 +5629,42 @@ class ImportTypeTasksTest(OCLTestCase):
                 Importer('id', '/a', 'ocladmin', 'Organization', 'Regen', import_type).categorize_resources(
                     io.BytesIO(content), '/a', '', ['CodeSystem'], {})
 
+    def test_an_ocl_line_can_t_hide_behind_an_object_with_an_empty_key(self):
+        hidden = b'{"type": "Concept", "id": "X", "": {}}'
+        with self.assertRaisesMessage(ValidationError, IMPORT_TYPE_OCL_LINES):
+            Importer('id', '/a', 'ocladmin', 'Organization', 'Regen', 'default').categorize_resources(
+                io.BytesIO(hidden + b'{"resourceType": "Concept"}'), '/a', '', ['Concept'], {})
+        self.assertTrue(Importer.starts_with_ocl_line(io.BytesIO(hidden)))
+
+        seed = Importer('id', '/a', 'ocladmin', 'Organization', 'Regen', 'default', isolated_version=True)
+        resources = {}
+        seed.categorize_resources(io.BytesIO(
+            b'{"type": "Source Version", "id": "v9", "source": "C", "": {}}{"type": "Source Version", "id": "v1"}'),
+            '/a', '', ['Source Version'], resources)
+        self.assertEqual(resources['Source Version'], {'/a': 2})  # each version line seen, and built whole
+        self.assertEqual([line['id'] for line in seed.version_lines], ['v9', 'v1'])
+
+    def test_only_a_seed_s_subtask_imports_an_ocl_line(self):
+        content = '\n'.join(json.dumps(line) for line in (
+            IsolatedVersionImportTest.concept('A'), {'resourceType': '', **IsolatedVersionImportTest.concept('B')},
+            {'resourceType': 'CodeSystem', 'type': 'Concept', 'id': 'cs'}))
+        for isolated, expected in ((False, ['A', 'B']), (True, [])):
+            subtask = ImporterSubtask('path', 'ocladmin', 'Organization', 'Regen', 'Concept', [], isolated=isolated)
+            with patch.object(ResourceImporter, 'import_resource', return_value=CREATED) as import_resource_mock:
+                results = subtask.import_resource(io.BytesIO(content.encode()), 'a.json', 0, 2)
+
+            refused = [result for result in results if isinstance(result, str) and IMPORT_TYPE_OCL_LINES in result]
+            self.assertEqual(len(refused), len(expected))
+            self.assertEqual(len(results), 2)
+            self.assertEqual(import_resource_mock.call_count, 2 - len(expected))
+
     def test_a_resource_s_kind_is_read_from_a_stream_as_from_its_dict(self):
         for line in ('{"resourceType": "StructureDefinition", "type": "Concept", "resourceType": ""}',
                      '{"resourceType": "", "type": "Concept", "resourceType": "CodeSystem"}',
                      '{"type": "Concept", "type": {"a": "Mapping"}}', '{"type": "Concept", "type": 1}',
-                     '{"resourceType": ["CodeSystem"], "type": "Concept"}', '{"type": "Concept"}'):
+                     '{"resourceType": ["CodeSystem"], "type": "Concept"}', '{"type": "Concept"}',
+                     '{"type": "Concept", "": {}}', '{"resourceType": "CodeSystem", "": {"resourceType": ""}}',
+                     '{"": [{"type": "Mapping"}], "type": "Concept", "": {"": {}}}'):
             kind = ResourceKind()
             for prefix, event, value in ijson.parse(io.BytesIO(line.encode())):
                 kind.read(prefix, event, value)
@@ -5667,7 +5700,7 @@ class ImportTypeTasksTest(OCLTestCase):
             {'resourceType': 'StructureDefinition', 'type': 'Concept', 'id': 'profile'},
             IsolatedVersionImportTest.concept('A'), {'type': 'Concept', 'resourceType': 'CodeSystem', 'id': 'cs'},
             IsolatedVersionImportTest.concept('B'), IsolatedVersionImportTest.concept('C')))
-        subtask = ImporterSubtask('path', 'ocladmin', 'Organization', 'Regen', 'Concept', [])
+        subtask = ImporterSubtask('path', 'ocladmin', 'Organization', 'Regen', 'Concept', [], isolated=True)
 
         with patch.object(ResourceImporter, 'import_resource', return_value=CREATED) as import_resource_mock:
             results = subtask.import_resource(io.BytesIO(content.encode()), 'a.json', 1, 3)
@@ -5679,7 +5712,7 @@ class ImportTypeTasksTest(OCLTestCase):
         lines = [json.dumps(line) for line in (
             {**IsolatedVersionImportTest.concept('A'), '__action': 'DELETE'}, IsolatedVersionImportTest.concept('B'),
             IsolatedVersionImportTest.concept('C'))]
-        subtask = ImporterSubtask('path', 'ocladmin', 'Organization', 'Regen', 'Concept', [])
+        subtask = ImporterSubtask('path', 'ocladmin', 'Organization', 'Regen', 'Concept', [], isolated=True)
 
         with patch.object(ResourceImporter, 'import_resource', return_value=CREATED) as import_resource_mock:
             results = subtask.import_resource(io.BytesIO('\n'.join(lines).encode()), 'a.json', 0, 2)
@@ -6209,10 +6242,10 @@ class ImporterSubtaskTest(OCLTestCase):
         with tempfile.NamedTemporaryFile('w', suffix='.json') as file:
             file.write('\n'.join(lines))
             file.flush()
-            return ImporterSubtask(
+            return [result for result in ImporterSubtask(  # a seed's: only a seed imports OCL lines
                 file.name, 'ocladmin', 'organization', source.organization.mnemonic, 'Concept',
-                [{'start_index': 0, 'end_index': len(lines)}], index
-            ).run()
+                [{'start_index': 0, 'end_index': len(lines)}], index, True
+            ).run() if not isinstance(result, dict)]
 
     @patch('core.importers.models.batch_index_resources')
     def test_run_indexes_imported_concepts(self, batch_index_resources_mock):
@@ -6589,7 +6622,7 @@ class ImporterSubtaskTest(OCLTestCase):
         resource_json = json.dumps({'type': 'source', 'id': 'imported-src', 'name': 'Imported Source'})
         importer = ImporterSubtask(path, 'ocladmin', 'Organization', 'OCL', 'source', [
             {'filepath': '/', 'start_index': 0, 'end_index': 1},
-        ])
+        ], isolated=True)  # a seed's: only a seed imports OCL lines
         responses.add(
             responses.GET, path, body=resource_json, status=200, content_type='application/json', stream=True)
         importer.run()
@@ -8890,9 +8923,10 @@ class IsolatedVersionZipImportTest(OCLTestCase):
                 for mnemonic in ('N1', 'N2', 'N3')))
         results = []
         for start_index, end_index in ((0, 1), (1, 3)):
-            results += ImporterSubtask(
+            results += [result for result in ImporterSubtask(  # a seed's, which ends with what it saw
                 path, 'ocladmin', 'Organization', 'Regen', 'Concept',
-                [{'filepath': 'concepts.json', 'start_index': start_index, 'end_index': end_index}], False).run()
+                [{'filepath': 'concepts.json', 'start_index': start_index, 'end_index': end_index}], False, True
+            ).run() if not isinstance(result, dict)]
 
         self.assertEqual(results, [CREATED, CREATED, CREATED])
         self.assertEqual(
