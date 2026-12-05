@@ -9,7 +9,7 @@ from django.utils.functional import cached_property
 
 from core.collections.constants import REFERENCE_VALUESET_NOT_EXPANDED, UNRESOLVED_FILTER_TYPE
 from core.common.constants import HEAD
-from core.common.utils import drop_version, is_canonical_uri
+from core.common.utils import drop_version, is_canonical_uri, to_parent_uri
 
 RULES_VERSION = 5
 
@@ -445,15 +445,15 @@ class ExpansionHealth:
             reference.is_explicit_valueset(valueset) for valueset in reference.valueset or [] if valueset))
 
     @staticmethod
-    def names_entry_version(entry):
-        """Whether a system-version entry names its version (url|version, or an OCL path with one), which every build
-        then takes, rather than leaving it to the latest release"""
+    def names_entry_version(entry, version):
+        """Whether a system-version entry names the version it resolved to, as the build reads it
+        (Expansion.get_recorded_system_version): url|version, or an OCL path beyond its repository's. One that names
+        none follows the latest release"""
         from core.collections.evaluation import ExpansionEvaluation
-        url, version = ExpansionEvaluation.split_version(entry)
-        if version or is_canonical_uri(url):
-            return bool(version)
-        path = url if url.endswith('/') else url + '/'
-        return drop_version(path) != path
+        url, named = ExpansionEvaluation.split_version(entry)
+        if named or is_canonical_uri(url):
+            return bool(named)
+        return f"{to_parent_uri(url.split('?')[0]).rstrip('/')}/" != version.versioned_object_url
 
     @cached_property
     def versions_given(self):
@@ -462,8 +462,9 @@ class ExpansionHealth:
         from core.collections.models import Expansion, ExpansionParameters
         value = str(ExpansionParameters.get_system_version(self.expansion.parameters) or '')
         namespace = Expansion.get_system_version_namespace(self.collection_version.parent_url)
-        return {(repo_url, requested) for entry, repo_url, requested in Expansion.get_system_version_entry_repos(
-            value, namespace) if requested and self.names_entry_version(entry)}
+        return {(version.versioned_object_url, version.version)
+                for entry, version in Expansion.resolve_system_version_entries(value, namespace)
+                if version.id and self.names_entry_version(entry, version)}
 
     def names_found_versions(self, reference_id):
         """Whether it names the versions it resolves to, or it has a system and the expansion's system-version names
