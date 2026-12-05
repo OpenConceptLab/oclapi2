@@ -508,7 +508,8 @@ class ExpansionHealthTest(OCLTestCase):
         # as a release made with a lock writes it, or as a path the build reads: a rebuild picks v1 again
         for system_version in ('{uri}|v1', '{uri}v1/', '{uri}v1/?q=a'):
             with self.subTest(system_version), transaction.atomic():
-                health = self.changed_mapping_with_system_version(lambda *_: system_version.format(uri=self.source.uri))
+                health = self.changed_mapping_with_system_version(
+                    lambda *_, entry=system_version: entry.format(uri=self.source.uri))
                 self.assertEqual(health['reasons'], [])
                 transaction.set_rollback(True)
 
