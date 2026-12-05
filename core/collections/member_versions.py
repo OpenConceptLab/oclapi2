@@ -255,8 +255,10 @@ class MemberVersions:
             if self.from_scratch or not expansion.versions_apart:  # none kept from before, or left from before
                 self.memberships.delete()
             else:  # none of a concept no longer a member
-                members = expansion.concepts.through.objects.filter(expansion_id=expansion.id)
-                self.memberships.filter(~Exists(members.filter(concept_id=OuterRef('concept_id')))).delete()
+                members = set(expansion.concepts.values_list('id', flat=True))  # (not a NOT IN: see dedupe)
+                self.memberships.filter(id__in=[
+                    membership_id for membership_id, concept_id in self.memberships.values_list('id', 'concept_id')
+                    if concept_id not in members]).delete()
             if not expansion.versions_apart:
                 if self.is_edit:
                     self.record_members()
@@ -532,23 +534,27 @@ class MemberVersions:
         """One membership per concept per version, the newest concept version; with versionsMatch true, each concept
         once, in its newest version. The expansion's concepts are then those that have one"""
         from core.sources.models import Source
-        # no NOT IN over them: past PostgreSQL's work_mem (130,000 at its default) it reads them all again for each row
-        memberships = self.memberships
-        # a member with no membership (its version was deleted) stays, its version not known
-        unknown = list(self.expansion.concepts.filter(~Exists(memberships.filter(
-            concept_id=OuterRef('id')))).values_list('id', flat=True)) if not self.from_scratch else []
-        memberships.filter(Exists(memberships.filter(
-            source_version_id=OuterRef('source_version_id'), concept_id__gt=OuterRef('concept_id'),
-            concept__versioned_object_id=OuterRef('concept__versioned_object_id')))).delete()
+        # worked out here from one read. A NOT IN or a join over them can take PostgreSQL minutes: past its work_mem
+        # (130,000 memberships at its default), or while it has no statistics of a new expansion's
+        rows = list(self.memberships.values_list(
+            'id', 'concept_id', 'source_version_id', 'concept__versioned_object_id'))
+        kept = {}
+        for row in rows:
+            if row[2:] not in kept or row[1] > kept[row[2:]][1]:
+                kept[row[2:]] = row
         if self.versions_match == 'true':
-            rows = list(memberships.values_list('id', 'concept__versioned_object_id', 'source_version_id'))
-            rank = rank_versions(Source.objects.filter(id__in={row[2] for row in rows}))
-            kept = {}
-            for membership_id, concept, version_id in rows:
-                if concept not in kept or rank[version_id] < rank[kept[concept][1]]:
-                    kept[concept] = (membership_id, version_id)
-            memberships.filter(id__in=[row[0] for row in rows if kept[row[1]][0] != row[0]]).delete()
-        self.expansion.concepts.set(list(memberships.values_list('concept_id', flat=True).distinct()) + unknown)
+            rank = rank_versions(Source.objects.filter(id__in={version_id for version_id, _ in kept}))
+            newest = {}
+            for (version_id, concept), row in kept.items():
+                if concept not in newest or rank[version_id] < rank[newest[concept][2]]:
+                    newest[concept] = row
+            kept = newest
+        kept_ids = {row[0] for row in kept.values()}
+        self.memberships.filter(id__in=[row[0] for row in rows if row[0] not in kept_ids]).delete()
+        # a member with no membership (its version was deleted) stays, its version not known
+        unknown = set() if self.from_scratch else set(self.expansion.concepts.values_list('id', flat=True)) - {
+            row[1] for row in rows}
+        self.expansion.concepts.set({row[1] for row in kept.values()} | unknown)
 
     # --- value sets ---
     def imported(self, reference):
