@@ -445,15 +445,16 @@ class ExpansionHealth:
             reference.is_explicit_valueset(valueset) for valueset in reference.valueset or [] if valueset))
 
     @staticmethod
-    def names_entry_version(entry, version):
-        """Whether a system-version entry names the version it resolved to, as the build reads it
-        (Expansion.get_recorded_system_version): url|version, or an OCL path beyond its repository's. One that names
-        none follows the latest release"""
+    def names_entry_version(entry):
+        """Whether a system-version entry names its version, as the resolver reads a reference's system
+        (CollectionReference.names_repo_version): url|version, or a relative URL's fifth segment, query dropped, but
+        HEAD. One that names none follows the latest release"""
         from core.collections.evaluation import ExpansionEvaluation
         url, named = ExpansionEvaluation.split_version(entry)
         if named or is_canonical_uri(url):
             return bool(named)
-        return f"{to_parent_uri(url.split('?')[0]).rstrip('/')}/" != version.versioned_object_url
+        path = to_parent_uri(url.split('?')[0]).strip('/').split('/')
+        return len(path) > 4 and path[4] not in ('', HEAD)
 
     @cached_property
     def versions_given(self):
@@ -464,7 +465,7 @@ class ExpansionHealth:
         namespace = Expansion.get_system_version_namespace(self.collection_version.parent_url)
         return {(version.versioned_object_url, version.version)
                 for entry, version in Expansion.resolve_system_version_entries(value, namespace)
-                if version.id and self.names_entry_version(entry, version)}
+                if version.id and self.names_entry_version(entry)}
 
     def names_found_versions(self, reference_id):
         """Whether it names the versions it resolves to, or it has a system and the expansion's system-version names
