@@ -11,12 +11,13 @@ from rest_framework.relations import PrimaryKeyRelatedField
 from rest_framework.serializers import ModelSerializer, Serializer, ValidationError, ListSerializer
 
 from core.client_configs.serializers import ClientConfigSerializer
-from core.collections.constants import VERSION_EXPANSION_CHOICES, VERSION_EXPANSION_NONE
+from core.collections.constants import VERSION_EXPANSION_CHOICES, VERSION_EXPANSION_NONE, RELEASE_WAITS_FOR_EXPANSION
 from core.collections.health import ValueSetViewAccess, get_health_for, get_health_urls
 from core.collections.models import Collection, CollectionReference, Expansion, ExpansionParameters
 from core.common.constants import HEAD, DEFAULT_ACCESS_TYPE, NAMESPACE_REGEX, INCLUDE_SUMMARY, \
     INCLUDE_CLIENT_CONFIGS, INVALID_EXPANSION_URL, INCLUDE_STATES, INCLUDE_TASKS, INCLUDE_RESOLVED_REPO_VERSIONS, \
     INCLUDE_EXTERNAL_EXPORTS, INCLUDE_LATEST_RELEASED_VERSION, VERSION_EXPORT_EXCLUDED_FIELDS
+from core.common.exceptions import Http409
 from core.common.serializers import AbstractRepoResourcesSerializer, AbstractResourceSerializer, PublicAccessField, \
     RepoVerificationSerializerMixin
 from core.common.utils import get_truthy_values
@@ -362,6 +363,10 @@ class CollectionCreateSerializer(CollectionCreateOrUpdateSerializer):
             collection.autoexpand = False
         elif expansion:
             collection.autoexpand = True
+        # Made released, it would be released before its seed builds its expansion: it's released once that's built, by
+        # an update. Only a request to versions/ comes here; an import or a FHIR write builds before it answers.
+        if collection.released and collection.should_auto_expand:
+            raise Http409(RELEASE_WAITS_FOR_EXPANSION)
         errors = Collection.persist_new_version(collection, user, expansion=expansion)
         self._errors.update(errors)
         return collection

@@ -4246,7 +4246,8 @@ class CollectionVersionListViewTest(OCLAPITestCase):
             {
                 'id': 'v1',
                 'description': 'version1',
-                'released': 'true'
+                'released': 'true',
+                'autoexpand': False,  # made released, a version that expands waits for its expansion
             },
             HTTP_AUTHORIZATION='Token ' + self.token,
             format='json'
@@ -4304,6 +4305,24 @@ class CollectionVersionListViewTest(OCLAPITestCase):
         return self.client.post(
             self.collection.uri + 'versions/', {'id': version, 'description': 'version', **payload},
             HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+    def test_post_409_released_with_an_expansion_to_build(self):
+        for released in [True, 'true']:
+            for payload in [{}, {'autoexpand': True}, {'expansion': 'lock'}, {'expansion': 'latest'}]:
+                with self.subTest(released=released, payload=payload):
+                    response = self.post_version('v1', released=released, **payload)
+
+                    self.assertEqual(response.status_code, 409)
+                    self.assertEqual(response.data, {'detail': RELEASE_WAITS_FOR_EXPANSION})
+                    self.assertEqual(self.collection.versions.count(), 1)
+
+    def test_post_201_released_with_no_expansion_to_build(self):
+        for version, payload in [('v1', {'expansion': 'none'}), ('v2', {'autoexpand': False})]:
+            with self.subTest(payload=payload):
+                response = self.post_version(version, released=True, **payload)
+
+                self.assertEqual(response.status_code, 201)
+                self.assertIs(self.collection.versions.get(version=version).released, True)
 
     def test_post_201_expansion_choice(self):
         seed_from_head = Collection.seed_from_head_expansion
