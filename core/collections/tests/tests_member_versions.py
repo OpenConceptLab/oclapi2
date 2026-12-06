@@ -1030,6 +1030,17 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
         self.assertEqual(classes[self.rows['code2'].id][:2], (RELEASE, [named.id]))
         self.assertEqual({member_class for member_class, _, _ in classes.values()}, {RELEASE})
 
+    def test_health_judges_what_an_import_took_by_the_version_it_is_recorded_in(self):
+        """The importer's force-system-version evaluates the value set again at 1.0.0, so it takes 1.0.0's code2 and
+        code3, which the value set's own expansion, at 2.0.0, doesn't hold: they came from a release"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.make_default()
+        self.value_set({})
+        self.reference(system=None, valueset=[VALUE_SET])
+        self.build(**{'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
+        classes = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).classify('concepts')
+        self.assertEqual({classes[self.rows[code].id][0] for code in ('code2', 'code3')}, {RELEASE})
+
     def test_a_dry_run_rebuild_shows_each_version(self):
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
         self.reference(version='1.0.0')

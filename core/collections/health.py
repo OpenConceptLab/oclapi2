@@ -69,6 +69,8 @@ class ExpansionHealth:
         self._system_version_cache, self._valueset_version_cache = {}, {}
         # {concept id: ids of the source versions it's a member in}, for the members classify judges last
         self.member_versions = {}
+        # {id: source version} of those
+        self.membership_versions = {}
 
     @cached_property
     def references(self):
@@ -374,6 +376,11 @@ class ExpansionHealth:
             return None, set()
         holders = [
             version for version in candidates if self.version_key(version) in containments.get(member_id, set())]
+        if not holders and not is_pinned and candidates and all(
+                self.version_key(version)[0] == 'collection' for version in candidates):
+            # a value set evaluated again for this expansion, whose own expansion needn't hold what that gave: judged
+            # by the source versions its memberships record
+            holders = [self.membership_versions[version_id] for version_id in self.member_versions.get(member_id, ())]
         holder_keys = {self.version_key(version) for version in holders}
         if member_id == versioned_object_id:
             # a HEAD concept or mapping is never a valid member
@@ -393,6 +400,7 @@ class ExpansionHealth:
     def classify(self, resource_type, member_ids=None):
         """{member id: (class, ids of the references that judged it, is a HEAD object)}, all members or those given.
         Only the references the members are attributed to are resolved"""
+        from core.sources.models import Source
         members = self.get_member_rows(resource_type, member_ids)
         member_rows = list(members.values_list('id', 'versioned_object_id'))
         if not member_rows:
@@ -404,6 +412,7 @@ class ExpansionHealth:
         released_or_head_ids = self.get_released_or_head_member_ids(
             resource_type, self.get_unheld_member_ids(member_rows, attributions, containments))
         self.member_versions = self.get_member_versions(resource_type, member_ids)
+        self.membership_versions = Source.objects.in_bulk(set().union(*self.member_versions.values()))
         row_versions = dict(members.values_list('id', 'version')) if self.member_versions else {}
         classes = {}
         for member in member_rows:
