@@ -6632,6 +6632,28 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
 
         self.assertEqual(self.stored_keys(), [])
 
+    def test_an_export_written_across_a_release_is_deleted_even_when_its_url_cannot_be_made(self):
+        with patch('core.services.storages.cloud.aws.S3.url_for', side_effect=Exception('signing failed')), \
+                self.assertRaises(Exception):
+            self.write_export_read_before(released=True)
+
+        self.assertEqual(self.stored_keys(), [])
+
+    def test_a_release_whose_save_fails_after_writing_still_deletes_its_export(self):
+        # as when the URL registry's enqueue, which the save runs at once outside a transaction, fails
+        self.upload_exports()
+        self.client.raise_request_exception = False
+
+        with patch('core.collections.models.Collection.resolve_url_registry_entries_later',
+                   side_effect=Exception('broker down')), self.captureOnCommitCallbacks(execute=True):
+            response = self.client.put(
+                self.version.uri, {'released': True, 'canonical_url': 'https://example.org/ValueSet/new'},
+                HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+        self.assertEqual(response.status_code, 500)
+        self.assertTrue(Collection.objects.get(id=self.version.id).released)
+        self.assertEqual(self.stored_keys(), [])
+
     def test_an_export_written_without_a_release_change_is_kept(self):
         self.write_export_read_before(released=False)
 

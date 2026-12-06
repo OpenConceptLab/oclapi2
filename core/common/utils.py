@@ -509,8 +509,6 @@ def _write_export_file(
         headers={'content-type': 'application/zip'}
     )
     logger.info(f'Upload response status: {str(upload_status_code)}')
-    uploaded_path = export_service.url_for(s3_key)
-    logger.info(f'Uploaded to {uploaded_path}.')
 
     # A release or un-release saved while this was written deleted the exports before it, but not this one, which says
     # otherwise: it goes too, and the next request makes it again
@@ -518,6 +516,9 @@ def _write_export_file(
             'released', flat=True).first()) != exported_as_released:
         logger.info('Its version was released or un-released meanwhile. Deleting it...')
         version.delete_export_made_before_release_change()
+
+    uploaded_path = export_service.url_for(s3_key)
+    logger.info(f'Uploaded to {uploaded_path}.')
 
 
 def get_api_base_url():
