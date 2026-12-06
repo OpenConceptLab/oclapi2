@@ -259,9 +259,11 @@ class ExpansionHealthTest(OCLTestCase):
 
         self.assertEqual(self.classify(), {head_concept.id: HEAD_MEMBER})
 
-        # one that names its version as well is a mismatch, as when it has a system
-        CollectionReference.objects.filter(id=reference.id).update(
-            code=head_concept.mnemonic, resource_version=head_concept.version)
+        # the build applies a resource version only with a code
+        CollectionReference.objects.filter(id=reference.id).update(resource_version=head_concept.version)
+        self.assertEqual(self.classify(), {head_concept.id: HEAD_MEMBER})
+        # one that names its version is a mismatch, as when it has a system
+        CollectionReference.objects.filter(id=reference.id).update(code=head_concept.mnemonic)
         self.assertEqual(self.classify(), {head_concept.id: MISMATCH})
 
     def test_member_two_references_judge_differently_is_ambiguous(self):
