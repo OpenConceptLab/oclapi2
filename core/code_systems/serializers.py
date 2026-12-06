@@ -386,7 +386,7 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         user = self.context['request'].user
         version = source.version  # remember version if set
         source.version = HEAD
-        released, source.released = source.released, False  # HEAD is never released
+        released = self.as_unreleased_head(source)
         errors = Source.persist_new(source, user)
         if errors:
             self._errors.update(errors)

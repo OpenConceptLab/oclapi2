@@ -232,7 +232,7 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         collection = self.prepare_object(validated_data)
         collection_version = collection.version if collection.version != HEAD else '0.1'
         collection.version = HEAD
-        released, collection.released = collection.released, False  # HEAD is never released
+        released = self.as_unreleased_head(collection)
         collection.collection_type = 'ValueSet'
 
         collection.set_parent(IdentifierSerializer.get_checked_owner(self.context, ident))
