@@ -3992,11 +3992,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     def built_version_rules(self):
         """version_rules as its build applied them: under FHIR's rules, whatever the switch says now, for one built
         under them (versions_apart says so), else as the switch says"""
-        if self.versions_apart is None:
-            return self.version_rules
         return VersionRules.of(
-            self, ExpansionEvaluation(fhir_rules=True), system_version_differs=True,
-            falls_back=self.system_versions_that_fall_back)
+            self, ExpansionEvaluation(fhir_rules=True if self.versions_apart is not None else None),
+            system_version_differs=True, falls_back=self.system_versions_that_fall_back)
 
     def get_source_versions_given(self, reference):
         """The source version FHIR's rules gave a reference when this was built, as recorded: by a version parameter ([]

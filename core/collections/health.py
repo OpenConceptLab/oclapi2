@@ -385,12 +385,9 @@ class ExpansionHealth:
         holders = [
             version for version in candidates if self.version_key(version) in containments.get(member_id, set())]
         recorded_in = self.member_versions.get(member_id)
-        if not holders and recorded_in and not is_pinned and candidates and all(
-                map(self.is_evaluated_again, candidates)):
+        if not holders and recorded_in and candidates and all(map(self.is_evaluated_again, candidates)):
             # its own expansion needn't hold what that gave: judged by the source versions its memberships record
-            holders = [
-                self.membership_versions[version_id] for version_id in recorded_in
-                if version_id in self.membership_versions]
+            holders = [self.membership_versions[_id] for _id in recorded_in & self.membership_versions.keys()]
             self.pinned_head_repositories.update(
                 drop_version(version.uri) for version in holders if version.version == HEAD)
         holder_keys = {self.version_key(version) for version in holders}

@@ -1033,7 +1033,8 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
 
     def test_health_judges_what_an_import_took_by_the_version_it_is_recorded_in(self):
         """The importer's force-system-version evaluates the value set again at 1.0.0, so it takes 1.0.0's code2 and
-        code3, which the value set's own expansion, at 2.0.0, doesn't hold: they came from a release"""
+        code3, which the value set's own expansion, at 2.0.0, doesn't hold: they came from a release. Once only another
+        organization can view 1.0.0, it tells nothing about them"""
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
         self.make_default()
         self.value_set({})
@@ -1041,6 +1042,10 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
         self.build(**{'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
         classes = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).classify('concepts')
         self.assertEqual({classes[self.rows[code].id][0] for code in ('code2', 'code3')}, {RELEASE})
+
+        Source.objects.filter(id=self.v1.id).update(public_access=ACCESS_TYPE_NONE, organization=OrganizationFactory())
+        classes = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).classify('concepts')
+        self.assertEqual(classes[self.rows['code3'].id][0], MISMATCH)
 
     def test_a_head_an_import_evaluated_again_took_is_resolved_at_head(self):
         """Forced to HEAD, the value set gives code4, which its own expansion, at 1.0.0, doesn't hold: from HEAD"""
@@ -1051,17 +1056,6 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
         self.build(**{'force-system-version': f'{CODE_SYSTEM}|HEAD'})
         health = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).compute()
         self.assertIn(self.source.uri, health['head_resolved_repositories'])
-
-    def test_an_import_isnt_judged_by_a_version_its_owner_cant_view(self):
-        """1.0.0, which only another organization can view now, doesn't tell what came from it"""
-        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
-        self.make_default()
-        self.value_set({})
-        self.reference(system=None, valueset=[VALUE_SET])
-        self.build(**{'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
-        Source.objects.filter(id=self.v1.id).update(public_access=ACCESS_TYPE_NONE, organization=OrganizationFactory())
-        classes = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).classify('concepts')
-        self.assertEqual(classes[self.rows['code3'].id][0], MISMATCH)
 
     def test_health_still_tells_an_import_its_value_set_dropped_a_member(self):
         """Read as before when the build reads the value set's expansion as it is: it holds only code1 now, so code3 is
