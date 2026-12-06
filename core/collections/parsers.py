@@ -11,12 +11,18 @@ from core.common.utils import to_parent_uri, drop_version
 
 
 class CollectionReferenceAbstractParser:
-    def __init__(self, expression, transform=None, cascade=None, user=None, collection=None):  # pylint: disable=too-many-arguments
+    def __init__(  # pylint: disable=too-many-arguments
+            self, expression, transform=None, cascade=None, user=None, collection=None, evaluation=None):
+        from core.collections.evaluation import ExpansionEvaluation
         self.expression = expression
         self.transform = transform
         self.cascade = cascade
         self.user = user
         self.collection = collection
+        # the ExpansionEvaluation whose rules its filters are read under (fhir_rules), and the one its references are
+        # evaluated under if they have none: the caller's, else one default for all it parses, so OCL's toggle is
+        # read once for all of them
+        self.evaluation = evaluation or ExpansionEvaluation()
         self.references = []
         self.parsers = []
         self.instances = []
@@ -52,7 +58,7 @@ class CollectionReferenceAbstractParser:
         from core.collections.models import CollectionReference
         for reference in self.references:
             reference['valueset'] = self.get_formatted_valueset(reference.get('valueset'))
-            self.instances.append(CollectionReference(**reference))
+            self.instances.append(CollectionReference(**reference).default_to(self.evaluation))
         return self.instances
 
 
@@ -72,11 +78,11 @@ class CollectionReferenceParser(CollectionReferenceAbstractParser):
         if self.is_old_style_expression():
             self.parsers.append(
                 CollectionReferenceOldStyleToExpandedStructureParser(
-                    self.expression, self.transform, self.cascade, self.user))
+                    self.expression, self.transform, self.cascade, self.user, evaluation=self.evaluation))
         else:
             self.parsers.append(
                 CollectionReferenceExpandedStructureParser(
-                    self.expression, self.transform, self.cascade, self.user))
+                    self.expression, self.transform, self.cascade, self.user, evaluation=self.evaluation))
         for parser in self.parsers:
             parser.parse()
 
@@ -87,7 +93,7 @@ class CollectionReferenceParser(CollectionReferenceAbstractParser):
         should_cascade_now = (cascade_mappings or cascade_to_concepts) and self.transform
         for reference in self.references:
             reference['valueset'] = self.get_formatted_valueset(reference.get('valueset'))
-            collection_reference = CollectionReference(**reference)
+            collection_reference = CollectionReference(**reference).default_to(self.evaluation)
             if self.collection:
                 # so a cascade run while parsing resolves in the collection's namespace
                 collection_reference.collection = self.collection
@@ -100,12 +106,13 @@ class CollectionReferenceParser(CollectionReferenceAbstractParser):
                 for uri in uris:
                     existing_uris = [collection_reference.expression, drop_version(collection_reference.expression)]
                     if uri not in existing_uris and drop_version(uri) not in existing_uris:
-                        parser = CollectionReferenceExpressionStringParser(uri, self.transform)
+                        parser = CollectionReferenceExpressionStringParser(
+                            uri, self.transform, evaluation=self.evaluation)
                         parser.parse()
                         _reference = parser.to_reference_structure()[0]
                         _reference['valueset'] = self.get_formatted_valueset(_reference.get('valueset'))
                         _reference['namespace'] = _reference.get('namespace') or collection_reference.namespace
-                        self.instances.append(CollectionReference(**_reference))
+                        self.instances.append(CollectionReference(**_reference).default_to(self.evaluation))
             self.instances.append(collection_reference)
         return self.instances
 
@@ -184,7 +191,7 @@ class CollectionReferenceExpandedStructureParser(CollectionReferenceAbstractPars
         if not concept and not mapping:
             if not code and not system and not system_version and not valueset and 'expression' in expression:
                 parser = CollectionReferenceExpressionStringParser(
-                    expression['expression'], self.transform, self.cascade, self.user)
+                    expression['expression'], self.transform, self.cascade, self.user, evaluation=self.evaluation)
                 parser.parse()
                 parser.to_reference_structure()
                 self.references += parser.references
@@ -212,24 +219,25 @@ class CollectionReferenceOldStyleToExpandedStructureParser(CollectionReferenceAb
     def parse(self):
         if isinstance(self.expression, dict):
             if self.expression.get('uri'):
-                self.parsers.append(CollectionReferenceSourceAllExpressionParser(self.expression))
+                self.parsers.append(
+                    CollectionReferenceSourceAllExpressionParser(self.expression, evaluation=self.evaluation))
 
             include = self.get_include_value(self.expression)
             for attr in ['concepts', 'mappings', 'expressions']:
                 if self.expression.get(attr) and isinstance(self.expression.get(attr), list):
                     for expression in self.expression[attr]:
                         parser = CollectionReferenceExpressionStringParser(
-                            expression, self.transform, self.cascade, self.user)
+                            expression, self.transform, self.cascade, self.user, evaluation=self.evaluation)
                         parser.include = include
                         self.parsers.append(parser)
         elif isinstance(self.expression, list):
             for expression in self.expression:
                 if isinstance(expression, str):
-                    self.parsers.append(
-                        CollectionReferenceExpressionStringParser(expression, self.transform, self.cascade, self.user))
+                    self.parsers.append(CollectionReferenceExpressionStringParser(
+                        expression, self.transform, self.cascade, self.user, evaluation=self.evaluation))
         elif isinstance(self.expression, str):
-            self.parsers.append(
-                CollectionReferenceExpressionStringParser(self.expression, self.transform, self.cascade, self.user))
+            self.parsers.append(CollectionReferenceExpressionStringParser(
+                self.expression, self.transform, self.cascade, self.user, evaluation=self.evaluation))
         for parser in self.parsers:
             parser.parse()
 
@@ -246,8 +254,8 @@ class CollectionReferenceSourceAllExpressionParser(CollectionReferenceAbstractPa
         }
     """
 
-    def __init__(self, expression, transform=None, cascade=None, user=None):
-        super().__init__(expression, transform, cascade, user)
+    def __init__(self, expression, transform=None, cascade=None, user=None, evaluation=None):  # pylint: disable=too-many-arguments
+        super().__init__(expression, transform, cascade, user, evaluation=evaluation)
         self.expression_str = None
 
     def set_expression_string(self):
@@ -257,10 +265,10 @@ class CollectionReferenceSourceAllExpressionParser(CollectionReferenceAbstractPa
         self.set_expression_string()
         if self.expression.get('concepts') == ALL:
             self.parsers.append(CollectionReferenceExpressionStringParser(
-                self.expression_str + 'concepts/', self.transform, self.cascade, self.user))
+                self.expression_str + 'concepts/', self.transform, self.cascade, self.user, evaluation=self.evaluation))
         if self.expression.get('mappings') == ALL:
             self.parsers.append(CollectionReferenceExpressionStringParser(
-                self.expression_str + 'mappings/', self.transform, self.cascade, self.user))
+                self.expression_str + 'mappings/', self.transform, self.cascade, self.user, evaluation=self.evaluation))
         for parser in self.parsers:
             parser.parse()
 
@@ -272,8 +280,8 @@ class CollectionReferenceExpressionStringParser(CollectionReferenceAbstractParse
     3. Accepts only string expressions
     """
 
-    def __init__(self, expression, transform=None, cascade=None, user=None):
-        super().__init__(expression, transform, cascade, user)
+    def __init__(self, expression, transform=None, cascade=None, user=None, evaluation=None):  # pylint: disable=too-many-arguments
+        super().__init__(expression, transform, cascade, user, evaluation=evaluation)
         self.is_unknown = False
         self.reference_type = None
         self.system = None
@@ -325,6 +333,9 @@ class CollectionReferenceExpressionStringParser(CollectionReferenceAbstractParse
             from core.collections.models import CollectionReference
             self.filter = []
             querystring = self.expression.split('?')[1]
+            if self.evaluation.fhir_rules:
+                self.filter += self.read_filter_with_ops(querystring)
+                return
             params = parse.parse_qs(querystring)
             for key, value in params.items():
                 is_single = len(value) <= 1 if isinstance(value, list) else True
@@ -333,6 +344,26 @@ class CollectionReferenceExpressionStringParser(CollectionReferenceAbstractParse
                     'property': key,
                     'value': ','.join(value)
                 })
+
+    @staticmethod
+    def read_filter_with_ops(querystring):
+        """Under FHIR's rules: property:op=value is one clause with that op (eq for =; CollectionReference
+        .filter_to_querystring), each time it appears; property=value as before, a property's values together, = for
+        one and in for more"""
+        from core.collections.models import CollectionReference
+        tokens = CollectionReference.EXPRESSION_FILTER_TOKENS
+        filters, values = [], {}
+        for key, value in parse.parse_qsl(querystring):
+            prop, _, token = key.rpartition(':')
+            if prop and token in tokens:
+                filters.append({'op': tokens[token], 'property': prop, 'value': value})
+            elif key in values:
+                values[key]['op'] = CollectionReference.OPERATOR_IN
+                values[key]['value'] += ',' + value
+            else:
+                values[key] = {'op': CollectionReference.OPERATOR_EQUAL, 'property': key, 'value': value}
+                filters.append(values[key])
+        return filters
 
     def set_version(self):
         self.version = get(self.kwargs, 'version')
