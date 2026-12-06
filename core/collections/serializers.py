@@ -12,7 +12,7 @@ from rest_framework.serializers import ModelSerializer, Serializer, ValidationEr
 
 from core.client_configs.serializers import ClientConfigSerializer
 from core.collections.constants import VERSION_EXPANSION_CHOICES, VERSION_EXPANSION_NONE
-from core.collections.health import ValueSetViewAccess, get_health_for, get_health_value_set_urls
+from core.collections.health import ValueSetViewAccess, get_health_for, get_health_urls
 from core.collections.models import Collection, CollectionReference, Expansion, ExpansionParameters
 from core.common.constants import HEAD, DEFAULT_ACCESS_TYPE, NAMESPACE_REGEX, INCLUDE_SUMMARY, \
     INCLUDE_CLIENT_CONFIGS, INVALID_EXPANSION_URL, INCLUDE_STATES, INCLUDE_TASKS, INCLUDE_RESOLVED_REPO_VERSIONS, \
@@ -48,7 +48,7 @@ class ValueSetAccessMixin:
 
     def prime_value_set_access(self, items):
         self.value_set_access.prime_urls(
-            url for item in items for url in get_health_value_set_urls(self.get_stored_health(item)))
+            url for item in items for url in get_health_urls(self.get_stored_health(item)))
 
     def get_health(self, obj):
         return get_health_for(obj.health, self.value_set_access)
