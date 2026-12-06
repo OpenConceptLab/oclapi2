@@ -4004,7 +4004,17 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 return recorded
         picked = reference.get_kept_wildcard_version(
             self.recorded_explicit_source_versions) if reference.names_wildcard_version else None
-        return [picked] if picked and reference.evaluation.fhir_rules else None
+        # whether it was built with them is what the build recorded, not where the switch is now
+        return [picked] if picked and not self.is_unresolved_system(reference) else None
+
+    def is_unresolved_system(self, reference):
+        """Whether the build recorded the reference's code system version as naming none, as a build without FHIR's
+        rules records a wildcard"""
+        return any(
+            entry.get('type') == 'reference.system' and not entry.get('parameter') and
+            (entry.get('url'), entry.get('namespace'), entry.get('version')) == (
+                reference.system, reference.resolution_namespace, reference.version)
+            for entry in self.unresolved_repo_versions or [])
 
     def get_source_versions_resolved_by(self, reference, repo_version):
         """The source versions of repo_version's repository this expansion recorded for the reference"""

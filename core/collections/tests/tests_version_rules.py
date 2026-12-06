@@ -107,6 +107,27 @@ class WildcardTest(VersionRulesTestMixin, OCLTestCase):
                     self.unresolved(), [{'url': CODE_SYSTEM, 'namespace': None, 'version': '1.x.x',
                                          'type': 'reference.system'}])
 
+    def test_health_reads_a_wildcard_by_its_build_not_the_switch_now(self):
+        """Built under the rules, it holds the release its wildcard picked, whichever way the switch is turned when
+        health is computed. Built without them it named nothing, though another reference names a release it matches"""
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        wildcard = self.reference(system=CODE_SYSTEM, version='1.0.x')
+        self.expand(ON)
+        for switch in (False, True):
+            with self.subTest(switch=switch):
+                set_toggle(EXPANSION_FHIR_RULES_TOGGLE, switch)
+                expansion = Expansion.objects.get(id=self.expansion.id)
+                self.assertEqual(
+                    expansion.get_source_versions_given(CollectionReference.objects.get(id=wildcard.id)), [self.v100])
+                self.assertEqual(ExpansionHealth(expansion).compute()['state'], 'healthy')
+
+        self.reference(system=CODE_SYSTEM, version='1.0.0')
+        self.expand(OFF)
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.assertIsNone(Expansion.objects.get(id=self.expansion.id).get_source_versions_given(
+            CollectionReference.objects.get(id=wildcard.id)))
+
     def test_a_version_named_like_a_wildcard_is_found_by_its_name(self):
         """Before the wildcard's newest, released or not"""
         self.release('1.x', 'code1', released=False)
