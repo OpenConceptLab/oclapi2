@@ -2397,6 +2397,21 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         if version:
             version.update_children_counts()
 
+    def delete_version_export(self):
+        """
+        After this expansion is re-evaluated, the export file of its released version made from it may list other
+        members, and it's served whatever its date whenever this is the default, so it's deleted and the next request
+        builds a new one. HEAD's file is keyed on its last change, which the re-evaluation's removals move.
+        """
+        version = Collection.objects.filter(id=self.collection_version_id).first()
+        if version and not version.is_head:
+            version.expansion_uri = self.uri  # never saved: the paths of the files made from this expansion
+            try:
+                version.delete_export_keys()
+            except Exception:  # pylint: disable=broad-except
+                # the re-evaluation still ends, so the expansion stops processing
+                logger.exception('Deleting the export of %s after its re-evaluation failed', version.uri)
+
     @property
     def expansion(self):
         return self.mnemonic

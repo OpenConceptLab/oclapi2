@@ -532,6 +532,9 @@ def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False)
     if expansion:
         was_default = expansion.is_default
         expansion.seed_children(index=index, force_reevaluate=force_reevaluate)
+        if force_reevaluate:
+            # while it's still processing: an export requested meanwhile waits for it, and its file is kept
+            expansion.delete_version_export()
         expansion.clear_processing(True)
         expansion.update_health()
         expansion.update_collection_counts()
