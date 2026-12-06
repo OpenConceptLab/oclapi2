@@ -117,16 +117,15 @@ class WildcardTest(VersionRulesTestMixin, OCLTestCase):
         for switch in (False, True):
             with self.subTest(switch=switch):
                 set_toggle(EXPANSION_FHIR_RULES_TOGGLE, switch)
-                expansion = Expansion.objects.get(id=self.expansion.id)
-                self.assertEqual(
-                    expansion.get_source_versions_given(CollectionReference.objects.get(id=wildcard.id)), [self.v100])
-                self.assertEqual(ExpansionHealth(expansion).compute()['state'], 'healthy')
+                health = ExpansionHealth(Expansion.objects.get(id=self.expansion.id))
+                self.assertEqual(health.resolved_versions[wildcard.id], [self.v100])
+                self.assertEqual(health.compute()['state'], 'healthy')
 
         self.reference(system=CODE_SYSTEM, version='1.0.0')
         self.expand(OFF)
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
-        self.assertIsNone(Expansion.objects.get(id=self.expansion.id).get_source_versions_given(
-            CollectionReference.objects.get(id=wildcard.id)))
+        health = ExpansionHealth(Expansion.objects.get(id=self.expansion.id))
+        self.assertEqual(health.resolved_versions[wildcard.id], [])
 
     def test_a_version_named_like_a_wildcard_is_found_by_its_name(self):
         """Before the wildcard's newest, released or not"""
@@ -445,6 +444,18 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(self.expand(OFF), {'code3'})
         self.assertEqual(self.expand(ON, **self.FORCE, **self.CHECK), {'code3'})
         self.assertEqual(self.unresolved(), [])
+
+    def test_health_reads_force_system_version_by_its_build_not_the_switch_now(self):
+        """Built under the rules, its force-system-version took the 1.0.0 reference to 1.2.0: with the switch off too"""
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        reference = self.reference(system=CODE_SYSTEM, version='1.0.0')
+        self.assertEqual(
+            self.expand(ON, **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2', 'code3'})
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        health = ExpansionHealth(Expansion.objects.get(id=self.expansion.id))
+        self.assertEqual(health.resolved_versions[reference.id], [self.v120])
+        self.assertEqual(health.compute()['state'], 'healthy')
 
     def test_a_failed_check_is_its_own_health_reason(self):
         reference = self.reference(system=CODE_SYSTEM, version='1.2.0')

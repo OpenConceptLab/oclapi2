@@ -3988,11 +3988,22 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         return VersionRules.of(
             self, ExpansionEvaluation(), system_version_differs=True, falls_back=self.system_versions_that_fall_back)
 
+    @cached_property
+    def built_version_rules(self):
+        """version_rules as its build applied them: under FHIR's rules, whatever the switch says now, for one built
+        under them (versions_apart says so), else as the switch says"""
+        if self.versions_apart is None:
+            return self.version_rules
+        return VersionRules.of(
+            self, ExpansionEvaluation(fhir_rules=True), system_version_differs=True,
+            falls_back=self.system_versions_that_fall_back)
+
     def get_source_versions_given(self, reference):
         """The source version FHIR's rules gave a reference when this was built, as recorded: by a version parameter ([]
-        when it named none that existed), or by the wildcard it names. None when they gave it none: neither applies, or
-        it was built without them"""
-        rule = self.version_rules.rule_for(reference) if self.version_rules else None
+        when it named none that existed), or by the wildcard it names ([] when the build recorded it as naming none, as
+        one without the rules does). None when nothing recorded says: neither applies, or the version is gone"""
+        rules = self.built_version_rules
+        rule = rules.rule_for(reference) if rules else None
         if rule:
             if reference.to_unresolved_system(rule.entry) in (self.unresolved_repo_versions or []):
                 return []
@@ -4002,10 +4013,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 if repository_key(version) == key and matches(rule.spec, version.version)]
             if recorded:
                 return recorded
-        picked = reference.get_kept_wildcard_version(
-            self.recorded_explicit_source_versions) if reference.names_wildcard_version else None
-        # whether it was built with them is what the build recorded, not where the switch is now
-        return [picked] if picked and not self.is_unresolved_system(reference) else None
+        if not reference.names_wildcard_version:
+            return None
+        if self.is_unresolved_system(reference):
+            return []  # what the build recorded, not where the switch is now
+        picked = reference.get_kept_wildcard_version(self.recorded_explicit_source_versions)
+        return [picked] if picked else None
 
     def is_unresolved_system(self, reference):
         """Whether the build recorded the reference's code system version as naming none, as a build without FHIR's
