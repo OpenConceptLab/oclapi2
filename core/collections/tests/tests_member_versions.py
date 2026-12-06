@@ -1042,12 +1042,19 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
         self.assertEqual({classes[self.rows[code].id][0] for code in ('code2', 'code3')}, {RELEASE})
 
     def test_health_still_tells_an_import_its_value_set_dropped_a_member(self):
-        """Read as before when nothing evaluated the value set again: it holds only code1 now, so code3's out of date"""
+        """Read as before when the build reads the value set's expansion as it is: it holds only code1 now, so code3 is
+        out of date"""
+        self.assert_dropped_member_is_out_of_date()
+
+    def test_a_parameter_that_leaves_the_import_as_it_is_doesnt_hide_it(self):
+        self.assert_dropped_member_is_out_of_date(**{'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
+
+    def assert_dropped_member_is_out_of_date(self, **parameters):
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
         self.make_default()
         value_set = self.value_set({'version': '1.0.0'})
         self.reference(system=None, valueset=[VALUE_SET])
-        self.build()
+        self.build(**parameters)
         CollectionReference.objects.filter(collection=value_set).delete()
         self.reference(collection=value_set, version='1.0.0', code='code1')
         self.build(expansion=value_set.expansion)

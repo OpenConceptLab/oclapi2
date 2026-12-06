@@ -14,7 +14,7 @@ from core.collections.constants import REFERENCE_VALUESET_NOT_EXPANDED, UNRESOLV
 from core.common.constants import HEAD
 from core.common.utils import drop_version
 
-RULES_VERSION = 3
+RULES_VERSION = 6
 
 # member classes
 RELEASE = 'release'
@@ -458,24 +458,21 @@ class ExpansionHealth:
         return versions
 
     @cached_property
-    def has_version_parameters(self):
-        """Whether its parameters name versions FHIR's rules apply, which reach the value sets it imports"""
+    def imports(self):
+        """The value sets its references import, as a build under FHIR's rules reads them (core.collections.imports)"""
         from core.collections.evaluation import ExpansionEvaluation
-        from core.collections.version_rules import VersionRules
-        return VersionRules.of(self.expansion, ExpansionEvaluation(fhir_rules=True), system_version_differs=True) \
-            is not None
+        from core.collections.imports import ValueSetImports
+        return ValueSetImports(
+            ExpansionEvaluation(fhir_rules=True), self.collection_version, self.expansion.parameters)
 
     def is_evaluated_again(self, version):
-        """Whether a build that keeps versions apart evaluated this value set version again apart from its own
-        expansion: under its own version parameters, as FHIR's rules read one whose expansion was built without them, or
-        one that imports value sets itself. Otherwise what its expansion holds is what a reference to it took"""
+        """Whether a build under FHIR's rules evaluates this value set version again rather than read its default
+        expansion as it is (ValueSetImports.is_stable): then that expansion needn't hold what a reference to it took"""
         if self.version_key(version)[0] != 'collection':
             return False
         if version.id not in self._evaluated_again:
-            expansion = version.expansion
-            self._evaluated_again[version.id] = self.has_version_parameters or bool(expansion) and (
-                expansion.versions_apart is None or
-                version.references.filter(valueset__len__gt=0).exists())
+            stored = self.imports.default_expansion(version)
+            self._evaluated_again[version.id] = bool(stored) and not self.imports.is_stable(version, stored)
         return self._evaluated_again[version.id]
 
     def get_selecting_references(self, reference_ids, version_ids, resource_version):
