@@ -1,5 +1,6 @@
 """
-A FHIR update (PUT) of a CodeSystem, ValueSet or ConceptMap saves onto HEAD and adds a version. HEAD is the stored HEAD
+A FHIR create (POST) of a CodeSystem, ValueSet or ConceptMap saves HEAD, never released, and adds a version with the
+resource's status. A FHIR update (PUT) saves onto HEAD and adds a version. HEAD is the stored HEAD
 with what the resource says, whichever version the URL resolves, and the new version is made from that HEAD
 (FhirRepositorySerializerMixin.update_head and as_new_version). A FHIR write, a create or an update, changes only the
 repository it's sent to.
@@ -78,6 +79,21 @@ class FhirUpdateOntoHeadTest(OCLAPITestCase):
             'name': head.name, 'title': 'Retitled', 'publisher': 'Written through FHIR', **extra, **resource
         }
         return self.request('put', f'{self.org.uri}{resource_type}/{head.mnemonic}/', body)
+
+    def test_a_create_saves_head_unreleased_and_its_version_with_the_status_asked_for(self):
+        """A create (POST) saves HEAD, which is never released, then a version with the resource's status"""
+        for resource_type, factory, _, extra in self.resource_types():
+            for status, released in (('active', True), ('draft', False)):
+                with self.subTest(resource_type, status=status):
+                    mnemonic = f'{resource_type}-{status}'.lower()
+                    response = self.request('post', f'{self.org.uri}{resource_type}/', {
+                        'resourceType': resource_type, 'id': mnemonic, 'version': '1', 'status': status,
+                        'name': mnemonic, 'url': f'http://example.org/fhir/{mnemonic}', **extra})
+
+                    self.assertEqual(response.status_code, 201, response.content)
+                    self.assertEqual(response.data['status'], status)
+                    head = factory._meta.model.objects.get(organization=self.org, mnemonic=mnemonic, version=HEAD)
+                    self.assertEqual([head.released, head.versions.get(version='1').released], [False, released])
 
     def test_an_api_edit_to_head_survives_an_update_that_does_not_mention_it(self):
         for resource_type, factory, kind, extra in self.resource_types():
