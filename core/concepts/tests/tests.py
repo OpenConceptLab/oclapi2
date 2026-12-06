@@ -2914,6 +2914,27 @@ class ConceptTest(OCLTestCase):
         self.assertTrue(any_with_errors)
         self.assertEqual(results[0]['errors'], {'__all__': ['Something bad happened while creating the mapping.']})
 
+    def test_persist_new_never_takes_the_id_of_a_row(self):
+        other = ConceptFactory(names=[ConceptNameFactory.build()])
+        source = OrganizationSourceFactory()
+        rows = Concept.objects.filter(versioned_object_id=other.id).order_by('id')
+        other_rows = list(rows.values())
+        self.assertEqual(len(other_rows), 2)
+        name = {'name': 'Any', 'locale': 'en', 'name_type': 'Fully Specified', 'locale_preferred': True}
+
+        for key in ('id', 'pk'):
+            for names, is_valid in (([], False), ([name], True)):
+                with self.subTest(key=key, is_valid=is_valid):
+                    concept = Concept.persist_new({
+                        key: other.id, 'mnemonic': f'new-{key}', 'parent': source, 'concept_class': 'Diagnosis',
+                        'datatype': 'None', 'names': names
+                    }, source.created_by)
+
+                    self.assertEqual(bool(concept.errors), not is_valid)
+                    self.assertNotEqual(concept.id, other.id)
+                    self.assertEqual(list(rows.values()), other_rows)
+                    self.assertEqual(other.names.count(), 1)
+
     def test_validate_mapping_create_from_self(self):
         # _validate_mapping_create_from_self never sets `version` on the candidate Mapping,
         # so full_clean() always raises -- there are no callers of this method anywhere.
@@ -3229,8 +3250,8 @@ class ConceptTest(OCLTestCase):
         self.assertEqual(list(parent.cascade(repo_version=collection)['concepts']), [parent])
 
     def test_cascade_in_a_collection_reads_a_head_member_s_newest_active_latest_version(self):
-        """A HEAD member has its newest active latest version's links, as get_same_content_ids reads it, not those of an
-        older row still flagged latest (as some imported concepts have)."""
+        """A HEAD member has its newest active latest version's links, as get_level_hierarchy_ids reads it, not those
+        of an older row still flagged latest (as some imported concepts have)."""
         source = OrganizationSourceFactory()
         old_parent, new_parent, child = (ConceptFactory(parent=source) for _ in range(3))
         older_latest = child.get_latest_version()
@@ -3365,7 +3386,7 @@ class ConceptTest(OCLTestCase):
         collection = OrganizationCollectionFactory()
         concept = ConceptFactory()
 
-        result = concept.cascaded_resources_reverse_for_collection_version(collection)
+        result = concept.get_cascaded_resources(repo_version=collection, is_collection=True, reverse=True)
 
         self.assertEqual(list(result['concepts'].values_list('id', flat=True)), [concept.id])
 
