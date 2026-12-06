@@ -6576,6 +6576,21 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         response = self.client.get(self.version.uri + 'export/', HTTP_AUTHORIZATION='Token ' + self.token)
         self.assertEqual(response.status_code, 204)
 
+    def test_releasing_a_version_deletes_the_exports_of_its_other_expansions(self):
+        # it serves the export made from whichever expansion is its default, as it was then
+        earlier = self.version.expansion
+        self.upload_exports()
+        later = ExpansionFactory(collection_version=self.version)
+        Collection.objects.filter(id=self.version.id).update(expansion_uri=later.uri)
+        self.version.refresh_from_db()
+        self.upload_exports()
+
+        self.put_version({'released': True})
+
+        self.assertEqual(self.stored_keys(), [])
+        Collection.objects.filter(id=self.version.id).update(expansion_uri=earlier.uri)
+        self.assertFalse(Collection.objects.get(id=self.version.id).has_export())
+
     def test_un_releasing_a_version_deletes_its_export(self):
         Collection.objects.filter(id=self.version.id).update(released=True)
         self.upload_exports()

@@ -1152,13 +1152,23 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         for prefix, key_pattern in self.get_export_key_prefixes():
             service.delete_objects(prefix, key_pattern=key_pattern)
 
+    def get_servable_export_key_prefixes(self):
+        """The prefixes of the exports it can serve: its own, and the one from before it had an expansion"""
+        prefixes = self.get_export_key_prefixes()
+        if self.get_version_export_path(suffix=None, with_expansion=False) != prefixes[0][0]:
+            prefixes += self.get_export_key_prefixes(with_expansion=False)
+        return prefixes
+
     def delete_export_made_before_release_change(self):
         """
         A version's export says whether it's released, and it's served whatever its date, so once a release or an
-        un-release is saved, the export made before it is deleted and the next request makes one that says so
+        un-release is saved, every export it can serve that was made before is deleted and the next request makes one
+        that says so
         """
         try:
-            self.delete_export_keys()
+            service = get_export_service()
+            for prefix, key_pattern in self.get_servable_export_key_prefixes():
+                service.delete_objects(prefix, key_pattern=key_pattern)
         except Exception:  # pylint: disable=broad-except
             # the change stays saved; the export is made again once it's deleted
             logger.exception('Deleting the export of %s after its release changed failed', self.uri)
@@ -1564,6 +1574,8 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                     obj.save(**kwargs)
                 finally:
                     obj._index_enqueue_reaches_write = False  # pylint: disable=protected-access
+                if is_release_changed:  # once saved for good, whatever fails after: a rolled-back one keeps its export
+                    transaction.on_commit(obj.delete_export_made_before_release_change)
                 if keep_access and not lock:  # the access the row has now, which a concurrent write may have changed
                     obj.refresh_from_db(fields=['public_access'])
 
@@ -1586,8 +1598,6 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 obj.sync_concept_vectors_async(obj.updated_by)
             if is_expansion_switched:
                 obj.post_default_expansion_switch()
-            if is_release_changed:  # once saved for good: a rolled-back release keeps the export it had
-                transaction.on_commit(obj.delete_export_made_before_release_change)
 
         except IntegrityError as ex:
             errors.update({'__all__': ex.args})

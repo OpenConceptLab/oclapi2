@@ -1,3 +1,4 @@
+import copy
 import json
 import logging
 from collections import Counter
@@ -510,6 +511,15 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             return self.expansions.filter(uri=self.expansion_uri).first()
 
         return None
+
+    def get_servable_export_key_prefixes(self):
+        """Also those of its other expansions: it serves the export made from whichever is its default"""
+        prefixes = super().get_servable_export_key_prefixes()
+        version = copy.copy(self)
+        for uri in self.expansions.exclude(uri=self.expansion_uri or '').values_list('uri', flat=True):
+            version.expansion_uri = uri  # never saved: the paths of the files made from this expansion
+            prefixes += version.get_export_key_prefixes()
+        return prefixes
 
     @staticmethod
     def annotate_expansion_health(queryset):

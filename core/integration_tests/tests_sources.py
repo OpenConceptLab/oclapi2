@@ -4125,6 +4125,21 @@ class SourceExportAfterReleaseChangeTest(OCLAPITestCase):
 
                 self.assertEqual(self.stored_keys(), [])
 
+    def test_a_release_whose_later_work_fails_still_deletes_its_export(self):
+        self.upload_export()
+        self.client.raise_request_exception = False
+
+        with patch('core.sources.models.Source.index_resources_for_self_as_latest_released',
+                   side_effect=Exception('broker down')), self.captureOnCommitCallbacks(execute=True):
+            response = self.client.put(
+                self.version.uri, {'released': True}, HTTP_AUTHORIZATION='Token ' + self.owner.get_token(),
+                format='json')
+
+        # the release was saved before that failed: a retry finds nothing to change
+        self.assertEqual(response.status_code, 500)
+        self.assertTrue(Source.objects.get(id=self.version.id).released)
+        self.assertEqual(self.stored_keys(), [])
+
     def test_saving_the_same_release_keeps_the_export(self):
         keys = self.upload_export()
 
