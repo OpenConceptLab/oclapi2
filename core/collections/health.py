@@ -363,7 +363,8 @@ class ExpansionHealth:
         """The class one reference gives a member (None: nothing to judge it against), and the keys of its
         resolved repo versions that hold it"""
         member_id, versioned_object_id = member
-        is_pinned = self.include_references[reference_id].is_resource_versioned
+        reference = self.include_references[reference_id]
+        is_pinned = reference.is_resource_versioned
         candidates = self.get_pinned_versions(reference_id) if is_pinned else self._resolved.get(reference_id, [])
         if not is_pinned and self.is_unexpanded(candidates):
             return None, set()
@@ -373,9 +374,10 @@ class ExpansionHealth:
         # a resolved one is in HEAD if all its holders are HEAD; a pinned one if HEAD is among them
         in_head = bool(holders) and (any if is_pinned else all)(version.version == HEAD for version in holders)
         if member_id == versioned_object_id:
-            # a HEAD concept or mapping is the member OCL's build makes of a reference that resolved to HEAD, so it uses
-            # HEAD; one that resolved to a release, or a reference that names it, is a mismatch
-            return (HEAD_MEMBER if in_head and not is_pinned else MISMATCH), holder_keys
+            # a HEAD concept or mapping is the member OCL's build makes of a reference that resolved to HEAD and asks
+            # for no resource version, so it uses HEAD; any other is a mismatch
+            made_by_build = in_head and not reference.resource_version and not reference.is_static_transform
+            return (HEAD_MEMBER if made_by_build else MISMATCH), holder_keys
         # a HEAD carrying the legacy released flag isn't a release
         if any(version.released and version.version != HEAD for version in holders):
             return RELEASE, holder_keys

@@ -243,6 +243,27 @@ class ExpansionHealthTest(OCLTestCase):
         self.assertEqual(reasons['ambiguous_members']['head_concept'], 1)
         self.assertNotIn('version_mismatches', reasons)
 
+    def test_head_concept_a_reference_asking_for_resource_versions_judges_is_a_mismatch(self):
+        # the build makes HEAD's own concepts members only of a reference that asks for no resource version
+        head_concept = ConceptFactory(parent=self.source)
+        self.reference(head_concept, head_concept, transform='resourceversions')
+        self.assertEqual(self.classify(), {head_concept.id: MISMATCH})
+
+    def test_head_concept_a_value_set_at_head_holds(self):
+        head_concept = ConceptFactory(parent=self.source)
+        value_set = OrganizationCollectionFactory(organization=self.source.organization)
+        value_set.expansion_uri = ExpansionFactory(collection_version=value_set, mnemonic='e-head').uri
+        value_set.save()
+        value_set.expansion.concepts.add(head_concept)
+        reference = self.value_set_reference(value_set.uri, head_concept)
+
+        self.assertEqual(self.classify(), {head_concept.id: HEAD_MEMBER})
+
+        # one that names its version as well is a mismatch, as when it has a system
+        CollectionReference.objects.filter(id=reference.id).update(
+            code=head_concept.mnemonic, resource_version=head_concept.version)
+        self.assertEqual(self.classify(), {head_concept.id: MISMATCH})
+
     def test_member_two_references_judge_differently_is_ambiguous(self):
         concept = ConceptFactory(parent=self.source)
         version = concept.get_latest_version()
