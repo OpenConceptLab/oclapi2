@@ -11,7 +11,7 @@ from core.collections.constants import REFERENCE_VALUESET_NOT_EXPANDED, UNRESOLV
 from core.common.constants import HEAD
 from core.common.utils import drop_version, is_canonical_uri, to_parent_uri
 
-RULES_VERSION = 5
+RULES_VERSION = 6
 
 # member classes
 RELEASE = 'release'
@@ -370,15 +370,16 @@ class ExpansionHealth:
         holders = [
             version for version in candidates if self.version_key(version) in containments.get(member_id, set())]
         holder_keys = {self.version_key(version) for version in holders}
+        # a resolved one is in HEAD if all its holders are HEAD; a pinned one if HEAD is among them
+        in_head = bool(holders) and (any if is_pinned else all)(version.version == HEAD for version in holders)
         if member_id == versioned_object_id:
-            # a HEAD concept or mapping is never a valid member
-            return MISMATCH, holder_keys
+            # a HEAD concept or mapping is the member OCL's build makes of a reference that resolved to HEAD, so it uses
+            # HEAD; one that resolved to a release, or a reference that names it, is a mismatch
+            return (HEAD_MEMBER if in_head and not is_pinned else MISMATCH), holder_keys
         # a HEAD carrying the legacy released flag isn't a release
         if any(version.released and version.version != HEAD for version in holders):
             return RELEASE, holder_keys
         if holders:
-            # a pinned member is in HEAD if HEAD is among its repository's holders; a resolved one if all are HEAD
-            in_head = (any if is_pinned else all)(version.version == HEAD for version in holders)
             if is_pinned and in_head:
                 self.pinned_head_repositories.update(drop_version(version.uri) for version in holders)
             return HEAD_MEMBER if in_head else UNRELEASED, holder_keys
@@ -540,7 +541,7 @@ class ExpansionHealth:
         for member_class, code in MEMBER_REASONS:
             count = sum(member_counts[resource_type][member_class] for resource_type in RESOURCE_TYPES)
             if member_class in (MISMATCH, AMBIGUOUS):
-                # HEAD concepts and mappings are never valid members, so the reasons that can hold them name them
+                # the reasons that can hold HEAD concepts and mappings name them
                 add(code, count, head_concept=head_counts['concepts'][member_class],
                     head_mapping=head_counts['mappings'][member_class])
             else:
