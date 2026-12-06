@@ -60,7 +60,8 @@ class ExpansionHealth:
         self.collection_version = expansion.collection_version
         # {include reference id: keys of the resolved repo versions its classified members came from}
         self.versions_used_by_reference = {}
-        # repositories of the members a resource-versioned reference names that only HEAD, and no release, holds
+        # repositories of the members a resource-versioned reference names that only HEAD, and no release, holds, and of
+        # those an import evaluated again took from HEAD
         self.pinned_head_repositories = set()
         # {include reference id: the repo versions it resolved to}, filled for the references a classification needs
         self._resolved = {}
@@ -117,13 +118,19 @@ class ExpansionHealth:
             key = (reference.system, reference.resolution_namespace)
             if key not in self._repo_versions:
                 repo_version, _ = Source.resolve_reference_expression(*key) if reference.system else (None, None)
-                version = self.collection_version
-                owner = Q(organization_id=version.organization_id) if version.organization_id else Q(
-                    user_id=version.user_id)
                 self._repo_versions[key] = list(repo_version.active_versions.filter(
-                    Source.get_viewable_versions_criteria(None) | owner)) if repo_version and repo_version.id else []
+                    self.viewable_versions)) if repo_version and repo_version.id else []
             self._pinned_versions[reference_id] = self._repo_versions[key]
         return self._pinned_versions[reference_id]
+
+    @cached_property
+    def viewable_versions(self):
+        """A filter of the source versions the collection's owner can view: publicly viewable (their HEAD public too)
+        or the owner's own"""
+        from core.sources.models import Source
+        version = self.collection_version
+        owner = Q(organization_id=version.organization_id) if version.organization_id else Q(user_id=version.user_id)
+        return Source.get_viewable_versions_criteria(None) | owner
 
     @staticmethod
     def version_key(version):
@@ -384,6 +391,8 @@ class ExpansionHealth:
             holders = [
                 self.membership_versions[version_id] for version_id in recorded_in
                 if version_id in self.membership_versions]
+            self.pinned_head_repositories.update(
+                drop_version(version.uri) for version in holders if version.version == HEAD)
         holder_keys = {self.version_key(version) for version in holders}
         if member_id == versioned_object_id:
             # a HEAD concept or mapping is never a valid member
@@ -440,7 +449,8 @@ class ExpansionHealth:
         member's own version"""
         from core.sources.models import Source
         self.member_versions = self.get_member_versions(resource_type, member_ids)
-        self.membership_versions = Source.objects.in_bulk(set().union(*self.member_versions.values()))
+        self.membership_versions = Source.objects.filter(self.viewable_versions).in_bulk(
+            set().union(*self.member_versions.values()))
         self.row_versions = dict(members.values_list('id', 'version')) if self.member_versions else {}
 
     def get_member_versions(self, resource_type, member_ids=None):
