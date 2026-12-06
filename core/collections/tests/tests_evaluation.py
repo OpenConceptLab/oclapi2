@@ -1,10 +1,12 @@
 import json
 import time
 from contextlib import nullcontext
+from io import StringIO
 
 from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied
+from django.core.management import call_command
 from django.db import connection, transaction, IntegrityError
 from django.db.models import F
 from django.test import override_settings
@@ -73,6 +75,19 @@ class ExpansionEvaluationTest(OCLTestCase):
             self.assertTrue(evaluation.fhir_rules)
             self.assertTrue(evaluation.fhir_rules)
         toggle_get.assert_called_once_with(EXPANSION_FHIR_RULES_TOGGLE)
+
+    def test_the_toggle_ships_off_in_every_environment(self):
+        toggle = Toggle.objects.get(name=EXPANSION_FHIR_RULES_TOGGLE)  # as core/fixtures/toggles.json has it
+        self.assertTrue(toggle.is_active)
+        self.assertEqual([
+            env for env in ('dev', 'qa', 'demo', 'staging', 'who_staging', 'production') if getattr(toggle, env)], [])
+        self.assertFalse(ExpansionEvaluation().fhir_rules)
+
+    def test_a_dry_run_can_turn_the_toggle_on(self):
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        out = StringIO()
+        call_command('dry_run_expansions', expansion.uri, '--toggle', EXPANSION_FHIR_RULES_TOGGLE, stdout=out)
+        self.assertIn(f'{expansion.uri} (', out.getvalue())  # its report; a failure reads "<uri>: failed"
 
     def test_split_version(self):
         split = ExpansionEvaluation.split_version
