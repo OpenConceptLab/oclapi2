@@ -6,6 +6,7 @@ import boto3
 from moto import mock_aws
 
 from celery_once import AlreadyQueued
+from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.test import override_settings, tag
@@ -16,7 +17,7 @@ from rest_framework.exceptions import ErrorDetail
 
 from core.collections.constants import REFERENCE_VERSION_NOT_HELD, REFERENCE_EXCLUDED_BY_PARAMETERS, \
     REFERENCE_FOUND_NOTHING, REFERENCE_FILTER_NOT_APPLIED, REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED
-from core.collections.models import CollectionReference, Collection, default_expansion_parameters
+from core.collections.models import CollectionReference, Collection, Expansion, default_expansion_parameters
 from core.collections.serializers import CollectionVersionExportSerializer, CollectionReferenceDetailSerializer
 from core.collections.tests.factories import OrganizationCollectionFactory, UserCollectionFactory, ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
@@ -30,12 +31,14 @@ from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.concepts.serializers import ConceptVersionExportSerializer, ConceptListSerializer
 from core.concepts.tests.factories import ConceptFactory
+from core.mappings.models import Mapping
 from core.mappings.serializers import MappingListSerializer, MappingVersionExportSerializer
 from core.mappings.tests.factories import MappingFactory
 from core.orgs.tests.factories import OrganizationFactory
+from core.repos.models import VersionChangelog, VersionChecksumMap
 from core.services.storages.cloud.aws import S3
 from core.sources.models import Source
-from core.sources.tests.factories import OrganizationSourceFactory
+from core.sources.tests.factories import OrganizationSourceFactory, UserSourceFactory
 from core.tasks.models import Task, AsyncTask, QueueOnceCustomTask
 from core.users.models import UserProfile
 from core.users.tests.factories import UserProfileFactory
@@ -3276,6 +3279,166 @@ class CollectionVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
                 self.collection_v1.refresh_from_db()
                 self.assertEqual((self.collection_v1.active_concepts, self.collection_v1.active_mappings), counts)
 
+    def make_expansions_of_two_releases(self):
+        """HEAD's default expansion, of a source's v1, and another, of v2, which adds a concept and a mapping"""
+        source = UserSourceFactory(user=self.user)
+        v1_members = [ConceptFactory(parent=source), MappingFactory(parent=source)]
+        v1, v2 = [UserSourceFactory(mnemonic=source.mnemonic, user=self.user, version=version, released=released)
+            for version, released in (('v1', True), ('v2', False))]
+        v2_members = [ConceptFactory(parent=source), MappingFactory(parent=source)]
+        for member in v1_members + v2_members:
+            for version in [v1, v2] if member in v1_members else [v2]:
+                member.get_latest_version().sources.add(version)
+        old_default = Expansion.persist(
+            index=False, collection_version=self.collection, mnemonic='autoexpand-HEAD', claim_default=True)
+        self.collection.refresh_from_db()
+        self.collection.add_expressions(
+            {'expressions': [
+                f'{source.uri}concepts/', f'{source.uri}mappings/', v1_members[0].uri]}, self.collection.created_by)
+        new_default = Expansion.persist(
+            index=False, collection_version=self.collection, mnemonic='newer', parameters={'system-version': v2.uri})
+        self.assertEqual([len(ids) for ids in self.get_members(old_default).values()], [1, 1])
+        self.assertEqual([len(ids) for ids in self.get_members(new_default).values()], [2, 2])
+        return old_default, new_default
+
+    @staticmethod
+    def get_members(*holders):
+        return {
+            field: set().union(*(getattr(holder, field).values_list('id', flat=True) for holder in holders))
+            for field in ('concepts', 'mappings')}
+
+    def get_reference_results(self):
+        return self.get_members(*self.collection.references.all())
+
+    def put_head_expansion_url(self, expansion):
+        response = self.client.put(
+            self.collection.uri + 'HEAD/', {'expansion_url': expansion.uri},
+            HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+        self.assertEqual(response.status_code, 200)
+
+    def test_put_expansion_url_gives_the_references_the_new_defaults_results(self):
+        expansions = self.make_expansions_of_two_releases()
+
+        def get_state(expansion):
+            expansion.refresh_from_db()
+            return [self.get_members(expansion), expansion.unresolved_repo_versions, *(
+                list(getattr(expansion, relation).values_list('uri', flat=True))
+                for relation in Expansion.REPO_VERSION_RELATIONS)]
+
+        states = {expansion.id: get_state(expansion) for expansion in expansions}
+
+        for expansion in reversed(expansions):  # the new one, then the old one again
+            with self.subTest(expansion=expansion.mnemonic):
+                self.put_head_expansion_url(expansion)
+
+                self.assertEqual(self.get_reference_results(), self.get_members(expansion))
+                self.assertEqual({other.id: get_state(other) for other in expansions}, states)
+                self.assertTrue(expansion.health_is_current)
+                self.assertNotIn('unattributed_members', [reason['code'] for reason in expansion.health['reasons']])
+
+    def test_put_expansion_url_keeps_the_versions_recorded_for_versionless_system_versions(self):
+        source = UserSourceFactory(user=self.user, canonical_url='https://example.org/fhir/source')
+
+        def release(version):
+            members = [ConceptFactory(parent=source), MappingFactory(parent=source)]
+            source_version = UserSourceFactory(
+                mnemonic=source.mnemonic, user=self.user, version=version, released=True,
+                canonical_url=source.canonical_url)
+            for member in members:
+                member.get_latest_version().sources.add(source_version)
+            return source_version
+
+        v1 = release('v1')
+        default = Expansion.persist(
+            index=False, collection_version=self.collection, mnemonic='autoexpand-HEAD', claim_default=True)
+        self.collection.refresh_from_db()
+        self.collection.add_expressions(
+            {'expressions': [f'{source.uri}concepts/', f'{source.uri}mappings/']}, self.collection.created_by)
+        expansions = [
+            Expansion.persist(
+                index=False, collection_version=self.collection, mnemonic=mnemonic,
+                parameters={'system-version': value})
+            for mnemonic, value in (
+                ('url', source.uri), ('canonical', source.canonical_url), ('no-slash', source.uri.rstrip('/')),
+                ('query', f'{source.uri}?verbose=true'), ('child', f'{source.uri}concepts/'),
+                ('named', v1.uri), ('named-query', f'{v1.uri}?verbose=true'), ('named-pipe', f'{source.uri}|v1'))]
+        release('v2')  # without v1's members
+
+        for expansion in [*expansions, default]:
+            with self.subTest(expansion=expansion.mnemonic):
+                members = self.get_members(expansion)
+                self.assertEqual([len(ids) for ids in members.values()], [1, 1])
+
+                self.put_head_expansion_url(expansion)
+
+                self.assertEqual(self.get_reference_results(), members)
+                self.assertEqual(self.get_members(expansion), members)
+                expansion.refresh_from_db()
+                self.assertNotIn('unattributed_members', [reason['code'] for reason in expansion.health['reasons']])
+
+    def test_put_expansion_url_with_the_lock_toggle_off_keeps_the_references_results(self):
+        old_default, new_default = self.make_expansions_of_two_releases()
+
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
+            self.put_head_expansion_url(new_default)
+
+        self.assertEqual(self.get_reference_results(), self.get_members(old_default))
+
+    def test_put_expansion_url_during_a_build_ends_with_the_defaults_results(self):
+        old_default, new_default = self.make_expansions_of_two_releases()
+        seed_children = Expansion.seed_children
+
+        for building, default in [(new_default, new_default), (old_default, old_default), (old_default, new_default)]:
+            with self.subTest(building=building.mnemonic, default=default.mnemonic):
+                def seed(expansion, **kwargs):
+                    _ = expansion.is_default  # as its build begins
+                    self.put_head_expansion_url(default)  # pylint: disable=cell-var-from-loop
+                    seed_children(expansion, **kwargs)
+
+                Expansion.objects.filter(id=building.id).update(is_processing=True)
+                with patch.object(Expansion, 'seed_children', autospec=True, side_effect=seed):
+                    seed_children_to_expansion(building.id, False, True)
+
+                self.assertEqual(self.get_reference_results(), self.get_members(default))
+
+    def test_a_change_while_reference_results_are_evaluated_evaluates_them_again(self):
+        _, new_default = self.make_expansions_of_two_releases()
+        evaluate = Expansion.evaluate_reference_results
+        changes = []
+
+        def change_meanwhile(expansion):
+            results = evaluate(expansion)
+            if len(changes) < change_count:
+                changes.append(expansion.id)
+                Expansion.mark_health_not_current([expansion.id])
+            return results
+
+        for change_count, is_written in ((1, True), (10, False)):
+            with self.subTest(change_count=change_count):
+                changes.clear()
+                self.collection.references.first().concepts.clear()
+                before = self.get_reference_results()
+                Collection.objects.filter(id=self.collection.id).update(expansion_uri=new_default.uri)
+                with patch.object(
+                        Expansion, 'evaluate_reference_results', autospec=True, side_effect=change_meanwhile) as mock:
+                    Expansion.get_default_of(self.collection.id).refresh_reference_results()
+
+                self.assertEqual(mock.call_count, 2 if is_written else Expansion.REFERENCE_RESULTS_ATTEMPTS)
+                self.assertEqual(
+                    self.get_reference_results(), self.get_members(new_default) if is_written else before)
+
+    def test_put_expansion_url_queues_the_reference_results(self):
+        expansion = ExpansionFactory(collection_version=self.collection)
+        Collection.objects.filter(id=self.collection.id).update(expansion_uri=expansion.uri)
+
+        for error in (None, OSError('down')):
+            with override_settings(TEST_MODE=False), patch(
+                    'core.collections.models.refresh_reference_results.apply_async', side_effect=error) as queue_mock, \
+                    self.captureOnCommitCallbacks(execute=True):
+                Expansion.queue_reference_results_refresh(self.collection.id)
+
+            queue_mock.assert_called_once_with((self.collection.id,), queue='indexing')
+
     def test_put_same_expansion_url_does_not_recount(self):
         expansion = ExpansionFactory(collection_version=self.collection_v1)
         self.collection_v1.expansion_uri = expansion.uri
@@ -5842,6 +6005,293 @@ class ExpansionsComparisonViewTest(OCLAPITestCase):
                         added = response.data['concepts']['new']
                         self.assertEqual(added['mnemonic'] if operation == '$compare' else list(added), ['concept2'])
                         self.assertFalse(response.data['concepts'].get('removed'))
+
+
+class SameIDFromSeveralSourcesComparisonTest(OCLAPITestCase):
+    def setUp(self):
+        super().setUp()
+        self.source_a = OrganizationSourceFactory(mnemonic='A')
+        self.source_b = OrganizationSourceFactory(mnemonic='B')
+        self.concept_a, self.concept_b = [
+            ConceptFactory(parent=source, mnemonic='1') for source in (self.source_a, self.source_b)]
+        self.mapping_a, self.mapping_b = [
+            MappingFactory(parent=concept.parent, from_concept=concept, mnemonic='7', map_type='SAME-AS')
+            for concept in (self.concept_a, self.concept_b)]
+        self.collection = OrganizationCollectionFactory()
+        self.version1, self.version2 = [
+            OrganizationCollectionFactory(
+                mnemonic=self.collection.mnemonic, organization=self.collection.organization, version=version)
+            for version in ('v1', 'v2')]
+        self.older, self.newer = [
+            ExpansionFactory(collection_version=version, mnemonic='e') for version in (self.version1, self.version2)]
+        for version, expansion in ((self.version1, self.older), (self.version2, self.newer)):
+            version.expansion_uri = expansion.uri
+            version.save()
+        self.older.concepts.add(self.concept_a, self.concept_b)
+        self.older.mappings.add(self.mapping_a, self.mapping_b)
+        self.token = self.collection.created_by.get_token()
+
+    @staticmethod
+    def set_checksums():
+        for resource in [*Concept.objects.all(), *Mapping.objects.all()]:
+            resource.set_checksums()
+
+    @staticmethod
+    def make_changed(resource, version='v2', **changes):
+        factory = ConceptFactory if isinstance(resource, Concept) else MappingFactory
+        extra = {} if isinstance(resource, Concept) else {'from_concept': resource.from_concept}
+        return factory(
+            parent=resource.parent, mnemonic=resource.mnemonic, version=version, versioned_object=resource,
+            is_latest_version=False, **{**extra, **changes})
+
+    def post(self, operation, versions=False, **params):
+        query = '&'.join(f'{key}={value}' for key, value in {'inline': 'true', 'verbosity': 3, **params}.items())
+        prefix = '' if versions else 'expansions/'
+        data = {'version1': self.version1.uri, 'version2': self.version2.uri} if versions else {
+            'expansion1': self.older.uri, 'expansion2': self.newer.uri}
+        response = self.client.post(
+            f'/collections/{prefix}{operation}/?{query}', data,
+            HTTP_AUTHORIZATION=f'Token {self.token}', format='json')
+        self.assertEqual(response.status_code, 200)
+        return response.data
+
+    def test_a_member_that_one_source_drops_is_removed(self):
+        self.newer.concepts.add(self.concept_a)
+        self.newer.mappings.add(self.mapping_a)
+
+        self.set_checksums()
+        for versions in (False, True):
+            result = self.post('$compare', versions)
+
+            self.assertEqual(result['meta']['version1'], {
+                'uri': (self.version1 if versions else self.older).uri, 'concepts': 2, 'mappings': 2})
+            self.assertEqual((result['meta']['version2']['concepts'], result['meta']['version2']['mappings']), (1, 1))
+            self.assertEqual(result['concepts']['removed'], {'total': 1, 'mnemonic': [self.concept_b.uri]})
+            self.assertEqual(result['concepts']['same_total'], 1)
+            self.assertEqual(result['mappings']['removed'], {'total': 1, 'mnemonic': [self.mapping_b.uri]})
+            self.assertEqual(result['mappings']['same_total'], 1)
+
+            result = self.post('$changelog', versions)
+
+            self.assertEqual(result['meta']['diff']['concepts']['removed'], 1)
+            self.assertEqual(list(result['concepts']), ['removed'])
+            removed = result['concepts']['removed'][self.concept_b.uri]
+            self.assertEqual(len(result['concepts']['removed']), 1)
+            self.assertEqual((removed['id'], removed['source']), ('1', self.source_b.uri))
+            mappings = removed['mappings']['removed']
+            self.assertEqual([(m['id'], m['source']) for m in mappings], [('7', self.source_b.uri)])
+
+    def test_a_member_that_one_source_changes_is_changed(self):
+        self.newer.concepts.add(self.concept_a, self.make_changed(self.concept_b, concept_class='Other'))
+        self.newer.mappings.add(self.mapping_a, self.make_changed(self.mapping_b, map_type='NARROWER-THAN'))
+
+        self.set_checksums()
+        for versions in (False, True):
+            result = self.post('$compare', versions)
+
+            for resource, uri in (('concepts', self.concept_b.uri), ('mappings', self.mapping_b.uri)):
+                self.assertEqual(result[resource]['changed_total'], 1)
+                self.assertEqual(result[resource]['changed_major'], {'total': 1, 'mnemonic': [uri]})
+                self.assertEqual(result[resource]['same_total'], 1)
+
+            result = self.post('$changelog', versions, verbosity=4)
+
+            changed = result['concepts']['changed_major']
+            self.assertEqual(list(changed), [self.concept_b.uri])
+            self.assertEqual(changed[self.concept_b.uri]['source'], self.source_b.uri)
+            self.assertEqual(changed[self.concept_b.uri]['concept_class'], 'Other')
+
+    def test_a_member_that_one_source_retires_is_retired(self):
+        self.newer.concepts.add(self.concept_a, self.make_changed(self.concept_b, retired=True))
+
+        self.set_checksums()
+        for versions in (False, True):
+            result = self.post('$compare', versions)
+
+            self.assertEqual(result['concepts']['changed_retired'], {'total': 1, 'mnemonic': [self.concept_b.uri]})
+            self.assertEqual(result['concepts']['removed'], 0)
+
+    def test_an_id_from_one_source_stays_as_it_is(self):
+        concept = ConceptFactory(parent=self.source_a, mnemonic='only')
+        self.newer.concepts.add(self.concept_a, self.concept_b, concept)
+
+        self.set_checksums()
+        for versions in (False, True):
+            self.assertEqual(
+                self.post('$compare', versions)['concepts']['new'], {'total': 1, 'mnemonic': ['only']})
+            new = self.post('$changelog', versions)['concepts']['new']
+            self.assertEqual(new['only']['id'], 'only')
+            self.assertNotIn('source', new['only'])
+            self.assertNotIn('version_url', new['only'])
+
+    def test_a_shared_id_with_special_characters_is_listed_by_its_address(self):
+        concepts = [
+            ConceptFactory(parent=source, mnemonic=mnemonic)
+            for mnemonic in ('R63.6', 'a b', 'a%20b', 'a:b@c') for source in (self.source_a, self.source_b)]
+        self.newer.concepts.add(self.concept_a, self.concept_b, *concepts)
+
+        self.set_checksums()
+        result = self.post('$changelog')['concepts']['new']
+
+        self.assertEqual(set(result), {concept.uri for concept in concepts})
+        self.assertEqual({info['id'] for info in result.values()}, {'R63.6', 'a b', 'a%20b', 'a:b@c'})
+
+    def test_an_id_shared_only_across_the_two_sides_is_a_removal_and_an_addition(self):
+        self.older.concepts.remove(self.concept_b)
+        self.newer.concepts.add(self.concept_b)
+
+        self.set_checksums()
+        for versions in (False, True):
+            result = self.post('$compare', versions)
+
+            self.assertEqual(result['concepts']['new'], {'total': 1, 'mnemonic': [self.concept_b.uri]})
+            self.assertEqual(result['concepts']['removed'], {'total': 1, 'mnemonic': [self.concept_a.uri]})
+
+    def test_a_changed_mapping_is_listed_under_its_own_concept(self):
+        self.newer.concepts.add(self.concept_a, self.concept_b)
+        self.newer.mappings.add(self.mapping_a)
+
+        self.set_checksums()
+        for versions in (False, True):
+            concepts = self.post('$changelog', versions)['concepts']
+
+            self.assertEqual(list(concepts), ['changed_mappings_only'])
+            self.assertEqual(list(concepts['changed_mappings_only']), [self.concept_b.uri])
+            changed = concepts['changed_mappings_only'][self.concept_b.uri]
+            self.assertEqual((changed['id'], changed['source']), ('1', self.source_b.uri))
+            self.assertEqual(changed['version_url'], self.concept_b.uri)
+            self.assertEqual([m['id'] for m in changed['mappings']['removed']], ['7'])
+
+    def test_a_mapping_of_a_concept_that_is_not_a_member_is_not_listed_under_one_with_its_id(self):
+        self.older.concepts.remove(self.concept_b)
+        self.newer.concepts.add(self.concept_a)
+        self.newer.mappings.add(self.mapping_a)
+
+        self.set_checksums()
+        for versions in (False, True):
+            result = self.post('$changelog', versions)
+
+            self.assertEqual(result['concepts'], {})
+            self.assertEqual(list(result['mappings']['removed']), [self.mapping_b.uri])
+            self.assertEqual(result['mappings']['removed'][self.mapping_b.uri]['id'], '7')
+
+    def test_markdown_tells_them_apart(self):
+        self.newer.concepts.add(self.concept_a)
+
+        self.set_checksums()
+        for versions in (False, True):
+            markdown = self.post('$changelog', versions, output='markdown')['markdown']
+
+            owner = self.source_b.organization.mnemonic
+            self.assertIn(f'[#1 ({owner}/B)]', markdown)
+            base = (self.version1 if versions else self.older).uri
+            self.assertIn(f'({settings.API_BASE_URL}{base}concepts/1/?uri={self.source_b.uri})', markdown)
+            self.assertNotIn('concepts//', markdown)
+            self.assertIn('| Mappings removed | 2 |', markdown)
+
+    def test_a_shared_id_has_the_addresses_of_the_compared_revisions(self):
+        changed_a = self.make_changed(self.concept_a, version='a2', concept_class='Other')
+        old_b = self.make_changed(self.concept_b, version='b1', concept_class='Old')
+        concept_c1, concept_c2 = [
+            ConceptFactory(parent=source, mnemonic='2') for source in (self.source_a, self.source_b)]
+        retired_c1 = self.make_changed(concept_c1, version='c2', retired=True)
+        self.older.concepts.set([self.concept_a, old_b, concept_c1])
+        self.newer.concepts.set([changed_a, retired_c1, concept_c2])
+        self.newer.mappings.add(self.mapping_a)
+
+        self.set_checksums()
+        for versions in (False, True):
+            result = self.post('$changelog', versions)
+
+            concepts = result['concepts']
+            changed = concepts['changed_major'][self.concept_a.uri]
+            self.assertEqual(
+                (changed['version_url'], changed['prev_version_url']), (changed_a.uri, self.concept_a.uri))
+            removed = concepts['removed'][self.concept_b.uri]
+            self.assertEqual(removed['version_url'], old_b.uri)
+            self.assertNotIn('prev_version_url', removed)
+            retired = concepts['changed_retired'][concept_c1.uri]
+            self.assertEqual((retired['version_url'], retired['prev_version_url']), (retired_c1.uri, concept_c1.uri))
+            self.assertEqual(concepts['new'][concept_c2.uri]['version_url'], concept_c2.uri)
+
+    def test_markdown_links_open_the_compared_revisions_inside_the_collection(self):
+        changed_a = self.make_changed(self.concept_a, version='a2', concept_class='Other')
+        old_b = self.make_changed(self.concept_b, version='b1', concept_class='Old')
+        odd_a, odd_b = [
+            ConceptFactory(parent=source, mnemonic='a b') for source in (self.source_a, self.source_b)]
+        self.older.concepts.set([self.concept_a, old_b, odd_a])
+        self.newer.concepts.set([changed_a, odd_a, odd_b])
+        self.set_checksums()
+        Source.objects.filter(id__in=[self.source_a.id, self.source_b.id]).update(public_access='None')
+        reader = UserProfileFactory().get_token()
+
+        for versions in (False, True):
+            older, newer = (self.version1, self.version2) if versions else (self.older, self.newer)
+            links = {
+                old_b: f'{older.uri}concepts/1/b1/?uri={self.source_b.uri}',
+                changed_a: f'{newer.uri}concepts/1/a2/?uri={self.source_a.uri}',
+                odd_b: f'{newer.uri}concepts/a%20b/?uri={self.source_b.uri}',
+            }
+
+            markdown = self.post('$changelog', versions, output='markdown')['markdown']
+
+            for concept, link in links.items():
+                self.assertIn(f'{concept.parent.mnemonic})]({settings.API_BASE_URL}{link})', markdown)
+                response = self.client.get(link, HTTP_AUTHORIZATION=f'Token {reader}')
+                self.assertEqual(response.status_code, 200, link)
+                self.assertEqual(response.data['uuid'], str(concept.id))
+                self.assertEqual(
+                    self.client.get(concept.uri, HTTP_AUTHORIZATION=f'Token {reader}').status_code, 403)
+
+    def test_a_shared_mapping_id_has_the_addresses_of_the_compared_revisions(self):
+        changed = self.make_changed(self.mapping_b, map_type='NARROWER-THAN')
+        self.older.concepts.clear()
+        self.newer.mappings.add(self.mapping_a, changed)
+
+        self.set_checksums()
+        for versions in (False, True):
+            summary = self.post('$changelog', versions)['mappings']['changed_major'][self.mapping_b.uri]
+
+            self.assertEqual((summary['version_url'], summary['prev_version_url']), (changed.uri, self.mapping_b.uri))
+
+    def test_a_saved_map_that_names_a_deleted_source_can_be_compared(self):
+        self.newer.concepts.add(self.concept_a)
+        self.set_checksums()
+        for version in (self.version1, self.version2):
+            Collection.get_checksum_map(version, 'concepts')
+        source_key = f'{self.source_b.id}/1'
+        Source.objects.filter(id=self.source_b.id).delete()
+
+        diff = Collection.get_diff(self.version1, self.version2, 'concepts', 2)
+
+        self.assertEqual(diff.result['removed'], {'total': 1, 'mnemonic': [source_key]})
+
+    def test_a_comparison_saved_by_id_alone_is_not_served(self):
+        self.newer.concepts.add(self.concept_a)
+        self.set_checksums()
+        VersionChangelog.objects.create(
+            version1_url=self.version1.url, version2_url=self.version2.url,
+            changelog={'stale': True}, comparison={'stale': True}, extras={'kept': 1})
+        for version in (self.version1, self.version2):
+            old_map = {'active': {'1': {'checksums': self.concept_a.checksums, 'id': self.concept_a.id}}, 'retired': {}}
+            VersionChecksumMap.objects.create(
+                version_url=version.url, concepts_map=old_map, mappings_map={'active': {}, 'retired': {}})
+
+        self.assertEqual(self.post('$compare', True)['concepts']['removed']['total'], 1)
+        saved = VersionChangelog.objects.get(version1_url=self.version1.url)
+        self.assertEqual(saved.changelog, {})
+        self.assertEqual(saved.extras['kept'], 1)
+        self.assertIn('removed', self.post('$changelog', True)['concepts'])
+
+        VersionChangelog.objects.filter(id=saved.id).update(changelog={}, comparison={}, extras={})
+        Collection.save_changelog_and_comparison(self.version1.uri, self.version2.uri)
+
+        saved.refresh_from_db()
+        self.assertEqual(saved.comparison['concepts']['removed']['mnemonic'], [self.concept_b.uri])
+        self.assertEqual(saved.comparison['mappings']['removed']['total'], 2)
+        with patch.object(Collection, 'compare') as compare_mock:
+            self.assertEqual(self.post('$compare', True), saved.comparison)
+        compare_mock.assert_not_called()
 
 
 class CollectionReferencesPreviewPermissionTest(OCLAPITestCase):

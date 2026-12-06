@@ -88,7 +88,7 @@
       "dev": true,
       "qa": true,
       "staging": true,
-      "production": true
+      "production": false
     }
   },
   {
@@ -103,6 +103,20 @@
       "staging": true,
       "who_staging": true,
       "production": true
+    }
+  },
+  {
+    "pk": 15,
+    "model": "toggles.toggle",
+    "fields": {
+      "is_active": true,
+      "name": "EXPANSION_FHIR_RULES_TOGGLE",
+      "dev": false,
+      "qa": false,
+      "demo": false,
+      "staging": false,
+      "who_staging": false,
+      "production": false
     }
   },
   {
