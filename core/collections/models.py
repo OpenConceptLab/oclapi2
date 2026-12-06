@@ -511,6 +511,16 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
 
         return None
 
+    def is_expansion_building(self, expansion_uri):
+        """
+        Whether its default expansion, the one expansion_uri names (its own, or one it's being given), is being built:
+        that expansion is processing, or with none, this version expands itself and is still processing, as while its
+        seed makes that expansion
+        """
+        if expansion_uri:
+            return self.expansions.filter(uri=expansion_uri, is_processing=True).exists()
+        return bool(self.should_auto_expand and self.is_processing)
+
     @staticmethod
     def annotate_expansion_health(queryset):
         """Each version's default expansion's health state and whether it's current, in the same query"""

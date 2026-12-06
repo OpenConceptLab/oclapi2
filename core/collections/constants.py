@@ -62,6 +62,8 @@ DELETE_FAILURE = 'Could not delete Collection.'
 DELETE_SUCCESS = 'Successfully deleted Collection.'
 NO_MATCH = 'No Collection matches the given query.'
 VERSION_ALREADY_EXISTS = "Collection version '{}' already exist."
+RELEASE_WAITS_FOR_EXPANSION = "This version's expansion is still being built. Release it once the build has " \
+    'finished.'
 SOURCE_MAPPINGS = 'sourcemappings'
 SOURCE_TO_CONCEPTS = 'sourcetoconcepts'
 TRANSFORM_TO_RESOURCE_VERSIONS = 'resourceversions'  # intentional

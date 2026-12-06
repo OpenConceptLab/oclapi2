@@ -18,7 +18,8 @@ from mock.mock import PropertyMock
 from rest_framework.exceptions import ErrorDetail
 
 from core.collections.constants import REFERENCE_VERSION_NOT_HELD, REFERENCE_EXCLUDED_BY_PARAMETERS, \
-    REFERENCE_FOUND_NOTHING, REFERENCE_FILTER_NOT_APPLIED, REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED
+    REFERENCE_FOUND_NOTHING, REFERENCE_FILTER_NOT_APPLIED, REFERENCE_VALUESET_NOT_FOUND, \
+    REFERENCE_VALUESET_NOT_EXPANDED, RELEASE_WAITS_FOR_EXPANSION
 from core.collections.models import CollectionReference, Collection, Expansion, default_expansion_parameters
 from core.collections.serializers import CollectionVersionExportSerializer, CollectionReferenceDetailSerializer
 from core.collections.tests.factories import OrganizationCollectionFactory, UserCollectionFactory, ExpansionFactory
@@ -33,6 +34,7 @@ from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.concepts.serializers import ConceptVersionExportSerializer, ConceptListSerializer
 from core.concepts.tests.factories import ConceptFactory
+from core.events.models import Event
 from core.mappings.models import Mapping
 from core.mappings.serializers import MappingListSerializer, MappingVersionExportSerializer
 from core.mappings.tests.factories import MappingFactory
@@ -3242,6 +3244,86 @@ class CollectionVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
 
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.data, {'version': [ErrorDetail(string='This field may not be null.', code='null')]})
+
+    def put_v1(self, data):
+        return self.client.put(
+            self.collection_v1.uri, data, HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+    def set_v1_default_expansion(self, is_processing):
+        expansion = ExpansionFactory(collection_version=self.collection_v1, is_processing=is_processing)
+        self.collection_v1.expansion_uri = expansion.uri
+        self.collection_v1.save()
+        return expansion
+
+    def assert_v1_released(self, response, released=True):
+        self.collection_v1.refresh_from_db()
+        self.assertEqual(self.collection_v1.released, released)
+        self.assertEqual(
+            Event.objects.filter(referenced_object_url=self.collection_v1.url, event_type=Event.RELEASED).exists(),
+            released)
+        if released:
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.data['released'])
+        else:
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.data, {'detail': RELEASE_WAITS_FOR_EXPANSION})
+
+    def test_put_released_409_while_its_default_expansion_is_built(self):
+        expansion = self.set_v1_default_expansion(is_processing=True)
+
+        for released in [True, 'true']:
+            with self.subTest(released=released):
+                self.assert_v1_released(self.put_v1({'released': released}), released=False)
+
+        # the rest of the version can still be edited meanwhile
+        response = self.put_v1({'external_id': 'EXT-123'})
+        self.assertEqual(response.status_code, 200)
+        self.collection_v1.refresh_from_db()
+        self.assertEqual(self.collection_v1.external_id, 'EXT-123')
+
+        Expansion.objects.filter(id=expansion.id).update(is_processing=False)
+
+        self.assert_v1_released(self.put_v1({'released': True}))
+
+    def test_put_released_200_once_its_default_expansion_is_built(self):
+        self.set_v1_default_expansion(is_processing=False)
+        ExpansionFactory(collection_version=self.collection_v1, is_processing=True)  # not its default
+
+        self.assert_v1_released(self.put_v1({'released': True}))
+
+    def test_put_released_200_with_no_expansion(self):
+        self.collection_v1.autoexpand = False
+        self.collection_v1.save()
+
+        for is_processing in [False, True]:  # with no expansion, what it processes is not one
+            with self.subTest(is_processing=is_processing):
+                Collection.objects.filter(id=self.collection_v1.id).update(released=False)
+                with patch.object(Collection, 'is_processing', new_callable=PropertyMock, return_value=is_processing):
+                    self.assert_v1_released(self.put_v1({'released': True}))
+
+    def test_put_released_200_with_no_expansion_yet_and_nothing_processing(self):
+        self.assertTrue(self.collection_v1.should_auto_expand)
+
+        self.assert_v1_released(self.put_v1({'released': True}))
+
+    def test_put_released_409_while_its_seed_makes_its_expansion(self):
+        self.assertTrue(self.collection_v1.should_auto_expand)
+
+        with patch.object(Collection, 'is_processing', new_callable=PropertyMock, return_value=True):
+            self.assert_v1_released(self.put_v1({'released': True}), released=False)
+
+    def test_put_released_with_expansion_url_reads_the_new_default(self):
+        built = self.set_v1_default_expansion(is_processing=False)
+        building = ExpansionFactory(collection_version=self.collection_v1, is_processing=True)
+
+        self.assert_v1_released(self.put_v1({'released': True, 'expansion_url': building.uri}), released=False)
+        self.assertEqual(self.collection_v1.expansion_uri, built.uri)
+
+        Expansion.objects.filter(id=built.id).update(is_processing=True)
+        Expansion.objects.filter(id=building.id).update(is_processing=False)
+
+        self.assert_v1_released(self.put_v1({'released': True, 'expansion_url': building.uri}))
+        self.assertEqual(self.collection_v1.expansion_uri, building.uri)
 
     def test_put_expansion_url(self):
         own_expansion = ExpansionFactory(collection_version=self.collection_v1)
