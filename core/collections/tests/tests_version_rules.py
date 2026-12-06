@@ -127,6 +127,18 @@ class WildcardTest(VersionRulesTestMixin, OCLTestCase):
         health = ExpansionHealth(Expansion.objects.get(id=self.expansion.id))
         self.assertEqual(health.resolved_versions[wildcard.id], [])
 
+    def test_a_wildcard_built_without_the_rules_takes_nothing_from_a_parameter_read_now(self):
+        """Its force-system-version was stored, not applied: with the switch on now, the release another reference
+        used doesn't become the wildcard's"""
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        wildcard = self.reference(system=CODE_SYSTEM, version='1.x')
+        self.reference(system=CODE_SYSTEM)  # the latest release, 1.2.0
+        self.expand(OFF, **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'})
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        health = ExpansionHealth(Expansion.objects.get(id=self.expansion.id))
+        self.assertEqual(health.resolved_versions[wildcard.id], [])
+
     def test_a_version_named_like_a_wildcard_is_found_by_its_name(self):
         """Before the wildcard's newest, released or not"""
         self.release('1.x', 'code1', released=False)

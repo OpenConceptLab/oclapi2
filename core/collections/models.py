@@ -4002,6 +4002,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """The source version FHIR's rules gave a reference when this was built, as recorded: by a version parameter ([]
         when it named none that existed), or by the wildcard it names ([] when the build recorded it as naming none, as
         one without the rules does). None when nothing recorded says: neither applies, or the version is gone"""
+        if reference.names_wildcard_version and self.is_unresolved_system(reference):
+            return []  # what the build recorded, whatever the switch or a parameter says now
         rules = self.built_version_rules
         rule = rules.rule_for(reference) if rules else None
         if rule:
@@ -4015,8 +4017,6 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 return recorded
         if not reference.names_wildcard_version:
             return None
-        if self.is_unresolved_system(reference):
-            return []  # what the build recorded, not where the switch is now
         picked = reference.get_kept_wildcard_version(self.recorded_explicit_source_versions)
         return [picked] if picked else None
 
