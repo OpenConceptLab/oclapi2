@@ -357,6 +357,8 @@ class CollectionCreateSerializer(CollectionCreateOrUpdateSerializer):
 
     def create_version(self, validated_data):
         collection = self.prepare_object(validated_data)
+        # the raw payload's autoexpand can be text ("false"): the version is made with its validated value
+        collection.autoexpand = self.validated_data.get('autoexpand', collection.autoexpand)
         user = self.context['request'].user
         expansion = validated_data.get('expansion')
         if expansion == VERSION_EXPANSION_NONE:

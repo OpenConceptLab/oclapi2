@@ -4317,12 +4317,16 @@ class CollectionVersionListViewTest(OCLAPITestCase):
                     self.assertEqual(self.collection.versions.count(), 1)
 
     def test_post_201_released_with_no_expansion_to_build(self):
-        for version, payload in [('v1', {'expansion': 'none'}), ('v2', {'autoexpand': False})]:
+        for version, payload in [
+                ('v1', {'expansion': 'none'}), ('v2', {'autoexpand': False}), ('v3', {'autoexpand': 'False'})]:
             with self.subTest(payload=payload):
                 response = self.post_version(version, released=True, **payload)
 
                 self.assertEqual(response.status_code, 201)
-                self.assertIs(self.collection.versions.get(version=version).released, True)
+                created = self.collection.versions.get(version=version)
+                self.assertIs(created.released, True)
+                self.assertIs(created.autoexpand, False)
+                self.assertFalse(created.expansions.exists())
 
     def test_post_201_expansion_choice(self):
         seed_from_head = Collection.seed_from_head_expansion
