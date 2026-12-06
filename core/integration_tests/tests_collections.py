@@ -6566,15 +6566,17 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 200)
         return response
 
-    def test_releasing_a_version_deletes_its_export(self):
-        self.upload_exports()
+    def test_releasing_and_un_releasing_a_version_delete_its_export(self):
+        for released in [True, False]:
+            with self.subTest(released=released):
+                self.upload_exports()
 
-        self.put_version({'released': True})
+                self.put_version({'released': released})
 
-        # the next request makes an export that says it's released
-        self.assertEqual(self.stored_keys(), [])
-        response = self.client.get(self.version.uri + 'export/', HTTP_AUTHORIZATION='Token ' + self.token)
-        self.assertEqual(response.status_code, 204)
+                # the next request makes an export that says so
+                self.assertEqual(self.stored_keys(), [])
+                response = self.client.get(self.version.uri + 'export/', HTTP_AUTHORIZATION='Token ' + self.token)
+                self.assertEqual(response.status_code, 204)
 
     def test_releasing_a_version_deletes_the_exports_of_its_other_expansions(self):
         # it serves the export made from whichever expansion is its default, as it was then
@@ -6590,14 +6592,6 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         self.assertEqual(self.stored_keys(), [])
         Collection.objects.filter(id=self.version.id).update(expansion_uri=earlier.uri)
         self.assertFalse(Collection.objects.get(id=self.version.id).has_export())
-
-    def test_un_releasing_a_version_deletes_its_export(self):
-        Collection.objects.filter(id=self.version.id).update(released=True)
-        self.upload_exports()
-
-        self.put_version({'released': False})
-
-        self.assertEqual(self.stored_keys(), [])
 
     def test_other_edits_keep_the_export(self):
         keys = self.upload_exports()

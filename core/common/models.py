@@ -1574,9 +1574,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                     obj.save(**kwargs)
                 finally:
                     obj._index_enqueue_reaches_write = False  # pylint: disable=protected-access
-                    # Once saved for good, whatever fails after, even within the save (an enqueue it runs at once
-                    # outside a transaction); a rolled-back one keeps its export. A save that fails before writing
-                    # outside a transaction costs only a new export
+                    # even if the save fails after writing; a rolled-back one keeps its export
                     if is_release_changed:
                         transaction.on_commit(obj.delete_export_made_before_release_change, robust=True)
                 if keep_access and not lock:  # the access the row has now, which a concurrent write may have changed
