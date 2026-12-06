@@ -1152,6 +1152,17 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         for prefix, key_pattern in self.get_export_key_prefixes():
             service.delete_objects(prefix, key_pattern=key_pattern)
 
+    def delete_export_made_before_release_change(self):
+        """
+        A version's export says whether it's released, and it's served whatever its date, so once a release or an
+        un-release is saved, the export made before it is deleted and the next request makes one that says so
+        """
+        try:
+            self.delete_export_keys()
+        except Exception:  # pylint: disable=broad-except
+            # the change stays saved; the export is made again once it's deleted
+            logger.exception('Deleting the export of %s after its release changed failed', self.uri)
+
     def get_export_paths_to_delete(self, deleting=()):
         """
         Also the prefixes without the default expansion: a version exported before it had one keeps that export.
@@ -1520,6 +1531,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 # a collection's counts, and its references' results, are its default expansion's
                 is_expansion_switched = not is_source and obj.expansion_uri != original_repo.expansion_uri
                 should_reindex_resources = is_source and obj.released != original_repo.released
+                is_release_changed = not obj.is_head and bool(obj.released) != bool(original_repo.released)
                 concepts_reindex_filters = obj.get_concepts_reindex_filters(original_repo) if is_source else None
                 should_sync_vectors = is_source and (
                     bool(obj.has_semantic_match_algorithm) != bool(original_repo.has_semantic_match_algorithm))
@@ -1574,6 +1586,8 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 obj.sync_concept_vectors_async(obj.updated_by)
             if is_expansion_switched:
                 obj.post_default_expansion_switch()
+            if is_release_changed:  # once saved for good: a rolled-back release keeps the export it had
+                transaction.on_commit(obj.delete_export_made_before_release_change)
 
         except IntegrityError as ex:
             errors.update({'__all__': ex.args})

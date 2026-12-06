@@ -28,7 +28,7 @@ from core.common.tasks import export_collection, delete_s3_objects, add_referenc
     readd_references_to_expansion_on_references_removal
 from core.common.tests import OCLAPITestCase
 from core.integration_tests.tests_access_control import PrivateHeadVersionAccessMixin
-from core.common.utils import get_latest_dir_in_path, drop_version, get_export_key_pattern
+from core.common.utils import get_latest_dir_in_path, drop_version, get_export_key_pattern, write_export_file
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.concepts.serializers import ConceptVersionExportSerializer, ConceptListSerializer
@@ -6530,3 +6530,95 @@ class ExportAfterReEvaluationTest(OCLAPITestCase):
         self.assertEqual(other_response.status_code, 204)
         # marked first, so an export that starts after the check waits for the re-evaluation
         self.assertEqual(processing, [True])
+
+
+@mock_aws
+class ExportAfterReleaseChangeTest(OCLAPITestCase):
+    """A version's export says whether it's released, and it's served whatever its date"""
+    def setUp(self):
+        super().setUp()
+        boto3.resource('s3', region_name='us-east-1').create_bucket(Bucket='oclapi2-dev')
+        self.head = UserCollectionFactory(mnemonic='coll')
+        self.version = UserCollectionFactory(mnemonic='coll', user=self.head.user, version='v1')
+        expansion = ExpansionFactory(collection_version=self.version)
+        self.version.expansion_uri = expansion.uri
+        self.version.save()
+        self.token = self.head.created_by.get_token()
+
+    def upload_exports(self):
+        """An export at the version's path, and one at the legacy path, which it also serves"""
+        keys = [self.version.get_version_export_path(suffix='2026-10-01_090000.zip'),
+                self.version.get_legacy_version_export_path(suffix='2026-10-01_090000.zip')]
+        for key in keys:
+            S3().upload(key, io.BytesIO(b'content'))
+        self.assertTrue(self.version.has_export())
+        return sorted(keys)
+
+    @staticmethod
+    def stored_keys():
+        bucket = boto3.resource('s3', region_name='us-east-1').Bucket('oclapi2-dev')
+        return sorted(obj.key for obj in bucket.objects.all())
+
+    def put_version(self, data):
+        with self.captureOnCommitCallbacks(execute=True):  # the export goes once the change is saved for good
+            response = self.client.put(
+                self.version.uri, data, HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+        self.assertEqual(response.status_code, 200)
+        return response
+
+    def test_releasing_a_version_deletes_its_export(self):
+        self.upload_exports()
+
+        self.put_version({'released': True})
+
+        # the next request makes an export that says it's released
+        self.assertEqual(self.stored_keys(), [])
+        response = self.client.get(self.version.uri + 'export/', HTTP_AUTHORIZATION='Token ' + self.token)
+        self.assertEqual(response.status_code, 204)
+
+    def test_un_releasing_a_version_deletes_its_export(self):
+        Collection.objects.filter(id=self.version.id).update(released=True)
+        self.upload_exports()
+
+        self.put_version({'released': False})
+
+        self.assertEqual(self.stored_keys(), [])
+
+    def test_other_edits_keep_the_export(self):
+        keys = self.upload_exports()
+
+        for data in [{'external_id': 'EXT-1'}, {'released': False}]:
+            with self.subTest(data=data):
+                self.put_version(data)
+
+                self.assertEqual(self.stored_keys(), keys)
+
+    def test_an_export_the_storage_fails_to_delete_is_logged_and_the_release_stays(self):
+        keys = self.upload_exports()
+
+        with patch('core.services.storages.cloud.aws.S3.delete_objects', side_effect=Exception('storage down')), \
+                self.assertLogs('oclapi', level='ERROR') as logs:
+            self.put_version({'released': True})
+
+        self.assertIn(self.version.uri, logs.output[0])
+        self.version.refresh_from_db()
+        self.assertTrue(self.version.released)
+        self.assertEqual(self.stored_keys(), keys)
+
+    def write_export_read_before(self, released):
+        """An export written from the version as it was read, with `released` saved meanwhile"""
+        read = Collection.objects.get(id=self.version.id)
+        Collection.objects.filter(id=self.version.id).update(released=released)
+        write_export_file(
+            read, 'collection', 'core.collections.serializers.CollectionVersionExportSerializer', Mock(), 0)
+
+    def test_an_export_written_across_a_release_is_deleted_once_uploaded(self):
+        self.write_export_read_before(released=True)
+
+        self.assertEqual(self.stored_keys(), [])
+
+    def test_an_export_written_without_a_release_change_is_kept(self):
+        self.write_export_read_before(released=False)
+
+        self.assertEqual(len(self.stored_keys()), 1)
+        self.assertTrue(self.version.has_export())

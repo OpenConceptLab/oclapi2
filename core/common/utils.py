@@ -342,6 +342,7 @@ def _write_export_file(
 
     resource_serializer = get_class(resource_serializer_type)(version)
     data = resource_serializer.data
+    exported_as_released = bool(data.get('released'))
     resource_string = json.dumps(data, cls=encoders.JSONEncoder)
     logger.info('Done serializing attributes.')
 
@@ -510,6 +511,13 @@ def _write_export_file(
     logger.info(f'Upload response status: {str(upload_status_code)}')
     uploaded_path = export_service.url_for(s3_key)
     logger.info(f'Uploaded to {uploaded_path}.')
+
+    # A release or un-release saved while this was written deleted the exports before it, but not this one, which says
+    # otherwise: it goes too, and the next request makes it again
+    if not version.is_head and bool(type(version).objects.filter(id=version.id).values_list(
+            'released', flat=True).first()) != exported_as_released:
+        logger.info('Its version was released or un-released meanwhile. Deleting it...')
+        version.delete_export_made_before_release_change()
 
 
 def get_api_base_url():
