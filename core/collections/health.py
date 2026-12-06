@@ -69,8 +69,9 @@ class ExpansionHealth:
         self._system_version_cache, self._valueset_version_cache = {}, {}
         # {concept id: ids of the source versions it's a member in}, for the members classify judges last
         self.member_versions = {}
-        # {id: source version} of those
-        self.membership_versions = {}
+        # {id: source version} of those, and {member id: its version}
+        self.membership_versions, self.row_versions = {}, {}
+        self._evaluated_again = {}  # {value set version id: is_evaluated_again}
 
     @cached_property
     def references(self):
@@ -376,11 +377,13 @@ class ExpansionHealth:
             return None, set()
         holders = [
             version for version in candidates if self.version_key(version) in containments.get(member_id, set())]
-        if not holders and not is_pinned and candidates and all(
-                self.version_key(version)[0] == 'collection' for version in candidates):
-            # a value set evaluated again for this expansion, whose own expansion needn't hold what that gave: judged
-            # by the source versions its memberships record
-            holders = [self.membership_versions[version_id] for version_id in self.member_versions.get(member_id, ())]
+        recorded_in = self.member_versions.get(member_id)
+        if not holders and recorded_in and not is_pinned and candidates and all(
+                map(self.is_evaluated_again, candidates)):
+            # its own expansion needn't hold what that gave: judged by the source versions its memberships record
+            holders = [
+                self.membership_versions[version_id] for version_id in recorded_in
+                if version_id in self.membership_versions]
         holder_keys = {self.version_key(version) for version in holders}
         if member_id == versioned_object_id:
             # a HEAD concept or mapping is never a valid member
@@ -400,7 +403,6 @@ class ExpansionHealth:
     def classify(self, resource_type, member_ids=None):
         """{member id: (class, ids of the references that judged it, is a HEAD object)}, all members or those given.
         Only the references the members are attributed to are resolved"""
-        from core.sources.models import Source
         members = self.get_member_rows(resource_type, member_ids)
         member_rows = list(members.values_list('id', 'versioned_object_id'))
         if not member_rows:
@@ -411,14 +413,12 @@ class ExpansionHealth:
             self.get_pinned_member_ids(member_rows, attributions))
         released_or_head_ids = self.get_released_or_head_member_ids(
             resource_type, self.get_unheld_member_ids(member_rows, attributions, containments))
-        self.member_versions = self.get_member_versions(resource_type, member_ids)
-        self.membership_versions = Source.objects.in_bulk(set().union(*self.member_versions.values()))
-        row_versions = dict(members.values_list('id', 'version')) if self.member_versions else {}
+        self.read_member_versions(resource_type, members, member_ids)
         classes = {}
         for member in member_rows:
             reference_ids = self.get_selecting_references(
                 sorted(attributions.get(member[1], set())), self.member_versions.get(member[0]),
-                row_versions.get(member[0]))
+                self.row_versions.get(member[0]))
             judgements = set()
             for reference_id in reference_ids:
                 member_class, holder_keys = self.judge(member, reference_id, containments, released_or_head_ids)
@@ -435,6 +435,14 @@ class ExpansionHealth:
             classes[member[0]] = (member_class, reference_ids, member[0] == member[1])
         return classes
 
+    def read_member_versions(self, resource_type, members, member_ids):
+        """What the memberships of these members say: member_versions, the source versions those are, and each
+        member's own version"""
+        from core.sources.models import Source
+        self.member_versions = self.get_member_versions(resource_type, member_ids)
+        self.membership_versions = Source.objects.in_bulk(set().union(*self.member_versions.values()))
+        self.row_versions = dict(members.values_list('id', 'version')) if self.member_versions else {}
+
     def get_member_versions(self, resource_type, member_ids=None):
         """{concept id: ids of the source versions it's a member in}, for an expansion that keeps two versions of one
         source apart (core.collections.member_versions); {} for any other"""
@@ -448,6 +456,27 @@ class ExpansionHealth:
         for concept_id, version_id in memberships.values_list('concept_id', 'source_version_id'):
             versions.setdefault(concept_id, set()).add(version_id)
         return versions
+
+    @cached_property
+    def has_version_parameters(self):
+        """Whether its parameters name versions FHIR's rules apply, which reach the value sets it imports"""
+        from core.collections.evaluation import ExpansionEvaluation
+        from core.collections.version_rules import VersionRules
+        return VersionRules.of(self.expansion, ExpansionEvaluation(fhir_rules=True), system_version_differs=True) \
+            is not None
+
+    def is_evaluated_again(self, version):
+        """Whether a build that keeps versions apart evaluated this value set version again apart from its own
+        expansion: under its own version parameters, as FHIR's rules read one whose expansion was built without them, or
+        one that imports value sets itself. Otherwise what its expansion holds is what a reference to it took"""
+        if self.version_key(version)[0] != 'collection':
+            return False
+        if version.id not in self._evaluated_again:
+            expansion = version.expansion
+            self._evaluated_again[version.id] = self.has_version_parameters or bool(expansion) and (
+                expansion.versions_apart is None or
+                version.references.filter(valueset__len__gt=0).exists())
+        return self._evaluated_again[version.id]
 
     def get_selecting_references(self, reference_ids, version_ids, resource_version):
         """Of the references a member is attributed to, those that resolved to a version it's a member in or that

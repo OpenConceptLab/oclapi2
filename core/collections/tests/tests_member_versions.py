@@ -18,7 +18,7 @@ from rest_framework.test import APIClient
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, VERSION_EXPANSION_LATEST
 from core.collections.evaluation import ExpansionEvaluation
-from core.collections.health import ExpansionHealth, RELEASE, AMBIGUOUS
+from core.collections.health import ExpansionHealth, RELEASE, AMBIGUOUS, MISMATCH
 from core.collections.member_versions import VERSIONS_MATCH, ImportedValueSet, MemberVersions, can_be_at, \
     stated_version, newest_first, versions_match, legacy_memberships
 from core.collections.models import CollectionReference, ConceptMembership, Expansion, ExpansionParameters
@@ -1040,6 +1040,20 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
         self.build(**{'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
         classes = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).classify('concepts')
         self.assertEqual({classes[self.rows[code].id][0] for code in ('code2', 'code3')}, {RELEASE})
+
+    def test_health_still_tells_an_import_its_value_set_dropped_a_member(self):
+        """Read as before when nothing evaluated the value set again: it holds only code1 now, so code3's out of date"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.make_default()
+        value_set = self.value_set({'version': '1.0.0'})
+        self.reference(system=None, valueset=[VALUE_SET])
+        self.build()
+        CollectionReference.objects.filter(collection=value_set).delete()
+        self.reference(collection=value_set, version='1.0.0', code='code1')
+        self.build(expansion=value_set.expansion)
+        classes = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).classify('concepts')
+        self.assertNotEqual(classes[self.rows['code1'].id][0], MISMATCH)
+        self.assertEqual(classes[self.rows['code3'].id][0], MISMATCH)
 
     def test_a_dry_run_rebuild_shows_each_version(self):
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
