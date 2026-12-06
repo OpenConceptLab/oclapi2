@@ -114,6 +114,10 @@ class ExpansionHealthNamesTest(AccessTestMixin, OCLAPITestCase):
                     'versions': sorted(f'{source.uri}v1/' for source in (
                         sources.values() if sees_all else [sources['shown']]))})
                 self.check_health(user, health)
+                # the CSV's column of the records health is made from names the same versions
+                for url in (f'{self.collection.uri}expansions/', f'{self.collection.uri}HEAD/expansions/'):
+                    records = literal_eval(self.get_csv(url, user)[0]['deleted locked repo versions'])
+                    self.assertEqual(sorted(record['url'] for record in records), reason['versions'], url)
 
     def test_deleted_versions_stored_under_earlier_rules(self):
         """They were one list, whatever access each had."""

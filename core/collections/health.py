@@ -589,15 +589,29 @@ def without_hidden_repositories(health, access):
             for reason in health.get('reasons') or []]}
 
 
+def may_know_deleted_version(url, was_public, access):
+    """A deleted version can't be asked who views it any more: one that was public shows to who can view its
+    repository, and any to its repository's owner or organization's members"""
+    return bool(url) and (access.is_staff or (was_public and access.can_view_url(drop_version(url))) or
+                          access.is_insider_of_url(url))
+
+
 def name_deleted_versions(reason, access, rules_version):
-    """The reason that counts deleted versions, with those the reader may know. They can't be asked any more: one that
-    was public shows to who can view its repository, and any to its repository's owner or organization's members"""
+    """The reason that counts deleted versions, with those the reader may know"""
     versions = reason.get('versions') or []
     public = versions if (rules_version or 0) >= 4 else []  # before, they were one list, whatever their access was
     return {
         **{key: value for key, value in reason.items() if key != 'private_versions'},
-        'versions': sorted(url for url in versions + (reason.get('private_versions') or []) if access.is_staff or (
-            url in public and access.can_view_url(drop_version(url))) or access.is_insider_of_url(url))}
+        'versions': sorted(url for url in versions + (reason.get('private_versions') or []) if may_know_deleted_version(
+            url, url in public, access))}
+
+
+def get_deleted_locks_for(entries, access):
+    """An expansion's records of its deleted locked versions (deleted_locked_repo_versions), those the reader may know,
+    as its health names them: a URL's last record says whether it was public, as get_deleted_locks reads it"""
+    was_public = {entry.get('url'): entry.get('public') for entry in entries or []}
+    return [entry for entry in entries or [] if may_know_deleted_version(
+        entry.get('url'), was_public[entry.get('url')], access)]
 
 
 def can_view_value_set(value_set, access):
