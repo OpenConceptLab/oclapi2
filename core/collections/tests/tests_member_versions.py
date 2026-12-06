@@ -1018,6 +1018,18 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
         classes = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).classify('concepts')
         self.assertEqual(classes[self.code2_v2.id][0], AMBIGUOUS)
 
+    def test_health_judges_a_concept_version_by_the_reference_that_names_it(self):
+        """code2 from 1.0.0, which a reference names by its concept version, isn't a version mismatch of the reference
+        that took 2.0.0's"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.make_default()
+        named = self.reference(code='code2', resource_version=self.rows['code2'].version)
+        self.reference()
+        self.build()
+        classes = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).classify('concepts')
+        self.assertEqual(classes[self.rows['code2'].id][:2], (RELEASE, [named.id]))
+        self.assertEqual({member_class for member_class, _, _ in classes.values()}, {RELEASE})
+
     def test_a_dry_run_rebuild_shows_each_version(self):
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
         self.reference(version='1.0.0')

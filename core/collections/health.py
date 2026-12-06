@@ -404,10 +404,12 @@ class ExpansionHealth:
         released_or_head_ids = self.get_released_or_head_member_ids(
             resource_type, self.get_unheld_member_ids(member_rows, attributions, containments))
         self.member_versions = self.get_member_versions(resource_type, member_ids)
+        row_versions = dict(members.values_list('id', 'version')) if self.member_versions else {}
         classes = {}
         for member in member_rows:
             reference_ids = self.get_selecting_references(
-                sorted(attributions.get(member[1], set())), self.member_versions.get(member[0]))
+                sorted(attributions.get(member[1], set())), self.member_versions.get(member[0]),
+                row_versions.get(member[0]))
             judgements = set()
             for reference_id in reference_ids:
                 member_class, holder_keys = self.judge(member, reference_id, containments, released_or_head_ids)
@@ -438,16 +440,17 @@ class ExpansionHealth:
             versions.setdefault(concept_id, set()).add(version_id)
         return versions
 
-    def get_selecting_references(self, reference_ids, version_ids):
-        """Of the references a member is attributed to, those that resolved to a version it's a member in, when it
-        records its versions and some did: a member a reference took from the older version it names is judged by
-        that reference, not by one that resolved to a newer version without it"""
+    def get_selecting_references(self, reference_ids, version_ids, resource_version):
+        """Of the references a member is attributed to, those that resolved to a version it's a member in or that
+        name its concept version, when it records its versions and some did: a member a reference took from the older
+        version it names is judged by that reference, not by one that resolved to a newer version without it"""
         if not version_ids:
             return reference_ids
         selecting = [
             reference_id for reference_id in reference_ids if any(
                 self.version_key(version) == ('source', version_id)
-                for version in self._resolved.get(reference_id, []) for version_id in version_ids)]
+                for version in self._resolved.get(reference_id, []) for version_id in version_ids) or
+            self.include_references[reference_id].resource_version == resource_version]
         return selecting or reference_ids
 
     def get_repository_versions(self):
