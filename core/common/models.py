@@ -1159,6 +1159,13 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             prefixes += self.get_export_key_prefixes(with_expansion=False)
         return prefixes
 
+    def delete_export_once_release_stored(self):
+        """delete_export_made_before_release_change, once its release or un-release is stored: a save that failed
+        before writing keeps the export"""
+        stored = type(self).objects.filter(id=self.id).values_list('released', flat=True).first()
+        if bool(stored) == bool(self.released):
+            self.delete_export_made_before_release_change()
+
     def delete_export_made_before_release_change(self):
         """
         A version's export says whether it's released, and it's served whatever its date, so once a release or an
@@ -1576,7 +1583,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                     obj._index_enqueue_reaches_write = False  # pylint: disable=protected-access
                     # even if the save fails after writing; a rolled-back one keeps its export
                     if is_release_changed:
-                        transaction.on_commit(obj.delete_export_made_before_release_change, robust=True)
+                        transaction.on_commit(obj.delete_export_once_release_stored, robust=True)
                 if keep_access and not lock:  # the access the row has now, which a concurrent write may have changed
                     obj.refresh_from_db(fields=['public_access'])
 

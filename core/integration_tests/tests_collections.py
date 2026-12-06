@@ -9,7 +9,7 @@ from moto import mock_aws
 from celery_once import AlreadyQueued
 from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import connection
+from django.db import connection, IntegrityError
 from django.test import override_settings, tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
@@ -6647,6 +6647,18 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 500)
         self.assertTrue(Collection.objects.get(id=self.version.id).released)
         self.assertEqual(self.stored_keys(), [])
+
+    def test_a_release_whose_save_fails_before_writing_keeps_the_export(self):
+        keys = self.upload_exports()
+
+        with patch('core.collections.models.Collection.save', side_effect=IntegrityError('refused')), \
+                self.captureOnCommitCallbacks(execute=True):
+            response = self.client.put(
+                self.version.uri, {'released': True}, HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(Collection.objects.get(id=self.version.id).released)
+        self.assertEqual(self.stored_keys(), keys)
 
     def test_an_export_written_without_a_release_change_is_kept(self):
         self.write_export_read_before(released=False)
