@@ -514,12 +514,14 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def is_expansion_building(self, expansion_uri):
         """
         Whether its default expansion, the one expansion_uri names (its own, or one it's being given), is being built:
-        that expansion is processing, or with none, this version expands itself and is still processing, as while its
-        seed makes that expansion
+        that expansion is processing, or with none, this version expands itself and its seed, which makes that
+        expansion, is still running
         """
         if expansion_uri:
             return self.expansions.filter(uri=expansion_uri, is_processing=True).exists()
-        return bool(self.should_auto_expand and self.is_processing)
+        # is_processing leaves only the tasks still running, among which an export builds no expansion
+        return bool(self.should_auto_expand and self.is_processing) and Task.objects.filter(
+            id__in=self._background_process_ids, name__iendswith='seed_children_to_new_version').exists()
 
     @staticmethod
     def annotate_expansion_health(queryset):

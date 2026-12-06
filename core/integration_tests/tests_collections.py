@@ -3306,11 +3306,23 @@ class CollectionVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
 
         self.assert_v1_released(self.put_v1({'released': True}))
 
+    def set_v1_running_task(self, name):
+        task = Task.new(queue='default', user=self.user, name=name)
+        Collection.objects.filter(id=self.collection_v1.id).update(_background_process_ids=[task.id])
+
     def test_put_released_409_while_its_seed_makes_its_expansion(self):
         self.assertTrue(self.collection_v1.should_auto_expand)
+        self.set_v1_running_task('seed_children_to_new_version')
 
         with patch.object(Collection, 'is_processing', new_callable=PropertyMock, return_value=True):
             self.assert_v1_released(self.put_v1({'released': True}), released=False)
+
+    def test_put_released_200_while_an_export_of_a_version_with_no_expansion_runs(self):
+        self.assertTrue(self.collection_v1.should_auto_expand)
+        self.set_v1_running_task('export_collection')
+
+        with patch.object(Collection, 'is_processing', new_callable=PropertyMock, return_value=True):
+            self.assert_v1_released(self.put_v1({'released': True}))
 
     def test_put_released_with_expansion_url_reads_the_new_default(self):
         built = self.set_v1_default_expansion(is_processing=False)
