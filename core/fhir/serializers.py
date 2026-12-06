@@ -1,5 +1,6 @@
 """Shared fields and resource representations for FHIR repository serializers."""
 from django.db import transaction
+from django.utils import timezone
 from rest_framework.fields import CharField
 
 from core.common.constants import HEAD
@@ -93,6 +94,18 @@ class FhirRepositorySerializerMixin:
             return repo, klass.persist_changes(
                 repo, self.context['request'].user, schema, keep_private=True, keep_access=True,
                 revalidates_schema=False)
+
+    @staticmethod
+    def as_unreleased_head(repo):
+        """
+        Makes a create's repository the HEAD it saves first, which is never released, and returns whether the version
+        it then makes from it is. That version takes HEAD's revision date (update_version_data), so when it's released
+        and the resource gives no date, HEAD is dated now, as saving a released repository dates it (clean).
+        """
+        released, repo.released = repo.released, False
+        if released and not repo.revision_date:
+            repo.revision_date = timezone.now()
+        return released
 
     @staticmethod
     def as_new_version(head, instance, validated_data):
