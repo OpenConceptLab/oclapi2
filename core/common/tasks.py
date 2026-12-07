@@ -157,11 +157,14 @@ def export_collection(self, version_id):
 
     version.add_processing(self.request.id)
 
-    if version.expansion_uri:
-        expansion = version.expansion
+    try:
+        expansion = version.expansion if version.expansion_uri else None
         if expansion:
             expansion.wait_until_processed()
-    try:
+            if expansion.build_failed_at:
+                # its members may be partial, so they aren't published until a re-evaluation succeeds
+                logger.info('Not exporting collection version %s: its expansion failed to build', version.version)
+                return
         logger.info('Found collection version %s.  Beginning export...', version.version)
         write_export_file(
             version,

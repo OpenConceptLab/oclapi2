@@ -2663,7 +2663,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             self.mappings.clear()
             self.explicit_collection_versions.clear()
             self.explicit_source_versions.clear()
-            self.evaluated_collection_versions.clear()
+            if kept_valueset_locks is None:
+                self.evaluated_collection_versions.clear()
             self.evaluated_source_versions.clear()
             self.unresolved_repo_versions = []
 
@@ -2923,7 +2924,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         CollectionReference.objects.filter(id__in=unresolved_ref_ids).update(last_resolved_at=None)
         self.explicit_collection_versions.add(*compact(explicit_valueset_versions))
         self.explicit_source_versions.add(*compact(explicit_system_versions))
-        self.evaluated_collection_versions.add(*compact(evaluated_valueset_versions))
+        if kept_valueset_locks is None:
+            self.evaluated_collection_versions.add(*compact(evaluated_valueset_versions))
+        else:
+            # replaced only now, so a build that fails first leaves the expansion the locks it was created with
+            self.evaluated_collection_versions.set(compact(evaluated_valueset_versions))
         self.evaluated_source_versions.add(*compact(evaluated_system_versions))
         # merged into the stored row, not this copy, so what a delete dropped meanwhile stays dropped
         stored_unresolved_repo_versions = list(Expansion.objects.filter(id=self.id).values_list(

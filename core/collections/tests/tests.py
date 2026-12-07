@@ -17,7 +17,7 @@ from django.test import override_settings, tag
 from django.test.utils import CaptureQueriesContext
 from django.db import OperationalError, connection, transaction
 from django.utils import timezone
-from mock import patch, Mock, call
+from mock import patch, Mock, call, PropertyMock
 from mock.mock import ANY
 from rest_framework import status
 from rest_framework.response import Response
@@ -45,7 +45,7 @@ from core.collections.utils import is_mapping, is_concept, is_version_specified,
 from core.common.constants import OPENMRS_VALIDATION_SCHEMA, ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, \
     RETIRED_ACCESS_TYPE_EDIT, HEAD
 from core.common.tasks import add_references, seed_children_to_new_version, seed_children_to_expansion, \
-    delete_collection
+    delete_collection, export_collection
 from core.common.tasks import update_collection_active_concepts_count
 from core.common.tasks import update_collection_active_mappings_count
 from core.common.tasks import update_source_active_concepts_count, update_source_active_mappings_count, \
@@ -3620,6 +3620,51 @@ class TasksTest(OCLTestCase):
 
                 self.assertEqual(list(expansion.concepts.all()), [locked_concept])
                 self.assertEqual(list(expansion.evaluated_collection_versions.all()), [locked])
+
+    @patch('core.common.tasks.export_collection')
+    def test_a_failed_rebuild_keeps_the_valueset_locks_a_version_was_created_with(self, _):
+        valueset = OrganizationCollectionFactory()
+        locked, locked_concept = self.valueset_release(valueset, 'v1')
+        head, _ = self.head_with_valueset_reference(locked)
+        version = OrganizationCollectionFactory(organization=head.organization, version='v1', mnemonic=head.mnemonic)
+        seed_children_to_new_version('collection', version.id, False, expansion='lock')  # pylint: disable=no-value-for-parameter
+        self.valueset_release(valueset, 'v2')
+        version.refresh_from_db()
+        expansion = Expansion.objects.get(uri=version.expansion_uri)
+
+        with patch.object(
+                CollectionReference, 'resolve_valueset_versions_with_unresolved', new_callable=PropertyMock,
+                side_effect=ValueError('evaluation failed')), self.assertRaises(ValueError):
+            seed_children_to_expansion(expansion.id, False, True)
+
+        expansion.refresh_from_db()
+        self.assertIsNotNone(expansion.build_failed_at)
+        self.assertEqual(list(expansion.evaluated_collection_versions.all()), [locked])
+
+        seed_children_to_expansion(expansion.id, False, True)
+
+        expansion.refresh_from_db()
+        self.assertIsNone(expansion.build_failed_at)
+        self.assertEqual(list(expansion.concepts.all()), [locked_concept])
+        self.assertEqual(list(expansion.evaluated_collection_versions.all()), [locked])
+
+    @patch('core.common.tasks.write_export_file')
+    def test_export_collection_does_not_export_a_failed_build(self, write_export_file_mock):
+        collection = OrganizationCollectionFactory(version='v1')
+        expansion = ExpansionFactory(collection_version=collection, build_failed_at=timezone.now())
+        collection.expansion_uri = expansion.uri
+        collection.save()
+
+        with patch.object(Collection, 'remove_processing') as remove_processing_mock:
+            export_collection(collection.id)  # pylint: disable=no-value-for-parameter
+
+        write_export_file_mock.assert_not_called()
+        remove_processing_mock.assert_called_once()
+
+        Expansion.objects.filter(id=expansion.id).update(build_failed_at=None)
+        export_collection(collection.id)  # pylint: disable=no-value-for-parameter
+
+        write_export_file_mock.assert_called_once()
 
     def test_rebuild_of_an_expansion_not_built_with_lock_resolves_valuesets_again(self):
         valueset = OrganizationCollectionFactory()
