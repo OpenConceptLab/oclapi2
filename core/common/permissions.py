@@ -206,34 +206,15 @@ class CanUseCustomMapperAlgorithms(HasMapperCapability):
     error_code = 'mapper_custom_algorithms_denied'
     denied_message = 'Externally hosted algorithms are not available in preview.'
 
-    @staticmethod
-    def _has_custom_algorithm(algorithms):
-        """
-        In a list, JSON text or either within the other: an update reads JSON text twice, in the view and in the
-        serializer (MapProject.format_request_data), so text in a list in text is saved too.
-        """
-        import json
-        values = [algorithms]
-        while values:
-            value = values.pop()
-            if isinstance(value, str):
-                try:
-                    values.append(json.loads(value))
-                except (ValueError, RecursionError):
-                    continue
-            elif isinstance(value, list):
-                values.extend(value)
-            elif isinstance(value, dict) and value.get('type') == 'custom':
-                return True
-        return False
-
     def has_permission(self, request, view):
-        if request.method != 'POST' or not self._has_custom_algorithm(request.data.get('algorithms')):
+        from core.map_projects.models import MapProject
+        if request.method != 'POST' or not MapProject.has_custom_algorithm(request.data.get('algorithms')):
             return True
         return self.is_allowed(request.user, owner=view.parent_resource)
 
     def has_object_permission(self, request, view, obj):
-        if not self._has_custom_algorithm(request.data.get('algorithms')):
+        from core.map_projects.models import MapProject
+        if not MapProject.has_custom_algorithm(request.data.get('algorithms')):
             return True
         return self.is_allowed(request.user, owner=obj.parent)
 
