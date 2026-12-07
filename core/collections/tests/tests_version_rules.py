@@ -1,5 +1,5 @@
 """
-Tests for the version rules an expansion evaluation follows under FHIR's rules (core.collections.version_rules,
+Tests for the version rules an expansion evaluation follows under FHIR's rules (VersionRules, core.collections.models,
 ReferenceResolution.version_rules): wildcards in references and system-version, a source's declared version algorithm,
 force- and check-system-version, and default-valueset-version. Each is checked with the rules on, and with them off,
 where an expansion evaluates as it always has. The code system is the HL7 Terminology Ecosystem IG's version case:
@@ -14,10 +14,10 @@ from mock import patch
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, VERSION_CHECK_FAILED_TYPE, VERSION_EXPANSION_LOCK
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.health import ExpansionHealth
-from core.collections.models import CollectionReference, ExpansionParameters, Expansion
+from core.collections.models import CollectionReference, ExpansionParameters, Expansion, Rules, VersionRule, \
+    VersionRules
 from core.collections.serializers import ExpansionParametersValidationMixin
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
-from core.collections.version_rules import Rules, VersionRule, canonical_key, held_apart, repository_key
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
 from core.common.models import ReferenceResolution
 from core.common.tests import OCLTestCase
@@ -521,7 +521,7 @@ class DefaultValueSetVersionTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(reference.resolve_valueset_version(VALUE_SET), self.value_set_versions['1.0.0'])
         given = VersionRule(f'{VALUE_SET}|2.0.0', '2.0.0', self.value_set_versions['2.0.0'])
         reference.set_valueset_locks(
-            [self.value_set_versions['1.0.0']], Rules({repository_key(self.value_set): given}))
+            [self.value_set_versions['1.0.0']], Rules({self.value_set.repository_key: given}))
         self.assertEqual(reference.resolve_valueset_version(VALUE_SET), self.value_set_versions['2.0.0'])
 
     def test_without_the_rules_it_is_not_applied(self):
@@ -895,14 +895,15 @@ class HoldersTest(VersionRulesTestMixin, OCLTestCase):
                     self.expand(self.holders, **{name: f'{CODE_SYSTEM}|1.0.0'}, **unrelated), {'code4'})
 
     def test_a_canonical_url_with_a_query_is_another(self):
-        self.assertNotEqual(canonical_key(f'{CODE_SYSTEM}?edition=local', None), canonical_key(CODE_SYSTEM, None))
+        self.assertNotEqual(VersionRules.canonical_key(f'{CODE_SYSTEM}?edition=local', None),
+                            VersionRules.canonical_key(CODE_SYSTEM, None))
 
     def test_held_apart(self):
-        self.assertTrue(held_apart(self.entry, self.v200, None, self.holders))
-        self.assertFalse(held_apart(f'{CODE_SYSTEM}|1.0.0', self.v100, None, self.holders))
-        self.assertFalse(held_apart(f'{self.other.uri}|2.0.0', self.v200, None, self.holders))  # an OCL path
+        self.assertTrue(self.holders.holds_apart(self.entry, self.v200, None))
+        self.assertFalse(self.holders.holds_apart(f'{CODE_SYSTEM}|1.0.0', self.v100, None))
+        self.assertFalse(self.holders.holds_apart(f'{self.other.uri}|2.0.0', self.v200, None))  # an OCL path
         with self.assertNumQueries(0):  # the shared resolver serves versions from the repository it picks: not asked
-            self.assertFalse(held_apart(self.entry, self.v200, None, ON))
+            self.assertFalse(ON.holds_apart(self.entry, self.v200, None))
 
     def test_without_the_fallback_the_entry_names_no_version(self):
         """The default resolution serves a canonical URL's versions from the resolver's pick only, as before"""
