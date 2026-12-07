@@ -139,7 +139,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     case_sensitive = models.BooleanField(null=True, blank=True, default=None)
     compositional = models.BooleanField(null=True, blank=True, default=None)
     version_needed = models.BooleanField(null=True, blank=True, default=None)
-    # the version algorithm that ranks its versions (core.common.versions: semver, integer, date, alpha, natural);
+    # the version algorithm that ranks its versions (version_order_key: semver, integer, date, alpha, natural);
     # empty: by when they were created. Read only by an expansion evaluation under FHIR's rules. Nothing writes it
     # yet: the FHIR CodeSystem write will (from a code system's versionAlgorithm), then an API field, and each checks it
     # is one of those codes. Until then a value that isn't one ranks as no algorithm a version fits does (order_key)

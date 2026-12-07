@@ -42,11 +42,8 @@ import json
 
 from django.utils.functional import cached_property
 
-from core.collections.constants import VERSION_CHECK_FAILED_TYPE
-from core.collections.version_rules import DEFAULT_VALUESET_VERSION, FORCE_SYSTEM_VERSION, PARAMETERS, VersionRules, \
-    canonical_key, entries_of, repository_key, repository_of
-from core.common.utils import split_canonical
-from core.common.versions import matches
+from core.collections.constants import VERSION_CHECK_FAILED_TYPE, FORCE_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION, PARAMETERS
+from core.common.utils import split_canonical, version_matches
 
 # what an import evaluated again records that the importer's version parameters can cause, and so recorded on the
 # importer too
@@ -57,7 +54,7 @@ def version_parameters(parameters):
     """{name: [entry, ...]} of the version parameters an expansion's parameters give"""
     from core.collections.models import ExpansionParameters
     parameters = ExpansionParameters.normalize_keys(parameters or {})
-    return {name: entries_of(parameters.get(name)) for name in PARAMETERS}
+    return {name: ExpansionParameters.entries_of(parameters.get(name)) for name in PARAMETERS}
 
 
 def klass_of(name):
@@ -167,6 +164,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
     @cached_property
     def rules(self):
         """The expansion's version parameters (core.collections.version_rules), or None when it gives none"""
+        from core.collections.models import VersionRules
         if not any(self.parameters.values()):
             return None
         return VersionRules(self.evaluation, self.namespace, self.parameters)
@@ -208,16 +206,16 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
             return entry
         klass = klass_of(name)
         url, spec = split_canonical(entry)
-        key = repository_of(klass, url, self.namespace, self.evaluation)  # a version it names may not exist
+        key = self.evaluation.repository_of(klass, url, self.namespace)  # a version it names may not exist
         if key is None:
             return None
-        if repository_of(klass, url, namespace, self.evaluation) == key:
+        if self.evaluation.repository_of(klass, url, namespace) == key:
             return entry
         found, _ = self.evaluation.resolve(klass, url, self.namespace)
         if not found.id:
             return entry
         rewritten = f'{found.versioned_object_url}|{spec}' if spec else found.versioned_object_url
-        if repository_of(klass, rewritten, namespace, self.evaluation) != repository_key(found):
+        if self.evaluation.repository_of(klass, rewritten, namespace) != found.repository_key:
             return entry
         self.root.originals[rewritten] = self.root.originals.get(entry, entry)
         return rewritten
@@ -372,19 +370,19 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         from core.collections.member_versions import ImportedValueSet
         from core.sources.models import Source
         used = stored.recorded_source_versions
-        known = {repository_key(used_version) for used_version in used} | {
-            repository_of(Source, entry['url'], entry.get('namespace'), self.evaluation)
+        known = {used_version.repository_key for used_version in used} | {
+            self.evaluation.repository_of(Source, entry['url'], entry.get('namespace'))
             for entry in stored.unresolved_repo_versions or [] if entry.get('type') == 'reference.system'}
         named = version.references.filter(system__isnull=False).values('system', 'namespace').order_by().distinct()
         if named.count() <= len(known):
             return used
         return used + [resolved for resolved in ImportedValueSet(None, version, stored).resolve_references()
-                       if repository_key(resolved) not in known]
+                       if resolved.repository_key not in known]
 
     def uses_one_version_per_source(self, version, stored):
         versions = {}
         for used in self.source_versions_used(version, stored):
-            versions.setdefault(repository_key(used), set()).add(used.id)
+            versions.setdefault(used.repository_key, set()).add(used.id)
         return all(len(ids) == 1 for ids in versions.values())
 
     def uses_own_url(self, version, stored):
@@ -403,14 +401,15 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
     def keys_of(self, klass, url, namespace):
         """What a URL read in `namespace` names a repository by in the version parameters, as
         VersionRules.keys_of names a reference's code system: its repository, and its canonical URL if it is one"""
-        repository = repository_of(klass, url, namespace, self.evaluation) if url else None
-        return repository, canonical_key(url, repository)
+        from core.collections.models import VersionRules
+        repository = self.evaluation.repository_of(klass, url, namespace) if url else None
+        return repository, VersionRules.canonical_key(url, repository)
 
     def versions_hold(self, version, stored):
         """(1): for each of the version's references to a code system, the version the version parameters now give it,
         as an evaluation of them would (VersionRules.rule_for, by the reference's own keys), is one its default
         expansion used, and check-system-version names each it used of that code system"""
-        from core.collections.models import CollectionReference
+        from core.collections.models import CollectionReference, VersionRules
         rules = self.rules
         if rules is None or not (rules.force or rules.system_version or rules.check):
             return True
@@ -444,13 +443,13 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         if own_force:
             return False
         repository = reference.system_repository
-        in_its_system = [used_version for used_version in used if repository_key(used_version) == repository]
+        in_its_system = [used_version for used_version in used if used_version.repository_key == repository]
         if len(in_its_system) != 1:
             return False
         used_version = in_its_system[0]
         if rule and (rule.version is None or rule.version.id != used_version.id):
             return False
-        return not check or bool(check.spec and matches(check.spec, used_version.version))
+        return not check or bool(check.spec and version_matches(check.spec, used_version.version))
 
     def resolves_now(self, expansion):
         """(2): whether something it recorded as unresolved is what the evaluation's own content or a version
