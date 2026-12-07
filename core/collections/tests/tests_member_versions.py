@@ -931,7 +931,7 @@ class MigrationTest(OCLTestCase):
 
     @staticmethod
     def migration():
-        return importlib.import_module('core.collections.migrations.0078_concept_memberships').Migration
+        return importlib.import_module('core.collections.migrations.0079_concept_memberships').Migration
 
     def test_it_reverses_and_applies_again(self):
         leaves = MigrationExecutor(connection).loader.graph.leaf_nodes()
@@ -941,7 +941,7 @@ class MigrationTest(OCLTestCase):
             cursor.execute('set constraints all immediate')  # can't be altered
             cursor.execute('set constraints all deferred')
 
-        self.migrate([('collections', '0077_last_child_removal_at')])
+        self.migrate([('collections', '0078_expansion_build_failed_at')])
         self.assertEqual(self.stored(), (False, False, []))
         self.migrate(leaves)
         self.assertEqual(self.stored(), applied)
