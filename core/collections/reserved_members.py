@@ -20,7 +20,7 @@ A version holds a concept of a code when it holds one with the code, or with a f
 ND53.Y%26XK70 is FHIR's ND53.Y&XK70: core.collections.filters.fhir_spelling), whose references are evaluated together;
 a code that is itself percent-encoded (X%26 as a carried code system writes it) is only its own.
 
-Exclusions and versions follow the rules concept members follow (core.collections.member_versions): an exclusion that
+Exclusions and versions follow the rules concept members follow (MemberVersions): an exclusion that
 names a code in a version it states keeps to that version, as every exclusion does with versionsMatch false; any other
 takes away what it holds from every version of its source: at a member's version when it can be evaluated there (it
 states no version, or a wildcard that names it), else as it holds them in its own version (a code it defines, or one in
@@ -36,8 +36,7 @@ from django.db.models.lookups import In
 
 from core.collections.filters import codes_ignore_case, fhir_spelling
 from core.sources.supplements import spellings
-from core.collections.member_versions import can_be_at, holdable, is_scoped, rank_versions, source_key, \
-    versions_match
+from core.common.utils import holdable
 from core.common.utils import decode_string
 from core.sources.reserved_codes import code_spaces, space_of
 
@@ -90,7 +89,7 @@ def can_hold(reference):
 def may_hold(expansion, references):
     """Whether any of these includes can hold reserved codes of a source version the expansion recorded; with
     versionsMatch true, or keep them out: a newer version's concept outranks an older one's reserved code"""
-    is_ranked = versions_match(expansion.parameters) == 'true'
+    is_ranked = ExpansionParameters.versions_match(expansion.parameters) == 'true'
     references = [reference for reference in references if is_ranked or can_hold(reference)]
     versions = [version for relation in ('explicit_source_versions', 'evaluated_source_versions')
                 for version in getattr(expansion, relation).all() if code_spaces(version)] if references else []
@@ -105,7 +104,7 @@ class ReservedMembers:
     def __init__(self, expansion, evaluation, from_scratch=False):
         self.expansion, self.evaluation = expansion, evaluation
         self.entries = [] if from_scratch else list(expansion.reserved_codes or [])
-        self.versions_match = versions_match(expansion.parameters)
+        self.versions_match = ExpansionParameters.versions_match(expansion.parameters)
         self.versions = {}  # source version id: the version, for its entries
 
     def versions_of(self, entries):
@@ -138,9 +137,9 @@ class ReservedMembers:
         spaces"""
         if version.id == own.id:
             return True
-        if is_scoped(reference, self.versions_match) or source_key(version) != source_key(own):
+        if reference.is_scoped(self.versions_match) or version.repository_key != own.repository_key:
             return False
-        if can_be_at(reference, version):
+        if reference.can_be_evaluated_at(version):
             return True
         if code is not None:  # its own version holds the code: in a reserved code space, or as a concept
             return bool(space_of(own, code)) or not unheld_codes(own, [code])
@@ -273,10 +272,10 @@ class ReservedMembers:
         """The candidates (('reserved', entry index) or ('member', membership id)) that hold each code of a source in
         its newest version: the listed reserved codes, and the concept members (memberships: (id, concept id, code as
         stored, source version id)), each as the listed code it is, as written, else as FHIR spells it"""
-        rank = rank_versions(list(versions.values()))
+        rank = Source.rank_versions(list(versions.values()))
 
         def key(version, code):
-            return source_key(version), code.lower() if codes_ignore_case(version) else code
+            return version.repository_key, code.lower() if codes_ignore_case(version) else code
 
         def matched(version, mnemonic):
             return next((code for code in (mnemonic, fhir_spelling(mnemonic)) if any(
