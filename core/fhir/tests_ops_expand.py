@@ -540,7 +540,10 @@ class ExpandCases(OpsCorpusMixin):
             'type': 'reference.valueset', 'reason': 'valueset_not_expanded'}]
         expansion.save()
         self.assertEqual(issues_of(self.expand(url=FEVERS)), ['error|not-found|not-found||VS_EXP_IMPORT_UNK'])
+
+    def test_a_pinned_concept_or_mapping_that_could_not_be_resolved_is_a_422_naming_it(self):
         # a pinned concept or mapping is named as one, not as a code system; a code system keeps its message
+        expansion = self.fevers_v1.expansion
         cannot = 'could not be found, so the value set cannot be expanded'
         concept, mapping = '/orgs/Acme/sources/CS/concepts/fever/', '/orgs/Acme/sources/CS/mappings/1/'
         sct = 'http://snomed.info/sct'
@@ -580,7 +583,9 @@ class ExpandCases(OpsCorpusMixin):
             self.assertEqual(response.status_code, 422, message_id)
             self.assertEqual(issues_of(response), [f'error|not-found|not-found||{message_id}'])
             self.assertEqual(response.data['issue'][0]['details']['text'], text)
-        expansion.unresolved_repo_versions = []
+
+    def test_an_expansion_being_computed_failed_or_missing_is_a_422(self):
+        expansion = self.fevers_v1.expansion
         expansion.is_processing = True
         expansion.save()
         self.assert_outcome(self.expand(url=FEVERS), 422, 'processing', 'invalid-data')
