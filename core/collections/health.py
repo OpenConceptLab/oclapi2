@@ -14,7 +14,7 @@ from core.collections.constants import REFERENCE_VALUESET_NOT_EXPANDED, UNRESOLV
 from core.common.constants import HEAD
 from core.common.utils import drop_version
 
-RULES_VERSION = 6
+RULES_VERSION = 7
 
 # member classes
 RELEASE = 'release'
