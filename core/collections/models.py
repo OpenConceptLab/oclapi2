@@ -30,16 +30,14 @@ from core.collections.constants import (
     REFERENCE_NOT_SAVED_VALUESET_NOT_EXPANDED_FMT, REFERENCE_FILTER_NOT_APPLIED, UNRESOLVED_FILTER_TYPE,
     EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS,
     VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT, UNRESOLVED_ENTRY_IDS,
-    REFERENCE_SEARCH_OPTIONS_TOGGLE)
+    REFERENCE_SEARCH_OPTIONS_TOGGLE, SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION,
+    DEFAULT_VALUESET_VERSION, PARAMETERS)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch, narrowing_of
 from core.collections.imports import ValueSetImports, version_parameters, PROPAGATED_TYPES
-from core.collections.version_rules import DEFAULT_VALUESET_VERSION, FORCE_SYSTEM_VERSION, VersionRules, \
-    canonical_key, entries_of, held_apart, repository_key, repository_of
 from core.collections import filters as database_filters
 from core.collections.member_versions import MemberVersions, VERSIONS_MATCH, holdable, ids_of
 from core.collections.reserved_members import ReservedMembers, can_hold, may_hold
 from core.sources.supplements import concepts_of as supplement_concepts_of, spellings
-from core.common.versions import is_wildcard, matches, newest
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
 from core.collections.parsers import CollectionReferenceParser
 from core.collections.translators import CollectionReferenceTranslator
@@ -62,6 +60,7 @@ from core.common.utils import drop_version, to_owner_uri, generate_temp_version,
     es_to_pks, id_batches, split_list_by_condition, decode_string, is_canonical_uri, encode_string, \
     get_truthy_values, get_falsy_values, get_current_authorized_user, to_camel_case, to_parent_kwargs_from_uri, \
     is_versioned_uri, canonical_url_to_url_and_version, split_canonical, to_parent_uri
+from core.common.utils import is_version_wildcard, version_matches, newest_version
 from core.concepts.constants import LOCALES_FULLY_SPECIFIED
 from core.sources.constants import CONTENT_TYPE_SUPPLEMENT
 from core.concepts.models import Concept
@@ -1907,22 +1906,22 @@ class CollectionReference(models.Model):
 
     @property
     def system_repository(self):
-        """The repository its system names, whatever version it asks for (version_rules.repository_key; None when
+        """The repository its system names, whatever version it asks for (VersionedModel.repository_key; None when
         there's none): what an expansion's version parameters apply by"""
         version = self.resolve_expression_system_version
         if version:
-            return repository_key(version)
+            return version.repository_key
         if not self.system:
             return None
         from core.sources.models import Source
-        return repository_of(Source, self.system, self.resolution_namespace, self.evaluation)
+        return self.evaluation.repository_of(Source, self.system, self.resolution_namespace)
 
     @property
     def names_wildcard_version(self):
-        """Whether it names its code system's version by a wildcard (core.common.versions), which only FHIR's rules
+        """Whether it names its code system's version by a wildcard (is_version_wildcard), which only FHIR's rules
         read as naming versions"""
         _, version = ExpansionEvaluation.split_version(self.system, self.version)
-        return bool(self.system) and not self.resource_version and is_wildcard(decode_string(version or ''))
+        return bool(self.system) and not self.resource_version and is_version_wildcard(decode_string(version or ''))
 
     def get_kept_wildcard_version(self, versions):
         """Of `versions`, those an expansion built with lock keeps for its wildcard references, in its code system: one
@@ -1931,14 +1930,14 @@ class CollectionReference(models.Model):
         named so after the lock was built isn't one it keeps"""
         _, spec = ExpansionEvaluation.split_version(self.system, self.version)
         spec, repository = decode_string(spec or ''), self.system_repository
-        held = [version for version in versions if repository_key(version) == repository]
+        held = [version for version in versions if version.repository_key == repository]
         exact = next((version for version in held if version.version == spec), None)
         if exact:
             return exact
-        named = [version for version in held if version.released and matches(spec, version.version)]
+        named = [version for version in held if version.released and version_matches(spec, version.version)]
         algorithm = named[0].declared_version_algorithm if named else None
         if algorithm:
-            chosen = newest([version.version for version in named], algorithm)
+            chosen = newest_version([version.version for version in named], algorithm)
             return next(version for version in named if version.version == chosen)
         return max(named, key=lambda version: (version.created_at, version.id)) if named else None
 
@@ -2202,8 +2201,8 @@ class CollectionReference(models.Model):
         if self._valueset_locks is None and self._imports is None and not value_set_versions and self.collection_id:
             value_set_versions = get(self.collection.version_rules, 'value_set_versions')
         if not is_explicit and value_set_versions:  # by its canonical URL even when that names no version
-            alone = repository_key(version) if version.id else None  # what the URL names here without a version
-            given = value_set_versions.find(alone, canonical_key(url, alone))
+            alone = version.repository_key if version.id else None  # what the URL names here without a version
+            given = value_set_versions.find(alone, VersionRules.canonical_key(url, alone))
             if given:  # the version given, or none when it doesn't exist: never the lock
                 if not given.version:
                     self.valueset_parameter_misses[valueset] = given.entry
@@ -2223,9 +2222,8 @@ class CollectionReference(models.Model):
 
     def set_valueset_locks(self, locked_versions, value_set_versions=None, imports=None):
         """Value set versions locked by the expansion this reference is evaluated for (None: those of the
-        collection's default expansion), the versions it gives value sets (version_rules.Rules), and how it reads the
-        value sets it imports under FHIR's rules (core.collections.imports.ValueSetImports; None: their default
-        expansions)"""
+        collection's default expansion), the versions it gives value sets (Rules), and how it reads the value sets it
+        imports under FHIR's rules (core.collections.imports.ValueSetImports; None: their default expansions)"""
         self._valueset_locks = locked_versions
         self._value_set_versions = value_set_versions
         self._imports = imports
@@ -3228,18 +3226,18 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 _system_version_cache[f"{namespace or 'NONE'}-{_system}-NONE"] = found
                 if found:
                     include_system_versions.append(found)
-                    system_versions_held_apart = system_versions_held_apart or held_apart(
-                        _system, found, namespace, build_evaluation)
+                    system_versions_held_apart = system_versions_held_apart or build_evaluation.holds_apart(
+                        _system, found, namespace)
                 else:
                     unresolved_system_versions.append({'url': _system, 'type': self.SYSTEM_VERSION_UNRESOLVED_TYPE})
         # the version parameters as FHIR's rules apply them: None without those rules, or without a parameter they
         # apply differently. system-version differs only when an entry doesn't resolve, or when two resolve to
         # different versions of one code system, or to versions the path below runs together, as it matches entries
         # to references by URL without version, or when one naming a canonical URL resolves to another repository
-        # with it than a reference to the URL resolves to (held_apart)
+        # with it than a reference to the URL resolves to (ExpansionEvaluation.holds_apart)
         versions_by = {}
         for version in include_system_versions:
-            for key in (repository_key(version), drop_version(version.uri)):
+            for key in (version.repository_key, drop_version(version.uri)):
                 versions_by.setdefault(key, set()).add(version.id)
         # one that falls back leaves references to their default under the rules too, as without them
         system_version_differs = any(entry['url'] not in falls_back for entry in unresolved_system_versions) or \
@@ -3313,7 +3311,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 unresolved_repo_versions += ref_imports.entries_of(ref)
             ref_system_versions = []
             should_use_ref_system_version = True
-            # under FHIR's rules, the parameter that decides its version (core.collections.version_rules); naming no
+            # under FHIR's rules, the parameter that decides its version (VersionRules); naming no
             # version that exists, it leaves the reference unresolved
             rule = version_rules.rule_for(ref) if version_rules else None
             if not version_rules:
@@ -3560,11 +3558,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         if keep_locks and kept.on:
             # rebuilt from all its references: a lock none of them used goes, as it would count as a version in use. One
             # that only concept or mapping versions were found by was used, unless others took another of its source
-            others = set(map(repository_key, compact(evaluated_system_versions)))
+            others = {version.repository_key for version in compact(evaluated_system_versions)}
             self.evaluated_collection_versions.set(compact(evaluated_valueset_versions))
             self.evaluated_source_versions.set([*compact(evaluated_system_versions), *(
                 version for version in locked_system_versions
-                if version in pinned_system_versions and repository_key(version) not in others)])
+                if version in pinned_system_versions and version.repository_key not in others)])
         # merged into the stored row, not this copy, so what a delete dropped meanwhile stays dropped
         stored_unresolved_repo_versions = list(Expansion.objects.filter(id=self.id).values_list(
             'unresolved_repo_versions', flat=True).first() or [])
@@ -3719,9 +3717,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         evaluation = None
         for key, value in parameters.items():
             name = key.replace(' ', '') if isinstance(key, str) else key
-            entries = entries_of(value)
+            entries = ExpansionParameters.entries_of(value)
             if name not in (ExpansionParameters.INCLUDE_SYSTEM, FORCE_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION) or \
-                    not any(is_wildcard(decode_string(split_canonical(entry)[1] or '')) for entry in entries):
+                    not any(is_version_wildcard(decode_string(split_canonical(entry)[1] or '')) for entry in entries):
                 continue
             evaluation = evaluation or ExpansionEvaluation()
             if not evaluation.fhir_rules:
@@ -3738,10 +3736,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         repository that the wildcard names; as it is when it names none"""
         url, spec = split_canonical(entry)
         spec = decode_string(spec or '')
-        if not is_wildcard(spec):
+        if not is_version_wildcard(spec):
             return entry
-        repository = repository_of(klass, url, namespace, evaluation)
-        version = next((version for version in used if repository_key(version) == repository and matches(
+        repository = evaluation.repository_of(klass, url, namespace)
+        version = next((version for version in used if version.repository_key == repository and version_matches(
             spec, version.version)), None)
         return f"{url}|{encode_string(version.version, safe='')}" if version else entry  # read back decoded
 
@@ -3762,7 +3760,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """
         if self.built_with != VERSION_EXPANSION_LOCK:
             return set()
-        return set(entries_of(ExpansionParameters.get_system_version(self.parameters))) - {
+        return set(ExpansionParameters.entries_of(ExpansionParameters.get_system_version(self.parameters))) - {
             entry['parameter'] for entry in self.unresolved_by_parameters}
 
     def get_unresolved_by_system_version(self):
@@ -3774,7 +3772,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         fallen_back = {entry for entry, repo_url, version in self.get_system_version_entry_repos(
             ExpansionParameters.get_system_version(self.parameters),
             self.get_system_version_namespace(self.collection_version.parent_url)
-        ) if any(lock['repo_url'] == repo_url and matches(decode_string(version or ''), lock['version'])
+        ) if any(lock['repo_url'] == repo_url and version_matches(decode_string(version or ''), lock['version'])
                  for lock in self.deleted_locked_repo_versions)}
         return [entry for entry in unresolved if entry['parameter'] not in fallen_back]
 
@@ -4201,10 +4199,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         if rule:
             if reference.to_unresolved_system(rule.entry) in (self.unresolved_repo_versions or []):
                 return []
-            key = repository_key(rule.version) if rule.version else reference.system_repository
+            key = rule.version.repository_key if rule.version else reference.system_repository
             recorded = [
                 version for version in self.recorded_evaluated_source_versions
-                if repository_key(version) == key and matches(rule.spec, version.version)]
+                if version.repository_key == key and version_matches(rule.spec, version.version)]
             if recorded:
                 return recorded
         picked = reference.get_kept_wildcard_version(
@@ -4827,7 +4825,7 @@ class ExpansionParameters:
     DATE = 'date'
     # the keys an expansion stores by default; any other key is rejected on create
     SUPPORTED = tuple(default_expansion_parameters())
-    # keys only FHIR's rules apply (core.collections.version_rules), so accepted only under them
+    # keys only FHIR's rules apply (VersionRules), so accepted only under them
     FHIR_RULES_ONLY = (DEFAULT_VALUESET_VERSION, VERSIONS_MATCH)
 
     def __init__(self, parameters, is_concept_queryset=True, retired_left_out=False):
@@ -4884,6 +4882,16 @@ class ExpansionParameters:
             unsupported = [key for key in unsupported if key not in cls.FHIR_RULES_ONLY]
         return unsupported
 
+    @staticmethod
+    def entries_of(value):
+        return [entry.strip() for entry in value.split(',') if entry.strip()] if isinstance(value, str) else []
+
+    @classmethod
+    def version_parameters(cls, parameters):
+        """{name: [entry, ...]} of the version parameters an expansion's parameters give"""
+        parameters = cls.normalize_keys(parameters or {})
+        return {name: cls.entries_of(parameters.get(name)) for name in PARAMETERS}
+
     @classmethod
     def get_system_version(cls, parameters):
         """system-version, read as the other keys are: a stored key with spaces (system - version) counts"""
@@ -4921,6 +4929,171 @@ class ExpansionParameters:
         for _, klass in self.parameter_classes.items():
             if klass.before_filter:
                 self.before_filters = {**self.before_filters, **klass.filters}
+
+
+# An expansion's version parameters, as they apply when its evaluation follows FHIR's rules (ExpansionEvaluation.
+# fhir_rules). Without those rules force-system-version, check-system-version and default-valueset-version are stored
+# and not applied, and system-version applies as it always has.
+#
+# - A code system's version, by the HL7 Terminology Ecosystem IG's order: force-system-version, else the version the
+#   reference names, else system-version, else check-system-version, else OCL's default (the expansion's lock, else the
+#   latest release, else HEAD). force-system-version overrides even a version the reference names. A parameter that
+#   decides a reference's version but names no version that exists leaves it unresolved: it never falls back.
+# - check-system-version also checks the version used: one it doesn't name is recorded as a failed check
+#   (VERSION_CHECK_FAILED_TYPE), naming the version by its id too, and the reference keeps its members.
+# - default-valueset-version is the version of a value set a reference names without one, ahead of the value set lock.
+#   One that doesn't exist leaves the value set not found: it never falls back.
+#
+# Each is a comma-separated list of url|version; with the rules, a version may be a wildcard. Each applies by the
+# repository its entry names, whatever URL or version a reference writes it with. One that names a canonical URL also
+# applies to every reference to that canonical URL that names the same repository by it (in its own namespace, without a
+# version), whichever repository with the URL the reference or the entry resolves to (VersionRules.canonical_key).
+# The first entry that applies counts.
+class VersionRule:
+    """One parameter entry: the version it names (`spec`, decoded as the resolver reads it; perhaps a wildcard), the
+    repo version that resolves to (None when none does) and its place among its parameter's entries. `falls_back`: a
+    lock whose version is gone, which leaves a reference to OCL's default, as without the rules"""
+
+    def __init__(self, entry, spec, version, index=0, falls_back=False):  # pylint: disable=too-many-arguments
+        self.entry, self.spec, self.version, self.index = entry, spec, version, index
+        self.falls_back = falls_back
+
+
+class Rules(dict):
+    """One parameter's rules, {key: VersionRule}: by the repository each entry names (VersionedModel.repository_key)
+    and, for one naming a canonical URL, by that too (VersionRules.canonical_key)"""
+
+    def find(self, *keys):
+        """The rule of the first entry that names any of the keys given, None when none does"""
+        found = [self[key] for key in keys if key and key in self]
+        return min(found, key=lambda rule: rule.index) if found else None
+
+
+class VersionRules:
+    """The version parameters an expansion applies, each {repository key: VersionRule}"""
+
+    @staticmethod
+    def canonical_key(url, alone):
+        """
+        What identifies the code system or value set a canonical URL names, whichever repository with it holds the
+        version asked for: FHIR's resolution serves a version named with a canonical URL from another repository with
+        it when the one the resolver picks holds none so named (core.fhir.resolve, decision 9), while a reference that
+        names no version resolves to the one the resolver picks. The URL as written, without a |version, and `alone`,
+        the repository the URL names without a version where it's read (ExpansionEvaluation.repository_of; None when
+        none): with OCL's URL registries one canonical URL may name another repository in another owner's namespace.
+        None for an OCL path, which names its repository itself.
+        """
+        url = (url or '').split('|')[0]
+        return ('canonical', url, alone) if is_canonical_uri(url) else None
+
+    def __init__(self, evaluation, namespace, parameters, falls_back=()):  # pylint: disable=too-many-arguments
+        self.evaluation, self.namespace, self.parameters = evaluation, namespace, parameters
+        # the system-version entries that decide no reference's version when they don't resolve, as without the rules:
+        # a lock's, whose version was deleted (Expansion.system_versions_that_fall_back)
+        self.falls_back = falls_back
+        self.repositories = {}  # by what a reference names, so references to one code system resolve it once
+
+    @classmethod
+    def of(cls, expansion, evaluation, system_version_differs=False, falls_back=()):
+        """
+        The rules an expansion's parameters give under the evaluation, or None: when it gives none the rules apply
+        differently (system-version only when `system_version_differs`: an entry doesn't resolve, or two name one
+        repository, where the rules take the first), or the evaluation
+        doesn't follow FHIR's rules, which is asked only when it gives one.
+        """
+        given = ExpansionParameters.version_parameters(expansion.parameters)
+        differs = [name for name in PARAMETERS if name != SYSTEM_VERSION or system_version_differs]
+        if not any(given[name] for name in differs) or not evaluation.fhir_rules:
+            return None
+        return cls(
+            evaluation, expansion.get_system_version_namespace(expansion.collection_version.parent_url), given,
+            falls_back)
+
+    @cached_property
+    def system_version(self):
+        return self.rules(SYSTEM_VERSION)
+
+    @cached_property
+    def force(self):
+        return self.rules(FORCE_SYSTEM_VERSION)
+
+    @cached_property
+    def check(self):
+        return self.rules(CHECK_SYSTEM_VERSION)
+
+    @cached_property
+    def value_set_versions(self):
+        return self.rules(DEFAULT_VALUESET_VERSION)
+
+    def rules(self, name):
+        from core.sources.models import Source
+        klass = Collection if name == DEFAULT_VALUESET_VERSION else Source
+        rules = Rules()
+        for index, entry in enumerate(self.parameters[name]):
+            url, spec = split_canonical(entry)  # a canonical URL or an OCL path, |version
+            version, _ = self.evaluation.resolve(klass, url, self.namespace, spec)
+            if self.evaluation.hides(version):  # at request time, one its caller can't view is one not found
+                version = klass()
+            alone = self.evaluation.repository_of(klass, url, self.namespace) if (
+                is_canonical_uri(url) or not version.id) else None
+            repository = version.repository_key if version.id else alone
+            spec = decode_string(spec) if spec else (version.version if version.id else None)
+            # a lock whose version is gone: it still decides before check-system-version, by falling back
+            rule = VersionRule(entry, spec, version if version.id else None, index, falls_back=(
+                name == SYSTEM_VERSION and entry in self.falls_back and not version.id))
+            for key in filter(None, (repository, self.canonical_key(url, alone))):
+                rules.setdefault(key, rule)
+        return rules
+
+    def keys_of(self, reference):
+        """What a reference's code system is named by in the rules: its repository, and its canonical URL if it names
+        one"""
+        from core.sources.models import Source
+        key = (reference.system, reference.version, reference.resolution_namespace)
+        if key not in self.repositories:
+            alone = reference.evaluation.repository_of(Source, reference.system, reference.resolution_namespace) if \
+                is_canonical_uri(split_canonical(reference.system)[0]) else None
+            self.repositories[key] = (reference.system_repository, self.canonical_key(reference.system, alone))
+        return self.repositories[key]
+
+    @staticmethod
+    def applies_to(reference):
+        """A reference to a code system, but not one to a concept or mapping version, which keeps its own resolution"""
+        return bool(reference.system) and not reference.resource_version
+
+    def rule_for(self, reference):
+        """
+        The parameter that decides the version of the code system a reference names, in the IG's order:
+        force-system-version; then, for a reference that names no version, system-version, then check-system-version.
+        None: the reference's own version, else OCL's default.
+        """
+        if not self.applies_to(reference) or not (self.force or self.system_version or self.check):
+            return None
+        keys = self.keys_of(reference)
+        forced = self.force.find(*keys)
+        if forced or not reference.is_versionless_expression:
+            return forced
+        rule = self.system_version.find(*keys) or self.check.find(*keys)
+        return None if rule and rule.falls_back else rule
+
+    def failed_checks(self, reference, versions):
+        """
+        A failed check entry for each of the versions a reference used that its check-system-version doesn't name. It
+        names the version by its id too (version_id): another repository may hold a version with the same URL and label,
+        so what may be shown of the entry is decided by the version it names. Readers are given the entry without it
+        (Expansion.get_unresolved_repo_versions_for).
+        """
+        rule = self.check.find(*self.keys_of(reference)) if self.check and self.applies_to(reference) else None
+        if not rule:
+            return []
+        return [
+            {
+                'url': reference.expression, 'namespace': reference.resolution_namespace, 'system': reference.system,
+                'version': version.version, 'check': rule.spec, 'type': VERSION_CHECK_FAILED_TYPE,
+                'version_id': version.id
+            }
+            for version in versions if not version_matches(rule.spec, version.version)
+        ]
 
 
 class ExpansionParameter:
