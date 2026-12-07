@@ -1086,9 +1086,9 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
         self.make_default()
         value_set = self.value_set({'version': '1.0.0'})
-        self.reference(system=None, valueset=[VALUE_SET])
+        include = self.reference(system=None, valueset=[VALUE_SET])
         self.build()
-        self.assertEqual(Expansion.objects.get(id=self.expansion.id).evaluated_again, {})
+        self.assertEqual(Expansion.objects.get(id=self.expansion.id).evaluated_again, {str(include.id): []})
         self.value_set({'version': '1.0.0', 'code': 'code1'}, url=OTHER_VALUE_SET)
         CollectionReference.objects.filter(collection=value_set).delete()
         self.reference(collection=value_set, system=None, valueset=[OTHER_VALUE_SET])
@@ -1099,9 +1099,45 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
         exclusion = self.reference(version='1.0.0', code='code2', valueset=[VALUE_SET], include=False)
         self.expansion.add_references([exclusion], index=False, evaluation=ON)
         expansion = Expansion.objects.get(id=self.expansion.id)
-        self.assertEqual(set(expansion.evaluated_again), {str(exclusion.id)})
+        self.assertEqual(expansion.evaluated_again, {str(include.id): [], str(exclusion.id): [value_set.id]})
         classes = ExpansionHealth(expansion).classify('concepts')
         self.assertEqual(classes[self.rows['code3'].id][0], MISMATCH)
+
+    def test_a_removal_doesnt_make_an_import_read_as_it_was_evaluated_again(self):
+        """Its re-add evaluates the value set again, rebuilt since to import another, for the code another include
+        selected too: the include's own reading, and so code3's mismatch, stay as the build made them"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.make_default()
+        value_set = self.value_set({'version': '1.0.0'})
+        include = self.reference(system=None, valueset=[VALUE_SET])
+        separate = self.reference(version='1.0.0', code='code1')
+        self.build()
+        self.value_set({'version': '1.0.0', 'code': 'code1'}, url=OTHER_VALUE_SET)
+        CollectionReference.objects.filter(collection=value_set).delete()
+        self.reference(collection=value_set, system=None, valueset=[OTHER_VALUE_SET])
+        self.build(expansion=value_set.expansion)
+        self.expansion.delete_references([separate])
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertEqual(expansion.evaluated_again, {str(include.id): []})
+        classes = ExpansionHealth(expansion).classify('concepts')
+        self.assertEqual(classes[self.rows['code3'].id][0], MISMATCH)
+
+    def test_a_second_removal_with_the_switch_off_leaves_the_build_rules(self):
+        """The first removal with the switch off clears versions_apart, so the second re-adds by OCL's own path, which
+        the value set include makes read the switch. Still a removal, it leaves the members' rules as the build made
+        them"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.make_default()
+        self.value_set({'version': '1.0.0'})
+        self.reference(system=None, valueset=[VALUE_SET])
+        removed = [self.reference(version='2.0.0', code='code4'), self.reference(version='2.0.0', code='code1')]
+        self.build()
+        self.assertTrue(Expansion.objects.get(id=self.expansion.id).versions_apart)
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        for reference in removed:  # each as a request finds the expansion
+            Expansion.objects.get(id=self.expansion.id).delete_references([reference])
+            self.assertTrue(Expansion.objects.get(id=self.expansion.id).built_under_fhir_rules)
+        self.assertIsNone(Expansion.objects.get(id=self.expansion.id).versions_apart)
 
     def assert_dropped_member_is_out_of_date(self, **parameters):
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)

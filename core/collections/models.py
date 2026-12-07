@@ -1101,10 +1101,10 @@ class MemberVersions:
 
     def finish(self):
         """Records how the build went, for health (Expansion.built_under_fhir_rules, evaluated_again). A whole build
-        sets both. An edit under other rules than the members' (not a removal's, which leaves the rest) makes the
-        first not known, and records the second for references that have no record: one the build recorded keeps it,
-        as its members are that build's. A whole build that met nothing the rules could change also records whether it
-        kept versions apart"""
+        sets both. An add of references under other rules than the members' makes the first not known, and records the
+        second for references that have no record: one the build recorded keeps it, as its members are that build's.
+        A removal's re-add (is_add False, on either path) changes neither. A whole build that met nothing the rules
+        could change also records whether it kept versions apart"""
         if self.evaluation.is_request_time:
             return
         expansion = self.expansion
@@ -1112,11 +1112,11 @@ class MemberVersions:
         fields = {}
         if self.is_whole:
             fields = {'built_under_fhir_rules': bool(self.evaluation.fhir_rules), 'evaluated_again': again}
-        else:
+        elif self.is_add:
             # the rules its version parameters followed, if it asked (Expansion.add_references): its memberships may
             # follow OCL's own, as an edit of one built without them does (MemberVersions.decide)
             followed = bool(self.evaluation.fhir_rules) if self.evaluation.knows_fhir_rules else None
-            if followed is not None and not self.only and expansion.built_under_fhir_rules not in (None, followed):
+            if followed is not None and expansion.built_under_fhir_rules not in (None, followed):
                 fields['built_under_fhir_rules'] = None
             if expansion.evaluated_again is not None and set(again) - set(expansion.evaluated_again):
                 fields['evaluated_again'] = {**again, **expansion.evaluated_again}
@@ -1356,8 +1356,9 @@ class MemberVersions:
                 if key not in self.imports:
                     self.imports[key] = ImportedValueSet(self, version, expansion, imports)
                 found.append(self.imports[key])
+                read = self.evaluated_again.setdefault(str(reference.id), set())  # one read as it was is recorded too
                 if expansion.id is None:  # an EvaluatedImport: evaluated again, not read as it was
-                    self.evaluated_again.setdefault(str(reference.id), set()).add(version.id)
+                    read.add(version.id)
         return found
 
     def import_versions(self, reference):
