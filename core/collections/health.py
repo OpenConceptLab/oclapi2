@@ -125,12 +125,9 @@ class ExpansionHealth:
 
     @cached_property
     def viewable_versions(self):
-        """A filter of the source versions the collection's owner can view: publicly viewable (their HEAD public too)
-        or the owner's own"""
+        """A filter of the source versions the collection's owner can view"""
         from core.sources.models import Source
-        version = self.collection_version
-        owner = Q(organization_id=version.organization_id) if version.organization_id else Q(user_id=version.user_id)
-        return Source.get_viewable_versions_criteria(None) | owner
+        return self.collection_version.get_owner_viewable_versions_criteria(Source)
 
     @staticmethod
     def version_key(version):

@@ -1,7 +1,7 @@
 from collections import Counter
 
 from django.db import transaction
-from django.db.models import Count, Exists, Max, OuterRef, Q, Sum
+from django.db.models import Count, Exists, Max, OuterRef, Sum
 from django.utils.functional import cached_property
 
 from core.collections.models import (
@@ -82,10 +82,7 @@ class ExpansionVersionLists:
         the owner's own. The lists are shown to anyone who can view the expansion, so none may name another's
         private one"""
         if klass not in self._visible_filters:
-            version = self.expansion.collection_version
-            owner = Q(organization_id=version.organization_id) if version.organization_id else Q(
-                user_id=version.user_id)
-            self._visible_filters[klass] = klass.get_viewable_versions_criteria(None) | owner
+            self._visible_filters[klass] = self.expansion.collection_version.get_owner_viewable_versions_criteria(klass)
         return self._visible_filters[klass]
 
     def is_visible(self, repo_version):

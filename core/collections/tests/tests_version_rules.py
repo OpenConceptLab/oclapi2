@@ -33,6 +33,7 @@ from core.users.tests.factories import UserProfileFactory
 
 CODE_SYSTEM = 'http://example.org/CodeSystem/version'
 VALUE_SET = 'http://example.org/ValueSet/version'
+OTHER_SYSTEM = 'http://example.org/fhir/CodeSystem/other'
 ON = ExpansionEvaluation(fhir_rules=True)
 OFF = ExpansionEvaluation(fhir_rules=False)
 
@@ -468,6 +469,36 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         health = ExpansionHealth(Expansion.objects.get(id=self.expansion.id))
         self.assertEqual(health.resolved_versions[reference.id], [self.v120])
         self.assertEqual(health.compute()['state'], 'healthy')
+
+    def test_health_reads_force_system_version_by_its_build_after_a_removal_with_the_switch_off(self):
+        """A removal with the switch off clears versions_apart (MemberVersions), but leaves the members the build made
+        under the rules: health still reads force-system-version as that build applied it"""
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        reference = self.reference(system=CODE_SYSTEM, version='1.0.0')
+        other = OrganizationSourceFactory(organization=self.source.organization, canonical_url=OTHER_SYSTEM)
+        ConceptFactory(parent=other, mnemonic='other1').get_latest_version().sources.add(OrganizationSourceFactory(
+            mnemonic=other.mnemonic, organization=other.organization, version='1', released=True,
+            canonical_url=OTHER_SYSTEM))
+        removed = self.reference(system=OTHER_SYSTEM)  # nothing the forced reference selected
+        self.assertEqual(self.expand(ON, **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'}),
+                         {'code1', 'code2', 'code3', 'other1'})
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        self.expansion.delete_references([removed])
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'code1', 'code2', 'code3'})
+        self.assertIsNone(expansion.versions_apart)
+        self.assertTrue(expansion.built_under_fhir_rules)  # its last whole build's
+        health = ExpansionHealth(expansion)
+        self.assertEqual(health.resolved_versions[reference.id], [self.v120])
+        self.assertEqual(health.compute()['state'], 'healthy')
+        # one built before that was recorded: versions_apart says, as it did
+        Expansion.objects.filter(id=expansion.id).update(built_under_fhir_rules=None, versions_apart=False)
+        health = ExpansionHealth(Expansion.objects.get(id=expansion.id))
+        self.assertEqual(health.resolved_versions[reference.id], [self.v120])
+        # a whole build without the rules records that
+        self.expand(OFF)
+        self.assertIs(Expansion.objects.get(id=expansion.id).built_under_fhir_rules, False)
 
     def test_a_failed_check_is_its_own_health_reason(self):
         reference = self.reference(system=CODE_SYSTEM, version='1.2.0')
