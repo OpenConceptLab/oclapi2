@@ -3,21 +3,26 @@ Reserved codes in OCL's expansions (core.collections.reserved_members): under FH
 space of a source version (core.sources.reserved_codes) is a member when a reference lists it, every one of them is a
 member of a reference to all of the code system (which can't list them), and a filter never selects one.
 """
-from django.db import connection
+from django.db import connection, transaction
+from django.db.models import F
+from mock import patch
 
-from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE
+from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, EXPANSION_LOCKED_REPO_VERSION_TOGGLE
 from core.collections.evaluation import ExpansionEvaluation
-from core.collections.models import CollectionReference, Expansion
+from core.collections.models import Collection, CollectionReference, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE
+from core.common.tasks import readd_references_to_expansion_on_references_removal
 from core.common.tests import OCLTestCase
 from core.concepts.tests.factories import ConceptFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.toggles.models import Toggle
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
+from core.users.models import UserProfile
 
 CANONICAL = 'http://example.org/cs/ec-base'
+OTHER = 'http://example.org/cs/ec-other'
 SPACES = [{'pattern': 'X.+', 'display': ''}, {'pattern': 'Z.+', 'display': 'Local Code'}]
 
 
@@ -25,7 +30,7 @@ def set_toggle(name, value):
     Toggle.objects.update_or_create(name=name, defaults={'dev': value, 'is_active': True})
 
 
-class ReservedMembersTest(OCLTestCase):
+class ReservedMembersMixin:
     def setUp(self):
         super().setUp()
         with connection.cursor() as cursor:  # no timeout of the server's own
@@ -69,6 +74,8 @@ class ReservedMembersTest(OCLTestCase):
         entry = {'url': CANONICAL, 'version': version.version, 'id': version.id}
         return {**entry, 'code': code} if code else {**entry, 'all': True}
 
+
+class ReservedMembersTest(ReservedMembersMixin, OCLTestCase):
     def test_an_exclusion_stating_no_version_takes_a_reserved_code_away_in_every_version(self):
         self.release_two()
         self.listed('X99', version='1.0')
@@ -333,3 +340,211 @@ class ReservedMembersTest(OCLTestCase):
         self.assertEqual(expansion.reserved_codes, [])
         reference = self.collection.references.get(code='X99')
         self.assertEqual(list(reference.concepts.all()), [])
+
+
+class ReservedEditsTest(ReservedMembersMixin, OCLTestCase):
+    """Edits of a collection's default expansion under FHIR's rules, as the API makes them"""
+
+    def setUp(self):
+        super().setUp()
+        set_toggle(EXPANSION_LOCKED_REPO_VERSION_TOGGLE, True)
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.user = UserProfile.objects.get(username='ocladmin')
+        self.expansion = ExpansionFactory(collection_version=self.collection, mnemonic='autoexpand-HEAD')
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+
+    def stored_from(self, *references):
+        for fields in references:
+            reference = CollectionReference(collection=self.collection, system=CANONICAL, **fields)
+            reference.expression = reference.build_expression()
+            reference.save()
+        Expansion.objects.get(id=self.expansion.id).seed_children(index=False, force_reevaluate=True)
+
+    def reserved(self):
+        """(code, or 'all' with the codes it leaves out; version label) of each entry"""
+        return sorted(((entry.get('code') or ('all', *entry.get('except', [])), entry['version'])
+                       for entry in Expansion.objects.get(id=self.expansion.id).reserved_codes), key=str)
+
+    def edit(self, include=True, **fields):
+        collection = Collection.objects.get(id=self.collection.id)
+        added, errors = collection.add_references(
+            [CollectionReference(system=CANONICAL, include=include, **fields)], self.user)
+        self.assertEqual(errors, {})
+        return added[0]
+
+    def remove(self, **fields):
+        collection = Collection.objects.get(id=self.collection.id)
+        references = collection.references.filter(**fields)
+        self.assertTrue(references.exists())
+        collection.remove_references(references)
+
+    def test_references_added(self):
+        """As a rebuild has them, whether or not the expansion keeps versions apart. A code a concept has isn't one"""
+        for others in ((), ({'code': 'A1', 'version': '1.0'}, {'code': 'A1', 'version': '2.0'})):
+            with self.subTest(others), transaction.atomic():
+                if others:
+                    self.release_two()
+                self.stored_from({'code': 'A2', 'version': '1.0'}, *others)
+                for fields in ({'code': 'XA'}, {'code': 'XB'}, {'code': 'X1'}, {'code': 'Q1'}):
+                    reference = self.edit(version='1.0', **fields)
+                    self.assertEqual(reference.unresolved_reason, 'found_nothing' if fields['code'] == 'Q1' else None)
+                self.assertEqual(self.reserved(), [('XA', '1.0'), ('XB', '1.0')])
+                self.edit(version='1.0')
+                self.edit(include=False, version='1.0', code='XC')
+                before = self.reserved()
+                self.assertCountEqual(before, [('XA', '1.0'), ('XB', '1.0'), (('all', 'XC'), '1.0')])
+                self.remove(code='XA')
+                self.edit(version='1.0', code='XA')
+                self.assertEqual(self.reserved(), before)
+                Expansion.objects.get(id=self.expansion.id).seed_children(index=False, force_reevaluate=True)
+                self.assertEqual(self.reserved(), before)
+                transaction.set_rollback(True)
+
+    def test_the_first_reference(self):
+        self.edit(code='XA')
+        self.assertEqual((self.reserved(), Expansion.objects.get(id=self.expansion.id).versions_apart), (
+            [('XA', '1.0')], False))
+
+    def test_an_expansion_built_without_the_rules(self):
+        """It has none until it's rebuilt under them"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        self.stored_from({'code': 'A1'}, {'code': 'XA'})
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.edit(code='XB')
+        self.edit()
+        self.remove(code='XB')
+        self.assertEqual(self.reserved(), [])
+
+    def test_a_reference_removed(self):
+        """Its code goes, and the others' stay, whether or not the expansion keeps versions apart"""
+        for others in ((), ({'code': 'A1', 'version': '1.0'}, {'code': 'A1', 'version': '2.0'})):
+            with self.subTest(others), transaction.atomic():
+                if others:
+                    self.release_two()
+                self.stored_from({'code': 'A2', 'version': '1.0'}, {'code': 'XA', 'version': '1.0'}, {
+                    'code': 'XB', 'version': '1.0'}, *others)
+                self.assertEqual(Expansion.objects.get(id=self.expansion.id).versions_apart, bool(others))
+                self.assertEqual(self.reserved(), [('XA', '1.0'), ('XB', '1.0')])
+                members = set(self.expansion.concepts.values_list('mnemonic', flat=True))
+                self.remove(code='XA')
+                self.assertEqual(self.reserved(), [('XB', '1.0')])
+                self.assertEqual(set(self.expansion.concepts.values_list('mnemonic', flat=True)), members)
+                transaction.set_rollback(True)
+
+    def test_a_code_another_reference_lists(self):
+        """It stays while one is left, in the version that one resolves to"""
+        self.release_two()
+        self.stored_from({'code': 'XA', 'version': '1.0'}, {'code': 'XA'}, {'code': 'XA', 'version': '2.0'})
+        self.assertEqual(self.reserved(), [('XA', '1.0'), ('XA', '2.0')])
+        self.remove(version='2.0')
+        self.assertEqual(self.reserved(), [('XA', '1.0'), ('XA', '2.0')])
+        self.remove(version='1.0')
+        self.assertEqual(self.reserved(), [('XA', '2.0')])
+        self.remove(code='XA')
+        self.assertEqual(self.reserved(), [])
+
+    def test_a_reference_to_all_of_a_code_system(self):
+        """Its entry goes, but a listed code stays, and so does another code system's entry, without what's excluded"""
+        other = OrganizationSourceFactory(canonical_url=OTHER, reserved_code_spaces=SPACES)
+        self.add(code='XA')
+        self.add()
+        self.add(code='XC', include=False)
+        CollectionReference(collection=self.collection, system=OTHER, expression=OTHER).save()
+        CollectionReference(
+            collection=self.collection, system=OTHER, code='XB', include=False, expression=f'{OTHER}#XB').save()
+        self.stored_from()
+        before = [(('all', 'XB'), other.version), (('all', 'XC'), '1.0'), ('XA', '1.0')]
+        self.assertCountEqual(self.reserved(), before)
+        self.remove(system=CANONICAL, code=None)
+        self.assertCountEqual(self.reserved(), [before[0], before[2]])
+        self.remove(system=OTHER, code=None)
+        self.assertCountEqual(self.reserved(), [before[2]])
+
+    def test_a_code_a_newer_version_defined(self):
+        """With versionsMatch true the newest version that holds it keeps it: a concept there, then the older's
+        reserved code once that goes"""
+        self.release_two()
+        defined = ConceptFactory(parent=self.head, mnemonic='X99')
+        defined.get_latest_version().sources.add(self.version2)
+        self.expansion.parameters = {'versionsMatch': 'true'}
+        self.expansion.save()
+        for newer in ({'code': 'X99'}, {'filter': [{'property': 'code', 'op': 'in', 'value': 'X99'}]}):
+            with self.subTest(newer), transaction.atomic():
+                self.stored_from({'code': 'X99', 'version': '1.0'}, {'version': '2.0', **newer})
+                self.assertEqual(self.reserved(), [])
+                self.assertEqual(self.expansion.concepts.count(), 1)
+                self.remove(version='2.0')
+                self.assertEqual(self.reserved(), [('X99', '1.0')])
+                transaction.set_rollback(True)
+
+    def test_removals_whose_tasks_run_late(self):
+        """Each works them out from the references left, not from what it read before"""
+        self.stored_from({'code': 'A1'}, {'code': 'XA'}, {'code': 'XB'})
+        args = []
+        with patch('core.collections.models.readd_references_to_expansion_on_references_removal') as readd:
+            for code in ('XA', 'XB'):
+                self.remove(code=code)
+                args.append(readd.call_args.args)
+        for each in reversed(args):
+            readd_references_to_expansion_on_references_removal(*each)
+        self.assertEqual(self.reserved(), [])
+
+    def test_a_removal_while_another_s_task_runs(self):
+        """The first task read XB's reference before it went"""
+        self.stored_from({'code': 'A1'}, {'code': 'XA'}, {'code': 'XB'})
+        add_references, removed = Expansion.add_references, []
+
+        def removed_meanwhile(expansion, references, *args, **kwargs):
+            if not removed:
+                removed.append(CollectionReference.objects.filter(code='XB').delete())
+            return add_references(expansion, references, *args, **kwargs)
+        with patch.object(Expansion, 'add_references', removed_meanwhile):
+            self.remove(code='XA')
+        self.assertTrue(removed)
+        self.assertEqual(self.reserved(), [])
+
+    def test_with_the_rules_off(self):
+        """An edit leaves them"""
+        self.stored_from({'code': 'A1'}, {'code': 'XA'}, {})
+        before = self.reserved()
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        self.edit(code='XC', include=False)
+        self.edit(code='XB')
+        self.assertEqual(self.reserved(), before)
+
+    def test_a_removal_with_the_rules_off(self):
+        """No concept version goes with a reserved code's reference"""
+        self.release_two()
+        newer = ConceptFactory(
+            parent=self.head, mnemonic='A1', version='newer', versioned_object=self.head.concepts_set.get(
+                mnemonic='A1', id=F('versioned_object_id')), is_latest_version=False)
+        self.version2.concepts.remove(*self.version2.concepts.filter(mnemonic='A1'))
+        newer.sources.add(self.version2)
+        self.stored_from({'code': 'A1', 'version': '1.0'}, {'code': 'A1', 'version': '2.0'}, {'code': 'XA'})
+        members = set(self.expansion.concepts.values_list('id', flat=True))
+        self.assertEqual(len(members), 2)
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        self.remove(code='XA')
+        self.assertEqual(set(self.expansion.concepts.values_list('id', flat=True)), members)
+
+    def test_a_second_reference_to_all_of_it(self):
+        """One entry, with what's excluded from it"""
+        self.stored_from({'version': '1.0'}, {'code': 'XC', 'include': False})
+        before = self.reserved()
+        self.assertEqual(before, [(('all', 'XC'), '1.0')])
+        self.edit()
+        self.assertEqual(self.reserved(), before)
+
+    def test_every_reference_removed(self):
+        self.stored_from({'code': 'A1'}, {'code': 'XA'}, {})
+        self.assertEqual(len(self.reserved()), 2)
+        Collection.objects.get(id=self.collection.id).delete_references('*')
+        self.assertEqual(self.reserved(), [])
+
+    def test_a_removal_of_something_else_leaves_them(self):
+        self.stored_from({'code': 'A1'}, {'code': 'XA'}, {})
+        before = self.reserved()
+        self.assertEqual(len(before), 2)
+        self.remove(code='A1')
+        self.assertEqual(self.reserved(), before)
