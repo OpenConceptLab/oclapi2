@@ -81,11 +81,6 @@ def refusing_on_commit():
             wrapper.on_commit = outer
 
 
-def narrowing_of(evaluation):
-    """The codes an evaluation is narrowed to (ExpansionEvaluation.narrowed_to), as a key: None when it isn't"""
-    return None if evaluation.codes is None else frozenset(evaluation.codes)
-
-
 class ExpansionEvaluation:
     """
     How one expansion is evaluated. A caller that passes none gets this default, which evaluates as OCL always has.
@@ -112,7 +107,7 @@ class ExpansionEvaluation:
     codes = None
     _folded = None  # its codes in lower case, while narrowed
     answers_caller = False  # while open at request time for its caller (at_request_time's for_caller)
-    # the collection versions being evaluated under it, outermost first, as one's imports are (core.collections.imports)
+    # the collection versions being evaluated under it, outermost first, as one's imports are (ValueSetImports)
     import_chain = ()
 
     def __init__(self, fhir_rules=None, resolution=None, caller=None):
@@ -130,7 +125,7 @@ class ExpansionEvaluation:
         """
         Whether it resolves `url`, for a repository of `klass`, to content of its own ahead of OCL's stored content:
         none here; a subclass's own (a canonical a request carries). A stored expansion that used a repository at that
-        URL, or couldn't resolve it, is evaluated again rather than read when imported (core.collections.imports).
+        URL, or couldn't resolve it, is evaluated again rather than read when imported (ValueSetImports).
         """
         return False
 
@@ -157,7 +152,7 @@ class ExpansionEvaluation:
         write-back, health marks or tasks, and in what its caller can view. It doesn't open (EvaluationUnavailable)
         once a link table's sequence reaches LINK_SEQUENCE_LIMIT, or can't be read. With no `seconds` it has no
         deadline of its own, as when an expansion built outside a request evaluates an import
-        (core.collections.imports): one it opens within still applies. Not `for_caller`, it answers no caller, as when
+        (ValueSetImports): one it opens within still applies. Not `for_caller`, it answers no caller, as when
         an expansion built outside a request evaluates in it only so that nothing is kept (that case too): what each
         reference finds is what its creator can view, as outside a request, and nothing is hidden or refused for the
         caller.
@@ -320,6 +315,11 @@ class ExpansionEvaluation:
     def knows_fhir_rules(self):
         """Whether asking fhir_rules reads nothing: its caller gave it, or it was read already"""
         return self._fhir_rules is not None or 'fhir_rules' in self.__dict__
+
+    @property
+    def narrowing(self):
+        """The codes it is narrowed to (narrowed_to), as a key: None when it isn't"""
+        return None if self.codes is None else frozenset(self.codes)
 
     def resolve(self, klass, url, namespace=None, version=None):
         """

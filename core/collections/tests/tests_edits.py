@@ -1,5 +1,5 @@
 """
-Tests for an edit to a stored expansion (core.collections.member_versions). An expansion keeps the rules it was built
+Tests for an edit to a stored expansion (MemberVersions). An expansion keeps the rules it was built
 under until something builds it from all its references. An edit of one built before FHIR's rules (versions_apart null)
 does what it does without them. An edit of one built under them (False, or True once it keeps two versions of a source
 apart) changes only what the references it adds or removes select. The edits go through the collection, as the API makes
@@ -21,7 +21,7 @@ from mock import Mock, patch
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, EXPANSION_LOCKED_REPO_VERSION_TOGGLE, \
     INTENSIONAL_REFERENCE_RESOURCE_VERSIONS_TOGGLE, RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE
-from core.collections.member_versions import VERSIONS_MATCH
+from core.collections.constants import VERSIONS_MATCH
 from core.collections.models import Collection, CollectionReference, ConceptMembership, Expansion
 from core.collections.tests.tests_member_versions import MemberVersionsTestMixin, new_version, set_toggle, ALL, \
     CODE_SYSTEM, MEMBERSHIPS_TABLE, VALUE_SET
@@ -541,7 +541,7 @@ class LargeExpansionTest(EditsTestMixin, OCLTestCase):
             self.assertTrue(statements)
             self.assertEqual([sql for sql in statements if 'NOT (' in sql or 'EXISTS' in sql], [])
 
-    @patch('core.collections.member_versions.MAX_ROOTS_IN_QUERY', 1)
+    @patch('core.collections.models.MAX_ROOTS_IN_QUERY', 1)
     def test_a_removal_s_task_sends_a_long_list_once(self):
         """Not with the queries of each reference left that it evaluates: none of these selects `alone`"""
         self.live_source()
