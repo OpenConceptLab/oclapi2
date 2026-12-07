@@ -1328,18 +1328,21 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         return self.get_viewable_versions(user).filter(is_active=True, released=True, retired=False).first()
 
     @classmethod
-    def get_newest_version(cls, versions, user=None, released=False):
-        """The newest of `versions`, a release when `released`, of those `user` can view when given."""
+    def get_newest_version(cls, versions, user, released=False, viewable_only=True):
+        """
+        The newest of `versions` (releases only, when `released`) that `user` can view, or of them all when not
+        `viewable_only`.
+        """
         if released:
             versions = versions.filter(released=True)
-        if user is not None:
+        if viewable_only:
             versions = cls.get_viewable(versions, user)
         return versions.order_by('-created_at').first()
 
     @classmethod
     def find_latest_release_for(cls, filters, user):
         """find_latest_released_version_by, of the versions `user` can view: what `latest` in a URL names to them."""
-        return cls.get_newest_version(cls.objects.filter(**filters), user, released=True)
+        return cls.get_newest_version(cls.objects.filter(**filters, released=True), user)
 
     @classmethod
     def load_previous_version_uris(cls, versions, user):

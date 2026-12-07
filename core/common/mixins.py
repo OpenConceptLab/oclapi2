@@ -1741,7 +1741,7 @@ class RepoLatestVersionMixin:
     def get_object(self, queryset=None):  # pylint: disable=unused-argument
         versions = self.get_queryset()
         release = self.model.get_newest_version(  # a write is to the newest, or refused
-            versions, self.request.user if self.request.method in SAFE_METHODS else None, released=True)
+            versions, self.request.user, released=True, viewable_only=self.request.method in SAFE_METHODS)
         # with none, a repository the requester can't view is refused, as it is elsewhere
         viewed = release or get(versions.first(), 'head')
         if viewed:
