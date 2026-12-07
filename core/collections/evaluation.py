@@ -81,11 +81,6 @@ def refusing_on_commit():
             wrapper.on_commit = outer
 
 
-def narrowing_of(evaluation):
-    """The codes an evaluation is narrowed to (ExpansionEvaluation.narrowed_to), as a key: None when it isn't"""
-    return None if evaluation.codes is None else frozenset(evaluation.codes)
-
-
 class ExpansionEvaluation:
     """
     How one expansion is evaluated. A caller that passes none gets this default, which evaluates as OCL always has.
@@ -320,6 +315,11 @@ class ExpansionEvaluation:
     def knows_fhir_rules(self):
         """Whether asking fhir_rules reads nothing: its caller gave it, or it was read already"""
         return self._fhir_rules is not None or 'fhir_rules' in self.__dict__
+
+    @property
+    def narrowing(self):
+        """The codes it is narrowed to (narrowed_to), as a key: None when it isn't"""
+        return None if self.codes is None else frozenset(self.codes)
 
     def resolve(self, klass, url, namespace=None, version=None):
         """

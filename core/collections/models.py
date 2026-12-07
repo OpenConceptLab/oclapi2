@@ -34,7 +34,7 @@ from core.collections.constants import (
     VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT, UNRESOLVED_ENTRY_IDS,
     REFERENCE_SEARCH_OPTIONS_TOGGLE, SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION,
     DEFAULT_VALUESET_VERSION, PARAMETERS, VERSIONS_MATCH, MEMBERSHIP_BATCH_SIZE, PROPAGATED_TYPES)
-from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch, narrowing_of
+from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
 from core.collections import filters as database_filters
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
 from core.collections.parsers import CollectionReferenceParser
@@ -4064,7 +4064,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         if keep_locks and kept.on:
             # rebuilt from all its references: a lock none of them used goes, as it would count as a version in use. One
             # that only concept or mapping versions were found by was used, unless others took another of its source
-            others = set(map(repository_key, compact(evaluated_system_versions)))
+            others = {version.repository_key for version in compact(evaluated_system_versions)}
             self.evaluated_collection_versions.set(compact(evaluated_valueset_versions))
             self.evaluated_source_versions.set([*compact(evaluated_system_versions), *(
                 version for version in locked_system_versions
@@ -4262,7 +4262,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """
         if self.built_with != VERSION_EXPANSION_LOCK:
             return set()
-        return set(entries_of(ExpansionParameters.get_system_version(self.parameters))) - {
+        return set(ExpansionParameters.entries_of(ExpansionParameters.get_system_version(self.parameters))) - {
             entry['parameter'] for entry in self.unresolved_by_parameters}
 
     def get_unresolved_by_system_version(self):
@@ -4597,7 +4597,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         # narrowed to the same codes (ExpansionEvaluation.narrowed_to)
         evaluation.built[expansion.id] = (json.dumps(ExpansionParameters.version_parameters(
                 expansion.parameters), sort_keys=True),
-                                          narrowing_of(evaluation))
+                                          evaluation.narrowing)
         evaluation.own_expansion_ids.add(expansion.id)
         expansion.seed_children(index=False, evaluation=evaluation)
         return expansion
@@ -5655,13 +5655,13 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
     def expansion_of(self, version):
         """What an import of `version` that doesn't loop reads: its default expansion when that may be read as it is
         (or when this only checks for loops), else one evaluated here; None when it has no default expansion"""
-        key = (version.id, narrowing_of(self.evaluation))
+        key = (version.id, self.evaluation.narrowing)
         if key not in self.read:
             stored = self.default_expansion(version)
             built_with = self.evaluation.built.get(stored.id) if stored else None
             if stored is None or not self.evaluates:
                 self.read[key] = stored
-            elif built_with is not None and built_with == (self.signature, narrowing_of(self.evaluation)):
+            elif built_with is not None and built_with == (self.signature, self.evaluation.narrowing):
                 # a carried one, built for the request under the same parameters and narrowing
                 self.read[key] = stored
                 self.reporting_ids.add(version.id)
@@ -5675,7 +5675,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
     def read_of(self, version):
         """What its importers read of `version` under the evaluation's narrowing, else as not narrowed (as a reference
         with a cascade reads it)"""
-        return self.read.get((version.id, narrowing_of(self.evaluation)), self.read.get((version.id, None)))
+        return self.read.get((version.id, self.evaluation.narrowing), self.read.get((version.id, None)))
 
     def is_stable(self, version, stored):
         """Whether a version's default expansion may be read as it is: (1) to (4) in the module's list"""
@@ -5803,7 +5803,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         parameters = self.parameters_for(version)
         if self.evaluation.is_request_time:
             # what it holds, narrowed to the codes its evaluation is (ExpansionEvaluation.narrowed_to)
-            key = (version.id, json.dumps(parameters, sort_keys=True, default=str), narrowing_of(self.evaluation))
+            key = (version.id, json.dumps(parameters, sort_keys=True, default=str), self.evaluation.narrowing)
             if key not in self.evaluation.imports:  # not again for another expansion of this evaluation
                 with self.evaluation.importing((*self.chain, version.id)):
                     self.evaluation.imports[key] = Expansion.build_at_request_time(
