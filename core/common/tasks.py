@@ -157,11 +157,14 @@ def export_collection(self, version_id):
 
     version.add_processing(self.request.id)
 
-    if version.expansion_uri:
-        expansion = version.expansion
+    try:
+        expansion = version.expansion if version.expansion_uri else None
         if expansion:
             expansion.wait_until_processed()
-    try:
+            if expansion.build_failed_at:
+                # its members may be partial, so they aren't published until a re-evaluation succeeds
+                logger.info('Not exporting collection version %s: its expansion failed to build', version.version)
+                return
         logger.info('Found collection version %s.  Beginning export...', version.version)
         write_export_file(
             version,
@@ -531,7 +534,19 @@ def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False)
     expansion = Expansion.objects.filter(id=expansion_id).first()
     if expansion:
         was_default = expansion.is_default
-        expansion.seed_children(index=index, force_reevaluate=force_reevaluate)
+        try:
+            expansion.seed_children(index=index, force_reevaluate=force_reevaluate)
+        except Exception:
+            try:
+                expansion.record_build_failed()
+            except Exception:  # pylint: disable=broad-except
+                # such as inside a transaction the failure broke, whose rollback decides the expansion's state
+                logger.exception('Could not record the failed build of expansion %s', expansion_id)
+            raise
+        expansion.clear_build_failed()
+        if force_reevaluate:
+            # while it's still processing: an export requested meanwhile waits for it, and its file is kept
+            expansion.delete_version_export()
         expansion.clear_processing(True)
         expansion.update_health()
         expansion.update_collection_counts()
@@ -1325,12 +1340,17 @@ def generate_source_resources_checksums(repo_id, only_latest=False):  # pragma: 
 
 
 @app.task(ignore_result=True)
-def readd_references_to_expansion_on_references_removal(expansion_id, removed_reference_ids):
+def readd_references_to_expansion_on_references_removal(expansion_id, removed_reference_ids, selected=None):
+    """selected: of an expansion that keeps versions apart, what the references removed selected, the only concepts and
+    mappings added again (Expansion.readd_selected)"""
     from core.collections.models import Expansion
     expansion = Expansion.objects.filter(id=expansion_id).first()
     if expansion and removed_reference_ids:
-        reference_to_readd = expansion.collection_version.references.exclude(id__in=removed_reference_ids)
-        expansion.add_references(reference_to_readd, True, True, False)
+        if selected is None:
+            reference_to_readd = expansion.collection_version.references.exclude(id__in=removed_reference_ids)
+            expansion.add_references(reference_to_readd, True, True, False)
+        else:
+            expansion.readd_selected(selected, removed_reference_ids)
         # re-adding changes members after the removal marked them, so its own recompute may have read them early
         expansion.mark_health_out_of_date()
         current = Task.objects.filter(id=get(current_task, 'request.id')).first()

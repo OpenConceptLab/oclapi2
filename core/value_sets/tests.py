@@ -1018,6 +1018,29 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
         # its export, which lists R, is no longer current
         self.assertNotEqual(self.head().last_child_removal_at, removal_before)
 
+    def test_an_update_that_rebuilds_head_s_expansion_clears_a_failed_build(self):
+        """Rebuilt whole, it's no longer an expansion whose last build failed, as after a re-evaluation"""
+        whole = {'include': [{'system': self.source.canonical_url}]}
+        self.assertEqual(self.write(whole).status_code, 201)
+        self.head().expansion.record_build_failed()
+
+        with patch.object(Expansion, 'reindex_former_members') as reindex_former_members:
+            self.assertEqual(self.update({**whole, 'inactive': False}).status_code, 200)
+
+        self.assertIsNone(self.head().expansion.build_failed_at)
+        self.assertEqual(self.members(self.head()), {'A'})
+        reindex_former_members.assert_called_once_with()  # what the failed build left in the index
+
+    def test_an_update_whose_rebuild_fails_records_that_head_s_expansion_failed_to_build(self):
+        """Its members may be partial, so FHIR $expand refuses it until a re-evaluation succeeds"""
+        whole = {'include': [{'system': self.source.canonical_url}]}
+        self.assertEqual(self.write(whole).status_code, 201)
+
+        with patch.object(Expansion, 'seed_children', side_effect=ValueError('rebuild failed')):
+            self.assertNotEqual(self.update({**whole, 'inactive': False}).status_code, 200)
+
+        self.assertIsNotNone(self.head().expansion.build_failed_at)
+
     def test_an_update_that_rebuilds_head_s_expansion_recounts_head(self):
         """Dropping an exclude brings back the member it left out, which only the rebuild does"""
         whole = {'include': [{'system': self.source.canonical_url}]}
