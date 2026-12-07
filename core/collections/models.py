@@ -129,6 +129,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     custom_resources_linked_source = models.TextField(blank=True)
     immutable = models.BooleanField(null=True, blank=True, default=None)
     locked_date = models.DateTimeField(null=True, blank=True)
+    # the code system supplements it declares (url or url|version), applied wherever it's evaluated under FHIR's rules
+    # (ExpansionEvaluation.supplements_for): FHIR's valueset-supplement extension. Not in the API's serializers yet
+    declared_supplements = ArrayField(models.TextField(), default=list, null=True, blank=True)
     autoexpand_head = models.BooleanField(default=True, null=True)
     autoexpand = models.BooleanField(default=True, null=True)
     expansion_uri = models.TextField(null=True, blank=True)
@@ -179,6 +182,7 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         self.custom_resources_linked_source = head.custom_resources_linked_source
         self.immutable = head.immutable
         self.locked_date = head.locked_date
+        self.declared_supplements = list(head.declared_supplements or [])
 
     @property
     def should_auto_expand(self):
@@ -3030,6 +3034,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     evaluated_source_versions = models.ManyToManyField(
         'sources.Source', related_name='expansions_evaluated_source_versions_set')
     unresolved_repo_versions = ArrayField(models.JSONField(), default=list, null=True, blank=True)
+    # the code system supplements applied when it was built under FHIR's rules, one entry a supplement version and a
+    # source version it applied to (core.sources.supplements.SupplementUse.entry); empty otherwise
+    supplements_used = ArrayField(models.JSONField(), default=list, null=True, blank=True)
+    # the codes in reserved code spaces it holds that no concept defines, when built under FHIR's rules: one entry a
+    # code, or one for all of a source version's (core.collections.reserved_members); empty otherwise
+    reserved_codes = ArrayField(models.JSONField(), default=list, null=True, blank=True)
     # lock or latest when version create built it with that choice, so a rebuild repeats how it was built
     built_with = models.CharField(
         max_length=10, null=True, blank=True,
