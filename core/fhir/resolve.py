@@ -47,7 +47,8 @@ from core.common.constants import HEAD
 from core.common.fhir_helpers import REPOSITORY_KINDS, to_fhir_path, to_ocl_path
 from core.common.mixins import SourceContainerMixin
 from core.common.models import BaseModel, ReferenceResolution
-from core.common.utils import canonical_url_to_url_and_version, decode_string, is_canonical_uri, to_parent_uri, is_version_wildcard, version_matches, version_order_key, newest_version
+from core.common.utils import canonical_url_to_url_and_version, decode_string, is_canonical_uri, to_parent_uri, \
+    is_version_wildcard, version_matches, version_order_key, newest_version
 from core.concepts.models import Concept
 from core.fhir.outcomes import NotFoundError
 from core.fhir.utils import namespace_of
