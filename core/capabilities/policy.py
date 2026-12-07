@@ -91,7 +91,7 @@ class CapabilityPolicy(ABC):
         queued. `size_bytes` is its size as the size check measured it (a zip file's own), which get_highest_limit()'s
         answer has allowed, except for staff: that check exempts them. `owners` is a function that reads every line, so
         call it only if the answer depends on it: it returns those of `user`'s organizations whose repositories the
-        lines write to, and `user` for any other line (core.importers.limits.get_import_owners).
+        lines write to, and `user` for any other line (core.importers.models.BaseImporter.get_owners).
 
         Returns None to allow the import, or the refusal body to send. By default, allows every import.
         """
