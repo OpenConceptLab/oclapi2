@@ -3145,6 +3145,26 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 self.index_resources(list(concept_ids), list(mapping_ids))
                 self.full_index_resources(
                     list(previous_concept_ids - concept_ids), list(previous_mapping_ids - mapping_ids))
+        if force_reevaluate and index and self.build_failed_at:
+            # the failed build cleared members without reindexing them, and the ids it would have used are gone
+            self.reindex_former_members()
+
+    def reindex_former_members(self):
+        """Reindexes the concepts and mappings the index still tags with this expansion that are no longer members"""
+        from core.concepts.documents import ConceptDocument
+        from core.mappings.documents import MappingDocument
+        concept_ids, mapping_ids = (
+            list(tagged_ids - set(members.values_list('id', flat=True))) if tagged_ids else []
+            for tagged_ids, members in (
+                (self.get_ids_tagged_in_index(ConceptDocument), self.concepts),
+                (self.get_ids_tagged_in_index(MappingDocument), self.mappings),
+            )
+        )
+        self.full_index_resources(concept_ids, mapping_ids)
+
+    def get_ids_tagged_in_index(self, document):
+        search = document.search().filter('term', expansion_url=self.uri).source(False)
+        return {int(hit.meta.id) for hit in search.scan()}
 
     @classmethod
     def get_unresolved_entry_key(cls, entry):

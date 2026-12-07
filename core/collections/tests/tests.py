@@ -3648,6 +3648,35 @@ class TasksTest(OCLTestCase):
         self.assertEqual(list(expansion.concepts.all()), [locked_concept])
         self.assertEqual(list(expansion.evaluated_collection_versions.all()), [locked])
 
+    def test_only_a_rebuild_of_a_failed_build_reindexes_former_members(self):
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+
+        with patch.object(Expansion, 'reindex_former_members') as reindex_former_members_mock:
+            expansion.seed_children(index=True, force_reevaluate=True)
+            reindex_former_members_mock.assert_not_called()
+
+            expansion.build_failed_at = timezone.now()
+            expansion.seed_children(index=False, force_reevaluate=True)
+            reindex_former_members_mock.assert_not_called()
+
+            expansion.seed_children(index=True, force_reevaluate=True)
+            reindex_former_members_mock.assert_called_once()
+
+    def test_reindex_former_members_reindexes_only_those_tagged_in_the_index_that_left(self):
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        member = ConceptFactory()
+        former = ConceptFactory()
+        expansion.concepts.add(member)
+
+        def tagged(document):
+            return {member.id, former.id} if document.__name__ == 'ConceptDocument' else set()
+
+        with patch.object(Expansion, 'get_ids_tagged_in_index', side_effect=tagged), \
+                patch.object(Expansion, 'full_index_resources') as full_index_resources_mock:
+            expansion.reindex_former_members()
+
+        full_index_resources_mock.assert_called_once_with([former.id], [])
+
     @patch('core.common.tasks.write_export_file')
     def test_export_collection_does_not_export_a_failed_build(self, write_export_file_mock):
         collection = OrganizationCollectionFactory(version='v1')
