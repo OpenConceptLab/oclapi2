@@ -1,5 +1,5 @@
 """
-Tests for two versions of one source kept apart (core.collections.member_versions): each concept member recorded in
+Tests for two versions of one source kept apart (MemberVersions): each concept member recorded in
 the source version that selected it, exclusions by what they name, versionsMatch, and value sets that hold a concept
 in a version. Each is checked under FHIR's rules (the per-evaluation switch on) and without them, where an expansion
 evaluates as it always has and nothing reads or writes the memberships table. The code system is the HL7 Terminology
@@ -19,11 +19,12 @@ from rest_framework.test import APIClient
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, VERSION_EXPANSION_LATEST
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.health import ExpansionHealth, RELEASE, AMBIGUOUS, MISMATCH
-from core.collections.member_versions import VERSIONS_MATCH, ImportedValueSet, MemberVersions, can_be_at, \
-    stated_version, newest_first, versions_match, legacy_memberships
+from core.collections.constants import VERSIONS_MATCH
+from core.collections.models import ImportedValueSet, MemberVersions
 from core.collections.models import CollectionReference, ConceptMembership, Expansion, ExpansionParameters
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.collections.tests.tests_version_rules import HoldersEvaluation
+from core.common.checksums import get_source_key
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
@@ -187,7 +188,7 @@ class IncludesTest(MemberVersionsTestMixin, OCLTestCase):
         self.reference(version='1.5.0')
         self.reference(version='2.0.0')
         self.assertIn(('code1', '1.5.0'), self.members(ON, **{VERSIONS_MATCH: 'true'}))
-        self.assertEqual([version.version for version in newest_first([self.v2, v15, self.v1])],
+        self.assertEqual([version.version for version in Source.newest_first([self.v2, v15, self.v1])],
                          ['1.5.0', '2.0.0', '1.0.0'])
 
         self.source.version_algorithm = 'semver'
@@ -567,7 +568,7 @@ class MoreValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
         shared.sources.set([live, draft])
         legacy = ExpansionFactory(collection_version=self.collection, mnemonic='legacy')
         legacy.concepts.add(shared)
-        self.assertEqual(legacy_memberships(legacy), {(shared.id, live.id)})
+        self.assertEqual(legacy.get_legacy_memberships(), {(shared.id, live.id)})
         collection = self.value_set({'code': 'code2'}, evaluation=OFF)
         collection.expansion.concepts.add(shared)
         self.reference(system=None, valueset=[VALUE_SET])
@@ -599,7 +600,7 @@ class MoreValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
         expansion = ExpansionFactory(collection_version=self.collection, mnemonic='legacy')
         expansion.concepts.add(self.rows['code1'], release_only, draft_only, orphan)
         expansion.explicit_source_versions.add(self.v1)
-        self.assertEqual(legacy_memberships(expansion), {
+        self.assertEqual(expansion.get_legacy_memberships(), {
             (self.rows['code1'].id, self.v1.id), (release_only.id, release_only.sources.get().id),
             (draft_only.id, draft_only.sources.get().id), (orphan.id, self.source.id)})
         # a comparison with an expansion that keeps versions apart names the release
@@ -643,7 +644,7 @@ class UnrecordedImportTest(MemberVersionsTestMixin, OCLTestCase):
         self.assertSameUnrecorded(
             {('code1', '1.0.0'), ('code2', '1.0.0')}, [self.FROM_1], self.FROM_1,
             {**self.FROM_1, 'code': 'code3', 'include': False})
-        # one that used two versions of a source is evaluated again (core.collections.imports)
+        # one that used two versions of a source is evaluated again (ValueSetImports)
         self.assertSameUnrecorded({('code4', '2.0.0')}, [{'version': '2.0.0'}], self.FROM_1, self.CODE4)
 
     def test_with_references_to_concept_versions(self):
@@ -936,7 +937,7 @@ class MigrationTest(OCLTestCase):
 
     @staticmethod
     def migration():
-        return importlib.import_module('core.collections.migrations.0078_concept_memberships').Migration
+        return importlib.import_module('core.collections.migrations.0079_concept_memberships').Migration
 
     def test_it_reverses_and_applies_again(self):
         leaves = MigrationExecutor(connection).loader.graph.leaf_nodes()
@@ -946,7 +947,7 @@ class MigrationTest(OCLTestCase):
             cursor.execute('set constraints all immediate')  # can't be altered
             cursor.execute('set constraints all deferred')
 
-        self.migrate([('collections', '0077_last_child_removal_at')])
+        self.migrate([('collections', '0078_expansion_build_failed_at')])
         self.assertEqual(self.stored(), (False, False, []))
         self.migrate(leaves)
         self.assertEqual(self.stored(), applied)
@@ -971,10 +972,10 @@ class MigrationTest(OCLTestCase):
 
 class HelpersTest(OCLTestCase):
     def test_versions_match(self):
-        self.assertEqual(versions_match({VERSIONS_MATCH: True}), 'true')
-        self.assertEqual(versions_match({VERSIONS_MATCH: 'FALSE'}), 'false')
-        self.assertIsNone(versions_match({VERSIONS_MATCH: 'maybe'}))
-        self.assertIsNone(versions_match(None))
+        self.assertEqual(ExpansionParameters.versions_match({VERSIONS_MATCH: True}), 'true')
+        self.assertEqual(ExpansionParameters.versions_match({VERSIONS_MATCH: 'FALSE'}), 'false')
+        self.assertIsNone(ExpansionParameters.versions_match({VERSIONS_MATCH: 'maybe'}))
+        self.assertIsNone(ExpansionParameters.versions_match(None))
 
     def test_stated_version_and_can_be_at(self):
         version = OrganizationSourceFactory(version='1.2.0')
@@ -984,10 +985,19 @@ class HelpersTest(OCLTestCase):
                 ({'system': '/orgs/A/sources/S/HEAD/'}, None, True)):
             reference = CollectionReference(**{'system': CODE_SYSTEM, **fields})
             with self.subTest(fields=fields):
-                self.assertEqual(stated_version(reference), stated)
-                self.assertEqual(can_be_at(reference, version), can)
-        self.assertFalse(can_be_at(CollectionReference(system=CODE_SYSTEM), version, forced=True))
-        self.assertFalse(can_be_at(CollectionReference(system=CODE_SYSTEM, code='a', resource_version='1'), version))
+                self.assertEqual(reference.stated_version, stated)
+                self.assertEqual(reference.can_be_evaluated_at(version), can)
+        self.assertFalse(CollectionReference(system=CODE_SYSTEM).can_be_evaluated_at(version, forced=True))
+        self.assertFalse(CollectionReference(
+            system=CODE_SYSTEM, code='a', resource_version='1').can_be_evaluated_at(version))
+
+    def test_stated_version_is_read_again_each_time(self):
+        """A transform sets a reference's version during a build, as an extensional one replayed in a second release"""
+        reference = CollectionReference(system=CODE_SYSTEM)
+        self.assertIsNone(reference.stated_version)
+        reference.version = '2.0.0'
+        self.assertEqual(reference.stated_version, '2.0.0')
+        self.assertFalse(reference.can_be_evaluated_at(OrganizationSourceFactory(version='1.2.0')))
 
     def test_versions_match_is_accepted_only_under_the_rules(self):
         Toggle.objects.filter(name=EXPANSION_FHIR_RULES_TOGGLE).delete()
@@ -1111,9 +1121,9 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
         self.reference(collection=newer, version='2.0.0')
         self.build(ON, expansion)
 
-        # by code as before, the newest version of each concept
-        self.assertEqual(Expansion.get_checksum_map(self.expansion, 'concepts')['active']['code2']['id'],
-                         self.code2_v2.id)
+        # by source and code, as any comparison of expansions: the newest version of each concept
+        compared = Expansion.get_checksum_map(self.expansion, 'concepts')['active']
+        self.assertEqual(compared[get_source_key(self.source.id, 'code2')]['id'], self.code2_v2.id)
         result = Expansion.compare(self.expansion, expansion, verbosity=2)
         self.assertEqual((result['meta']['version1']['concepts'], result['meta']['version2']['concepts']), (4, 3))
         self.assertEqual(result['concept_versions'], {'added': [], 'removed': [
@@ -1134,6 +1144,20 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
                       Expansion.compare(self.expansion, expansion)['concept_versions']['removed'])
         self.build(OFF, expansion)
         self.assertNotIn('concept_versions', Expansion.compare(self.expansion, expansion))
+
+    def test_a_comparison_tells_apart_concepts_of_two_sources_with_one_code(self):
+        other = OrganizationSourceFactory(organization=self.source.organization)
+        shared = ConceptFactory(parent=other, mnemonic='code2').get_latest_version()
+        self.reference(version='1.0.0')
+        self.reference(version='2.0.0')
+        self.build(ON)
+        self.expansion.concepts.add(shared)
+        newer = ExpansionFactory(collection_version=self.collection, mnemonic='e2')
+        self.build(ON, newer)
+        result = Expansion.compare(self.expansion, newer, verbosity=2)
+        self.assertEqual((result['meta']['version1']['concepts'], result['meta']['version2']['concepts']), (5, 4))
+        self.assertEqual(
+            result['concepts']['removed'], {'total': 1, 'mnemonic': [f'{other.uri}concepts/code2/']})
 
     def test_a_comparison_names_only_public_versions(self):
         self.build(ON)

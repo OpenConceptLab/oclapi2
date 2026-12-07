@@ -36,7 +36,7 @@ from core.common.utils import reverse_resource, reverse_resource_version, parse_
     canonical_url_to_url_and_version, get_current_authorized_user, encode_string, decode_string, \
     normalize_public_access, get_export_key_pattern, EXPORT_KEY_TIMESTAMP_PATTERN
 from core.common.utils import to_owner_uri, chunks
-from core.common.versions import is_wildcard, matches, newest
+from core.common.utils import is_version_wildcard, version_matches, newest_version
 from core.common.constants import VERSION_UNCOPYABLE_EXTRAS, SERIALIZATION_RETRY_ATTEMPTS, REINDEX_CHUNK_SIZE
 from core.settings import DEFAULT_LOCALE
 from core.side_effects import refuse, is_refusing
@@ -769,14 +769,25 @@ class VersionedModel(BaseResourceModel):
         return versions.order_by('-created_at').first()
 
     @property
+    def repository_key(self):
+        """What identifies the repository it's a version of: its type, owner and short code, read exactly"""
+        return type(self).__name__, self.organization_id, self.user_id, self.mnemonic
+
+    def get_repository_q(self, prefix=''):
+        """The versions of the repository it is a version of"""
+        return Q(**{
+            f'{prefix}organization_id': self.organization_id, f'{prefix}user_id': self.user_id,
+            f'{prefix}mnemonic': self.mnemonic})
+
+    @property
     def declared_version_algorithm(self):
-        """How its versions are ordered, if it says (core.common.versions); None: by when they were created"""
+        """How its versions are ordered, if it says (version_order_key); None: by when they were created"""
         return None
 
     def get_newest_released_version(self, spec=None):
         """
         The version rules' latest release: the newest released version that isn't retired and that `spec` names (a
-        version or a wildcard, core.common.versions; none names any), by the declared version algorithm, else the most
+        version or a wildcard, version_matches; none names any), by the declared version algorithm, else the most
         recently created. HEAD, which has no version to match or rank, only as get_latest_released_version() has it,
         with neither a spec nor an algorithm.
         """
@@ -785,11 +796,11 @@ class VersionedModel(BaseResourceModel):
             return self.get_latest_released_version()
         versions = self.released_versions.filter(retired=False).exclude(version=HEAD)
         rows = versions.order_by('-created_at').values_list('id', 'version')
-        named = [(version_id, version) for version_id, version in rows if matches(spec, version)]
+        named = [(version_id, version) for version_id, version in rows if version_matches(spec, version)]
         if not named:
             return None
         if algorithm:
-            chosen = newest([version for _, version in named], algorithm)
+            chosen = newest_version([version for _, version in named], algorithm)
             named = [row for row in named if row[1] == chosen]
         return versions.filter(id=named[0][0]).first()
 
@@ -847,7 +858,8 @@ class ReferenceResolution:
         """The repository's version named, else its latest release, else itself; None when no version is so named."""
         if version:
             version = decode_string(version)
-            if is_wildcard(version) and self.version_rules:  # one named exactly so first; else the wildcard's newest
+            # one named exactly so first; else the wildcard's newest
+            if is_version_wildcard(version) and self.version_rules:
                 return repository.versions.filter(version=version).first() or \
                     repository.get_newest_released_version(version)
             return repository.versions.filter(version=version).first()

@@ -172,3 +172,14 @@ VERIFICATION_INVALID = 'Must have exactly verified_at (ISO 8601 date-time with s
                        'process (1 to 64 letters, digits, . and -) and hash (sha256: and 64 lowercase hex characters).'
 VERIFICATION_ONLY_ON_VERSION = 'Can only be set on an existing repository version, not on HEAD.'
 VERSION_EXPORT_EXCLUDED_FIELDS = {'verification', 'expansion_health'}
+
+# version strings (core.common.utils: is_version_wildcard, version_order_key): the segments that make a version a
+# wildcard, and the forms the version algorithms read
+WILDCARDS = frozenset(('x', 'X', '*'))
+SEMVER = re.compile(r'^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)'
+                    r'(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$')
+DATE = re.compile(r'^\d{4}(-\d{2}(-\d{2})?)?$')
+INTEGER = re.compile(r'^-?\d+$')
+
+# above this many, SourceChildMixin.ids_of compares versioned objects in Python, not in one IN
+MAX_ROOTS_IN_QUERY = 1000

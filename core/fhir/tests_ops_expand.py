@@ -16,6 +16,7 @@ from urllib.parse import quote
 from django.db import connection, transaction
 from django.db.models import F
 from django.test.utils import CaptureQueriesContext, override_settings
+from django.utils import timezone
 from lxml import etree
 from mock.mock import patch
 from rest_framework.test import APIClient
@@ -42,6 +43,7 @@ UNKNOWN_VALUE_SET = 'http://example.org/ocl-fhir-conformance/unknown-valueset'
 PINNED = 'https://example.org/fhir/ValueSet/pinned'
 DRAFTS = 'https://example.org/fhir/ValueSet/drafts'
 MOVED = 'https://example.org/fhir/ValueSet/moved'
+GONE = 'https://example.org/fhir/ValueSet/gone'
 DRAFT_ONLY = 'http://example.org/fhir/CodeSystem/head-only'
 INFECTIOUS = {'system': CIEL, 'version': 'v2', 'code': '117053', 'display': 'Infectious enteritis'}
 RETIRED = {'system': CIEL, 'version': 'v2', 'code': '103', 'display': 'HIV antibody', 'inactive': True}
@@ -816,7 +818,10 @@ class ExpandCases(OpsCorpusMixin):
             'type': 'reference.valueset', 'reason': 'valueset_not_expanded'}]
         expansion.save()
         self.assertEqual(issues_of(self.expand(url=FEVERS)), ['error|not-found|not-found||VS_EXP_IMPORT_UNK'])
+
+    def test_a_pinned_concept_or_mapping_that_could_not_be_resolved_is_a_422_naming_it(self):
         # a pinned concept or mapping is named as one, not as a code system; a code system keeps its message
+        expansion = self.fevers_v1.expansion
         cannot = 'could not be found, so the value set cannot be expanded'
         concept, mapping = '/orgs/Acme/sources/CS/concepts/fever/', '/orgs/Acme/sources/CS/mappings/1/'
         sct = 'http://snomed.info/sct'
@@ -856,10 +861,17 @@ class ExpandCases(OpsCorpusMixin):
             self.assertEqual(response.status_code, 422, message_id)
             self.assertEqual(issues_of(response), [f'error|not-found|not-found||{message_id}'])
             self.assertEqual(response.data['issue'][0]['details']['text'], text)
-        expansion.unresolved_repo_versions = []
+
+    def test_an_expansion_being_computed_failed_or_missing_is_a_422(self):
+        expansion = self.fevers_v1.expansion
         expansion.is_processing = True
         expansion.save()
         self.assert_outcome(self.expand(url=FEVERS), 422, 'processing', 'invalid-data')
+        # a failed build may have left it partial
+        Expansion.objects.filter(id=expansion.id).update(is_processing=False, build_failed_at=timezone.now())
+        response = self.expand(url=FEVERS)
+        self.assert_outcome(response, 422, 'processing', 'invalid-data')
+        self.assertIn('failed to build', response.data['issue'][0]['details']['text'])
         self.fevers_v1.expansion_uri = None
         self.fevers_v1.save()
         self.assert_outcome(self.expand(url=FEVERS), 422, 'invalid', 'vs-invalid')
@@ -931,6 +943,13 @@ class ExpandCases(OpsCorpusMixin):
         records(MOVED, now_named, moved)
         answers(('/fhir', everyone, not_found), ('/orgs/Acme', everyone[:2], not_found),
                 ('/orgs/Acme', everyone[2:], not_expanded))
+        if self.registry:
+            # a canonical URL registered to an owner none of whose value sets carries it now can't tell what failed,
+            # though a public value set recorded for another reference still carries it: not found
+            expansion.evaluated_collection_versions.clear()
+            self.register(GONE, self.moh)
+            records(GONE, collection(self.acme, 'carrier', canonical_url=GONE))
+            answers(('/fhir', everyone, not_found), ('/orgs/Acme', everyone, not_found))
 
     def test_a_reference_to_a_code_system_the_base_does_not_show_answers_as_one_to_a_missing_code_system(self):
         """
