@@ -531,7 +531,16 @@ def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False)
     expansion = Expansion.objects.filter(id=expansion_id).first()
     if expansion:
         was_default = expansion.is_default
-        expansion.seed_children(index=index, force_reevaluate=force_reevaluate)
+        try:
+            expansion.seed_children(index=index, force_reevaluate=force_reevaluate)
+        except Exception:
+            try:
+                expansion.record_build_failed()
+            except Exception:  # pylint: disable=broad-except
+                # such as inside a transaction the failure broke, whose rollback decides the expansion's state
+                logger.exception('Could not record the failed build of expansion %s', expansion_id)
+            raise
+        expansion.clear_build_failed()
         if force_reevaluate:
             # while it's still processing: an export requested meanwhile waits for it, and its file is kept
             expansion.delete_version_export()

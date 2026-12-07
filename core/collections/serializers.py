@@ -738,9 +738,9 @@ class ExpansionSerializer(ExpansionParametersValidationMixin, ValueSetAccessMixi
         model = Expansion
         fields = (
             'mnemonic', 'id', 'parameters', 'canonical_url', 'url', 'summary', 'is_processing',
-            'collection_version', 'extras', 'health', 'health_is_current', 'built_with'
+            'collection_version', 'extras', 'health', 'health_is_current', 'built_with', 'build_failed_at'
         )
-        read_only_fields = ('health_is_current', 'built_with')
+        read_only_fields = ('health_is_current', 'built_with', 'build_failed_at')
         list_serializer_class = ValueSetAccessListSerializer
 
     def __init__(self, *args, **kwargs):
@@ -789,9 +789,9 @@ class ExpansionDetailSerializer(ExpansionParametersValidationMixin, ValueSetAcce
             'is_processing', 'unresolved_repo_versions', 'collection_version',
             'explicit_collection_versions', 'explicit_source_versions',
             'evaluated_collection_versions', 'evaluated_source_versions', 'extras', 'health', 'health_is_current',
-            'built_with'
+            'built_with', 'build_failed_at'
         )
-        read_only_fields = ('health_is_current', 'built_with')
+        read_only_fields = ('health_is_current', 'built_with', 'build_failed_at')
         list_serializer_class = ValueSetAccessListSerializer
 
     def __init__(self, *args, **kwargs):

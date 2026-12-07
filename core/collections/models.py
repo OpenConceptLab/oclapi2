@@ -2292,7 +2292,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     HEALTH_FIELDS = ('health', 'health_is_current', 'health_revision', 'health_checked_at')
     # the locked repo versions deleted since it was built, recorded at delete time: the delete drops the lock itself
     deleted_locked_repo_versions = ArrayField(models.JSONField(), default=list, null=True, blank=True)
-    SEPARATELY_WRITTEN_FIELDS = (*HEALTH_FIELDS, 'deleted_locked_repo_versions')
+    # when its last build failed, which may have left its members partial; a build that succeeds clears it
+    build_failed_at = models.DateTimeField(null=True, blank=True)
+    SEPARATELY_WRITTEN_FIELDS = (*HEALTH_FIELDS, 'deleted_locked_repo_versions', 'build_failed_at')
 
     @property
     def is_head(self):
@@ -3879,6 +3881,16 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         expansions.update(health_revision=bump)
         if expansions.exclude(health_is_current=False).update(health_is_current=False):
             self.queue_health_recompute(self.id)
+
+    def record_build_failed(self):
+        """Its build failed: it's no longer processing, so it can be re-evaluated, and it says it may be partial"""
+        self.is_processing = False
+        self.build_failed_at = timezone.now()
+        Expansion.objects.filter(id=self.id).update(is_processing=False, build_failed_at=self.build_failed_at)
+
+    def clear_build_failed(self):
+        if Expansion.objects.filter(id=self.id, build_failed_at__isnull=False).update(build_failed_at=None):
+            self.build_failed_at = None
 
     def clear_processing(self, full_save=False):
         if self.is_processing:

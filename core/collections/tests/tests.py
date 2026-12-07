@@ -8166,6 +8166,53 @@ class CollectionViewsAPITest(OCLAPITestCase):
 
         self.assertEqual(response.status_code, 204)
 
+    def test_a_failed_build_clears_processing_says_so_and_can_be_re_evaluated(self):
+        collection = OrganizationCollectionFactory(created_by=self.admin, updated_by=self.admin)
+        expansion = ExpansionFactory(collection_version=collection, created_by=self.admin, is_processing=False)
+        url = f'{collection.uri}HEAD/expansions/{expansion.mnemonic}/'
+        auth = {'HTTP_AUTHORIZATION': f"Token {self.admin_token}"}
+
+        with patch.object(Expansion, 'seed_children', side_effect=OperationalError('canceling statement')):
+            with self.assertRaisesMessage(OperationalError, 'canceling statement'):
+                self.client.post(url + 're-evaluate/', {}, **auth)
+
+        expansion.refresh_from_db()
+        self.assertFalse(expansion.is_processing)
+        self.assertIsNotNone(expansion.build_failed_at)
+        self.assertIsNotNone(self.client.get(url, **auth).data['build_failed_at'])
+        self.assertIsNotNone(self.client.get(f'{collection.uri}HEAD/expansions/', **auth).data[0]['build_failed_at'])
+
+        response = self.client.post(url + 're-evaluate/', {}, **auth)
+
+        self.assertEqual(response.status_code, 204)
+        expansion.refresh_from_db()
+        self.assertFalse(expansion.is_processing)
+        self.assertIsNone(expansion.build_failed_at)
+        self.assertIsNone(self.client.get(url, **auth).data['build_failed_at'])
+
+    def test_a_new_expansion_whose_build_fails_is_not_left_processing(self):
+        collection = OrganizationCollectionFactory(created_by=self.admin, updated_by=self.admin)
+
+        with patch.object(Expansion, 'seed_children', side_effect=ValueError('build')):
+            with self.assertRaisesMessage(ValueError, 'build'):
+                Expansion.persist(index=False, collection_version=collection, mnemonic='e1', sync=True)
+
+        expansion = collection.expansions.get(mnemonic='e1')
+        self.assertFalse(expansion.is_processing)
+        self.assertIsNotNone(expansion.build_failed_at)
+
+    def test_a_build_failure_that_cannot_be_recorded_still_raises_its_own_error(self):
+        collection = OrganizationCollectionFactory(created_by=self.admin, updated_by=self.admin)
+        expansion = ExpansionFactory(collection_version=collection, created_by=self.admin, is_processing=True)
+
+        with patch.object(Expansion, 'seed_children', side_effect=ValueError('build')), \
+                patch.object(Expansion, 'record_build_failed', side_effect=OperationalError('broken')), \
+                patch('core.common.tasks.logger') as logger:
+            with self.assertRaisesMessage(ValueError, 'build'):
+                seed_children_to_expansion(expansion.id)
+
+        logger.exception.assert_called_once_with('Could not record the failed build of expansion %s', expansion.id)
+
     def test_expansion_re_evaluate_forbidden_for_non_member(self):
         collection = OrganizationCollectionFactory(created_by=self.admin, updated_by=self.admin)
         expansion = ExpansionFactory(collection_version=collection, created_by=self.admin, is_processing=False)
