@@ -43,6 +43,7 @@ UNKNOWN_VALUE_SET = 'http://example.org/ocl-fhir-conformance/unknown-valueset'
 PINNED = 'https://example.org/fhir/ValueSet/pinned'
 DRAFTS = 'https://example.org/fhir/ValueSet/drafts'
 MOVED = 'https://example.org/fhir/ValueSet/moved'
+GONE = 'https://example.org/fhir/ValueSet/gone'
 DRAFT_ONLY = 'http://example.org/fhir/CodeSystem/head-only'
 INFECTIOUS = {'system': CIEL, 'version': 'v2', 'code': '117053', 'display': 'Infectious enteritis'}
 RETIRED = {'system': CIEL, 'version': 'v2', 'code': '103', 'display': 'HIV antibody', 'inactive': True}
@@ -946,9 +947,8 @@ class ExpandCases(OpsCorpusMixin):
             # a canonical URL registered to an owner none of whose value sets carries it now can't tell what failed,
             # though a public value set recorded for another reference still carries it: not found
             expansion.evaluated_collection_versions.clear()
-            gone = 'https://example.org/fhir/ValueSet/gone'
-            self.register(gone, self.moh)
-            records(gone, collection(self.acme, 'carrier', canonical_url=gone))
+            self.register(GONE, self.moh)
+            records(GONE, collection(self.acme, 'carrier', canonical_url=GONE))
             answers(('/fhir', everyone, not_found), ('/orgs/Acme', everyone, not_found))
 
     def test_a_reference_to_a_code_system_the_base_does_not_show_answers_as_one_to_a_missing_code_system(self):
