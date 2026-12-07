@@ -36,8 +36,10 @@ from core.common.utils import reverse_resource, reverse_resource_version, parse_
     canonical_url_to_url_and_version, get_current_authorized_user, encode_string, decode_string, \
     normalize_public_access, get_export_key_pattern, EXPORT_KEY_TIMESTAMP_PATTERN
 from core.common.utils import to_owner_uri, chunks
+from core.common.utils import is_version_wildcard, version_matches, newest_version
 from core.common.constants import VERSION_UNCOPYABLE_EXTRAS, SERIALIZATION_RETRY_ATTEMPTS, REINDEX_CHUNK_SIZE
 from core.settings import DEFAULT_LOCALE
+from core.side_effects import refuse, is_refusing
 from . import ERRBIT_LOGGER
 from .checksums import ChecksumModel
 from .constants import (
@@ -126,6 +128,8 @@ class BatchIndexRun:
         failed chunk -- parallel_bulk drops the other chunks' errors, streaming_bulk never sends the later chunks --
         so a batch spanning chunks would be under-counted. Request-level errors (e.g. a 429 ApiError) still raise.
         """
+        if refuse('search index write', doc):  # here: the guard is this thread's, not its workers'
+            return
         client = doc._get_connection()  # pylint: disable=protected-access
         if parallel:
             if doc.django.queryset_pagination and 'chunk_size' not in kwargs:
@@ -765,6 +769,42 @@ class VersionedModel(BaseResourceModel):
         return versions.order_by('-created_at').first()
 
     @property
+    def repository_key(self):
+        """What identifies the repository it's a version of: its type, owner and short code, read exactly"""
+        return type(self).__name__, self.organization_id, self.user_id, self.mnemonic
+
+    def get_repository_q(self, prefix=''):
+        """The versions of the repository it is a version of"""
+        return Q(**{
+            f'{prefix}organization_id': self.organization_id, f'{prefix}user_id': self.user_id,
+            f'{prefix}mnemonic': self.mnemonic})
+
+    @property
+    def declared_version_algorithm(self):
+        """How its versions are ordered, if it says (version_order_key); None: by when they were created"""
+        return None
+
+    def get_newest_released_version(self, spec=None):
+        """
+        The version rules' latest release: the newest released version that isn't retired and that `spec` names (a
+        version or a wildcard, version_matches; none names any), by the declared version algorithm, else the most
+        recently created. HEAD, which has no version to match or rank, only as get_latest_released_version() has it,
+        with neither a spec nor an algorithm.
+        """
+        algorithm = self.declared_version_algorithm
+        if not spec and not algorithm:
+            return self.get_latest_released_version()
+        versions = self.released_versions.filter(retired=False).exclude(version=HEAD)
+        rows = versions.order_by('-created_at').values_list('id', 'version')
+        named = [(version_id, version) for version_id, version in rows if version_matches(spec, version)]
+        if not named:
+            return None
+        if algorithm:
+            chosen = newest_version([version for _, version in named], algorithm)
+            named = [row for row in named if row[1] == chosen]
+        return versions.filter(id=named[0][0]).first()
+
+    @property
     def is_latest_released(self):
         latest_released = self.get_latest_released_version()
         return bool(self.released and latest_released and self.id == latest_released.id)
@@ -788,7 +828,14 @@ class ReferenceResolution:
     How ConceptContainerModel.resolve_reference_expression picks a repository and the version it answers with: the
     rules $resolveReference has always used. A caller with stricter rules (FHIR's, core.fhir.resolve) passes a
     subclass; the resolver itself holds none of them.
+
+    With `version_rules` (an expansion evaluation's, core.collections.evaluation), a wildcard named names the newest
+    release it matches, and a repository that declares a version algorithm has its latest release by it
+    (VersionedModel.get_newest_released_version). It's read only for those two, so a resolution that meets neither
+    never asks. Without, a version names itself only and the latest release is the most recently created, as
+    $resolveReference answers.
     """
+    version_rules = False
 
     def repository(self, criteria):
         """The repository a canonical URL or an OCL path matches: the lowest-id one, a Source before a Collection."""
@@ -810,8 +857,15 @@ class ReferenceResolution:
     def version(self, repository, version):
         """The repository's version named, else its latest release, else itself; None when no version is so named."""
         if version:
-            return repository.versions.filter(version=decode_string(version)).first()
+            version = decode_string(version)
+            # one named exactly so first; else the wildcard's newest
+            if is_version_wildcard(version) and self.version_rules:
+                return repository.versions.filter(version=version).first() or \
+                    repository.get_newest_released_version(version)
+            return repository.versions.filter(version=version).first()
         if repository.is_head:
+            if repository.declared_version_algorithm and self.version_rules:
+                return repository.get_newest_released_version() or repository
             return repository.get_latest_released_version() or repository
         return repository
 
@@ -902,10 +956,18 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         self.update_concepts_count(sync)
         self.update_mappings_count(sync)
 
+    def clear_counted_cache(self, field):
+        # a version's cached lists carry its stored count; HEAD's lists aren't cached
+        if not self.is_head:
+            (self.clear_concepts_cache if field == 'active_concepts' else self.clear_mappings_cache)()
+
     def update_mappings_count(self, sync=False):
         if sync or get(settings, 'TEST_MODE'):
+            before = self.active_mappings
             self.set_active_mappings()
             self.save(update_fields=['active_mappings'])
+            if before != self.active_mappings:
+                self.clear_counted_cache('active_mappings')
         elif self.__class__.__name__ == 'Source':
             self.queue_count_task(update_source_active_mappings_count)
         elif self.__class__.__name__ == 'Collection':
@@ -913,8 +975,11 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
 
     def update_concepts_count(self, sync=False):
         if sync or get(settings, 'TEST_MODE'):
+            before = self.active_concepts
             self.set_active_concepts()
             self.save(update_fields=['active_concepts'])
+            if before != self.active_concepts:
+                self.clear_counted_cache('active_concepts')
         elif self.__class__.__name__ == 'Source':
             self.queue_count_task(update_source_active_concepts_count)
         elif self.__class__.__name__ == 'Collection':
@@ -1503,6 +1568,8 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                     obj.public_access = original_repo.public_access
                 obj.store_blank_access_as_none()
 
+                # a collection's counts, and its references' results, are its default expansion's
+                is_expansion_switched = not is_source and obj.expansion_uri != original_repo.expansion_uri
                 should_reindex_resources = is_source and obj.released != original_repo.released
                 concepts_reindex_filters = obj.get_concepts_reindex_filters(original_repo) if is_source else None
                 should_sync_vectors = is_source and (
@@ -1556,6 +1623,8 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 obj.index_concepts_async(obj.updated_by, **concepts_reindex_filters)
             if should_sync_vectors:
                 obj.sync_concept_vectors_async(obj.updated_by)
+            if is_expansion_switched:
+                obj.post_default_expansion_switch()
 
         except IntegrityError as ex:
             errors.update({'__all__': ex.args})
@@ -2036,11 +2105,21 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
     def retired_mappings_count(self):
         return self.get_mappings_queryset().filter(retired=True).count()
 
+    has_partial_facets = False  # whether a facets search of this object was answered without all of its index
+    CONCEPT_BREAKDOWN_FACETS = ('conceptClass', 'datatype', 'locale', 'nameTypes', 'updatedBy')
+    MAPPING_BREAKDOWN_FACETS = ('mapType', 'updatedBy')
+
     @property
     def concepts_distribution(self):
-        facets = self.get_concept_facets()
+        return {'active': self.active_concepts, **self.get_concepts_breakdown()}
+
+    @property
+    def mappings_distribution(self):
+        return {'active': self.active_mappings, **self.get_mappings_breakdown()}
+
+    def get_concepts_breakdown(self):
+        facets = self.get_concept_facets(only=self.CONCEPT_BREAKDOWN_FACETS)
         return {
-            'active': self.active_concepts,
             'retired': self.retired_concepts_count,
             'concept_class': self._to_clean_facets(facets.conceptClass or []),
             'datatype': self._to_clean_facets(facets.datatype or []),
@@ -2049,12 +2128,9 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             'contributors': self._to_clean_facets(facets.updatedBy or [])
         }
 
-    @property
-    def mappings_distribution(self):
-        facets = self.get_mapping_facets()
-
+    def get_mappings_breakdown(self):
+        facets = self.get_mapping_facets(only=self.MAPPING_BREAKDOWN_FACETS)
         return {
-            'active': self.active_mappings,
             'retired': self.retired_mappings_count,
             'map_type': self._to_clean_facets(facets.mapType or []),
             'contributors': self._to_clean_facets(facets.updatedBy or [])
@@ -2105,24 +2181,26 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
     def _get_distribution(queryset, field):
         return list(queryset.values(field).annotate(count=Count('id')).values(field, 'count').order_by('-count'))
 
-    def get_concept_facets(self, filters=None):
+    def get_concept_facets(self, filters=None, only=None):
         from core.concepts.search import ConceptFacetedSearch
-        return self._get_resource_facets(ConceptFacetedSearch, filters, parent=self)
+        return self._get_resource_facets(ConceptFacetedSearch, filters, parent=None if only else self, only=only)
 
-    def get_mapping_facets(self, filters=None):
+    def get_mapping_facets(self, filters=None, only=None):
         from core.mappings.search import MappingFacetedSearch
-        return self._get_resource_facets(MappingFacetedSearch, filters)
+        return self._get_resource_facets(MappingFacetedSearch, filters, only=only)
 
     def _get_resource_facets(self, facet_class, filters=None, **kwargs):
         search = facet_class(query='', filters=self._get_resource_facet_filters(filters), **kwargs)
         search.params(request_timeout=ES_REQUEST_TIMEOUT)
         try:
-            facets = search.execute().facets
+            response = search.execute()
         except TransportError as ex:  # pragma: no cover
             ERRBIT_LOGGER.log(ex)
             raise Http400(detail=get(ex, 'info') or get(ex, 'error') or str(ex)) from ex
 
-        return facets
+        if not response.success():
+            self.has_partial_facets = True
+        return response.facets
 
     def _to_clean_facets(self, facets, remove_self=False):
         _facets = []
@@ -2207,7 +2285,11 @@ def on_commit_reaching_write(instance, send):
 
 
 class CelerySignalProcessor(RealTimeSignalProcessor):
+    """Indexes what's saved, once committed. Not while side effects are refused (core.side_effects): what a
+    request-time evaluation saves is rolled back, so it's skipped quietly, not refused row by row"""
     def handle_save(self, sender, instance, **kwargs):
+        if is_refusing():
+            return
         if settings.ES_SYNC and instance.__class__ in registry.get_models() and instance.should_index:
             if get(settings, 'TEST_MODE', False):
                 handle_save(instance.app_name, instance.model_name, instance.id)
@@ -2217,6 +2299,8 @@ class CelerySignalProcessor(RealTimeSignalProcessor):
                     instance, lambda: handle_save.apply_async(args, queue='indexing', permanent=False))
 
     def handle_m2m_changed(self, sender, instance, action, **kwargs):
+        if is_refusing():
+            return
         if settings.ES_SYNC and instance.__class__ in registry.get_models() and instance.should_index:
             if get(settings, 'TEST_MODE', False):
                 handle_m2m_changed(instance.app_name, instance.model_name, instance.id, action)

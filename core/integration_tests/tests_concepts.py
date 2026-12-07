@@ -25,6 +25,7 @@ from core.capacity.constants import HEADER_DECISION
 from core.capacity.limiter import RedisLanes
 from core.sources.models import CloneLimitExceeded
 from core.collections.models import CollectionReference
+from core.collections.views import CollectionVersionResourceRetrieveView
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
 from core.common.constants import ACCESS_TYPE_NONE, OPENMRS_VALIDATION_SCHEMA
 from core.common.mixins import FACETS_CACHE_SUFFIX
@@ -34,7 +35,8 @@ from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.concepts.search import ConceptFuzzySearch
 from core.concepts.serializers import ConceptListSerializer, ConceptDetailSerializer, ConceptAbstractSerializer
-from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, ConceptDescriptionFactory
+from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, ConceptDescriptionFactory, \
+    release_with_a_link_to_an_older_row
 from core.concepts.views import MetadataToConceptsListView
 from core.integration_tests.test_utils import SourceChildListQueryCountMixin
 from core.mappings.models import Mapping
@@ -278,6 +280,109 @@ class ConceptRetrieveUpdateDestroyViewTest(OCLAPITestCase):
         self.assertEqual(concept.get_bidirectional_mappings().count(), 4)
         self.assertEqual(concept.parent.get_mappings_queryset().count(), 4)
         self.assertEqual(self.source.get_mappings_queryset().count(), 4)
+
+    def get_rows_of_another_source(self):
+        """Signs in a member of the organization. Returns a mapping of a private source they can't open, and its rows"""
+        self.user = UserProfileFactory()
+        self.organization.members.add(self.user)
+        self.token = self.user.get_token()
+        source = UserSourceFactory(user=UserProfileFactory(), public_access=ACCESS_TYPE_NONE)
+        mapping = MappingFactory(
+            parent=source, from_concept=ConceptFactory(parent=source), public_access=ACCESS_TYPE_NONE
+        ).versioned_object
+        self.assertEqual(Mapping.create_new_version_for(
+            mapping.clone(), {'map_type': 'BROADER-THAN'}, source.user), {})
+        response = self.client.get(mapping.uri, HTTP_AUTHORIZATION='Token ' + self.token)
+        self.assertEqual(response.status_code, 403)
+        return mapping, lambda: list(Mapping.objects.filter(
+            versioned_object_id=mapping.id).order_by('id').values())
+
+    def send_with_mappings(self, method, url, mappings, **fields):
+        return getattr(self.client, method)(
+            url, {**self.concept_payload, 'update_comment': 'with a mapping', 'mappings': mappings, **fields},
+            HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+    def test_mappings_of_a_concept_take_only_their_own_fields(self):  # pylint: disable=too-many-locals
+        """What picks a row isn't taken from the caller: a mapping made inside a concept is always a new one."""
+        url = f"/orgs/{self.organization.mnemonic}/sources/{self.source.mnemonic}/concepts/"
+        target = ConceptFactory(parent=self.source)
+        other_mapping, get_other_rows = self.get_rows_of_another_source()
+        other_rows = get_other_rows()
+        self.assertEqual(len(other_rows), 3)
+        latest = other_mapping.get_latest_version()
+        row_fields = [
+            {'pk': other_mapping.id}, {'pk': latest.id}, {'pk': other_mapping.id, 'id': ''}, {'uuid': other_mapping.id},
+            {'versioned_object_id': other_mapping.id}, {'versioned_object': other_mapping.id},
+            {'latest_version_id': latest.id}, {'parent_id': other_mapping.parent_id},
+            {'parent': other_mapping.parent_id}, {'to_concept_id': other_mapping.from_concept_id},
+            {'to_source_id': other_mapping.parent_id}, {'created_by_id': other_mapping.created_by_id},
+        ]
+        for method in ('post', 'put', 'patch'):
+            for index, fields in enumerate(row_fields):
+                with self.subTest(method=method, fields=list(fields)):
+                    mnemonic = f'{method}-{index}'
+                    concept_url = url
+                    if method != 'post':
+                        ConceptFactory(parent=self.source, mnemonic=mnemonic)
+                        concept_url = f'{url}{mnemonic}/'
+                    made_before = self.source.mappings_set.filter(id=F('versioned_object_id')).count()
+
+                    response = self.send_with_mappings(
+                        method, concept_url, [{'map_type': 'Same As', 'to_concept_url': target.url, **fields}],
+                        id=mnemonic)
+
+                    self.assertEqual(response.status_code, 201 if method == 'post' else 200, response.data)
+                    self.assertEqual(get_other_rows(), other_rows)
+                    concept = Concept.objects.get(
+                        mnemonic=mnemonic, parent=self.source, id=F('versioned_object_id'))
+                    made = self.source.mappings_set.filter(id=F('versioned_object_id'))
+                    self.assertEqual(made.count(), made_before + 1)
+                    made = made.get(from_concept=concept)
+                    self.assertEqual(made.to_concept_id, target.id)
+                    self.assertEqual(made.created_by.username, self.user.username)
+
+    def test_mappings_of_a_concept_that_fail_delete_only_what_they_made(self):
+        url = f"/orgs/{self.organization.mnemonic}/sources/{self.source.mnemonic}/concepts/"
+        existing = MappingFactory(parent=self.source, from_concept=ConceptFactory(parent=self.source)).versioned_object
+        other_mapping, get_other_rows = self.get_rows_of_another_source()
+        other_rows = get_other_rows()
+        ConceptFactory(parent=self.source, mnemonic='c2')
+        rows = set(Mapping.objects.values_list('id', flat=True))
+        failing = [
+            {'pk': other_mapping.id},  # no map type
+            {'pk': other_mapping.id, 'map_type': 'Same As', 'mnemonic': existing.mnemonic},  # an id in use
+            {'pk': other_mapping.id, 'map_type': 'Same As', 'to_concept': other_mapping.from_concept_id},
+        ]
+        for method, concept_url, mnemonic in (('post', url, 'c1'), ('put', url + 'c2/', 'c2')):
+            for mapping in failing:
+                with self.subTest(method=method, mapping=list(mapping)):
+                    response = self.send_with_mappings(
+                        method, concept_url,
+                        [{'map_type': 'Same As', 'to_concept_url': existing.from_concept.url}, mapping], id=mnemonic)
+
+                    self.assertEqual(response.status_code, 400, response.data)
+                    self.assertEqual(get_other_rows(), other_rows)
+                    self.assertEqual(set(Mapping.objects.values_list('id', flat=True)), rows)
+        self.assertFalse(Concept.objects.filter(mnemonic='c1').exists())
+
+    def test_mappings_of_a_concept_update_and_retire_only_its_own(self):
+        concept = ConceptFactory(parent=self.source)
+        sibling_mapping = MappingFactory(
+            parent=self.source, from_concept=ConceptFactory(parent=self.source)).versioned_object
+        other_mapping, get_other_rows = self.get_rows_of_another_source()
+        other_rows = get_other_rows()
+        for mapping in (sibling_mapping, other_mapping):
+            for mapping_id in (mapping.mnemonic, mapping.id):
+                for action in ({'action': '__delete'}, {'map_type': 'NARROWER-THAN'}):
+                    with self.subTest(mapping=mapping.uri, mapping_id=mapping_id, action=action):
+                        response = self.send_with_mappings(
+                            'put', concept.uri, [{'id': mapping_id, 'pk': mapping.id, **action}])
+
+                        self.assertEqual(response.status_code, 400, response.data)
+                        self.assertEqual(get_other_rows(), other_rows)
+                        sibling_mapping.refresh_from_db()
+                        self.assertFalse(sibling_mapping.retired)
+                        self.assertEqual(sibling_mapping.versions.count(), 1)
 
     def test_post_400_with_mappings_everything_or_nothing(self):
         concepts_url = f"/orgs/{self.organization.mnemonic}/sources/{self.source.mnemonic}/concepts/"
@@ -2363,6 +2468,60 @@ class ConceptMappingsViewTest(OCLAPITestCase):
 
 
 class ConceptCascadeViewTest(OCLAPITestCase):
+    def test_a_collection_version_s_named_expansion_is_the_one_walked(self):
+        """Under a named expansion, $cascade walks that expansion, its hierarchy and its mappings; the version's own
+        route walks its default expansion."""
+        source = OrganizationSourceFactory()
+        parent, child, target = (ConceptFactory(parent=source) for _ in range(3))
+        child.parent_concepts.add(parent)
+        mapping = MappingFactory(from_concept=parent, to_concept=target, parent=source, map_type='Q-AND-A')
+        collection = OrganizationCollectionFactory(version='v1')
+        default = ExpansionFactory(collection_version=collection, mnemonic='default')
+        collection.expansion_uri = default.uri
+        collection.save()
+        default.concepts.add(target)
+        named = ExpansionFactory(collection_version=collection, mnemonic='named')
+        named.concepts.add(parent, child, target)
+        named.mappings.add(mapping)
+
+        def urls(path, query=''):
+            response = self.client.get(
+                f'{collection.uri}{path}concepts/{parent.mnemonic}/$cascade/?method=sourceToConcepts{query}')
+            self.assertEqual(response.status_code, 200, response.data)
+            return sorted(entry['url'] for entry in response.data['entry'])
+
+        find_expansion = CollectionVersionResourceRetrieveView.find_expansion
+        with patch.object(CollectionVersionResourceRetrieveView, 'find_expansion', autospec=True,
+                          side_effect=find_expansion) as found:
+            self.assertEqual(urls('expansions/named/'), sorted([parent.uri, child.uri, target.uri, mapping.uri]))
+        found.assert_called_once()  # the version looked up and checked once per request
+        self.assertEqual(urls(''), [parent.uri])  # the default expansion holds neither the child nor the mapping
+        self.assertEqual(self.client.get(
+            f'{collection.uri}expansions/unknown/concepts/{parent.mnemonic}/$cascade/').status_code, 404)
+        response = self.client.get(
+            f'{collection.uri}expansions/named/concepts/{parent.mnemonic}/$cascade/?method=sourceToConcepts'
+            '&view=hierarchy')
+        self.assertEqual(sorted(entry['url'] for entry in response.data['entry']['entries']),
+                         sorted([child.uri, target.uri, mapping.uri]))
+
+    def test_a_release_whose_child_links_to_an_older_row_of_its_parent(self):
+        """$cascade over a release in LOINC 2.81's shape: child's row links to a row of parent the release doesn't hold.
+        Each concept's release row is reached, down and up, flat and as a hierarchy."""
+        _, release, rows = release_with_a_link_to_an_older_row(released=True)
+        every_concept = sorted(row.versioned_object.uri for row in rows.values())  # $cascade lists versionless urls
+
+        def get(code, query):
+            response = self.client.get(f'{release.uri}concepts/{code}/$cascade/?method=sourceToConcepts&{query}')
+            self.assertEqual(response.status_code, 200, response.data)
+            return response.data
+
+        for code, query in (('top', 'cascadeLevels=*'), ('child', 'cascadeLevels=*&reverse=true')):
+            self.assertEqual(sorted(entry['url'] for entry in get(code, query)['entry']), every_concept, code)
+        for code, query, last in (('top', 'view=hierarchy', 'child'), ('child', 'view=hierarchy&reverse=true', 'top')):
+            [parent] = get(code, query)['entry']['entries']
+            self.assertEqual(parent['url'], rows['parent'].uri)  # the hierarchy view names the release's rows
+            self.assertEqual([entry['url'] for entry in parent['entries']], [rows[last].uri])
+
     def test_get_200_for_source_version(self):  # pylint: disable=too-many-statements
         source1 = OrganizationSourceFactory()
         source2 = OrganizationSourceFactory()
@@ -4010,6 +4169,31 @@ class ConceptNameRetrieveUpdateDestroyViewTest(OCLAPITestCase):
         self.assertEqual(self.concept.get_latest_version().prev_version.names.first().retired, False)
         self.assertEqual(self.concept.names.first().name, 'brar')
         self.assertEqual(self.concept.names.first().retired, False)
+
+    def test_a_label_stays_on_its_concept(self):
+        ConceptDescriptionFactory(concept=self.concept, name='desc', locale='en')
+        other = ConceptFactory(
+            public_access=ACCESS_TYPE_NONE, names=[ConceptNameFactory.build()],
+            descriptions=[ConceptDescriptionFactory.build()])
+        others = [other, other.get_latest_version()]
+
+        def get_labels():
+            return [list(labels.values()) for concept in others for labels in (concept.names, concept.descriptions)]
+
+        labels = get_labels()
+        for kind, field in (('names', 'name'), ('descriptions', 'description')):
+            for method in ('put', 'patch'):
+                for concept in others:
+                    text = f'{method} {concept.id}'
+                    with self.subTest(kind=kind, method=method, concept=concept.version):
+                        response = getattr(self.client, method)(
+                            f'{self.concept.url}{kind}/{getattr(self.concept, kind).first().id}/',
+                            {field: text, 'concept_id': concept.id, 'concept': concept.id},
+                            HTTP_AUTHORIZATION='Token ' + self.token)
+
+                        self.assertEqual(response.status_code, 200, response.data)
+                        self.assertEqual(get_labels(), labels)
+                        self.assertEqual([row.name for row in getattr(self.concept, kind).all()], [text])
 
     def test_put_200_name_type(self):
         self.assertEqual(self.concept.versions.count(), 1)

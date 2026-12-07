@@ -1,14 +1,16 @@
+import logging
 import uuid
 from collections import OrderedDict
+from datetime import timedelta
 
-from celery.states import FAILURE
+from celery.states import FAILURE, UNREADY_STATES
 from celery_once import AlreadyQueued
 from dirtyfields import DirtyFieldsMixin
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
-from django.db.models import UniqueConstraint, F, Max, Count, Q, OuterRef, Subquery, Exists
+from django.db.models import UniqueConstraint, F, Max, Count, Q, OuterRef, Subquery, Exists, Case, When, Func, Value
 from django.db.models.functions import Cast
 from django.utils import timezone
 from pydash import get, compact
@@ -19,8 +21,10 @@ from core.common.constants import HEAD, LATEST, VERSION_UNCOPYABLE_EXTRAS
 from core.common.fields import URIField
 from core.common.models import ConceptContainerModel, on_commit_reaching_write
 from core.common.tasks import update_mappings_source, index_source_concepts, index_source_mappings, \
-    sync_source_concept_vectors, index_source_public_access, index_dropped_source_children, update_active_count
+    sync_source_concept_vectors, index_source_public_access, index_dropped_source_children, update_active_count, \
+    populate_indexes, rebuild_indexes
 from core.common.utils import split_canonical, to_camel_case, chunks
+from core.common.utils import version_order_key
 from core.common.validators import validate_non_negative
 from core.concepts.models import ConceptName, Concept, HierarchicalConcepts
 from core.services.storages.postgres import PostgresQL
@@ -31,6 +35,8 @@ from core.sources.constants import SOURCE_TYPE, SOURCE_VERSION_TYPE, HIERARCHY_R
     ISOLATED_VERSION_TARGET_MISMATCH, CONTENT_TYPE_SUPPLEMENT, SUPPLEMENTS_REQUIRED, SUPPLEMENTS_FORMAT, \
     SEED_MEMBERS_WRITTEN, SEED_RELEASE_INDEXED, SEED_STAGE
 from core.tasks.models import Task
+
+logger = logging.getLogger('oclapi')
 
 
 class CloneLimitExceeded(Exception):
@@ -45,6 +51,12 @@ class CloneError(Exception):
     def __init__(self, errors):
         super().__init__('Clone failed.')
         self.errors = errors
+
+
+def supplements_base():
+    """The canonical URL of the code system a source's `supplements` names, without its |version: what a base's
+    supplements are found by (core.sources.supplements), as the source_supplements_base index holds it"""
+    return Func(F('supplements'), Value('|'), Value(1), function='split_part', output_field=models.TextField())
 
 
 class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
@@ -101,6 +113,11 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                           fields=['mnemonic', 'user', '-created_at'],
                           condition=(models.Q(organization__isnull=True, is_active=True, released=True))
                       ),
+                      # a supplement found by the code system it supplements (supplements_base)
+                      models.Index(
+                          supplements_base(), name='source_supplements_base',
+                          condition=Q(content_type=CONTENT_TYPE_SUPPLEMENT)
+                      ),
                   ] + ConceptContainerModel.Meta.indexes
         # + index on UPPER(mnemonic) in custom migration 0022
 
@@ -114,11 +131,20 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     supplements = URIField(null=True, blank=True, max_length=300)
     supplement_type = models.CharField(null=True, blank=True, max_length=50)
     supplement_global = models.BooleanField(null=True, blank=True, default=None)
+    # the code spaces it reserves for its users to define codes in, as [{pattern, display}]: FHIR's
+    # codesystem-reservedCodeSpace extension (core.sources.reserved_codes). Read only under FHIR's rules. Nothing but
+    # the FHIR workspace's loader writes it yet; not in the API's serializers
+    reserved_code_spaces = ArrayField(models.JSONField(), default=list, null=True, blank=True)
     collection_reference = models.CharField(null=True, blank=True, max_length=100)
     hierarchy_meaning = models.CharField(null=True, blank=True, max_length=50, choices=HIERARCHY_MEANINGS)
     case_sensitive = models.BooleanField(null=True, blank=True, default=None)
     compositional = models.BooleanField(null=True, blank=True, default=None)
     version_needed = models.BooleanField(null=True, blank=True, default=None)
+    # the version algorithm that ranks its versions (version_order_key: semver, integer, date, alpha, natural);
+    # empty: by when they were created. Read only by an expansion evaluation under FHIR's rules. Nothing writes it
+    # yet: the FHIR CodeSystem write will (from a code system's versionAlgorithm), then an API field, and each checks it
+    # is one of those codes. Until then a value that isn't one ranks as no algorithm a version fits does (order_key)
+    version_algorithm = models.TextField(null=True, blank=True)
     hierarchy_root = models.ForeignKey('concepts.Concept', null=True, blank=True, on_delete=models.SET_NULL)
     # what a version was seeded from, recorded once at creation; on HEAD, what an import last re-seeded it from
     seeded_from = models.JSONField(null=True, blank=True)
@@ -294,12 +320,14 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         self.supplements = head.supplements
         self.supplement_type = head.supplement_type
         self.supplement_global = head.supplement_global
+        self.reserved_code_spaces = list(head.reserved_code_spaces or [])
         self.collection_reference = head.collection_reference
         self.hierarchy_meaning = head.hierarchy_meaning
         self.hierarchy_root_id = head.hierarchy_root_id
         self.case_sensitive = head.case_sensitive
         self.compositional = head.compositional
         self.version_needed = head.version_needed
+        self.version_algorithm = head.version_algorithm
 
     @property
     def is_seeded_from_import(self):
@@ -486,6 +514,11 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     @property
     def is_supplement(self):
         return self.content_type == CONTENT_TYPE_SUPPLEMENT
+
+    @property
+    def declared_version_algorithm(self):
+        head = self.head
+        return (head.version_algorithm if head else self.version_algorithm) or None
 
     def clean(self):
         self.hierarchy_meaning = self.hierarchy_meaning or None
@@ -1293,6 +1326,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         from core.mappings.models import Mapping
         mappings = Mapping.objects.none()
         concepts = Concept.objects.filter(id=concept_to_clone.id)
+        stopped = False
         if kwargs:
             kwargs.pop('view', None)
             kwargs['repo_version'] = kwargs.get('repo_version') or concept_to_clone.parent
@@ -1301,15 +1335,20 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 max_results=None if resource_budget is None else resource_budget + 1,
                 max_results_strict=resource_budget is not None,
             )
-            concepts = result['concepts']
+            # one row of each concept: a version can hold two rows of one, and each is cloned from its HEAD. The
+            # root's own row first, so its equivalency mapping points at the row asked for
+            concepts = Concept.objects.filter(id__in=result['concepts'].order_by(
+                'versioned_object_id', Case(When(id=concept_to_clone.id, then=0), default=1), 'id'
+            ).distinct('versioned_object_id').values('id'))
             mappings = result['mappings']
+            stopped = result.get('truncated', False)  # the walk's early returns don't say
         if resource_budget is not None:
             concepts_count = concepts.count()
             requested = concepts_count + mappings.count()
             if compact((kwargs.get('equivalency_map_types') or '').split(',')):
                 requested += concepts_count  # clone_resources adds one equivalency mapping per cloned concept
-            if requested > resource_budget:
-                raise CloneLimitExceeded(resource_budget, requested)
+            if requested > resource_budget or stopped:  # a stopped walk is never cloned in part
+                raise CloneLimitExceeded(resource_budget, max(requested, resource_budget + 1))
         return self.clone_resources(user, concepts, mappings, **kwargs)
 
     def clone_mappings(self, cloned_mappings, user, update_count=True):
@@ -1484,18 +1523,91 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             id__in=Mapping.sources.through.objects.filter(source_id=self.id).values_list('mapping_id', flat=True)
         )
 
+    MAPPING_BREAKDOWN_FACETS = ('mapType', 'toConceptSource', 'fromConceptSource', 'updatedBy')
+    ABANDONED_TASK_AGE = timedelta(days=1)
+    INDEX_REFILL_TASKS = (populate_indexes.name, rebuild_indexes.name)
+
+    @property
+    def concepts_distribution(self):
+        return {'active': self.active_concepts, **self.get_cached_breakdown('concepts')}
+
     @property
     def mappings_distribution(self):
-        facets = self.get_mapping_facets()
+        return {'active': self.active_mappings, **self.get_cached_breakdown('mappings')}
 
+    def get_mappings_breakdown(self):
+        facets = self.get_mapping_facets(only=self.MAPPING_BREAKDOWN_FACETS)
         return {
-            'active': self.active_mappings,
             'retired': self.retired_mappings_count,
             'map_type': self._to_clean_facets(facets.mapType or []),
             'to_concept_source': self._to_clean_facets(facets.toConceptSource or []),
             'from_concept_source': self._to_clean_facets(facets.fromConceptSource or []),
             'contributors': self._to_clean_facets(facets.updatedBy or [])
         }
+
+    @property
+    def is_breakdown_cacheable(self):
+        return bool(self.released and not self.is_head)
+
+    def get_breakdown_cache(self, resources):
+        from core.repos.models import RepoCache
+        # the version's list cache key, so whatever clears its lists drops this too
+        return RepoCache(getattr(self, f'get_{resources}_cache_keys')()[0])
+
+    def get_cached_breakdown(self, resources):
+        """A release's breakdown is the same for every viewer until its members are recounted or indexed again."""
+        if not self.is_breakdown_cacheable:
+            return self.compute_breakdown(resources)
+        repo_cache = self.get_breakdown_cache(resources)
+        key = repo_cache.get_key()  # before anything it's computed from
+        cached = repo_cache.get(key) or {}
+        if cached and cached['active'] == getattr(self, f'active_{resources}'):
+            return cached['breakdown']
+        if self.is_index_changing(resources):  # read first: indexing can end while this is computed
+            return self.compute_breakdown(resources)
+        return self.compute_and_cache_breakdown(resources, key)
+
+    def compute_breakdown(self, resources):
+        return getattr(self, f'get_{resources}_breakdown')()
+
+    def compute_and_cache_breakdown(self, resources, key):
+        """Saves the breakdown, at a key read before it was computed, unless part of the index didn't answer"""
+        self.has_partial_facets = False
+        breakdown = self.compute_breakdown(resources)
+        if not self.has_partial_facets:
+            self.get_breakdown_cache(resources).save(
+                key, {'active': getattr(self, f'active_{resources}'), 'breakdown': breakdown})
+        return breakdown
+
+    def is_index_changing(self, resources):
+        """Whether the version, the index of these members or a whole index is still being written"""
+        if self.is_processing:
+            return True
+        task = getattr(self, f'get_index_{resources}_task')()
+        if task and task.state in UNREADY_STATES and task.created_at > timezone.now() - self.ABANDONED_TASK_AGE:
+            return True
+        return self.is_any_index_refilling()
+
+    @classmethod
+    def is_any_index_refilling(cls):
+        return Task.objects.filter(
+            name__in=cls.INDEX_REFILL_TASKS, state__in=UNREADY_STATES,
+            created_at__gt=timezone.now() - cls.ABANDONED_TASK_AGE).exists()
+
+    def warm_breakdown(self, resources):
+        """Caches a release's breakdown once its members are indexed, so its first viewer doesn't wait for it."""
+        try:
+            key = self.get_breakdown_cache(resources).get_key()
+            self.refresh_from_db(fields=['released', f'active_{resources}'])
+            if key and self.is_breakdown_cacheable and not self.is_any_index_refilling():
+                self.compute_and_cache_breakdown(resources, key)
+        except Exception:  # pylint: disable=broad-except
+            logger.exception('Could not cache the %s summary of source %s', resources, self.id)
+
+    @classmethod
+    def forget_breakdown(cls, resources, source_ids):
+        for source in cls.objects.filter(id__in=source_ids):
+            source.get_breakdown_cache(resources).forget()
 
     def _get_resource_facet_filters(self, filters=None):
         _filters = {
@@ -1542,3 +1654,26 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             sorted_facets[k] = other_facets[k]
 
         return sorted_facets
+
+    @classmethod
+    def newest_first(cls, versions):
+        """Versions of one source, newest first: by its declared version algorithm, else the most recently created;
+        HEAD, the working copy, first"""
+        heads = [version for version in versions if version.version == HEAD]
+        releases = [version for version in versions if version.version != HEAD]
+        algorithm = releases[0].declared_version_algorithm if releases else None
+        if algorithm:
+            key = version_order_key([version.version for version in releases], algorithm)
+            releases.sort(key=lambda version: (key(version.version), version.created_at, version.id), reverse=True)
+        else:
+            releases.sort(key=lambda version: (version.created_at, version.id), reverse=True)
+        return heads + releases
+
+    @classmethod
+    def rank_versions(cls, versions):
+        """{version id: its place, newest first (0)} among the versions given of its own source (newest_first)"""
+        by_source = {}
+        for version in versions:
+            by_source.setdefault(version.repository_key, []).append(version)
+        return {version.id: index for of_source in by_source.values()
+                for index, version in enumerate(cls.newest_first(of_source))}

@@ -33,6 +33,7 @@ from core.common.utils import write_export_file, web_url, get_resource_class_fro
 from core.concepts.embeddings import sync_concept_vectors
 from core.reports.models import ResourceUsageReport
 from core.sources.constants import SEED_MEMBERS_WRITTEN
+from core.side_effects import refuse
 from core.tasks.models import QueueOnceCustomTask, Task
 
 logger = get_task_logger(__name__)
@@ -156,11 +157,14 @@ def export_collection(self, version_id):
 
     version.add_processing(self.request.id)
 
-    if version.expansion_uri:
-        expansion = version.expansion
+    try:
+        expansion = version.expansion if version.expansion_uri else None
         if expansion:
             expansion.wait_until_processed()
-    try:
+            if expansion.build_failed_at:
+                # its members may be partial, so they aren't published until a re-evaluation succeeds
+                logger.info('Not exporting collection version %s: its expansion failed to build', version.version)
+                return
         logger.info('Found collection version %s.  Beginning export...', version.version)
         write_export_file(
             version,
@@ -234,13 +238,13 @@ def convert_references(self, user_id, collection_id, conversions):
 
 
 def __handle_save(instance):
-    if instance:
+    if instance and not refuse('search index write', instance):  # indexes from worker threads, past the guard
         registry.update(instance)
         registry.update_related(instance)
 
 
 def __handle_pre_delete(instance):
-    if instance:
+    if instance and not refuse('search index write', instance):
         registry.delete_related(instance)
 
 
@@ -529,9 +533,35 @@ def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False)
     from core.collections.models import Expansion
     expansion = Expansion.objects.filter(id=expansion_id).first()
     if expansion:
-        expansion.seed_children(index=index, force_reevaluate=force_reevaluate)
+        was_default = expansion.is_default
+        try:
+            expansion.seed_children(index=index, force_reevaluate=force_reevaluate)
+        except Exception:
+            try:
+                expansion.record_build_failed()
+            except Exception:  # pylint: disable=broad-except
+                # such as inside a transaction the failure broke, whose rollback decides the expansion's state
+                logger.exception('Could not record the failed build of expansion %s', expansion_id)
+            raise
+        expansion.clear_build_failed()
+        if force_reevaluate:
+            # while it's still processing: an export requested meanwhile waits for it, and its file is kept
+            expansion.delete_version_export()
         expansion.clear_processing(True)
         expansion.update_health()
+        expansion.update_collection_counts()
+        default = Expansion.get_default_of(expansion.collection_version_id)
+        if default and was_default != (default.id == expansion.id):
+            # switched while it was built, so the build wrote the references' results, or didn't, as it began
+            default.refresh_reference_results()
+
+
+@app.task(ignore_result=True)
+def refresh_reference_results(collection_version_id):
+    from core.collections.models import Expansion
+    expansion = Expansion.get_default_of(collection_version_id)
+    if expansion:
+        expansion.refresh_reference_results()
 
 
 @app.task(ignore_result=True)
@@ -846,6 +876,7 @@ def index_source_concepts(  # pylint: disable=too-many-arguments,too-many-locals
                 index_concepts(source, queryset, partial_doc, single_batch, parallel, prefetch, select_related)
         finally:
             source.clear_concepts_cache()
+        source.warm_breakdown('concepts')
 
 
 @app.task(bind=True, ignore_result=True)
@@ -1038,6 +1069,7 @@ def index_source_mappings(
                 parallel=parallel)
         finally:
             source.clear_mappings_cache()
+        source.warm_breakdown('mappings')
 
 
 @app.task(
@@ -1104,6 +1136,7 @@ def update_active_count(model, instance_id, field):
             if before != getattr(instance, field):
                 # an update, not a save: search documents hold no counts, so there's nothing to index
                 model.objects.filter(id=instance_id).update(**{field: getattr(instance, field)})
+                transaction.on_commit(lambda: instance.clear_counted_cache(field))
 
 
 @app.task(base=QueueOnceCustomTask, once=COUNT_TASK_ONCE)
@@ -1318,6 +1351,7 @@ def readd_references_to_expansion_on_references_removal(expansion_id, removed_re
         current = Task.objects.filter(id=get(current_task, 'request.id')).first()
         if current:
             current.clear_superseded_readd_references_tasks()
+        expansion.update_collection_counts()
 
 
 @app.task(ignore_result=True)
