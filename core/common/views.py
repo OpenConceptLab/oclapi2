@@ -1265,11 +1265,9 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         from core.collections.models import Collection
         from core.sources.models import Source
         for model in (Source, Collection):
-            viewable = model.get_viewable_versions_criteria(self.request.user)
-            if viewable is None:
+            ids = model.get_version_ids_hidden_by_head(self.request.user)
+            if ids is None:
                 return results
-            ids = list(model.objects.filter(
-                ~viewable, is_active=True, public_access__in=model.PUBLIC_ACCESS_VALUES).values_list('id', flat=True))
             if ids:
                 results = results.exclude(Q('term', repo_type=model.OBJECT_TYPE) & Q('ids', values=ids))
         return results

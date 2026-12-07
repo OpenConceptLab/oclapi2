@@ -1303,6 +1303,18 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         criteria = cls.get_viewable_versions_criteria(user)
         return queryset if criteria is None else queryset.filter(criteria)
 
+    @classmethod
+    def get_version_ids_hidden_by_head(cls, user):
+        """
+        The ids of the active versions with public access of their own that only their HEAD hides from `user`, or None
+        when `user` can view every version.
+        """
+        viewable = cls.get_viewable_versions_criteria(user)
+        if viewable is None:
+            return None
+        return list(cls.objects.filter(
+            ~viewable, is_active=True, public_access__in=cls.PUBLIC_ACCESS_VALUES).values_list('id', flat=True))
+
     def get_viewable_versions(self, user):
         """Its repository's versions that `user` can view."""
         return self.get_viewable(self.versions, user)
