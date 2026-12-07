@@ -105,3 +105,7 @@ FORCE_SYSTEM_VERSION = 'force-system-version'
 CHECK_SYSTEM_VERSION = 'check-system-version'
 DEFAULT_VALUESET_VERSION = 'default-valueset-version'
 PARAMETERS = (SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION)
+
+# an expansion that keeps two versions of one source apart (MemberVersions)
+VERSIONS_MATCH = 'versionsMatch'
+MEMBERSHIP_BATCH_SIZE = 5000
