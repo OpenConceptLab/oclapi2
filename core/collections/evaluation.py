@@ -249,6 +249,11 @@ class ExpansionEvaluation:
             return bool(Toggle.get(EXPANSION_FHIR_RULES_TOGGLE))
         return self._fhir_rules
 
+    @property
+    def knows_fhir_rules(self):
+        """Whether asking fhir_rules reads nothing: its caller gave it, or it was read already"""
+        return self._fhir_rules is not None or 'fhir_rules' in self.__dict__
+
     def resolve(self, klass, url, namespace=None, version=None):
         """
         (repo version, registry entry) for what a reference, a value set or a system-version entry names, with the
@@ -388,6 +393,15 @@ class CodeReferenceBatch:
     def concepts_of(version):
         concepts = version.concepts.all()
         return concepts.filter(id=F('versioned_object_id')) if version.is_head else concepts
+
+    def found_by_version(self, reference, versions):
+        """[(version, the id of the concept it finds there)] for a reference evaluate() took, in the versions it found
+        one in"""
+        code = decode_string(reference.code)
+        return [
+            (version, self.found[(version.id, code)]) for version in versions
+            if (version.id, code) in self.found and self.viewable.get(
+                (version.id, reference.evaluation.viewer_id(reference)))]
 
     def search(self, version, codes):
         """Each code's concept in the version, exactly: the newest, if it holds more than one"""

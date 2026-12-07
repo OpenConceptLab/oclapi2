@@ -202,12 +202,14 @@ class VersionAlgorithmTest(VersionRulesTestMixin, OCLTestCase):
         return [call.args[0] for call in toggle_get.call_args_list].count(EXPANSION_FHIR_RULES_TOGGLE)
 
     def test_the_toggle_is_read_only_for_a_wildcard_or_a_declared_algorithm(self):
-        self.reference(system=CODE_SYSTEM, version='1.2.0')
+        # 1.1.0, as the unversioned reference resolves to: two versions of one source would read it too
+        # (MemberVersions)
+        self.reference(system=CODE_SYSTEM, version='1.1.0')
         self.assertEqual(self.toggle_reads(self.expand), 0)
 
         Source.objects.filter(id=self.source.id).update(version_algorithm='semver')
         self.assertGreater(self.toggle_reads(self.expand), 0)
-        self.assertEqual(self.expand(), {'code1', 'code2', 'code3'})  # the toggle is off: by creation
+        self.assertEqual(self.expand(), {'code1'})  # the toggle is off: by creation
 
     def test_version_parameters_read_the_toggle_once_a_build_at_most(self):
         self.reference(system=CODE_SYSTEM, code='code1')
