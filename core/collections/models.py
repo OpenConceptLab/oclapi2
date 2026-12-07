@@ -917,16 +917,6 @@ class ConceptMembership(models.Model):
         'sources.Source', on_delete=models.DO_NOTHING, db_constraint=False, related_name='+')
 
 
-MAX_ROOTS_IN_QUERY = 1000
-
-def ids_of(resources, roots):
-    """The ids of the concepts or mappings (a queryset) whose versioned object is one of these. Many are compared here:
-    sent with the queries of each reference a build evaluates, they took minutes"""
-    if len(roots) <= MAX_ROOTS_IN_QUERY:
-        return list(resources.filter(versioned_object_id__in=roots).values_list('id', flat=True))
-    return [resource_id for resource_id, root in resources.values_list('id', 'versioned_object_id') if root in roots]
-
-
 class MemberVersions:
     """
     The source version that selected each concept member of an expansion, as FHIR's rules need it
@@ -1084,12 +1074,12 @@ class MemberVersions:
     def wanted(self, concepts, mappings):
         """Of what an include selected (querysets), what the build takes (`only`)"""
         return (concepts, mappings) if self.only is None else tuple(
-            found.model.objects.filter(id__in=ids_of(found, self.only[rel]))
+            found.model.objects.filter(id__in=found.model.ids_of(found, self.only[rel]))
             for rel, found in (('concepts', concepts), ('mappings', mappings)))
 
     def wanted_ids(self, concept_ids):
         return concept_ids if self.only is None else set(
-            ids_of(Concept.objects.filter(id__in=concept_ids), self.only['concepts']))
+            Concept.ids_of(Concept.objects.filter(id__in=concept_ids), self.only['concepts']))
 
     @cached_property
     def is_whole(self):
@@ -3660,7 +3650,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         with transaction.atomic():  # a re-add that runs again finds its includes by what's saved for them
             for saved, selected, roots in (
                     (reference.concepts, concepts, only['concepts']), (reference.mappings, mappings, only['mappings'])):
-                saved.remove(*ids_of(saved, roots))
+                saved.remove(*saved.model.ids_of(saved, roots))
                 saved.add(*selected)
 
     def delete_expressions(self, expressions):  # Deprecated: Old way, must use delete_references instead

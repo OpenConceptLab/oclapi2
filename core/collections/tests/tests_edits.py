@@ -541,7 +541,7 @@ class LargeExpansionTest(EditsTestMixin, OCLTestCase):
             self.assertTrue(statements)
             self.assertEqual([sql for sql in statements if 'NOT (' in sql or 'EXISTS' in sql], [])
 
-    @patch('core.collections.models.MAX_ROOTS_IN_QUERY', 1)
+    @patch('core.common.mixins.MAX_ROOTS_IN_QUERY', 1)
     def test_a_removal_s_task_sends_a_long_list_once(self):
         """Not with the queries of each reference left that it evaluates: none of these selects `alone`"""
         self.live_source()
