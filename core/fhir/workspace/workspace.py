@@ -10,7 +10,8 @@ from contextlib import contextmanager
 from django.conf import settings
 from django.db.models import Q
 
-from core.collections.constants import REFERENCE_VALUESET_LOOP, SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION
+from core.collections.constants import REFERENCE_VALUESET_LOOP, SYSTEM_VERSION, FORCE_SYSTEM_VERSION, \
+    CHECK_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.constants import VERSIONS_MATCH
 from core.collections.filters import CODE_PROPERTIES, OP_IN, OP_NOT_IN, declared_properties, listed
