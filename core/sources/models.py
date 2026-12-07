@@ -322,6 +322,14 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             for owner in ('organization_id', 'user_id'):
                 versions = versions.exclude(Exists(hidden_heads.filter(
                     mnemonic=OuterRef('mnemonic'), **{owner: OuterRef(owner)})))
+        return cls.split_version_names_by_access(versions, viewable)
+
+    @staticmethod
+    def split_version_names_by_access(versions, viewable):
+        """
+        Of these source versions' names, those a version `viewable` admits has, and by name, the sources whose version
+        of that name it doesn't admit, by owner: {name: {(owner type, owner): sources}}.
+        """
         shown, hidden = set(), {}
         for is_viewable, name, uri in versions.annotate(
                 _viewable=ExpressionWrapper(viewable, output_field=BooleanField())
