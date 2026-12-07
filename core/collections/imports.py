@@ -16,7 +16,7 @@ import. Without those rules a value set reference reads the imported version's d
       expansion built before OCL told the two apart recorded both as named;
   (2) nothing it recorded as unresolved is something the evaluation can now resolve: a URL it has content of its own
       for, or a repository a version parameter names;
-  (3) it kept versions apart (core.collections.member_versions), or used one version of each source;
+  (3) it kept versions apart (MemberVersions), or used one version of each source;
   (4) it read no other value set. An expansion records which value set versions it read, not what they held then, so
       nothing about what it took from them, however deep (the versions they used, their loops), can be checked: such
       an expansion is always evaluated again, from what those value sets hold now.
@@ -67,8 +67,8 @@ class EvaluatedImport:
     """
     An imported version's expansion as an evaluation in a rolled-back transaction built it, read before the rollback:
     what a value set reference reads in place of that expansion, and what reading it by version needs
-    (core.collections.member_versions.ImportedValueSet): its parameters, how it was built, the versions it recorded,
-    its members and their memberships
+    (MemberVersions in core.collections.models.ImportedValueSet): its parameters, how it was built, the versions it
+    recorded, its members and their memberships
     """
     id = None
 
@@ -234,7 +234,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
 
     def inner(self, version):
         """The imports of an imported version as its own evaluation here reads them, evaluating what can't be read as
-        it is: for its references evaluated again at another version (core.collections.member_versions)"""
+        it is: for its references evaluated again at another version (MemberVersions)"""
         if version.id not in self._inner:
             self._inner[version.id] = ValueSetImports(
                 self.evaluation, version, self.parameters_for(version), root=self.root,
@@ -367,7 +367,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
     def source_versions_used(self, version, stored):
         """The source versions its default expansion used: those it recorded, and, of a source it recorded nothing
         about (neither a version nor that it couldn't be resolved), those its references resolve to"""
-        from core.collections.member_versions import ImportedValueSet
+        from core.collections.models import ImportedValueSet
         from core.sources.models import Source
         used = stored.recorded_source_versions
         known = {used_version.repository_key for used_version in used} | {

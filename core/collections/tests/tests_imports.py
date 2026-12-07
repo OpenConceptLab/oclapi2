@@ -14,7 +14,7 @@ from core.collections.constants import (
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.health import ExpansionHealth
 from core.collections.imports import ValueSetImports
-from core.collections.member_versions import ImportedValueSet
+from core.collections.models import ImportedValueSet
 from core.collections.models import Collection, CollectionReference, ConceptMembership, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.collections.tests.tests_version_rules import VersionRulesTestMixin, CODE_SYSTEM, set_toggle
@@ -632,7 +632,7 @@ class UnrecordedVersionsTest(ImportsTestMixin, OCLTestCase):
 
 
 class VersionsApartTest(ImportsTestMixin, OCLTestCase):
-    """Imports read by version (core.collections.member_versions) under the expansion's version parameters"""
+    """Imports read by version (MemberVersions) under the expansion's version parameters"""
 
     def test_an_imports_references_evaluated_at_another_version_read_their_imports_under_the_parameters(self):
         """D includes the code system, C imports D, B intersects the code system with C, all stored from 1.2.0. The
