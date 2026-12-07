@@ -384,7 +384,7 @@ class ExpansionHealth:
             version for version in candidates if self.version_key(version) in containments.get(member_id, set())]
         recorded_in = self.member_versions.get(member_id)
         if not holders and recorded_in and not is_pinned and candidates and all(
-                map(self.is_evaluated_again, candidates)):
+                self.is_evaluated_again(version, reference_id) for version in candidates):
             # its own expansion needn't hold what that gave: judged by the source versions its memberships record
             holders = [self.membership_versions[_id] for _id in recorded_in & self.membership_versions.keys()]
             self.pinned_head_repositories.update(
@@ -480,14 +480,14 @@ class ExpansionHealth:
         return ValueSetImports(
             ExpansionEvaluation(fhir_rules=True), self.collection_version, self.expansion.parameters)
 
-    def is_evaluated_again(self, version):
-        """Whether the build evaluated this value set version again under FHIR's rules rather than read its default
-        expansion as it was: then that expansion needn't hold what a reference to it took. As the build recorded it;
-        for one built before it did, as a build now would (ValueSetImports.is_stable)"""
+    def is_evaluated_again(self, version, reference_id):
+        """Whether the build evaluated this value set version again for the reference under FHIR's rules rather than
+        read its default expansion as it was: then that expansion needn't hold what the reference took. As the build
+        recorded it; for one built before it did, as a build now would (ValueSetImports.is_stable)"""
         if self.version_key(version)[0] != 'collection':
             return False
-        if self.expansion.evaluated_again_ids is not None:  # as its builds recorded
-            return version.id in self.expansion.evaluated_again_ids
+        if self.expansion.evaluated_again is not None:  # as its build recorded
+            return version.id in self.expansion.evaluated_again.get(str(reference_id), [])
         if version.id not in self._evaluated_again:
             stored = self.imports.default_expansion(version)
             self._evaluated_again[version.id] = bool(stored) and not self.imports.is_stable(version, stored)

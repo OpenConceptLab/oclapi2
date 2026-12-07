@@ -1005,6 +1005,7 @@ class MemberVersions:
         self.captured = []  # (version, ids of the concepts it added) for each include while undecided
         self.heads = {}  # source: its HEAD's id
         self.imports = {}  # value set version id: its ImportedValueSet
+        self.evaluated_again = {}  # reference id: the ids of the value set versions it read evaluated again
         if expansion.versions_apart or evaluation.knows_fhir_rules or self.versions_match or any(
                 reference.valueset for reference in references):
             self.decide()
@@ -1099,26 +1100,26 @@ class MemberVersions:
             version.references.exclude(id__in=self.given_ids).exists())
 
     def finish(self):
-        """Records how the build went, for health (Expansion.built_under_fhir_rules, evaluated_again_ids). A whole build
-        sets both; an edit under other rules than the members' (not a removal's, which leaves the rest) makes the first
-        not known; one under the rules adds the imports it evaluated again to the second. A whole build that met nothing
-        the rules could change also records whether it kept versions apart"""
+        """Records how the build went, for health (Expansion.built_under_fhir_rules, evaluated_again). A whole build
+        sets both. An edit under other rules than the members' (not a removal's, which leaves the rest) makes the
+        first not known, and records the second for references that have no record: one the build recorded keeps it,
+        as its members are that build's. A whole build that met nothing the rules could change also records whether it
+        kept versions apart"""
         if self.evaluation.is_request_time:
             return
         expansion = self.expansion
-        again = {imported.collection_version.id for imported in self.imports.values() if imported.expansion.id is None}
+        again = {reference_id: sorted(ids) for reference_id, ids in self.evaluated_again.items()}
         fields = {}
         if self.is_whole:
-            followed = bool(self.evaluation.fhir_rules if self.on is None else self.on)
-            fields = {'built_under_fhir_rules': followed, 'evaluated_again_ids': sorted(again)}
+            fields = {'built_under_fhir_rules': bool(self.evaluation.fhir_rules), 'evaluated_again': again}
         else:
-            # the rules it followed, if it asked: for memberships, or for version parameters (Expansion.add_references)
-            followed = self.on if self.on is not None else (
-                bool(self.evaluation.fhir_rules) if self.evaluation.knows_fhir_rules else None)
+            # the rules its version parameters followed, if it asked (Expansion.add_references): its memberships may
+            # follow OCL's own, as an edit of one built without them does (MemberVersions.decide)
+            followed = bool(self.evaluation.fhir_rules) if self.evaluation.knows_fhir_rules else None
             if followed is not None and not self.only and expansion.built_under_fhir_rules not in (None, followed):
                 fields['built_under_fhir_rules'] = None
-            if again and expansion.evaluated_again_ids is not None:
-                fields['evaluated_again_ids'] = sorted(again.union(expansion.evaluated_again_ids))
+            if expansion.evaluated_again is not None and set(again) - set(expansion.evaluated_again):
+                fields['evaluated_again'] = {**again, **expansion.evaluated_again}
         fields = {name: value for name, value in fields.items() if getattr(expansion, name) != value}
         if fields:
             for name, value in fields.items():
@@ -1355,6 +1356,8 @@ class MemberVersions:
                 if key not in self.imports:
                     self.imports[key] = ImportedValueSet(self, version, expansion, imports)
                 found.append(self.imports[key])
+                if expansion.id is None:  # an EvaluatedImport: evaluated again, not read as it was
+                    self.evaluated_again.setdefault(str(reference.id), set()).add(version.id)
         return found
 
     def import_versions(self, reference):
@@ -3363,12 +3366,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     # build recorded (MemberVersions.finish). A removal leaves it, though one without the rules clears versions_apart;
     # another edit under other rules makes it null. Null: not known, so versions_apart says, as before it was recorded
     built_under_fhir_rules = models.BooleanField(null=True, blank=True)
-    # the value set versions its builds under FHIR's rules evaluated again rather than read their default expansions as
-    # they were (ValueSetImports.expansion_of). Null: not recorded (built before it was)
-    evaluated_again_ids = ArrayField(models.IntegerField(), null=True, blank=True)
+    # {reference id: the value set versions its build under FHIR's rules evaluated again for it, rather than read their
+    # default expansions as they were (ValueSetImports.expansion_of)}. Null: not recorded (built before it was)
+    evaluated_again = models.JSONField(null=True, blank=True)
     SEPARATELY_WRITTEN_FIELDS = (
         *HEALTH_FIELDS, 'deleted_locked_repo_versions', 'build_failed_at', 'versions_apart', 'built_under_fhir_rules',
-        'evaluated_again_ids')
+        'evaluated_again')
 
     @property
     def is_head(self):

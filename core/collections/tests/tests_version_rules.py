@@ -515,6 +515,21 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         self.assertIsNone(expansion.built_under_fhir_rules)
         self.assertEqual(ExpansionHealth(expansion).resolved_versions[added.id], [self.v100])
 
+    def test_an_add_whose_parameters_follow_other_rules_than_the_build_is_read_as_the_switch_says(self):
+        """Built without the rules, its force-system-version stored; with the switch on, an add applies it, though its
+        memberships follow OCL's own (MemberVersions.decide): its members are now of both, read as the switch says"""
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        self.reference(system=CODE_SYSTEM, version='1.0.0')
+        self.expand(OFF, **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'})
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        added = self.reference(system=CODE_SYSTEM, version='1.0.0', code='code3')  # only 1.2.0 holds code3
+        self.expansion.add_references([added], index=False)
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertIn('code3', set(expansion.concepts.values_list('mnemonic', flat=True)))
+        self.assertIsNone(expansion.built_under_fhir_rules)
+        self.assertEqual(ExpansionHealth(expansion).resolved_versions[added.id], [self.v120])
+
     def test_health_reads_a_build_without_the_rules_so_whatever_the_switch_says_now(self):
         """Its force-system-version was stored, not applied: with the switch on now, it doesn't take the 1.0.0
         reference to 1.2.0"""

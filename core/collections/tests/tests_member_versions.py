@@ -1049,10 +1049,11 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
         self.make_default()
         self.value_set({})
-        self.reference(system=None, valueset=[VALUE_SET])
+        reference = self.reference(system=None, valueset=[VALUE_SET])
         self.build(**{'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
         expansion = Expansion.objects.get(id=self.expansion.id)
-        self.assertEqual(expansion.evaluated_again_ids, [Collection.objects.get(canonical_url=VALUE_SET).id])
+        self.assertEqual(
+            expansion.evaluated_again, {str(reference.id): [Collection.objects.get(canonical_url=VALUE_SET).id]})
         classes = ExpansionHealth(expansion).classify('concepts')
         self.assertEqual({classes[self.rows[code].id][0] for code in ('code2', 'code3')}, {RELEASE})
 
@@ -1087,12 +1088,19 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
         value_set = self.value_set({'version': '1.0.0'})
         self.reference(system=None, valueset=[VALUE_SET])
         self.build()
-        self.assertEqual(Expansion.objects.get(id=self.expansion.id).evaluated_again_ids, [])
+        self.assertEqual(Expansion.objects.get(id=self.expansion.id).evaluated_again, {})
         self.value_set({'version': '1.0.0', 'code': 'code1'}, url=OTHER_VALUE_SET)
         CollectionReference.objects.filter(collection=value_set).delete()
         self.reference(collection=value_set, system=None, valueset=[OTHER_VALUE_SET])
         self.build(expansion=value_set.expansion)
         classes = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).classify('concepts')
+        self.assertEqual(classes[self.rows['code3'].id][0], MISMATCH)
+        # an exclusion added since, which a build evaluates it again for, doesn't make the include's reading its own
+        exclusion = self.reference(version='1.0.0', code='code2', valueset=[VALUE_SET], include=False)
+        self.expansion.add_references([exclusion], index=False, evaluation=ON)
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertEqual(set(expansion.evaluated_again), {str(exclusion.id)})
+        classes = ExpansionHealth(expansion).classify('concepts')
         self.assertEqual(classes[self.rows['code3'].id][0], MISMATCH)
 
     def assert_dropped_member_is_out_of_date(self, **parameters):
