@@ -20,8 +20,8 @@ from rest_framework.exceptions import APIException
 
 from core.capabilities.constants import IMPORTS_FILE_SIZE_CAPABILITY_ID
 from core.capabilities.policy import get_capability_policy
-from core.common.exceptions import Http400
 from core.common.utils import is_zip_file
+from core.importers.models import BaseImporter
 from core.users.constants import BULK_IMPORT_ADVANCED_PERMISSION, BULK_IMPORT_PRIORITY_PERMISSION
 
 KB = 1024
@@ -142,54 +142,10 @@ def enforce_import_request_limits(request, any_owner=False):
     return check_import_payload(request, any_owner)
 
 
-def get_import_lines(content):
-    """
-    The lines an importer reads `content` as. One that isn't JSON is left out: it fails the import. One nested too
-    deeply to read here is refused: the import might still read it, and nothing would have said whose content it writes.
-    """
-    if isinstance(content, str):
-        content = content.splitlines()
-    for line in content if isinstance(content, list) else []:
-        if isinstance(line, str):
-            try:
-                line = json.loads(line)
-            except ValueError:
-                continue
-            except RecursionError as ex:
-                raise Http400('A line is nested too deeply.') from ex
-        if isinstance(line, dict):
-            yield line
-
-
-def get_import_line_org(line):
-    """
-    The mnemonic of the organization whose repository `line` writes to, as its importer finds that repository
-    (BaseResourceImporter.get_owner_type_filter, ReferenceImporter.get_queryset). None for a user's.
-    """
-    if str(line.get('type')).lower() == 'reference' and not line.get('collection'):
-        path = str(line.get('collection_url')).split('/')
-        return path[2] if path[:2] == ['', 'orgs'] and len(path) > 2 else None
-    owner = line.get('owner')
-    return None if owner is None or str(line.get('owner_type')).lower() == 'user' else str(owner)
-
-
-def get_import_owners(user, content):
-    """
-    Whose content an import writes: each of `user`'s organizations its lines name, and `user` for any other line, be it
-    their own content, a line they may not import or the content of an organization the import itself creates. An
-    Organization line writes no content: it creates an organization, or deletes one, which no file size changes.
-    """
-    organizations = {organization.mnemonic: organization for organization in user.organizations.all()}
-    owners = {}
-    for line in get_import_lines(content):
-        if str(line.get('type')).lower() != 'organization':
-            owners[organizations.get(get_import_line_org(line), user)] = True
-    return list(owners) or [user]
-
-
 def check_import_owners(user, size_bytes, content):
     """Once an import's content is read: whether the policy refuses it for the owners whose content its lines write."""
-    refusal = get_capability_policy().get_import_refusal(user, size_bytes, lambda: get_import_owners(user, content))
+    refusal = get_capability_policy().get_import_refusal(
+        user, size_bytes, lambda: BaseImporter.get_owners(user, content))
     if refusal is not None:
         raise ImportLimitError(refusal)
 
