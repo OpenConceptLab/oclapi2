@@ -1099,17 +1099,34 @@ class MemberVersions:
             version.references.exclude(id__in=self.given_ids).exists())
 
     def finish(self):
-        """Of a whole build, records whether it followed the rules (Expansion.built_under_fhir_rules), and, when it met
-        nothing they could change, whether it kept versions apart"""
-        if self.evaluation.is_request_time or not self.is_whole:
+        """Records how the build went, for health (Expansion.built_under_fhir_rules, evaluated_again_ids). A whole build
+        sets both; an edit under other rules than the members' (not a removal's, which leaves the rest) makes the first
+        not known; one under the rules adds the imports it evaluated again to the second. A whole build that met nothing
+        the rules could change also records whether it kept versions apart"""
+        if self.evaluation.is_request_time:
             return
-        followed = bool(self.evaluation.fhir_rules if self.on is None else self.on)
-        if self.expansion.built_under_fhir_rules is not followed:
-            self.expansion.built_under_fhir_rules = followed
-            Expansion.objects.filter(id=self.expansion.id).update(built_under_fhir_rules=followed)
-        if self.on is None:
-            built_under = False if followed else None
-            if self.expansion.versions_apart is not built_under:
+        expansion = self.expansion
+        again = {imported.collection_version.id for imported in self.imports.values() if imported.expansion.id is None}
+        fields = {}
+        if self.is_whole:
+            followed = bool(self.evaluation.fhir_rules if self.on is None else self.on)
+            fields = {'built_under_fhir_rules': followed, 'evaluated_again_ids': sorted(again)}
+        else:
+            # the rules it followed, if it asked: for memberships, or for version parameters (Expansion.add_references)
+            followed = self.on if self.on is not None else (
+                bool(self.evaluation.fhir_rules) if self.evaluation.knows_fhir_rules else None)
+            if followed is not None and not self.only and expansion.built_under_fhir_rules not in (None, followed):
+                fields['built_under_fhir_rules'] = None
+            if again and expansion.evaluated_again_ids is not None:
+                fields['evaluated_again_ids'] = sorted(again.union(expansion.evaluated_again_ids))
+        fields = {name: value for name, value in fields.items() if getattr(expansion, name) != value}
+        if fields:
+            for name, value in fields.items():
+                setattr(expansion, name, value)
+            Expansion.objects.filter(id=expansion.id).update(**fields)
+        if self.is_whole and self.on is None:
+            built_under = False if expansion.built_under_fhir_rules else None
+            if expansion.versions_apart is not built_under:
                 self.set_versions_apart(built_under)
 
     def set_versions_apart(self, value):
@@ -3342,11 +3359,16 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     # which rules it was built under (MemberVersions). Null: not FHIR's. False: FHIR's, with one
     # version of each source. True: FHIR's, with its concept members recorded by source version (ConceptMembership)
     versions_apart = models.BooleanField(null=True, blank=True)
-    # whether its last whole build followed FHIR's rules (MemberVersions.finish). An edit leaves it, though one without
-    # the rules clears versions_apart. Null: not recorded (built before it was), so versions_apart says
+    # whether its members are those of builds that followed FHIR's rules (True) or OCL's own (False), as its last whole
+    # build recorded (MemberVersions.finish). A removal leaves it, though one without the rules clears versions_apart;
+    # another edit under other rules makes it null. Null: not known, so versions_apart says, as before it was recorded
     built_under_fhir_rules = models.BooleanField(null=True, blank=True)
+    # the value set versions its builds under FHIR's rules evaluated again rather than read their default expansions as
+    # they were (ValueSetImports.expansion_of). Null: not recorded (built before it was)
+    evaluated_again_ids = ArrayField(models.IntegerField(), null=True, blank=True)
     SEPARATELY_WRITTEN_FIELDS = (
-        *HEALTH_FIELDS, 'deleted_locked_repo_versions', 'build_failed_at', 'versions_apart', 'built_under_fhir_rules')
+        *HEALTH_FIELDS, 'deleted_locked_repo_versions', 'build_failed_at', 'versions_apart', 'built_under_fhir_rules',
+        'evaluated_again_ids')
 
     @property
     def is_head(self):
@@ -4825,13 +4847,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     @cached_property
     def built_version_rules(self):
-        """version_rules as its build applied them: under FHIR's rules, whatever the switch says now, for one whose last
-        whole build followed them, else as the switch says. An edit since, with the switch off, doesn't change which:
-        it leaves the members that build made"""
-        built_under = self.versions_apart is not None if self.built_under_fhir_rules is None else \
-            self.built_under_fhir_rules
+        """version_rules as its builds applied them, whatever the switch says now: FHIR's or OCL's own, as
+        built_under_fhir_rules records. Not known, FHIR's for one that keeps them (versions_apart), else as the switch
+        says"""
+        if self.built_under_fhir_rules is None:
+            fhir_rules = True if self.versions_apart is not None else None
+        else:
+            fhir_rules = self.built_under_fhir_rules
         return VersionRules.of(
-            self, ExpansionEvaluation(fhir_rules=True if built_under else None),
+            self, ExpansionEvaluation(fhir_rules=fhir_rules),
             system_version_differs=True, falls_back=self.system_versions_that_fall_back)
 
     def get_source_versions_given(self, reference):

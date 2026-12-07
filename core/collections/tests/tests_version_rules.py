@@ -8,6 +8,7 @@ where an expansion evaluates as it always has. The code system is the HL7 Termin
 import importlib
 from functools import partial
 
+from django.apps import apps as django_apps
 from django.db.migrations import RunSQL
 from mock import patch
 
@@ -499,6 +500,42 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         # a whole build without the rules records that
         self.expand(OFF)
         self.assertIs(Expansion.objects.get(id=expansion.id).built_under_fhir_rules, False)
+
+    def test_an_add_under_other_rules_than_the_build_is_read_as_the_switch_says(self):
+        """Built under the rules, then given a reference with the switch off: its members are now of both, so health
+        reads it as the switch says, as before the build's rules were recorded"""
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        self.reference(system=CODE_SYSTEM, version='1.0.0')
+        self.expand(ON, **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'})
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        added = self.reference(system=CODE_SYSTEM, version='1.0.0', code='code1')
+        self.expansion.add_references([added], index=False)
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertIsNone(expansion.built_under_fhir_rules)
+        self.assertEqual(ExpansionHealth(expansion).resolved_versions[added.id], [self.v100])
+
+    def test_health_reads_a_build_without_the_rules_so_whatever_the_switch_says_now(self):
+        """Its force-system-version was stored, not applied: with the switch on now, it doesn't take the 1.0.0
+        reference to 1.2.0"""
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        reference = self.reference(system=CODE_SYSTEM, version='1.0.0')
+        self.reference(system=CODE_SYSTEM)  # the latest release, 1.2.0
+        self.expand(OFF, **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'})
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertIs(expansion.built_under_fhir_rules, False)
+        self.assertEqual(ExpansionHealth(expansion).resolved_versions[reference.id], [self.v100])
+
+    def test_the_migration_records_an_expansion_that_keeps_the_rules_as_built_under_them(self):
+        migration = importlib.import_module('core.collections.migrations.0082_expansion_build_record')
+        built = {
+            apart: ExpansionFactory(collection_version=self.collection, mnemonic=f'm-{apart}', versions_apart=apart)
+            for apart in (True, False, None)}
+        migration.record_rules_built(django_apps, None)
+        self.assertEqual({apart: Expansion.objects.get(id=expansion.id).built_under_fhir_rules
+                          for apart, expansion in built.items()}, {True: True, False: True, None: None})
 
     def test_a_failed_check_is_its_own_health_reason(self):
         reference = self.reference(system=CODE_SYSTEM, version='1.2.0')

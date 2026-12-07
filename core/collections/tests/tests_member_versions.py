@@ -21,7 +21,7 @@ from core.collections.evaluation import ExpansionEvaluation
 from core.collections.health import ExpansionHealth, RELEASE, AMBIGUOUS, MISMATCH
 from core.collections.constants import VERSIONS_MATCH
 from core.collections.models import ImportedValueSet, MemberVersions
-from core.collections.models import CollectionReference, ConceptMembership, Expansion, ExpansionParameters
+from core.collections.models import Collection, CollectionReference, ConceptMembership, Expansion, ExpansionParameters
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.collections.tests.tests_version_rules import HoldersEvaluation
 from core.common.checksums import get_source_key
@@ -38,6 +38,7 @@ from core.users.tests.factories import UserProfileFactory
 
 CODE_SYSTEM = 'http://example.org/CodeSystem/overload'
 VALUE_SET = 'http://example.org/ValueSet/overload-import'
+OTHER_VALUE_SET = 'http://example.org/ValueSet/overload-other'
 MEMBERSHIPS_TABLE = ConceptMembership._meta.db_table  # pylint: disable=protected-access
 ON = ExpansionEvaluation(fhir_rules=True)
 OFF = ExpansionEvaluation(fhir_rules=False)
@@ -1050,7 +1051,9 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
         self.value_set({})
         self.reference(system=None, valueset=[VALUE_SET])
         self.build(**{'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
-        classes = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).classify('concepts')
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertEqual(expansion.evaluated_again_ids, [Collection.objects.get(canonical_url=VALUE_SET).id])
+        classes = ExpansionHealth(expansion).classify('concepts')
         self.assertEqual({classes[self.rows[code].id][0] for code in ('code2', 'code3')}, {RELEASE})
 
         Source.objects.filter(id=self.v1.id).update(public_access=ACCESS_TYPE_NONE, organization=OrganizationFactory())
@@ -1074,6 +1077,23 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
 
     def test_a_parameter_that_leaves_the_import_as_it_is_doesnt_hide_it(self):
         self.assert_dropped_member_is_out_of_date(**{'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
+
+    def test_an_import_read_as_it_was_is_read_so_when_its_value_set_now_imports_another(self):
+        """The build read the value set's expansion as it was. Rebuilt since to import another value set, which a build
+        now would evaluate again, it no longer holds code3: health reads the import as the build did
+        (Expansion.evaluated_again_ids), so code3 is still out of date"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.make_default()
+        value_set = self.value_set({'version': '1.0.0'})
+        self.reference(system=None, valueset=[VALUE_SET])
+        self.build()
+        self.assertEqual(Expansion.objects.get(id=self.expansion.id).evaluated_again_ids, [])
+        self.value_set({'version': '1.0.0', 'code': 'code1'}, url=OTHER_VALUE_SET)
+        CollectionReference.objects.filter(collection=value_set).delete()
+        self.reference(collection=value_set, system=None, valueset=[OTHER_VALUE_SET])
+        self.build(expansion=value_set.expansion)
+        classes = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).classify('concepts')
+        self.assertEqual(classes[self.rows['code3'].id][0], MISMATCH)
 
     def assert_dropped_member_is_out_of_date(self, **parameters):
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)

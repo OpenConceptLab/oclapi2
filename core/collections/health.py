@@ -481,10 +481,13 @@ class ExpansionHealth:
             ExpansionEvaluation(fhir_rules=True), self.collection_version, self.expansion.parameters)
 
     def is_evaluated_again(self, version):
-        """Whether a build under FHIR's rules evaluates this value set version again rather than read its default
-        expansion as it is (ValueSetImports.is_stable): then that expansion needn't hold what a reference to it took"""
+        """Whether the build evaluated this value set version again under FHIR's rules rather than read its default
+        expansion as it was: then that expansion needn't hold what a reference to it took. As the build recorded it;
+        for one built before it did, as a build now would (ValueSetImports.is_stable)"""
         if self.version_key(version)[0] != 'collection':
             return False
+        if self.expansion.evaluated_again_ids is not None:  # as its builds recorded
+            return version.id in self.expansion.evaluated_again_ids
         if version.id not in self._evaluated_again:
             stored = self.imports.default_expansion(version)
             self._evaluated_again[version.id] = bool(stored) and not self.imports.is_stable(version, stored)
