@@ -329,7 +329,9 @@ def write_export_file(
                 shutil.rmtree(tmp_dir_path, ignore_errors=True)
         if written or attempt:
             return
-        version.refresh_from_db()
+        # read again whole, its key too: the change may also have given it another default expansion, to wait for
+        version = type(version).objects.get(id=version.id)
+        version.wait_until_exportable()
 
 
 def _write_export_file(

@@ -6734,6 +6734,42 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         Collection.objects.filter(id=self.version.id).update(expansion_uri=earlier.uri)
         self.assertFalse(Collection.objects.get(id=self.version.id).has_export())
 
+    def test_a_release_that_also_changes_the_default_replaces_the_export_it_deletes(self):
+        # the new default has no export of its own, but the one the version served is deleted
+        self.upload_exports()
+        later = ExpansionFactory(collection_version=self.version)
+
+        self.put_version({'released': True, 'expansion_url': later.uri})
+
+        self.assertEqual(self.stored_keys(), [])
+        self.assert_export_queued()
+
+    def test_an_export_written_across_a_release_and_a_new_default_is_written_again_for_it(self):
+        later = ExpansionFactory(collection_version=self.version)
+        read = Collection.objects.get(id=self.version.id)
+        Collection.objects.filter(id=self.version.id).update(released=True, expansion_uri=later.uri)
+        waited_for = []
+
+        with patch('core.collections.models.Expansion.wait_until_processed', autospec=True,
+                   side_effect=lambda expansion: waited_for.append(expansion.id)):
+            write_export_file(
+                read, 'collection', 'core.collections.serializers.CollectionVersionExportSerializer', Mock(), 0)
+
+        # once the new default is built, under its key, saying it's released
+        self.assertEqual(waited_for, [later.id])
+        self.assertTrue(Collection.objects.get(id=self.version.id).has_export())
+        self.assertTrue(self.stored_export_says_released())
+
+    def test_an_export_that_cannot_be_looked_for_is_deleted_all_the_same(self):
+        self.upload_exports()
+
+        with patch('core.services.storages.cloud.aws.S3.has_path', side_effect=Exception('listing failed')):
+            self.put_version({'released': True})
+
+        # it can't be told whether there was one, so a new one is queued
+        self.assertEqual(self.stored_keys(), [])
+        self.assert_export_queued()
+
     def test_other_edits_keep_the_export(self):
         keys = self.upload_exports()
 

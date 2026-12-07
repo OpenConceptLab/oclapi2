@@ -1184,18 +1184,26 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
     def delete_export_made_before_release_change(self):
         """
         A version's export says whether it's released, and it's served whatever its date, so once a release or an
-        un-release is saved, every export it can serve that was made before is deleted. True when it had one to serve
+        un-release is saved, every export it can serve that was made before is deleted. True when there was one, of any
+        expansion it has: the release may also have changed its default
         """
         try:
-            had_export = self.has_export()
             service = get_export_service()
+            had_export = False
             for prefix, key_pattern in self.get_servable_export_key_prefixes():
+                try:
+                    had_export = service.has_path(prefix, key_pattern=key_pattern) or had_export
+                except Exception:  # pylint: disable=broad-except
+                    had_export = True  # it can't be told: there may be one, and the others are deleted all the same
                 service.delete_objects(prefix, key_pattern=key_pattern)
             return had_export
         except Exception:  # pylint: disable=broad-except
             # the change stays saved; the export is made again once it's deleted
             logger.exception('Deleting the export of %s after its release changed failed', self.uri)
             return False
+
+    def wait_until_exportable(self):
+        """Waits until what its export lists is all there: a source version's is"""
 
     def queue_export(self, user=None):
         """Queues a new export of this version. False when one is already queued or being made, or it can't be"""
