@@ -7,13 +7,14 @@ from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, RESOURCE_VER
 from core.collections.dry_runs import ExpansionDryRun
 from core.collections.evaluation import ExpansionEvaluation, EvaluationTooCostly
 from core.collections.filters import compile_regex, FilterRegexError, value_texts, display_expression, HIERARCHY_OPS, \
-    fhir_spelling, DatabaseFilter
+    DatabaseFilter
 from core.collections.models import CollectionReference, Collection
 from core.collections.parsers import CollectionReferenceExpressionStringParser
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.collections.tests.tests import search_options_toggle
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
+from core.common.utils import fhir_spelling
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, ConceptDescriptionFactory, \

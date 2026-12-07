@@ -35,7 +35,7 @@ REFERENCE_VERSION_NOT_HELD = 'resource_version_not_held'
 REFERENCE_VALUESET_NOT_FOUND = 'valueset_not_found'
 REFERENCE_VALUESET_NOT_EXPANDED = 'valueset_not_expanded'
 # under FHIR's rules: evaluating the value set leads back to one being evaluated, or to itself
-# (core.collections.imports)
+# (ValueSetImports)
 REFERENCE_VALUESET_LOOP = 'valueset_loop'
 # its filter names a property or op OCL can't apply, so OCL couldn't evaluate it: not one that matched nothing
 REFERENCE_FILTER_NOT_APPLIED = 'filter_not_applied'
@@ -114,3 +114,11 @@ FORCE_SYSTEM_VERSION = 'force-system-version'
 CHECK_SYSTEM_VERSION = 'check-system-version'
 DEFAULT_VALUESET_VERSION = 'default-valueset-version'
 PARAMETERS = (SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION)
+
+# an expansion that keeps two versions of one source apart (MemberVersions)
+VERSIONS_MATCH = 'versionsMatch'
+MEMBERSHIP_BATCH_SIZE = 5000
+
+# what an import evaluated again records that the importer's version parameters can cause, and so recorded on the
+# importer too
+PROPAGATED_TYPES = ('reference.system', 'reference.valueset', VERSION_CHECK_FAILED_TYPE)
