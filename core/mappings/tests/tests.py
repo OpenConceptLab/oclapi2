@@ -158,6 +158,26 @@ class MappingTest(OCLTestCase):
             'User'
         )
 
+    def test_persist_new_never_takes_the_id_of_a_row(self):
+        other = MappingFactory().versioned_object
+        source = OrganizationSourceFactory()
+        concept = ConceptFactory(parent=source)
+        rows = Mapping.objects.filter(versioned_object_id=other.id).order_by('id')
+        other_rows = list(rows.values())
+        self.assertEqual(len(other_rows), 2)
+
+        for key in ('id', 'pk'):
+            for map_type in (None, f'Same As {key}'):
+                with self.subTest(key=key, is_valid=bool(map_type)):
+                    mapping = Mapping.persist_new({
+                        key: other.id, 'map_type': map_type, 'parent_id': source.id,
+                        'from_concept_url': concept.uri, 'to_concept_url': concept.uri,
+                    }, source.created_by)
+
+                    self.assertEqual(bool(mapping.errors), not map_type)
+                    self.assertNotEqual(mapping.id, other.id)
+                    self.assertEqual(list(rows.values()), other_rows)
+
     def test_persist_new(self):
         source = OrganizationSourceFactory(version=HEAD)
         concept1 = ConceptFactory(parent=source)

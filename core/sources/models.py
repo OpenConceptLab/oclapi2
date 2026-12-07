@@ -10,7 +10,7 @@ from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
-from django.db.models import UniqueConstraint, F, Max, Count, Q, OuterRef, Subquery, Exists, Case, When, \
+from django.db.models import UniqueConstraint, F, Max, Count, Q, OuterRef, Subquery, Exists, Case, When, Func, Value, \
     ExpressionWrapper, BooleanField
 from django.db.models.functions import Cast
 from django.utils import timezone
@@ -25,6 +25,7 @@ from core.common.tasks import update_mappings_source, index_source_concepts, ind
     sync_source_concept_vectors, index_source_public_access, index_dropped_source_children, update_active_count, \
     populate_indexes, rebuild_indexes
 from core.common.utils import split_canonical, to_camel_case, chunks
+from core.common.utils import version_order_key
 from core.common.validators import validate_non_negative
 from core.concepts.models import ConceptName, Concept, HierarchicalConcepts
 from core.orgs.constants import ORG_OBJECT_TYPE
@@ -53,6 +54,12 @@ class CloneError(Exception):
     def __init__(self, errors):
         super().__init__('Clone failed.')
         self.errors = errors
+
+
+def supplements_base():
+    """The canonical URL of the code system a source's `supplements` names, without its |version: what a base's
+    supplements are found by (core.sources.supplements), as the source_supplements_base index holds it"""
+    return Func(F('supplements'), Value('|'), Value(1), function='split_part', output_field=models.TextField())
 
 
 class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
@@ -109,6 +116,11 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                           fields=['mnemonic', 'user', '-created_at'],
                           condition=(models.Q(organization__isnull=True, is_active=True, released=True))
                       ),
+                      # a supplement found by the code system it supplements (supplements_base)
+                      models.Index(
+                          supplements_base(), name='source_supplements_base',
+                          condition=Q(content_type=CONTENT_TYPE_SUPPLEMENT)
+                      ),
                   ] + ConceptContainerModel.Meta.indexes
         # + index on UPPER(mnemonic) in custom migration 0022
 
@@ -122,11 +134,20 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     supplements = URIField(null=True, blank=True, max_length=300)
     supplement_type = models.CharField(null=True, blank=True, max_length=50)
     supplement_global = models.BooleanField(null=True, blank=True, default=None)
+    # the code spaces it reserves for its users to define codes in, as [{pattern, display}]: FHIR's
+    # codesystem-reservedCodeSpace extension (core.sources.reserved_codes). Read only under FHIR's rules. Nothing but
+    # the FHIR workspace's loader writes it yet; not in the API's serializers
+    reserved_code_spaces = ArrayField(models.JSONField(), default=list, null=True, blank=True)
     collection_reference = models.CharField(null=True, blank=True, max_length=100)
     hierarchy_meaning = models.CharField(null=True, blank=True, max_length=50, choices=HIERARCHY_MEANINGS)
     case_sensitive = models.BooleanField(null=True, blank=True, default=None)
     compositional = models.BooleanField(null=True, blank=True, default=None)
     version_needed = models.BooleanField(null=True, blank=True, default=None)
+    # the version algorithm that ranks its versions (version_order_key: semver, integer, date, alpha, natural);
+    # empty: by when they were created. Read only by an expansion evaluation under FHIR's rules. Nothing writes it
+    # yet: the FHIR CodeSystem write will (from a code system's versionAlgorithm), then an API field, and each checks it
+    # is one of those codes. Until then a value that isn't one ranks as no algorithm a version fits does (order_key)
+    version_algorithm = models.TextField(null=True, blank=True)
     hierarchy_root = models.ForeignKey('concepts.Concept', null=True, blank=True, on_delete=models.SET_NULL)
     # what a version was seeded from, recorded once at creation; on HEAD, what an import last re-seeded it from
     seeded_from = models.JSONField(null=True, blank=True)
@@ -331,12 +352,14 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         self.supplements = head.supplements
         self.supplement_type = head.supplement_type
         self.supplement_global = head.supplement_global
+        self.reserved_code_spaces = list(head.reserved_code_spaces or [])
         self.collection_reference = head.collection_reference
         self.hierarchy_meaning = head.hierarchy_meaning
         self.hierarchy_root_id = head.hierarchy_root_id
         self.case_sensitive = head.case_sensitive
         self.compositional = head.compositional
         self.version_needed = head.version_needed
+        self.version_algorithm = head.version_algorithm
 
     @property
     def is_seeded_from_import(self):
@@ -523,6 +546,11 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     @property
     def is_supplement(self):
         return self.content_type == CONTENT_TYPE_SUPPLEMENT
+
+    @property
+    def declared_version_algorithm(self):
+        head = self.head
+        return (head.version_algorithm if head else self.version_algorithm) or None
 
     def clean(self):
         self.hierarchy_meaning = self.hierarchy_meaning or None
@@ -1658,3 +1686,26 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             sorted_facets[k] = other_facets[k]
 
         return sorted_facets
+
+    @classmethod
+    def newest_first(cls, versions):
+        """Versions of one source, newest first: by its declared version algorithm, else the most recently created;
+        HEAD, the working copy, first"""
+        heads = [version for version in versions if version.version == HEAD]
+        releases = [version for version in versions if version.version != HEAD]
+        algorithm = releases[0].declared_version_algorithm if releases else None
+        if algorithm:
+            key = version_order_key([version.version for version in releases], algorithm)
+            releases.sort(key=lambda version: (key(version.version), version.created_at, version.id), reverse=True)
+        else:
+            releases.sort(key=lambda version: (version.created_at, version.id), reverse=True)
+        return heads + releases
+
+    @classmethod
+    def rank_versions(cls, versions):
+        """{version id: its place, newest first (0)} among the versions given of its own source (newest_first)"""
+        by_source = {}
+        for version in versions:
+            by_source.setdefault(version.repository_key, []).append(version)
+        return {version.id: index for of_source in by_source.values()
+                for index, version in enumerate(cls.newest_first(of_source))}
