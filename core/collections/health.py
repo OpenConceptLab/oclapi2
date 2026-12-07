@@ -7,7 +7,8 @@ from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 from django.utils.functional import cached_property
 
-from core.collections.constants import REFERENCE_VALUESET_NOT_EXPANDED, UNRESOLVED_FILTER_TYPE
+from core.collections.constants import REFERENCE_VALUESET_NOT_EXPANDED, UNRESOLVED_FILTER_TYPE, \
+    VERSION_CHECK_FAILED_TYPE
 from core.common.constants import HEAD
 from core.common.utils import drop_version, is_canonical_uri, to_parent_uri
 
@@ -533,13 +534,16 @@ class ExpansionHealth:
         # one no reference matches any more (its namespace changed) is still unresolved
         add(UNRESOLVED_REFERENCES, len([
             entry for entry in unresolved if entry.get('type') not in (
-                SYSTEM_VERSION_PARAMETER_TYPE, UNRESOLVED_FILTER_TYPE) and
+                SYSTEM_VERSION_PARAMETER_TYPE, UNRESOLVED_FILTER_TYPE, VERSION_CHECK_FAILED_TYPE) and
             not self.is_counted_as_without_expansion(entry)]))
         # OCL couldn't evaluate these, so they are counted apart from references that resolved to nothing
         add('filter_not_applied', len([entry for entry in unresolved if entry.get('type') == UNRESOLVED_FILTER_TYPE]))
         add(VALUE_SET_WITHOUT_EXPANSION, **self.get_value_set_without_expansion())
         add('system_version_unresolved', len(
             [entry for entry in unresolved if entry.get('type') == SYSTEM_VERSION_PARAMETER_TYPE]))
+        # a version check-system-version doesn't name: only under the version rules FHIR's evaluations follow
+        add('version_check_failed', len(
+            [entry for entry in unresolved if entry.get('type') == VERSION_CHECK_FAILED_TYPE]))
         for member_class, code in MEMBER_REASONS:
             count = sum(member_counts[resource_type][member_class] for resource_type in RESOURCE_TYPES)
             if member_class in (MISMATCH, AMBIGUOUS):
