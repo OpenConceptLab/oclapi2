@@ -347,7 +347,16 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         """
         expansion = head.expansion if head.expansion_uri else None
         if expansion is not None:
-            expansion.seed_children(index=True, force_reevaluate=True, keep_locks=True)
+            # its failure or success recorded as the re-evaluation task records them (seed_children_to_expansion)
+            try:
+                expansion.seed_children(index=True, force_reevaluate=True, keep_locks=True)
+            except Exception:
+                try:
+                    expansion.record_build_failed()
+                except Exception:  # pylint: disable=broad-except
+                    logger.exception('Could not record the failed build of expansion %s', expansion.id)
+                raise
+            expansion.clear_build_failed()
             expansion.update_health()
             expansion.update_collection_counts()
 
