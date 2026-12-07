@@ -94,11 +94,20 @@ class Organization(BaseResourceModel, SourceContainerMixin, ChecksumModel):
         return f'orgs/{self.mnemonic}/banner/'
 
     def upload_base64_banner(self, data, updated_by):
-        """Stores valid banner `data` under a new name each time, so browsers never show the banner it replaces."""
+        """
+        Stores valid banner `data` under a new name each time, so browsers never show the banner it replaces. Each
+        upload is another banner, so it's asked about first, before `data` is validated: a refusal raises and stores
+        nothing. Returns why `data` can't be a banner (validate_banner_data), else None.
+        """
+        check_write(updated_by, self, WRITE_ACTION_SET_BANNER)
+        error = self.validate_banner_data(data)
+        if error:
+            return error
         extension, _ = BANNER_TYPES[data.split(';base64,')[0]]
         service = get_export_service()
         path = service.upload_base64(data, f'{self.banner_folder}{uuid.uuid4().hex}.{extension}', False, True)
         self.delete_banner_file(self.set_banner_image(service.public_url_for(path), updated_by))
+        return None
 
     def remove_banner(self, updated_by):
         self.delete_banner_file(self.set_banner_image(None, updated_by))
