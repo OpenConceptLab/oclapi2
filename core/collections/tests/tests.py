@@ -17,7 +17,7 @@ from django.test import override_settings, tag
 from django.test.utils import CaptureQueriesContext
 from django.db import OperationalError, connection, transaction
 from django.utils import timezone
-from mock import patch, Mock, call
+from mock import patch, Mock, call, PropertyMock
 from mock.mock import ANY
 from rest_framework import status
 from rest_framework.response import Response
@@ -45,7 +45,7 @@ from core.collections.utils import is_mapping, is_concept, is_version_specified,
 from core.common.constants import OPENMRS_VALIDATION_SCHEMA, ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, \
     RETIRED_ACCESS_TYPE_EDIT, HEAD
 from core.common.tasks import add_references, seed_children_to_new_version, seed_children_to_expansion, \
-    delete_collection
+    delete_collection, export_collection
 from core.common.tasks import update_collection_active_concepts_count
 from core.common.tasks import update_collection_active_mappings_count
 from core.common.tasks import update_source_active_concepts_count, update_source_active_mappings_count, \
@@ -1732,6 +1732,23 @@ class CollectionReferenceTest(OCLTestCase):
                 reference = CollectionReference(system=system, version=version)
                 self.assertEqual(reference.names_repo_version, expected)
                 self.assertEqual(reference.is_versionless_expression, not expected)
+
+    def test_makes_head_rows(self):
+        for code, resource_version, transform, expected in (
+                (None, None, None, True),
+                ('c1', None, None, True),
+                ('c1', '123', None, False),
+                (None, '123', None, True),  # without a code the build ignores a resource version
+                (None, None, 'resourceversions', False),
+                (None, None, 'ResourceVersions', False),
+                ('c1', '123', 'resourceversions', False),
+                (None, '123', 'resourceversions', True),
+                (None, None, 'extensional', True),
+        ):
+            with self.subTest(code=code, resource_version=resource_version, transform=transform):
+                reference = CollectionReference(
+                    system='/orgs/O/sources/S/', code=code, resource_version=resource_version, transform=transform)
+                self.assertIs(reference.makes_head_rows, expected)
 
     def test_can_compute_against_system_version(self):
         source = OrganizationSourceFactory()
@@ -3621,6 +3638,80 @@ class TasksTest(OCLTestCase):
                 self.assertEqual(list(expansion.concepts.all()), [locked_concept])
                 self.assertEqual(list(expansion.evaluated_collection_versions.all()), [locked])
 
+    @patch('core.common.tasks.export_collection')
+    def test_a_failed_rebuild_keeps_the_valueset_locks_a_version_was_created_with(self, _):
+        valueset = OrganizationCollectionFactory()
+        locked, locked_concept = self.valueset_release(valueset, 'v1')
+        head, _ = self.head_with_valueset_reference(locked)
+        version = OrganizationCollectionFactory(organization=head.organization, version='v1', mnemonic=head.mnemonic)
+        seed_children_to_new_version('collection', version.id, False, expansion='lock')  # pylint: disable=no-value-for-parameter
+        self.valueset_release(valueset, 'v2')
+        version.refresh_from_db()
+        expansion = Expansion.objects.get(uri=version.expansion_uri)
+
+        with patch.object(
+                CollectionReference, 'resolve_valueset_versions_with_unresolved', new_callable=PropertyMock,
+                side_effect=ValueError('evaluation failed')), self.assertRaises(ValueError):
+            seed_children_to_expansion(expansion.id, False, True)
+
+        expansion.refresh_from_db()
+        self.assertIsNotNone(expansion.build_failed_at)
+        self.assertEqual(list(expansion.evaluated_collection_versions.all()), [locked])
+
+        seed_children_to_expansion(expansion.id, False, True)
+
+        expansion.refresh_from_db()
+        self.assertIsNone(expansion.build_failed_at)
+        self.assertEqual(list(expansion.concepts.all()), [locked_concept])
+        self.assertEqual(list(expansion.evaluated_collection_versions.all()), [locked])
+
+    def test_only_a_rebuild_of_a_failed_build_reindexes_former_members(self):
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+
+        with patch.object(Expansion, 'reindex_former_members') as reindex_former_members_mock:
+            expansion.seed_children(index=True, force_reevaluate=True)
+            reindex_former_members_mock.assert_not_called()
+
+            expansion.build_failed_at = timezone.now()
+            expansion.seed_children(index=False, force_reevaluate=True)
+            reindex_former_members_mock.assert_not_called()
+
+            expansion.seed_children(index=True, force_reevaluate=True)
+            reindex_former_members_mock.assert_called_once()
+
+    def test_reindex_former_members_reindexes_only_those_tagged_in_the_index_that_left(self):
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        member = ConceptFactory()
+        former = ConceptFactory()
+        expansion.concepts.add(member)
+
+        def tagged(document):
+            return {member.id, former.id} if document is ConceptDocument else set()
+
+        with patch.object(Expansion, 'get_ids_tagged_in_index', side_effect=tagged), \
+                patch.object(Expansion, 'full_index_resources') as full_index_resources_mock:
+            expansion.reindex_former_members()
+
+        full_index_resources_mock.assert_called_once_with([former.id], [])
+
+    @patch('core.common.tasks.write_export_file')
+    def test_export_collection_does_not_export_a_failed_build(self, write_export_file_mock):
+        collection = OrganizationCollectionFactory(version='v1')
+        expansion = ExpansionFactory(collection_version=collection, build_failed_at=timezone.now())
+        collection.expansion_uri = expansion.uri
+        collection.save()
+
+        with patch.object(Collection, 'remove_processing') as remove_processing_mock:
+            export_collection(collection.id)  # pylint: disable=no-value-for-parameter
+
+        write_export_file_mock.assert_not_called()
+        remove_processing_mock.assert_called_once()
+
+        Expansion.objects.filter(id=expansion.id).update(build_failed_at=None)
+        export_collection(collection.id)  # pylint: disable=no-value-for-parameter
+
+        write_export_file_mock.assert_called_once()
+
     def test_rebuild_of_an_expansion_not_built_with_lock_resolves_valuesets_again(self):
         valueset = OrganizationCollectionFactory()
         locked, _ = self.valueset_release(valueset, 'v1')
@@ -4122,6 +4213,20 @@ class ActiveCountConcurrencyTest(OCLAPITransactionTestCase):
 
 @tag('es')
 class ExpansionTest(OCLTestCase):
+    def test_get_ids_tagged_in_index_are_those_the_index_tags_with_the_expansion(self):
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        member = ConceptFactory()
+        other = ConceptFactory()
+        expansion.concepts.add(member)
+        ConceptDocument().update([member, other], refresh=True)
+        # the rollback leaves the index as it is, and a later run's factories make the same expansion URI
+        self.addCleanup(ConceptDocument().update, [member, other], refresh=True, action='delete', raise_on_error=False)
+
+        tagged_ids = expansion.get_ids_tagged_in_index(ConceptDocument)
+
+        self.assertIn(member.id, tagged_ids)
+        self.assertNotIn(other.id, tagged_ids)
+
     @patch('core.collections.models.seed_children_to_expansion')
     def test_persist_without_mnemonic(self, seed_children_to_expansion_mock):
         seed_children_to_expansion_mock.__name__ = 'seed_children_to_expansion'
@@ -8165,6 +8270,55 @@ class CollectionViewsAPITest(OCLAPITestCase):
             )
 
         self.assertEqual(response.status_code, 204)
+
+    def test_a_failed_build_clears_processing_says_so_and_can_be_re_evaluated(self):
+        collection = OrganizationCollectionFactory(created_by=self.admin, updated_by=self.admin)
+        expansion = ExpansionFactory(collection_version=collection, created_by=self.admin, is_processing=False)
+        url = f'{collection.uri}HEAD/expansions/{expansion.mnemonic}/'
+        auth = {'HTTP_AUTHORIZATION': f"Token {self.admin_token}"}
+
+        with patch.object(Expansion, 'seed_children', side_effect=OperationalError('canceling statement')):
+            with self.assertRaisesMessage(OperationalError, 'canceling statement'):
+                self.client.post(url + 're-evaluate/', {}, **auth)
+
+        expansion.refresh_from_db()
+        self.assertFalse(expansion.is_processing)
+        self.assertIsNotNone(expansion.build_failed_at)
+        self.assertIsNotNone(self.client.get(url, **auth).data['build_failed_at'])
+        self.assertIsNotNone(self.client.get(f'{collection.uri}HEAD/expansions/', **auth).data[0]['build_failed_at'])
+
+        with patch.object(Expansion, 'reindex_former_members') as reindex_former_members_mock:
+            response = self.client.post(url + 're-evaluate/', {}, **auth)
+
+        self.assertEqual(response.status_code, 204)
+        reindex_former_members_mock.assert_called_once()
+        expansion.refresh_from_db()
+        self.assertFalse(expansion.is_processing)
+        self.assertIsNone(expansion.build_failed_at)
+        self.assertIsNone(self.client.get(url, **auth).data['build_failed_at'])
+
+    def test_a_new_expansion_whose_build_fails_is_not_left_processing(self):
+        collection = OrganizationCollectionFactory(created_by=self.admin, updated_by=self.admin)
+
+        with patch.object(Expansion, 'seed_children', side_effect=ValueError('build')):
+            with self.assertRaisesMessage(ValueError, 'build'):
+                Expansion.persist(index=False, collection_version=collection, mnemonic='e1', sync=True)
+
+        expansion = collection.expansions.get(mnemonic='e1')
+        self.assertFalse(expansion.is_processing)
+        self.assertIsNotNone(expansion.build_failed_at)
+
+    def test_a_build_failure_that_cannot_be_recorded_still_raises_its_own_error(self):
+        collection = OrganizationCollectionFactory(created_by=self.admin, updated_by=self.admin)
+        expansion = ExpansionFactory(collection_version=collection, created_by=self.admin, is_processing=True)
+
+        with patch.object(Expansion, 'seed_children', side_effect=ValueError('build')), \
+                patch.object(Expansion, 'record_build_failed', side_effect=OperationalError('broken')), \
+                patch('core.common.tasks.logger') as logger:
+            with self.assertRaisesMessage(ValueError, 'build'):
+                seed_children_to_expansion(expansion.id)
+
+        logger.exception.assert_called_once_with('Could not record the failed build of expansion %s', expansion.id)
 
     def test_expansion_re_evaluate_forbidden_for_non_member(self):
         collection = OrganizationCollectionFactory(created_by=self.admin, updated_by=self.admin)
