@@ -58,11 +58,10 @@ from django.db.models.lookups import Regex
 
 from core.collections.constants import UNRESOLVED_RESOURCE_VERSION_TYPE, REFERENCE_VALUESET_NOT_EXPANDED, \
     UNRESOLVED_FILTER_TYPE
-from core.collections.models import Collection, CollectionReference, Expansion, ConceptMembership
+from core.collections.models import Collection, Expansion, ConceptMembership
 from core.collections.utils import is_mapping
 from core.common.constants import HEAD
 from core.common.serializers import IdentifierSerializer
-from core.common.utils import drop_version, is_canonical_uri, split_canonical
 from core.concepts.models import Concept, ConceptName
 from core.fhir import outcomes
 from core.fhir.constants import EXPANSION_TOO_COSTLY
@@ -266,7 +265,8 @@ def as_shown(entry, expansion, value_set, resolver):
     (Expansion.get_unresolved_repo_versions_for), as the request's base shows it, so that its 422 reads the same for
     what the base hides from the caller as for what doesn't exist:
     - a value set that couldn't be applied keeps why only when the base shows the caller each version of it the
-      expansion recorded that its URL may name (valueset_versions); else it answers as one not found;
+      expansion recorded that its URL may name (Expansion.get_recorded_valueset_versions); else it answers as one
+      not found;
     - a pinned concept or mapping, or a filter, of a reference whose code system (as it resolves now) the base doesn't
       show the caller, for any of the version's references with that expression, answers as that code system not
       found: the entry the expansion records first for a code system that doesn't exist.
@@ -274,36 +274,15 @@ def as_shown(entry, expansion, value_set, resolver):
     """
     kind = entry.get('type')
     if kind == 'reference.valueset' and entry.get('reason'):
-        ids = {version.id for version in valueset_versions(entry, expansion)}
+        ids = {version.id for version in expansion.get_recorded_valueset_versions(entry)}
         if not ids or resolver.viewable_rows(Collection).filter(id__in=ids).count() < len(ids):
             return {key: value for key, value in entry.items() if key != 'reason'}
     elif kind in (UNRESOLVED_RESOURCE_VERSION_TYPE, UNRESOLVED_FILTER_TYPE):
-        for reference in value_set.references.filter(expression=entry.get('url')).exclude(system=None).exclude(
-                system='').order_by('-include', 'id'):  # as the expansion evaluates them: includes, then excludes
-            system = reference.resolve_expression_system_version
+        for reference, system in value_set.get_reference_systems(entry.get('url')):
             if not (system and resolver.viewable_rows(Source).filter(id=system.id).exists()):
                 return {'url': reference.system, 'namespace': reference.resolution_namespace,
                         'version': reference.version, 'type': 'reference.system'}
     return entry
-
-
-def valueset_versions(entry, expansion):
-    """
-    The value set versions the expansion recorded that an unresolved entry's URL may name: the one it resolves to now
-    when it names a version, else each version of that value set; and, as a canonical URL may since have come to name
-    another value set, each with that canonical URL, its own or its value set's (and the version, when it names one).
-    None when it names none of them.
-    """
-    url = entry.get('url') or ''
-    version, _ = Collection.resolve_reference_expression(url, entry.get('namespace'))
-    named = CollectionReference.is_explicit_valueset(url)
-    canonical, canonical_version = split_canonical(url) if is_canonical_uri(url) else (None, None)
-    heads = set(Collection.objects.filter(version=HEAD, canonical_url=canonical).values_list(
-        'uri', flat=True)) if canonical else set()
-    return [recorded for recorded in expansion.get_recorded_collection_versions() if (version.id and (
-        recorded.id == version.id or (not named and drop_version(recorded.uri) == drop_version(version.uri)))) or (
-            canonical and (recorded.canonical_url == canonical or drop_version(recorded.uri) in heads) and
-            canonical_version in (None, recorded.version))]
 
 
 def unresolved(reference, value_set):
