@@ -3,6 +3,8 @@ from django.core.validators import RegexValidator
 from django.db import models, transaction
 from pydash import get
 
+from core.capabilities.constants import WRITE_ACTION_SET_BANNER
+from core.capabilities.writes import check_write
 from core.client_configs.models import ClientConfig
 from core.common.checksums import ChecksumModel
 from core.common.constants import NAMESPACE_REGEX, ACCESS_TYPE_VIEW, ROLE_ADMIN_ID, ROLE_ID_BY_NAME, ROLE_MEMBER_ID
@@ -77,6 +79,17 @@ class Organization(BaseResourceModel, SourceContainerMixin, ChecksumModel):
         """
         banner = get(overview, 'background.image')
         return bool(banner) and not (isinstance(banner, str) and banner == get(self.overview, 'background.image'))
+
+    def set_overview(self, overview, updated_by):
+        """
+        Saves `overview`. One that gives it another banner (gets_banner) is asked about first, so a refusal saves
+        nothing.
+        """
+        if self.gets_banner(overview):
+            check_write(updated_by, self, WRITE_ACTION_SET_BANNER)
+        self.overview = overview
+        self.updated_by = updated_by
+        self.save()
 
     @property
     def num_members(self):
