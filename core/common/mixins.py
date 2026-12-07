@@ -1604,8 +1604,7 @@ class RepoExportVersionMixin:
         else:
             instance = versions.filter(is_latest_version=True).first()
             if instance and self.request.method in SAFE_METHODS and not instance.has_view_access(self.request.user):
-                instance = self.model.get_viewable(versions, self.request.user).order_by(
-                    '-created_at').first() or instance
+                instance = self.model.get_newest_version(versions, self.request.user) or instance
 
         if not instance:
             raise Http404()
@@ -1741,10 +1740,8 @@ class RepoLatestVersionMixin:
     """
     def get_object(self, queryset=None):  # pylint: disable=unused-argument
         versions = self.get_queryset()
-        releases = versions.filter(released=True).order_by('-created_at')
-        if self.request.method in SAFE_METHODS:  # a write is to the newest, or refused
-            releases = self.model.get_viewable(releases, self.request.user)
-        release = releases.first()
+        release = self.model.get_newest_version(  # a write is to the newest, or refused
+            versions, self.request.user if self.request.method in SAFE_METHODS else None, released=True)
         # with none, a repository the requester can't view is refused, as it is elsewhere
         viewed = release or get(versions.first(), 'head')
         if viewed:
