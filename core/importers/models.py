@@ -24,6 +24,7 @@ from core.celery import app
 from core.collections.models import Collection
 from core.common import ERRBIT_LOGGER
 from core.common.constants import HEAD, ALL, INDEX_BATCH_SIZE
+from core.common.exceptions import Http400
 from core.common.models import BatchIndexRun
 from core.common.tasks import bulk_import_parts_inline, delete_organization, batch_index_resources, \
     post_import_update_resource_counts, index_concepts_mapped_codes, get_batch_index_relations, \
@@ -91,6 +92,43 @@ class BaseImporter:
             for line in self.content.splitlines():
                 self.input_list.append(line if isinstance(line, dict) else json.loads(line))
 
+    @staticmethod
+    def get_lines(content):
+        """
+        The lines an importer reads `content` as, more forgivingly than populate_input_list. One that isn't JSON is left
+        out: it fails the import. One nested too deeply to read here is refused: the import might still read it, and
+        nothing would have said whose content it writes.
+        """
+        if isinstance(content, str):
+            content = content.splitlines()
+        for line in content if isinstance(content, list) else []:
+            if isinstance(line, str):
+                try:
+                    line = json.loads(line)
+                except ValueError:
+                    continue
+                except RecursionError as ex:
+                    raise Http400('A line is nested too deeply.') from ex
+            if isinstance(line, dict):
+                yield line
+
+    @classmethod
+    def get_owners(cls, user, content):
+        """
+        Whose content an import writes: each of `user`'s organizations its lines name, and `user` for any other line,
+        be it their own content, a line they may not import or the content of an organization the import itself
+        creates. An Organization line writes no content: it creates an organization, or deletes one, which no file size
+        changes.
+        """
+        organizations = {organization.mnemonic: organization for organization in user.organizations.all()}
+        owners = {}
+        for line in cls.get_lines(content):
+            line_type = str(line.get('type')).lower()
+            if line_type != 'organization':
+                importer = ReferenceImporter if line_type == 'reference' else BaseResourceImporter
+                owners[organizations.get(importer.get_line_org(line), user)] = True
+        return list(owners) or [user]
+
     def set_user(self):
         self.user = UserProfile.objects.get(username=self.username)
 
@@ -127,17 +165,6 @@ PERMISSION_DENIED = 6
 UNCHANGED = 7
 
 
-def get_invalid_line_errors(line):
-    """Each field an invalid line lacks (BaseResourceImporter.is_valid), in the words of the API's own answer."""
-    if line.get('type'):
-        for importer in BaseResourceImporter.__subclasses__():
-            if importer.can_handle(line):
-                missing = importer.mandatory_fields.difference(line)
-                return {field: ['This field is required.'] for field in sorted(missing)}
-        return {'type': [f'"{line["type"]}" can\'t be imported.']}
-    return {'type': ['This field is required.']}
-
-
 class BaseResourceImporter:
     mandatory_fields = set()
     allowed_fields = []
@@ -167,6 +194,17 @@ class BaseResourceImporter:
     @classmethod
     def can_handle(cls, obj):
         return isinstance(obj, dict) and obj.get('type', '').lower() == cls.get_resource_type().lower()
+
+    @classmethod
+    def get_line_errors(cls, line):
+        """Each field an invalid line lacks (is_valid), in the words of the API's own answer."""
+        if line.get('type'):
+            for importer in cls.__subclasses__():
+                if importer.can_handle(line):
+                    missing = importer.mandatory_fields.difference(line)
+                    return {field: ['This field is required.'] for field in sorted(missing)}
+            return {'type': [f'"{line["type"]}" can\'t be imported.']}
+        return {'type': ['This field is required.']}
 
     @staticmethod
     def get_resource_type():
@@ -208,6 +246,15 @@ class BaseResourceImporter:
             return 'user__username'
 
         return 'organization__mnemonic'
+
+    @classmethod
+    def get_line_org(cls, line):
+        """
+        The mnemonic of the organization whose repository `line` writes to, as its importer finds that repository
+        (get_owner_type_filter). None for a user's.
+        """
+        owner = line.get('owner')
+        return None if owner is None or str(line.get('owner_type')).lower() == 'user' else str(owner)
 
     def get_owner_filter(self):
         """A line without an owner finds no repository: None would find one whose owner is of the other type."""
@@ -1188,6 +1235,14 @@ class ReferenceImporter(BaseResourceImporter):
 
         return self.queryset
 
+    @classmethod
+    def get_line_org(cls, line):
+        """A line without `collection` finds its collection by `collection_url` (get_queryset)."""
+        if not line.get('collection'):
+            path = str(line.get('collection_url')).split('/')
+            return path[2] if path[:2] == ['', 'orgs'] and len(path) > 2 else None
+        return super().get_line_org(line)
+
     def process(self):
         queryset = self.get_queryset()
         collection = queryset.first() if queryset is not None else None
@@ -1694,7 +1749,7 @@ class BulkImportInline(BaseImporter):
             self.exists.append(item)
             return
         if result is False:
-            item['errors'] = get_invalid_line_errors(item)
+            item['errors'] = BaseResourceImporter.get_line_errors(item)
             self.invalid.append(item)
             return
         if result == FAILED:
@@ -2105,7 +2160,7 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
         if isinstance(result, WriteRefused):
             errors = result.detail
         elif result is False:
-            errors = get_invalid_line_errors(version_line)
+            errors = BaseResourceImporter.get_line_errors(version_line)
         self.isolated_version_results.setdefault(self.get_result_key(result), []).append(
             version_line if errors is None else {**version_line, 'errors': errors})
         self.notify_progress()

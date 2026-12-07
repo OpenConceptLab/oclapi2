@@ -41,7 +41,7 @@ from core.importers.constants import IMPORT_TYPE_DELETE_LINE, IMPORT_TYPE_LINE_T
 from core.importers.models import SourceImporter, SourceVersionImporter, ConceptImporter, OrganizationImporter, \
     CollectionImporter, CollectionVersionImporter, MappingImporter, ReferenceImporter, ImportIndexer, CREATED, \
     UPDATED, FAILED, DELETED, NOT_FOUND, PERMISSION_DENIED, UNCHANGED, should_index_import, IsolatedVersionCommit, \
-    get_invalid_line_errors
+    BaseResourceImporter
 from core.orgs.models import Organization
 from core.sources.models import Source
 from core.users.models import UserProfile
@@ -1117,7 +1117,7 @@ class ImporterSubtask:
                         result = resource_importer.import_resource(
                             resource, self.username, self.owner_type, self.owner)
                     if result is False:
-                        results.append(f'{error} due to: {json.dumps(get_invalid_line_errors(resource))}')
+                        results.append(f'{error} due to: {json.dumps(BaseResourceImporter.get_line_errors(resource))}')
                     elif isinstance(result, int):
                         results.append(result)
                         self.add_seen(get(resource_importer, 'importer'), result)

@@ -17,21 +17,6 @@ def csv_file_data_to_input_list(file_content):
     return [row for row in csv.DictReader(io.StringIO(file_content))]  # pylint: disable=unnecessary-comprehension
 
 
-def get_import_file_name(data, is_package=False):
-    """
-    The name of the file that a request imports: the one at its URL, else the uploaded one, if it's not pasted text. A
-    URL's is the last part of its path, or a package's name and version. Never more of it, which can hold a password or
-    a token.
-    """
-    if not data.get('file_url'):
-        return None if data.get('data') else get(data.get('file'), 'name')
-    path = re.match(r'\s*[\w+.-]+://[^/?#]*/([^?#]*)', str(data['file_url']))
-    parts = unquote(path.group(1)).strip('/ ').split('/') if path else ['']
-    is_version = is_package and re.fullmatch(r'\d+\.\d+\.\d+(-[\w-]+(\.\d+)*)?', parts[-1])
-    name = '/'.join(parts[-2:] if is_version else parts[-1:])
-    return ''.join(char for char in name if char.isprintable()) or None
-
-
 class ImportContentParser:
     """
     1. Processes json data from 'content' arg
@@ -52,6 +37,21 @@ class ImportContentParser:
         self.is_csv_file = False
         self.is_json_file = False
         self.is_source_version_export = False
+
+    @staticmethod
+    def get_file_name(data, is_package=False):
+        """
+        The name of the file that a request imports: the one at its URL, else the uploaded one, if it's not pasted
+        text. A URL's is the last part of its path, or a package's name and version. Never more of it, which can hold
+        a password or a token.
+        """
+        if not data.get('file_url'):
+            return None if data.get('data') else get(data.get('file'), 'name')
+        path = re.match(r'\s*[\w+.-]+://[^/?#]*/([^?#]*)', str(data['file_url']))
+        parts = unquote(path.group(1)).strip('/ ').split('/') if path else ['']
+        is_version = is_package and re.fullmatch(r'\d+\.\d+\.\d+(-[\w-]+(\.\d+)*)?', parts[-1])
+        name = '/'.join(parts[-2:] if is_version else parts[-1:])
+        return ''.join(char for char in name if char.isprintable()) or None
 
     def parse(self):
         self.validate_args()

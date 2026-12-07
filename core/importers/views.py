@@ -31,7 +31,7 @@ from core.importers.constants import ALREADY_QUEUED, INVALID_UPDATE_IF_EXISTS, N
     INVALID_SEED_FROM_IMPORT, SEED_FROM_IMPORT_IMPORT_TYPE, SEED_FROM_IMPORT_ENDPOINT, IMPORT_TYPE_OCL_LINES
 from core.sources.constants import SEED_FROM_IMPORT_NEEDS_UPDATE
 from core.importers.importer import Importer, ResourceImporter
-from core.importers.input_parsers import ImportContentParser, get_import_file_name
+from core.importers.input_parsers import ImportContentParser
 from core.importers.limits import (
     check_advanced_import, check_import_owners, check_import_payload, check_request_body_size,
     download_import_file, enforce_import_request_limits, get_max_import_bytes, sanitize_import_queue,
@@ -239,7 +239,7 @@ class BulkImportParallelInlineView(APIView):
 
         return import_response(
             self.request, import_queue, parser.content, parallel_threads, True, self.deprecated,
-            file_name=get_import_file_name(request.data))
+            file_name=ImportContentParser.get_file_name(request.data))
 
 
 class ImportView(BulkImportParallelInlineView, ImportRetrieveDestroyMixin):
@@ -333,7 +333,7 @@ class ImportView(BulkImportParallelInlineView, ImportRetrieveDestroyMixin):
 
             task = get_queue_task_names(
                 sanitize_import_queue(request.user, import_queue), self.request.user.username,
-                file_name=get_import_file_name(request.data, is_package=True))
+                file_name=ImportContentParser.get_file_name(request.data, is_package=True))
             new_task = bulk_import_new.apply_async(
                 (file_url, self.request.user.username, owner_type, owner,
                  request.data.get('import_type', 'npm'), index, *([True] if seed_from_import else [])),
