@@ -1,5 +1,5 @@
 """
-Tests for how an expansion evaluated under FHIR's rules reads the value sets it imports (core.collections.imports): an
+Tests for how an expansion evaluated under FHIR's rules reads the value sets it imports (ValueSetImports): an
 imported value set's default expansion read as it is only when the expansion's version parameters and the evaluation's
 own content leave it as it was, and evaluated again otherwise, without being kept; and a value set that leads back to
 itself refused. Each is checked with the rules on, and with them off, where an expansion reads the default expansion as
@@ -13,7 +13,7 @@ from core.collections.constants import (
     EXPANSION_FHIR_RULES_TOGGLE, REFERENCE_VALUESET_LOOP, VERSION_CHECK_FAILED_TYPE, VERSION_EXPANSION_LOCK)
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.health import ExpansionHealth
-from core.collections.imports import ValueSetImports
+from core.collections.models import ValueSetImports
 from core.collections.models import ImportedValueSet
 from core.collections.models import Collection, CollectionReference, ConceptMembership, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory

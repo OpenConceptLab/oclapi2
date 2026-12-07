@@ -101,7 +101,7 @@ class ExpansionEvaluation:
     is_request_time = False
     deadline = None  # time.monotonic() by which a request-time evaluation ends
     answers_caller = False  # while open at request time for its caller (at_request_time's for_caller)
-    # the collection versions being evaluated under it, outermost first, as one's imports are (core.collections.imports)
+    # the collection versions being evaluated under it, outermost first, as one's imports are (ValueSetImports)
     import_chain = ()
 
     def __init__(self, fhir_rules=None, resolution=None, caller=None):
@@ -117,7 +117,7 @@ class ExpansionEvaluation:
         """
         Whether it resolves `url`, for a repository of `klass`, to content of its own ahead of OCL's stored content:
         none here; a subclass's own (a canonical a request carries). A stored expansion that used a repository at that
-        URL, or couldn't resolve it, is evaluated again rather than read when imported (core.collections.imports).
+        URL, or couldn't resolve it, is evaluated again rather than read when imported (ValueSetImports).
         """
         return False
 
@@ -144,7 +144,7 @@ class ExpansionEvaluation:
         write-back, health marks or tasks, and in what its caller can view. It doesn't open (EvaluationUnavailable)
         once a link table's sequence reaches LINK_SEQUENCE_LIMIT, or can't be read. With no `seconds` it has no
         deadline of its own, as when an expansion built outside a request evaluates an import
-        (core.collections.imports): one it opens within still applies. Not `for_caller`, it answers no caller, as when
+        (ValueSetImports): one it opens within still applies. Not `for_caller`, it answers no caller, as when
         an expansion built outside a request evaluates in it only so that nothing is kept (that case too): what each
         reference finds is what its creator can view, as outside a request, and nothing is hidden or refused for the
         caller.
