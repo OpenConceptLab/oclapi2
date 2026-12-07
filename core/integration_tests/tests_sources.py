@@ -4084,3 +4084,71 @@ class RepoExportCollidingVersionsViewTest(OCLAPITestCase):
         self.assertFalse(private.owns_legacy_export_path())
         self.assertFalse(public.has_export())
         self.assertFalse(private.has_export())
+
+
+@mock_aws
+@patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
+@patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
+class SourceExportAfterReleaseChangeTest(OCLAPITestCase):
+    """A source version's export says whether it's released, and it's served whatever its date"""
+    def setUp(self):
+        super().setUp()
+        boto3.resource('s3', region_name='us-east-1').create_bucket(Bucket='oclapi2-dev')
+        self.owner = UserProfileFactory(username='owner')
+        self.head = UserSourceFactory(user=self.owner, mnemonic='src')
+        self.version = UserSourceFactory(user=self.owner, mnemonic='src', version='v1')
+        patcher = patch('core.common.models.export_source')
+        self.export_task = patcher.start()
+        self.export_task.__name__ = 'export_source'
+        self.addCleanup(patcher.stop)
+
+    def upload_export(self):
+        key = self.version.get_version_export_path(suffix='2026-10-01_090000.zip')
+        S3().upload(key, io.BytesIO(b'content'))
+        self.assertTrue(self.version.has_export())
+        return [key]
+
+    @staticmethod
+    def stored_keys():
+        bucket = boto3.resource('s3', region_name='us-east-1').Bucket('oclapi2-dev')
+        return sorted(obj.key for obj in bucket.objects.all())
+
+    def put_released(self, released):
+        with self.captureOnCommitCallbacks(execute=True):  # the export goes once the change is saved for good
+            response = self.client.put(
+                self.version.uri, {'released': released}, HTTP_AUTHORIZATION='Token ' + self.owner.get_token(),
+                format='json')
+        self.assertEqual(response.status_code, 200)
+
+    def test_releasing_and_un_releasing_a_version_replace_its_export(self):
+        for times, released in enumerate([True, False], start=1):
+            with self.subTest(released=released):
+                self.upload_export()
+
+                self.put_released(released)
+
+                self.assertEqual(self.stored_keys(), [])
+                self.assertEqual(self.export_task.apply_async.call_count, times)
+                self.export_task.apply_async.assert_called_with((self.version.id,), queue='default', task_id=ANY)
+
+    def test_a_release_whose_later_work_fails_still_deletes_its_export(self):
+        self.upload_export()
+        self.client.raise_request_exception = False
+
+        with patch('core.sources.models.Source.index_resources_for_self_as_latest_released',
+                   side_effect=Exception('broker down')), self.captureOnCommitCallbacks(execute=True):
+            response = self.client.put(
+                self.version.uri, {'released': True}, HTTP_AUTHORIZATION='Token ' + self.owner.get_token(),
+                format='json')
+
+        # the release was saved before that failed: a retry finds nothing to change
+        self.assertEqual(response.status_code, 500)
+        self.assertTrue(Source.objects.get(id=self.version.id).released)
+        self.assertEqual(self.stored_keys(), [])
+
+    def test_saving_the_same_release_keeps_the_export(self):
+        keys = self.upload_export()
+
+        self.put_released(False)
+
+        self.assertEqual(self.stored_keys(), keys)
