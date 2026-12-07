@@ -8,6 +8,8 @@ from django.core.validators import RegexValidator
 from django.db import models, transaction
 from pydash import get
 
+from core.capabilities.constants import WRITE_ACTION_SET_BANNER
+from core.capabilities.writes import check_write
 from core.client_configs.models import ClientConfig
 from core.common.checksums import ChecksumModel
 from core.common.constants import NAMESPACE_REGEX, ACCESS_TYPE_VIEW, ROLE_ADMIN_ID, ROLE_ID_BY_NAME, ROLE_MEMBER_ID
@@ -92,11 +94,20 @@ class Organization(BaseResourceModel, SourceContainerMixin, ChecksumModel):
         return f'orgs/{self.mnemonic}/banner/'
 
     def upload_base64_banner(self, data, updated_by):
-        """Stores valid banner `data` under a new name each time, so browsers never show the banner it replaces."""
+        """
+        Stores valid banner `data` under a new name each time, so browsers never show the banner it replaces. Each
+        upload is another banner, so it's asked about first, before `data` is validated: a refusal raises and stores
+        nothing. Returns why `data` can't be a banner (validate_banner_data), else None.
+        """
+        check_write(updated_by, self, WRITE_ACTION_SET_BANNER)
+        error = self.validate_banner_data(data)
+        if error:
+            return error
         extension, _ = BANNER_TYPES[data.split(';base64,')[0]]
         service = get_export_service()
         path = service.upload_base64(data, f'{self.banner_folder}{uuid.uuid4().hex}.{extension}', False, True)
         self.delete_banner_file(self.set_banner_image(service.public_url_for(path), updated_by))
+        return None
 
     def remove_banner(self, updated_by):
         self.delete_banner_file(self.set_banner_image(None, updated_by))
@@ -160,6 +171,16 @@ class Organization(BaseResourceModel, SourceContainerMixin, ChecksumModel):
         """
         banner = get(overview, 'background.image')
         return bool(banner) and not (isinstance(banner, str) and banner == get(self.overview, 'background.image'))
+
+    def set_overview(self, overview, updated_by):
+        """
+        Saves `overview`, and only that (save_only). One that gives it another banner (gets_banner) is asked about
+        first, so a refusal saves nothing.
+        """
+        if self.gets_banner(overview):
+            check_write(updated_by, self, WRITE_ACTION_SET_BANNER)
+        self.overview = overview
+        self.save_only('overview', updated_by=updated_by)
 
     @property
     def num_members(self):

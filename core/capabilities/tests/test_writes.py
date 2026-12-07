@@ -664,6 +664,19 @@ class OrganizationBannerWriteCheckpointTest(OrganizationBannerTestMixin, OCLAPIT
         self.assert_banner(None)
         self.assertEqual(ReadOnlyPolicy.calls, [])
 
+    def test_an_upload_whose_body_cannot_be_read_is_answered_before_it_is_asked_about(self):
+        # the view reads `base64` from the body before the model asks the checkpoint, so the parser answers first
+        self.org.overview = {'background': {'image': self.BANNER}}
+        self.org.save()
+        for body, content_type, status_code in (('{"base64": ', 'application/json', 400), ('a', 'text/plain', 415)):
+            with self.subTest(content_type=content_type):
+                response = self.client.post(
+                    self.org.uri + 'banner/', body, content_type=content_type,
+                    HTTP_AUTHORIZATION='Token ' + self.user.get_token())
+                self.assertEqual(response.status_code, status_code)
+        self.assert_banner(self.BANNER)
+        self.assertEqual(ReadOnlyPolicy.calls, [])
+
     def test_someone_who_may_not_edit_the_organization_is_not_asked_about(self):
         self.org.set_member_role(self.user, ROLE_MEMBER)
         for response in (self.put_overview({'background': {'image': self.BANNER}}), self.upload_banner()):

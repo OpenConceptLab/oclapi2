@@ -10,9 +10,7 @@ from rest_framework.permissions import IsAuthenticatedOrReadOnly, IsAuthenticate
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from core.capabilities.constants import WRITE_ACTION_SET_BANNER
 from core.capabilities.policy import get_capability_policy
-from core.capabilities.writes import check_write
 from core.client_configs.views import ResourceClientConfigsView
 from core.collections.views import CollectionListView
 from core.common.constants import NOT_FOUND, MUST_SPECIFY_EXTRA_PARAM_IN_BODY, HEAD, UPDATED_BY_USERNAME_PARAM, \
@@ -142,12 +140,9 @@ class OrganizationBannerView(OrganizationBaseView):
 
     def post(self, request, *args, **kwargs):  # pylint: disable=unused-argument
         org = self.get_object()
-        check_write(request.user, org, WRITE_ACTION_SET_BANNER)
-        data = get(request.data, 'base64')
-        error = Organization.validate_banner_data(data)
+        error = org.upload_base64_banner(get(request.data, 'base64'), request.user)
         if error:
             return Response({'base64': [error]}, status=status.HTTP_400_BAD_REQUEST)
-        org.upload_base64_banner(data, request.user)
 
         return Response(self.get_serializer_class()(org).data, status=status.HTTP_200_OK)
 

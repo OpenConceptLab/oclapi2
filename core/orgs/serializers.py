@@ -3,8 +3,6 @@ from pydash import get
 from rest_framework import serializers
 from rest_framework.fields import SerializerMethodField
 
-from core.capabilities.constants import WRITE_ACTION_SET_BANNER
-from core.capabilities.writes import check_write
 from core.client_configs.serializers import ClientConfigSerializer
 from core.common.constants import NAMESPACE_REGEX, DEFAULT_ACCESS_TYPE, INCLUDE_CLIENT_CONFIGS, \
     INCLUDE_OVERVIEW
@@ -153,9 +151,5 @@ class OrganizationOverviewSerializer(serializers.ModelSerializer):
 
     def update(self, instance, validated_data):
         if 'overview' in validated_data:
-            request_user = self.context['request'].user
-            if instance.gets_banner(validated_data['overview']):
-                check_write(request_user, instance, WRITE_ACTION_SET_BANNER)
-            instance.overview = validated_data['overview']
-            instance.save_only('overview', updated_by=request_user)
+            instance.set_overview(validated_data['overview'], self.context['request'].user)
         return instance
