@@ -1386,9 +1386,7 @@ class CollectionVersionConceptCascadeView(ConceptCascadeView, CollectionVersionC
             if not version.has_view_access(self.request.user):
                 raise Http404()  # as set_cascade_repo answers
             expansions = version.expansions.all()
-        concept_ids = Expansion.concepts.through.objects.filter(expansion__in=expansions).values('concept_id')
-        return Concept.get_base_queryset(
-            {**self.params, 'collection': None, 'version': None}).filter(id__in=concept_ids)
+        return Collection.get_expansions_concepts_queryset(expansions, self.params)
 
     def get_object(self, queryset=None):
         return CollectionVersionConceptRetrieveView.get_object(self, queryset)

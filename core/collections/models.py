@@ -399,6 +399,12 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def expansions_count(self):
         return self.expansions.count()
 
+    @staticmethod
+    def get_expansions_concepts_queryset(expansions, params):
+        """The concepts in any of `expansions`, from whichever source, filtered by a concept list's `params`."""
+        concept_ids = Expansion.concepts.through.objects.filter(expansion__in=expansions).values('concept_id')
+        return Concept.get_base_queryset({**params, 'collection': None, 'version': None}).filter(id__in=concept_ids)
+
     def delete(self, using=None, keep_parents=False, force=False, sync=False):
         """
         The concepts and mappings in a deleted version's expansions (every version's, when HEAD is deleted) keep its
