@@ -53,8 +53,8 @@ from django.db.models.lookups import In
 from django.utils.functional import cached_property
 
 from core.common.constants import HEAD
-from core.common.utils import decode_string, is_canonical_uri, split_canonical, to_parent_uri
-from core.common.versions import is_wildcard, matches, order_key
+from core.common.utils import decode_string, is_canonical_uri, split_canonical, to_parent_uri, is_version_wildcard, \
+    version_matches, version_order_key
 
 VERSIONS_MATCH = 'versionsMatch'
 MEMBERSHIP_BATCH_SIZE = 5000
@@ -101,7 +101,7 @@ def can_be_at(reference, version, forced=False):
     stated = stated_version(reference)
     if not stated:
         return True
-    return matches(stated, version.version) if is_wildcard(stated) else stated == version.version
+    return version_matches(stated, version.version) if is_version_wildcard(stated) else stated == version.version
 
 
 def is_scoped(reference, versions_match_value):
@@ -146,7 +146,7 @@ def newest_first(versions):
     releases = [version for version in versions if version.version != HEAD]
     algorithm = releases[0].declared_version_algorithm if releases else None
     if algorithm:
-        key = order_key([version.version for version in releases], algorithm)
+        key = version_order_key([version.version for version in releases], algorithm)
         releases.sort(key=lambda version: (key(version.version), version.created_at, version.id), reverse=True)
     else:
         releases.sort(key=lambda version: (version.created_at, version.id), reverse=True)
@@ -662,8 +662,8 @@ class ImportedValueSet:
 
     @cached_property
     def rules(self):
-        """Its expansion's own version parameters under FHIR's rules (core.collections.version_rules), or None"""
-        from core.collections.version_rules import VersionRules
+        """Its expansion's own version parameters under FHIR's rules (VersionRules), or None"""
+        from core.collections.models import VersionRules
         return VersionRules.of(self.expansion, self.member_versions.evaluation)
 
     def forced(self, reference):
