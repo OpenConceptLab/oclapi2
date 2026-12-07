@@ -184,7 +184,18 @@ class ReservedMembersTest(ReservedMembersMixin, OCLTestCase):
         _, apart, _ = self.build()
 
         self.assertCountEqual(reserved, [self.entry('X99', self.version2), self.entry('X98')])
-        self.assertEqual(apart, [self.entry('X99'), self.entry('X99', self.version2), self.entry('X98')])
+        self.assertEqual(apart, [self.entry('X98'), self.entry('X99'), self.entry('X99', self.version2)])
+
+    def test_reserved_codes_are_kept_in_one_order_whatever_order_their_references_come_in(self):
+        """By source version, then code: the references are read in no order, which the database can change"""
+        self.release_two()
+        for code, version in (('X99', '2.0'), ('X98', '1.0'), ('X99', '1.0'), ('X97', '2.0')):
+            self.listed(code, version=version)
+
+        _, reserved, _ = self.build()
+
+        self.assertEqual(reserved, [
+            self.entry('X98'), self.entry('X99'), self.entry('X97', self.version2), self.entry('X99', self.version2)])
 
     def test_an_exclusion_in_another_case_is_kept_with_all_of_a_code_system_that_isnt_case_sensitive(self):
         for version in (self.head, self.version):
