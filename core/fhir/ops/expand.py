@@ -24,7 +24,7 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
   row, the expansion's explicit pin first, then its evaluated pin, then the newest. A versioned-object row carries
   the concept's newest content, so it uses the newest holding release of another, not deleted, version, whatever the
   expansion pins. None without one, never HEAD or an unreleased version (as $validate-code answers). An expansion that
-  keeps two versions of one code system apart (core.collections.member_versions) has a member for each live release
+  keeps two versions of one code system apart (MemberVersions) has a member for each live release
   the caller is shown that selected a concept, reported in it; none for a concept only other releases selected; and
   one, reported as above, for a concept no release selected (HEAD did, or its version was deleted) and that has no
   member in such a release (its newest version, whatever activeOnly and filter then keep).
