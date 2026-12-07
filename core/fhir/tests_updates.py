@@ -1,8 +1,9 @@
 """
-A FHIR update (PUT) of a CodeSystem, ValueSet or ConceptMap saves onto HEAD and adds a version. HEAD is the stored HEAD
-with what the resource says, whichever version the URL resolves, and the new version is made from that HEAD
-(FhirRepositorySerializerMixin.update_head and as_new_version). A FHIR write, a create or an update, changes only the
-repository it's sent to.
+A FHIR create (POST) of a CodeSystem, ValueSet or ConceptMap saves HEAD, never released, and adds a version with the
+resource's status (FhirRepositorySerializerMixin.as_unreleased_head). A FHIR update (PUT) saves onto HEAD and adds a
+version. HEAD is the stored HEAD with what the resource says, whichever version the URL resolves, and the new version
+is made from that HEAD (FhirRepositorySerializerMixin.update_head and as_new_version). A FHIR write, a create or an
+update, changes only the repository it's sent to.
 """
 from unittest.mock import Mock, patch
 
@@ -78,6 +79,47 @@ class FhirUpdateOntoHeadTest(OCLAPITestCase):
             'name': head.name, 'title': 'Retitled', 'publisher': 'Written through FHIR', **extra, **resource
         }
         return self.request('put', f'{self.org.uri}{resource_type}/{head.mnemonic}/', body)
+
+    def created_head(self, kind, mnemonic):
+        return {'sources': Source, 'collections': Collection}[kind].objects.get(
+            organization=self.org, mnemonic=mnemonic, version=HEAD)
+
+    def test_a_create_saves_head_unreleased_and_its_version_with_the_status_asked_for(self):
+        """
+        A create (POST) saves HEAD, which is never released, then a version with the resource's status. A released
+        version is dated when the resource gives no date, as saving a released repository dates it; HEAD has that date.
+        """
+        for resource_type, _, kind, extra in self.resource_types():
+            date = 'revisionDate' if resource_type == 'CodeSystem' else 'date'
+            for status, released in (('active', True), ('draft', False)):
+                with self.subTest(resource_type, status=status):
+                    mnemonic = f'{resource_type}-{status}'.lower()
+                    response = self.request('post', f'{self.org.uri}{resource_type}/', {
+                        'resourceType': resource_type, 'id': mnemonic, 'version': '1', 'status': status,
+                        'name': mnemonic, 'url': f'http://example.org/fhir/{mnemonic}', **extra})
+
+                    self.assertEqual(response.status_code, 201, response.content)
+                    self.assertEqual([response.data['status'], date in response.data], [status, released])
+                    head = self.created_head(kind, mnemonic)
+                    version = head.versions.get(version='1')
+                    self.assertEqual([head.released, version.released], [False, released])
+                    self.assertEqual(
+                        [bool(version.revision_date), version.revision_date], [released, head.revision_date])
+
+    def test_a_create_keeps_the_date_the_resource_gives(self):
+        for resource_type, _, kind, extra in self.resource_types():
+            with self.subTest(resource_type):
+                mnemonic = f'{resource_type}-dated'.lower()
+                response = self.request('post', f'{self.org.uri}{resource_type}/', {
+                    'resourceType': resource_type, 'id': mnemonic, 'version': '1', 'status': 'active',
+                    'name': mnemonic, 'url': f'http://example.org/fhir/{mnemonic}',
+                    'revisionDate' if resource_type == 'CodeSystem' else 'date': '2020-01-02T03:04:05Z', **extra})
+
+                self.assertEqual(response.status_code, 201, response.content)
+                head = self.created_head(kind, mnemonic)
+                self.assertEqual(
+                    [head.revision_date.isoformat(), head.versions.get(version='1').revision_date.isoformat()],
+                    ['2020-01-02T03:04:05+00:00'] * 2)
 
     def test_an_api_edit_to_head_survives_an_update_that_does_not_mention_it(self):
         for resource_type, factory, kind, extra in self.resource_types():

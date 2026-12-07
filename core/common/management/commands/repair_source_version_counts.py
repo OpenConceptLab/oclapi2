@@ -2,6 +2,7 @@ import json
 from collections import Counter
 
 from django.core.management import BaseCommand, CommandError
+from django.db.models import Q
 
 from core.common.constants import HEAD
 from core.sources.models import Source
@@ -12,14 +13,19 @@ ZERO_TOTALS = ('versions', 'unchanged', 'stale', 'repaired', 'uncounted', 'skipp
 
 
 class Command(BaseCommand):
-    help = ('Compares the stored active concept and mapping counts of source versions other than HEAD with their '
-            'members, active and unretired, as the version lists count them. A dry run unless --apply is given, which '
-            'recounts each stale version and clears its cached lists. Each stale version is reported as a JSON line.')
+    help = ('Compares the stored active concept and mapping counts of source versions with their members, active and '
+            'unretired, as the version lists count them, HEADs included with --include-heads. A dry run unless --apply '
+            'is given, which recounts each stale version and clears its cached lists. Each stale version is reported '
+            'as a JSON line, so a dry run with --only-zero is the read-only check that no source stores 0 while it '
+            'has active members.')
 
     def add_arguments(self, parser):
         parser.add_argument('uris', nargs='*', help='Source version URIs')
-        parser.add_argument('--all', action='store_true', help='Every active source version but HEAD, by id')
+        parser.add_argument('--all', action='store_true', help='Every active source version, by id')
         parser.add_argument('--apply', action='store_true', help='Recount the stale versions; without it, a dry run')
+        parser.add_argument(
+            '--include-heads', action='store_true', help="A source's HEAD counts too, not versions only")
+        parser.add_argument('--only-zero', action='store_true', help='Only versions storing 0 concepts or 0 mappings')
         parser.add_argument('--start-after-id', type=int, default=0, help='--all: resume after this version id')
         parser.add_argument('--limit', type=int, help='--all: stop after this many versions')
 
@@ -35,7 +41,11 @@ class Command(BaseCommand):
         self.stdout.write(f'{mode} done: {json.dumps(dict(self.totals), sort_keys=True)}')
 
     def get_versions(self):
-        versions = Source.objects.exclude(version=HEAD).filter(is_active=True)
+        versions = Source.objects.filter(is_active=True)
+        if not self.options['include_heads']:
+            versions = versions.exclude(version=HEAD)
+        if self.options['only_zero']:
+            versions = versions.filter(Q(active_concepts=0) | Q(active_mappings=0))
         if self.options['all']:
             versions = versions.filter(id__gt=self.options['start_after_id']).order_by('id')
             return versions[:self.options['limit']] if self.options['limit'] else versions.iterator()
@@ -43,16 +53,17 @@ class Command(BaseCommand):
         for uri in self.options['uris']:
             version = versions.filter(uri=uri).first()
             if not version:
-                raise CommandError(f'No source version other than HEAD at {uri}')
+                raise CommandError(f'No source version to check at {uri}')
             found.append(version)
         return found
 
     @staticmethod
     def get_actual_counts(version):
-        return {
-            'active_concepts': version.concepts.filter(retired=False, is_active=True).count(),
-            'active_mappings': version.mappings.filter(retired=False, is_active=True).count(),
-        }
+        # counted as the model counts it, so a HEAD counts its own concepts' and mappings' latest versions
+        counted = Source(id=version.id, version=version.version)
+        counted.set_active_concepts()
+        counted.set_active_mappings()
+        return {field: getattr(counted, field) for field in FIELDS}
 
     def check_version(self, version):
         self.totals['versions'] += 1

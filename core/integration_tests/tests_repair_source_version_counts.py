@@ -71,6 +71,45 @@ class RepairSourceVersionCountsTest(OCLTestCase):
         self.assertIn('"uncounted": 1', totals)
         self.assertEqual(Source.objects.get(id=self.source.id).active_mappings, 9)
 
+    @patch('core.sources.models.Source.clear_concepts_cache')
+    def test_include_heads_recounts_a_head_from_its_own_latest_versions(self, clear_concepts_cache):
+        Source.objects.filter(id=self.source.id).update(active_concepts=0, active_mappings=0)
+        self.assertEqual(self.source.concepts.filter(retired=False, is_active=True).count(), 2)  # both its versions
+
+        stale, totals = self.run_command(self.source.uri, apply=True, include_heads=True)
+
+        self.assertEqual(
+            stale, [{'id': self.source.id, 'uri': self.source.uri, 'released': False,
+                     'active_concepts': {'stored': 0, 'members': 1},
+                     'active_mappings': {'stored': 0, 'members': 1}}])
+        self.assertIn('"repaired": 1', totals)
+        head = Source.objects.get(id=self.source.id)
+        self.assertEqual((head.active_concepts, head.active_mappings), (1, 1))
+        clear_concepts_cache.assert_not_called()  # a HEAD's lists aren't cached
+
+    def test_heads_are_left_out_without_include_heads(self):
+        Source.objects.filter(id=self.source.id).update(active_concepts=0, active_mappings=0)
+
+        stale, _ = self.run_command(all=True, apply=True)
+
+        self.assertEqual([entry['id'] for entry in stale], [self.version.id])
+        self.assertEqual(Source.objects.get(id=self.source.id).active_concepts, 0)
+
+    def test_only_zero_checks_the_versions_storing_zero(self):
+        stale, totals = self.run_command(all=True, only_zero=True)  # stores 1 and 9, so neither count is 0
+
+        self.assertEqual(stale, [])
+        self.assertIn('"versions": 0', totals)
+
+        Source.objects.filter(id=self.version.id).update(active_concepts=0)
+        stale, totals = self.run_command(all=True, only_zero=True)
+
+        self.assertEqual(
+            stale, [{'id': self.version.id, 'uri': self.version.uri, 'released': True,
+                     'active_concepts': {'stored': 0, 'members': 1},
+                     'active_mappings': {'stored': 9, 'members': 1}}])
+        self.assertIn('"versions": 1', totals)
+
     def test_needs_uris_or_all(self):
         with self.assertRaises(CommandError):
             self.run_command()

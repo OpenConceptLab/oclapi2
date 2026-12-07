@@ -18,7 +18,7 @@ LOCK_TIMEOUT = "SET LOCAL lock_timeout = '300ms'"  # within the migration's own 
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('collections', '0080_expansion_reserved_codes'),
+        ('collections', '0081_expansion_reserved_codes'),
     ]
 
     operations = [

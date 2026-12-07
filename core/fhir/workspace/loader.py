@@ -35,9 +35,9 @@ from django.db import connection
 from django.utils import timezone
 
 from core.collections.models import Collection, CollectionReference
+from core.common.utils import version_order_key
 from core.collections.parsers import CollectionReferenceParser
 from core.common.constants import ACCESS_TYPE_NONE, HEAD
-from core.common.versions import order_key
 from core.concepts.models import Concept, ConceptName, ConceptDescription, HierarchicalConcepts
 from core.fhir.resolve import as_stored
 from core.orgs.models import Organization
@@ -272,7 +272,7 @@ class Loader:
         with no version first of all, as OCL creates nothing after it that it should outrank."""
         algorithm = next((resource.version_algorithm for resource in resources if resource.version_algorithm), None)
         named = [resource for resource in resources if resource.version]
-        key = order_key([resource.version for resource in named], algorithm)
+        key = version_order_key([resource.version for resource in named], algorithm)
         return [resource for resource in resources if not resource.version] + sorted(
             named, key=lambda resource: key(resource.version)), algorithm
 
