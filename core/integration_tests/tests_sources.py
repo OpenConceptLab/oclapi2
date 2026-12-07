@@ -115,7 +115,8 @@ class SourceListViewTest(OCLAPITestCase):
                 'url': source.uri,
                 'type': 'Source',
                 'name': source.name,
-                'description': source.description
+                'description': source.description,
+                'public_access': source.public_access
             }
         )
 
