@@ -575,8 +575,10 @@ class ExpansionsCSVTest(OCLAPITestCase):
 
         for url in (collection.uri + 'HEAD/expansions/?csv=true', collection.uri + 'expansions/?csv=true'):
             with self.subTest(url=url):
+                write_csv.reset_mock()
                 response = self.client.get(url, HTTP_AUTHORIZATION=f'Token {token}')
-                self.assertEqual(response.status_code, 200)
+                self.assertEqual((response.status_code, response.data), (200, {'url': 'https://csv-url'}))
+                write_csv.assert_called_once()
                 rows = list(write_csv.call_args.args[0])
                 self.assertEqual([row['mnemonic'] for row in rows], ['e1'])
                 self.assertIn('health', rows[0])
