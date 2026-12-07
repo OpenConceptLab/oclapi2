@@ -6631,13 +6631,27 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         later = ExpansionFactory(collection_version=self.version)
         read = Collection.objects.get(id=self.version.id)
         Collection.objects.filter(id=self.version.id).update(released=True, expansion_uri=later.uri)
+        waited_for = []
 
-        write_export_file(
-            read, 'collection', 'core.collections.serializers.CollectionVersionExportSerializer', Mock(), 0)
+        with patch('core.collections.models.Expansion.wait_until_processed', autospec=True,
+                   side_effect=lambda expansion: waited_for.append(expansion.id)):
+            write_export_file(
+                read, 'collection', 'core.collections.serializers.CollectionVersionExportSerializer', Mock(), 0)
 
-        # under the new default's key, saying it's released
+        # once the new default is built, under its key, saying it's released
+        self.assertEqual(waited_for, [later.id])
         self.assertTrue(Collection.objects.get(id=self.version.id).has_export())
         self.assertTrue(self.stored_export_says_released())
+
+    def test_an_export_that_cannot_be_looked_for_is_deleted_all_the_same(self):
+        self.upload_exports()
+
+        with patch('core.services.storages.cloud.aws.S3.has_path', side_effect=Exception('listing failed')):
+            self.put_version({'released': True})
+
+        # it can't be told whether there was one, so a new one is queued
+        self.assertEqual(self.stored_keys(), [])
+        self.assert_export_queued()
 
     def test_other_edits_keep_the_export(self):
         keys = self.upload_exports()

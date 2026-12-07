@@ -157,10 +157,7 @@ def export_collection(self, version_id):
 
     version.add_processing(self.request.id)
 
-    if version.expansion_uri:
-        expansion = version.expansion
-        if expansion:
-            expansion.wait_until_processed()
+    version.wait_until_exportable()
     try:
         logger.info('Found collection version %s.  Beginning export...', version.version)
         write_export_file(

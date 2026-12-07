@@ -512,6 +512,12 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
 
         return None
 
+    def wait_until_exportable(self):
+        """Waits until its default expansion, which its export lists, is built"""
+        expansion = self.expansion
+        if expansion:
+            expansion.wait_until_processed()
+
     def get_servable_export_key_prefixes(self):
         """Also those of its other expansions: it serves the export made from whichever is its default"""
         prefixes = super().get_servable_export_key_prefixes()

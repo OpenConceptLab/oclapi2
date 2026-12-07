@@ -1189,15 +1189,21 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         """
         try:
             service = get_export_service()
-            prefixes = self.get_servable_export_key_prefixes()
-            had_export = any(service.has_path(prefix, key_pattern=key_pattern) for prefix, key_pattern in prefixes)
-            for prefix, key_pattern in prefixes:
+            had_export = False
+            for prefix, key_pattern in self.get_servable_export_key_prefixes():
+                try:
+                    had_export = service.has_path(prefix, key_pattern=key_pattern) or had_export
+                except Exception:  # pylint: disable=broad-except
+                    had_export = True  # it can't be told: there may be one, and the others are deleted all the same
                 service.delete_objects(prefix, key_pattern=key_pattern)
             return had_export
         except Exception:  # pylint: disable=broad-except
             # the change stays saved; the export is made again once it's deleted
             logger.exception('Deleting the export of %s after its release changed failed', self.uri)
             return False
+
+    def wait_until_exportable(self):
+        """Waits until what its export lists is all there: a source version's is"""
 
     def queue_export(self, user=None):
         """Queues a new export of this version. False when one is already queued or being made, or it can't be"""
