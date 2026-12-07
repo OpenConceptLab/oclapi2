@@ -574,7 +574,8 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
     @classmethod
     def persist_new(cls, data, user, cache=None):  # pylint: disable=too-many-statements
         related_fields = ['from_concept_url', 'to_concept_url', 'to_source_url', 'from_source_url']
-        field_data = {k: v for k, v in data.items() if k not in related_fields}
+        # the database gives a new row its id, so a failure below deletes only the row made here
+        field_data = {k: v for k, v in data.items() if k not in [*related_fields, 'id', 'pk']}
         url_params = {k: v for k, v in data.items() if k in related_fields}
 
         mapping = Mapping(**field_data, created_by=user, updated_by=user)
