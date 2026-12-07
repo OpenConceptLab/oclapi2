@@ -603,6 +603,9 @@ FHIR_VALUE_SET_REFERENCE_LIMIT = int(os.environ.get('FHIR_VALUE_SET_REFERENCE_LI
 FHIR_CONCEPT_MAP_MAPPING_LIMIT = int(os.environ.get('FHIR_CONCEPT_MAP_MAPPING_LIMIT', 1000))
 FHIR_EXPAND_MAX_COUNT = int(os.environ.get('FHIR_EXPAND_MAX_COUNT', 1000))
 FHIR_TRANSLATE_MATCH_LIMIT = int(os.environ.get('FHIR_TRANSLATE_MATCH_LIMIT', 1000))
+# most concepts a reference's hierarchy filter (is-a and the like) walks before it's too costly; one evaluated in the
+# background has no limit
+REFERENCE_HIERARCHY_FILTER_LIMIT = int(os.environ.get('REFERENCE_HIERARCHY_FILTER_LIMIT', 100000))
 # A request taking this long or longer writes a `slow_request` line to the API log (SlowRequestLogMiddleware); 0 turns
 # it off
 SLOW_REQUEST_LOG_MS = int(os.environ.get('SLOW_REQUEST_LOG_MS', 2000))
