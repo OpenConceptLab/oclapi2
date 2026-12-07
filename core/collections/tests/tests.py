@@ -3713,6 +3713,62 @@ class TasksTest(OCLTestCase):
         self.assertEqual(list(expansion.concepts.all()), [locked_concept])
         self.assertEqual(list(expansion.evaluated_collection_versions.all()), [locked])
 
+    def lock_built_version(self):
+        """A version built with lock from a HEAD that references a value set, then a newer release of it. Its
+        expansion also holds a value set lock and a source version lock that its references don't use"""
+        valueset = OrganizationCollectionFactory()
+        locked, locked_concept = self.valueset_release(valueset, 'v1')
+        head, _ = self.head_with_valueset_reference(locked)
+        version = OrganizationCollectionFactory(organization=head.organization, version='v1', mnemonic=head.mnemonic)
+        seed_children_to_new_version('collection', version.id, False, expansion='lock')  # pylint: disable=no-value-for-parameter
+        self.valueset_release(valueset, 'v2')
+        version.refresh_from_db()
+        expansion = Expansion.objects.get(uri=version.expansion_uri)
+        unused, _ = self.valueset_release(OrganizationCollectionFactory(), 'v1')
+        source_version = OrganizationSourceFactory(version='v1')
+        expansion.evaluated_collection_versions.add(unused)
+        expansion.evaluated_source_versions.add(source_version)
+        return expansion, locked_concept, (locked, unused, source_version)
+
+    @staticmethod
+    def locks(expansion):
+        return (sorted(expansion.evaluated_collection_versions.values_list('id', flat=True)),
+                sorted(expansion.evaluated_source_versions.values_list('id', flat=True)))
+
+    @staticmethod
+    def failing_evaluation():
+        return patch.object(
+            CollectionReference, 'resolve_valueset_versions_with_unresolved', new_callable=PropertyMock,
+            side_effect=ValueError('evaluation failed'))
+
+    @patch('core.common.tasks.export_collection')
+    def test_a_rebuild_that_keeps_its_locks_keeps_every_one(self, _):
+        """keep_locks, a rebuild for new rules: it drops no lock, failed or not, and adds those it evaluated"""
+        expansion, locked_concept, (locked, unused, source_version) = self.lock_built_version()
+        every_one = (sorted([locked.id, unused.id]), [source_version.id])
+
+        with self.failing_evaluation(), self.assertRaises(ValueError):
+            expansion.seed_children(index=False, force_reevaluate=True, keep_locks=True)
+        self.assertEqual(self.locks(expansion), every_one)
+
+        expansion.seed_children(index=False, force_reevaluate=True, keep_locks=True)
+        self.assertEqual(list(expansion.concepts.all()), [locked_concept])
+        self.assertEqual(self.locks(expansion), every_one)
+
+    @patch('core.common.tasks.export_collection')
+    def test_any_other_rebuild_replaces_its_valueset_locks_only_once_it_succeeds(self, _):
+        """Without keep_locks: a failed rebuild leaves the value set locks it was created with, and one that succeeds
+        keeps those it evaluated, no others. Its source version locks are dropped first"""
+        expansion, locked_concept, (locked, unused, _) = self.lock_built_version()
+
+        with self.failing_evaluation(), self.assertRaises(ValueError):
+            expansion.seed_children(index=False, force_reevaluate=True)
+        self.assertEqual(self.locks(expansion)[0], sorted([locked.id, unused.id]))
+
+        expansion.seed_children(index=False, force_reevaluate=True)
+        self.assertEqual(list(expansion.concepts.all()), [locked_concept])
+        self.assertEqual(self.locks(expansion), ([locked.id], []))
+
     def test_only_a_rebuild_of_a_failed_build_reindexes_former_members(self):
         expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
 

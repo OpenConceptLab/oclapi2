@@ -12,7 +12,8 @@ from psycopg2 import errorcodes
 from psycopg2.extensions import TRANSACTION_STATUS_INERROR
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE
-from core.common.utils import is_canonical_uri, decode_string, drop_version
+from core.common.models import ReferenceResolution
+from core.common.utils import is_canonical_uri, decode_string, drop_version, split_canonical
 from core.side_effects import refusing_side_effects, refuse, DeadlineExceeded, current_deadline
 from core.toggles.models import Toggle
 
@@ -88,7 +89,9 @@ class ExpansionEvaluation:
     read when first asked, so on one deployment a FHIR evaluation, which passes True, and an API request each get
     their own.
 
-    resolution: the ReferenceResolution stored repositories resolve under; None for the default rules.
+    resolution: the ReferenceResolution stored repositories resolve under; None for the default rules, which follow
+    the version rules (wildcards, a declared version algorithm) when fhir_rules does. A resolution given decides its
+    own version rules.
 
     caller: the user a request-time evaluation answers. What it resolves and what each reference finds is what they
     can view, not what the reference's creator can. None, or an anonymous user: public content only.
@@ -246,6 +249,11 @@ class ExpansionEvaluation:
             return bool(Toggle.get(EXPANSION_FHIR_RULES_TOGGLE))
         return self._fhir_rules
 
+    @property
+    def knows_fhir_rules(self):
+        """Whether asking fhir_rules reads nothing: its caller gave it, or it was read already"""
+        return self._fhir_rules is not None or 'fhir_rules' in self.__dict__
+
     def resolve(self, klass, url, namespace=None, version=None):
         """
         (repo version, registry entry) for what a reference, a value set or a system-version entry names, with the
@@ -253,7 +261,26 @@ class ExpansionEvaluation:
         the shared resolver, which with the URL registry on answers a canonical with no registry entry as unresolved
         without asking its resolution. What a version found here may give is decided apart (can_view, hides).
         """
-        return klass.resolve_reference_expression(url, namespace, version, resolution=self.resolution)
+        return klass.resolve_reference_expression(
+            url, namespace, version, resolution=self.resolution or EvaluationResolution(self))
+
+    def repository_of(self, klass, url, namespace):
+        """The key of the repository `url` names, whatever version it names (url|version, or in an OCL path); None when
+        there's none"""
+        url, _ = split_canonical(url)
+        found, _ = self.resolve(klass, url, namespace)
+        if not found.id and not is_canonical_uri(url):  # an OCL path naming a version that doesn't exist
+            found, _ = self.resolve(klass, drop_version(url if url.endswith('/') else url + '/'), namespace)
+        return found.repository_key if found.id else None
+
+    def holds_apart(self, entry, version, namespace):
+        """Whether a system-version entry naming a canonical URL resolved to another repository than its URL alone names
+        (VersionRules.canonical_key). Only an evaluation with its own resolve() can; the shared resolver isn't asked"""
+        from core.sources.models import Source
+        if type(self).resolve is ExpansionEvaluation.resolve:
+            return False
+        url, _ = split_canonical(entry)
+        return is_canonical_uri(url) and self.repository_of(Source, url, namespace) != version.repository_key
 
     @staticmethod
     def split_version(url, version=None):
@@ -367,6 +394,15 @@ class CodeReferenceBatch:
         concepts = version.concepts.all()
         return concepts.filter(id=F('versioned_object_id')) if version.is_head else concepts
 
+    def found_by_version(self, reference, versions):
+        """[(version, the id of the concept it finds there)] for a reference evaluate() took, in the versions it found
+        one in"""
+        code = decode_string(reference.code)
+        return [
+            (version, self.found[(version.id, code)]) for version in versions
+            if (version.id, code) in self.found and self.viewable.get(
+                (version.id, reference.evaluation.viewer_id(reference)))]
+
     def search(self, version, codes):
         """Each code's concept in the version, exactly: the newest, if it holds more than one"""
         for code, concept_id in self.concepts_of(version).filter(mnemonic__in=codes).values_list('mnemonic', 'id'):
@@ -386,3 +422,15 @@ class CodeReferenceBatch:
             if found:
                 self.found[(version.id, code)] = found
         self.folded[version.id] |= codes
+
+
+class EvaluationResolution(ReferenceResolution):
+    """The default rules, with the version rules when its evaluation follows FHIR's: asked only when a version needs
+    them, so an evaluation that meets no wildcard and no declared version algorithm never reads the toggle"""
+
+    def __init__(self, evaluation):
+        self.evaluation = evaluation
+
+    @property
+    def version_rules(self):
+        return self.evaluation.fhir_rules
