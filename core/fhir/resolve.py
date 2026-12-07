@@ -435,7 +435,7 @@ class FhirResolver:
         The condition that the expansion `expansion` (its id, or an OuterRef to it) selected the concept row `concept`
         (an OuterRef to its id) as stored $expand lists members to the caller: always where it doesn't keep versions
         apart (memberships a build under other rules left are read by none); where it does
-        (core.collections.member_versions), in a live release the base shows them, or at HEAD (selected_at_head).
+        (MemberVersions), in a live release the base shows them, or at HEAD (selected_at_head).
         """
         memberships = ConceptMembership.objects.filter(concept_id=concept, expansion_id=expansion)
         releases = self.viewable_rows(Source).filter(is_active=True, released=True, retired=False).exclude(version=HEAD)

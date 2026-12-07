@@ -20,7 +20,7 @@ Whether a value set holds a code, as OCL's own evaluation answers it over the re
   definition's error (vs-invalid: a regex that can't run, a property the code system doesn't have;
   core.fhir.engine.definition.filter_refusal).
 - A value set OCL stores (StoredMembership) that a carried one imports is read as $expand reads it: by OCL's evaluation
-  of the import (core.collections.imports), narrowed to the code. Its stored expansion is read, as the stored
+  of the import (ValueSetImports), narrowed to the code. Its stored expansion is read, as the stored
   $validate-code reads it (core.fhir.ops.validate_code.member), where nothing the request brings can change what it
   holds; otherwise it's evaluated again under the request's version parameters. One a CodeableConcept's several codings
   are checked against is read through its stored expansion.
@@ -161,8 +161,8 @@ class Include:  # pylint: disable=too-many-instance-attributes
         """
         Whether a value set OCL stores that it imports (`reference`, as the include names it) holds the code where its
         code system part does: OCL's evaluation of that part with that import alone (an intersection, which OCL
-        evaluates release by release: core.collections.member_versions), narrowed to the code, as $expand evaluates
-        the include. Asked once its code system part holds the code, so that part can be read.
+        evaluates release by release: MemberVersions in core.collections.models), narrowed to the code, as $expand
+        evaluates the include. Asked once its code system part holds the code, so that part can be read.
         """
         source = self.at(version)
         item = {**self.part.data, 'valueSet': [reference]}
@@ -550,7 +550,7 @@ class ValueSetMembership:
 class StoredMembership:
     """
     A value set OCL stores (a collection version). Imported by a carried one (`imports`, the importer's
-    core.collections.imports.ValueSetImports in the request's `workspace`), it's read as $expand reads it: OCL's
+    ValueSetImports in the request's `workspace`), it's read as $expand reads it: OCL's
     evaluation of the import, narrowed to the code asked about. Where that reads its stored expansion as it is, or for a
     CodeableConcept's several codings checked against it, the stored expansion is read as the stored $validate-code
     reads it.

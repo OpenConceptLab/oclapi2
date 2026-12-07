@@ -176,7 +176,6 @@ class StoredProviderTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual(release_of(row, 'nope').id, self.simple.id)
 
 
-
 @override_settings(FHIR_TX_TIME_LIMIT_MS=600000)  # no test depends on how loaded the machine is
 class EngineOverStoredTest(HierarchyCorpusMixin, OCLTestCase):
     """Engine requests that read a stored code system through the provider."""
@@ -495,8 +494,8 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
 
     def test_an_imported_expansion_built_before_versions_were_kept_apart(self):
         """
-        It used two versions of one source, so the import is evaluated again (core.collections.imports) and keeps
-        them apart (core.collections.member_versions): code1 is a member in each. Stored $expand of the value set
+        It used two versions of one source, so the import is evaluated again (ValueSetImports) and keeps
+        them apart (MemberVersions): code1 is a member in each. Stored $expand of the value set
         itself serves its stored expansion, which lists code1 once, in its pinned release, until it's rebuilt with
         versions kept apart. FHIR reports what OCL evaluates.
         """
@@ -526,7 +525,7 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
 
     def test_an_imported_value_set_that_leads_back_to_itself_is_invalid(self):
         """Two stored value sets that import each other (each recorded reading the other, so OCL evaluates them
-        again): OCL's evaluation finds the loop (core.collections.imports), and FHIR answers vs-invalid"""
+        again): OCL's evaluation finds the loop (ValueSetImports), and FHIR answers vs-invalid"""
         urls = {name: f'http://example.org/fhir/ValueSet/{name}' for name in ('first', 'second')}
         versions = {}
         for name, url in urls.items():

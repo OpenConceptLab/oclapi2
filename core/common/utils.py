@@ -1268,3 +1268,13 @@ def newest_version(versions, algorithm=None):
     """The newest of the versions (None left out) by their version_order_key, or None; of two as new, the first."""
     known = [version for version in versions if version is not None]
     return max(known, key=version_order_key(known, algorithm)) if known else None
+
+
+def fhir_spelling(code):
+    """A stored code as FHIR's operations spell it, decoded as core.fhir.ops.concepts.fhir_code decodes it"""
+    return decode_string(code, plus=False)
+
+
+def holdable(codes):
+    """The codes PostgreSQL can hold: none with a NUL, which a decoded %00 gives"""
+    return [code for code in codes if '\x00' not in code]
