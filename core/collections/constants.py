@@ -98,3 +98,14 @@ VERSION_EXPANSION_LOCK = 'lock'
 VERSION_EXPANSION_LATEST = 'latest'
 VERSION_EXPANSION_NONE = 'none'
 VERSION_EXPANSION_CHOICES = (VERSION_EXPANSION_LOCK, VERSION_EXPANSION_LATEST, VERSION_EXPANSION_NONE)
+
+# the version parameters FHIR's rules apply (VersionRules)
+SYSTEM_VERSION = 'system-version'
+FORCE_SYSTEM_VERSION = 'force-system-version'
+CHECK_SYSTEM_VERSION = 'check-system-version'
+DEFAULT_VALUESET_VERSION = 'default-valueset-version'
+PARAMETERS = (SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION)
+
+# an expansion that keeps two versions of one source apart (MemberVersions)
+VERSIONS_MATCH = 'versionsMatch'
+MEMBERSHIP_BATCH_SIZE = 5000

@@ -436,7 +436,7 @@ class ExpansionHealth:
 
     def get_member_versions(self, resource_type, member_ids=None):
         """{concept id: ids of the source versions it's a member in}, for an expansion that keeps two versions of one
-        source apart (core.collections.member_versions); {} for any other"""
+        source apart (MemberVersions); {} for any other"""
         from core.collections.models import ConceptMembership
         if resource_type != 'concepts' or not self.expansion.versions_apart:
             return {}

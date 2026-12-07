@@ -24,6 +24,7 @@ from core.common.tasks import update_mappings_source, index_source_concepts, ind
     sync_source_concept_vectors, index_source_public_access, index_dropped_source_children, update_active_count, \
     populate_indexes, rebuild_indexes
 from core.common.utils import split_canonical, to_camel_case, chunks
+from core.common.utils import version_order_key
 from core.common.validators import validate_non_negative
 from core.concepts.models import ConceptName, Concept, HierarchicalConcepts
 from core.services.storages.postgres import PostgresQL
@@ -139,7 +140,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     case_sensitive = models.BooleanField(null=True, blank=True, default=None)
     compositional = models.BooleanField(null=True, blank=True, default=None)
     version_needed = models.BooleanField(null=True, blank=True, default=None)
-    # the version algorithm that ranks its versions (core.common.versions: semver, integer, date, alpha, natural);
+    # the version algorithm that ranks its versions (version_order_key: semver, integer, date, alpha, natural);
     # empty: by when they were created. Read only by an expansion evaluation under FHIR's rules. Nothing writes it
     # yet: the FHIR CodeSystem write will (from a code system's versionAlgorithm), then an API field, and each checks it
     # is one of those codes. Until then a value that isn't one ranks as no algorithm a version fits does (order_key)
@@ -1653,3 +1654,26 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             sorted_facets[k] = other_facets[k]
 
         return sorted_facets
+
+    @classmethod
+    def newest_first(cls, versions):
+        """Versions of one source, newest first: by its declared version algorithm, else the most recently created;
+        HEAD, the working copy, first"""
+        heads = [version for version in versions if version.version == HEAD]
+        releases = [version for version in versions if version.version != HEAD]
+        algorithm = releases[0].declared_version_algorithm if releases else None
+        if algorithm:
+            key = version_order_key([version.version for version in releases], algorithm)
+            releases.sort(key=lambda version: (key(version.version), version.created_at, version.id), reverse=True)
+        else:
+            releases.sort(key=lambda version: (version.created_at, version.id), reverse=True)
+        return heads + releases
+
+    @classmethod
+    def rank_versions(cls, versions):
+        """{version id: its place, newest first (0)} among the versions given of its own source (newest_first)"""
+        by_source = {}
+        for version in versions:
+            by_source.setdefault(version.repository_key, []).append(version)
+        return {version.id: index for of_source in by_source.values()
+                for index, version in enumerate(cls.newest_first(of_source))}
