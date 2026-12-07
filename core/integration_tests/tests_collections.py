@@ -1,6 +1,7 @@
 import io
 import json
 import zipfile
+from datetime import timedelta
 
 import boto3
 from moto import mock_aws
@@ -11,6 +12,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.test import override_settings, tag
 from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
 from mock import patch, Mock, ANY
 from mock.mock import PropertyMock
 from rest_framework.exceptions import ErrorDetail
@@ -6349,3 +6351,182 @@ class CollectionVersionPrivateHeadAccessTest(PrivateHeadVersionAccessMixin, OCLA
             response = self.client.head(
                 expansion.uri + suffix, HTTP_AUTHORIZATION=f'Token {self.outsider.get_token()}')
             self.assertEqual(response.status_code, 200, suffix)
+
+
+@mock_aws
+class ExportAfterReEvaluationTest(OCLAPITestCase):
+    """A re-evaluated default expansion can hold other members than its version's export file"""
+    def setUp(self):
+        super().setUp()
+        boto3.resource('s3', region_name='us-east-1').create_bucket(Bucket='oclapi2-dev')
+        self.head = UserCollectionFactory(mnemonic='coll')
+        self.head_expansion = ExpansionFactory(collection_version=self.head)
+        self.head.expansion_uri = self.head_expansion.uri
+        self.head.save()
+        self.release = UserCollectionFactory(mnemonic='coll', user=self.head.user, version='r1', released=True)
+        self.release_expansion = ExpansionFactory(collection_version=self.release)
+        self.release.expansion_uri = self.release_expansion.uri
+        self.release.save()
+        self.token = self.head.created_by.get_token()
+
+    @staticmethod
+    def upload(*keys):
+        for key in keys:
+            S3().upload(key, io.BytesIO(b'content'))
+        return sorted(keys)
+
+    @staticmethod
+    def stored_keys():
+        bucket = boto3.resource('s3', region_name='us-east-1').Bucket('oclapi2-dev')
+        return sorted(obj.key for obj in bucket.objects.all())
+
+    def upload_release_exports(self):
+        """An export at the version's path, and one at the legacy path, which it also serves"""
+        return self.upload(
+            self.release.get_version_export_path(suffix='2026-10-01_090000.zip'),
+            self.release.get_legacy_version_export_path(suffix='2026-10-01_090000.zip'))
+
+    def test_re_evaluating_a_release_s_default_expansion_deletes_its_export(self):
+        self.upload_release_exports()
+        self.assertTrue(self.release.has_export())
+
+        seed_children_to_expansion(self.release_expansion.id, False, True)
+
+        # a release's export is served whatever its date, so the next request builds a new one
+        self.assertEqual(self.stored_keys(), [])
+        response = self.client.get(self.release.uri + 'export/', HTTP_AUTHORIZATION='Token ' + self.token)
+        self.assertEqual(response.status_code, 204)
+
+    def test_the_export_is_deleted_while_the_expansion_is_still_processing(self):
+        # an export requested meanwhile waits until the expansion is processed, so the file it uploads then is kept
+        processing = []
+        self.release_expansion.is_processing = True  # as the re-evaluate view marks it
+        self.release_expansion.save()
+        with patch('core.collections.models.Collection.delete_export_keys', autospec=True, side_effect=lambda _: (
+                processing.append(Expansion.objects.get(id=self.release_expansion.id).is_processing))):
+            seed_children_to_expansion(self.release_expansion.id, False, True)
+
+        self.assertEqual(processing, [True])
+        self.assertFalse(Expansion.objects.get(id=self.release_expansion.id).is_processing)
+
+    def test_an_export_the_storage_fails_to_delete_is_logged_and_the_re_evaluation_still_ends(self):
+        keys = self.upload_release_exports()
+        self.release_expansion.is_processing = True
+        self.release_expansion.save()
+
+        with patch('core.services.storages.cloud.aws.S3.delete_objects', side_effect=Exception('storage down')), \
+                self.assertLogs('oclapi', level='ERROR') as logs:
+            seed_children_to_expansion(self.release_expansion.id, False, True)
+
+        self.assertIn(self.release.uri, logs.output[0])
+        self.assertFalse(Expansion.objects.get(id=self.release_expansion.id).is_processing)
+        self.assertEqual(self.stored_keys(), keys)
+
+    def test_re_evaluating_another_expansion_of_a_release_keeps_its_export(self):
+        keys = self.upload_release_exports()
+        expansion = ExpansionFactory(collection_version=self.release, mnemonic='other')
+
+        seed_children_to_expansion(expansion.id, False, True)
+
+        self.assertEqual(self.stored_keys(), keys)
+
+    def test_re_evaluating_an_expansion_that_was_the_default_deletes_its_own_export(self):
+        own = self.upload_release_exports()
+        other = ExpansionFactory(collection_version=self.release, mnemonic='other')
+        self.release.expansion_uri = other.uri
+        self.release.save()
+        kept = self.upload_release_exports()
+
+        seed_children_to_expansion(self.release_expansion.id, False, True)
+
+        # its files are served again whenever it's the default
+        self.assertNotEqual(own, kept)
+        self.assertEqual(self.stored_keys(), kept)
+
+    def test_building_a_new_default_expansion_keeps_the_export(self):
+        keys = self.upload_release_exports()
+
+        # only a re-evaluation can change what an existing export lists
+        seed_children_to_expansion(self.release_expansion.id, False)
+
+        self.assertEqual(self.stored_keys(), keys)
+
+    def test_a_dry_run_of_a_rebuild_keeps_the_export(self):
+        keys = self.upload_release_exports()
+
+        self.release_expansion.dry_run_rebuild()
+
+        self.assertEqual(self.stored_keys(), keys)
+
+    def test_re_evaluating_head_s_default_expansion_moves_its_export_key(self):
+        # its last change an hour ago: the key counts seconds
+        Collection.objects.filter(id=self.head.id).update(updated_at=timezone.now() - timedelta(hours=1))
+        keys = self.upload(Collection.objects.get(id=self.head.id).version_export_path)
+        before = Collection.objects.get(id=self.head.id).last_child_removal_at
+
+        seed_children_to_expansion(self.head_expansion.id, False, True)
+
+        # HEAD's export is keyed on its last change, which the re-evaluation moves, so the old file stops being served
+        head = Collection.objects.get(id=self.head.id)
+        self.assertIsNotNone(head.last_child_removal_at)
+        self.assertTrue(before is None or head.last_child_removal_at > before)
+        self.assertFalse(head.has_export())
+        self.assertEqual(self.stored_keys(), keys)
+
+    @patch('core.collections.views.seed_children_to_expansion', Mock(__name__='seed_children_to_expansion'))
+    def test_a_request_that_loses_the_race_leaves_the_other_s_mark(self):
+        # both read the expansion before either marked it
+        stale = Expansion.objects.get(id=self.release_expansion.id)
+        Expansion.objects.filter(id=stale.id).update(is_processing=True)
+
+        with patch('core.collections.views.CollectionVersionExpansionReEvaluateView.get_object', return_value=stale), \
+                patch('core.collections.models.Collection.is_exporting', new_callable=PropertyMock, return_value=True):
+            response = self.client.post(
+                self.release_expansion.url + 're-evaluate/', HTTP_AUTHORIZATION='Token ' + self.token)
+
+        self.assertEqual(response.status_code, 409)
+        self.assertTrue(Expansion.objects.get(id=stale.id).is_processing)
+
+    @patch('core.collections.views.seed_children_to_expansion', Mock(__name__='seed_children_to_expansion'))
+    def test_the_export_check_reads_the_version_after_the_mark(self):
+        stale = Expansion.objects.select_related('collection_version').get(id=self.release_expansion.id)
+        # an export that marks the version after the request loaded it
+        self.release.add_processing('export-task')
+        exporting = property(lambda version: 'export-task' in (version._background_process_ids or []))  # pylint: disable=protected-access
+
+        with patch('core.collections.views.CollectionVersionExpansionReEvaluateView.get_object', return_value=stale), \
+                patch.object(Collection, 'is_exporting', exporting):
+            response = self.client.post(
+                self.release_expansion.url + 're-evaluate/', HTTP_AUTHORIZATION='Token ' + self.token)
+
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(Expansion.objects.get(id=stale.id).is_processing)
+
+    def test_a_failed_export_check_takes_the_mark_off(self):
+        with patch('core.collections.models.Collection.is_exporting', new_callable=PropertyMock,
+                   side_effect=ConnectionError('backend down')), self.assertRaises(ConnectionError):
+            self.client.post(self.release_expansion.url + 're-evaluate/', HTTP_AUTHORIZATION='Token ' + self.token)
+
+        self.assertFalse(Expansion.objects.get(id=self.release_expansion.id).is_processing)
+
+    @patch('core.collections.views.seed_children_to_expansion', Mock(__name__='seed_children_to_expansion'))
+    def test_re_evaluate_answers_409_while_the_version_is_exporting(self):
+        other = ExpansionFactory(collection_version=self.release, mnemonic='other')
+        processing = []
+
+        def is_exporting():
+            processing.append(Expansion.objects.get(id=self.release_expansion.id).is_processing)
+            return True
+
+        with patch('core.collections.models.Collection.is_exporting', new_callable=PropertyMock,
+                   side_effect=is_exporting):
+            response = self.client.post(
+                self.release_expansion.url + 're-evaluate/', HTTP_AUTHORIZATION='Token ' + self.token)
+            other_response = self.client.post(other.url + 're-evaluate/', HTTP_AUTHORIZATION='Token ' + self.token)
+
+        # the export would be written from the members before and after, and uploaded after the clean-up
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(Expansion.objects.get(id=self.release_expansion.id).is_processing)
+        self.assertEqual(other_response.status_code, 204)
+        # marked first, so an export that starts after the check waits for the re-evaluation
+        self.assertEqual(processing, [True])
