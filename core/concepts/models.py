@@ -1,3 +1,6 @@
+from functools import reduce
+from operator import or_
+
 from django.conf import settings
 from django.contrib.postgres.indexes import HashIndex
 from django.core.exceptions import ValidationError
@@ -2046,6 +2049,20 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
     @staticmethod
     def get_brief_serializer():
         return Concept.get_serializer_class(brief=True)
+
+    @classmethod
+    def ids_in(cls, *querysets):
+        """The concepts whose id one of these querysets gives (each one column of ids): one IN over their UNION ALL,
+        which PostgreSQL answers by the primary key. An OR of IN subqueries it can only answer by reading every
+        concept."""
+        first, *rest = [queryset.order_by() for queryset in querysets]
+        return cls.objects.filter(id__in=first.union(*rest, all=True) if rest else first)
+
+    @classmethod
+    def versioned_object_q(cls, querysets, field='versioned_object_id'):
+        """Whether a concept is one of those the querysets select, by concept (its versioned object)"""
+        return reduce(or_, (Q(**{f'{field}__in': queryset.values('versioned_object_id')}) for queryset in querysets),
+                      Q(pk__in=[]))
 
 
 class ImportHierarchy:

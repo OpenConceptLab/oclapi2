@@ -49,11 +49,12 @@ class ExpansionHealthTest(OCLTestCase):
         old.sources.remove(self.source)
         return concept, old, new
 
-    def reference(self, concept, *members, **kwargs):
+    def reference(self, concept, *members, source=None, **kwargs):
         """An include reference to concept whose resolved resources are members, all added to the expansion"""
+        source = source or self.source
         reference = CollectionReference(
-            expression=f'{self.source.uri}concepts/{concept.mnemonic}/', collection=self.collection,
-            system=self.source.uri, code=concept.mnemonic, **kwargs)
+            expression=f'{source.uri}concepts/{concept.mnemonic}/', collection=self.collection,
+            system=source.uri, code=concept.mnemonic, **kwargs)
         reference.save()
         reference.concepts.add(*members)
         self.expansion.concepts.add(*members)
@@ -89,7 +90,7 @@ class ExpansionHealthTest(OCLTestCase):
         self.assertEqual(health['reasons'], [])
         self.assertEqual(health['members']['concepts'][RELEASE], 1)
         # a literal, so a change of rules has to bump it knowingly
-        self.assertEqual(health['rules_version'], 5)
+        self.assertEqual(health['rules_version'], 6)
 
     def test_member_of_head_makes_the_expansion_head_resolved(self):
         concept = ConceptFactory(parent=self.source)
@@ -174,28 +175,97 @@ class ExpansionHealthTest(OCLTestCase):
         mismatch = next(reason for reason in self.health()['reasons'] if reason['code'] == 'version_mismatches')
         self.assertEqual(mismatch, {'code': 'version_mismatches', 'count': 1, 'head_concept': 0, 'head_mapping': 0})
 
-    def test_head_concept_as_a_member_is_a_mismatch_counted_apart(self):
+    def test_head_concept_or_mapping_its_reference_resolved_to_head_uses_head(self):
+        # OCL's build makes HEAD's own concepts and mappings the members of a reference that resolved to HEAD
         head_concept = ConceptFactory(parent=self.source)
+        self.reference(head_concept, head_concept)
+        head_mapping = MappingFactory(
+            parent=self.source, from_concept=head_concept, to_concept=ConceptFactory(parent=self.source))
+        self.mapping_reference(head_mapping, head_mapping)
+
+        self.assertEqual(self.classify(), {head_concept.id: HEAD_MEMBER})
+        mappings = ExpansionHealth(self.expansion).classify('mappings')
+        self.assertEqual({member_id: member_class for member_id, (member_class, _, _) in mappings.items()},
+                         {head_mapping.id: HEAD_MEMBER})
+        health = self.health()
+        self.assertEqual(health['state'], HEAD_RESOLVED)
+        self.assertEqual(health['reasons'], [])
+        self.assertEqual(health['head_resolved_repositories'], [self.source.uri])
+        self.assertEqual(
+            (health['members']['concepts'][HEAD_MEMBER], health['members']['mappings'][HEAD_MEMBER]), (1, 1))
+
+    def test_head_concept_its_reference_resolved_to_a_release_is_a_mismatch_counted_apart(self):
+        head_concept = ConceptFactory(parent=self.source)
+        self.expansion.evaluated_source_versions.add(self.release('v1', head_concept.get_latest_version()))
         self.reference(head_concept, head_concept)
 
         self.assertEqual(self.classify(), {head_concept.id: MISMATCH})
-        mismatch = next(reason for reason in self.health()['reasons'] if reason['code'] == 'version_mismatches')
+        health = self.health()
+        self.assertEqual(health['state'], UNHEALTHY)
+        self.assertEqual(health['head_resolved_repositories'], [])
+        mismatch = next(reason for reason in health['reasons'] if reason['code'] == 'version_mismatches')
+        self.assertEqual(mismatch, {'code': 'version_mismatches', 'count': 1, 'head_concept': 1, 'head_mapping': 0})
+
+    def test_head_concepts_of_an_expansion_one_resolved_to_head_and_one_to_a_release(self):
+        unreleased = ConceptFactory(parent=self.source)
+        self.reference(unreleased, unreleased)
+        released_source = OrganizationSourceFactory(organization=self.source.organization)
+        released = ConceptFactory(parent=released_source)
+        release = OrganizationSourceFactory(
+            mnemonic=released_source.mnemonic, organization=self.source.organization, version='v1', released=True)
+        released.get_latest_version().sources.add(release)
+        self.expansion.evaluated_source_versions.add(release)
+        self.reference(released, released, source=released_source)
+
+        self.assertEqual(self.classify(), {unreleased.id: HEAD_MEMBER, released.id: MISMATCH})
+        health = self.health()
+        # the mismatch is a problem, and using HEAD is still shown beside it
+        self.assertEqual(health['state'], UNHEALTHY)
+        self.assertEqual(health['head_resolved_repositories'], [self.source.uri])
+        self.assertEqual(self.reason_codes(health), {'version_mismatches': 1})
+        self.assertEqual(health['members']['concepts'][HEAD_MEMBER], 1)
+        mismatch = next(reason for reason in health['reasons'] if reason['code'] == 'version_mismatches')
         self.assertEqual(mismatch['head_concept'], 1)
 
-    def test_head_concept_named_by_a_pinned_reference_too_stays_a_mismatch(self):
+    def test_head_concept_a_resource_versioned_reference_names_is_a_mismatch(self):
+        # its reference names HEAD's own concept, not a version of it
         head_concept = ConceptFactory(parent=self.source)
-        self.reference(head_concept, head_concept)
-        pinned = CollectionReference(
-            expression=head_concept.uri, collection=self.collection, system=self.source.uri,
-            code=head_concept.mnemonic, resource_version=head_concept.version)
-        pinned.save()
-        pinned.concepts.add(head_concept)
+        self.reference(head_concept, head_concept, resource_version=head_concept.version)
 
-        # a HEAD object is a mismatch whichever reference judges it, so it is never ambiguous
         self.assertEqual(self.classify(), {head_concept.id: MISMATCH})
         reasons = {reason['code']: reason for reason in self.health()['reasons']}
         self.assertEqual(reasons['version_mismatches']['head_concept'], 1)
-        self.assertNotIn('ambiguous_members', reasons)
+
+        # a reference that resolved to HEAD as well uses HEAD, so the two judge it differently
+        self.reference(head_concept, head_concept)
+        self.assertEqual(self.classify(), {head_concept.id: AMBIGUOUS})
+        reasons = {reason['code']: reason for reason in self.health()['reasons']}
+        self.assertEqual(reasons['ambiguous_members']['head_concept'], 1)
+        self.assertNotIn('version_mismatches', reasons)
+
+    def test_head_concept_a_reference_asking_for_resource_versions_judges_is_a_mismatch(self):
+        # the build makes HEAD's own concepts members only of a reference that asks for no resource version
+        head_concept = ConceptFactory(parent=self.source)
+        self.reference(head_concept, head_concept, transform='resourceversions')
+        self.assertEqual(self.classify(), {head_concept.id: MISMATCH})
+
+    def test_head_concept_a_value_set_at_head_holds(self):
+        head_concept = ConceptFactory(parent=self.source)
+        value_set = OrganizationCollectionFactory(organization=self.source.organization)
+        value_set.expansion_uri = ExpansionFactory(collection_version=value_set, mnemonic='e-head').uri
+        value_set.save()
+        value_set.expansion.concepts.add(head_concept)
+        reference = self.value_set_reference(value_set.uri, head_concept)
+
+        self.assertEqual(self.classify(), {head_concept.id: HEAD_MEMBER})
+
+        # the build applies a resource version only with a code, and with one never turns members into resource versions
+        CollectionReference.objects.filter(id=reference.id).update(
+            resource_version=head_concept.version, transform='resourceversions')
+        self.assertEqual(self.classify(), {head_concept.id: HEAD_MEMBER})
+        # one that names its version is a mismatch, as when it has a system
+        CollectionReference.objects.filter(id=reference.id).update(code=head_concept.mnemonic)
+        self.assertEqual(self.classify(), {head_concept.id: MISMATCH})
 
     def test_member_two_references_judge_differently_is_ambiguous(self):
         concept = ConceptFactory(parent=self.source)
