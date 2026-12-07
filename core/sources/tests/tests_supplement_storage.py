@@ -10,15 +10,15 @@ from django.db.migrations.executor import MigrationExecutor
 
 from core.common.tests import OCLTestCase
 
-BEFORE = [('sources', '0052_source_version_algorithm'), ('collections', '0078_concept_memberships')]
+BEFORE = [('sources', '0052_source_version_algorithm'), ('collections', '0079_concept_memberships')]
 COLUMNS = {('sources', 'reserved_code_spaces'), ('collections', 'declared_supplements'),
            ('collection_expansions', 'supplements_used'), ('collection_expansions', 'reserved_codes')}
 INDEX = 'source_supplements_base'
 LOCK = "SET LOCAL lock_timeout = '300ms'"
 MIGRATIONS = ('core.sources.migrations.0053_source_supplements_base',
               'core.sources.migrations.0054_source_reserved_code_spaces',
-              'core.collections.migrations.0079_supplements',
-              'core.collections.migrations.0080_expansion_reserved_codes')
+              'core.collections.migrations.0080_supplements',
+              'core.collections.migrations.0081_expansion_reserved_codes')
 
 
 class SupplementStorageMigrationsTest(OCLTestCase):
