@@ -3440,25 +3440,25 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """
         The value set versions this expansion recorded that an unresolved entry's URL may name: the one it resolves to
         now when it names a version, else each version of that value set; and, as a canonical URL may since have come
-        to name another value set, each with that canonical URL, its own or its value set's (and the version, when it
-        names one). [] when it names none of them. `recorded`: get_recorded_collection_versions, when already read.
+        to name another value set, each with that canonical URL too, its own or its value set's (and the version, when
+        it names one). [] when it names none of the first: then what failed can't be told. `recorded`:
+        get_recorded_collection_versions, when already read.
         """
         url = entry.get('url') or ''
         version, _ = Collection.resolve_reference_expression(url, entry.get('namespace'))
+        if not version.id:
+            return []
+        recorded = self.get_recorded_collection_versions() if recorded is None else recorded
         named = CollectionReference.is_explicit_valueset(url)
-        canonical, canonical_version = split_canonical(url) if is_canonical_uri(url) else (None, None)
-        heads = set(Collection.objects.filter(version=HEAD, canonical_url=canonical).values_list(
-            'uri', flat=True)) if canonical else set()
-
-        def names(_version):
-            if version.id and (_version.id == version.id or (
-                    not named and drop_version(_version.uri) == drop_version(version.uri))):
-                return True
-            return bool(canonical) and (
-                _version.canonical_url == canonical or drop_version(_version.uri) in heads) and canonical_version in (
-                    None, _version.version)
-        return [_version for _version in (
-            self.get_recorded_collection_versions() if recorded is None else recorded) if names(_version)]
+        resolved = [_version for _version in recorded if _version.id == version.id or (
+            not named and drop_version(_version.uri) == drop_version(version.uri))]
+        if not resolved or not is_canonical_uri(url):
+            return resolved
+        canonical, canonical_version = split_canonical(url)
+        heads = set(Collection.objects.filter(version=HEAD, canonical_url=canonical).values_list('uri', flat=True))
+        return [_version for _version in recorded if _version in resolved or (
+            (_version.canonical_url == canonical or drop_version(_version.uri) in heads) and
+            canonical_version in (None, _version.version))]
 
     @staticmethod
     def get_valueset_entry_versions(url, namespace, recorded):

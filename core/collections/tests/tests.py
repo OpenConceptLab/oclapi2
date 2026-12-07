@@ -2647,6 +2647,11 @@ class CollectionReferenceTest(OCLTestCase):
         self.assertEqual(versions(OrganizationCollectionFactory().uri), set())  # none recorded: not the one it is now
         self.assertEqual(versions('/orgs/nobody/collections/none/'), set())
         self.assertEqual(versions(v1.uri, [v2]), set())  # the recorded versions already read, when given
+        # a canonical URL that names nothing now can't tell what failed, though a recorded value set carries it
+        gone = 'https://example.org/fhir/ValueSet/gone'
+        expansion.evaluated_collection_versions.add(OrganizationCollectionFactory(canonical_url=gone))
+        with patch.object(Collection, 'resolve_reference_expression', return_value=(Collection(), None)):
+            self.assertEqual(versions(gone), set())
 
     def test_get_reference_systems_resolves_each_reference_of_an_expression_includes_first(self):
         source = OrganizationSourceFactory()

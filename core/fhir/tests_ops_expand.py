@@ -665,6 +665,14 @@ class ExpandCases(OpsCorpusMixin):
         records(MOVED, now_named, moved)
         answers(('/fhir', everyone, not_found), ('/orgs/Acme', everyone[:2], not_found),
                 ('/orgs/Acme', everyone[2:], not_expanded))
+        if self.registry:
+            # a canonical URL registered to an owner none of whose value sets carries it now can't tell what failed,
+            # though a public value set recorded for another reference still carries it: not found
+            expansion.evaluated_collection_versions.clear()
+            gone = 'https://example.org/fhir/ValueSet/gone'
+            self.register(gone, self.moh)
+            records(gone, collection(self.acme, 'carrier', canonical_url=gone))
+            answers(('/fhir', everyone, not_found), ('/orgs/Acme', everyone, not_found))
 
     def test_a_reference_to_a_code_system_the_base_does_not_show_answers_as_one_to_a_missing_code_system(self):
         """
