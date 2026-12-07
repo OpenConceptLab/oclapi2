@@ -13,7 +13,7 @@ from core.collections.models import Collection, CollectionReference, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tasks import readd_references_to_expansion_on_references_removal
-from core.common.tests import OCLTestCase
+from core.common.tests import OCLTestCase, OCLAPITestCase
 from core.concepts.tests.factories import ConceptFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
@@ -559,3 +559,26 @@ class ReservedEditsTest(ReservedMembersMixin, OCLTestCase):
         self.assertEqual(len(before), 2)
         self.remove(code='A1')
         self.assertEqual(self.reserved(), before)
+
+
+class ExpansionsCSVTest(OCLAPITestCase):
+    """The expansions CSV lists the fields the API shows"""
+    @patch('core.common.mixins.write_csv_to_s3')
+    def test_supplements_used_and_reserved_codes_are_not_columns(self, write_csv):
+        write_csv.return_value = 'https://csv-url'
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection, mnemonic='e1')
+        Expansion.objects.filter(id=expansion.id).update(
+            supplements_used=[{'url': 'http://example.org/cs/supplement', 'version': '1.0'}],
+            reserved_codes=[{'url': 'http://example.org/cs', 'version': '1.0', 'code': 'X99'}])
+        token = collection.created_by.get_token()
+
+        for url in (collection.uri + 'HEAD/expansions/?csv=true', collection.uri + 'expansions/?csv=true'):
+            with self.subTest(url=url):
+                response = self.client.get(url, HTTP_AUTHORIZATION=f'Token {token}')
+                self.assertEqual(response.status_code, 200)
+                rows = list(write_csv.call_args.args[0])
+                self.assertEqual([row['mnemonic'] for row in rows], ['e1'])
+                self.assertIn('health', rows[0])
+                self.assertNotIn('supplements_used', rows[0])
+                self.assertNotIn('reserved_codes', rows[0])
