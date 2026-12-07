@@ -1,28 +1,28 @@
 """
-Tests for version strings (core.common.versions): which versions a version or a wildcard names, as the HL7
+Tests for version strings (core.common.utils): which versions a version or a wildcard names, as the HL7
 Terminology Ecosystem IG's version cases use them (1.x.x, 1.0.x, an exact version; 1 is not a wildcard), and which of
 several versions is the newest, by a version algorithm (semver per semver.org, integer, date, alpha, natural).
 """
 from django.test import SimpleTestCase
 
-from core.common.versions import is_wildcard, matches, newest, order_key
+from core.common.utils import is_version_wildcard, version_matches, newest_version, version_order_key
 
 
 def compare(left, right, algorithm=None):
     """-1, 0 or 1 as `left` is older than, as new as, or newer than `right`, by the order newest uses"""
-    key = order_key([left, right], algorithm)
+    key = version_order_key([left, right], algorithm)
     return (key(left) > key(right)) - (key(left) < key(right))
 
 
 class MatchesTest(SimpleTestCase):
     def test_no_version_names_every_version(self):
-        self.assertTrue(matches(None, '1.0.0'))
-        self.assertTrue(matches('', None))
+        self.assertTrue(version_matches(None, '1.0.0'))
+        self.assertTrue(version_matches('', None))
 
     def test_an_exact_version(self):
-        self.assertTrue(matches('1.0.0', '1.0.0'))
-        self.assertFalse(matches('1.0.0', '1.2.0'))
-        self.assertFalse(matches('1.0.0', None))
+        self.assertTrue(version_matches('1.0.0', '1.0.0'))
+        self.assertFalse(version_matches('1.0.0', '1.2.0'))
+        self.assertFalse(version_matches('1.0.0', None))
 
     def test_a_wildcard_segment_matches_anything_there(self):
         for spec, version, expected in (('1.x.x', '1.0.0', True), ('1.x.x', '1.2.0', True), ('1.x.x', '2.4.0', False),
@@ -31,20 +31,20 @@ class MatchesTest(SimpleTestCase):
                                         ('1.0.x', '1.0', True), ('1.0.x', '1.0.1-draft', True),
                                         ('1.x.0', '1.2.0', True), ('1.x.0', '1.2.1', False), ('1.x.x', None, False)):
             with self.subTest(f'{spec} {version}'):
-                self.assertEqual(matches(spec, version), expected)
+                self.assertEqual(version_matches(spec, version), expected)
 
     def test_a_partial_version_is_not_a_wildcard(self):
         """The IG's version-w-bad cases: an include of version 1 doesn't select 1.0.0 or 1.2.0."""
-        self.assertFalse(matches('1', '1.0.0'))
-        self.assertFalse(matches('1.0', '1.0.0'))
+        self.assertFalse(version_matches('1', '1.0.0'))
+        self.assertFalse(version_matches('1.0', '1.0.0'))
 
     def test_is_wildcard(self):
-        self.assertTrue(is_wildcard('1.x.x'))
-        self.assertTrue(is_wildcard('*'))
-        self.assertFalse(is_wildcard('1'))
-        self.assertFalse(is_wildcard('1.0.0'))
-        self.assertFalse(is_wildcard(None))
-        self.assertFalse(is_wildcard('2.x-alpha'))  # x only as a whole segment
+        self.assertTrue(is_version_wildcard('1.x.x'))
+        self.assertTrue(is_version_wildcard('*'))
+        self.assertFalse(is_version_wildcard('1'))
+        self.assertFalse(is_version_wildcard('1.0.0'))
+        self.assertFalse(is_version_wildcard(None))
+        self.assertFalse(is_version_wildcard('2.x-alpha'))  # x only as a whole segment
 
 
 class CompareTest(SimpleTestCase):
@@ -85,31 +85,31 @@ class CompareTest(SimpleTestCase):
 
 class NewestTest(SimpleTestCase):
     def test_newest(self):
-        self.assertEqual(newest(['1.0.0', '1.2.0', '1.10.0']), '1.10.0')
-        self.assertEqual(newest(['1.0.0', None, '0.1.0']), '1.0.0')
-        self.assertIsNone(newest([]))
-        self.assertEqual(newest(['9', '10'], 'alpha'), '9')
+        self.assertEqual(newest_version(['1.0.0', '1.2.0', '1.10.0']), '1.10.0')
+        self.assertEqual(newest_version(['1.0.0', None, '0.1.0']), '1.0.0')
+        self.assertIsNone(newest_version([]))
+        self.assertEqual(newest_version(['9', '10'], 'alpha'), '9')
 
     def test_of_two_as_new_the_first(self):
-        self.assertEqual(newest(['1.0.0+b', '1.0.0+a'], 'semver'), '1.0.0+b')
-        self.assertEqual(newest(['1.0.0+a', '1.0.0+b'], 'semver'), '1.0.0+a')
+        self.assertEqual(newest_version(['1.0.0+b', '1.0.0+a'], 'semver'), '1.0.0+b')
+        self.assertEqual(newest_version(['1.0.0+a', '1.0.0+b'], 'semver'), '1.0.0+a')
 
     def test_one_order_whatever_order_the_versions_come_in(self):
         """A label that isn't semver among semver versions: natural for them all, never a cycle"""
         labels = ['1.0.0', '1.0.0-rc.1', '1.0.0-final_rc']
-        found = {newest(labels[start:] + labels[:start], 'semver') for start in range(len(labels))}
+        found = {newest_version(labels[start:] + labels[:start], 'semver') for start in range(len(labels))}
         self.assertEqual(found, {'1.0.0-rc.1'})
-        self.assertEqual(newest(['1.0.0', '1.0.0-rc.1'], 'semver'), '1.0.0')
+        self.assertEqual(newest_version(['1.0.0', '1.0.0-rc.1'], 'semver'), '1.0.0')
 
     def test_a_digit_that_is_not_decimal_is_text(self):
-        self.assertEqual(newest(['1', '\u00b2'], 'natural'), '\u00b2')
-        self.assertEqual(newest(['2', '10'], 'natural'), '10')
+        self.assertEqual(newest_version(['1', '\u00b2'], 'natural'), '\u00b2')
+        self.assertEqual(newest_version(['2', '10'], 'natural'), '10')
 
     def test_the_newest_a_wildcard_names_by_a_declared_algorithm(self):
         known = ['1.0.0', '1.2.0', '2.4.0']
 
         def pick(spec):
-            return newest([version for version in known if matches(spec, version)], 'semver')
+            return newest_version([version for version in known if version_matches(spec, version)], 'semver')
         self.assertEqual(pick('1.x.x'), '1.2.0')
         self.assertEqual(pick('1.0.x'), '1.0.0')
         self.assertEqual(pick(None), '2.4.0')

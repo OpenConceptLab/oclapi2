@@ -47,8 +47,7 @@ from core.common.constants import HEAD
 from core.common.fhir_helpers import REPOSITORY_KINDS, to_fhir_path, to_ocl_path
 from core.common.mixins import SourceContainerMixin
 from core.common.models import BaseModel, ReferenceResolution
-from core.common.utils import canonical_url_to_url_and_version, decode_string, is_canonical_uri, to_parent_uri
-from core.common.versions import is_wildcard, matches, newest, order_key
+from core.common.utils import canonical_url_to_url_and_version, decode_string, is_canonical_uri, to_parent_uri, is_version_wildcard, version_matches, version_order_key, newest_version
 from core.concepts.models import Concept
 from core.fhir.outcomes import NotFoundError
 from core.fhir.utils import namespace_of
@@ -128,7 +127,7 @@ class FhirResolution(ReferenceResolution):
                 return None
         if version:
             version = decode_string(version)
-            if self.version_rules and is_wildcard(version):
+            if self.version_rules and is_version_wildcard(version):
                 found = self.newest_release(repository, version)
             else:
                 found = repository.active_versions.filter(version=version).first()
@@ -152,10 +151,10 @@ class FhirResolution(ReferenceResolution):
         if self.releases is not None:
             releases = releases.filter(self.releases(repository))
         named = [(version_id, version) for version_id, version in releases.order_by('-created_at').values_list(
-            'id', 'version') if matches(spec, version)]
+            'id', 'version') if version_matches(spec, version)]
         algorithm = repository.declared_version_algorithm
         if named and algorithm:
-            chosen = newest([version for _, version in named], algorithm)
+            chosen = newest_version([version for _, version in named], algorithm)
             named = [row for row in named if row[1] == chosen]
         return releases.filter(id=named[0][0]).first() if named else None
 
@@ -217,7 +216,7 @@ class FhirResolver:
         shown = bool(instance.id) and self.is_shown(instance)
         if named and self.holders_pick(instance, entry, resolution.head) and not (
                 shown and (instance.is_head or instance.released)):
-            if version_rules and is_wildcard(named):  # the release the wildcard picks among the holders
+            if version_rules and is_version_wildcard(named):  # the release the wildcard picks among the holders
                 held = self.held_wildcard(repo_type, instance.resolution_url, named)
                 if held and held.id != instance.id:
                     instance, shown = held, self.is_shown(held)
@@ -266,15 +265,15 @@ class FhirResolver:
         for head in heads.order_by('id'):
             releases = head.released_versions.filter(shown, retired=False).exclude(version=HEAD)
             named = [(release_id, version) for release_id, version in releases.order_by('-created_at').values_list(
-                'id', 'version') if matches(spec, version)]
+                'id', 'version') if version_matches(spec, version)]
             if named:
                 algorithm = head.declared_version_algorithm
                 if algorithm:  # the newest first, by the algorithm (else they're newest created first)
-                    key = order_key([version for _, version in named], algorithm)
+                    key = version_order_key([version for _, version in named], algorithm)
                     named = sorted(named, key=lambda row, order=key: order(row[1]), reverse=True)
                 # the first still live: one retired or gone since it was read gives way to the next
                 held = next((row for row in (releases.filter(id=release_id).first() for release_id, _ in named)
-                             if row is not None and matches(spec, row.version)), None)
+                             if row is not None and version_matches(spec, row.version)), None)
                 if held is None:
                     continue
                 held.is_fqdn, held.resolution_url, held.repository_canonical_url = True, url, url

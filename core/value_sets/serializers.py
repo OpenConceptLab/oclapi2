@@ -232,6 +232,7 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         collection = self.prepare_object(validated_data)
         collection_version = collection.version if collection.version != HEAD else '0.1'
         collection.version = HEAD
+        released = self.as_unreleased_head(collection)
         collection.collection_type = 'ValueSet'
 
         collection.set_parent(IdentifierSerializer.get_checked_owner(self.context, ident))
@@ -253,6 +254,7 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
 
         collection.id = None  # pylint: disable=invalid-name
         collection.version = collection_version
+        collection.released = released
         collection.expansion_uri = None
         # Persist synchronously in order to return complete results in the reponse
         errors = Collection.persist_new_version(collection, user, sync=True)
@@ -345,7 +347,16 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         """
         expansion = head.expansion if head.expansion_uri else None
         if expansion is not None:
-            expansion.seed_children(index=True, force_reevaluate=True, keep_locks=True)
+            # its failure or success recorded as the re-evaluation task records them (seed_children_to_expansion)
+            try:
+                expansion.seed_children(index=True, force_reevaluate=True, keep_locks=True)
+            except Exception:
+                try:
+                    expansion.record_build_failed()
+                except Exception:  # pylint: disable=broad-except
+                    logger.exception('Could not record the failed build of expansion %s', expansion.id)
+                raise
+            expansion.clear_build_failed()
             expansion.update_health()
             expansion.update_collection_counts()
 

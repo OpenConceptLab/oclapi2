@@ -29,8 +29,7 @@ from collections import namedtuple
 
 from core.collections.constants import CONCEPT_REFERENCE_TYPE
 from core.collections.models import Collection
-from core.common.utils import split_canonical
-from core.common.versions import is_wildcard, matches as version_matches, order_key
+from core.common.utils import split_canonical, is_version_wildcard, version_order_key
 from core.fhir.engine import messages
 from core.fhir.engine.context import StoredRepository
 from core.fhir.engine.definition import DefinitionReader, StoredImport, ValueSetInfo, code_system_resolution, \
@@ -53,7 +52,7 @@ At = namedtuple('At', 'at resolution include')
 
 def is_newer(version, than, algorithm=None):
     """Whether `version` is newer than `than`, by the one order_key that orders both"""
-    key = order_key([version, than], algorithm)
+    key = version_order_key([version, than], algorithm)
     return key(version) > key(than)
 
 
@@ -99,7 +98,7 @@ class Include:  # pylint: disable=too-many-instance-attributes
         if resolution.how == 'forced':
             return False
         if self.stated:
-            return is_wildcard(self.stated) and version_matches(self.stated, version)
+            return is_version_wildcard(self.stated) and version_matches(self.stated, version)
         return version in resolution.known_versions
 
     def at(self, version):
@@ -656,7 +655,7 @@ def held_in(workspace, expansion, system, code, version):
     """An evaluation's rows of the code (Workspace.held_entries); with a coding's own version, only those in it (or,
     a wildcard, in a version it matches)"""
     return [row for row in workspace.held_entries(expansion, system, code, version) if not version or (
-        row.version == version or (is_wildcard(version) and version_matches(version, row.version)))]
+        row.version == version or (is_version_wildcard(version) and version_matches(version, row.version)))]
 
 
 def read_members(workspace, deadline, system, rows):
