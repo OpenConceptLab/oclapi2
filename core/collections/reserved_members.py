@@ -89,6 +89,7 @@ def can_hold(reference):
 def may_hold(expansion, references):
     """Whether any of these includes can hold reserved codes of a source version the expansion recorded; with
     versionsMatch true, or keep them out: a newer version's concept outranks an older one's reserved code"""
+    from core.collections.models import ExpansionParameters
     is_ranked = ExpansionParameters.versions_match(expansion.parameters) == 'true'
     references = [reference for reference in references if is_ranked or can_hold(reference)]
     versions = [version for relation in ('explicit_source_versions', 'evaluated_source_versions')
@@ -102,6 +103,7 @@ class ReservedMembers:
     expansion holds"""
 
     def __init__(self, expansion, evaluation, from_scratch=False):
+        from core.collections.models import ExpansionParameters
         self.expansion, self.evaluation = expansion, evaluation
         self.entries = [] if from_scratch else list(expansion.reserved_codes or [])
         self.versions_match = ExpansionParameters.versions_match(expansion.parameters)
@@ -272,6 +274,7 @@ class ReservedMembers:
         """The candidates (('reserved', entry index) or ('member', membership id)) that hold each code of a source in
         its newest version: the listed reserved codes, and the concept members (memberships: (id, concept id, code as
         stored, source version id)), each as the listed code it is, as written, else as FHIR spells it"""
+        from core.sources.models import Source
         rank = Source.rank_versions(list(versions.values()))
 
         def key(version, code):
