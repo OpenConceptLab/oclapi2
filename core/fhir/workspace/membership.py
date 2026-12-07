@@ -30,7 +30,7 @@ from functools import cached_property
 
 from core.collections.constants import CONCEPT_REFERENCE_TYPE
 from core.collections.models import Collection
-from core.common.utils import split_canonical, is_version_wildcard, version_order_key
+from core.common.utils import split_canonical, is_version_wildcard, version_matches, version_order_key
 from core.fhir.engine import messages
 from core.fhir.engine.context import StoredRepository
 from core.fhir.engine.definition import DefinitionReader, StoredImport, ValueSetInfo, code_system_resolution, \
