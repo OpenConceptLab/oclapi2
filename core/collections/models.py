@@ -419,11 +419,10 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             **{expression: error for expression, error in unapplied_errors.items()
                if expression not in added_expressions}, **errors}
 
-        if self.expansion_uri:
+        if self.expansion_uri and added_references:  # one that saved none changes nothing it doesn't select
             expansion = self.expansion
             expansion.add_references(added_references)
-            if added_references:
-                expansion.mark_health_out_of_date()
+            expansion.mark_health_out_of_date()
         if added_references:
             Expansion.mark_health_not_current_for_value_set(self)
         self.__dict__.pop('locked_source_versions', None)
