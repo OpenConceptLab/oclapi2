@@ -14,7 +14,7 @@ from django.utils.functional import cached_property
 from core.collections.constants import REFERENCE_VALUESET_LOOP, SYSTEM_VERSION, FORCE_SYSTEM_VERSION, \
     CHECK_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION
 from core.collections.evaluation import ExpansionEvaluation
-from core.collections.member_versions import VERSIONS_MATCH
+from core.collections.constants import VERSIONS_MATCH
 from core.collections.reserved_members import excepted, unheld_codes
 from core.collections.filters import CODE_PROPERTIES, OP_IN, OP_NOT_IN, listed
 from core.collections.models import Collection, CollectionReference, ConceptMembership, Expansion
@@ -155,7 +155,7 @@ class WorkspaceEvaluation(ExpansionEvaluation):
 
     def has_own(self, klass, url):
         """Whether `url` resolves here to content of the workspace's own ahead of OCL's stored content (Workspace
-        .has_own), so a stored expansion that used it is evaluated again when imported (core.collections.imports)"""
+        .has_own), so a stored expansion that used it is evaluated again when imported (ValueSetImports)"""
         return self.workspace.has_own(klass, url)
 
     def can_view(self, version, reference=None):
@@ -267,7 +267,7 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
     def refuse_from_stored(self, url):
         """
         What the workspace loads is read only by a carried value set's references (and the loaded built-ins'). A value
-        set OCL stores, imported and evaluated again under the request (core.collections.imports), keeps to stored
+        set OCL stores, imported and evaluated again under the request (ValueSetImports), keeps to stored
         content: anything resolving to the request's content while it's evaluated (by one of its references, its own
         version parameters, or the request's) is refused (WorkspaceUnsupported), as its meaning would then depend on
         how each of them names a repository.
@@ -632,7 +632,7 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
         Each concept of an expansion as a MemberRow, in each source version it's a member in that the request may see,
         by concept, then source version; a deleted concept (is_active false) is no member; with `first`, only its first
         that many concepts (by id) are read:
-        - which versions: in an expansion that keeps versions apart (core.collections.member_versions), each that
+        - which versions: in an expansion that keeps versions apart (MemberVersions), each that
           selected it; else each that holds its row, but its repository (HEAD) where another version holds it, and, of
           a stored row, the versions the expansion recorded using when any holds it;
         - carried: its code system and version as the resource says them;
@@ -862,12 +862,13 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
 
     def import_of(self, importer, version):
         """
-        OCL's evaluation of an import of a stored value set version by a loaded one (core.collections.imports
-        .ValueSetImports), refusing one that leads back to a version being evaluated, or to itself, directly or through
-        others (WorkspaceInvalid). Its expansion_of(version) is what the import reads, kept for the evaluation, which
-        reads it again; the version is in its reporting_ids once that's its references evaluated again.
+        OCL's evaluation of an import of a stored value set version by a loaded one (ValueSetImports in
+        core.collections.models .ValueSetImports), refusing one that leads back to a version being evaluated, or to
+        itself, directly or through others (WorkspaceInvalid). Its expansion_of(version) is what the import reads, kept
+        for the evaluation, which reads it again; the version is in its reporting_ids once that's its references
+        evaluated again.
         """
-        from core.collections.imports import ValueSetImports  # pylint: disable=import-outside-toplevel
+        from core.collections.models import ValueSetImports  # pylint: disable=import-outside-toplevel
         imports = ValueSetImports(self.evaluation, importer, self.expansion_parameters(importer))
         if imports.leads_back(version):
             raise WorkspaceInvalid('The value set imports one that leads back to itself, directly or through others.',
@@ -877,8 +878,9 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
     @staticmethod
     def refuse_loops(expansion):
         """An expansion in which OCL found an import leading back to a value set being evaluated, directly or through
-        others (core.collections.imports: a loop among stored value sets too, recorded as REFERENCE_VALUESET_LOOP), is
-        a value set that can't be evaluated as given: WorkspaceInvalid, which FHIR answers as vs-invalid"""
+        others (ValueSetImports in core.collections.models: a loop among stored value sets too, recorded as
+        REFERENCE_VALUESET_LOOP), is a value set that can't be evaluated as given: WorkspaceInvalid, which FHIR answers
+        as vs-invalid"""
         entry = next((entry for entry in expansion.unresolved_repo_versions or [] if entry.get(
             'type') == 'reference.valueset' and entry.get('reason') == REFERENCE_VALUESET_LOOP), None)
         if entry is not None:
