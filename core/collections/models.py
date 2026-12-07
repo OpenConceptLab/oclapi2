@@ -1181,6 +1181,13 @@ class CollectionReference(models.Model):
     def should_transform_to_latest_version(self):
         return not self.resource_version and self.is_static_transform
 
+    @property
+    def makes_head_rows(self):
+        """Whether the build makes HEAD's own concepts and mappings (each its versioned object) its members when it
+        resolves to HEAD: not when it names a resource version (applied only with a code), nor when it turns its
+        members into resource versions"""
+        return not (self.code and self.resource_version) and not self.should_transform_to_latest_version()
+
     def should_transform_to_versioned(self):
         return not self.resource_version and self.is_extensional_transform
 
