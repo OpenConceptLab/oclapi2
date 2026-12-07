@@ -82,6 +82,22 @@ def unheld_codes(version, codes):
     return sorted(code for code in set(codes) if not is_held(code))
 
 
+def can_hold(reference):
+    """Whether a reference can hold reserved codes, or take them away"""
+    return reference.is_plain_code_reference or whole_code_system(reference)
+
+
+def may_hold(expansion, references):
+    """Whether any of these includes can hold reserved codes of a source version the expansion recorded; with
+    versionsMatch true, or keep them out: a newer version's concept outranks an older one's reserved code"""
+    is_ranked = versions_match(expansion.parameters) == 'true'
+    references = [reference for reference in references if is_ranked or can_hold(reference)]
+    versions = [version for relation in ('explicit_source_versions', 'evaluated_source_versions')
+                for version in getattr(expansion, relation).all() if code_spaces(version)] if references else []
+    return any(is_ranked or not reference.code or space_of(version, decode_string(reference.code))
+               for version in versions for reference in references)
+
+
 class ReservedMembers:
     """One build's reserved codes (Expansion.reserved_codes): `from_scratch`, it starts from none, else from what the
     expansion holds"""
@@ -111,7 +127,8 @@ class ReservedMembers:
         return {**found, 'code': code} if code is not None else {**found, 'all': True}
 
     def add(self, entry):
-        if entry not in self.entries:
+        # (one for all of a version's can leave some out: except)
+        if entry not in ({key: value for key, value in held.items() if key != 'except'} for held in self.entries):
             self.entries.append(entry)
 
     def reaches(self, reference, own, version, code=None):
@@ -195,6 +212,26 @@ class ReservedMembers:
                 for code in unheld_codes(version, self.evaluation.codes):
                     if space_of(version, code):
                         self.add(self.entry(version, code))
+
+    def take_saved(self, reference, versions, include, kept):
+        """A reference added to a default expansion that reads what was saved for it, which is concepts alone: what it
+        holds here, as take_codes and take_whole have it. One built without the rules (`kept`: the build's
+        MemberVersions) has none until it's rebuilt"""
+        if not ((any(map(self.reserves, versions)) if include else self.entries and self.evaluation.fhir_rules) and
+                kept.is_built_under):
+            return
+        self.take_whole(reference, versions, include)
+        if not reference.is_plain_code_reference:
+            return
+        code = decode_string(reference.code)
+        for version in versions:
+            if not include:
+                if self.entries and reference.evaluation.can_view(version, reference):
+                    self.remove(reference, version, code)
+            elif self.reserves(version) and space_of(version, code) and reference.evaluation.can_view(
+                    version, reference) and code in unheld_codes(version, holdable(spellings(code))):
+                self.add(self.entry(version, code))
+                reference.unresolved_reason = None
 
     def merge_versions(self):
         """

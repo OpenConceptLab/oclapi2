@@ -16,6 +16,7 @@ from urllib.parse import quote
 from django.db import connection, transaction
 from django.db.models import F
 from django.test.utils import CaptureQueriesContext, override_settings
+from django.utils import timezone
 from lxml import etree
 from mock.mock import patch
 from rest_framework.test import APIClient
@@ -860,6 +861,11 @@ class ExpandCases(OpsCorpusMixin):
         expansion.is_processing = True
         expansion.save()
         self.assert_outcome(self.expand(url=FEVERS), 422, 'processing', 'invalid-data')
+        # a failed build may have left it partial
+        Expansion.objects.filter(id=expansion.id).update(is_processing=False, build_failed_at=timezone.now())
+        response = self.expand(url=FEVERS)
+        self.assert_outcome(response, 422, 'processing', 'invalid-data')
+        self.assertIn('failed to build', response.data['issue'][0]['details']['text'])
         self.fevers_v1.expansion_uri = None
         self.fevers_v1.save()
         self.assert_outcome(self.expand(url=FEVERS), 422, 'invalid', 'vs-invalid')
