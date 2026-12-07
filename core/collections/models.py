@@ -2292,7 +2292,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     HEALTH_FIELDS = ('health', 'health_is_current', 'health_revision', 'health_checked_at')
     # the locked repo versions deleted since it was built, recorded at delete time: the delete drops the lock itself
     deleted_locked_repo_versions = ArrayField(models.JSONField(), default=list, null=True, blank=True)
-    SEPARATELY_WRITTEN_FIELDS = (*HEALTH_FIELDS, 'deleted_locked_repo_versions')
+    # when its last build failed, which may have left its members partial; a build that succeeds clears it
+    build_failed_at = models.DateTimeField(null=True, blank=True)
+    SEPARATELY_WRITTEN_FIELDS = (*HEALTH_FIELDS, 'deleted_locked_repo_versions', 'build_failed_at')
 
     @property
     def is_head(self):
@@ -2661,7 +2663,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             self.mappings.clear()
             self.explicit_collection_versions.clear()
             self.explicit_source_versions.clear()
-            self.evaluated_collection_versions.clear()
+            if kept_valueset_locks is None:
+                self.evaluated_collection_versions.clear()
             self.evaluated_source_versions.clear()
             self.unresolved_repo_versions = []
 
@@ -2921,7 +2924,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         CollectionReference.objects.filter(id__in=unresolved_ref_ids).update(last_resolved_at=None)
         self.explicit_collection_versions.add(*compact(explicit_valueset_versions))
         self.explicit_source_versions.add(*compact(explicit_system_versions))
-        self.evaluated_collection_versions.add(*compact(evaluated_valueset_versions))
+        if kept_valueset_locks is None:
+            self.evaluated_collection_versions.add(*compact(evaluated_valueset_versions))
+        else:
+            # replaced only now, so a build that fails first leaves the expansion the locks it was created with
+            self.evaluated_collection_versions.set(compact(evaluated_valueset_versions))
         self.evaluated_source_versions.add(*compact(evaluated_system_versions))
         # merged into the stored row, not this copy, so what a delete dropped meanwhile stays dropped
         stored_unresolved_repo_versions = list(Expansion.objects.filter(id=self.id).values_list(
@@ -3138,6 +3145,26 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 self.index_resources(list(concept_ids), list(mapping_ids))
                 self.full_index_resources(
                     list(previous_concept_ids - concept_ids), list(previous_mapping_ids - mapping_ids))
+        if force_reevaluate and index and self.build_failed_at:
+            # the failed build cleared members without reindexing them, and the ids it would have used are gone
+            self.reindex_former_members()
+
+    def reindex_former_members(self):
+        """Reindexes the concepts and mappings the index still tags with this expansion that are no longer members"""
+        from core.concepts.documents import ConceptDocument
+        from core.mappings.documents import MappingDocument
+        concept_ids, mapping_ids = (
+            list(tagged_ids - set(members.values_list('id', flat=True))) if tagged_ids else []
+            for tagged_ids, members in (
+                (self.get_ids_tagged_in_index(ConceptDocument), self.concepts),
+                (self.get_ids_tagged_in_index(MappingDocument), self.mappings),
+            )
+        )
+        self.full_index_resources(concept_ids, mapping_ids)
+
+    def get_ids_tagged_in_index(self, document):
+        search = document.search().filter('term', expansion_url=self.uri).source(False)
+        return {int(hit.meta.id) for hit in search.scan()}
 
     @classmethod
     def get_unresolved_entry_key(cls, entry):
@@ -3879,6 +3906,16 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         expansions.update(health_revision=bump)
         if expansions.exclude(health_is_current=False).update(health_is_current=False):
             self.queue_health_recompute(self.id)
+
+    def record_build_failed(self):
+        """Its build failed: it's no longer processing, so it can be re-evaluated, and it says it may be partial"""
+        self.is_processing = False
+        self.build_failed_at = timezone.now()
+        Expansion.objects.filter(id=self.id).update(is_processing=False, build_failed_at=self.build_failed_at)
+
+    def clear_build_failed(self):
+        if Expansion.objects.filter(id=self.id, build_failed_at__isnull=False).update(build_failed_at=None):
+            self.build_failed_at = None
 
     def clear_processing(self, full_save=False):
         if self.is_processing:
