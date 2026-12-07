@@ -10,7 +10,8 @@ from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
-from django.db.models import UniqueConstraint, F, Max, Count, Q, OuterRef, Subquery, Exists, Case, When
+from django.db.models import UniqueConstraint, F, Max, Count, Q, OuterRef, Subquery, Exists, Case, When, \
+    ExpressionWrapper, BooleanField
 from django.db.models.functions import Cast
 from django.utils import timezone
 from pydash import get, compact
@@ -26,6 +27,7 @@ from core.common.tasks import update_mappings_source, index_source_concepts, ind
 from core.common.utils import split_canonical, to_camel_case, chunks
 from core.common.validators import validate_non_negative
 from core.concepts.models import ConceptName, Concept, HierarchicalConcepts
+from core.orgs.constants import ORG_OBJECT_TYPE
 from core.services.storages.postgres import PostgresQL
 from core.sources.constants import SOURCE_TYPE, SOURCE_VERSION_TYPE, HIERARCHY_ROOT_MUST_BELONG_TO_SAME_SOURCE, \
     HIERARCHY_MEANINGS, AUTO_ID_CHOICES, AUTO_ID_SEQUENTIAL, AUTO_ID_UUID, LOCALE_EXTERNAL_AUTO_ID_CHOICES, \
@@ -34,6 +36,7 @@ from core.sources.constants import SOURCE_TYPE, SOURCE_VERSION_TYPE, HIERARCHY_R
     ISOLATED_VERSION_TARGET_MISMATCH, CONTENT_TYPE_SUPPLEMENT, SUPPLEMENTS_REQUIRED, SUPPLEMENTS_FORMAT, \
     SEED_MEMBERS_WRITTEN, SEED_RELEASE_INDEXED, SEED_STAGE
 from core.tasks.models import Task
+from core.users.constants import USER_OBJECT_TYPE
 
 logger = logging.getLogger('oclapi')
 
@@ -280,6 +283,35 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             'mnemonic', 'organization__mnemonic', 'user__username', 'latest_version', 'latest_access').distinct()
         return [(mnemonic, org, username, latest_version if access in cls.PUBLIC_ACCESS_VALUES else None)
                 for mnemonic, org, username, latest_version, access in rows]
+
+    @classmethod
+    def get_version_names_by_access(cls, names, user, in_collection):
+        """
+        Of these version `names`, those a source version `user` can view has, and by name, the sources whose version of
+        that name they can't view, by owner as the versions' URLs name them, as the index does:
+        {name: {(owner type, owner): sources}}. Outside a collection, a search matches nothing of a source whose HEAD
+        they can't view, so its versions are left out. None when `user` can view every version.
+        """
+        viewable = cls.get_viewable_versions_criteria(user)
+        if viewable is None:
+            return None
+        versions = cls.objects.filter(version__in=names)
+        if not in_collection:
+            hidden_heads = cls.objects.filter(version=HEAD, is_active=True).exclude(viewable)
+            for owner in ('organization_id', 'user_id'):
+                versions = versions.exclude(Exists(hidden_heads.filter(
+                    mnemonic=OuterRef('mnemonic'), **{owner: OuterRef(owner)})))
+        shown, hidden = set(), {}
+        for is_viewable, name, uri in versions.annotate(
+                _viewable=ExpressionWrapper(viewable, output_field=BooleanField())
+        ).values_list('_viewable', 'version', 'uri'):
+            if is_viewable:
+                shown.add(name)
+            elif uri:
+                _, owner_kind, owner, _, source, *_ = uri.split('/')
+                owner_type = ORG_OBJECT_TYPE if owner_kind == 'orgs' else USER_OBJECT_TYPE
+                hidden.setdefault(name, {}).setdefault((owner_type, owner), set()).add(source)
+        return shown, hidden
 
     @property
     def source(self):
