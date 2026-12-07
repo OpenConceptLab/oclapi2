@@ -203,7 +203,7 @@ class VersionAlgorithmTest(VersionRulesTestMixin, OCLTestCase):
 
     def test_the_toggle_is_read_only_for_a_wildcard_or_a_declared_algorithm(self):
         # 1.1.0, as the unversioned reference resolves to: two versions of one source would read it too
-        # (core.collections.member_versions)
+        # (MemberVersions)
         self.reference(system=CODE_SYSTEM, version='1.1.0')
         self.assertEqual(self.toggle_reads(self.expand), 0)
 

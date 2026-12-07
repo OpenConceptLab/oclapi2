@@ -773,6 +773,12 @@ class VersionedModel(BaseResourceModel):
         """What identifies the repository it's a version of: its type, owner and short code, read exactly"""
         return type(self).__name__, self.organization_id, self.user_id, self.mnemonic
 
+    def get_repository_q(self, prefix=''):
+        """The versions of the repository it is a version of"""
+        return Q(**{
+            f'{prefix}organization_id': self.organization_id, f'{prefix}user_id': self.user_id,
+            f'{prefix}mnemonic': self.mnemonic})
+
     @property
     def declared_version_algorithm(self):
         """How its versions are ordered, if it says (version_order_key); None: by when they were created"""
