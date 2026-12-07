@@ -315,7 +315,8 @@ def write_export_file(
     Builds the export zip of a version in a temp directory and uploads it. The working directory is restored and
     the temp files are removed even when serializing or uploading raises, so a failed export leaves no state behind.
     One that a release or un-release made out of date while it was written is deleted, and written once more from the
-    version as it is then: a new export can't be queued while this one runs.
+    version as it is then: a new export can't be queued while this one runs. Not when the version is gone by then, or
+    its default expansion's build failed.
     """
     for attempt in range(2):
         cwd = cd_temp()
@@ -331,8 +332,13 @@ def write_export_file(
         if written or attempt:
             return
         # read again whole, its key too: the change may also have given it another default expansion, to wait for
-        version = type(version).objects.get(id=version.id)
-        version.wait_until_exportable()
+        version = type(version).objects.filter(id=version.id).first()
+        if not version:
+            logger.info('Its version was deleted meanwhile, so it is not written again.')
+            return
+        if not version.wait_until_exportable():
+            logger.info('Its default expansion failed to build, so it is not written again.')
+            return
 
 
 def _write_export_file(

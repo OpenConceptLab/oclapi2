@@ -1254,7 +1254,11 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             return False
 
     def wait_until_exportable(self):
-        """Waits until what its export lists is all there: a source version's is"""
+        """
+        Waits until what its export lists is all there, and says whether it can be exported: a source version's always
+        can
+        """
+        return True
 
     def queue_export(self, user=None):
         """Queues a new export of this version. False when one is already queued or being made, or it can't be"""

@@ -28,7 +28,8 @@ from core.common.tasks import export_collection, delete_s3_objects, add_referenc
     readd_references_to_expansion_on_references_removal
 from core.common.tests import OCLAPITestCase
 from core.integration_tests.tests_access_control import PrivateHeadVersionAccessMixin
-from core.common.utils import get_latest_dir_in_path, drop_version, get_export_key_pattern, write_export_file
+from core.common.utils import get_latest_dir_in_path, drop_version, get_export_key_pattern, write_export_file, \
+    _write_export_file
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.concepts.serializers import ConceptVersionExportSerializer, ConceptListSerializer
@@ -6644,6 +6645,39 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         self.assertTrue(Collection.objects.get(id=self.version.id).has_export())
         self.assertTrue(self.stored_export_says_released())
 
+    def test_an_export_written_across_a_release_to_a_default_whose_build_failed_is_not_written_again(self):
+        failed = ExpansionFactory(collection_version=self.version, build_failed_at=timezone.now())
+
+        times = self.write_export_read_before(released=True, expansion_uri=failed.uri)
+
+        # its members may be partial; the file that says it isn't released is deleted all the same
+        self.assertEqual(times, 1)
+        self.assertEqual(self.stored_keys(), [])
+
+    def test_an_export_still_out_of_date_when_written_again_is_deleted_and_not_written_a_third_time(self):
+        def un_release(version):  # while the rewrite waits, the release is undone
+            Collection.objects.filter(id=version.id).update(released=False)
+            return True
+
+        with patch('core.collections.models.Collection.wait_until_exportable', autospec=True,
+                   side_effect=un_release):
+            times = self.write_export_read_before(released=True)
+
+        # the un-release queues its own
+        self.assertEqual(times, 2)
+        self.assertEqual(self.stored_keys(), [])
+
+    def test_an_export_whose_version_is_deleted_before_it_is_written_again_stops(self):
+        def delete_version(version):
+            Collection.objects.filter(id=version.id).delete()
+
+        with patch('core.common.models.ConceptContainerModel.delete_export_made_before_release_change',
+                   autospec=True, side_effect=delete_version):
+            times = self.write_export_read_before(released=True)
+
+        self.assertEqual(times, 1)
+        self.assertFalse(Collection.objects.filter(id=self.version.id).exists())
+
     def test_an_export_that_cannot_be_looked_for_is_deleted_all_the_same(self):
         self.upload_exports()
 
@@ -6688,12 +6722,14 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         self.assertTrue(Collection.objects.get(id=self.version.id).released)
         self.assertEqual(self.stored_keys(), [])
 
-    def write_export_read_before(self, released):
-        """An export written from the version as it was read, with `released` saved meanwhile"""
+    def write_export_read_before(self, released, **changes):
+        """An export written from the version as it was read, with `released` saved meanwhile. How often it's written"""
         read = Collection.objects.get(id=self.version.id)
-        Collection.objects.filter(id=self.version.id).update(released=released)
-        write_export_file(
-            read, 'collection', 'core.collections.serializers.CollectionVersionExportSerializer', Mock(), 0)
+        Collection.objects.filter(id=self.version.id).update(released=released, **changes)
+        with patch('core.common.utils._write_export_file', wraps=_write_export_file) as write_mock:
+            write_export_file(
+                read, 'collection', 'core.collections.serializers.CollectionVersionExportSerializer', Mock(), 0)
+        return write_mock.call_count
 
     def test_an_export_written_across_a_release_is_written_again_from_the_release(self):
         self.write_export_read_before(released=True)

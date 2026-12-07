@@ -27,7 +27,7 @@ from core.common.tasks import export_source, index_source_concepts, index_source
     seed_children_to_new_version
 from core.common.tests import OCLAPITestCase
 from core.integration_tests.tests_access_control import PrivateHeadVersionAccessMixin
-from core.common.utils import get_latest_dir_in_path, get_export_key_pattern
+from core.common.utils import get_latest_dir_in_path, get_export_key_pattern, write_export_file
 from core.common.tasks import delete_s3_objects
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
@@ -4153,3 +4153,16 @@ class SourceExportAfterReleaseChangeTest(OCLAPITestCase):
         self.put_released(False)
 
         self.assertEqual(self.stored_keys(), keys)
+
+    def test_an_export_written_across_a_release_is_written_again_from_the_release(self):
+        read = Source.objects.get(id=self.version.id)
+        Source.objects.filter(id=self.version.id).update(released=True)
+
+        write_export_file(read, 'source', 'core.sources.serializers.SourceVersionExportSerializer', Mock(), 0)
+
+        bucket = boto3.resource('s3', region_name='us-east-1').Bucket('oclapi2-dev')
+        keys = self.stored_keys()
+        self.assertEqual(len(keys), 1)
+        self.assertTrue(Source.objects.get(id=self.version.id).has_export())
+        with zipfile.ZipFile(io.BytesIO(bucket.Object(keys[0]).get()['Body'].read())) as archive:
+            self.assertTrue(json.loads(archive.read('export.json'))['released'])
