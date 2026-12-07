@@ -180,3 +180,6 @@ SEMVER = re.compile(r'^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)'
                     r'(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$')
 DATE = re.compile(r'^\d{4}(-\d{2}(-\d{2})?)?$')
 INTEGER = re.compile(r'^-?\d+$')
+
+# above this many, SourceChildMixin.ids_of compares versioned objects in Python, not in one IN
+MAX_ROOTS_IN_QUERY = 1000
