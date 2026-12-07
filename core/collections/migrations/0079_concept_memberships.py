@@ -48,7 +48,7 @@ DROP_FOREIGN_KEYS = [
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('collections', '0077_last_child_removal_at'),
+        ('collections', '0078_expansion_build_failed_at'),
         ('concepts', '0096_concepts_parent_numeric_mnemonic_idx'),
         ('sources', '0052_source_version_algorithm'),
     ]

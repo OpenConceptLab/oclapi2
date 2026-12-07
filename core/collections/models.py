@@ -75,6 +75,7 @@ logger = logging.getLogger('oclapi')
 class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     OBJECT_TYPE = COLLECTION_TYPE
     OBJECT_VERSION_TYPE = COLLECTION_VERSION_TYPE
+    COMPARES_BY_SOURCE = True
 
     es_fields = {
         'collection_type': {'sortable': True, 'filterable': True, 'facet': True, 'exact': True},
@@ -1284,6 +1285,13 @@ class CollectionReference(models.Model):
     def should_transform_to_latest_version(self):
         return not self.resource_version and self.is_static_transform
 
+    @property
+    def makes_head_rows(self):
+        """Whether the build makes HEAD's own concepts and mappings (each its versioned object) its members when it
+        resolves to HEAD: not when it names a resource version (applied only with a code), nor when it turns its
+        members into resource versions"""
+        return not (self.code and self.resource_version) and not self.should_transform_to_latest_version()
+
     def should_transform_to_versioned(self):
         return not self.resource_version and self.is_extensional_transform
 
@@ -2488,6 +2496,7 @@ def default_expansion_parameters():
 class Expansion(VersionCompareMixin, BaseResourceModel):
     # expansions are rebuilt in place and are too dynamic to be worth persisting a changelog for
     PERSIST_CHANGELOG = False
+    COMPARES_BY_SOURCE = True
     COMPARES_HEAD_AS_NEWEST = False  # an expansion's is_head means it's the default, which can be the older one
     SYSTEM_VERSION_UNRESOLVED_TYPE = SYSTEM_VERSION_PARAMETER_TYPE
     REPO_VERSION_RELATIONS = (
@@ -2539,10 +2548,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     HEALTH_FIELDS = ('health', 'health_is_current', 'health_revision', 'health_checked_at')
     # the locked repo versions deleted since it was built, recorded at delete time: the delete drops the lock itself
     deleted_locked_repo_versions = ArrayField(models.JSONField(), default=list, null=True, blank=True)
+    # when its last build failed, which may have left its members partial; a build that succeeds clears it
+    build_failed_at = models.DateTimeField(null=True, blank=True)
     # which rules it was built under (core.collections.member_versions). Null: not FHIR's. False: FHIR's, with one
     # version of each source. True: FHIR's, with its concept members recorded by source version (ConceptMembership)
     versions_apart = models.BooleanField(null=True, blank=True)
-    SEPARATELY_WRITTEN_FIELDS = (*HEALTH_FIELDS, 'deleted_locked_repo_versions', 'versions_apart')
+    SEPARATELY_WRITTEN_FIELDS = (*HEALTH_FIELDS, 'deleted_locked_repo_versions', 'build_failed_at', 'versions_apart')
 
     @property
     def is_head(self):
@@ -2588,6 +2599,21 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         if version:
             version.update_children_counts()
 
+    def delete_version_export(self):
+        """
+        After this expansion is re-evaluated, the export file of its released version made from it may list other
+        members, and it's served whatever its date whenever this is the default, so it's deleted and the next request
+        builds a new one. HEAD's file is keyed on its last change, which the re-evaluation's removals move.
+        """
+        version = Collection.objects.filter(id=self.collection_version_id).first()
+        if version and not version.is_head:
+            version.expansion_uri = self.uri  # never saved: the paths of the files made from this expansion
+            try:
+                version.delete_export_keys()
+            except Exception:  # pylint: disable=broad-except
+                # the re-evaluation still ends, so the expansion stops processing
+                logger.exception('Deleting the export of %s after its re-evaluation failed', version.uri)
+
     @property
     def expansion(self):
         return self.mnemonic
@@ -2608,13 +2634,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     @classmethod
     def get_checksum_map(cls, version, resource):
-        """As VersionCompareMixin's, one entry a concept, by code. An expansion that keeps two versions of one source
-        apart (core.collections.member_versions) can hold two versions of a concept: the newest is compared, and its
-        versions are compared apart (with_concept_versions)"""
+        """As VersionCompareMixin's, one entry a concept, by source and code. An expansion that keeps two versions of a
+        source apart (core.collections.member_versions) can hold two versions of a concept: the newest is compared, and
+        its versions are compared apart (with_concept_versions)"""
         if resource != 'concepts' or not version.versions_apart:
             return super().get_checksum_map(version, resource)
         return ChecksumDiff.build_map(version.concepts.order_by('versioned_object_id', '-id').distinct(
-            'versioned_object_id').only('mnemonic', 'checksums', 'retired'))
+            'versioned_object_id').only('mnemonic', 'checksums', 'retired', 'parent'), by_source=cls.COMPARES_BY_SOURCE)
 
     def get_concept_versions(self):
         """{(the URL of a concept, the id of a source version it's a member in, or None when that isn't known)}: its
@@ -3018,7 +3044,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             self.explicit_collection_versions.clear()
             self.explicit_source_versions.clear()
             if not keep_locks:
-                self.evaluated_collection_versions.clear()
+                if kept_valueset_locks is None:
+                    self.evaluated_collection_versions.clear()
                 self.evaluated_source_versions.clear()
             self.unresolved_repo_versions = []
 
@@ -3397,7 +3424,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         CollectionReference.objects.filter(id__in=unresolved_ref_ids).update(last_resolved_at=None)
         self.explicit_collection_versions.add(*compact(explicit_valueset_versions))
         self.explicit_source_versions.add(*compact(explicit_system_versions))
-        self.evaluated_collection_versions.add(*compact(evaluated_valueset_versions))
+        if kept_valueset_locks is None or keep_locks:
+            self.evaluated_collection_versions.add(*compact(evaluated_valueset_versions))
+        else:
+            # replaced only now, so a build that fails first leaves the expansion the locks it was created with
+            self.evaluated_collection_versions.set(compact(evaluated_valueset_versions))
         self.evaluated_source_versions.add(*compact(evaluated_system_versions))
         if keep_locks and kept.on:
             # rebuilt from all its references: a lock none of them used goes, as it would count as a version in use. One
@@ -3745,6 +3776,26 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 self.index_resources(list(concept_ids), list(mapping_ids))
                 self.full_index_resources(
                     list(previous_concept_ids - concept_ids), list(previous_mapping_ids - mapping_ids))
+        if force_reevaluate and index and self.build_failed_at:
+            # the failed build cleared members without reindexing them, and the ids it would have used are gone
+            self.reindex_former_members()
+
+    def reindex_former_members(self):
+        """Reindexes the concepts and mappings the index still tags with this expansion that are no longer members"""
+        from core.concepts.documents import ConceptDocument
+        from core.mappings.documents import MappingDocument
+        concept_ids, mapping_ids = (
+            list(tagged_ids - set(members.values_list('id', flat=True))) if tagged_ids else []
+            for tagged_ids, members in (
+                (self.get_ids_tagged_in_index(ConceptDocument), self.concepts),
+                (self.get_ids_tagged_in_index(MappingDocument), self.mappings),
+            )
+        )
+        self.full_index_resources(concept_ids, mapping_ids)
+
+    def get_ids_tagged_in_index(self, document):
+        search = document.search().filter('term', expansion_url=self.uri).source(False)
+        return {int(hit.meta.id) for hit in search.scan()}
 
     @classmethod
     def get_unresolved_entry_key(cls, entry):
@@ -4594,6 +4645,16 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         expansions.update(health_revision=bump)
         if expansions.exclude(health_is_current=False).update(health_is_current=False):
             self.queue_health_recompute(self.id)
+
+    def record_build_failed(self):
+        """Its build failed: it's no longer processing, so it can be re-evaluated, and it says it may be partial"""
+        self.is_processing = False
+        self.build_failed_at = timezone.now()
+        Expansion.objects.filter(id=self.id).update(is_processing=False, build_failed_at=self.build_failed_at)
+
+    def clear_build_failed(self):
+        if Expansion.objects.filter(id=self.id, build_failed_at__isnull=False).update(build_failed_at=None):
+            self.build_failed_at = None
 
     def clear_processing(self, full_save=False):
         if self.is_processing:
