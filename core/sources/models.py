@@ -965,6 +965,11 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         """
         return list(self.match_algorithms or [self.TOKEN_MATCH_ALGORITHM])  # as clean_match_algorithms
 
+    @staticmethod
+    def get_export_task_function():
+        from core.common.tasks import export_source
+        return export_source
+
     def get_export_task(self):
         return Task.find(name__iendswith='export_source', args__contains=[self.id])
 

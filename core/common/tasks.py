@@ -429,7 +429,6 @@ def send_user_reset_password_email(user_id):
 
 @app.task(bind=True)
 def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False, expansion=None):  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches,too-many-statements
-    export_task = None
     changelog_task = None
     autoexpand = True
 
@@ -440,10 +439,8 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
     instance = klass.objects.filter(id=obj_id).first()
 
     if is_source:
-        export_task = export_source
         changelog_task = source_version_compare
     elif is_collection:
-        export_task = export_collection
         changelog_task = collection_version_compare
         autoexpand = instance.should_auto_expand
 
@@ -504,11 +501,7 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
                 instance.update_children_counts(sync)
 
             if export:
-                task = Task.new(queue='default', username=instance.updated_by, name=export_task.__name__)
-                try:
-                    export_task.apply_async((obj_id,), queue=task.queue, task_id=task.id, persist_args=True)
-                except AlreadyQueued:
-                    task.delete()
+                instance.queue_export(instance.updated_by)
 
                 prev_version = instance.prev_version
                 if prev_version:

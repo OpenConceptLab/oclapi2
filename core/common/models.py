@@ -30,7 +30,7 @@ from core.capabilities.constants import WRITE_ACTION_PUBLISH
 from core.capabilities.writes import check_make_private, check_publish
 from core.celery import app as celery_app
 from core.common.tasks import update_collection_active_concepts_count, update_collection_active_mappings_count, \
-    delete_s3_objects, batch_index_resources, export_source, export_collection
+    delete_s3_objects, batch_index_resources
 from core.common.utils import reverse_resource, reverse_resource_version, parse_updated_since_param, drop_version, \
     to_parent_uri, is_canonical_uri, get_export_service, from_string_to_date, get_truthy_values, \
     canonical_url_to_url_and_version, get_current_authorized_user, encode_string, decode_string, \
@@ -1220,7 +1220,11 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         before it are deleted, and when it had one, a new one is queued: those who only download find one again
         """
         if self.get_stored_released() == bool(self.released) and self.delete_export_made_before_release_change():
-            self.queue_export(self.updated_by)
+            try:
+                self.queue_export(self.updated_by)
+            except Exception:  # pylint: disable=broad-except
+                # the change stays saved; an export is made when one is asked for
+                logger.exception('Queuing an export of %s failed', self.uri)
 
     def delete_export_if_release_changed(self, exported_as_released):
         """
@@ -1260,20 +1264,28 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         """
         return True
 
+    @staticmethod
+    def get_export_task_function():
+        """The Celery task that writes its export"""
+        raise NotImplementedError
+
     def queue_export(self, user=None):
-        """Queues a new export of this version. False when one is already queued or being made, or it can't be"""
+        """
+        Queues a new export of this version, with its id stored on the task so get_export_task finds it. False when one
+        is already queued or being made
+        """
         from core.tasks.models import Task
-        export_task = export_source if self.__class__.__name__ == 'Source' else export_collection
+        export_task = self.get_export_task_function()
         task = Task.new(queue='default', user=user, name=export_task.__name__)
         try:
-            export_task.apply_async((self.id,), queue=task.queue, task_id=task.id)
+            export_task.apply_async((self.id,), queue=task.queue, task_id=task.id, persist_args=True)
             return True
         except AlreadyQueued:
             task.delete()
-        except Exception:  # pylint: disable=broad-except
+            return False
+        except Exception:
             task.delete()
-            logger.exception('Queuing an export of %s failed', self.uri)
-        return False
+            raise
 
     def get_export_paths_to_delete(self, deleting=()):
         """

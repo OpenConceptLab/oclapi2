@@ -811,6 +811,11 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         from core.collections.serializers import CollectionVersionMinimalSerializer, CollectionMinimalSerializer
         return CollectionMinimalSerializer if self.is_head else CollectionVersionMinimalSerializer
 
+    @staticmethod
+    def get_export_task_function():
+        from core.common.tasks import export_collection
+        return export_collection
+
     def get_export_task(self):
         return Task.find(name__iendswith='export_collection', args__contains=[self.id])
 

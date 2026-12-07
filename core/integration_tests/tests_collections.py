@@ -3825,7 +3825,7 @@ class CollectionVersionExportViewTest(OCLAPITestCase):
         s3_has_path_mock.assert_any_call(
             "users/username/collections/coll/v1.", key_pattern=COLLECTION_EXPORT_KEY_PATTERN)
 
-    @patch('core.collections.views.export_collection')
+    @patch('core.common.tasks.export_collection')
     @patch('core.services.storages.cloud.aws.S3.exists')
     def test_post_202_head(self, s3_exists_mock, export_collection_mock):
         s3_exists_mock.return_value = False
@@ -3838,9 +3838,10 @@ class CollectionVersionExportViewTest(OCLAPITestCase):
 
         self.assertEqual(response.status_code, 202)
         s3_exists_mock.assert_any_call(f"users/username/collections/coll/HEAD.{self.HEAD_updated_at}.zip")
-        export_collection_mock.apply_async.assert_called_once_with((self.collection.id,), task_id=ANY, queue='default')
+        export_collection_mock.apply_async.assert_called_once_with(
+            (self.collection.id,), queue='default', task_id=ANY, persist_args=True)
 
-    @patch('core.collections.views.export_collection')
+    @patch('core.common.tasks.export_collection')
     @patch('core.services.storages.cloud.aws.S3.has_path')
     def test_post_202_version(self, s3_has_path_mock, export_collection_mock):
         s3_has_path_mock.return_value = False
@@ -3855,11 +3856,11 @@ class CollectionVersionExportViewTest(OCLAPITestCase):
         s3_has_path_mock.assert_any_call(
             "users/username/collections/coll/v1.", key_pattern=COLLECTION_EXPORT_KEY_PATTERN)
         export_collection_mock.apply_async.assert_called_once_with(
-            (self.collection_v1.id,), task_id=ANY, queue='default')
+            (self.collection_v1.id,), queue='default', task_id=ANY, persist_args=True)
         self.assertEqual(
             Task.objects.filter(created_by=self.user, state='PENDING', name='export_collection').count(), 1)
 
-    @patch('core.collections.views.export_collection')
+    @patch('core.common.tasks.export_collection')
     @patch('core.services.storages.cloud.aws.S3.exists')
     def test_post_409_head(self, s3_exists_mock, export_collection_mock):
         s3_exists_mock.return_value = False
@@ -3873,11 +3874,12 @@ class CollectionVersionExportViewTest(OCLAPITestCase):
 
         self.assertEqual(response.status_code, 409)
         s3_exists_mock.assert_any_call(f"users/username/collections/coll/HEAD.{self.HEAD_updated_at}.zip")
-        export_collection_mock.apply_async.assert_called_once_with((self.collection.id,), task_id=ANY, queue='default')
+        export_collection_mock.apply_async.assert_called_once_with(
+            (self.collection.id,), queue='default', task_id=ANY, persist_args=True)
         self.assertEqual(
             Task.objects.filter(created_by=self.admin, state='PENDING', name='export_collection').count(), 0)
 
-    @patch('core.collections.views.export_collection')
+    @patch('core.common.tasks.export_collection')
     @patch('core.services.storages.cloud.aws.S3.has_path')
     def test_post_409_version(self, s3_has_path_mock, export_collection_mock):
         s3_has_path_mock.return_value = False
@@ -3893,7 +3895,7 @@ class CollectionVersionExportViewTest(OCLAPITestCase):
         s3_has_path_mock.assert_any_call(
             "users/username/collections/coll/v1.", key_pattern=COLLECTION_EXPORT_KEY_PATTERN)
         export_collection_mock.apply_async.assert_called_once_with(
-            (self.collection_v1.id,), task_id=ANY, queue='default')
+            (self.collection_v1.id,), queue='default', task_id=ANY, persist_args=True)
         self.assertEqual(
             Task.objects.filter(created_by=self.user, state='PENDING', name='export_collection').count(), 0)
 
@@ -6546,7 +6548,7 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         self.version.expansion_uri = expansion.uri
         self.version.save()
         self.token = self.head.created_by.get_token()
-        patcher = patch('core.common.models.export_collection')
+        patcher = patch('core.common.tasks.export_collection')
         self.export_task = patcher.start()
         self.export_task.__name__ = 'export_collection'
         self.addCleanup(patcher.stop)
@@ -6576,7 +6578,8 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
     def assert_export_queued(self, times=1):
         self.assertEqual(self.export_task.apply_async.call_count, times)
         if times:
-            self.export_task.apply_async.assert_called_with((self.version.id,), queue='default', task_id=ANY)
+            self.export_task.apply_async.assert_called_with(
+                (self.version.id,), queue='default', task_id=ANY, persist_args=True)
 
     def put_version(self, data):
         with self.captureOnCommitCallbacks(execute=True):  # the export goes once the change is saved for good
@@ -6677,6 +6680,18 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
 
         self.assertEqual(times, 1)
         self.assertFalse(Collection.objects.filter(id=self.version.id).exists())
+
+    def test_a_release_during_an_export_deletes_its_file_and_queues_nothing_more(self):
+        # the export being made writes itself again from the release
+        self.upload_exports()
+        self.export_task.apply_async.side_effect = AlreadyQueued('already-queued')
+
+        with self.assertNoLogs('oclapi', level='ERROR'):
+            self.put_version({'released': True})
+
+        self.assertEqual(self.stored_keys(), [])
+        self.assert_export_queued()
+        self.assertFalse(Task.objects.filter(name='export_collection').exists())
 
     def test_an_export_that_cannot_be_looked_for_is_deleted_all_the_same(self):
         self.upload_exports()
