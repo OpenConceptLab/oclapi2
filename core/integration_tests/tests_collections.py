@@ -6544,6 +6544,10 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         self.version.expansion_uri = expansion.uri
         self.version.save()
         self.token = self.head.created_by.get_token()
+        patcher = patch('core.common.models.export_collection')
+        self.export_task = patcher.start()
+        self.export_task.__name__ = 'export_collection'
+        self.addCleanup(patcher.stop)
 
     def upload_exports(self):
         """An export at the version's path, and one at the legacy path, which it also serves"""
@@ -6559,6 +6563,19 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         bucket = boto3.resource('s3', region_name='us-east-1').Bucket('oclapi2-dev')
         return sorted(obj.key for obj in bucket.objects.all())
 
+    def stored_export_says_released(self):
+        """What the one export stored says of the version's release"""
+        bucket = boto3.resource('s3', region_name='us-east-1').Bucket('oclapi2-dev')
+        keys = self.stored_keys()
+        self.assertEqual(len(keys), 1)
+        with zipfile.ZipFile(io.BytesIO(bucket.Object(keys[0]).get()['Body'].read())) as archive:
+            return json.loads(archive.read('export.json'))['released']
+
+    def assert_export_queued(self, times=1):
+        self.assertEqual(self.export_task.apply_async.call_count, times)
+        if times:
+            self.export_task.apply_async.assert_called_with((self.version.id,), queue='default', task_id=ANY)
+
     def put_version(self, data):
         with self.captureOnCommitCallbacks(execute=True):  # the export goes once the change is saved for good
             response = self.client.put(
@@ -6566,17 +6583,23 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 200)
         return response
 
-    def test_releasing_and_un_releasing_a_version_delete_its_export(self):
-        for released in [True, False]:
+    def test_releasing_and_un_releasing_a_version_replace_its_export(self):
+        for times, released in enumerate([True, False], start=1):
             with self.subTest(released=released):
                 self.upload_exports()
 
                 self.put_version({'released': released})
 
-                # the next request makes an export that says so
+                # deleted, and a new one queued, which says so
                 self.assertEqual(self.stored_keys(), [])
-                response = self.client.get(self.version.uri + 'export/', HTTP_AUTHORIZATION='Token ' + self.token)
-                self.assertEqual(response.status_code, 204)
+                self.assert_export_queued(times)
+
+    def test_releasing_a_version_without_an_export_queues_none(self):
+        self.put_version({'released': True})
+
+        self.assert_export_queued(0)
+        response = self.client.get(self.version.uri + 'export/', HTTP_AUTHORIZATION='Token ' + self.token)
+        self.assertEqual(response.status_code, 204)
 
     def test_releasing_a_version_deletes_the_exports_of_its_other_expansions(self):
         # it serves the export made from whichever expansion is its default, as it was then
@@ -6590,6 +6613,7 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         self.put_version({'released': True})
 
         self.assertEqual(self.stored_keys(), [])
+        self.assert_export_queued()
         Collection.objects.filter(id=self.version.id).update(expansion_uri=earlier.uri)
         self.assertFalse(Collection.objects.get(id=self.version.id).has_export())
 
@@ -6601,6 +6625,7 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
                 self.put_version(data)
 
                 self.assertEqual(self.stored_keys(), keys)
+        self.assert_export_queued(0)
 
     def test_an_export_the_storage_fails_to_delete_is_logged_and_the_release_stays(self):
         keys = self.upload_exports()
@@ -6613,6 +6638,18 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         self.version.refresh_from_db()
         self.assertTrue(self.version.released)
         self.assertEqual(self.stored_keys(), keys)
+        self.assert_export_queued(0)
+
+    def test_an_export_that_cannot_be_queued_is_logged_and_the_release_stays(self):
+        self.upload_exports()
+        self.export_task.apply_async.side_effect = Exception('broker down')
+
+        with self.assertLogs('oclapi', level='ERROR') as logs:
+            self.put_version({'released': True})
+
+        self.assertIn(self.version.uri, logs.output[0])
+        self.assertTrue(Collection.objects.get(id=self.version.id).released)
+        self.assertEqual(self.stored_keys(), [])
 
     def write_export_read_before(self, released):
         """An export written from the version as it was read, with `released` saved meanwhile"""
@@ -6621,19 +6658,20 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         write_export_file(
             read, 'collection', 'core.collections.serializers.CollectionVersionExportSerializer', Mock(), 0)
 
-    def test_an_export_written_across_a_release_is_deleted_once_uploaded(self):
+    def test_an_export_written_across_a_release_is_written_again_from_the_release(self):
         self.write_export_read_before(released=True)
 
-        self.assertEqual(self.stored_keys(), [])
+        self.assertTrue(self.stored_export_says_released())
 
-    def test_an_export_written_across_a_release_is_deleted_even_when_its_url_cannot_be_made(self):
+    def test_an_export_written_across_a_release_is_deleted_before_its_url_is_made(self):
         with patch('core.services.storages.cloud.aws.S3.url_for', side_effect=Exception('signing failed')), \
                 self.assertRaises(Exception):
             self.write_export_read_before(released=True)
 
-        self.assertEqual(self.stored_keys(), [])
+        # the first one went before its URL was asked for; the second, written from the release, stays
+        self.assertTrue(self.stored_export_says_released())
 
-    def test_a_release_whose_save_fails_after_writing_still_deletes_its_export(self):
+    def test_a_release_whose_save_fails_after_writing_still_replaces_its_export(self):
         # as when the URL registry's enqueue, which the save runs at once outside a transaction, fails
         self.upload_exports()
         self.client.raise_request_exception = False
@@ -6647,6 +6685,7 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 500)
         self.assertTrue(Collection.objects.get(id=self.version.id).released)
         self.assertEqual(self.stored_keys(), [])
+        self.assert_export_queued()
 
     def test_a_release_whose_save_fails_before_writing_keeps_the_export(self):
         keys = self.upload_exports()
@@ -6659,9 +6698,10 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 400)
         self.assertFalse(Collection.objects.get(id=self.version.id).released)
         self.assertEqual(self.stored_keys(), keys)
+        self.assert_export_queued(0)
 
     def test_an_export_written_without_a_release_change_is_kept(self):
         self.write_export_read_before(released=False)
 
-        self.assertEqual(len(self.stored_keys()), 1)
+        self.assertFalse(self.stored_export_says_released())
         self.assertTrue(self.version.has_export())

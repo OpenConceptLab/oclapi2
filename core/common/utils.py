@@ -313,17 +313,23 @@ def write_export_file(
     """
     Builds the export zip of a version in a temp directory and uploads it. The working directory is restored and
     the temp files are removed even when serializing or uploading raises, so a failed export leaves no state behind.
+    One that a release or un-release made out of date while it was written is deleted, and written once more from the
+    version as it is then: a new export can't be queued while this one runs.
     """
-    cwd = cd_temp()
-    tmp_dir_path = os.getcwd()
-    logger.info(f'Writing export file to tmp directory: {cwd}')
-    try:
-        _write_export_file(version, resource_type, resource_serializer_type, logger, start_time)
-    finally:
-        os.chdir(cwd)
-        if not get(settings, 'TEST_MODE', False):
-            logger.info(f'Removing tmp {tmp_dir_path}.')
-            shutil.rmtree(tmp_dir_path, ignore_errors=True)
+    for attempt in range(2):
+        cwd = cd_temp()
+        tmp_dir_path = os.getcwd()
+        logger.info(f'Writing export file to tmp directory: {cwd}')
+        try:
+            written = _write_export_file(version, resource_type, resource_serializer_type, logger, start_time)
+        finally:
+            os.chdir(cwd)
+            if not get(settings, 'TEST_MODE', False):
+                logger.info(f'Removing tmp {tmp_dir_path}.')
+                shutil.rmtree(tmp_dir_path, ignore_errors=True)
+        if written or attempt:
+            return
+        version.refresh_from_db()
 
 
 def _write_export_file(
@@ -510,15 +516,13 @@ def _write_export_file(
     )
     logger.info(f'Upload response status: {str(upload_status_code)}')
 
-    # A release or un-release saved while this was written deleted the exports before it, but not this one, which says
-    # otherwise: it goes too, and the next request makes it again
-    if not version.is_head and bool(type(version).objects.filter(id=version.id).values_list(
-            'released', flat=True).first()) != exported_as_released:
-        logger.info('Its version was released or un-released meanwhile. Deleting it...')
-        version.delete_export_made_before_release_change()
+    if version.delete_export_if_release_changed(exported_as_released):
+        logger.info('Its version was released or un-released meanwhile, so it was deleted.')
+        return False
 
     uploaded_path = export_service.url_for(s3_key)
     logger.info(f'Uploaded to {uploaded_path}.')
+    return True
 
 
 def get_api_base_url():

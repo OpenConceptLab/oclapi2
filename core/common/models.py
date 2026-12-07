@@ -30,7 +30,7 @@ from core.capabilities.constants import WRITE_ACTION_PUBLISH
 from core.capabilities.writes import check_make_private, check_publish
 from core.celery import app as celery_app
 from core.common.tasks import update_collection_active_concepts_count, update_collection_active_mappings_count, \
-    delete_s3_objects, batch_index_resources
+    delete_s3_objects, batch_index_resources, export_source, export_collection
 from core.common.utils import reverse_resource, reverse_resource_version, parse_updated_since_param, drop_version, \
     to_parent_uri, is_canonical_uri, get_export_service, from_string_to_date, get_truthy_values, \
     canonical_url_to_url_and_version, get_current_authorized_user, encode_string, decode_string, \
@@ -1159,26 +1159,58 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             prefixes += self.get_export_key_prefixes(with_expansion=False)
         return prefixes
 
+    def get_stored_released(self):
+        """Whether its row says it's released, as stored now"""
+        return bool(type(self).objects.filter(id=self.id).values_list('released', flat=True).first())
+
     def delete_export_once_release_stored(self):
-        """delete_export_made_before_release_change, once its release or un-release is stored: a save that failed
-        before writing keeps the export"""
-        stored = type(self).objects.filter(id=self.id).values_list('released', flat=True).first()
-        if bool(stored) == bool(self.released):
-            self.delete_export_made_before_release_change()
+        """
+        Once its release or un-release is stored (a save that failed before writing keeps the export), the exports made
+        before it are deleted, and when it had one, a new one is queued: those who only download find one again
+        """
+        if self.get_stored_released() == bool(self.released) and self.delete_export_made_before_release_change():
+            self.queue_export(self.updated_by)
+
+    def delete_export_if_release_changed(self, exported_as_released):
+        """
+        After an export of it is uploaded: a release or un-release saved while it was written deleted the exports before
+        it, but not this one, which says otherwise, so it's deleted too. True when it was
+        """
+        if self.is_head or self.get_stored_released() == exported_as_released:
+            return False
+        self.delete_export_made_before_release_change()
+        return True
 
     def delete_export_made_before_release_change(self):
         """
         A version's export says whether it's released, and it's served whatever its date, so once a release or an
-        un-release is saved, every export it can serve that was made before is deleted and the next request makes one
-        that says so
+        un-release is saved, every export it can serve that was made before is deleted. True when it had one to serve
         """
         try:
+            had_export = self.has_export()
             service = get_export_service()
             for prefix, key_pattern in self.get_servable_export_key_prefixes():
                 service.delete_objects(prefix, key_pattern=key_pattern)
+            return had_export
         except Exception:  # pylint: disable=broad-except
             # the change stays saved; the export is made again once it's deleted
             logger.exception('Deleting the export of %s after its release changed failed', self.uri)
+            return False
+
+    def queue_export(self, user=None):
+        """Queues a new export of this version. False when one is already queued or being made, or it can't be"""
+        from core.tasks.models import Task
+        export_task = export_source if self.__class__.__name__ == 'Source' else export_collection
+        task = Task.new(queue='default', user=user, name=export_task.__name__)
+        try:
+            export_task.apply_async((self.id,), queue=task.queue, task_id=task.id)
+            return True
+        except AlreadyQueued:
+            task.delete()
+        except Exception:  # pylint: disable=broad-except
+            task.delete()
+            logger.exception('Queuing an export of %s failed', self.uri)
+        return False
 
     def get_export_paths_to_delete(self, deleting=()):
         """

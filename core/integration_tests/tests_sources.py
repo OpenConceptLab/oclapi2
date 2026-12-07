@@ -4097,6 +4097,10 @@ class SourceExportAfterReleaseChangeTest(OCLAPITestCase):
         self.owner = UserProfileFactory(username='owner')
         self.head = UserSourceFactory(user=self.owner, mnemonic='src')
         self.version = UserSourceFactory(user=self.owner, mnemonic='src', version='v1')
+        patcher = patch('core.common.models.export_source')
+        self.export_task = patcher.start()
+        self.export_task.__name__ = 'export_source'
+        self.addCleanup(patcher.stop)
 
     def upload_export(self):
         key = self.version.get_version_export_path(suffix='2026-10-01_090000.zip')
@@ -4116,14 +4120,16 @@ class SourceExportAfterReleaseChangeTest(OCLAPITestCase):
                 format='json')
         self.assertEqual(response.status_code, 200)
 
-    def test_releasing_and_un_releasing_a_version_delete_its_export(self):
-        for released in [True, False]:
+    def test_releasing_and_un_releasing_a_version_replace_its_export(self):
+        for times, released in enumerate([True, False], start=1):
             with self.subTest(released=released):
                 self.upload_export()
 
                 self.put_released(released)
 
                 self.assertEqual(self.stored_keys(), [])
+                self.assertEqual(self.export_task.apply_async.call_count, times)
+                self.export_task.apply_async.assert_called_with((self.version.id,), queue='default', task_id=ANY)
 
     def test_a_release_whose_later_work_fails_still_deletes_its_export(self):
         self.upload_export()
