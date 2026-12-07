@@ -11,18 +11,17 @@ from django.conf import settings
 from django.db.models import Q
 from django.utils.functional import cached_property
 
-from core.collections.constants import REFERENCE_VALUESET_LOOP
+from core.collections.constants import REFERENCE_VALUESET_LOOP, SYSTEM_VERSION, FORCE_SYSTEM_VERSION, \
+    CHECK_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.member_versions import VERSIONS_MATCH
 from core.collections.reserved_members import excepted, unheld_codes
 from core.collections.filters import CODE_PROPERTIES, OP_IN, OP_NOT_IN, listed
 from core.collections.models import Collection, CollectionReference, ConceptMembership, Expansion
-from core.collections.version_rules import CHECK_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION, FORCE_SYSTEM_VERSION, \
-    SYSTEM_VERSION
 from core.common.constants import HEAD, SUPER_ADMIN_USER_ID
 from core.common.models import ReferenceResolution
-from core.common.utils import decode_string, generate_temp_version, is_canonical_uri, split_canonical
-from core.common.versions import is_wildcard
+from core.common.utils import decode_string, generate_temp_version, is_canonical_uri, split_canonical, \
+    is_version_wildcard
 from core.fhir.constants import FHIR_WORKSPACE_TOGGLE
 from core.fhir.engine.builtin import builtin_resources
 from core.fhir.engine.codesystem import InMemoryCodeSystem
@@ -108,7 +107,7 @@ class CarriedResolution(ReferenceResolution):
 
     def version(self, repository, version):
         if version:
-            if is_wildcard(version):
+            if is_version_wildcard(version):
                 return repository.get_newest_released_version(version)
             return repository.versions.filter(version=storage_label(version)).first()
         return repository.get_newest_released_version() or self.workspace.versionless.get(

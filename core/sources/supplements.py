@@ -20,8 +20,7 @@ from django.db.models import F, Q
 from django.db.models.functions import Lower
 
 from core.common.constants import HEAD
-from core.common.utils import split_canonical, decode_string, is_canonical_uri
-from core.common.versions import matches, newest
+from core.common.utils import split_canonical, decode_string, is_canonical_uri, version_matches, newest_version
 from core.concepts.constants import ANY_LANGUAGE
 from core.concepts.models import in_order
 from core.sources.constants import CONTENT_TYPE_SUPPLEMENT
@@ -123,7 +122,7 @@ def applies_to(supplement, base):
     url, pin = supplemented(supplement)
     if not url or url != canonical_of(base):
         return False
-    return not pin or (not base.is_head and matches(pin, base.version))
+    return not pin or (not base.is_head and version_matches(pin, base.version))
 
 
 def find_supplements(base):
@@ -148,7 +147,7 @@ def newest_applying(supplement, base, can_view):
         version=HEAD).order_by('-created_at') if applies_to(version, base) and can_view(version)]
     algorithm = head.declared_version_algorithm
     if algorithm and versions:
-        chosen = newest([version.version for version in versions], algorithm)
+        chosen = newest_version([version.version for version in versions], algorithm)
         return next(version for version in versions if version.version == chosen)
     return versions[0] if versions else None
 

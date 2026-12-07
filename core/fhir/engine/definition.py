@@ -33,11 +33,11 @@ from django.db.models.functions import Lower
 from django.db.models.lookups import In
 
 from core.collections.evaluation import CodeReferenceBatch
+from core.collections.constants import SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION
+from core.common.utils import is_version_wildcard
 from core.collections.filters import FilterRegexError, codes_ignore_case, compile_regex
 from core.collections.models import Collection
-from core.collections.version_rules import CHECK_SYSTEM_VERSION, FORCE_SYSTEM_VERSION, SYSTEM_VERSION
 from core.common.constants import HEAD
-from core.common.versions import is_wildcard
 from core.fhir.engine import messages
 from core.fhir.engine.context import NOT_PROCESSED, CodeSystemResolution, StoredRepository, split
 from core.fhir.engine.outcome import Issues
@@ -115,7 +115,7 @@ def version_rule(workspace, url, stated, rules=True):
     if rules and given(FORCE_SYSTEM_VERSION, url):
         return given(FORCE_SYSTEM_VERSION, url), 'forced'
     if stated:
-        return stated, 'wildcard' if is_wildcard(stated) else 'stated'
+        return stated, 'wildcard' if is_version_wildcard(stated) else 'stated'
     for name, how in ((SYSTEM_VERSION, 'default'), (CHECK_SYSTEM_VERSION, 'check')):
         if rules and given(name, url):
             return given(name, url), how

@@ -21,8 +21,7 @@ from rest_framework.exceptions import ValidationError
 from core.common.constants import HEAD
 from core.common.serializers import IdentifierSerializer
 from core.common.fhir_helpers import bcp47, language_key, to_ocl_path
-from core.common.utils import to_parent_uri
-from core.common.versions import matches
+from core.common.utils import to_parent_uri, version_matches
 from core.concepts.models import Concept, in_order
 from core.fhir import outcomes
 from core.fhir.parameters import Coding
@@ -244,7 +243,7 @@ def listed_entry(listed, system, code, version=None, ignore_case=False):
         found += [item for listed_code, entries in index.get((system, code.casefold()), ())
                   if listed_code != code for item in entries]
     for stated, entry in found:
-        if stated and version and matches(stated, version):
+        if stated and version and version_matches(stated, version):
             return entry
     return next((entry for stated, entry in found if not stated), None)
 

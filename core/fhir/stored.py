@@ -20,8 +20,8 @@ from django.conf import settings
 from django.db.models import Exists, F, OuterRef, Q
 
 from core.common.constants import HEAD
+from core.common.utils import version_matches
 from core.common.fhir_helpers import bcp47
-from core.common.versions import matches
 from core.collections.models import Expansion
 from core.concepts.models import Concept, in_order
 from core.fhir.engine import api, messages
@@ -307,7 +307,7 @@ class StoredValueSet:
         if version:
             releases = shown.filter(concept_id__in=expander.members().values('id')).exclude(
                 source__version=HEAD).values_list('source__version', flat=True).distinct()
-            return any(matches(version, release) for release in releases)
+            return any(version_matches(version, release) for release in releases)
         return expander.members().filter(
             Q(parent__canonical_url=url) | Exists(shown.filter(concept_id=OuterRef('id')))).exists()
 
