@@ -3669,7 +3669,7 @@ class TasksTest(OCLTestCase):
         expansion.concepts.add(member)
 
         def tagged(document):
-            return {member.id, former.id} if document.__name__ == 'ConceptDocument' else set()
+            return {member.id, former.id} if document is ConceptDocument else set()
 
         with patch.object(Expansion, 'get_ids_tagged_in_index', side_effect=tagged), \
                 patch.object(Expansion, 'full_index_resources') as full_index_resources_mock:
@@ -4196,6 +4196,15 @@ class ActiveCountConcurrencyTest(OCLAPITransactionTestCase):
 
 @tag('es')
 class ExpansionTest(OCLTestCase):
+    def test_get_ids_tagged_in_index_are_those_the_index_tags_with_the_expansion(self):
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        member = ConceptFactory()
+        other = ConceptFactory()
+        expansion.concepts.add(member)
+        ConceptDocument().update(Concept.objects.filter(id__in=[member.id, other.id]), refresh=True)
+
+        self.assertEqual(expansion.get_ids_tagged_in_index(ConceptDocument), {member.id})
+
     @patch('core.collections.models.seed_children_to_expansion')
     def test_persist_without_mnemonic(self, seed_children_to_expansion_mock):
         seed_children_to_expansion_mock.__name__ = 'seed_children_to_expansion'
@@ -8256,9 +8265,11 @@ class CollectionViewsAPITest(OCLAPITestCase):
         self.assertIsNotNone(self.client.get(url, **auth).data['build_failed_at'])
         self.assertIsNotNone(self.client.get(f'{collection.uri}HEAD/expansions/', **auth).data[0]['build_failed_at'])
 
-        response = self.client.post(url + 're-evaluate/', {}, **auth)
+        with patch.object(Expansion, 'reindex_former_members') as reindex_former_members_mock:
+            response = self.client.post(url + 're-evaluate/', {}, **auth)
 
         self.assertEqual(response.status_code, 204)
+        reindex_former_members_mock.assert_called_once()
         expansion.refresh_from_db()
         self.assertFalse(expansion.is_processing)
         self.assertIsNone(expansion.build_failed_at)
