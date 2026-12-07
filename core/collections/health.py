@@ -374,11 +374,9 @@ class ExpansionHealth:
         # a resolved one is in HEAD if all its holders are HEAD; a pinned one if HEAD is among them
         in_head = bool(holders) and (any if is_pinned else all)(version.version == HEAD for version in holders)
         if member_id == versioned_object_id:
-            # a HEAD concept or mapping is the member OCL's build makes of a reference that resolved to HEAD, unless it
-            # names a resource version (the build applies one only with a code) or the build turns its members into
-            # resource versions: it uses HEAD. Any other is a mismatch
-            names_version = reference.code and reference.resource_version
-            made_by_build = in_head and not names_version and not reference.should_transform_to_latest_version()
+            # a HEAD concept or mapping uses HEAD when OCL's build made it: its reference resolved to HEAD, and makes
+            # HEAD's own rows there. Any other is a mismatch
+            made_by_build = in_head and reference.makes_head_rows
             return (HEAD_MEMBER if made_by_build else MISMATCH), holder_keys
         # a HEAD carrying the legacy released flag isn't a release
         if any(version.released and version.version != HEAD for version in holders):

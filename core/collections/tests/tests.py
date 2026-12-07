@@ -1733,6 +1733,23 @@ class CollectionReferenceTest(OCLTestCase):
                 self.assertEqual(reference.names_repo_version, expected)
                 self.assertEqual(reference.is_versionless_expression, not expected)
 
+    def test_makes_head_rows(self):
+        for code, resource_version, transform, expected in (
+                (None, None, None, True),
+                ('c1', None, None, True),
+                ('c1', '123', None, False),
+                (None, '123', None, True),  # without a code the build ignores a resource version
+                (None, None, 'resourceversions', False),
+                (None, None, 'ResourceVersions', False),
+                ('c1', '123', 'resourceversions', False),
+                (None, '123', 'resourceversions', True),
+                (None, None, 'extensional', True),
+        ):
+            with self.subTest(code=code, resource_version=resource_version, transform=transform):
+                reference = CollectionReference(
+                    system='/orgs/O/sources/S/', code=code, resource_version=resource_version, transform=transform)
+                self.assertIs(reference.makes_head_rows, expected)
+
     def test_can_compute_against_system_version(self):
         source = OrganizationSourceFactory()
         other_source = OrganizationSourceFactory()
