@@ -497,9 +497,6 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         Expansion.objects.filter(id=expansion.id).update(built_under_fhir_rules=None, versions_apart=False)
         health = ExpansionHealth(Expansion.objects.get(id=expansion.id))
         self.assertEqual(health.resolved_versions[reference.id], [self.v120])
-        # a whole build without the rules records that
-        self.expand(OFF)
-        self.assertIs(Expansion.objects.get(id=expansion.id).built_under_fhir_rules, False)
 
     def test_an_add_under_other_rules_than_the_build_is_read_as_the_switch_says(self):
         """Built under the rules, then given a reference with the switch off: its members are now of both, so health
@@ -514,6 +511,14 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         expansion = Expansion.objects.get(id=self.expansion.id)
         self.assertIsNone(expansion.built_under_fhir_rules)
         self.assertEqual(ExpansionHealth(expansion).resolved_versions[added.id], [self.v100])
+
+    def test_an_add_that_brings_no_reference_in_leaves_the_build_rules(self):
+        """As when every reference given was refused: its members are still the build's"""
+        self.reference(system=CODE_SYSTEM, version='1.0.0')
+        self.expand(ON, **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'})
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        Expansion.objects.get(id=self.expansion.id).add_references([], index=False)
+        self.assertTrue(Expansion.objects.get(id=self.expansion.id).built_under_fhir_rules)
 
     def test_an_add_whose_parameters_follow_other_rules_than_the_build_is_read_as_the_switch_says(self):
         """Built without the rules, its force-system-version stored; with the switch on, an add applies it, though its

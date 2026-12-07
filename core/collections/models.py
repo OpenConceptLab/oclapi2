@@ -1112,7 +1112,7 @@ class MemberVersions:
         fields = {}
         if self.is_whole:
             fields = {'built_under_fhir_rules': bool(self.evaluation.fhir_rules), 'evaluated_again': again}
-        elif self.is_add:
+        elif self.is_add and self.given_ids:  # an add that brought references in
             # the rules its version parameters followed, if it asked (Expansion.add_references): its memberships may
             # follow OCL's own, as an edit of one built without them does (MemberVersions.decide)
             followed = bool(self.evaluation.fhir_rules) if self.evaluation.knows_fhir_rules else None
