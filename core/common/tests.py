@@ -2075,9 +2075,18 @@ class BaseModelTest(OCLTestCase):
                         queryset, document,
                         partial_doc={'_append_source_version': 'v1', 'is_in_latest_source_version': True}
                     )
-        append_mock.assert_called_once_with(queryset, document, 'v1', True, False, True)
+        append_mock.assert_called_once_with(queryset, document, 'v1', True, False, True, None)
         partial_mock.assert_not_called()
         full_mock.assert_not_called()
+
+    def test_batch_index_routes_the_verified_flag_of_a_partial_doc_to_the_scripted_append(self):
+        queryset, document = Mock(), Mock()
+        with patch.object(BaseModel, 'batch_index_source_version_append') as append_mock:
+            BaseModel.batch_index(
+                queryset, document,
+                partial_doc={'_append_source_version': 'v1', 'is_in_latest_source_version': True, 'verified': True}
+            )
+        append_mock.assert_called_once_with(queryset, document, 'v1', True, False, True, True)
 
     def test_batch_index_routes_flag_only_partial_doc_to_scripted_append(self):
         queryset, document = Mock(), Mock()
@@ -2085,7 +2094,7 @@ class BaseModelTest(OCLTestCase):
             with patch.object(BaseModel, 'batch_index_partial') as partial_mock:
                 with patch.object(BaseModel, 'batch_index_full') as full_mock:
                     BaseModel.batch_index(queryset, document, partial_doc={'is_in_latest_source_version': True})
-        append_mock.assert_called_once_with(queryset, document, None, True, False, True)
+        append_mock.assert_called_once_with(queryset, document, None, True, False, True, None)
         partial_mock.assert_not_called()
         full_mock.assert_not_called()
 
