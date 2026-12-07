@@ -294,9 +294,17 @@ class ReservedMembers:
                 newest[key(version, code)] = (rank[version.id], which)
         return {which for _, which in newest.values()}
 
+    @staticmethod
+    def entry_order(entry):
+        """Where an entry goes among them: by source version, a version's entry for all of its reserved code spaces
+        first, then by code. The references they come from are read in no order, which the database may change"""
+        return entry.get('id') or 0, not entry.get('all'), entry.get('code') or ''
+
     def save(self):
-        """The entries (merged with versionsMatch true, merge_versions), written to the expansion when they changed"""
+        """The entries (merged with versionsMatch true, merge_versions), in their order (entry_order), written to the
+        expansion when they changed"""
         self.merge_versions()
+        self.entries = sorted(self.entries, key=self.entry_order)
         if self.entries != (self.expansion.reserved_codes or []):
             self.expansion.reserved_codes = self.entries
             self.expansion.save(update_fields=['reserved_codes', 'updated_at'])
