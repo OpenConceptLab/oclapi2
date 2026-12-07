@@ -4201,9 +4201,14 @@ class ExpansionTest(OCLTestCase):
         member = ConceptFactory()
         other = ConceptFactory()
         expansion.concepts.add(member)
-        ConceptDocument().update(Concept.objects.filter(id__in=[member.id, other.id]), refresh=True)
+        ConceptDocument().update([member, other], refresh=True)
+        # the rollback leaves the index as it is, and a later run's factories make the same expansion URI
+        self.addCleanup(ConceptDocument().update, [member, other], refresh=True, action='delete', raise_on_error=False)
 
-        self.assertEqual(expansion.get_ids_tagged_in_index(ConceptDocument), {member.id})
+        tagged_ids = expansion.get_ids_tagged_in_index(ConceptDocument)
+
+        self.assertIn(member.id, tagged_ids)
+        self.assertNotIn(other.id, tagged_ids)
 
     @patch('core.collections.models.seed_children_to_expansion')
     def test_persist_without_mnemonic(self, seed_children_to_expansion_mock):
