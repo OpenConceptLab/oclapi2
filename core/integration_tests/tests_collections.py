@@ -6681,6 +6681,17 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         self.assertEqual(times, 1)
         self.assertFalse(Collection.objects.filter(id=self.version.id).exists())
 
+    def test_an_export_whose_version_is_deleted_while_its_rewrite_waits_stops(self):
+        def delete_version(_expansion):  # its expansions go with it, which ends the wait
+            Collection.objects.filter(id=self.version.id).delete()
+
+        with patch('core.collections.models.Expansion.wait_until_processed', autospec=True,
+                   side_effect=delete_version):
+            times = self.write_export_read_before(released=True)
+
+        self.assertEqual(times, 1)
+        self.assertFalse(Collection.objects.filter(id=self.version.id).exists())
+
     def test_a_release_during_an_export_deletes_its_file_and_queues_nothing_more(self):
         # the export being made writes itself again from the release
         self.upload_exports()

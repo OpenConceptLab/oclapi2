@@ -333,11 +333,11 @@ def write_export_file(
             return
         # read again whole, its key too: the change may also have given it another default expansion, to wait for
         version = type(version).objects.filter(id=version.id).first()
-        if not version:
-            logger.info('Its version was deleted meanwhile, so it is not written again.')
-            return
-        if not version.wait_until_exportable():
+        if version and not version.wait_until_exportable():
             logger.info('Its default expansion failed to build, so it is not written again.')
+            return
+        if not (version and type(version).objects.filter(id=version.id).exists()):  # also once the wait ends
+            logger.info('Its version was deleted meanwhile, so it is not written again.')
             return
 
 
