@@ -367,7 +367,7 @@ class CollectionCreateSerializer(CollectionCreateOrUpdateSerializer):
             collection.autoexpand = True
         # Made released, it would be released before its seed builds its expansion: it's released once that's built, by
         # an update. Only a request to versions/ comes here; an import or a FHIR write builds before it answers.
-        if collection.released and collection.should_auto_expand:
+        if collection.released and collection.release_waits_for_expansion():
             raise Http409(RELEASE_WAITS_FOR_EXPANSION)
         errors = Collection.persist_new_version(collection, user, expansion=expansion)
         self._errors.update(errors)

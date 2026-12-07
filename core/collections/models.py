@@ -511,12 +511,17 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
 
         return None
 
-    def is_expansion_building(self, expansion_uri):
+    def release_waits_for_expansion(self, expansion_uri=None):
         """
-        Whether its default expansion, the one expansion_uri names (its own, or one it's being given), is being built:
-        that expansion is processing, or with none, this version expands itself and its seed, which makes that
-        expansion, is still running
+        Whether releasing it waits for its default expansion, as a version is released only once that's built. A version
+        being made waits when it will build one. A saved one waits while its default expansion (its own, or the one
+        expansion_uri names, which it's being given; '' for none) is processing, or with none, while it expands itself
+        and its seed, which makes that expansion, is still running
         """
+        if not self.id:
+            return bool(self.should_auto_expand)
+        if expansion_uri is None:
+            expansion_uri = self.expansion_uri
         if expansion_uri:
             return self.expansions.filter(uri=expansion_uri, is_processing=True).exists()
         # is_processing leaves only the tasks still running, among which an export builds no expansion
