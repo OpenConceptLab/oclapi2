@@ -91,17 +91,17 @@ class ImportTaskSummary(BaseModel):
     dropped: dict | None = None
 
 
-def get_resource_kind(resource):
-    """A resource's type: its resourceType if it has one, a FHIR resource's, else its type, an OCL line's"""
-    resource_type = resource.get('resourceType')
-    return resource_type if resource_type and isinstance(resource_type, str) else resource.get('type')
-
-
 class ResourceKind:
     """
-    get_resource_kind, read from a stream of ijson events, one top-level resource after another. A resource starts and
-    ends at the top level, as ijson.items reads it: an object held by a key "" has a resource's prefix, ''.
+    A resource's kind (`of`), read from a stream of ijson events, one top-level resource after another. A resource
+    starts and ends at the top level, as ijson.items reads it: an object held by a key "" has a resource's prefix, ''.
     """
+    @staticmethod
+    def of(resource):
+        """A resource's type: its resourceType if it has one, a FHIR resource's, else its type, an OCL line's"""
+        resource_type = resource.get('resourceType')
+        return resource_type if resource_type and isinstance(resource_type, str) else resource.get('type')
+
     def __init__(self):
         self.fhir_type = self.type = None
         self.depth = 0
@@ -719,9 +719,9 @@ class Importer:
         if not ends:
             return builder
         line = builder.value
-        if get_resource_kind(line) == 'Source Version':
+        if ResourceKind.of(line) == 'Source Version':
             self.version_lines.append(line)
-        elif get_resource_kind(line) in ('Concept', 'Mapping'):
+        elif ResourceKind.of(line) in ('Concept', 'Mapping'):
             self.content_targets.add(Source.get_import_target(line))
             self.content_lines.append({key: line.get(key) for key in IsolatedVersionCommit.CONTENT_LINE_KEYS})
         return None
@@ -980,7 +980,7 @@ class ImporterSubtask:
     def collect_hierarchy_map(self, temp, is_zipped, is_tarred):
         def collect(json_file):
             for item in ijson.items(json_file, '', multiple_values=True, allow_comments=True, use_float=True):
-                if isinstance(item, dict) and get_resource_kind(item) == 'Concept':
+                if isinstance(item, dict) and ResourceKind.of(item) == 'Concept':
                     self.hierarchy_map.update(Concept.get_import_hierarchy_map([item], include_parentless=True))
 
         temp.seek(0)
@@ -1095,7 +1095,7 @@ class ImporterSubtask:
         results = []
         write_refusals = BatchWriteRefusals()
         for resource in ijson.items(parse, '', multiple_values=True, allow_comments=True, use_float=True):
-            if get_resource_kind(resource) == self.resource_type:
+            if ResourceKind.of(resource) == self.resource_type:
 
                 error = f'Failed to import resource with id {resource.get("id", None)} from {self.path}/' \
                         f'{filepath} to {self.owner_type}/{self.owner} by {self.username}'

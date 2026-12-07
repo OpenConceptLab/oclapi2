@@ -50,7 +50,7 @@ from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
 from core.importers.constants import IMPORT_STOPPED_WHILE_PREPARED, IMPORT_TYPE_LINE_TYPE, IMPORT_TYPE_DELETE_LINE, \
     IMPORT_TYPE_OCL_LINES
 from core.importers.importer import ImporterSubtask, ImportTask, ImportTaskSummary, Importer, ResourceImporter, \
-    ResourceKind, get_resource_kind
+    ResourceKind
 from core.importers.input_parsers import ImportContentParser
 from core.importers.models import BulkImport, BulkImportInline, BulkImportParallelRunner, \
     CREATED, UPDATED, DELETED, PERMISSION_DENIED, UNCHANGED, FAILED, NOT_FOUND, \
@@ -5684,7 +5684,7 @@ class ImportTypeTasksTest(OCLTestCase):
             kind = ResourceKind()
             for prefix, event, value in ijson.parse(io.BytesIO(line.encode())):
                 kind.read(prefix, event, value)
-            expected = get_resource_kind(json.loads(line))  # a dict keeps a repeated key's last value
+            expected = ResourceKind.of(json.loads(line))  # a dict keeps a repeated key's last value
             self.assertEqual(kind.value, expected if isinstance(expected, str) else None, line)
 
     def test_ocl_lines_are_known_by_their_type_whatever_its_case_and_an_empty_resource_type(self):
