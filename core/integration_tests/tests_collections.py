@@ -144,7 +144,8 @@ class CollectionListViewTest(OCLAPITestCase):
                 'url': coll.uri,
                 'type': 'Collection',
                 'name': coll.name,
-                'description': coll.description
+                'description': coll.description,
+                'public_access': coll.public_access
             }
         )
 
