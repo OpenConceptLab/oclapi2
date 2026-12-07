@@ -266,14 +266,17 @@ def stored_expansion(value_set, resolver):
     """
     name = f'{value_set.canonical_url or value_set.uri}|{value_set.version}'
     expansion = Expansion.objects.filter(uri=value_set.expansion_uri).only(
-        'id', 'uri', 'created_at', 'is_processing', 'unresolved_repo_versions', 'versions_apart').first() if \
-        value_set.expansion_uri else None
+        'id', 'uri', 'created_at', 'is_processing', 'build_failed_at', 'unresolved_repo_versions',
+        'versions_apart').first() if value_set.expansion_uri else None
     if expansion is None:
         raise outcomes.InvalidError(
             f'The value set {name} has no stored expansion, so it cannot be expanded.', tx_issue_type='vs-invalid',
             status_code=422)
     if expansion.is_processing:
         raise outcomes.ProcessingError(f'The expansion of the value set {name} is being computed: try again shortly.')
+    if expansion.build_failed_at:
+        raise outcomes.ProcessingError(
+            f'The expansion of the value set {name} failed to build, so it may be incomplete: re-evaluate it.')
     if expansion.unresolved_repo_versions:
         entry = first_shown(expansion, value_set, resolver, zip(
             expansion.get_unresolved_repo_versions_for(resolver.user), expansion.unresolved_repo_versions))
