@@ -557,7 +557,7 @@ def expand_with_stored(resources, *inputs):
 class StoredImportUnderVersionParametersTest(StoredContentMixin, OCLTestCase):
     """
     A carried value set importing a stored one: $validate-code reads the import as $expand does, OCL's evaluation of it
-    under the request's version parameters (core.collections.imports), narrowed to the code asked about. Its stored
+    under the request's version parameters (ValueSetImports), narrowed to the code asked about. Its stored
     expansion is read only where those parameters can't change what it holds.
     """
 

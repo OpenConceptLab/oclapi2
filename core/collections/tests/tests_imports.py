@@ -1,5 +1,5 @@
 """
-Tests for how an expansion evaluated under FHIR's rules reads the value sets it imports (core.collections.imports): an
+Tests for how an expansion evaluated under FHIR's rules reads the value sets it imports (ValueSetImports): an
 imported value set's default expansion read as it is only when the expansion's version parameters and the evaluation's
 own content leave it as it was, and evaluated again otherwise, without being kept; and a value set that leads back to
 itself refused. Each is checked with the rules on, and with them off, where an expansion reads the default expansion as
@@ -13,8 +13,8 @@ from core.collections.constants import (
     EXPANSION_FHIR_RULES_TOGGLE, REFERENCE_VALUESET_LOOP, VERSION_CHECK_FAILED_TYPE, VERSION_EXPANSION_LOCK)
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.health import ExpansionHealth
-from core.collections.imports import ValueSetImports
-from core.collections.member_versions import ImportedValueSet
+from core.collections.models import ValueSetImports
+from core.collections.models import ImportedValueSet
 from core.collections.models import Collection, CollectionReference, ConceptMembership, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.collections.tests.tests_version_rules import VersionRulesTestMixin, CODE_SYSTEM, set_toggle
@@ -422,7 +422,6 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
             self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'code2'})
 
 
-
 class NarrowedCascadeTest(ImportsTestMixin, OCLTestCase):
     def test_a_cascade_through_an_import_evaluated_again_starts_from_all_it_holds(self):
         """The import, stale, is evaluated again under system-version 1.2.0, where it holds code1. The reference selects
@@ -734,7 +733,7 @@ class UnrecordedVersionsTest(ImportsTestMixin, OCLTestCase):
 
 
 class VersionsApartTest(ImportsTestMixin, OCLTestCase):
-    """Imports read by version (core.collections.member_versions) under the expansion's version parameters"""
+    """Imports read by version (MemberVersions) under the expansion's version parameters"""
 
     def test_an_imports_references_evaluated_at_another_version_read_their_imports_under_the_parameters(self):
         """D includes the code system, C imports D, B intersects the code system with C, all stored from 1.2.0. The

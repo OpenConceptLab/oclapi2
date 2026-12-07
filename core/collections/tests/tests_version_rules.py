@@ -202,7 +202,7 @@ class VersionAlgorithmTest(VersionRulesTestMixin, OCLTestCase):
         return [call.args[0] for call in toggle_get.call_args_list].count(EXPANSION_FHIR_RULES_TOGGLE)
 
     def test_a_build_reads_the_toggle_once(self):
-        """To record which rules it was built under (core.collections.member_versions), or where it meets a declared
+        """To record which rules it was built under (MemberVersions), or where it meets a declared
         algorithm"""
         self.reference(system=CODE_SYSTEM, version='1.1.0')
         self.assertEqual(self.toggle_reads(self.expand), 1)
