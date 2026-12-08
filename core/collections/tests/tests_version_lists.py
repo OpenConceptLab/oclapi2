@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+from collections import Counter
 from io import StringIO
 
 from django.core.management import call_command, CommandError
@@ -419,6 +420,68 @@ class ExpansionVersionListsTest(OCLTestCase):
             self.reference([member])
 
         self.assertEqual(count(), two)
+
+    def test_query_count_does_not_grow_with_resource_versioned_references(self):
+        self.reference([self.member], resource_version=self.member.version)
+        self.expansion.explicit_source_versions.set([self.v1])
+
+        def count():
+            with CaptureQueriesContext(connection) as context:
+                self.rebuild().to_report()
+            return len(context.captured_queries)
+
+        one = count()
+        for index in range(4):
+            member = ConceptFactory(parent=self.source, mnemonic=f'more{index}').get_latest_version()
+            member.sources.add(self.v1)
+            self.expansion.concepts.add(member)
+            reference = CollectionReference.objects.create(
+                expression=member.uri, collection=self.collection, system=self.source.uri, code=member.mnemonic,
+                resource_version=member.version, reference_type='concepts')
+            reference.concepts.set([member])
+
+        self.assertEqual(count(), one)
+
+    def test_counts_read_once_answer_for_any_versions_as_the_database_does(self):
+        v3 = self.release('v3')
+        later = self.added_after_v2(v3)
+        references = list(self.collection.references.order_by('id'))
+        ids = [reference.id for reference in references]
+        lists = ExpansionVersionLists(Expansion.objects.get(id=self.expansion.id))
+        everything = [self.v1, self.v2, v3, self.source]
+
+        for versions in (everything, [self.v1], [v3, self.source], []):
+            version_ids = [version.id for version in versions]
+            with self.subTest(versions=[version.version for version in versions]):
+                for asked in (ids, ids[1:]):
+                    self.assertEqual(
+                        lists.count_members(asked, True, self.source.id, version_ids),
+                        lists.query_member_counts(asked, True, self.source.id, version_ids))
+        self.assertEqual(lists.count_members(ids, True, self.source.id), Counter({ids[0]: 1, ids[1]: 1}))
+        self.assertEqual(
+            lists.get_held_members(references[1], True, self.source.id, [self.v1, v3]),
+            {v3.id: {('concept', later.id)}})
+
+    def test_a_rebuild_of_several_passes_reads_each_references_counts_once(self):
+        other = ConceptFactory(parent=self.source, mnemonic='c2').get_latest_version()
+        other.sources.add(self.v2)
+        self.expansion.concepts.add(other)
+        self.reference([self.member])
+        self.reference([other])
+        self.expansion.evaluated_source_versions.set([self.v1])
+        self.expansion.explicit_source_versions.set([self.v2])
+
+        with patch.object(
+                ExpansionVersionLists, 'query_member_counts', autospec=True,
+                side_effect=ExpansionVersionLists.query_member_counts) as query:
+            lists = self.rebuild()
+
+        self.assertGreater(lists.passes, 1)
+        asked = Counter()
+        for (_, reference_ids, include, parent_id, *version_ids), _ in query.call_args_list:
+            for reference_id in reference_ids:
+                asked[(reference_id, include, parent_id, bool(version_ids and version_ids[0]))] += 1
+        self.assertEqual(set(asked.values()), {1})
 
     def test_reference_naming_a_version_records_it_as_explicit(self):
         self.reference([self.member], version='v1')
