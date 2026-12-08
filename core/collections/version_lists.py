@@ -10,7 +10,6 @@ from core.collections.models import (
 from core.common.constants import HEAD
 from core.common.utils import drop_version
 from core.concepts.models import Concept
-from core.mappings.models import Mapping
 
 EXPLICIT_SOURCES = 'explicit_source_versions'
 EVALUATED_SOURCES = 'evaluated_source_versions'
@@ -59,6 +58,7 @@ class ExpansionVersionLists:
         self._member_counts = {}
         self._held_members = {}
         self._latest_counts = {}
+        self._reads = []
         self.heads_last = set()
         self.versionless = {}
         self.built_from = None
@@ -230,23 +230,18 @@ class ExpansionVersionLists:
                 for relation in self.RELATIONS},
             'references': set(self.expansion.collection_version.references.values_list('id', flat=True)),
             'members': self.get_member_summary(),
-            'memberships': self.get_membership_summary(),
         }
 
-    def get_membership_summary(self):
-        """What the rebuild reads of its references' members beyond the expansion: the repo versions holding each
-        version of them, and which version is latest. A source edit changes it without touching the expansion"""
-        summary = {}
-        for through, klass in ((ReferencedConcept, Concept), (ReferencedMapping, Mapping)):
-            field = klass.__name__.lower()
-            versions = klass.objects.filter(versioned_object_id__in=through.objects.filter(
-                reference__collection_id=self.expansion.collection_version_id).values(f'{field}__versioned_object_id'))
-            summary[field] = {
-                'holders': klass.sources.through.objects.filter(**{f'{field}__in': versions}).aggregate(
-                    count=Count('id'), id_sum=Sum('id')),
-                'latest': versions.filter(is_latest_version=True).aggregate(count=Count('id'), id_sum=Sum('id')),
-            }
-        return summary
+    def read(self, query, *args):
+        """A lookup of references' members, kept with what it found so apply can ask again (reads_changed)"""
+        found = query(*args)
+        self._reads.append((query, args, found))
+        return found
+
+    def reads_changed(self):
+        """Whether a lookup the rebuild made of its references' members finds something else now: a source edit
+        changes it without touching the expansion. Only apply asks, and only of what this rebuild read"""
+        return any(query(*args) != found for query, args, found in self._reads)
 
     @staticmethod
     def get_ids(lists):
@@ -393,13 +388,14 @@ class ExpansionVersionLists:
         reference is counted once per rebuild, in every version of the repo: passes and rounds ask of other ones"""
         by_version = version_ids is not None
         if by_version and not parent_id:
-            return self.query_member_counts(reference_ids, include, parent_id, version_ids)
+            return self.read(self.query_member_counts, list(reference_ids), include, parent_id, list(version_ids))
         cache = self._member_counts.setdefault((include, parent_id, by_version), {})
         missing = [reference_id for reference_id in reference_ids if reference_id not in cache]
         if missing:
             for reference_id in missing:
                 cache[reference_id] = {} if by_version else 0
-            for key, total in self.query_member_counts(missing, include, parent_id, by_version or None).items():
+            for key, total in self.read(
+                    self.query_member_counts, missing, include, parent_id, by_version or None).items():
                 if by_version:
                     cache[key[0]][key[1]] = total
                 else:
@@ -433,18 +429,22 @@ class ExpansionVersionLists:
         counted once per rebuild in every version"""
         key = (tuple(reference_ids), include, parent_id)
         if key not in self._latest_counts:
-            counts = Counter()
-            for through, field in ((ReferencedConcept, 'concept'), (ReferencedMapping, 'mapping')):
-                latest = f'{field}__versions_set'
-                for version_id, total in self.member_rows(through, field, reference_ids, include).filter(**{
-                        f'{field}__parent_id': parent_id, f'{latest}__is_latest_version': True,
-                }).values(f'{latest}__sources__id').annotate(total=Count('id')).values_list(
-                        f'{latest}__sources__id', 'total'):
-                    counts[version_id] += total
-            self._latest_counts[key] = counts
+            self._latest_counts[key] = self.read(self.query_latest_counts, list(reference_ids), include, parent_id)
         wanted = set(version_ids)
         return Counter({
             version_id: total for version_id, total in self._latest_counts[key].items() if version_id in wanted})
+
+    def query_latest_counts(self, reference_ids, include, parent_id):
+        """count_latest_versions from the database, per version in every version"""
+        counts = Counter()
+        for through, field in ((ReferencedConcept, 'concept'), (ReferencedMapping, 'mapping')):
+            latest = f'{field}__versions_set'
+            for version_id, total in self.member_rows(through, field, reference_ids, include).filter(**{
+                    f'{field}__parent_id': parent_id, f'{latest}__is_latest_version': True,
+            }).values(f'{latest}__sources__id').annotate(total=Count('id')).values_list(
+                    f'{latest}__sources__id', 'total'):
+                counts[version_id] += total
+        return counts
 
     def add_versionless_system_versions(self, repo_version, references, include):
         repo_uri = drop_version(repo_version.uri)
@@ -494,15 +494,19 @@ class ExpansionVersionLists:
         """Per version, the reference's members it holds, read once per rebuild in every version"""
         key = (reference.id, include, parent_id)
         if key not in self._held_members:
-            held = {}
-            for through, field in ((ReferencedConcept, 'concept'), (ReferencedMapping, 'mapping')):
-                rows = self.member_rows(through, field, [reference.id], include).filter(
-                    **{f'{field}__parent_id': parent_id})
-                for member_id, version_id in rows.values_list(f'{field}_id', f'{field}__sources__id'):
-                    held.setdefault(version_id, set()).add((field, member_id))
-            self._held_members[key] = held
+            self._held_members[key] = self.read(self.query_held_members, reference.id, include, parent_id)
         held = self._held_members[key]
         return {version.id: held[version.id] for version in versions if version.id in held}
+
+    def query_held_members(self, reference_id, include, parent_id):
+        """get_held_members from the database, per version in every version"""
+        held = {}
+        for through, field in ((ReferencedConcept, 'concept'), (ReferencedMapping, 'mapping')):
+            rows = self.member_rows(through, field, [reference_id], include).filter(
+                **{f'{field}__parent_id': parent_id})
+            for member_id, version_id in rows.values_list(f'{field}_id', f'{field}__sources__id'):
+                held.setdefault(version_id, set()).add((field, member_id))
+        return held
 
     def record_partial_holders(self, reference, partial, relations, repo_uri):
         """A value set's members from several versions: recorded ones covering them go in the list it reads, else it
@@ -782,7 +786,8 @@ class ExpansionVersionLists:
         """Writes the rebuilt lists; nothing, if its lists, references, members, their repo versions or the versions
         holding its pins changed since build"""
         with transaction.atomic():
-            if self.get_state() != self.built_from or self.resource_version_holders_changed():
+            if self.get_state() != self.built_from or self.resource_version_holders_changed() or \
+                    self.reads_changed():
                 raise RuntimeError(f'{self.expansion.uri} changed since it was rebuilt; nothing was written')
             for relation in self.RELATIONS:
                 getattr(self.expansion, relation).set(list(self.after[relation]))
