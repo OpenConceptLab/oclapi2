@@ -1619,8 +1619,8 @@ class ConceptContainerExportMixin(RepoExportVersionMixin):
     permission_classes = (CanViewConceptDictionaryVersion, IsAuthenticated)
 
     @staticmethod
-    def is_head_export_permitted(user, version):
-        """Allow HEAD exports for repo admins, not just staff users."""
+    def can_manage_export(user, version):
+        """Staff and the repo's owners and members may export HEAD, rebuild an export or remove it."""
         return user.is_staff or user.is_superuser or user.is_admin_for(version)
 
     def get(self, request, *args, **kwargs):  # pylint: disable=unused-argument
@@ -1628,7 +1628,7 @@ class ConceptContainerExportMixin(RepoExportVersionMixin):
         logger.debug(
             'Export requested for %s version %s', self.entity.lower(), version.version
         )
-        if version.is_head and not self.is_head_export_permitted(request.user, version):
+        if version.is_head and not self.can_manage_export(request.user, version):
             return Response(status=status.HTTP_405_METHOD_NOT_ALLOWED)
 
         if version.is_exporting:
@@ -1656,7 +1656,7 @@ class ConceptContainerExportMixin(RepoExportVersionMixin):
     def post(self, request, *args, **kwargs):  # pylint: disable=unused-argument
         version = self.get_object()
 
-        if version.is_head and not self.is_head_export_permitted(request.user, version):
+        if version.is_head and not self.can_manage_export(request.user, version):
             return Response(status=status.HTTP_405_METHOD_NOT_ALLOWED)
 
         logger.debug('%s Export requested for version %s (post)', self.entity, version.version)
@@ -1664,7 +1664,8 @@ class ConceptContainerExportMixin(RepoExportVersionMixin):
         if version.is_exporting:
             return Response(status=status.HTTP_208_ALREADY_REPORTED)
 
-        force_export = request.query_params.get('force', False) in TRUTHY
+        force_export = request.query_params.get('force', False) in TRUTHY and self.can_manage_export(
+            request.user, version)
 
         if force_export or not version.has_export():
             queued = version.queue_export(request.user)
@@ -1682,12 +1683,10 @@ class ConceptContainerExportMixin(RepoExportVersionMixin):
         user = request.user
         version = self.get_object()
 
-        if version.is_head and not self.is_head_export_permitted(user, version):
+        if version.is_head and not self.can_manage_export(user, version):
             return Response(status=status.HTTP_405_METHOD_NOT_ALLOWED)
 
-        permitted = user.is_staff or user.is_superuser or user.is_admin_for(version)
-
-        if not permitted:
+        if not self.can_manage_export(user, version):
             return HttpResponseForbidden()
 
         if version.has_export():
