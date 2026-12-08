@@ -189,14 +189,16 @@ def scope_system(scope):
     return scope.removesuffix(IMPLICIT_VALUE_SET) if scope else scope
 
 
-def holds(value_set, code, sources):
+def holds(value_set, code, sources, resolver):
     """
-    Whether a value set's default expansion holds the code as an active concept of one of the `sources`: from the
-    code's concepts, each looked up in the expansion, rather than from the expansion's members.
+    Whether a value set's default expansion holds the code as an active concept of one of the `sources`, in a row the
+    base shows the caller (FhirResolver.shown_concepts, as stored $expand lists members): from the code's concepts, each
+    looked up in the expansion, rather than from the expansion's members.
     """
     return bool(value_set.expansion_uri and sources) and Expansion.concepts.through.objects.filter(
         expansion__uri=value_set.expansion_uri, concept_id__in=Concept.objects.filter(
-            mnemonic__in=stored_codes(code), parent_id__in=sources, is_active=True).values('id')).exists()
+            resolver.shown_concepts(), mnemonic__in=stored_codes(code), parent_id__in=sources,
+            is_active=True).values('id')).exists()
 
 
 def given_coding(parameters, name):
@@ -326,7 +328,7 @@ class Translation:
             except UnresolvedError:
                 pass
             else:
-                return holds(value_set, coding.code, named[coding.system])
+                return holds(value_set, coding.code, named[coding.system], self.resolver)
         try:
             self.resolver.resolve('CodeSystem', system, None, name)
         except UnresolvedError as ex:
