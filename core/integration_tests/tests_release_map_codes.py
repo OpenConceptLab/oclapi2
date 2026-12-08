@@ -23,6 +23,7 @@ from core.concepts.models import Concept
 from core.concepts.search import ConceptFuzzySearch
 from core.concepts.views import ConceptListView
 from core.importers.models import BulkImportInline
+from core.mappings.models import Mapping
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
@@ -289,6 +290,39 @@ class ReleaseMapCodesTest(ReleasesFixture, OCLTestCase):
             mapped_codes = MappedCodes(rows)
 
         self.assertEqual({row.id: mapped_codes.get_fields(row) for row in rows}, fields)
+
+    def test_mapped_codes_list_a_concepts_mappings_by_id(self):
+        """
+        Wherever its mappings' rows sit in the table (M1's and M2's are rewritten here, after M5's and M3's), a
+        concept's codes are listed by mapping id, read all at once or a concept at a time
+        """
+        self.edit_a_in_v3()
+        Mapping.objects.filter(mnemonic__in=['M1', 'M2']).update(mnemonic=F('mnemonic'))
+        rows = list(Concept.objects.filter(parent__mnemonic='LOINC'))
+        old_a, head_b = self.row('v1', 'A'), self.row('HEAD', 'B')  # v1 and v2's mappings; HEAD's
+
+        for size in (50, 1):
+            with patch('core.concepts.documents.MAPPED_CODES_QUERY_SIZE', size):
+                mapped_codes = MappedCodes(rows)
+            with self.subTest(size=size, release='v1'):  # as a release's own read gives them
+                self.assertEqual([values['to_concept_code'] for values in mapped_codes.get_release_mappings(
+                    old_a, self.release('v1').id).values()], ['X01', 'X05'])
+            for row, codes in ((old_a, ['X01', 'X05']), (head_b, ['X02', 'X03'])):
+                with self.subTest(size=size, concept=row.mnemonic):
+                    self.assertEqual([code['code'] for code in mapped_codes.get_fields(row)[MAPPED_CODES_PATH]], codes)
+
+    def test_an_older_rows_codes_merged_from_its_releases_come_by_mapping_id(self):
+        """An older row's own codes, every public release's mappings merged, come by mapping id whichever holds which"""
+        self.edit_a_in_v3()
+        old_a, v1, v2 = self.row('v1', 'A'), self.release('v1'), self.release('v2')
+        x01, x02 = ({'map_type': 'SAME-AS', 'to_concept_code': code, 'to_source_url': ICD} for code in ('X01', 'X02'))
+        mapped_codes = MappedCodes([])
+        mapped_codes.releases[old_a.id] = [v1.id, v2.id]
+        mapped_codes.public_releases = {v1.id, v2.id}
+        mapped_codes.mappings[(v1.id, old_a.versioned_object_id)] = {40: x02}  # the first holds only the later one
+        mapped_codes.mappings[(v2.id, old_a.versioned_object_id)] = {30: x01, 40: x02}
+
+        self.assertEqual(mapped_codes.get_fields(old_a)['same_as_map_codes'], ['X01', 'X02'])
 
     @patch('core.concepts.search.get_embeddings', Mock(return_value=numpy.zeros(4)))
     def test_match_scopes_its_vector_filters_to_the_release(self):
