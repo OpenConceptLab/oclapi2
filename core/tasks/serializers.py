@@ -34,22 +34,14 @@ class TaskBriefSerializer(ModelSerializer):
     def to_representation(self, instance):
         if instance.result_all:  # If the task completed, determine if there is an import task
             import_task = ImportTask.import_task_from_json(instance.result_all)
-            if import_task:  # adjust results based on the import task
+            if import_task:  # its subtasks still run: once they end, the task has the import's result (import_finisher)
                 if instance.state in states.READY_STATES and instance.state not in states.EXCEPTION_STATES:
-                    instance.result = import_task.model_dump_json(include={'json', 'report', 'detailed_summary'})
+                    import_task.set_result(instance)
                     instance.state = import_task.import_async_result.state
-                    if instance.state is states.PENDING:
+                    if instance.state not in states.READY_STATES:
                         instance.state = states.STARTED
-                    instance.finished_at = import_task.time_finished
                     if not instance.finished_at:
                         instance.updated_at = timezone.now()
-                    summary = instance.json_result.get('summary')
-                    instance.summary = {
-                        **{key: summary.get(key) for key in (
-                            'total', 'processed', 'created', 'updated', 'deleted', 'failed', 'permission_denied',
-                            'unchanged', 'dependencies')},
-                        'exists': summary.get('existing')
-                    }
 
         ret = super().to_representation(instance)
         return ret
