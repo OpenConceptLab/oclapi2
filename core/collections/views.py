@@ -1,6 +1,7 @@
 import logging
 
 from django.conf import settings
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError
 from django.db.models import Q
 from django.http import Http404
@@ -1085,11 +1086,14 @@ class CollectionVersionExpansionsView(ExpansionsCSVMixin, CollectionBaseView, Li
             return Response({'parameters': {ExpansionParameters.INCLUDE_SYSTEM: errors}},
                             status=status.HTTP_400_BAD_REQUEST)
         user = request.user
-        expansion = version.cascade_children_to_expansion(
-            expansion_data={**serializer.validated_data, 'created_by_id': user.id, 'updated_by_id': user.id},
-            index=True,
-            sync=self.sync
-        )
+        try:
+            expansion = version.cascade_children_to_expansion(
+                expansion_data={**serializer.validated_data, 'created_by_id': user.id, 'updated_by_id': user.id},
+                index=True,
+                sync=self.sync
+            )
+        except DjangoValidationError as ex:
+            return Response(ex.message_dict, status=status.HTTP_400_BAD_REQUEST)
         headers = self.get_success_headers(serializer.validated_data)
         return Response(
             self.get_response_serializer_class()(expansion, context={'request': request}).data,

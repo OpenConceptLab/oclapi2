@@ -5651,6 +5651,49 @@ class CollectionVersionExpansionsViewTest(OCLAPITestCase):
         self.assertEqual(self.collection.expansions.count(), 1)
         self.assertIsNotNone(self.collection.expansion_uri)
 
+    def post_expansion(self, version_url, mnemonic):
+        return self.client.post(
+            version_url + 'expansions/', {'mnemonic': mnemonic, 'parameters': {'activeOnly': False}},
+            HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+    def test_post_mnemonic_the_version_already_uses_400(self):
+        head_url = self.collection.url + 'HEAD/'
+        self.assertEqual(self.post_expansion(head_url, 'e1').status_code, 201)
+
+        response = self.post_expansion(head_url, 'e1')
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data, {'mnemonic': ["This collection version already has an expansion with mnemonic 'e1'."]})
+        self.assertEqual(self.collection.expansions.count(), 1)
+
+        # inactive, it still holds the URL
+        self.collection.expansions.update(is_active=False)
+        response = self.post_expansion(head_url, 'e1')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.collection.expansions.count(), 1)
+
+    def test_post_another_mnemonic_201(self):
+        head_url = self.collection.url + 'HEAD/'
+        self.assertEqual(self.post_expansion(head_url, 'e1').status_code, 201)
+
+        response = self.post_expansion(head_url, 'e2')
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(sorted(self.collection.expansions.values_list('mnemonic', flat=True)), ['e1', 'e2'])
+
+    def test_post_mnemonic_another_version_uses_201(self):
+        ExpansionFactory(collection_version=self.collection, mnemonic='e1')
+        version = OrganizationCollectionFactory(
+            organization=self.collection.organization, mnemonic=self.collection.mnemonic, version='v1')
+
+        response = self.post_expansion(version.uri, 'e1')
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data['url'], version.uri + 'expansions/e1/')
+        self.assertEqual(version.expansions.get().mnemonic, 'e1')
+        self.assertEqual(self.collection.expansions.get().mnemonic, 'e1')
+
     def test_post_resolves_valuesets_under_its_own_lock_not_the_default_expansions(self):
         valueset = OrganizationCollectionFactory()
         default_lock, _ = valueset_release(valueset, 'v1')

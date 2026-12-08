@@ -3970,6 +3970,56 @@ class TasksTest(OCLTestCase):
             collection.refresh_from_db()
             self.assertEqual(collection.expansion_uri, expansion.uri)
 
+    @staticmethod
+    def another_seed_makes(mnemonic, made):
+        """A lock_for_new_expansion that waits for another seed, which made the auto-expansion and committed"""
+        def lock_for_new_expansion(version):
+            made.append(ExpansionFactory(collection_version=version, mnemonic=mnemonic))
+        return lock_for_new_expansion
+
+    def test_cascade_children_to_expansion_reuses_the_auto_expansion_another_seed_made(self):
+        collection = OrganizationCollectionFactory()
+        collection_v1 = OrganizationCollectionFactory(
+            organization=collection.organization, mnemonic=collection.mnemonic, version='v1')
+        made = []
+
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False), \
+                patch.object(Collection, 'lock_for_new_expansion', autospec=True,
+                             side_effect=self.another_seed_makes('autoexpand-v1', made)):
+            expansion = collection_v1.cascade_children_to_expansion(index=False)
+
+        self.assertEqual(expansion, made[0])
+        self.assertEqual(list(collection_v1.expansions.all()), made)
+        collection_v1.refresh_from_db()
+        self.assertEqual(collection_v1.expansion_uri, made[0].uri)
+
+    def test_cascade_children_to_expansion_asked_for_names_a_new_one_once_another_seed_made_the_auto_expansion(self):
+        collection = OrganizationCollectionFactory()
+        made = []
+
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False), \
+                patch.object(Collection, 'lock_for_new_expansion', autospec=True,
+                             side_effect=self.another_seed_makes('autoexpand-HEAD', made)):
+            expansion = collection.cascade_children_to_expansion(
+                expansion_data={'parameters': {'activeOnly': True}}, index=False)
+
+        expansion.refresh_from_db()
+        self.assertNotEqual(expansion, made[0])
+        self.assertEqual(expansion.mnemonic, str(expansion.id))
+        self.assertEqual(collection.expansions.count(), 2)
+
+    def test_persist_refuses_a_mnemonic_its_version_uses(self):
+        collection = OrganizationCollectionFactory()
+        ExpansionFactory(collection_version=collection, mnemonic='e1', is_active=False)
+
+        with self.assertRaises(ValidationError) as context:
+            Expansion.persist(index=False, collection_version=collection, mnemonic='e1')
+
+        self.assertEqual(
+            context.exception.message_dict,
+            {'mnemonic': ["This collection version already has an expansion with mnemonic 'e1'."]})
+        self.assertEqual(collection.expansions.count(), 1)
+
     def test_add_references_keeps_an_explicitly_named_valueset_version_against_a_lock(self):
         valueset = OrganizationCollectionFactory()
         locked, _ = self.valueset_release(valueset, 'r1')
@@ -4009,6 +4059,18 @@ class TasksTest(OCLTestCase):
 
         self.assertEqual(collection_v1.references.count(), 1)
         self.assertEqual(list(collection_v1.expansion.concepts.all()), [concept.get_latest_version()])
+
+    @patch('core.common.tasks.export_collection')
+    def test_seed_from_head_expansion_reuses_the_auto_expansion_another_seed_made(self, _):
+        _, _, collection_v1 = self.head_with_head_concept_member()
+        made = []
+
+        with patch.object(Collection, 'lock_for_new_expansion', autospec=True,
+                          side_effect=self.another_seed_makes('autoexpand-v1', made)):
+            self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+
+        self.assertEqual(list(collection_v1.expansions.all()), made)
+        self.assertEqual(collection_v1.references.count(), 0)
 
     @patch('core.common.tasks.export_collection')
     def test_seed_from_head_expansion_converts_head_resources_held_only_by_references(self, _):
@@ -4313,6 +4375,53 @@ class ActiveCountConcurrencyTest(OCLAPITransactionTestCase):
 
         collection.refresh_from_db()
         self.assertEqual(collection.active_concepts, 2)
+
+
+class AutoExpansionConcurrencyTest(OCLAPITransactionTestCase):
+    """Two seeds expanding one version at once, on separate connections. One test per class, as a transaction test's
+    flush removes the fixtures."""
+
+    @patch('core.collections.models.seed_children_to_expansion')
+    def test_a_seed_that_waits_for_another_reuses_its_auto_expansion(self, seed_children_to_expansion_mock):
+        seed_children_to_expansion_mock.__name__ = 'seed_children_to_expansion'
+        collection = OrganizationCollectionFactory()
+        collection_v1 = OrganizationCollectionFactory(
+            organization=collection.organization, mnemonic=collection.mnemonic, version='v1')
+        take_mnemonic = Expansion.take_mnemonic
+        first_holds_lock, first_may_save = threading.Event(), threading.Event()
+        expansions = {}
+
+        def paused_take_mnemonic(instance, *args, **kwargs):
+            result = take_mnemonic(instance, *args, **kwargs)
+            if threading.current_thread().name == 'first':
+                first_holds_lock.set()
+                first_may_save.wait(30)
+            return result
+
+        def seed():
+            try:
+                version = Collection.objects.get(id=collection_v1.id)
+                expansions[threading.current_thread().name] = version.cascade_children_to_expansion(index=False)
+            finally:
+                connection.close()
+
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False), \
+                patch.object(Expansion, 'take_mnemonic', paused_take_mnemonic):
+            first = threading.Thread(target=seed, name='first', daemon=True)
+            first.start()
+            self.assertTrue(first_holds_lock.wait(30))
+            second = threading.Thread(target=seed, name='second', daemon=True)
+            second.start()
+            second.join(timeout=1)
+            self.assertTrue(second.is_alive())  # waits for the first seed's lock
+            first_may_save.set()
+            for thread in (first, second):
+                thread.join(timeout=30)
+            self.assertFalse(first.is_alive() or second.is_alive())
+
+        self.assertEqual(list(collection_v1.expansions.values_list('mnemonic', flat=True)), ['autoexpand-v1'])
+        self.assertEqual(expansions['first'].id, expansions['second'].id)
+        seed_children_to_expansion_mock.assert_called_once()
 
 
 @tag('es')
