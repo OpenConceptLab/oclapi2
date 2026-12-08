@@ -6543,7 +6543,8 @@ class ResourceImporterTest(OCLAPITestCase):
             {'resourceType': 'ConceptMap', 'url': 'http://y'}, 'ocladmin', 'orgs', 'OCL')
         self.assertEqual(result, CREATED)
         import_concept_map_mock.assert_called_once_with(
-            'OCL', 'orgs', {'resourceType': 'ConceptMap', 'url': 'http://y'}, 'ConceptMap', 'http://y', 'ocladmin', True)
+            'OCL', 'orgs', {'resourceType': 'ConceptMap', 'url': 'http://y'}, 'ConceptMap', 'http://y', 'ocladmin',
+            True)
 
     def test_import_resource_returns_none_for_unhandled_fhir_resource_type(self):
         result = ResourceImporter().import_resource({'resourceType': 'Patient'}, 'ocladmin', 'orgs', 'OCL')
