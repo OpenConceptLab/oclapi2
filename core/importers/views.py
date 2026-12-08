@@ -72,7 +72,9 @@ def get_seed_from_import_param(request, supported=True):
     return seed_from_import == 'true', None
 
 
-def import_response(request, import_queue, data, threads=None, inline=False, deprecated=False):  # pylint: disable=too-many-arguments
+def import_response(  # pylint: disable=too-many-arguments
+        request, import_queue, data, threads=None, inline=False, deprecated=False, file_name=None
+):
     if not data:
         return Response({'exception': NO_CONTENT_TO_IMPORT}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -98,7 +100,7 @@ def import_response(request, import_queue, data, threads=None, inline=False, dep
     try:
         task = queue_bulk_import(
             data, import_queue, username, update_if_exists, threads, inline, index=index,
-            isolated_version=seed_from_import)
+            isolated_version=seed_from_import, file_name=file_name)
         task.refresh_from_db()
     except AlreadyQueued:
         if task:
@@ -235,7 +237,9 @@ class BulkImportParallelInlineView(APIView):
 
         check_import_owners(request.user, max(size_bytes, parser.downloaded_bytes), parser.content)
 
-        return import_response(self.request, import_queue, parser.content, parallel_threads, True, self.deprecated)
+        return import_response(
+            self.request, import_queue, parser.content, parallel_threads, True, self.deprecated,
+            file_name=ImportContentParser.get_file_name(request.data))
 
 
 class ImportView(BulkImportParallelInlineView, ImportRetrieveDestroyMixin):
@@ -325,7 +329,9 @@ class ImportView(BulkImportParallelInlineView, ImportRetrieveDestroyMixin):
                 if file:
                     file_url = self.store_upload(file)
 
-            task = get_queue_task_names(sanitize_import_queue(request.user, import_queue), self.request.user.username)
+            task = get_queue_task_names(
+                sanitize_import_queue(request.user, import_queue), self.request.user.username,
+                file_name=ImportContentParser.get_file_name(request.data, is_package=True))
             new_task = bulk_import_new.apply_async(
                 (file_url, self.request.user.username, owner_type, owner,
                  request.data.get('import_type', 'npm'), index, *([True] if seed_from_import else [])),
