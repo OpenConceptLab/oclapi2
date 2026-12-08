@@ -1531,6 +1531,60 @@ class BulkImportInlineTest(OCLTestCase):
         self.assertEqual(mappings.count(), 2)
 
     @patch('core.importers.models.batch_index_resources')
+    def test_seeding_preflight_matches_a_target_code_only_within_its_source(self, batch_index_resources_mock):
+        """The preflight tells apart two sources OCL doesn't have, as the import does, counting what a seed drops."""
+        batch_index_resources_mock.__name__ = 'batch_index_resources'
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='PreflightTargetOrg'))
+        ConceptFactory(parent=source, mnemonic='From')
+        line = {
+            'type': 'Mapping', 'map_type': 'Same As', 'owner_type': 'Organization',
+            'owner': source.organization.mnemonic, 'source': source.mnemonic,
+            'from_concept_url': source.uri + 'concepts/From/', 'to_concept_url': '/orgs/Nowhere/sources/A/concepts/T/'
+        }
+        BulkImportInline(content=None, username='ocladmin', update_if_exists=True, input_list=[line]).run()
+        mapping = Mapping.objects.get(parent=source, id=F('versioned_object_id'))
+
+        for lines, kept in (
+                ([{**line, 'to_concept_url': '/orgs/Nowhere/sources/B/concepts/T/'}], set()),
+                ([{**line, 'to_source_url': '/orgs/Nowhere/sources/B/', 'to_concept_code': 'T'}], set()),
+                ([line], {mapping.id}),
+                ([{**line, 'to_concept_code': 'T'}], {mapping.id}),
+        ):
+            self.assertEqual(MappingMatcher(source).kept(lines), kept)
+
+    @patch('core.importers.models.batch_index_resources')
+    def test_mapping_import_matches_its_mapping_after_the_target_concept_is_added(self, batch_index_resources_mock):
+        """A mapping saved before its target concept existed is the one the line matches once it does: no copy."""
+        batch_index_resources_mock.__name__ = 'batch_index_resources'
+        org = OrganizationFactory(mnemonic='LateTargetOrg')
+        source = OrganizationSourceFactory(organization=org, mnemonic='From')
+        target = OrganizationSourceFactory(organization=org, mnemonic='Target')
+        ConceptFactory(parent=source, mnemonic='From')
+        line = {
+            'type': 'Mapping', 'map_type': 'Same As', 'owner_type': 'Organization', 'owner': org.mnemonic,
+            'source': source.mnemonic, 'from_concept_url': source.uri + 'concepts/From/',
+            'to_concept_url': target.uri + 'concepts/T/'
+        }
+        BulkImportInline(content=None, username='ocladmin', update_if_exists=True, input_list=[
+            {**line, 'retired': True}]).run()
+        mappings = Mapping.objects.filter(parent=source, id=F('versioned_object_id'))
+        self.assertEqual(list(mappings.values_list('to_concept_id', 'retired')), [(None, True)])
+        ConceptFactory(parent=target, mnemonic='T')
+
+        importer = BulkImportInline(content=None, username='ocladmin', update_if_exists=False, input_list=[line])
+        importer.run()
+
+        self.assertEqual((len(importer.created), len(importer.exists), len(importer.failed)), (0, 1, 0))
+        self.assertEqual(list(mappings.values_list('retired', flat=True)), [True])
+
+        importer = BulkImportInline(content=None, username='ocladmin', update_if_exists=True, input_list=[line])
+        importer.run()
+
+        self.assertEqual((len(importer.created), len(importer.failed)), (0, 0))
+        self.assertEqual(mappings.count(), 1)
+        self.assertEqual(MappingMatcher(source).kept([line]), {mappings.first().id})
+
+    @patch('core.importers.models.batch_index_resources')
     def test_mapping_import_by_a_canonical_url_matches_the_mapping_it_saved(self, batch_index_resources_mock):
         """A to_source_url saved as the OCL URL it resolves to still matches the line, retired or not."""
         batch_index_resources_mock.__name__ = 'batch_index_resources'
