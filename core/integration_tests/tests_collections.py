@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import zipfile
 from datetime import timedelta
 
@@ -21,7 +22,8 @@ from core.collections.constants import REFERENCE_VERSION_NOT_HELD, REFERENCE_EXC
     REFERENCE_FOUND_NOTHING, REFERENCE_FILTER_NOT_APPLIED, REFERENCE_VALUESET_NOT_FOUND, \
     REFERENCE_VALUESET_NOT_EXPANDED, RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD
 from core.collections.models import CollectionReference, Collection, Expansion, default_expansion_parameters
-from core.collections.serializers import CollectionVersionExportSerializer, CollectionReferenceDetailSerializer
+from core.collections.serializers import CollectionVersionExportSerializer, CollectionReferenceDetailSerializer, \
+    CollectionVersionDetailSerializer
 from core.collections.tests.factories import OrganizationCollectionFactory, UserCollectionFactory, ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
 from core.common.tasks import export_collection, delete_s3_objects, add_references, \
@@ -29,7 +31,7 @@ from core.common.tasks import export_collection, delete_s3_objects, add_referenc
     readd_references_to_expansion_on_references_removal
 from core.common.tests import OCLAPITestCase
 from core.integration_tests.tests_access_control import PrivateHeadVersionAccessMixin
-from core.common.utils import get_latest_dir_in_path, drop_version, get_export_key_pattern, write_export_file, \
+from core.common.utils import drop_version, get_export_key_pattern, write_export_file, \
     _write_export_file
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
@@ -4493,6 +4495,29 @@ class CollectionVersionListViewTest(OCLAPITestCase):
 
 
 class ExportCollectionTaskTest(OCLAPITestCase):
+    @patch('core.common.models.celery_app')
+    @patch('core.common.utils.get_export_service')
+    def test_export_collection_is_not_processing(self, export_service_mock, celery_app_mock):
+        """The file doesn't say processing, though the export's own task is unfinished while it writes"""
+        s3_mock = Mock(url_for=Mock(return_value='https://s3-url'))
+        export_service_mock.return_value = s3_mock
+        celery_app_mock.backend.get_many.return_value = []
+        collection = OrganizationCollectionFactory()
+
+        # run with a task id but no worker: celery's tracer clears its Redis lock and closes the db connection
+        export_collection.push_request(id='export-task-id')
+        try:
+            export_collection.run(collection.id)
+        finally:
+            export_collection.pop_request()
+
+        export_dir = os.path.dirname(s3_mock.upload_file.call_args.kwargs['file_path'])
+        with zipfile.ZipFile(export_dir + '/export.zip') as zipped_file:
+            exported_data = json.loads(zipped_file.read('export.json').decode('utf-8'))
+        self.assertFalse(exported_data['is_processing'])
+        collection.add_processing('export-task-id')
+        self.assertTrue(CollectionVersionDetailSerializer(collection).data['is_processing'])
+
     @patch('core.common.utils.get_export_service')
     def test_export_collection(self, export_service_mock):  # pylint: disable=too-many-locals
         s3_mock = Mock()
@@ -4518,8 +4543,9 @@ class ExportCollectionTaskTest(OCLAPITestCase):
 
         export_collection(collection.id)  # pylint: disable=no-value-for-parameter
 
-        latest_temp_dir = get_latest_dir_in_path('/tmp/')
-        zipped_file = zipfile.ZipFile(latest_temp_dir + '/export.zip')
+        # the folder this export was written to: the newest one in /tmp can be another test's export
+        export_dir = os.path.dirname(s3_mock.upload_file.call_args.kwargs['file_path'])
+        zipped_file = zipfile.ZipFile(export_dir + '/export.zip')
         exported_data = json.loads(zipped_file.read('export.json').decode('utf-8'))
 
         self.assertEqual(
@@ -4567,13 +4593,13 @@ class ExportCollectionTaskTest(OCLAPITestCase):
 
         s3_upload_key = collection.version_export_path
         s3_mock.upload_file.assert_called_once_with(
-            key=s3_upload_key, file_path=latest_temp_dir + '/export.zip', binary=True,
+            key=s3_upload_key, file_path=export_dir + '/export.zip', binary=True,
             metadata={'ContentType': 'application/zip'}, headers={'content-type': 'application/zip'}
         )
         s3_mock.url_for.assert_called_once_with(s3_upload_key)
 
         import shutil
-        shutil.rmtree(latest_temp_dir)
+        shutil.rmtree(export_dir)
 
 
 class CollectionConceptsViewTest(OCLAPITestCase):

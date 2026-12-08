@@ -620,6 +620,8 @@ class SourceVersionDetailSerializer(
 
 class SourceVersionExportSerializer(SourceVersionDetailSerializer):
     source = JSONField(source='snapshot')
+    # a file is a finished snapshot, though the export's own task is still tracked while it writes
+    is_processing = SerializerMethodField()
 
     class Meta:
         model = Source
@@ -628,3 +630,7 @@ class SourceVersionExportSerializer(SourceVersionDetailSerializer):
               if field not in VERSION_EXPORT_EXCLUDED_FIELDS),
             'source'
         )
+
+    @staticmethod
+    def get_is_processing(_):
+        return False
