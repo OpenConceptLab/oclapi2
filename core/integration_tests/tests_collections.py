@@ -22,7 +22,8 @@ from core.collections.constants import REFERENCE_VERSION_NOT_HELD, REFERENCE_EXC
     REFERENCE_FOUND_NOTHING, REFERENCE_FILTER_NOT_APPLIED, REFERENCE_VALUESET_NOT_FOUND, \
     REFERENCE_VALUESET_NOT_EXPANDED, RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD
 from core.collections.models import CollectionReference, Collection, Expansion, default_expansion_parameters
-from core.collections.serializers import CollectionVersionExportSerializer, CollectionReferenceDetailSerializer
+from core.collections.serializers import CollectionVersionExportSerializer, CollectionReferenceDetailSerializer, \
+    CollectionVersionDetailSerializer
 from core.collections.tests.factories import OrganizationCollectionFactory, UserCollectionFactory, ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
 from core.common.tasks import export_collection, delete_s3_objects, add_references, \
@@ -4494,6 +4495,24 @@ class CollectionVersionListViewTest(OCLAPITestCase):
 
 
 class ExportCollectionTaskTest(OCLAPITestCase):
+    @patch('core.common.models.celery_app')
+    @patch('core.common.utils.get_export_service')
+    def test_export_collection_is_not_processing(self, export_service_mock, celery_app_mock):
+        """The file doesn't say processing, though the export's own task is unfinished while it writes"""
+        s3_mock = Mock(url_for=Mock(return_value='https://s3-url'))
+        export_service_mock.return_value = s3_mock
+        celery_app_mock.backend.get_many.return_value = []
+        collection = OrganizationCollectionFactory()
+
+        export_collection.apply(args=(collection.id,), task_id='export-task-id')
+
+        export_dir = os.path.dirname(s3_mock.upload_file.call_args.kwargs['file_path'])
+        with zipfile.ZipFile(export_dir + '/export.zip') as zipped_file:
+            exported_data = json.loads(zipped_file.read('export.json').decode('utf-8'))
+        self.assertFalse(exported_data['is_processing'])
+        collection.add_processing('export-task-id')
+        self.assertTrue(CollectionVersionDetailSerializer(collection).data['is_processing'])
+
     @patch('core.common.utils.get_export_service')
     def test_export_collection(self, export_service_mock):  # pylint: disable=too-many-locals
         s3_mock = Mock()

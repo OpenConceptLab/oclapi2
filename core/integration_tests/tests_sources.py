@@ -44,7 +44,8 @@ from core.orgs.models import Organization
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.constants import SEED_MEMBERS_WRITTEN, SEED_RELEASE_INDEXED, SEED_STAGE
 from core.sources.models import Source, CloneLimitExceeded
-from core.sources.serializers import SourceDetailSerializer, SourceVersionExportSerializer
+from core.sources.serializers import SourceDetailSerializer, SourceVersionExportSerializer, \
+    SourceVersionDetailSerializer
 from core.sources.tests.factories import OrganizationSourceFactory, UserSourceFactory
 from core.services.storages.cloud.aws import S3
 from core.tasks.models import Task
@@ -1829,6 +1830,25 @@ class SourceVersionExternalExportViewTest(OCLAPITestCase):
 
 
 class ExportSourceTaskTest(OCLAPITestCase):
+    @patch('core.common.models.celery_app')
+    @patch('core.common.utils.get_export_service')
+    def test_export_source_is_not_processing(self, export_service_mock, celery_app_mock):
+        """The file doesn't say processing, though the export's own task is unfinished while it writes"""
+        s3_mock = Mock(url_for=Mock(return_value='https://s3-url'))
+        export_service_mock.return_value = s3_mock
+        celery_app_mock.backend.get_many.return_value = []
+        source = OrganizationSourceFactory()
+        source_v1 = OrganizationSourceFactory(mnemonic=source.mnemonic, organization=source.organization, version='v1')
+
+        export_source.apply(args=(source_v1.id,), task_id='export-task-id')
+
+        export_dir = os.path.dirname(s3_mock.upload_file.call_args.kwargs['file_path'])
+        with zipfile.ZipFile(export_dir + '/export.zip') as zipped_file:
+            exported_data = json.loads(zipped_file.read('export.json').decode('utf-8'))
+        self.assertFalse(exported_data['is_processing'])
+        source_v1.add_processing('export-task-id')
+        self.assertTrue(SourceVersionDetailSerializer(source_v1).data['is_processing'])
+
     @patch('core.common.utils.get_export_service')
     def test_export_source(self, export_service_mock):  # pylint: disable=too-many-locals
         s3_mock = Mock()
