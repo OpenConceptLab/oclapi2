@@ -1089,7 +1089,7 @@ class MappingImporter(BaseResourceImporter):
 
         versionless_from_concept_url = drop_version(from_concept_url)
         from_concept_id = self.get_cached_versioned_concept_id_by_uri(versionless_from_concept_url)
-        same_from_source = Q()
+        same_from_source = same_to_source = Q()
         if from_concept_id is not None:
             filters['from_concept__versioned_object_id'] = from_concept_id
         else:
@@ -1108,8 +1108,9 @@ class MappingImporter(BaseResourceImporter):
                     to_source_uri = to_parent_uri(versionless_to_concept_url)
                     if self.get_cached_source_exists_by_uri(drop_version(to_source_uri)):
                         filters['to_source__uri'] = to_source_uri
+                    else:  # a source OCL doesn't have is matched by the URL the mapping was saved with
+                        same_to_source = self.get_same_to_source_criteria(to_source_uri)
 
-        same_to_source = Q()
         if to_source_url:
             same_to_source = self.get_same_to_source_criteria(to_source_url)
 
@@ -2159,12 +2160,24 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
     def has_hierarchy_reconciliation_step(self):
         return bool(self.concept_hierarchy_map)
 
+    def get_created_lines(self):
+        """The lines the parts' tasks report as created."""
+        lines = []
+        for task in self.tasks:
+            result = task.result if isinstance(task.result, dict) else None
+            lines += get(result, 'json.created') or []
+        return lines
+
     def reconcile_hierarchy(self):
         # an import-seeded version's hierarchy is rebuilt only by its commit, inside the version's transaction
         if self.isolated_version or self.hierarchy_reconciliation_done or not self.concept_hierarchy_map:
             return
-        user = UserProfile.objects.filter(username=self.username).first()
-        Concept.reconcile_import_hierarchy(self.concept_hierarchy_map, user)
+        hierarchy_map = self.concept_hierarchy_map
+        if not self.update_if_exists:  # only a row that created its concept gives it links, not a skipped duplicate
+            hierarchy_map = Concept.get_import_hierarchy_map(self.get_created_lines())
+        if hierarchy_map:
+            user = UserProfile.objects.filter(username=self.username).first()
+            Concept.reconcile_import_hierarchy(hierarchy_map, user)
         self.hierarchy_reconciliation_done = True
         self.notify_progress()
 

@@ -1456,6 +1456,35 @@ class BulkImportInlineTest(OCLTestCase):
         self.assertTrue(Organization.objects.filter(id=org.id).exists())
 
     @patch('core.importers.models.batch_index_resources')
+    def test_mapping_import_to_a_source_ocl_does_not_have_matches_only_that_source(self, batch_index_resources_mock):
+        """A to_concept_url in another source OCL doesn't have is a different mapping, not one left alone."""
+        batch_index_resources_mock.__name__ = 'batch_index_resources'
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='UnresolvedTargetOrg'))
+        ConceptFactory(parent=source, mnemonic='From')
+        line = {
+            'type': 'Mapping', 'map_type': 'Same As', 'owner_type': 'Organization',
+            'owner': source.organization.mnemonic, 'source': source.mnemonic,
+            'from_concept_url': source.uri + 'concepts/From/', 'to_concept_url': '/orgs/Nowhere/sources/A/concepts/T/'
+        }
+        other_line = {**line, 'to_concept_url': '/orgs/Nowhere/sources/B/concepts/T/'}
+        BulkImportInline(content=None, username='ocladmin', update_if_exists=False, input_list=[line]).run()
+
+        importer = BulkImportInline(content=None, username='ocladmin', update_if_exists=False, input_list=[other_line])
+        importer.run()
+
+        self.assertEqual((len(importer.created), len(importer.exists), len(importer.failed)), (1, 0, 0))
+        mappings = Mapping.objects.filter(parent=source, id=F('versioned_object_id'))
+        self.assertEqual(
+            sorted(mappings.values_list('to_source_url', flat=True)),
+            ['/orgs/Nowhere/sources/A/', '/orgs/Nowhere/sources/B/'])
+
+        importer = BulkImportInline(content=None, username='ocladmin', update_if_exists=False, input_list=[other_line])
+        importer.run()
+
+        self.assertEqual((len(importer.created), len(importer.exists)), (0, 1))
+        self.assertEqual(mappings.count(), 2)
+
+    @patch('core.importers.models.batch_index_resources')
     def test_mapping_import_by_a_canonical_url_matches_the_mapping_it_saved(self, batch_index_resources_mock):
         """A to_source_url saved as the OCL URL it resolves to still matches the line, retired or not."""
         batch_index_resources_mock.__name__ = 'batch_index_resources'
@@ -4134,6 +4163,24 @@ class BulkImportParallelRunnerTest(OCLTestCase):
         self.assertEqual(set(checked.concept_hierarchy_map), {existing.uri, source.uri + 'concepts/New/'})
         unchecked.reconcile_hierarchy()
         self.assertFalse(existing.parent_concepts.exists())
+
+    def test_reconcile_hierarchy_without_update_if_exists_links_the_row_that_created_the_concept(self):
+        """Of two rows for one new concept, the one reported as existing gives it no links: the creating row does."""
+        org = OrganizationFactory(mnemonic='DuplicateRowsOrg')
+        source = OrganizationSourceFactory(organization=org, mnemonic='DuplicateRows', version='HEAD')
+        parent_a = ConceptFactory(parent=source, mnemonic='ParentA')
+        parent_b = ConceptFactory(parent=source, mnemonic='ParentB')
+        rows = [{
+            'type': 'Concept', 'id': 'Dup', 'owner': org.mnemonic, 'owner_type': 'Organization',
+            'source': source.mnemonic, 'parent_concept_urls': [parent.uri]
+        } for parent in (parent_a, parent_b)]
+        runner = BulkImportParallelRunner('\n'.join(json.dumps(row) for row in rows), 'ocladmin', False)
+        concept = ConceptFactory(parent=source, mnemonic='Dup')  # what the first row's part created
+        runner.tasks = [Mock(result={'json': {'created': [rows[0]], 'exists': [rows[1]]}}), Mock(result=None)]
+
+        runner.reconcile_hierarchy()
+
+        self.assertEqual(list(concept.parent_concepts.values_list('mnemonic', flat=True)), ['ParentA'])
 
     # ── run() hierarchy reconciliation ───────────────────────────────────────
 
