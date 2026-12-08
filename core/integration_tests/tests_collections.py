@@ -9,7 +9,7 @@ from moto import mock_aws
 from celery_once import AlreadyQueued
 from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import connection
+from django.db import connection, IntegrityError
 from django.test import override_settings, tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
@@ -28,7 +28,8 @@ from core.common.tasks import export_collection, delete_s3_objects, add_referenc
     readd_references_to_expansion_on_references_removal
 from core.common.tests import OCLAPITestCase
 from core.integration_tests.tests_access_control import PrivateHeadVersionAccessMixin
-from core.common.utils import get_latest_dir_in_path, drop_version, get_export_key_pattern
+from core.common.utils import get_latest_dir_in_path, drop_version, get_export_key_pattern, write_export_file, \
+    _write_export_file
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.concepts.serializers import ConceptVersionExportSerializer, ConceptListSerializer
@@ -3824,7 +3825,7 @@ class CollectionVersionExportViewTest(OCLAPITestCase):
         s3_has_path_mock.assert_any_call(
             "users/username/collections/coll/v1.", key_pattern=COLLECTION_EXPORT_KEY_PATTERN)
 
-    @patch('core.collections.views.export_collection')
+    @patch('core.common.tasks.export_collection')
     @patch('core.services.storages.cloud.aws.S3.exists')
     def test_post_202_head(self, s3_exists_mock, export_collection_mock):
         s3_exists_mock.return_value = False
@@ -3837,9 +3838,10 @@ class CollectionVersionExportViewTest(OCLAPITestCase):
 
         self.assertEqual(response.status_code, 202)
         s3_exists_mock.assert_any_call(f"users/username/collections/coll/HEAD.{self.HEAD_updated_at}.zip")
-        export_collection_mock.apply_async.assert_called_once_with((self.collection.id,), task_id=ANY, queue='default')
+        export_collection_mock.apply_async.assert_called_once_with(
+            (self.collection.id,), queue='default', task_id=ANY, persist_args=True)
 
-    @patch('core.collections.views.export_collection')
+    @patch('core.common.tasks.export_collection')
     @patch('core.services.storages.cloud.aws.S3.has_path')
     def test_post_202_version(self, s3_has_path_mock, export_collection_mock):
         s3_has_path_mock.return_value = False
@@ -3854,11 +3856,11 @@ class CollectionVersionExportViewTest(OCLAPITestCase):
         s3_has_path_mock.assert_any_call(
             "users/username/collections/coll/v1.", key_pattern=COLLECTION_EXPORT_KEY_PATTERN)
         export_collection_mock.apply_async.assert_called_once_with(
-            (self.collection_v1.id,), task_id=ANY, queue='default')
+            (self.collection_v1.id,), queue='default', task_id=ANY, persist_args=True)
         self.assertEqual(
             Task.objects.filter(created_by=self.user, state='PENDING', name='export_collection').count(), 1)
 
-    @patch('core.collections.views.export_collection')
+    @patch('core.common.tasks.export_collection')
     @patch('core.services.storages.cloud.aws.S3.exists')
     def test_post_409_head(self, s3_exists_mock, export_collection_mock):
         s3_exists_mock.return_value = False
@@ -3872,11 +3874,12 @@ class CollectionVersionExportViewTest(OCLAPITestCase):
 
         self.assertEqual(response.status_code, 409)
         s3_exists_mock.assert_any_call(f"users/username/collections/coll/HEAD.{self.HEAD_updated_at}.zip")
-        export_collection_mock.apply_async.assert_called_once_with((self.collection.id,), task_id=ANY, queue='default')
+        export_collection_mock.apply_async.assert_called_once_with(
+            (self.collection.id,), queue='default', task_id=ANY, persist_args=True)
         self.assertEqual(
             Task.objects.filter(created_by=self.admin, state='PENDING', name='export_collection').count(), 0)
 
-    @patch('core.collections.views.export_collection')
+    @patch('core.common.tasks.export_collection')
     @patch('core.services.storages.cloud.aws.S3.has_path')
     def test_post_409_version(self, s3_has_path_mock, export_collection_mock):
         s3_has_path_mock.return_value = False
@@ -3892,7 +3895,7 @@ class CollectionVersionExportViewTest(OCLAPITestCase):
         s3_has_path_mock.assert_any_call(
             "users/username/collections/coll/v1.", key_pattern=COLLECTION_EXPORT_KEY_PATTERN)
         export_collection_mock.apply_async.assert_called_once_with(
-            (self.collection_v1.id,), task_id=ANY, queue='default')
+            (self.collection_v1.id,), queue='default', task_id=ANY, persist_args=True)
         self.assertEqual(
             Task.objects.filter(created_by=self.user, state='PENDING', name='export_collection').count(), 0)
 
@@ -6531,3 +6534,273 @@ class ExportAfterReEvaluationTest(OCLAPITestCase):
         self.assertEqual(other_response.status_code, 204)
         # marked first, so an export that starts after the check waits for the re-evaluation
         self.assertEqual(processing, [True])
+
+
+@mock_aws
+class ExportAfterReleaseChangeTest(OCLAPITestCase):
+    """A version's export says whether it's released, and it's served whatever its date"""
+    def setUp(self):
+        super().setUp()
+        boto3.resource('s3', region_name='us-east-1').create_bucket(Bucket='oclapi2-dev')
+        self.head = UserCollectionFactory(mnemonic='coll')
+        self.version = UserCollectionFactory(mnemonic='coll', user=self.head.user, version='v1')
+        expansion = ExpansionFactory(collection_version=self.version)
+        self.version.expansion_uri = expansion.uri
+        self.version.save()
+        self.token = self.head.created_by.get_token()
+        patcher = patch('core.common.tasks.export_collection')
+        self.export_task = patcher.start()
+        self.export_task.__name__ = 'export_collection'
+        self.addCleanup(patcher.stop)
+
+    def upload_exports(self):
+        """An export at the version's path, and one at the legacy path, which it also serves"""
+        keys = [self.version.get_version_export_path(suffix='2026-10-01_090000.zip'),
+                self.version.get_legacy_version_export_path(suffix='2026-10-01_090000.zip')]
+        for key in keys:
+            S3().upload(key, io.BytesIO(b'content'))
+        self.assertTrue(self.version.has_export())
+        return sorted(keys)
+
+    @staticmethod
+    def stored_keys():
+        bucket = boto3.resource('s3', region_name='us-east-1').Bucket('oclapi2-dev')
+        return sorted(obj.key for obj in bucket.objects.all())
+
+    def stored_export_says_released(self):
+        """What the one export stored says of the version's release"""
+        bucket = boto3.resource('s3', region_name='us-east-1').Bucket('oclapi2-dev')
+        keys = self.stored_keys()
+        self.assertEqual(len(keys), 1)
+        with zipfile.ZipFile(io.BytesIO(bucket.Object(keys[0]).get()['Body'].read())) as archive:
+            return json.loads(archive.read('export.json'))['released']
+
+    def assert_export_queued(self, times=1):
+        self.assertEqual(self.export_task.apply_async.call_count, times)
+        if times:
+            self.export_task.apply_async.assert_called_with(
+                (self.version.id,), queue='default', task_id=ANY, persist_args=True)
+
+    def put_version(self, data):
+        with self.captureOnCommitCallbacks(execute=True):  # the export goes once the change is saved for good
+            response = self.client.put(
+                self.version.uri, data, HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+        self.assertEqual(response.status_code, 200)
+        return response
+
+    def test_releasing_and_un_releasing_a_version_replace_its_export(self):
+        for times, released in enumerate([True, False], start=1):
+            with self.subTest(released=released):
+                self.upload_exports()
+
+                self.put_version({'released': released})
+
+                # deleted, and a new one queued, which says so
+                self.assertEqual(self.stored_keys(), [])
+                self.assert_export_queued(times)
+
+    def test_releasing_a_version_without_an_export_queues_none(self):
+        self.put_version({'released': True})
+
+        self.assert_export_queued(0)
+        response = self.client.get(self.version.uri + 'export/', HTTP_AUTHORIZATION='Token ' + self.token)
+        self.assertEqual(response.status_code, 204)
+
+    def test_releasing_a_version_deletes_the_exports_of_its_other_expansions(self):
+        # it serves the export made from whichever expansion is its default, as it was then
+        earlier = self.version.expansion
+        self.upload_exports()
+        later = ExpansionFactory(collection_version=self.version)
+        Collection.objects.filter(id=self.version.id).update(expansion_uri=later.uri)
+        self.version.refresh_from_db()
+        self.upload_exports()
+
+        self.put_version({'released': True})
+
+        self.assertEqual(self.stored_keys(), [])
+        self.assert_export_queued()
+        Collection.objects.filter(id=self.version.id).update(expansion_uri=earlier.uri)
+        self.assertFalse(Collection.objects.get(id=self.version.id).has_export())
+
+    def test_a_release_that_also_changes_the_default_replaces_the_export_it_deletes(self):
+        # the new default has no export of its own, but the one the version served is deleted
+        self.upload_exports()
+        later = ExpansionFactory(collection_version=self.version)
+
+        self.put_version({'released': True, 'expansion_url': later.uri})
+
+        self.assertEqual(self.stored_keys(), [])
+        self.assert_export_queued()
+
+    def test_an_export_written_across_a_release_and_a_new_default_is_written_again_for_it(self):
+        later = ExpansionFactory(collection_version=self.version)
+        read = Collection.objects.get(id=self.version.id)
+        Collection.objects.filter(id=self.version.id).update(released=True, expansion_uri=later.uri)
+        waited_for = []
+
+        with patch('core.collections.models.Expansion.wait_until_processed', autospec=True,
+                   side_effect=lambda expansion: waited_for.append(expansion.id)):
+            write_export_file(
+                read, 'collection', 'core.collections.serializers.CollectionVersionExportSerializer', Mock(), 0)
+
+        # once the new default is built, under its key, saying it's released
+        self.assertEqual(waited_for, [later.id])
+        self.assertTrue(Collection.objects.get(id=self.version.id).has_export())
+        self.assertTrue(self.stored_export_says_released())
+
+    def test_an_export_written_across_a_release_to_a_default_whose_build_failed_is_not_written_again(self):
+        failed = ExpansionFactory(collection_version=self.version, build_failed_at=timezone.now())
+
+        times = self.write_export_read_before(released=True, expansion_uri=failed.uri)
+
+        # its members may be partial; the file that says it isn't released is deleted all the same
+        self.assertEqual(times, 1)
+        self.assertEqual(self.stored_keys(), [])
+
+    def test_an_export_still_out_of_date_when_written_again_is_deleted_and_not_written_a_third_time(self):
+        def un_release(version):  # while the rewrite waits, the release is undone
+            Collection.objects.filter(id=version.id).update(released=False)
+            return True
+
+        with patch('core.collections.models.Collection.wait_until_exportable', autospec=True,
+                   side_effect=un_release):
+            times = self.write_export_read_before(released=True)
+
+        # the un-release queues its own
+        self.assertEqual(times, 2)
+        self.assertEqual(self.stored_keys(), [])
+
+    def test_an_export_whose_version_is_deleted_before_it_is_written_again_stops(self):
+        def delete_version(version):
+            Collection.objects.filter(id=version.id).delete()
+
+        with patch('core.common.models.ConceptContainerModel.delete_export_made_before_release_change',
+                   autospec=True, side_effect=delete_version):
+            times = self.write_export_read_before(released=True)
+
+        self.assertEqual(times, 1)
+        self.assertFalse(Collection.objects.filter(id=self.version.id).exists())
+
+    def test_an_export_whose_version_is_deleted_while_its_rewrite_waits_stops(self):
+        def delete_version(_expansion):  # its expansions go with it, which ends the wait
+            Collection.objects.filter(id=self.version.id).delete()
+
+        with patch('core.collections.models.Expansion.wait_until_processed', autospec=True,
+                   side_effect=delete_version):
+            times = self.write_export_read_before(released=True)
+
+        self.assertEqual(times, 1)
+        self.assertFalse(Collection.objects.filter(id=self.version.id).exists())
+
+    def test_a_release_during_an_export_deletes_its_file_and_queues_nothing_more(self):
+        # the export being made writes itself again from the release
+        self.upload_exports()
+        self.export_task.apply_async.side_effect = AlreadyQueued('already-queued')
+
+        with self.assertNoLogs('oclapi', level='ERROR'):
+            self.put_version({'released': True})
+
+        self.assertEqual(self.stored_keys(), [])
+        self.assert_export_queued()
+        self.assertFalse(Task.objects.filter(name='export_collection').exists())
+
+    def test_an_export_that_cannot_be_looked_for_is_deleted_all_the_same(self):
+        self.upload_exports()
+
+        with patch('core.services.storages.cloud.aws.S3.has_path', side_effect=Exception('listing failed')):
+            self.put_version({'released': True})
+
+        # it can't be told whether there was one, so a new one is queued
+        self.assertEqual(self.stored_keys(), [])
+        self.assert_export_queued()
+
+    def test_other_edits_keep_the_export(self):
+        keys = self.upload_exports()
+
+        for data in [{'external_id': 'EXT-1'}, {'released': False}]:
+            with self.subTest(data=data):
+                self.put_version(data)
+
+                self.assertEqual(self.stored_keys(), keys)
+        self.assert_export_queued(0)
+
+    def test_an_export_the_storage_fails_to_delete_is_logged_and_the_release_stays(self):
+        keys = self.upload_exports()
+
+        with patch('core.services.storages.cloud.aws.S3.delete_objects', side_effect=Exception('storage down')), \
+                self.assertLogs('oclapi', level='ERROR') as logs:
+            self.put_version({'released': True})
+
+        self.assertIn(self.version.uri, logs.output[0])
+        self.version.refresh_from_db()
+        self.assertTrue(self.version.released)
+        self.assertEqual(self.stored_keys(), keys)
+        self.assert_export_queued(0)
+
+    def test_an_export_that_cannot_be_queued_is_logged_and_the_release_stays(self):
+        self.upload_exports()
+        self.export_task.apply_async.side_effect = Exception('broker down')
+
+        with self.assertLogs('oclapi', level='ERROR') as logs:
+            self.put_version({'released': True})
+
+        self.assertIn(self.version.uri, logs.output[0])
+        self.assertTrue(Collection.objects.get(id=self.version.id).released)
+        self.assertEqual(self.stored_keys(), [])
+
+    def write_export_read_before(self, released, **changes):
+        """An export written from the version as it was read, with `released` saved meanwhile. How often it's written"""
+        read = Collection.objects.get(id=self.version.id)
+        Collection.objects.filter(id=self.version.id).update(released=released, **changes)
+        with patch('core.common.utils._write_export_file', wraps=_write_export_file) as write_mock:
+            write_export_file(
+                read, 'collection', 'core.collections.serializers.CollectionVersionExportSerializer', Mock(), 0)
+        return write_mock.call_count
+
+    def test_an_export_written_across_a_release_is_written_again_from_the_release(self):
+        self.write_export_read_before(released=True)
+
+        self.assertTrue(self.stored_export_says_released())
+
+    def test_an_export_written_across_a_release_is_deleted_before_its_url_is_made(self):
+        with patch('core.services.storages.cloud.aws.S3.url_for', side_effect=Exception('signing failed')), \
+                self.assertRaises(Exception):
+            self.write_export_read_before(released=True)
+
+        # the first one went before its URL was asked for; the second, written from the release, stays
+        self.assertTrue(self.stored_export_says_released())
+
+    def test_a_release_whose_save_fails_after_writing_still_replaces_its_export(self):
+        # as when the URL registry's enqueue, which the save runs at once outside a transaction, fails
+        self.upload_exports()
+        self.client.raise_request_exception = False
+
+        with patch('core.collections.models.Collection.resolve_url_registry_entries_later',
+                   side_effect=Exception('broker down')), self.captureOnCommitCallbacks(execute=True):
+            response = self.client.put(
+                self.version.uri, {'released': True, 'canonical_url': 'https://example.org/ValueSet/new'},
+                HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+        self.assertEqual(response.status_code, 500)
+        self.assertTrue(Collection.objects.get(id=self.version.id).released)
+        self.assertEqual(self.stored_keys(), [])
+        self.assert_export_queued()
+
+    def test_a_release_whose_save_fails_before_writing_keeps_the_export(self):
+        keys = self.upload_exports()
+
+        with patch('core.collections.models.Collection.save', side_effect=IntegrityError('refused')), \
+                self.captureOnCommitCallbacks(execute=True):
+            response = self.client.put(
+                self.version.uri, {'released': True}, HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(Collection.objects.get(id=self.version.id).released)
+        self.assertEqual(self.stored_keys(), keys)
+        self.assert_export_queued(0)
+
+    def test_an_export_written_without_a_release_change_is_kept(self):
+        self.write_export_read_before(released=False)
+
+        self.assertFalse(self.stored_export_says_released())
+        self.assertTrue(self.version.has_export())
