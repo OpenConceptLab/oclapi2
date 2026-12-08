@@ -136,6 +136,23 @@ class OrganizationLogoView(OrganizationBaseView, BaseLogoView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
+class OrganizationBannerView(OrganizationBaseView):
+    serializer_class = OrganizationOverviewSerializer
+
+    def post(self, request, *args, **kwargs):  # pylint: disable=unused-argument
+        org = self.get_object()
+        error = org.upload_base64_banner(get(request.data, 'base64'), request.user)
+        if error:
+            return Response({'base64': [error]}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(self.get_serializer_class()(org).data, status=status.HTTP_200_OK)
+
+    def delete(self, request, *args, **kwargs):  # pylint: disable=unused-argument
+        org = self.get_object()
+        org.remove_banner(request.user)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
 class OrganizationOverviewView(OrganizationBaseView, RetrieveAPIView, UpdateAPIView):
     serializer_class = OrganizationOverviewSerializer
 

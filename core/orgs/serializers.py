@@ -158,8 +158,5 @@ class OrganizationOverviewSerializer(serializers.ModelSerializer):
         fields = ('id', 'name', 'url', 'overview', 'text', 'logo_url', 'description')
 
     def update(self, instance, validated_data):
-        request_user = self.context['request'].user
-        instance.overview = validated_data.get('overview', instance.overview)
-        instance.updated_by = request_user
-        instance.save()
+        instance.set_overview(validated_data.get('overview', instance.overview), self.context['request'].user)
         return instance
