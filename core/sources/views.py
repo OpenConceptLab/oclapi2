@@ -1,6 +1,5 @@
 import logging
 
-from celery_once import AlreadyQueued
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError
@@ -19,13 +18,13 @@ from core.client_configs.views import ResourceClientConfigsView
 from core.common.constants import HEAD, RELEASED_PARAM, PROCESSING_PARAM
 from core.common.exceptions import Http405, Http400
 from core.common.mixins import ListWithHeadersMixin, ConceptDictionaryCreateMixin, ConceptDictionaryUpdateMixin, \
-    ConceptContainerExportMixin, ConceptContainerProcessingMixin, RepoVersionListMixin
+    ConceptContainerExportMixin, ConceptContainerProcessingMixin, RepoLatestVersionMixin, RepoVersionListMixin
 from core.common.permissions import CanViewConceptDictionary, CanEditConceptDictionary, \
     CanEditConceptDictionaryVersion, CanViewConceptDictionaryVersion
 from core.common.swagger_parameters import q_param, limit_param, sort_desc_param, sort_asc_param, \
     page_param, verbose_param, include_retired_param, updated_since_param, include_facets_header, compress_header, \
     canonical_url_param, all_versions_param
-from core.common.tasks import export_source, index_source_concepts, index_source_mappings, delete_source, \
+from core.common.tasks import index_source_concepts, index_source_mappings, delete_source, \
     generate_source_resources_checksums, source_version_compare
 from core.common.utils import parse_boolean_query_param, compact_dict_by_values, to_parent_uri, decode_string, \
     get_truthy_values
@@ -45,7 +44,6 @@ from core.sources.serializers import (
     SourceVersionSummaryVerboseSerializer, SourceSummaryFieldDistributionSerializer,
     SourceVersionSummaryFieldDistributionSerializer, SourceVersionMinimalSerializer)
 from core.tasks.mixins import TaskMixin, IndexingTaskMixin
-from core.tasks.models import Task
 from core.tasks.serializers import TaskBriefSerializer
 
 logger = logging.getLogger('oclapi')
@@ -212,12 +210,6 @@ class SourceVersionListView(
 
         return [IsAuthenticated(), CanEditConceptDictionaryVersion()]
 
-    def get_head(self):
-        head = get(self.get_queryset().first(), 'head')
-        if head:
-            self.check_object_permissions(self.request, head)
-        return head
-
     def get_serializer_class(self):
         if self.request.method in ['GET', 'HEAD'] and self.is_verbose():
             return SourceVersionDetailSerializer
@@ -277,7 +269,8 @@ class SourceVersionListView(
         return queryset.order_by('-created_at')
 
 
-class SourceLatestVersionRetrieveUpdateView(SourceVersionBaseView, RetrieveAPIView, UpdateAPIView):
+class SourceLatestVersionRetrieveUpdateView(
+        RepoLatestVersionMixin, SourceVersionBaseView, RetrieveAPIView, UpdateAPIView):
     serializer_class = SourceVersionDetailSerializer
     writes_own_object = True  # its PUT/PATCH can publish the version it resolves to
 
@@ -286,17 +279,6 @@ class SourceLatestVersionRetrieveUpdateView(SourceVersionBaseView, RetrieveAPIVi
             return [CanViewConceptDictionaryVersion(), ]
 
         return [IsAuthenticated(), CanEditConceptDictionaryVersion()]
-
-    def get_object(self, queryset=None):
-        obj = self.get_queryset().first()
-        if not obj:
-            raise Http404
-        self.check_object_permissions(self.request, obj)
-        return obj
-
-    def get_queryset(self):
-        queryset = super().get_queryset().filter(released=True)
-        return queryset.order_by('-created_at')
 
     def update(self, request, *args, **kwargs):
         self.object = self.get_object()
@@ -407,7 +389,7 @@ class SourceConceptsCloneView(SourceBaseView):
         if not expressions:
             raise Http400()
         instance = self.get_object()
-        budget = get_clone_budget(request.user)
+        budget = get_clone_budget(request.user, instance.parent)
         if budget is not None and isinstance(expressions, list) and len(expressions) > budget:
             raise CloneGuardrailError(clone_limit_error_detail(budget, len(expressions)))  # each creates at least one
         remaining = budget
@@ -594,17 +576,6 @@ class SourceVersionExportView(ConceptContainerExportMixin, SourceVersionBaseView
     permission_classes = (CanViewConceptDictionary, IsAuthenticated)
     serializer_class = SourceVersionExportSerializer
 
-    def handle_export_version(self):
-        version = self.get_object()
-        task = Task.new(queue='default', user=self.request.user, name=export_source.__name__)
-        try:
-            export_source.apply_async((version.id,), queue=task.queue, task_id=task.id)
-            return status.HTTP_202_ACCEPTED
-        except AlreadyQueued:
-            if task:
-                task.delete()
-            return status.HTTP_409_CONFLICT
-
 
 class SourceVersionExternalExportView(RepoExternalExportMixin, SourceVersionBaseView):
     serializer_class = RepoExternalExportSerializer
@@ -655,7 +626,8 @@ class SourceVersionSummaryView(SummaryMixin, SourceVersionBaseView, RetrieveAPIV
         return SourceVersionSummaryDetailSerializer
 
 
-class SourceLatestVersionSummaryView(SourceVersionBaseView, RetrieveAPIView):
+class SourceLatestVersionSummaryView(
+        RepoLatestVersionMixin, SourceVersionBaseView, RetrieveAPIView):
     serializer_class = SourceVersionSummaryDetailSerializer
     permission_classes = (CanViewConceptDictionary,)
 
@@ -665,17 +637,6 @@ class SourceLatestVersionSummaryView(SourceVersionBaseView, RetrieveAPIView):
                 return SourceVersionSummaryFieldDistributionSerializer
             return SourceVersionSummaryVerboseSerializer
         return SourceVersionSummaryDetailSerializer
-
-    def get_object(self, queryset=None):
-        obj = self.get_queryset().first()
-        if not obj:
-            raise Http404
-        self.check_object_permissions(self.request, obj)
-        return obj
-
-    def get_queryset(self):
-        queryset = super().get_queryset().filter(released=True)
-        return queryset.order_by('-created_at')
 
 
 class SourceClientConfigsView(SourceBaseView, ResourceClientConfigsView):

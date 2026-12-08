@@ -715,7 +715,9 @@ class ImportWriteCheckpointTest(WriteCheckpointTestMixin, OCLAPITestCase):
         for result in (inline.json_result, parallel.json_result):  # the version line is the one line processed
             self.assertEqual((result['total'], result['processed']), (2, 1))
         task.refresh_from_db()
-        self.assertEqual(task.summary, {'processed': 1, 'total': 2})  # the progress the task saves says the same
+        self.assertEqual(task.summary, {  # the progress the task saves says the same
+            **dict.fromkeys(BulkImportParallelRunner.COUNTED_RESULTS, 0), 'processed': 1, 'total': 2,
+            'permission_denied': 1})
         self.assertEqual(ReadOnlyPolicy.calls, [(self.user, self.source, WRITE_ACTION_EDIT)] * 3)
         self.assertFalse(self.source.concepts_set.filter(mnemonic='refused').exists())
 
