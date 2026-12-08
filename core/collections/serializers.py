@@ -11,7 +11,7 @@ from rest_framework.relations import PrimaryKeyRelatedField
 from rest_framework.serializers import ModelSerializer, Serializer, ValidationError, ListSerializer
 
 from core.client_configs.serializers import ClientConfigSerializer
-from core.collections.constants import VERSION_EXPANSION_CHOICES, VERSION_EXPANSION_NONE, RELEASE_WAITS_FOR_EXPANSION
+from core.collections.constants import VERSION_EXPANSION_CHOICES, VERSION_EXPANSION_NONE
 from core.collections.health import ValueSetViewAccess, get_health_for, get_health_urls
 from core.collections.models import Collection, CollectionReference, Expansion, ExpansionParameters
 from core.common.constants import HEAD, DEFAULT_ACCESS_TYPE, NAMESPACE_REGEX, INCLUDE_SUMMARY, \
@@ -368,8 +368,9 @@ class CollectionCreateSerializer(CollectionCreateOrUpdateSerializer):
             collection.autoexpand = True
         # Made released, it would be released before its seed builds its expansion: it's released once that's built, by
         # an update. Only a request to versions/ comes here; an import or a FHIR write builds before it answers.
-        if collection.released and collection.release_waits_for_expansion():
-            raise Http409(RELEASE_WAITS_FOR_EXPANSION)
+        waits_for = collection.release_waits_for_expansion() if collection.released else None
+        if waits_for:
+            raise Http409(waits_for)
         errors = Collection.persist_new_version(collection, user, expansion=expansion)
         self._errors.update(errors)
         return collection

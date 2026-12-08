@@ -19,7 +19,7 @@ from rest_framework.exceptions import ErrorDetail
 
 from core.collections.constants import REFERENCE_VERSION_NOT_HELD, REFERENCE_EXCLUDED_BY_PARAMETERS, \
     REFERENCE_FOUND_NOTHING, REFERENCE_FILTER_NOT_APPLIED, REFERENCE_VALUESET_NOT_FOUND, \
-    REFERENCE_VALUESET_NOT_EXPANDED, RELEASE_WAITS_FOR_EXPANSION
+    REFERENCE_VALUESET_NOT_EXPANDED, RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD
 from core.collections.models import CollectionReference, Collection, Expansion, default_expansion_parameters
 from core.collections.serializers import CollectionVersionExportSerializer, CollectionReferenceDetailSerializer
 from core.collections.tests.factories import OrganizationCollectionFactory, UserCollectionFactory, ExpansionFactory
@@ -3257,7 +3257,7 @@ class CollectionVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
         self.collection_v1.save()
         return expansion
 
-    def assert_v1_released(self, response, released=True):
+    def assert_v1_released(self, response, released=True, waits_for=RELEASE_WAITS_FOR_EXPANSION):
         self.collection_v1.refresh_from_db()
         self.assertEqual(self.collection_v1.released, released)
         self.assertEqual(
@@ -3268,7 +3268,7 @@ class CollectionVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
             self.assertTrue(response.data['released'])
         else:
             self.assertEqual(response.status_code, 409)
-            self.assertEqual(response.data, {'detail': RELEASE_WAITS_FOR_EXPANSION})
+            self.assertEqual(response.data, {'detail': waits_for})
 
     def test_put_released_409_while_its_default_expansion_is_built(self):
         expansion = self.set_v1_default_expansion(is_processing=True)
@@ -3286,6 +3286,29 @@ class CollectionVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
         Expansion.objects.filter(id=expansion.id).update(is_processing=False)
 
         self.assert_v1_released(self.put_v1({'released': True}))
+
+    def test_put_released_409_after_its_default_expansion_failed_to_build_until_it_is_rebuilt(self):
+        # its members may be partial
+        expansion = self.set_v1_default_expansion(is_processing=False)
+        Expansion.objects.filter(id=expansion.id).update(build_failed_at=timezone.now())
+
+        self.assert_v1_released(self.put_v1({'released': True}), released=False, waits_for=RELEASE_WAITS_FOR_REBUILD)
+
+        # while it's rebuilt, which clears the failure only once it succeeds
+        Expansion.objects.filter(id=expansion.id).update(is_processing=True)
+        self.assert_v1_released(self.put_v1({'released': True}), released=False)
+
+        Expansion.objects.filter(id=expansion.id).update(is_processing=False, build_failed_at=None)
+        self.assert_v1_released(self.put_v1({'released': True}))
+
+    def test_put_released_with_expansion_url_409_when_the_new_default_failed_to_build(self):
+        built = self.set_v1_default_expansion(is_processing=False)
+        failed = ExpansionFactory(collection_version=self.collection_v1, build_failed_at=timezone.now())
+
+        self.assert_v1_released(
+            self.put_v1({'released': True, 'expansion_url': failed.uri}), released=False,
+            waits_for=RELEASE_WAITS_FOR_REBUILD)
+        self.assertEqual(self.collection_v1.expansion_uri, built.uri)
 
     def test_put_released_200_once_its_default_expansion_is_built(self):
         self.set_v1_default_expansion(is_processing=False)

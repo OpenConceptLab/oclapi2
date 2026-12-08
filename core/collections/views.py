@@ -23,7 +23,7 @@ from core.client_configs.views import ResourceClientConfigsView
 from core.collections.constants import (
     INCLUDE_REFERENCES_PARAM, CONCEPT_VERSION_ADDED_TO_COLLECTION,
     MAPPING_VERSION_ADDED_TO_COLLECTION, CONCEPT_ADDED_TO_COLLECTION_FMT, MAPPING_ADDED_TO_COLLECTION_FMT,
-    DELETE_FAILURE, DELETE_SUCCESS, NO_MATCH, VERSION_ALREADY_EXISTS, RELEASE_WAITS_FOR_EXPANSION,
+    DELETE_FAILURE, DELETE_SUCCESS, NO_MATCH, VERSION_ALREADY_EXISTS,
     SOURCE_MAPPINGS,
     UNKNOWN_REFERENCE_ADDED_TO_COLLECTION_FMT, TRANSFORM_TO_RESOURCE_VERSIONS, TRANSFORM_TO_EXTENSIONAL,
     REFERENCE_RESOLVED_TO_NOTHING_FMT, REFERENCE_VERSION_NOT_HELD_FMT, REFERENCE_VERSION_NOT_HELD,
@@ -1032,9 +1032,10 @@ class CollectionVersionRetrieveUpdateDestroyView(CollectionBaseView, RetrieveAPI
         if serializer.is_valid():
             # its default expansion: the one it has, or is given here ('' for none)
             expansion_uri = serializer.validated_data.get('expansion_uri', self.object.expansion_uri) or ''
-            if serializer.validated_data.get('released') and not was_released and \
-                    self.object.release_waits_for_expansion(expansion_uri):
-                return Response({'detail': RELEASE_WAITS_FOR_EXPANSION}, status=status.HTTP_409_CONFLICT)
+            waits_for = self.object.release_waits_for_expansion(expansion_uri) if \
+                serializer.validated_data.get('released') and not was_released else None
+            if waits_for:
+                return Response({'detail': waits_for}, status=status.HTTP_409_CONFLICT)
             self.object = serializer.save(force_update=True)
             if serializer.is_valid():
                 if self.object.released and not was_released:
