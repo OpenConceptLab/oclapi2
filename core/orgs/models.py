@@ -174,14 +174,13 @@ class Organization(BaseResourceModel, SourceContainerMixin, ChecksumModel):
 
     def set_overview(self, overview, updated_by):
         """
-        Saves `overview`. One that gives it another banner (gets_banner) is asked about first, so a refusal saves
-        nothing.
+        Saves `overview`, and only that (save_only). One that gives it another banner (gets_banner) is asked about
+        first, so a refusal saves nothing.
         """
         if self.gets_banner(overview):
             check_write(updated_by, self, WRITE_ACTION_SET_BANNER)
         self.overview = overview
-        self.updated_by = updated_by
-        self.save()
+        self.save_only('overview', updated_by=updated_by)
 
     @property
     def num_members(self):

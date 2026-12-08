@@ -337,6 +337,17 @@ class BaseModel(models.Model):
         self.save(update_fields=self.get_fields_but_access())
         self.refresh_from_db(fields=['public_access'])
 
+    def save_only(self, *fields, updated_by=None):
+        """
+        Saves `fields`, and when and (if given) by whom, so whatever a concurrent write changed stays, then reads back
+        the row as it is now.
+        """
+        if updated_by:
+            self.updated_by = updated_by
+            fields = (*fields, 'updated_by')
+        self.save(update_fields=[*fields, 'updated_at'])
+        self.refresh_from_db()
+
     @property
     def is_versioned(self):
         return False
@@ -647,10 +658,10 @@ class CommonLogoModel(models.Model):
 
         return url
 
-    def upload_base64_logo(self, data, name):
+    def upload_base64_logo(self, data, name, updated_by):
         name = self.uri[1:] + name
         self.logo_path = get_export_service().upload_base64(data, name, False, True)
-        self.save_keeping_access()
+        self.save_only('logo_path', updated_by=updated_by)
 
 
 class BaseResourceModel(BaseModel, CommonLogoModel):
