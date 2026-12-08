@@ -533,10 +533,10 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         if expansion_uri is None:
             expansion_uri = self.expansion_uri
         if expansion_uri:
-            expansion = self.expansions.filter(uri=expansion_uri).values('is_processing', 'build_failed_at').first()
-            if expansion and expansion['is_processing']:  # a rebuild too, until it ends
+            expansions = self.expansions.filter(uri=expansion_uri)  # any that has its URL
+            if expansions.filter(is_processing=True).exists():  # a rebuild too, until it ends
                 return RELEASE_WAITS_FOR_EXPANSION
-            return RELEASE_WAITS_FOR_REBUILD if expansion and expansion['build_failed_at'] else None
+            return RELEASE_WAITS_FOR_REBUILD if expansions.filter(build_failed_at__isnull=False).exists() else None
         # is_processing leaves only the tasks still running, among which an export builds no expansion
         if self.should_auto_expand and self.is_processing and Task.objects.filter(
                 id__in=self._background_process_ids, name__iendswith='seed_children_to_new_version').exists():
