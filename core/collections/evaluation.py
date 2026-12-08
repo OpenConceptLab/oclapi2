@@ -302,6 +302,15 @@ class ExpansionEvaluation:
         and the expansion records it as unresolved, not as a version it was evaluated in"""
         return self.answers_caller and bool(getattr(version, 'id', None)) and not self.can_view(version)
 
+    def views_as_creator(self, version, reference):
+        """Whether a reference's creator, who OCL evaluated it as before its collection's owner, can view a version,
+        read once per version and creator"""
+        creator_key = (USER_OBJECT_TYPE, reference.created_by_id) if reference.created_by_id else None
+        key = (type(version).__name__, version.id, creator_key)
+        if key not in self.viewable:
+            self.viewable[key] = version.can_be_viewed_by(reference.created_by)
+        return self.viewable[key]
+
     def viewer_key(self, reference):
         """viewer() as a key, None for anonymous, without loading it (CollectionReference.evaluator_key)"""
         return self.caller_key if self.answers_caller else reference.evaluator_key
@@ -434,7 +443,8 @@ class CodeReferenceBatch:
         return self.evaluation is not None and not self.evaluation.keeps_code(code)
 
     def evaluate(self):
-        """[(reference, its source versions, the ids of the concepts it finds)], in the order added"""
+        """[(reference, its source versions its viewer can view, the ids of the concepts it finds)], in the order added:
+        one with none it can view is evaluated in none, so isn't resolved"""
         needed = {}
         for reference, versions in self.references:
             for version in versions:
@@ -451,11 +461,14 @@ class CodeReferenceBatch:
                 # every code it was searched for that has no exact match, at once
                 self.search_folded(version, {
                     code for code in self.searched[version.id] - folded if (version.id, code) not in self.found})
-        return [  # a code narrowed away finds nothing, though a search under another narrowing found it
-            (reference, versions, set() if self.narrowed_out(decode_string(reference.code)) else {
-                self.found[key] for key in ((version.id, decode_string(reference.code)) for version in versions)
-                if key in self.found and self.viewable[(key[0], reference.evaluation.viewer_key(reference))]})
-            for reference, versions in self.references]
+        results = []
+        for reference, versions in self.references:
+            viewable = [version for version in versions if self.can_view(version, reference)]
+            # a code narrowed away finds nothing, though a search under another narrowing found it
+            results.append((reference, viewable, set() if self.narrowed_out(decode_string(reference.code)) else {
+                self.found[key] for key in ((version.id, decode_string(reference.code)) for version in viewable)
+                if key in self.found}))
+        return results
 
     def ignores_case(self, version):
         """

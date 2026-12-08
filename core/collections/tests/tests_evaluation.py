@@ -23,7 +23,7 @@ from core.collections.evaluation import ExpansionEvaluation, EvaluationTooCostly
 from core.collections.models import CollectionReference, Expansion, Collection, ExpansionTextFilterParameter
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
-from core.common.tasks import delete_s3_objects
+from core.common.tasks import delete_s3_objects, seed_children_to_new_version
 from core.common.tests import OCLTestCase, OCLAPITestCase
 from core.common.tests_side_effects import REFUSING_LOCMEM
 from core.concepts.models import Concept
@@ -642,6 +642,7 @@ class OwnerEvaluatesReferencesTest(OCLTestCase):
         super().setUp()
         Toggle.objects.update_or_create(
             name=RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE, defaults={'dev': True, 'is_active': True})
+        Toggle.objects.filter(name=EXPANSION_FHIR_RULES_TOGGLE).delete()
         self.organization = OrganizationFactory(public_access=ACCESS_TYPE_NONE)
         self.source = OrganizationSourceFactory(organization=self.organization, public_access=ACCESS_TYPE_NONE)
         self.a = ConceptFactory(parent=self.source, mnemonic='a').get_latest_version()
@@ -655,16 +656,21 @@ class OwnerEvaluatesReferencesTest(OCLTestCase):
     def reference(collection, source, concept_version=None, **kwargs):
         """A reference to a code of the source; to its concept version, with a version as its own (resource_version)"""
         version = {'resource_version': concept_version.version} if concept_version else {}
+        code = concept_version.mnemonic if concept_version else kwargs.pop('code', None)
         reference = CollectionReference(
-            collection=collection, system=source.uri, code=kwargs.pop('code', None) or concept_version.mnemonic,
+            collection=collection, system=source.uri, code=code,
             expression=concept_version.uri if concept_version else source.uri, **version, **kwargs)
         reference.save()
         return reference
 
     @staticmethod
-    def build(collection):
-        """(its members' codes, its unresolved entries) once a stored expansion is built"""
+    def build(collection, default=False):
+        """(its members' codes, its unresolved entries) once a stored expansion, its collection's default one or not,
+        is built"""
         expansion = ExpansionFactory(collection_version=collection)
+        if default:
+            collection.expansion_uri = expansion.uri
+            collection.save()
         expansion.seed_children(index=False)
         expansion.refresh_from_db()
         return set(expansion.concepts.values_list('mnemonic', flat=True)), expansion.unresolved_repo_versions or []
@@ -679,9 +685,20 @@ class OwnerEvaluatesReferencesTest(OCLTestCase):
     def test_an_unversioned_reference_into_another_owner_s_private_source_finds_nothing(self):
         """Though its creator can view the source"""
         collection = OrganizationCollectionFactory(organization=self.organization)
-        self.reference(collection, self.other, code='x', created_by=self.other_member)
-        self.reference(collection, self.source, code='a', created_by=self.other_member)
-        self.assertEqual(self.build(collection)[0], {'a'})
+        references = [
+            self.reference(collection, self.other, code='x', created_by=self.other_member),
+            self.reference(collection, self.other, created_by=self.other_member),  # the whole source
+            self.reference(collection, self.source, code='a', created_by=self.other_member)]
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=True):
+            self.assertEqual(self.build(collection, default=True)[0], {'a'})
+        # written back: not resolved, as a reference evaluated in no source version it can view
+        x_code, whole, a_code = CollectionReference.objects.filter(
+            id__in=[reference.id for reference in references]).order_by('id')
+        for reference in (x_code, whole):
+            self.assertIsNone(reference.last_resolved_at, reference.expression)
+            self.assertFalse(reference.concepts.exists(), reference.expression)
+        self.assertGreater(a_code.last_resolved_at, references[2].last_resolved_at)
+        self.assertEqual(set(a_code.concepts.values_list('mnemonic', flat=True)), {'a'})
 
     def test_a_versioned_reference_into_another_owner_s_private_source_keeps_its_members_as_unresolved(self):
         """What it found when its creator, who can view the source, added it stays, listed as unresolved"""
@@ -689,6 +706,45 @@ class OwnerEvaluatesReferencesTest(OCLTestCase):
         reference = self.reference(collection, self.other, self.x, created_by=self.other_member)
         reference.concepts.add(self.x)
         self.assertEqual(self.build(collection), ({'x'}, [reference.to_unresolved_resource_version()]))
+
+    def test_a_named_system_it_can_t_view_selects_nothing_from_its_value_sets(self):
+        """A reference to the other organization's source and a value set holding concepts of several sources: as the
+        other organization's, the two's intersection; as this one's, nothing, never the value set's members alone"""
+        public = OrganizationSourceFactory()
+        p = ConceptFactory(parent=public, mnemonic='p')
+        value_set = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=value_set)
+        expansion.concepts.add(p, self.x.versioned_object)
+        value_set.expansion_uri = expansion.uri
+        value_set.save()
+        for owner, members in ((self.organization, set()), (self.other.organization, {'x'})):
+            with self.subTest(owner=owner.mnemonic):
+                collection = OrganizationCollectionFactory(organization=owner)
+                self.reference(collection, self.other, valueset=[value_set.uri], created_by=self.other_member)
+                self.assertEqual(self.build(collection)[0], members)
+
+    @patch('core.collections.models.batch_index_resources')
+    @patch('core.common.tasks.export_collection')
+    def test_a_release_auto_expanded_from_head_s_saved_results_applies_the_owner_rule(self, *_):
+        """A release copies HEAD's references with what each found when it was evaluated as its creator, and its
+        autoexpand-* expansion reads those saved results: one whose creator and owner view what it reaches otherwise
+        is evaluated again, as its owner; the others are read as saved"""
+        head = OrganizationCollectionFactory(organization=self.organization, autoexpand=True)
+        self.reference(head, self.source, code='a')  # its missing creator found nothing
+        self.reference(head, self.other, code='x', created_by=self.other_member).concepts.add(self.x)
+        public = OrganizationSourceFactory()
+        ConceptFactory(parent=public, mnemonic='p')
+        saved = ConceptFactory(parent=public, mnemonic='q')  # what's saved, though not what it names, is read
+        self.reference(head, public, code='p').concepts.add(saved)
+        release = OrganizationCollectionFactory(
+            organization=self.organization, mnemonic=head.mnemonic, version='v1', autoexpand=True)
+
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
+            seed_children_to_new_version('collection', release.id, False)  # pylint: disable=no-value-for-parameter
+
+        release.refresh_from_db()
+        self.assertTrue(release.expansion.is_auto_generated)
+        self.assertEqual(set(release.expansion.concepts.values_list('mnemonic', flat=True)), {'a', 'q'})
 
     def test_a_user_s_collection_resolves_what_the_user_can_view(self):
         user = UserProfileFactory()

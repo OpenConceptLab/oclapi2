@@ -2452,6 +2452,8 @@ class CollectionReference(models.Model):
             # value sets hold concepts in a version, under FHIR's rules (MemberVersions)
             return self._member_versions.candidates(self, system_version, self._member_version)
         valueset_versions = self.resolve_valueset_versions
+        if self.system and system_version and not self.evaluation.can_view(system_version, self):
+            return None  # a system it names that its viewer can't view selects nothing, never its value sets alone
         queryset = self.get_system_queryset(resource_relation, system_version)
         if queryset is None and self.filter_versions is None and self.version_rule:
             # outside a build, a parameter naming no version that exists, or is viewable, never widens it to its value
@@ -2577,6 +2579,22 @@ class CollectionReference(models.Model):
     def viewer(self):
         """Who what it finds must be viewable by: its evaluator, or the caller of a request-time evaluation"""
         return self.evaluation.viewer(self)
+
+    def may_hold_creator_results(self, system_versions):
+        """Whether its saved results may be what its creator could view, as OCL evaluated references before it asked
+        their collection's owner: the two view a version it reaches differently (its system's, its value sets', a
+        cascade's omit_if_exists_in). An auto-generated expansion, which reads saved results, evaluates it again"""
+        evaluation = self.evaluation
+        creator_key = (USER_OBJECT_TYPE, self.created_by_id) if self.created_by_id else None
+        if evaluation.viewer_key(self) == creator_key:
+            return False
+        versions = [*system_versions, *self.resolve_valueset_versions]
+        omit_if_exists_in = get(self.cascade, 'omit_if_exists_in') if isinstance(self.cascade, dict) else None
+        if omit_if_exists_in:
+            versions.append(ConceptContainerModel.resolve_expression_to_version(omit_if_exists_in)[0])
+        return any(
+            evaluation.views_as_creator(version, self) != evaluation.can_view(version, self)
+            for version in versions if get(version, 'id'))
 
     @property
     def collection_or_none(self):
@@ -4008,7 +4026,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if defers(ref):
                 code_batch.add(ref, ref_system_versions)  # evaluated with the run of them it's in
                 _concepts = None
-            elif should_reevaluate:
+            elif should_reevaluate or ref.may_hold_creator_results(ref_system_versions):
                 # with no system, a reference evaluates against the value sets it names
                 is_valueset_only = not ref.system and bool(ref.valueset) and (
                     use_any_lock or build_evaluation.fhir_rules)
@@ -4042,7 +4060,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 if should_write_back and ref.id and (ref_system_versions or ref.system or is_valueset_only):
                     ref.concepts.set(_concepts)
                     ref.mappings.set(_mappings)
-                    is_resolved = not ref.unapplied_valuesets and not unapplied_filters and (ref_system_versions or (
+                    # in a system version its viewer can view, as a code reference is (CodeReferenceBatch.evaluate)
+                    is_resolved = not ref.unapplied_valuesets and not unapplied_filters and (any(
+                        ref.evaluation.can_view(version, ref) for version in ref_system_versions) or (
                         is_valueset_only and (_explicit_valueset_versions or _evaluated_valueset_versions)))
                     (resolved_ref_ids if is_resolved else unresolved_ref_ids).append(ref.id)
             elif ref.unapplied_valuesets or unapplied_filters:
