@@ -782,12 +782,13 @@ class CascadeSourceVersionAccessTest(PrivateReleaseOfPublicHeadMixin, CrossRepoA
             self.add_reference(self.member, 'sourcetoconcepts'),
             (sorted([root.id, self.released_target.id]), [self.released_mapping.id]))
 
-    def test_cascade_over_a_system_version_its_creator_cannot_view_adds_only_the_concept(self):
+    def test_a_system_version_its_owner_cannot_view_selects_nothing_from_its_value_set(self):
+        """Neither the value set's concepts alone nor a cascade from them"""
         root = self.root.get_latest_version()
         value_set, _ = self.new_collection(self.admin, [root])
         expression = {'version': 'v1', 'valueset': [value_set.uri], 'cascade': 'sourcetoconcepts'}
 
-        self.assertEqual(self.add_reference(self.outsider, None, **expression), ([root.id], []))
+        self.assertEqual(self.add_reference(self.outsider, None, **expression), ([], []))
         self.assertEqual(
             self.add_reference(self.member, None, **expression),
             (sorted([root.id, self.released_target.id]), [self.released_mapping.id]))
