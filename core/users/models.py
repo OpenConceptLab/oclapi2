@@ -246,9 +246,20 @@ class UserProfile(DirtyFieldsMixin, AbstractUser, BaseModel, CommonLogoModel, So
     def is_core_group(self):
         return self.has_auth_group(CORE_USER_GROUP)
 
+    def has_own_permission(self, permission):
+        """
+        is_staff is exempted the same way get_capability_limit() exempts it from every numeric cap ("the deliberate
+        exception") - otherwise a staff account gets unlimited quota at the meter but a 403 at a permission's gate,
+        unable to reach the endpoint it has budget for.
+        """
+        return self.is_staff or self.has_perm(permission)
+
     # Limits and usage are decided by settings.CAPABILITY_POLICY (core.capabilities.policy)
     def get_capability_limit(self, capability_id, owner=None):
         return get_capability_policy().get_limit(self, capability_id, owner=owner)
+
+    def get_highest_capability_limit(self, capability_id):
+        return get_capability_policy().get_highest_limit(self, capability_id)
 
     def get_capability_usage(self, capability_id, owner=None):
         return get_capability_policy().get_usage(self, capability_id, owner=owner)['used']

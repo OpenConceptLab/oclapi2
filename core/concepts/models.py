@@ -546,10 +546,11 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
 
     @classmethod
     def get_base_queryset(  # pylint: disable=too-many-branches,too-many-locals,too-many-statements
-            cls, params, collection_versions=None):
+            cls, params, collection_versions=None, requester=None):
         """
         The active concepts that `params` (a URL's kwargs, with the query string's over them) name.
-        `collection_versions`, when given, keeps a collection's members to those of these versions.
+        `collection_versions`, when given, keeps a collection's members to those of these versions. `latest` names a
+        repository's newest release, of those `requester` (a request's user) can view when it's given.
         """
         queryset = cls.objects.filter(is_active=True)
         user = params.get('user', None)
@@ -562,16 +563,8 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         latest_released_version = None
         is_latest_released = container_version == LATEST
         if is_latest_released:
-            filters = {'user__username': user, 'organization__mnemonic': org}
-            if source:
-                from core.sources.models import Source
-                latest_released_version = Source.find_latest_released_version_by(
-                    {**filters, 'mnemonic': source})
-            elif collection:
-                from core.collections.models import Collection
-                latest_released_version = Collection.find_latest_released_version_by(
-                    {**filters, 'mnemonic': collection})
-
+            latest_released_version = cls.find_container_latest_release(
+                {'user__username': user, 'organization__mnemonic': org}, source, collection, requester)
             if not latest_released_version:
                 return cls.objects.none()
 
@@ -639,11 +632,11 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         initial_version._index = concept._index  # pylint: disable=protected-access
         initial_version.comment = concept.comment
         initial_version.save(**kwargs)
-        initial_version.keep_source_access_on_commit()
         initial_version.version = initial_version.id
         initial_version.released = True
         initial_version.is_latest_version = True
         initial_version.save()
+        initial_version.keep_source_access_on_commit()
         return initial_version
 
     @classmethod
@@ -652,6 +645,8 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
             _hierarchy_processing=False, is_patch=False, isolated=False
     ):  # pylint: disable=too-many-arguments,too-many-locals
         mappings_payload = data.pop('mappings_payload', None)
+        if not all(isinstance(mapping, dict) for mapping in mappings_payload or []):
+            return {'mappings': ['Each mapping must be an object.']}
         prev_latest = Concept.objects.filter(
             mnemonic=instance.mnemonic, parent_id=instance.parent_id, is_latest_version=True
         ).first()
@@ -701,7 +696,14 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
             mappings_payload, user
         )
         if has_mapping_errors:
-            instance.rollback_latest_version_to(prev_latest)
+            instance.take_back()
+            saved_mappings = [
+                mapping for result in mappings_result if not result['errors']
+                for mapping in compact([result['instance'], result['new_version']])]
+            if saved_mappings:  # the count and the index may have seen them before they were taken back
+                instance.parent.update_mappings_count()
+                for mapping in {mapping.from_concept_id: mapping for mapping in saved_mappings}.values():
+                    mapping.index_from_concept()
             errors['mappings'] = instance._get_errors_from_mappings(mappings_result)  # pylint: disable=protected-access
 
         return errors
@@ -866,33 +868,14 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         candidate.full_clean()
 
     @staticmethod
-    def _rollback_mapping_operations(applied_operations):
+    def _rollback_mapping_operations(saved_mappings):
+        """`saved_mappings` are the mappings a failed update has created, and the versions it has made of others."""
         from core.mappings.models import Mapping
-        for operation in reversed(applied_operations):
-            op_type = operation.get('__action')
-            mapping_id = operation['versioned_object_id']
-            if not mapping_id or not op_type:
-                continue
-            if op_type == 'create' and mapping_id:
-                Mapping.objects.filter(versioned_object_id=mapping_id).delete()
-                continue
-            latest_version = Mapping.objects.filter(versioned_object_id=mapping_id, is_latest_version=True).first()
-            prev_latest = latest_version.prev_version
-            prev_latest.mark_latest_version(True, latest_version.parent)
-            prev_latest.update_versioned_object()
-            latest_version.delete()
-
-    def rollback_latest_version_to(self, prev_latest):
-        if not prev_latest:
-            return
-        latest = Concept.objects.filter(
-            mnemonic=self.mnemonic, parent_id=self.parent_id, is_latest_version=True
-        ).first()
-        if latest and latest.id != prev_latest.id:
-            latest.remove_locales()
-            latest.delete()
-            prev_latest.mark_latest_version(True, self.parent)
-            prev_latest.update_versioned_object()
+        for mapping in reversed(saved_mappings):
+            if mapping.is_versioned_object:
+                Mapping.objects.filter(versioned_object_id=mapping.id).delete()
+            else:
+                mapping.take_back()
 
     def find_direct_mapping(self, mapping_id):
         return self.get_unidirectional_mappings().filter(mnemonic=str(mapping_id)).first() if mapping_id else None
@@ -901,7 +884,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         from core.mappings.models import Mapping
         results = []
         any_with_errors = False
-        applied_operations = []
+        saved_mappings = []
 
         for mapping_data in mappings_payload or []:
             mapping_data = mapping_data.copy()
@@ -910,6 +893,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
             errors = {}
             serializer = None
             created = None
+            new_version = None
 
             try:
                 if action == '__delete' and not mapping_id:
@@ -925,8 +909,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                             user, mapping_data.get('update_comment') or mapping_data.get('comment')
                         )
                         if not errors:
-                            applied_operations.append({
-                                'action': '__delete', 'versioned_object_id': mapping.versioned_object_id})
+                            saved_mappings.append(mapping.last_retire_version)
                         created = mapping
                     else:
                         updates = {
@@ -934,10 +917,10 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                         if updates.get('to_concept') == '__parent_concept':
                             updates['to_concept_url'] = self.uri
                             updates.pop('to_concept')
-                        errors = Mapping.create_new_version_for(mapping.clone(user=user), updates, user)
+                        new_version = mapping.clone(user=user)
+                        errors = Mapping.create_new_version_for(new_version, updates, user)
                         if not errors:
-                            applied_operations.append({
-                                '__action': 'update', 'versioned_object_id': mapping.versioned_object_id})
+                            saved_mappings.append(new_version)
                         created = mapping
                 else:
                     created = self._create_mapping_from_self(mapping_data, user)
@@ -945,8 +928,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                     if not errors and not created.id:
                         errors['__all__'] = ['Something bad happened while creating the mapping.']
                     if not errors and created.id:
-                        applied_operations.append({
-                            '__action': 'create', 'versioned_object_id': created.versioned_object_id})
+                        saved_mappings.append(created)
             except Exception as ex:  # pylint: disable=broad-except
                 error_dict = get(ex, 'message_dict') or get(ex, 'error_dict')
                 if error_dict:
@@ -961,12 +943,13 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
             results.append({
                 'mapping': mapping_data,
                 'instance': created,
+                'new_version': new_version,
                 'serializer': serializer,
                 'errors': errors
             })
 
-        if any_with_errors and applied_operations:
-            self._rollback_mapping_operations(applied_operations)
+        if any_with_errors:
+            self._rollback_mapping_operations(saved_mappings)
 
         return results, any_with_errors
 
@@ -1121,7 +1104,6 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
             self.errors = {}
             self.save()
             if self.id:
-                self.keep_source_access_on_commit()
                 next_valid_seq = parent.concept_mnemonic_next  # returns str of int or None
                 if parent.is_sequential_concepts_mnemonic:
                     try:
@@ -1137,6 +1119,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                 self.versioned_object_id = self.id
                 self.version = str(self.id)
                 self.save()
+                self.keep_source_access_on_commit()
                 self.full_clean()
                 self.set_locales(names, ConceptName)
                 self.set_locales(descriptions, ConceptDescription)

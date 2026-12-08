@@ -41,7 +41,7 @@ class MappingBaseView(SourceChildCommonBaseView):
 
     def get_queryset(self):
         return self.keep_to_viewable_query_versions(Mapping.get_base_queryset(
-            self.params, self.get_viewable_query_collection_versions()))
+            self.params, self.get_viewable_query_collection_versions(), self.request.user))
 
 
 class MappingListView(MappingBaseView, ListWithHeadersMixin, CreateModelMixin):
@@ -257,7 +257,7 @@ class MappingCollectionMembershipView(MappingBaseView, ListWithHeadersMixin):
 
     def get_object(self, queryset=None):
         queryset = self.keep_to_viewable_query_versions(Mapping.get_base_queryset(
-            self.params, self.get_viewable_query_collection_versions()))
+            self.params, self.get_viewable_query_collection_versions(), self.request.user))
         if 'mapping_version' not in self.kwargs:
             queryset = queryset.filter(id=F('versioned_object_id'))
         instance = queryset.first()
