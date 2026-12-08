@@ -2599,6 +2599,7 @@ class CollectionReferenceTest(OCLTestCase):
             {'url': public.uri, 'namespace': None, 'type': 'reference.valueset', 'reason': 'valueset_not_expanded'},
             {'url': '/orgs/nobody/collections/none/', 'namespace': None, 'type': 'reference.valueset'},
         ])
+        expansion.evaluated_collection_versions.add(private, public)  # as the build records the versions it resolved
 
         self.assertEqual(
             [entry.get('reason') for entry in expansion.get_unresolved_repo_versions_for(member)],
@@ -2624,6 +2625,53 @@ class CollectionReferenceTest(OCLTestCase):
         self.assertEqual(
             [entry.get('reason') for entry in expansion.get_unresolved_repo_versions_for(None)],
             [None, 'valueset_not_expanded', None])
+        # one the build recorded no version of names nothing it found: not found, even to a member of its owner
+        expansion.evaluated_collection_versions.clear()
+        expansion.explicit_collection_versions.clear()
+        self.assertEqual(
+            [entry.get('reason') for entry in expansion.get_unresolved_repo_versions_for(member)], [None, None, None])
+
+    def test_get_recorded_valueset_versions_are_those_the_build_recorded_that_the_entry_names(self):
+        head = OrganizationCollectionFactory()
+        v1, v2 = (OrganizationCollectionFactory(organization=head.organization, mnemonic=head.mnemonic, version=version)
+                  for version in ('v1', 'v2'))
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        expansion.evaluated_collection_versions.add(v1, v2, OrganizationCollectionFactory())
+
+        def versions(url, recorded=None):
+            return {_version.id for _version in expansion.get_recorded_valueset_versions(
+                {'url': url, 'namespace': None}, recorded)}
+
+        self.assertEqual(versions(head.uri), {v1.id, v2.id})  # each version of it the build recorded
+        self.assertEqual(versions(v1.uri), {v1.id})  # the one a URL names, alone
+        self.assertEqual(versions(OrganizationCollectionFactory().uri), set())  # none recorded: not the one it is now
+        self.assertEqual(versions('/orgs/nobody/collections/none/'), set())
+        self.assertEqual(versions(v1.uri, [v2]), set())  # the recorded versions already read, when given
+        # a canonical URL that names nothing now can't tell what failed, though a recorded value set carries it
+        gone = 'https://example.org/fhir/ValueSet/gone'
+        expansion.evaluated_collection_versions.add(OrganizationCollectionFactory(canonical_url=gone))
+        with patch.object(Collection, 'resolve_reference_expression', return_value=(Collection(), None)):
+            self.assertEqual(versions(gone), set())
+
+    def test_get_reference_systems_resolves_each_reference_of_an_expression_includes_first(self):
+        source = OrganizationSourceFactory()
+        collection = OrganizationCollectionFactory()
+        expression = f'{source.uri}concepts/fever/'
+
+        def reference(include, system, expression_=expression):
+            return CollectionReference.objects.create(
+                collection=collection, expression=expression_, reference_type='concepts', system=system, code='fever',
+                include=include)
+
+        exclude, include = reference(False, source.uri), reference(True, source.uri)
+        missing = reference(True, '/orgs/nobody/sources/none/')
+        for system in (None, ''):  # no system: not one of them
+            reference(True, system)
+        reference(True, source.uri, f'{source.uri}concepts/cough/')  # another expression
+        self.assertEqual(
+            [(_reference.id, system.id if system else None)
+             for _reference, system in collection.get_reference_systems(expression)],
+            [(include.id, source.id), (missing.id, None), (exclude.id, source.id)])
 
     def test_add_references_a_direct_add_answers_for_a_cascade_that_cant_be_applied_with_the_same_expression(self):
         source = OrganizationSourceFactory()
