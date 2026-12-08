@@ -33,6 +33,7 @@ from core.common.constants import SEARCH_PARAM, LIST_DEFAULT_LIMIT, CSV_DEFAULT_
     CANONICAL_URL_REQUEST_PARAM, CHECKSUMS_PARAM, ACCESS_TYPE_NONE, HTTP_COMPRESS_HEADER, FACET_SIZE
 from core.common.exceptions import Http400
 from core.common.mixins import PathWalkerMixin, SourceChildMixin
+from core.common.models import ConceptContainerModel
 from core.common.permissions import CanViewConceptDictionary
 from core.common.search import CustomESSearch, EXACT_OWNER_FIELD
 from core.common.serializers import RootSerializer
@@ -262,6 +263,8 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
 
     def filter_queryset_by_public_access(self, queryset):
         user = self.request.user
+        if issubclass(queryset.model, ConceptContainerModel):  # a version shows only with its HEAD
+            return queryset.model.get_viewable(queryset, user)
 
         if get(user, 'is_anonymous'):
             return queryset.exclude(public_access=ACCESS_TYPE_NONE)
@@ -659,13 +662,13 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
             if self.kwargs.get('version') == LATEST:
                 if is_source_specified:
                     from core.sources.models import Source
-                    version = Source.find_latest_released_version_by(
-                        {**params, 'mnemonic': self.kwargs['source']})
+                    version = Source.find_latest_release_for(
+                        {**params, 'mnemonic': self.kwargs['source']}, self.request.user)
                     filters['source_version'] = get(version, 'version')
                 elif is_collection_specified:
                     from core.collections.models import Collection
-                    version = Collection.find_latest_released_version_by(
-                        {**params, 'mnemonic': self.kwargs['collection']})
+                    version = Collection.find_latest_release_for(
+                        {**params, 'mnemonic': self.kwargs['collection']}, self.request.user)
                     filters['collection_version'] = get(version, 'version')
             elif is_collection_specified and 'expansion' not in self.kwargs and (
                     is_version_specified or 'reference' not in self.kwargs):
@@ -1207,7 +1210,8 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         owner = {'organization__mnemonic': kwargs['org']} if 'org' in kwargs else {'user__username': self.url_username}
         version = kwargs.get('version') or HEAD
         if version == LATEST:
-            collection = Collection.find_latest_released_version_by({**owner, 'mnemonic': kwargs['collection']})
+            collection = Collection.find_latest_release_for(
+                {**owner, 'mnemonic': kwargs['collection']}, self.request.user)
         else:
             collection = Collection.objects.filter(**owner, mnemonic=kwargs['collection'], version=version).first()
         if not collection:
@@ -1255,6 +1259,7 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         if ((self.is_concept_container_document_model() or self.is_repo_document_model()) and
                 self.request.query_params.get('allVersions', None) in TRUTHY):
             default_filters.pop('version', None)
+            results = self.exclude_versions_hidden_by_head(results)
         if self.is_user_document() and not self.should_include_inactive():
             # excludes rather than requires, so a profile indexed without the field yet still shows
             results = results.exclude('term', is_active=False)
@@ -1294,6 +1299,21 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         } if ignore_retired_filter else None)
         if faceted_criterion:
             results = results.filter(faceted_criterion)
+        return results
+
+    def exclude_versions_hidden_by_head(self, results):
+        """
+        A version's document holds its own access, which it keeps when its HEAD is made private, so a search of every
+        version leaves out, by id, those that only their HEAD hides from the requester. Hits, counts and facets alike.
+        """
+        from core.collections.models import Collection
+        from core.sources.models import Source
+        for model in (Source, Collection):
+            ids = model.get_version_ids_hidden_by_head(self.request.user)
+            if ids is None:
+                return results
+            if ids:
+                results = results.exclude(Q('term', repo_type=model.OBJECT_TYPE) & Q('ids', values=ids))
         return results
 
     def is_canonical_specified(self):
@@ -1757,7 +1777,7 @@ class SourceChildCommonBaseView(BaseAPIView):
         self.url_versions = []
         for mnemonic in mnemonics:
             repo_versions = Source.get_url_versions(
-                mnemonic, self.kwargs.get('version'), self.get_parent_owner_filters())
+                mnemonic, self.kwargs.get('version'), self.get_parent_owner_filters(), request.user)
             if repo_versions is None:
                 raise Http404()
             self.url_versions += repo_versions
@@ -1800,8 +1820,8 @@ class SourceChildCommonBaseView(BaseAPIView):
             head = Source.get_version(mnemonic, HEAD, owner_filters)
             if not head:
                 continue
-            repo_version = Source.find_latest_released_version_by(
-                {**owner_filters, 'mnemonic': mnemonic}) if version == LATEST else Source.get_version(
+            repo_version = Source.find_latest_release_for(
+                {**owner_filters, 'mnemonic': mnemonic}, request.user) if version == LATEST else Source.get_version(
                 mnemonic, version, owner_filters)
             if not repo_version and version != LATEST:
                 raise Http404()
@@ -1865,9 +1885,9 @@ class SourceChildCommonBaseView(BaseAPIView):
                 continue  # nothing to read; a search reads the name as a facet
             repo_version = None
             if version not in [None, HEAD]:
-                repo_version = Collection.find_latest_released_version_by(
-                    {**owner_filters, 'mnemonic': mnemonic}) if version == LATEST else Collection.get_version(
-                    mnemonic, version, owner_filters)
+                repo_version = Collection.find_latest_release_for(
+                    {**owner_filters, 'mnemonic': mnemonic}, request.user
+                ) if version == LATEST else Collection.get_version(mnemonic, version, owner_filters)
                 if not repo_version and version != LATEST:
                     raise Http404()
             for viewed in compact([head, repo_version]):

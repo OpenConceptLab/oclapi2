@@ -1,3 +1,4 @@
+import copy
 import json
 import logging
 from collections import Counter
@@ -416,6 +417,12 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def expansions_count(self):
         return self.expansions.count()
 
+    @staticmethod
+    def get_expansions_concepts_queryset(expansions, params):
+        """The concepts in any of `expansions`, from whichever source, filtered by a concept list's `params`."""
+        concept_ids = Expansion.concepts.through.objects.filter(expansion__in=expansions).values('concept_id')
+        return Concept.get_base_queryset({**params, 'collection': None, 'version': None}).filter(id__in=concept_ids)
+
     def delete(self, using=None, keep_parents=False, force=False, sync=False):
         """
         The concepts and mappings in a deleted version's expansions (every version's, when HEAD is deleted) keep its
@@ -519,6 +526,26 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             return self.expansions.filter(uri=self.expansion_uri).first()
 
         return None
+
+    def wait_until_exportable(self):
+        """
+        Waits until its default expansion, which its export lists, is built. False when that build failed: its members
+        may be partial, so they aren't exported until a re-evaluation succeeds
+        """
+        expansion = self.expansion
+        if expansion:
+            expansion.wait_until_processed()
+            return not expansion.build_failed_at
+        return True
+
+    def get_servable_export_key_prefixes(self):
+        """Also those of its other expansions: it serves the export made from whichever is its default"""
+        prefixes = super().get_servable_export_key_prefixes()
+        version = copy.copy(self)
+        for uri in self.expansions.exclude(uri=self.expansion_uri or '').values_list('uri', flat=True):
+            version.expansion_uri = uri  # never saved: the paths of the files made from this expansion
+            prefixes += version.get_export_key_prefixes()
+        return prefixes
 
     @staticmethod
     def annotate_expansion_health(queryset):
@@ -724,6 +751,15 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         result = Expansion.changelog(expansion1, expansion2, verbosity)
         return Collection._with_version_meta_uris(result, version1, version2)
 
+    def get_reference_systems(self, expression):
+        """
+        (reference, the code system version it resolves to now) for each of this version's references with that
+        expression and a system, as an expansion evaluates them: includes, then excludes. Resolved one at a time.
+        """
+        for reference in self.references.filter(expression=expression).exclude(system=None).exclude(
+                system='').order_by('-include', 'id'):
+            yield reference, reference.resolve_expression_system_version
+
     @property
     def references_distribution(self):
         return {
@@ -789,6 +825,11 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def get_brief_serializer(self):
         from core.collections.serializers import CollectionVersionMinimalSerializer, CollectionMinimalSerializer
         return CollectionMinimalSerializer if self.is_head else CollectionVersionMinimalSerializer
+
+    @staticmethod
+    def get_export_task_function():
+        from core.common.tasks import export_collection
+        return export_collection
 
     def get_export_task(self):
         return Task.find(name__iendswith='export_collection', args__contains=[self.id])
@@ -2939,10 +2980,10 @@ class CollectionReference(models.Model):
         data = []
         if system_versions:
             from core.sources.serializers import SourceVersionListSerializer
-            data += SourceVersionListSerializer(system_versions, many=True).data
+            data += SourceVersionListSerializer(system_versions, many=True, context={'user': user}).data
         if valueset_versions:
             from core.collections.serializers import CollectionVersionListSerializer
-            data += CollectionVersionListSerializer(valueset_versions, many=True).data
+            data += CollectionVersionListSerializer(valueset_versions, many=True, context={'user': user}).data
         return data
 
     @property
@@ -4423,15 +4464,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def get_unresolved_repo_versions_for(self, user):
         """The unresolved entries as `user` may read them: why a value set couldn't be applied only when they can
-        view it, else it answers as one not found. Ids OCL records for its own checks (UNRESOLVED_ENTRY_IDS) are left
-        out"""
+        view each version of it this expansion recorded that the entry may name, else it answers as one not found. Ids
+        OCL records for its own checks (UNRESOLVED_ENTRY_IDS) are left out"""
         entries = []
         recorded = None
         for entry in self.unresolved_repo_versions or []:
             if entry.get('reason') and entry.get('type') == 'reference.valueset':
                 if recorded is None:
                     recorded = self.get_recorded_collection_versions()
-                versions = self.get_valueset_entry_versions(entry.get('url'), entry.get('namespace'), recorded)
+                versions = self.get_recorded_valueset_versions(entry, recorded)
                 if not versions or not all(_version.has_view_access(user) for _version in versions):
                     entry = {key: value for key, value in entry.items() if key != 'reason'}
             entries.append({key: value for key, value in entry.items() if key not in UNRESOLVED_ENTRY_IDS})
@@ -4439,6 +4480,30 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def get_recorded_collection_versions(self):
         return [*self.explicit_collection_versions.all(), *self.evaluated_collection_versions.all()]
+
+    def get_recorded_valueset_versions(self, entry, recorded=None):
+        """
+        The value set versions this expansion recorded that an unresolved entry's URL may name: the one it resolves to
+        now when it names a version, else each version of that value set; and, as a canonical URL may since have come
+        to name another value set, each with that canonical URL too, its own or its value set's (and the version, when
+        it names one). [] when it names none of the first: then what failed can't be told. `recorded`:
+        get_recorded_collection_versions, when already read.
+        """
+        url = entry.get('url') or ''
+        version, _ = Collection.resolve_reference_expression(url, entry.get('namespace'))
+        if not version.id:
+            return []
+        recorded = self.get_recorded_collection_versions() if recorded is None else recorded
+        named = CollectionReference.is_explicit_valueset(url)
+        resolved = [_version for _version in recorded if _version.id == version.id or (
+            not named and drop_version(_version.uri) == drop_version(version.uri))]
+        if not resolved or not is_canonical_uri(url):
+            return resolved
+        canonical, canonical_version = split_canonical(url)
+        heads = set(Collection.objects.filter(version=HEAD, canonical_url=canonical).values_list('uri', flat=True))
+        return [_version for _version in recorded if _version in resolved or (
+            (_version.canonical_url == canonical or drop_version(_version.uri) in heads) and
+            canonical_version in (None, _version.version))]
 
     @staticmethod
     def get_valueset_entry_versions(url, namespace, recorded):
