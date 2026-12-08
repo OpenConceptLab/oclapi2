@@ -37,11 +37,6 @@ from core.common.constants import UPDATED_SINCE_PARAM, BULK_IMPORT_QUEUES_COUNT,
 from core.settings import EXPORT_SERVICE
 
 
-def get_latest_dir_in_path(path):
-    all_sub_dirs = [path + d for d in os.listdir(path) if os.path.isdir(path + d)]
-    return max(all_sub_dirs, key=os.path.getmtime)
-
-
 def cd_temp():
     cwd = os.getcwd()
     tmpdir = tempfile.mkdtemp()
@@ -652,6 +647,16 @@ def get_queue_task_names(import_queue, username, **kwargs):
 
     from core.tasks.models import Task
     return Task.new(queue=queue_id, username=username, import_queue=import_queue, **kwargs)
+
+
+def to_database_upper(values):
+    """Each value as PostgreSQL's UPPER gives it, which iexact compares by"""
+    values = list(values)
+    if not values:
+        return {}
+    with transaction.get_connection().cursor() as cursor:
+        cursor.execute('SELECT value, UPPER(value) FROM unnest(%s::text[]) AS value', [values])
+        return dict(cursor.fetchall())
 
 
 def drop_version(expression):
