@@ -4504,7 +4504,12 @@ class ExportCollectionTaskTest(OCLAPITestCase):
         celery_app_mock.backend.get_many.return_value = []
         collection = OrganizationCollectionFactory()
 
-        export_collection.apply(args=(collection.id,), task_id='export-task-id')
+        # run with a task id but no worker: celery's tracer clears its Redis lock and closes the db connection
+        export_collection.push_request(id='export-task-id')
+        try:
+            export_collection.run(collection.id)
+        finally:
+            export_collection.pop_request()
 
         export_dir = os.path.dirname(s3_mock.upload_file.call_args.kwargs['file_path'])
         with zipfile.ZipFile(export_dir + '/export.zip') as zipped_file:
