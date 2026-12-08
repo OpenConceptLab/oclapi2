@@ -5,8 +5,8 @@ from datetime import datetime
 from json import JSONDecodeError
 
 from billiard.exceptions import WorkerLostError
-from celery import chord, current_task
-from celery.states import STARTED
+from celery import chord, current_task, signature
+from celery.states import REVOKED, STARTED
 from celery.utils.log import get_task_logger
 from celery_once import AlreadyQueued
 from dateutil.relativedelta import relativedelta
@@ -157,11 +157,10 @@ def export_collection(self, version_id):
 
     version.add_processing(self.request.id)
 
-    if version.expansion_uri:
-        expansion = version.expansion
-        if expansion:
-            expansion.wait_until_processed()
     try:
+        if not version.wait_until_exportable():
+            logger.info('Not exporting collection version %s: its expansion failed to build', version.version)
+            return
         logger.info('Found collection version %s.  Beginning export...', version.version)
         write_export_file(
             version,
@@ -348,8 +347,15 @@ def bulk_import_subtask(  # pylint: disable=too-many-arguments
 
 @app.task(retry_kwargs={'max_retries': 0}, compression='gzip')
 def bulk_import_queue(task_queue):
+    """
+    Schedules an import's next group of subtasks and, after the last group, import_finisher, the end of the queue. That
+    also runs when a group, or this task, fails, since no later group is scheduled then.
+    """
     tasks = task_queue.pop(0)
-    return chord(tasks, bulk_import_queue.si(task_queue)).apply_async(queue='concurrent')
+    if not task_queue:
+        return signature(tasks).apply_async()
+    return chord(
+        tasks, bulk_import_queue.si(task_queue).on_error(signature(task_queue[-1]))).apply_async(queue='concurrent')
 
 
 @app.task(retry_kwargs={'max_retries': 0})
@@ -358,24 +364,18 @@ def bulk_import_subtask_empty():
     return []
 
 
-@app.task
-def import_finisher(task_id):
-    """Persist final import results so that they can be retrieved instantly"""
+@app.task(bind=True, default_retry_delay=5, max_retries=12)
+def import_finisher(self, task_id):
+    """Ends an import once its subtasks are done, or one of them failed (ImportTask.finish)."""
     from core.importers.importer import ImportTask
-    task = Task.objects.filter(id=task_id).first()
-    if task:
-        if task.result_all:
-            import_task = ImportTask.import_task_from_json(task.result_all)
-            if import_task:
-                # Persist final results
-                import_task.final_summary = import_task.summary
-                import_task.time_finished = timezone.now()
-                return import_task.model_dump(exclude={'summary'})
-
-            task.json_result['time_finished'] = timezone.now()
-            return task.json_result
-
-    return {'time_finished': timezone.now()}
+    task = Task.objects.filter(id=task_id).exclude(state=REVOKED).first()
+    if not task:
+        return
+    if task.state == STARTED:  # bulk_import_new still runs, and saves its result as it ends: subtasks can end before
+        raise self.retry()
+    import_task = ImportTask.import_task_from_json(task.result_all)
+    if import_task:
+        import_task.finish(task)
 
 
 @app.task(bind=True, retry_kwargs={'max_retries': 0})
@@ -430,7 +430,6 @@ def send_user_reset_password_email(user_id):
 
 @app.task(bind=True)
 def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False, expansion=None):  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches,too-many-statements
-    export_task = None
     changelog_task = None
     autoexpand = True
 
@@ -441,10 +440,8 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
     instance = klass.objects.filter(id=obj_id).first()
 
     if is_source:
-        export_task = export_source
         changelog_task = source_version_compare
     elif is_collection:
-        export_task = export_collection
         changelog_task = collection_version_compare
         autoexpand = instance.should_auto_expand
 
@@ -505,11 +502,7 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
                 instance.update_children_counts(sync)
 
             if export:
-                task = Task.new(queue='default', username=instance.updated_by, name=export_task.__name__)
-                try:
-                    export_task.apply_async((obj_id,), queue=task.queue, task_id=task.id, persist_args=True)
-                except AlreadyQueued:
-                    task.delete()
+                instance.queue_export(instance.updated_by)
 
                 prev_version = instance.prev_version
                 if prev_version:
@@ -531,7 +524,19 @@ def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False)
     expansion = Expansion.objects.filter(id=expansion_id).first()
     if expansion:
         was_default = expansion.is_default
-        expansion.seed_children(index=index, force_reevaluate=force_reevaluate)
+        try:
+            expansion.seed_children(index=index, force_reevaluate=force_reevaluate)
+        except Exception:
+            try:
+                expansion.record_build_failed()
+            except Exception:  # pylint: disable=broad-except
+                # such as inside a transaction the failure broke, whose rollback decides the expansion's state
+                logger.exception('Could not record the failed build of expansion %s', expansion_id)
+            raise
+        expansion.clear_build_failed()
+        if force_reevaluate:
+            # while it's still processing: an export requested meanwhile waits for it, and its file is kept
+            expansion.delete_version_export()
         expansion.clear_processing(True)
         expansion.update_health()
         expansion.update_collection_counts()
