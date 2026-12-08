@@ -40,6 +40,23 @@ class RoleTest(OCLTestCase):
 
 
 class OrganizationTest(OCLTestCase):
+    def test_a_save_of_other_fields_leaves_the_repositories_active_or_not_as_they_are(self):
+        org = OrganizationFactory()
+        source = OrganizationSourceFactory(organization=org)
+        loaded = Organization.objects.get(id=org.id)
+        org.soft_delete()
+
+        loaded.save_only('logo_path')
+
+        source.refresh_from_db()
+        self.assertFalse(loaded.is_active)
+        self.assertFalse(source.is_active)
+
+        loaded.undelete()
+
+        source.refresh_from_db()
+        self.assertTrue(source.is_active)
+
     def test_get_search_document(self):
         self.assertEqual(Organization.get_search_document(), OrganizationDocument)
 

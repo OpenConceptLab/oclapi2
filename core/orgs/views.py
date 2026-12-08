@@ -131,8 +131,24 @@ class OrganizationLogoView(OrganizationBaseView, BaseLogoView):
         """Removes the logo only; the org itself stays."""
         org = self.get_object()
         org.logo_path = None
-        org.updated_by = request.user
-        org.save()
+        org.save_only('logo_path', updated_by=request.user)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class OrganizationBannerView(OrganizationBaseView):
+    serializer_class = OrganizationOverviewSerializer
+
+    def post(self, request, *args, **kwargs):  # pylint: disable=unused-argument
+        org = self.get_object()
+        error = org.upload_base64_banner(get(request.data, 'base64'), request.user)
+        if error:
+            return Response({'base64': [error]}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(self.get_serializer_class()(org).data, status=status.HTTP_200_OK)
+
+    def delete(self, request, *args, **kwargs):  # pylint: disable=unused-argument
+        org = self.get_object()
+        org.remove_banner(request.user)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -146,8 +162,7 @@ class OrganizationOverviewView(OrganizationBaseView, RetrieveAPIView, UpdateAPIV
         """Removes the overview only; the org itself stays."""
         org = self.get_object()
         org.overview = {}
-        org.updated_by = request.user
-        org.save()
+        org.save_only('overview', updated_by=request.user)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -263,8 +278,8 @@ class OrganizationMemberView(generics.GenericAPIView):
 
         if joined:
             # ES Index
-            self.organization.save()
-            self.userprofile.save()
+            self.organization.save_only()
+            self.userprofile.save_only()
             from core.events.models import Event
             Event.record(self.organization, Event.JOINED, self.userprofile, request.user)
 
@@ -293,8 +308,8 @@ class OrganizationMemberView(generics.GenericAPIView):
             self.userprofile.organizations.remove(self.organization)
 
         # ES Index
-        self.organization.save()
-        self.userprofile.save()
+        self.organization.save_only()
+        self.userprofile.save_only()
 
         return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -391,7 +406,7 @@ class OrganizationExtraRetrieveUpdateDestroyView(OrganizationExtrasBaseView, Ret
         instance = self.get_object()
         instance.extras = get(instance, 'extras', {})
         instance.extras[key] = value
-        instance.save_keeping_access()
+        instance.save_only('extras', updated_by=request.user)
         instance.set_checksums()
         return Response({key: value})
 
@@ -401,7 +416,7 @@ class OrganizationExtraRetrieveUpdateDestroyView(OrganizationExtrasBaseView, Ret
         instance.extras = get(instance, 'extras', {})
         if key in instance.extras:
             del instance.extras[key]
-            instance.save_keeping_access()
+            instance.save_only('extras', updated_by=request.user)
             instance.set_checksums()
             return Response(status=status.HTTP_204_NO_CONTENT)
 
