@@ -3948,6 +3948,20 @@ class SourceAccessCascadeVersionCreatedMeanwhileTest(SourceAccessCascadeMixin, O
         self.assertEqual(self.committed_access(), [{ACCESS_TYPE_NONE}] * 3)
 
 
+class SourceAccessCascadeVersionTakenBackMeanwhileTest(SourceAccessCascadeMixin, OCLAPITransactionTestCase):
+    def test_a_mapping_version_taken_back_while_the_cascade_runs(self):
+        mapping = Mapping.objects.get(parent_id=self.source.id, id=F('versioned_object_id'))
+        version = mapping.clone()
+        version.map_type = 'meanwhile'
+        self.assertEqual(version.save_as_new_version(self.user), {})
+
+        response, _ = self.run_edit_with_a_write_during_its_cascade(ACCESS_TYPE_NONE, version.take_back)
+
+        self.assertIn(response.status_code, (200, 202), response.data)
+        self.assertFalse(Mapping.objects.filter(parent_id=self.source.id, map_type='meanwhile').exists())
+        self.assertEqual(self.committed_access(), [{ACCESS_TYPE_NONE}] * 3)
+
+
 class SourceAccessCascadeOverlappingEditTest(SourceAccessCascadeMixin, OCLAPITransactionTestCase):
     def test_an_access_edit_overlapping_another_cascades_from_what_that_one_committed(self):
         response, overlapping = self.run_edit_with_a_write_during_its_cascade(
