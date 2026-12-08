@@ -328,7 +328,7 @@ class ReleaseMapCodesTest(ReleasesFixture, OCLTestCase):
         self.assertEqual(get_release_id(None), self.release('v2').id)
         Source.objects.filter(id=self.release('v2').id).update(public_access=ACCESS_TYPE_NONE)
 
-        self.assertIsNone(get_release_id(None))
+        self.assertEqual(get_release_id(None), self.release('v1').id)  # the newest they can view
         self.assertIsNone(get_release_id(None, 'v2'))
         self.assertEqual(get_release_id(UserProfile.objects.get(username='ocladmin')), self.release('v2').id)
 
