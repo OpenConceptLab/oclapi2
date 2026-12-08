@@ -1,11 +1,11 @@
 import logging
 
-from celery_once import AlreadyQueued
 from django.conf import settings
 from django.db import IntegrityError
 from django.db.models import Q
 from django.http import Http404
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from drf_yasg import openapi
 from drf_yasg.utils import swagger_auto_schema
 from pydash import get
@@ -32,7 +32,7 @@ from core.collections.constants import (
     REFERENCE_VALUESET_NOT_EXPANDED_FMT, REFERENCE_FILTER_NOT_APPLIED, REFERENCE_FILTER_NOT_APPLIED_FMT,
     REFERENCE_ADDED_AFTER_RELEASE_FMT, UNRESOLVED_NOT_IN_RELEASE, UNRESOLVED_NOT_FOUND, UNRESOLVED_REASON_CODES)
 from core.collections.documents import CollectionDocument
-from core.collections.health import ValueSetViewAccess
+from core.collections.health import ValueSetViewAccess, get_health_for, get_deleted_locks_for
 from core.collections.models import Collection, CollectionReference, Expansion, ExpansionParameters
 from core.collections.search import CollectionFacetedSearch
 from core.collections.serializers import (
@@ -62,7 +62,7 @@ from core.common.serializers import TaskSerializer
 from core.common.swagger_parameters import q_param, compress_header, page_param, verbose_param, \
     include_facets_header, sort_asc_param, sort_desc_param, updated_since_param, include_retired_param, limit_param, \
     canonical_url_param, all_versions_param, include_summary_param, include_health_param
-from core.common.tasks import add_references, export_collection, delete_collection, index_expansion_concepts, \
+from core.common.tasks import add_references, delete_collection, index_expansion_concepts, \
     index_expansion_mappings, seed_children_to_expansion, collection_version_compare, expansion_compare
 from core.common.throttling import ThrottleUtil
 from core.common.utils import compact_dict_by_values, parse_boolean_query_param, get_truthy_values, to_int, \
@@ -81,7 +81,6 @@ from core.sources.mixins import SummaryMixin
 from core.tasks.mixins import TaskMixin, IndexingTaskMixin
 from core.collections.reference_conversions import ReferenceConversions, CONVERSIONS, MAX_REFERENCES
 from core.common.tasks import convert_references
-from core.tasks.models import Task
 from core.tasks.serializers import TaskBriefSerializer
 from core.toggles.models import Toggle
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
@@ -527,10 +526,10 @@ class CollectionReferencesView(
             raise Http400()
         return data, cascade, transform
 
-    def check_filters(self, data, cascade, transform):
+    def check_filters(self, data, cascade, transform, collection=None):
         """Before anything is queued: a filter that can't be applied is a 400, never saved to match everything"""
         try:
-            errors = Collection.get_reference_filter_errors(data, self.request.user, cascade, transform)
+            errors = Collection.get_reference_filter_errors(data, self.request.user, cascade, transform, collection)
         except Exception:  # pylint: disable=broad-except
             errors = None  # data the parser can't read is answered by adding it, as before
         if errors:
@@ -539,7 +538,7 @@ class CollectionReferencesView(
     def update(self, request, *args, **kwargs):  # pylint: disable=too-many-locals,unused-argument # Fixme: Sny
         collection = self.get_object()
         data, cascade, transform = self.get_data()
-        self.check_filters(data, cascade, transform)
+        self.check_filters(data, cascade, transform, collection)
         task_args = (self.request.user.id, data, collection.id, cascade, transform)
 
         result = self.perform_task(add_references, task_args, queue='default')
@@ -1052,7 +1051,14 @@ class CollectionVersionRetrieveUpdateDestroyView(CollectionBaseView, RetrieveAPI
         return Response({'detail': get(result, 'messages', [DELETE_FAILURE])}, status=status.HTTP_400_BAD_REQUEST)
 
 
-class CollectionVersionExpansionsView(CollectionBaseView, ListWithHeadersMixin, CreateAPIView):
+class ExpansionsCSVMixin:
+    def get_csv_field_serializers(self):
+        access = ValueSetViewAccess(self.request.user)
+        return {'health': lambda value: str(get_health_for(value, access)),
+                'deleted_locked_repo_versions': lambda value: str(get_deleted_locks_for(value, access))}
+
+
+class CollectionVersionExpansionsView(ExpansionsCSVMixin, CollectionBaseView, ListWithHeadersMixin, CreateAPIView):
     sync = False
 
     def get_serializer_class(self):
@@ -1121,7 +1127,7 @@ class CollectionVersionExpansionsView(CollectionBaseView, ListWithHeadersMixin, 
         ]
 
 
-class CollectionExpansionsView(CollectionBaseView, ListWithHeadersMixin):
+class CollectionExpansionsView(ExpansionsCSVMixin, CollectionBaseView, ListWithHeadersMixin):
     """List the expansions across the versions of a collection the requester can view."""
 
     def get_serializer_class(self):
@@ -1203,11 +1209,24 @@ class CollectionVersionExpansionReEvaluateView(CollectionVersionExpansionBaseVie
     def post(self, request, **kwargs):  # pylint: disable=unused-argument
         obj = self.get_object()
 
-        if obj.is_processing:
+        # marked in one update, so of two requests only one goes on, and only it can take the mark off
+        expansions = Expansion.objects.filter(id=obj.id)
+        if obj.is_processing or not expansions.filter(is_processing=False).update(
+                is_processing=True, updated_at=timezone.now()):
             return Response({'detail': 'Expansion is already being processed'}, status=status.HTTP_409_CONFLICT)
-
         obj.is_processing = True
-        obj.save(update_fields=['is_processing', 'updated_at'])
+        # an export being written would list members from before and after, and be uploaded after the clean-up. Marked
+        # first, and the version read after: an export marks itself before it waits for the expansion, so one of the
+        # two sees the other
+        try:
+            version = Collection.objects.get(id=obj.collection_version_id)
+            exporting = version.expansion_uri == obj.uri and version.is_exporting
+        except Exception:
+            expansions.update(is_processing=False)
+            raise
+        if exporting:
+            expansions.update(is_processing=False)
+            return Response({'detail': 'Collection version is being exported'}, status=status.HTTP_409_CONFLICT)
 
         result = self.perform_task(seed_children_to_expansion, (obj.id, True, True), queue='indexing')
 
@@ -1527,17 +1546,6 @@ class CollectionVersionExportView(ConceptContainerExportMixin, CollectionVersion
     entity = 'Collection'
     permission_classes = (CanViewConceptDictionary, IsAuthenticated)
     serializer_class = CollectionVersionExportSerializer
-
-    def handle_export_version(self):
-        version = self.get_object()
-        task = Task.new(queue='default', user=self.request.user, name=export_collection.__name__)
-        try:
-            export_collection.apply_async((version.id,), task_id=task.id, queue=task.queue)
-            return status.HTTP_202_ACCEPTED
-        except AlreadyQueued:
-            if task:
-                task.delete()
-            return status.HTTP_409_CONFLICT
 
 
 class CollectionVersionExternalExportView(RepoExternalExportMixin, CollectionVersionBaseView):

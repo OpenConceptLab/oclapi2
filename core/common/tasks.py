@@ -157,11 +157,10 @@ def export_collection(self, version_id):
 
     version.add_processing(self.request.id)
 
-    if version.expansion_uri:
-        expansion = version.expansion
-        if expansion:
-            expansion.wait_until_processed()
     try:
+        if not version.wait_until_exportable():
+            logger.info('Not exporting collection version %s: its expansion failed to build', version.version)
+            return
         logger.info('Found collection version %s.  Beginning export...', version.version)
         write_export_file(
             version,
@@ -430,7 +429,6 @@ def send_user_reset_password_email(user_id):
 
 @app.task(bind=True)
 def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False, expansion=None):  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches,too-many-statements
-    export_task = None
     changelog_task = None
     autoexpand = True
 
@@ -441,10 +439,8 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
     instance = klass.objects.filter(id=obj_id).first()
 
     if is_source:
-        export_task = export_source
         changelog_task = source_version_compare
     elif is_collection:
-        export_task = export_collection
         changelog_task = collection_version_compare
         autoexpand = instance.should_auto_expand
 
@@ -505,11 +501,7 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
                 instance.update_children_counts(sync)
 
             if export:
-                task = Task.new(queue='default', username=instance.updated_by, name=export_task.__name__)
-                try:
-                    export_task.apply_async((obj_id,), queue=task.queue, task_id=task.id, persist_args=True)
-                except AlreadyQueued:
-                    task.delete()
+                instance.queue_export(instance.updated_by)
 
                 prev_version = instance.prev_version
                 if prev_version:
@@ -531,7 +523,19 @@ def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False)
     expansion = Expansion.objects.filter(id=expansion_id).first()
     if expansion:
         was_default = expansion.is_default
-        expansion.seed_children(index=index, force_reevaluate=force_reevaluate)
+        try:
+            expansion.seed_children(index=index, force_reevaluate=force_reevaluate)
+        except Exception:
+            try:
+                expansion.record_build_failed()
+            except Exception:  # pylint: disable=broad-except
+                # such as inside a transaction the failure broke, whose rollback decides the expansion's state
+                logger.exception('Could not record the failed build of expansion %s', expansion_id)
+            raise
+        expansion.clear_build_failed()
+        if force_reevaluate:
+            # while it's still processing: an export requested meanwhile waits for it, and its file is kept
+            expansion.delete_version_export()
         expansion.clear_processing(True)
         expansion.update_health()
         expansion.update_collection_counts()

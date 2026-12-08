@@ -91,7 +91,7 @@ class CapabilityPolicy(ABC):
         queued. `size_bytes` is its size as the size check measured it (a zip file's own), which get_highest_limit()'s
         answer has allowed, except for staff: that check exempts them. `owners` is a function that reads every line, so
         call it only if the answer depends on it: it returns those of `user`'s organizations whose repositories the
-        lines write to, and `user` for any other line (core.importers.limits.get_import_owners).
+        lines write to, and `user` for any other line (core.importers.models.BaseImporter.get_owners).
 
         Returns None to allow the import, or the refusal body to send. By default, allows every import.
         """
@@ -108,6 +108,14 @@ class CapabilityPolicy(ABC):
         refuse. By default, allows every new member.
         """
         return None
+
+    def complete_refusal(self, user, capability_id, body, owner=None):  # pylint: disable=unused-argument
+        """
+        The body to send when a use of `capability_id` is refused by a check oclapi2 makes itself, from `body`, the one
+        it built (a policy's own refusals are already as it built them): a policy may add keys to it. `user` and
+        `owner` are as for get_limit(). It can run inside a transaction. By default, `body` as it is.
+        """
+        return body
 
     def get_write_refusal(self, user, content, action):  # pylint: disable=unused-argument
         """

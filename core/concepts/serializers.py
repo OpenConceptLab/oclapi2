@@ -99,12 +99,11 @@ class ConceptLocaleSerializer(ModelSerializer):
     external_id = CharField(required=False)
     locale = CharField(required=True)
     locale_preferred = BooleanField(required=False, default=False)
-    concept_id = IntegerField(write_only=True, required=False)
 
     class Meta:
         model = ConceptName
         fields = (
-            'uuid', 'external_id', 'type', 'locale', 'locale_preferred', 'concept_id', 'retired', 'retire_reason'
+            'uuid', 'external_id', 'type', 'locale', 'locale_preferred', 'retired', 'retire_reason'
         )
 
     @staticmethod
@@ -126,7 +125,6 @@ class ConceptLocaleSerializer(ModelSerializer):
             locale.retire_reason = validated_data.get('retire_reason')
         locale.type = self.get_locale_type(validated_data, locale)
         locale.external_id = validated_data.get('external_id', locale.external_id)
-        locale.concept_id = validated_data.get('concept_id', locale.concept_id)
         locale.save()
         return locale
 

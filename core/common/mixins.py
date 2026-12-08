@@ -211,9 +211,10 @@ class ListWithHeadersMixin(ListModelMixin):
         """
         A source version's member count for its list. Unfiltered, the version's stored count, so the list doesn't count
         through the join; with any filter, or before the version is counted, through the join, as the list filters it.
+        A stored 0 is counted through the join too: a wrong 0 would otherwise end the list after its first page.
         """
         retired = f'{prefix}__retired'
-        if stored_count is not None and filters == {retired: False}:
+        if stored_count and filters == {retired: False}:
             return stored_count
         if retired in filters:  # filters will have it false to exclude
             return through_qs.filter(**{retired: False, f'{prefix}__is_active': True}).count()
@@ -1673,8 +1674,8 @@ class ConceptContainerExportMixin:
         force_export = request.query_params.get('force', False) in TRUTHY
 
         if force_export or not version.has_export():
-            status_code = self.handle_export_version()
-            return Response(status=status_code)
+            queued = version.queue_export(request.user)
+            return Response(status=status.HTTP_202_ACCEPTED if queued else status.HTTP_409_CONFLICT)
 
         no_redirect = request.query_params.get('noRedirect', False) in TRUTHY
         if no_redirect:
