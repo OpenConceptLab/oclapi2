@@ -358,6 +358,8 @@ class OrganizationImporter(BaseResourceImporter):
         if self.exists():
             org = self.get_queryset().first()
             if org.has_admin_access(self.user):
+                if not self.update_if_exists:
+                    return None
                 org.updated_by = self.user
                 org.save(update_fields=['updated_by'])
                 delete_organization(org.id)
@@ -420,6 +422,8 @@ class SourceImporter(BaseResourceImporter):
             source = self.get_queryset().first()
             try:
                 if source.has_parent_edit_access(self.user):
+                    if not self.update_if_exists:
+                        return None
                     # deleting the HEAD deletes the repository; deleting another version is an edit
                     refusal = self.get_write_refusal(source, get_own_write_action(source, 'DELETE', None))
                     if refusal is not None:
@@ -845,6 +849,8 @@ class CollectionImporter(BaseResourceImporter):
             collection = self.get_queryset().first()
             try:
                 if collection.has_parent_edit_access(self.user):
+                    if not self.update_if_exists:
+                        return None
                     # deleting the HEAD deletes the repository; deleting another version is an edit
                     refusal = self.get_write_refusal(collection, get_own_write_action(collection, 'DELETE', None))
                     if refusal is not None:
@@ -1103,15 +1109,15 @@ class MappingImporter(BaseResourceImporter):
                     if self.get_cached_source_exists_by_uri(drop_version(to_source_uri)):
                         filters['to_source__uri'] = to_source_uri
 
+        same_to_source = Q()
         if to_source_url:
-            to_source_uri = drop_version(to_source_url)
-            filters['to_source_url'] = to_source_uri
+            same_to_source = self.get_same_to_source_criteria(to_source_url)
 
         if to_concept_code:
             filters['to_concept_code__in'] = [
                 *Concept.get_encoded_str_variations(to_concept_code), to_concept_code.replace(' ', '+')]
 
-        self.queryset = Mapping.objects.filter(same_from_source, **filters)
+        self.queryset = Mapping.objects.filter(same_from_source, same_to_source, **filters)
 
         return self.queryset
 
@@ -1126,6 +1132,15 @@ class MappingImporter(BaseResourceImporter):
         if url not in cache:
             cache[url] = self.get_source_id_by_url(url)
         return cache[url]
+
+    def get_same_to_source_criteria(self, to_source_url):
+        """
+        A mapping to the source a to source URL names: one saved with that URL, or one linked to the source it resolves
+        to, as on save, which stores the resolved source's URL (a canonical URL resolves to an OCL one).
+        """
+        criteria = Q(to_source_url=drop_version(to_source_url))
+        to_source_id = self.get_cached_source_id_by_url(to_source_url)
+        return criteria | Q(to_source_id=to_source_id) if to_source_id else criteria
 
     def get_same_from_source_criteria(self, from_source_url):
         """
@@ -1308,6 +1323,8 @@ class ReferenceImporter(BaseResourceImporter):
                 if expressions == ALL:
                     if not collection.references.exists():
                         return NOT_FOUND
+                    if not self.update_if_exists:
+                        return None
                     collection.delete_references(ALL)
                     return DELETED
 
@@ -1324,6 +1341,8 @@ class ReferenceImporter(BaseResourceImporter):
                         to_delete += references
 
                 if to_delete:
+                    if not self.update_if_exists:
+                        return None
                     collection.remove_references(collection.references.filter(id__in=[ref.id for ref in to_delete]))
                     return DELETED
                 return NOT_FOUND
@@ -2044,8 +2063,12 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
                 prev_line = line
 
     def collect_concept_hierarchy_map(self):
-        self.concept_hierarchy_map = Concept.get_import_hierarchy_map(
-            self.input_list, include_parentless=self.isolated_version)
+        """Without update_if_exists, the concepts that exist are left alone, so only new ones get the file's links."""
+        hierarchy_map = Concept.get_import_hierarchy_map(self.input_list, include_parentless=self.isolated_version)
+        if not self.update_if_exists and hierarchy_map:
+            existing = Concept.get_versioned_objects_by_uri(hierarchy_map.keys())
+            hierarchy_map = {uri: parents for uri, parents in hierarchy_map.items() if uri not in existing}
+        self.concept_hierarchy_map = hierarchy_map
 
     @staticmethod
     def get_resource_id(resource):

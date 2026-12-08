@@ -982,7 +982,7 @@ class ImporterSubtask:
                             resource, self.username, self.owner_type, self.owner)
                     if result is False:
                         results.append(f'{error} due to: {json.dumps(BaseResourceImporter.get_line_errors(resource))}')
-                    elif result is None:  # it exists and was left alone
+                    elif result is None and not self.update_if_exists:  # it exists and was left alone
                         results.append(EXISTS)
                     elif isinstance(result, int):
                         results.append(result)
