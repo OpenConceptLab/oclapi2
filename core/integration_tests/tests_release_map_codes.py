@@ -304,6 +304,9 @@ class ReleaseMapCodesTest(ReleasesFixture, OCLTestCase):
         for size in (50, 1):
             with patch('core.concepts.documents.MAPPED_CODES_QUERY_SIZE', size):
                 mapped_codes = MappedCodes(rows)
+            with self.subTest(size=size, release='v1'):  # as a release's own read gives them
+                self.assertEqual([values['to_concept_code'] for values in mapped_codes.get_release_mappings(
+                    old_a, self.release('v1').id).values()], ['X01', 'X05'])
             for row, codes in ((old_a, ['X01', 'X05']), (head_b, ['X02', 'X03'])):
                 with self.subTest(size=size, concept=row.mnemonic):
                     self.assertEqual([code['code'] for code in mapped_codes.get_fields(row)[MAPPED_CODES_PATH]], codes)
