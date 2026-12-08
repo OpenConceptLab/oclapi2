@@ -160,12 +160,12 @@ class DeferredImportIndexRecordTest(OCLTestCase):
         with tempfile.NamedTemporaryFile('w', suffix='.json') as file:
             file.write(json.dumps(concept_line(source, 'C1')))
             file.flush()
-            results = ImporterSubtask(
+            results = ImporterSubtask(  # a seed's: only a seed imports OCL lines
                 file.name, 'ocladmin', 'organization', source.organization.mnemonic, 'Concept',
-                [{'start_index': 0, 'end_index': 1}], False, import_task_id='import-task-id'
+                [{'start_index': 0, 'end_index': 1}], False, True, import_task_id='import-task-id'
             ).run()
 
-        self.assertEqual(results, [CREATED])
+        self.assertEqual(results[0], CREATED)
         batch_index_mock.apply_async.assert_not_called()
         concept, (version, ) = versions(source, 'C1')
         self.assertEqual(deferred(), {(INDEX, 'concept'): {concept.id, version.id}})

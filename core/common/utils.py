@@ -314,17 +314,31 @@ def write_export_file(
     """
     Builds the export zip of a version in a temp directory and uploads it. The working directory is restored and
     the temp files are removed even when serializing or uploading raises, so a failed export leaves no state behind.
+    One that a release or un-release made out of date while it was written is deleted, and written once more from the
+    version as it is then: a new export can't be queued while this one runs. Not when the version is gone by then, or
+    its default expansion's build failed.
     """
-    cwd = cd_temp()
-    tmp_dir_path = os.getcwd()
-    logger.info(f'Writing export file to tmp directory: {cwd}')
-    try:
-        _write_export_file(version, resource_type, resource_serializer_type, logger, start_time)
-    finally:
-        os.chdir(cwd)
-        if not get(settings, 'TEST_MODE', False):
-            logger.info(f'Removing tmp {tmp_dir_path}.')
-            shutil.rmtree(tmp_dir_path, ignore_errors=True)
+    for attempt in range(2):
+        cwd = cd_temp()
+        tmp_dir_path = os.getcwd()
+        logger.info(f'Writing export file to tmp directory: {cwd}')
+        try:
+            written = _write_export_file(version, resource_type, resource_serializer_type, logger, start_time)
+        finally:
+            os.chdir(cwd)
+            if not get(settings, 'TEST_MODE', False):
+                logger.info(f'Removing tmp {tmp_dir_path}.')
+                shutil.rmtree(tmp_dir_path, ignore_errors=True)
+        if written or attempt:
+            return
+        # read again whole, its key too: the change may also have given it another default expansion, to wait for
+        version = type(version).objects.filter(id=version.id).first()
+        if version and not version.wait_until_exportable():
+            logger.info('Its default expansion failed to build, so it is not written again.')
+            return
+        if not (version and type(version).objects.filter(id=version.id).exists()):  # also once the wait ends
+            logger.info('Its version was deleted meanwhile, so it is not written again.')
+            return
 
 
 def _write_export_file(
@@ -343,6 +357,7 @@ def _write_export_file(
 
     resource_serializer = get_class(resource_serializer_type)(version)
     data = resource_serializer.data
+    exported_as_released = bool(data.get('released'))
     resource_string = json.dumps(data, cls=encoders.JSONEncoder)
     logger.info('Done serializing attributes.')
 
@@ -509,8 +524,14 @@ def _write_export_file(
         headers={'content-type': 'application/zip'}
     )
     logger.info(f'Upload response status: {str(upload_status_code)}')
+
+    if version.delete_export_if_release_changed(exported_as_released):
+        logger.info('Its version was released or un-released meanwhile, so it was deleted.')
+        return False
+
     uploaded_path = export_service.url_for(s3_key)
     logger.info(f'Uploaded to {uploaded_path}.')
+    return True
 
 
 def get_api_base_url():
@@ -571,7 +592,7 @@ def es_get(url, **kwargs):
 
 def queue_bulk_import(  # pylint: disable=too-many-arguments,too-many-locals
         to_import, import_queue, username, update_if_exists, threads=None, inline=False, sub_task=False, index=None,
-        isolated_version=False
+        isolated_version=False, file_name=None
 ):
     """
     Used to queue bulk imports. It assigns a bulk import task to a specified import queue or a random one.
@@ -586,6 +607,7 @@ def queue_bulk_import(  # pylint: disable=too-many-arguments,too-many-locals
     :param sub_task:
     :param index: inline imports only: whether to index the imported concepts and mappings when each part finishes
         (None: whether the import is small enough, see should_index_import)
+    :param file_name: the name of the file it came from, for the list of imports
     :return: task
     """
 
@@ -603,7 +625,7 @@ def queue_bulk_import(  # pylint: disable=too-many-arguments,too-many-locals
         args = (*args, index, True) if isolated_version else (*args, index)
     else:
         task_func = bulk_import
-    task = get_queue_task_names(import_queue, username, name=task_func.__name__)
+    task = get_queue_task_names(import_queue, username, name=task_func.__name__, file_name=file_name)
 
     try:
         task_func.apply_async(args, task_id=task.id, queue=task.queue)
