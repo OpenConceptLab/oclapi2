@@ -158,13 +158,9 @@ def export_collection(self, version_id):
     version.add_processing(self.request.id)
 
     try:
-        expansion = version.expansion if version.expansion_uri else None
-        if expansion:
-            expansion.wait_until_processed()
-            if expansion.build_failed_at:
-                # its members may be partial, so they aren't published until a re-evaluation succeeds
-                logger.info('Not exporting collection version %s: its expansion failed to build', version.version)
-                return
+        if not version.wait_until_exportable():
+            logger.info('Not exporting collection version %s: its expansion failed to build', version.version)
+            return
         logger.info('Found collection version %s.  Beginning export...', version.version)
         write_export_file(
             version,
@@ -433,7 +429,6 @@ def send_user_reset_password_email(user_id):
 
 @app.task(bind=True)
 def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False, expansion=None):  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches,too-many-statements
-    export_task = None
     changelog_task = None
     autoexpand = True
 
@@ -444,10 +439,8 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
     instance = klass.objects.filter(id=obj_id).first()
 
     if is_source:
-        export_task = export_source
         changelog_task = source_version_compare
     elif is_collection:
-        export_task = export_collection
         changelog_task = collection_version_compare
         autoexpand = instance.should_auto_expand
 
@@ -508,11 +501,7 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
                 instance.update_children_counts(sync)
 
             if export:
-                task = Task.new(queue='default', username=instance.updated_by, name=export_task.__name__)
-                try:
-                    export_task.apply_async((obj_id,), queue=task.queue, task_id=task.id, persist_args=True)
-                except AlreadyQueued:
-                    task.delete()
+                instance.queue_export(instance.updated_by)
 
                 prev_version = instance.prev_version
                 if prev_version:

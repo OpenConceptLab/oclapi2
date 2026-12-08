@@ -1,6 +1,5 @@
 import logging
 
-from celery_once import AlreadyQueued
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError
@@ -25,7 +24,7 @@ from core.common.permissions import CanViewConceptDictionary, CanEditConceptDict
 from core.common.swagger_parameters import q_param, limit_param, sort_desc_param, sort_asc_param, \
     page_param, verbose_param, include_retired_param, updated_since_param, include_facets_header, compress_header, \
     canonical_url_param, all_versions_param
-from core.common.tasks import export_source, index_source_concepts, index_source_mappings, delete_source, \
+from core.common.tasks import index_source_concepts, index_source_mappings, delete_source, \
     generate_source_resources_checksums, source_version_compare
 from core.common.utils import parse_boolean_query_param, compact_dict_by_values, to_parent_uri, decode_string, \
     get_truthy_values
@@ -45,7 +44,6 @@ from core.sources.serializers import (
     SourceVersionSummaryVerboseSerializer, SourceSummaryFieldDistributionSerializer,
     SourceVersionSummaryFieldDistributionSerializer, SourceVersionMinimalSerializer)
 from core.tasks.mixins import TaskMixin, IndexingTaskMixin
-from core.tasks.models import Task
 from core.tasks.serializers import TaskBriefSerializer
 
 logger = logging.getLogger('oclapi')
@@ -577,17 +575,6 @@ class SourceVersionExportView(ConceptContainerExportMixin, SourceVersionBaseView
     entity = 'Source'
     permission_classes = (CanViewConceptDictionary, IsAuthenticated)
     serializer_class = SourceVersionExportSerializer
-
-    def handle_export_version(self):
-        version = self.get_object()
-        task = Task.new(queue='default', user=self.request.user, name=export_source.__name__)
-        try:
-            export_source.apply_async((version.id,), queue=task.queue, task_id=task.id)
-            return status.HTTP_202_ACCEPTED
-        except AlreadyQueued:
-            if task:
-                task.delete()
-            return status.HTTP_409_CONFLICT
 
 
 class SourceVersionExternalExportView(RepoExternalExportMixin, SourceVersionBaseView):

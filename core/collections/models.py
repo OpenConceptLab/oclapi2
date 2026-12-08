@@ -1,3 +1,4 @@
+import copy
 import json
 import logging
 from collections import Counter
@@ -526,6 +527,26 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
 
         return None
 
+    def wait_until_exportable(self):
+        """
+        Waits until its default expansion, which its export lists, is built. False when that build failed: its members
+        may be partial, so they aren't exported until a re-evaluation succeeds
+        """
+        expansion = self.expansion
+        if expansion:
+            expansion.wait_until_processed()
+            return not expansion.build_failed_at
+        return True
+
+    def get_servable_export_key_prefixes(self):
+        """Also those of its other expansions: it serves the export made from whichever is its default"""
+        prefixes = super().get_servable_export_key_prefixes()
+        version = copy.copy(self)
+        for uri in self.expansions.exclude(uri=self.expansion_uri or '').values_list('uri', flat=True):
+            version.expansion_uri = uri  # never saved: the paths of the files made from this expansion
+            prefixes += version.get_export_key_prefixes()
+        return prefixes
+
     @staticmethod
     def annotate_expansion_health(queryset):
         """Each version's default expansion's health state and whether it's current, in the same query"""
@@ -804,6 +825,11 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def get_brief_serializer(self):
         from core.collections.serializers import CollectionVersionMinimalSerializer, CollectionMinimalSerializer
         return CollectionMinimalSerializer if self.is_head else CollectionVersionMinimalSerializer
+
+    @staticmethod
+    def get_export_task_function():
+        from core.common.tasks import export_collection
+        return export_collection
 
     def get_export_task(self):
         return Task.find(name__iendswith='export_collection', args__contains=[self.id])
