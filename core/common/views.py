@@ -1585,6 +1585,8 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         return False
 
     def should_perform_es_search(self):
+        if not self.is_searchable:  # its list, its pages and its search stats come from its own queryset
+            return False
         sort_field, _ = self.get_sort_and_desc()
         return (
                 bool(self.get_search_string()) or

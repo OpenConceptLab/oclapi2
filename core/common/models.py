@@ -15,7 +15,7 @@ from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
 from django.db import models, IntegrityError, OperationalError, transaction
-from django.db.models import Value, Q, Count, Func, Exists, OuterRef
+from django.db.models import Value, Q, Count, Func, Exists, OuterRef, Subquery
 from django.db.models.expressions import CombinedExpression, F
 from django.utils import timezone
 from django.utils.functional import cached_property
@@ -1101,6 +1101,16 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         return super().versions.filter(
             organization_id=self.organization_id, user_id=self.user_id
         ).order_by('-created_at')
+
+    @classmethod
+    def annotate_prev_version_uri(cls, queryset):
+        """Each version's prev_version_uri, as prev_version reads it, in the list's own query"""
+        # one of organization_id and user_id is NULL, and NULL never equals, so the OR matches on the owner that is set
+        previous = cls.objects.filter(
+            Q(organization_id=OuterRef('organization_id')) | Q(user_id=OuterRef('user_id')),
+            mnemonic=OuterRef('mnemonic'), is_active=True, created_at__lte=OuterRef('created_at')
+        ).exclude(id=OuterRef('id')).order_by('-created_at')
+        return queryset.annotate(_prev_version_uri=Subquery(previous.values('uri')[:1]))
 
     def delete(self, using=None, keep_parents=False, force=False, sync=False):  # pylint: disable=arguments-differ
         from core.collections.models import Expansion
