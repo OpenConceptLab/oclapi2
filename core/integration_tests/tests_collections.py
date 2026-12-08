@@ -3301,11 +3301,16 @@ class CollectionVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
         Expansion.objects.filter(id=expansion.id).update(is_processing=False, build_failed_at=None)
         self.assert_v1_released(self.put_v1({'released': True}))
 
-    def test_put_released_409_while_any_expansion_with_its_default_url_is_built(self):
+    def test_put_released_with_two_expansions_at_its_default_url(self):
         built = self.set_v1_default_expansion(is_processing=False)
-        ExpansionFactory(collection_version=self.collection_v1, mnemonic=built.mnemonic, is_processing=True)
+        other = ExpansionFactory(collection_version=self.collection_v1, mnemonic=built.mnemonic, is_processing=True)
 
+        # it waits while either is built
         self.assert_v1_released(self.put_v1({'released': True}), released=False)
+
+        # the other's failure doesn't hold it: the first is the one read as its default, and rebuilt
+        Expansion.objects.filter(id=other.id).update(is_processing=False, build_failed_at=timezone.now())
+        self.assert_v1_released(self.put_v1({'released': True}))
 
     def test_put_released_with_expansion_url_409_when_the_new_default_failed_to_build(self):
         built = self.set_v1_default_expansion(is_processing=False)
