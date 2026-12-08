@@ -36,7 +36,7 @@ from core.collections.constants import (
     REFERENCE_SEARCH_OPTIONS_TOGGLE, SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION,
     DEFAULT_VALUESET_VERSION, PARAMETERS, VERSIONS_MATCH, MEMBERSHIP_BATCH_SIZE, PROPAGATED_TYPES,
     RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD, EXPANSION_MNEMONIC_TAKEN,
-    EXPANSION_MNEMONIC_RESERVED)
+    EXPANSION_MNEMONIC_RESERVED, EXPANSION_BUILD_QUEUED_IN_TRANSACTION_TOGGLE)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
 from core.collections import filters as database_filters
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
@@ -4645,10 +4645,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
             task = Task.new(queue='indexing', username=expansion.created_by, name=seed_children_to_expansion.__name__)
             if not builds_now:
-                # queued before it commits, so it's never committed without its build, which waits for the commit
-                expansion.hold_until_committed()
-                seed_children_to_expansion.apply_async(
-                    (expansion.id, index), queue=task.queue, task_id=task.id, persist_args=True)
+                def queue_build():
+                    seed_children_to_expansion.apply_async(
+                        (expansion.id, index), queue=task.queue, task_id=task.id, persist_args=True)
+                if cls.is_build_queued_in_transaction():
+                    # never committed without its build, which waits for the commit (no worker on older code does)
+                    expansion.hold_until_committed()
+                    queue_build()
+                else:
+                    transaction.on_commit(queue_build)
         if builds_now:
             seed_children_to_expansion(expansion.id, index)
 
@@ -4656,18 +4661,33 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def take_mnemonic(self, auto_mnemonic=None):
         """Its mnemonic, so its URL, settled under its version's lock: one its version's expansions use, active or not,
-        is refused. With auto_mnemonic it's the version's automatic expansion, returned instead if a seed made it"""
+        is refused. With auto_mnemonic it's the version's automatic expansion: an existing one is reused if it can be"""
         version = self.collection_version
         version.lock_for_new_expansion()
         expansions = Expansion.objects.filter(collection_version_id=version.id)
         if auto_mnemonic:
             existing = expansions.filter(mnemonic=auto_mnemonic).first()
-            if existing:
+            if existing and existing.is_reusable_as_automatic:
                 return existing
-            self.mnemonic = auto_mnemonic
+            if not existing:
+                self.mnemonic = auto_mnemonic
+            # else not one to reuse (a request named so before the name was the seed's, or a build maybe never
+            # queued), so this one is named by its id
         if self.mnemonic and expansions.filter(mnemonic=self.mnemonic).exists():
             raise ValidationError({'mnemonic': [EXPANSION_MNEMONIC_TAKEN.format(self.mnemonic)]})
         return None
+
+    @property
+    def is_reusable_as_automatic(self):
+        """Active with the automatic expansion's parameters; still building only if its build was queued before it was
+        committed (is_build_queued_in_transaction), else that build may never have been queued"""
+        parameters = ExpansionParameters.normalize_keys(self.parameters or {})
+        return self.is_active and (not parameters or parameters == default_expansion_parameters()) and (
+            not self.is_processing or self.is_build_queued_in_transaction())
+
+    @staticmethod
+    def is_build_queued_in_transaction():
+        return bool(Toggle.get(EXPANSION_BUILD_QUEUED_IN_TRANSACTION_TOGGLE))
 
     def get_id_mnemonic(self):
         """An unnamed one's mnemonic, under its version's lock: its id, with a suffix if another of its version's

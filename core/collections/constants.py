@@ -97,6 +97,8 @@ UNRESOLVED_ENTRY_IDS = ('version_id', 'via_versions')
 INTENSIONAL_REFERENCE_RESOURCE_VERSIONS_TOGGLE = 'INTENSIONAL_REFERENCE_RESOURCE_VERSIONS_TOGGLE'
 EXPANSION_LOCKED_REPO_VERSION_TOGGLE = 'EXPANSION_LOCKED_REPO_VERSION_TOGGLE'
 EXPANSION_HEALTH_TOGGLE = 'EXPANSION_HEALTH_TOGGLE'
+# on once every indexing worker waits for the commit before reading a new expansion's build
+EXPANSION_BUILD_QUEUED_IN_TRANSACTION_TOGGLE = 'EXPANSION_BUILD_QUEUED_IN_TRANSACTION_TOGGLE'
 # expansions an API request builds follow the rules FHIR's terminology operations need; FHIR's own always do
 EXPANSION_FHIR_RULES_TOGGLE = 'EXPANSION_FHIR_RULES_TOGGLE'
 # a reference's search options (excludeWildcard and the like, in either spelling) apply to its `q` and never match as
