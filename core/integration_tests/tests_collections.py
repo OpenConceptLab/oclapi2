@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import zipfile
 from datetime import timedelta
 
@@ -29,7 +30,7 @@ from core.common.tasks import export_collection, delete_s3_objects, add_referenc
     readd_references_to_expansion_on_references_removal
 from core.common.tests import OCLAPITestCase
 from core.integration_tests.tests_access_control import PrivateHeadVersionAccessMixin
-from core.common.utils import get_latest_dir_in_path, drop_version, get_export_key_pattern, write_export_file, \
+from core.common.utils import drop_version, get_export_key_pattern, write_export_file, \
     _write_export_file
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
@@ -4518,8 +4519,9 @@ class ExportCollectionTaskTest(OCLAPITestCase):
 
         export_collection(collection.id)  # pylint: disable=no-value-for-parameter
 
-        latest_temp_dir = get_latest_dir_in_path('/tmp/')
-        zipped_file = zipfile.ZipFile(latest_temp_dir + '/export.zip')
+        # the folder this export was written to: the newest one in /tmp can be another test's export
+        export_dir = os.path.dirname(s3_mock.upload_file.call_args.kwargs['file_path'])
+        zipped_file = zipfile.ZipFile(export_dir + '/export.zip')
         exported_data = json.loads(zipped_file.read('export.json').decode('utf-8'))
 
         self.assertEqual(
@@ -4567,13 +4569,13 @@ class ExportCollectionTaskTest(OCLAPITestCase):
 
         s3_upload_key = collection.version_export_path
         s3_mock.upload_file.assert_called_once_with(
-            key=s3_upload_key, file_path=latest_temp_dir + '/export.zip', binary=True,
+            key=s3_upload_key, file_path=export_dir + '/export.zip', binary=True,
             metadata={'ContentType': 'application/zip'}, headers={'content-type': 'application/zip'}
         )
         s3_mock.url_for.assert_called_once_with(s3_upload_key)
 
         import shutil
-        shutil.rmtree(latest_temp_dir)
+        shutil.rmtree(export_dir)
 
 
 class CollectionConceptsViewTest(OCLAPITestCase):
