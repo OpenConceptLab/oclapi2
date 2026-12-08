@@ -611,6 +611,70 @@ class ExpansionVersionListsTest(OCLTestCase):
         self.assertEqual(list(self.expansion.evaluated_source_versions.all()), [self.source])
         self.assertEqual(list(self.expansion.explicit_source_versions.all()), [])
 
+    def test_apply_writes_nothing_when_a_member_joined_a_version_since_the_build(self):
+        self.reference([self.member])
+        self.expansion.explicit_source_versions.set([self.v1])
+        lists = self.rebuild()
+        self.member.sources.add(self.release('v3'))
+
+        with self.assertRaises(RuntimeError):
+            lists.apply()
+
+        self.assertEqual(list(self.expansion.explicit_source_versions.all()), [self.v1])
+        self.assertEqual(list(self.expansion.evaluated_source_versions.all()), [])
+
+    def test_apply_writes_when_what_the_build_read_is_unchanged(self):
+        self.reference([self.member])
+        self.expansion.explicit_source_versions.set([self.v1])
+        lists = self.rebuild()
+
+        self.assertTrue(lists._reads)  # pylint: disable=protected-access
+        self.assertFalse(lists.reads_changed())
+        lists.apply()
+
+        self.assertEqual(list(self.expansion.evaluated_source_versions.all()), [self.v1])
+
+    def test_command_asks_the_lookups_again_only_to_apply(self):
+        self.reference([self.member])
+        self.expansion.explicit_source_versions.set([self.v1])
+        for apply, calls in ((False, 0), (True, 1)):
+            with self.subTest(apply=apply), patch.object(
+                    ExpansionVersionLists, 'reads_changed', autospec=True, return_value=False) as reads_changed:
+                call_command('rebuild_expansion_version_lists', self.expansion.uri, apply=apply, stdout=StringIO())
+
+            self.assertEqual(reads_changed.call_count, calls)
+
+    def test_command_only_changed_in_rebuilds_only_what_a_report_lists_as_changed_or_failed(self):
+        self.reference([self.member])
+        self.expansion.explicit_source_versions.set([self.v1])
+        with tempfile.TemporaryDirectory() as directory:
+            unchanged = os.path.join(directory, 'unchanged.jsonl')
+            with open(unchanged, 'w', encoding='utf-8') as file:
+                file.write(json.dumps({'id': self.expansion.id, 'changed': False}) + '\n\n')
+                file.write(json.dumps({'id': self.expansion.id + 1000, 'changed': True}) + '\n')
+            failed = os.path.join(directory, 'failed.jsonl')
+            with open(failed, 'w', encoding='utf-8') as file:
+                file.write(json.dumps({'id': self.expansion.id, 'error': 'ValueError: boom'}) + '\n')
+
+            out = StringIO()
+            call_command(
+                'rebuild_expansion_version_lists', all=True, apply=True, only_changed_in=[unchanged], stdout=out)
+            self.assertIn('"expansions": 0', out.getvalue())
+            self.assertEqual(list(self.expansion.explicit_source_versions.all()), [self.v1])
+
+            call_command(
+                'rebuild_expansion_version_lists', all=True, apply=True, only_changed_in=[unchanged, failed],
+                stdout=StringIO())
+
+        self.assertEqual(list(self.expansion.explicit_source_versions.all()), [])
+        self.assertEqual(list(self.expansion.evaluated_source_versions.all()), [self.v1])
+
+    def test_command_only_changed_in_goes_with_all(self):
+        with self.assertRaises(CommandError):
+            call_command(
+                'rebuild_expansion_version_lists', self.expansion.uri, only_changed_in=['report.jsonl'],
+                stdout=StringIO())
+
     def test_command_dry_run_reads_one_snapshot_and_apply_does_not(self):
         self.reference([self.member])
         for apply, calls in ((False, 1), (True, 0)):
