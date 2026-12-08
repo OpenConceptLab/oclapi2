@@ -1840,7 +1840,12 @@ class ExportSourceTaskTest(OCLAPITestCase):
         source = OrganizationSourceFactory()
         source_v1 = OrganizationSourceFactory(mnemonic=source.mnemonic, organization=source.organization, version='v1')
 
-        export_source.apply(args=(source_v1.id,), task_id='export-task-id')
+        # run with a task id but no worker: celery's tracer clears its Redis lock and closes the db connection
+        export_source.push_request(id='export-task-id')
+        try:
+            export_source.run(source_v1.id)
+        finally:
+            export_source.pop_request()
 
         export_dir = os.path.dirname(s3_mock.upload_file.call_args.kwargs['file_path'])
         with zipfile.ZipFile(export_dir + '/export.zip') as zipped_file:
