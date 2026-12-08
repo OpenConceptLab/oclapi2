@@ -34,19 +34,14 @@ class TaskBriefSerializer(ModelSerializer):
     def to_representation(self, instance):
         if instance.result_all:  # If the task completed, determine if there is an import task
             import_task = ImportTask.import_task_from_json(instance.result_all)
-            if import_task:  # adjust results based on the import task
+            if import_task:  # its subtasks still run: once they end, the task has the import's result (import_finisher)
                 if instance.state in states.READY_STATES and instance.state not in states.EXCEPTION_STATES:
-                    instance.result = import_task.model_dump_json(include={'json', 'report', 'detailed_summary'})
+                    import_task.set_result(instance)
                     instance.state = import_task.import_async_result.state
-                    if instance.state is states.PENDING:
+                    if instance.state not in states.READY_STATES:
                         instance.state = states.STARTED
-                    instance.finished_at = import_task.time_finished
                     if not instance.finished_at:
                         instance.updated_at = timezone.now()
-                    instance.summary = {'total': instance.json_result.get('summary').get('total'), 'processed':
-                                        instance.json_result.get('summary').get('processed'),
-                                        'failed': instance.json_result.get('summary').get('failed'),
-                                        'dependencies': instance.json_result.get('summary').get('dependencies')}
 
         ret = super().to_representation(instance)
         return ret
@@ -56,7 +51,8 @@ class TaskListSerializer(TaskBriefSerializer):
     class Meta:
         model = Task
         fields = TaskBriefSerializer.Meta.fields + (
-            'created_at', 'started_at', 'finished_at', 'runtime', 'summary', 'children', 'message'
+            'created_at', 'started_at', 'finished_at', 'runtime', 'summary', 'children', 'message',
+            'file_name'
         )
 
 
