@@ -14,7 +14,7 @@ from core.collections.tests.factories import OrganizationCollectionFactory, Expa
 from core.collections.version_lists import ExpansionVersionLists
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
-from core.common.utils import drop_version
+from core.common.utils import drop_version, one_snapshot
 from core.concepts.tests.factories import ConceptFactory
 from core.mappings.tests.factories import MappingFactory
 from core.sources.tests.factories import OrganizationSourceFactory
@@ -573,6 +573,40 @@ class ExpansionVersionListsTest(OCLTestCase):
 
         self.assertEqual(list(self.expansion.explicit_source_versions.all()), [self.v1])
         self.assertEqual(list(self.expansion.evaluated_source_versions.all()), [self.v2])
+
+    def test_apply_writes_nothing_when_a_member_left_a_version_since_the_build(self):
+        # a source edit, which changes neither the expansion's members nor its references
+        self.reference([self.member])
+        self.expansion.explicit_source_versions.set([self.v1])
+        lists = self.rebuild()
+        self.member.sources.remove(self.v1)
+
+        with self.assertRaises(RuntimeError):
+            lists.apply()
+
+        self.assertEqual(list(self.expansion.explicit_source_versions.all()), [self.v1])
+        self.assertEqual(list(self.expansion.evaluated_source_versions.all()), [])
+
+    def test_apply_writes_nothing_when_another_version_became_latest_since_the_build(self):
+        self.reference([self.member])
+        self.expansion.explicit_source_versions.set([self.v1])
+        lists = self.rebuild()
+        self.member.unmark_latest_version(index=False)
+
+        with self.assertRaises(RuntimeError):
+            lists.apply()
+
+        self.assertEqual(list(self.expansion.explicit_source_versions.all()), [self.v1])
+
+    def test_command_dry_run_reads_one_snapshot_and_apply_does_not(self):
+        self.reference([self.member])
+        for apply, calls in ((False, 1), (True, 0)):
+            with self.subTest(apply=apply), patch(
+                    'core.common.management.commands.rebuild_expansion_version_lists.one_snapshot',
+                    wraps=one_snapshot) as snapshot:
+                call_command('rebuild_expansion_version_lists', self.expansion.uri, apply=apply, stdout=StringIO())
+
+            self.assertEqual(snapshot.call_count, calls)
 
     def value_set_release(self):
         value_set = OrganizationCollectionFactory()

@@ -9,6 +9,8 @@ from core.collections.models import (
     Collection, CollectionReference, Expansion, ExpansionParameters, ReferencedConcept, ReferencedMapping)
 from core.common.constants import HEAD
 from core.common.utils import drop_version
+from core.concepts.models import Concept
+from core.mappings.models import Mapping
 
 EXPLICIT_SOURCES = 'explicit_source_versions'
 EVALUATED_SOURCES = 'evaluated_source_versions'
@@ -228,7 +230,23 @@ class ExpansionVersionLists:
                 for relation in self.RELATIONS},
             'references': set(self.expansion.collection_version.references.values_list('id', flat=True)),
             'members': self.get_member_summary(),
+            'memberships': self.get_membership_summary(),
         }
+
+    def get_membership_summary(self):
+        """What the rebuild reads of its references' members beyond the expansion: the repo versions holding each
+        version of them, and which version is latest. A source edit changes it without touching the expansion"""
+        summary = {}
+        for through, klass in ((ReferencedConcept, Concept), (ReferencedMapping, Mapping)):
+            field = klass.__name__.lower()
+            versions = klass.objects.filter(versioned_object_id__in=through.objects.filter(
+                reference__collection_id=self.expansion.collection_version_id).values(f'{field}__versioned_object_id'))
+            summary[field] = {
+                'holders': klass.sources.through.objects.filter(**{f'{field}__in': versions}).aggregate(
+                    count=Count('id'), id_sum=Sum('id')),
+                'latest': versions.filter(is_latest_version=True).aggregate(count=Count('id'), id_sum=Sum('id')),
+            }
+        return summary
 
     @staticmethod
     def get_ids(lists):
@@ -723,7 +741,6 @@ class ExpansionVersionLists:
 
     def get_pinned_holders(self, before, after):
         """Per concept member, the live releases holding it that either set of lists pins"""
-        from core.concepts.models import Concept
         pinned = set().union(*(
             lists[relation] for lists in (before, after) for relation in (EXPLICIT_SOURCES, EVALUATED_SOURCES)))
         member_ids = self.expansion.concepts.through.objects.filter(expansion_id=self.expansion.id).values('concept_id')
@@ -744,7 +761,6 @@ class ExpansionVersionLists:
 
     def count_unpinned_changes(self, unpinned):
         """Of the members pinned on one side only, those whose newest live release isn't the pinned one"""
-        from core.concepts.models import Concept
         if not unpinned:
             return 0
         newest = dict(Concept.sources.through.objects.filter(
@@ -753,7 +769,8 @@ class ExpansionVersionLists:
         return sum(1 for concept_id, source_id in unpinned.items() if newest.get(concept_id) != source_id)
 
     def apply(self):
-        """Writes the rebuilt lists; nothing, if its lists, references or members changed since build"""
+        """Writes the rebuilt lists; nothing, if its lists, references, members or their repo versions changed since
+        build"""
         with transaction.atomic():
             if self.get_state() != self.built_from:
                 raise RuntimeError(f'{self.expansion.uri} changed since it was rebuilt; nothing was written')
