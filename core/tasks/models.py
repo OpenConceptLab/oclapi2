@@ -15,6 +15,7 @@ from pydash import get
 from core.celery import app
 from core.common.constants import SUPER_ADMIN_USER_ID
 from core.common.utils import get_bulk_import_celery_once_lock_key
+from core.importers.constants import IMPORT_STOPPED_WHILE_PREPARED
 from core.side_effects import refuse
 
 
@@ -33,6 +34,7 @@ class Task(models.Model):
     traceback = models.TextField(null=True, blank=True)
     retry = models.IntegerField(default=0)
     queue = models.TextField(default='default')
+    file_name = models.TextField(null=True, blank=True)  # an import's
     created_by = models.ForeignKey(
         'users.UserProfile',
         on_delete=models.CASCADE,
@@ -120,6 +122,24 @@ class Task(models.Model):
         self.traceback = traceback_info
         self.save()
         return self
+
+    @classmethod
+    def fail_lost_import(cls, task_id, exception):
+        """
+        An import whose own task's process was lost fails, rather than staying STARTED: Task.on_failure, which runs in
+        that process, can't record it.
+        """
+        with transaction.atomic():
+            # only one it hadn't ended: its process can be lost after it recorded its result, and the import ended
+            task = cls.objects.select_for_update().filter(id=task_id, state__in=(PENDING, STARTED)).first()
+            if task:
+                message = IMPORT_STOPPED_WHILE_PREPARED.format(exception)
+                # with any plan it recorded, by which import_finisher ends the import if it queued its subtasks
+                result = task.result_all if isinstance(task.result_all, dict) else {}
+                task.result = json.dumps({**result, 'detailed_summary': message, 'report': message}, default=str)
+                task.state = FAILURE
+                task.finished_at = timezone.now()
+                task.record_exception(exception)
 
     def save_common(self, args, kwargs, einfo=None):  # pylint: disable=unused-argument
         self.kwargs = kwargs or self.kwargs

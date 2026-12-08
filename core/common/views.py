@@ -33,6 +33,7 @@ from core.common.constants import SEARCH_PARAM, LIST_DEFAULT_LIMIT, CSV_DEFAULT_
     CANONICAL_URL_REQUEST_PARAM, CHECKSUMS_PARAM, ACCESS_TYPE_NONE, HTTP_COMPRESS_HEADER, FACET_SIZE
 from core.common.exceptions import Http400
 from core.common.mixins import PathWalkerMixin, SourceChildMixin
+from core.common.models import ConceptContainerModel
 from core.common.permissions import CanViewConceptDictionary
 from core.common.search import CustomESSearch, EXACT_OWNER_FIELD
 from core.common.serializers import RootSerializer
@@ -262,6 +263,8 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
 
     def filter_queryset_by_public_access(self, queryset):
         user = self.request.user
+        if issubclass(queryset.model, ConceptContainerModel):  # a version shows only with its HEAD
+            return queryset.model.get_viewable(queryset, user)
 
         if get(user, 'is_anonymous'):
             return queryset.exclude(public_access=ACCESS_TYPE_NONE)
@@ -659,13 +662,13 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
             if self.kwargs.get('version') == LATEST:
                 if is_source_specified:
                     from core.sources.models import Source
-                    version = Source.find_latest_released_version_by(
-                        {**params, 'mnemonic': self.kwargs['source']})
+                    version = Source.find_latest_release_for(
+                        {**params, 'mnemonic': self.kwargs['source']}, self.request.user)
                     filters['source_version'] = get(version, 'version')
                 elif is_collection_specified:
                     from core.collections.models import Collection
-                    version = Collection.find_latest_released_version_by(
-                        {**params, 'mnemonic': self.kwargs['collection']})
+                    version = Collection.find_latest_release_for(
+                        {**params, 'mnemonic': self.kwargs['collection']}, self.request.user)
                     filters['collection_version'] = get(version, 'version')
             elif is_collection_specified and 'expansion' not in self.kwargs and (
                     is_version_specified or 'reference' not in self.kwargs):
@@ -825,6 +828,7 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         if not get(self.request.user, 'is_authenticated'):
             facets.pop('updatedBy', None)
         self.keep_collection_facets_viewable(facets, search)
+        self.keep_source_version_facet_viewable(facets, search)
         self.keep_repo_facets_viewable(facets, search)
         return facets
 
@@ -845,24 +849,67 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         if not present or viewable is None:
             return
         urls = self.get_viewable_collection_facet_urls(present, collections, viewable)
-        counts = {}
-        if urls:
-            search = (search or self.get_facets_search()).extra(size=0).params(request_timeout=ES_REQUEST_TIMEOUT)
-            retired_criterion = self.get_retired_criterion()  # the facets count within it (get_facets)
-            if retired_criterion is not None:
-                search = search.filter(retired_criterion)
-            search.aggs.bucket('viewable', 'filters', filters={
-                str(i): Q('terms', **{self.collection_url_facets[facet]: sorted(values)})
-                for i, ((facet, _), values) in enumerate(urls.items())})
-            try:
-                buckets = search.execute().aggregations.viewable.buckets
-            except TransportError as ex:  # pragma: no cover
-                raise Http400(detail=get(ex, 'info') or get(ex, 'error') or str(ex)) from ex
-            counts = {key: buckets[str(i)].doc_count for i, key in enumerate(urls)}
+        counts = self.count_facet_matches({
+            (facet, name): Q('terms', **{self.collection_url_facets[facet]: sorted(values)})
+            for (facet, name), values in urls.items()}, search)
         for facet in present:
-            facets[facet] = sorted(
-                [(name, count, False) for (_facet, name), count in counts.items() if _facet == facet and count],
-                key=lambda bucket: (-bucket[1], bucket[0]))[:FACET_SIZE]
+            facets[facet] = self.sort_facet_buckets(
+                [(name, count, False) for (_facet, name), count in counts.items() if _facet == facet])
+
+    def count_facet_matches(self, criteria, search=None):
+        """
+        How many of the search's matches each of these criteria has, by its key, in one request: counted as the facets
+        count, within the retired rule. `search`: get_facets_search's.
+        """
+        if not criteria:
+            return {}
+        search = (search or self.get_facets_search()).extra(size=0).params(request_timeout=ES_REQUEST_TIMEOUT)
+        retired_criterion = self.get_retired_criterion()  # the facets count within it (get_facets)
+        if retired_criterion is not None:
+            search = search.filter(retired_criterion)
+        search.aggs.bucket(
+            'viewable', 'filters', filters={str(i): criterion for i, criterion in enumerate(criteria.values())})
+        try:
+            buckets = search.execute().aggregations.viewable.buckets
+        except TransportError as ex:  # pragma: no cover
+            raise Http400(detail=get(ex, 'info') or get(ex, 'error') or str(ex)) from ex
+        return {key: buckets[str(i)].doc_count for i, key in enumerate(criteria)}
+
+    @staticmethod
+    def sort_facet_buckets(buckets):
+        return sorted(
+            [bucket for bucket in buckets if bucket[1]], key=lambda bucket: (-bucket[1], bucket[0]))[:FACET_SIZE]
+
+    def keep_source_version_facet_viewable(self, facets, search=None):
+        """
+        The source_version facet counts the matches in each source version name, whichever source's, as the index has
+        them. A name of no version the requester can view is left out. One that a version they can't view has too counts
+        only the matches in the others', by source and owner as their URLs and the index name them, in one more request.
+        Outside a collection, a search matches nothing of a source whose HEAD they can't view, so its versions don't add
+        to that request.
+        """
+        from core.sources.models import Source
+        buckets = facets.get('source_version')
+        if not buckets:
+            return
+        names = {name for name, _, _ in buckets}
+        in_collection = 'collection' in self.kwargs
+        if not in_collection or self.get_search_visibility_criteria() is not None:
+            names.discard(HEAD)  # the search matches only what's in a HEAD they can view
+        by_access = Source.get_version_names_by_access(names, self.request.user, in_collection)
+        if by_access is None:
+            return
+        shown, hidden = by_access
+        counts = {
+            **{name: 0 for name in names - shown},
+            **self.count_facet_matches({
+                version: Q('term', source_version=version) & ~Q('bool', should=[
+                    Q('term', owner_type=owner_type) & Q('term', owner=owner) & Q('terms', source=sorted(sources))
+                    for (owner_type, owner), sources in hidden[version].items()])
+                for version in sorted(shown & hidden.keys())}, search)}
+        if counts:
+            facets['source_version'] = self.sort_facet_buckets(
+                [(name, counts.get(name, count), selected) for name, count, selected in buckets])
 
     # the facets that name repositories, by what they hold: their names, their owners' names or their URLs
     repo_name_facets = {
@@ -1163,7 +1210,8 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         owner = {'organization__mnemonic': kwargs['org']} if 'org' in kwargs else {'user__username': self.url_username}
         version = kwargs.get('version') or HEAD
         if version == LATEST:
-            collection = Collection.find_latest_released_version_by({**owner, 'mnemonic': kwargs['collection']})
+            collection = Collection.find_latest_release_for(
+                {**owner, 'mnemonic': kwargs['collection']}, self.request.user)
         else:
             collection = Collection.objects.filter(**owner, mnemonic=kwargs['collection'], version=version).first()
         if not collection:
@@ -1211,6 +1259,7 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         if ((self.is_concept_container_document_model() or self.is_repo_document_model()) and
                 self.request.query_params.get('allVersions', None) in TRUTHY):
             default_filters.pop('version', None)
+            results = self.exclude_versions_hidden_by_head(results)
         if self.is_user_document() and not self.should_include_inactive():
             # excludes rather than requires, so a profile indexed without the field yet still shows
             results = results.exclude('term', is_active=False)
@@ -1250,6 +1299,21 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         } if ignore_retired_filter else None)
         if faceted_criterion:
             results = results.filter(faceted_criterion)
+        return results
+
+    def exclude_versions_hidden_by_head(self, results):
+        """
+        A version's document holds its own access, which it keeps when its HEAD is made private, so a search of every
+        version leaves out, by id, those that only their HEAD hides from the requester. Hits, counts and facets alike.
+        """
+        from core.collections.models import Collection
+        from core.sources.models import Source
+        for model in (Source, Collection):
+            ids = model.get_version_ids_hidden_by_head(self.request.user)
+            if ids is None:
+                return results
+            if ids:
+                results = results.exclude(Q('term', repo_type=model.OBJECT_TYPE) & Q('ids', values=ids))
         return results
 
     def is_canonical_specified(self):
@@ -1713,7 +1777,7 @@ class SourceChildCommonBaseView(BaseAPIView):
         self.url_versions = []
         for mnemonic in mnemonics:
             repo_versions = Source.get_url_versions(
-                mnemonic, self.kwargs.get('version'), self.get_parent_owner_filters())
+                mnemonic, self.kwargs.get('version'), self.get_parent_owner_filters(), request.user)
             if repo_versions is None:
                 raise Http404()
             self.url_versions += repo_versions
@@ -1756,8 +1820,8 @@ class SourceChildCommonBaseView(BaseAPIView):
             head = Source.get_version(mnemonic, HEAD, owner_filters)
             if not head:
                 continue
-            repo_version = Source.find_latest_released_version_by(
-                {**owner_filters, 'mnemonic': mnemonic}) if version == LATEST else Source.get_version(
+            repo_version = Source.find_latest_release_for(
+                {**owner_filters, 'mnemonic': mnemonic}, request.user) if version == LATEST else Source.get_version(
                 mnemonic, version, owner_filters)
             if not repo_version and version != LATEST:
                 raise Http404()
@@ -1821,9 +1885,9 @@ class SourceChildCommonBaseView(BaseAPIView):
                 continue  # nothing to read; a search reads the name as a facet
             repo_version = None
             if version not in [None, HEAD]:
-                repo_version = Collection.find_latest_released_version_by(
-                    {**owner_filters, 'mnemonic': mnemonic}) if version == LATEST else Collection.get_version(
-                    mnemonic, version, owner_filters)
+                repo_version = Collection.find_latest_release_for(
+                    {**owner_filters, 'mnemonic': mnemonic}, request.user
+                ) if version == LATEST else Collection.get_version(mnemonic, version, owner_filters)
                 if not repo_version and version != LATEST:
                     raise Http404()
             for viewed in compact([head, repo_version]):

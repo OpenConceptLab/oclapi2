@@ -1,3 +1,4 @@
+import copy
 import json
 import logging
 from collections import Counter
@@ -33,7 +34,8 @@ from core.collections.constants import (
     EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS,
     VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT, UNRESOLVED_ENTRY_IDS,
     REFERENCE_SEARCH_OPTIONS_TOGGLE, SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION,
-    DEFAULT_VALUESET_VERSION, PARAMETERS, VERSIONS_MATCH, MEMBERSHIP_BATCH_SIZE, PROPAGATED_TYPES)
+    DEFAULT_VALUESET_VERSION, PARAMETERS, VERSIONS_MATCH, MEMBERSHIP_BATCH_SIZE, PROPAGATED_TYPES,
+    RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
 from core.collections import filters as database_filters
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
@@ -444,6 +446,12 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def expansions_count(self):
         return self.expansions.count()
 
+    @staticmethod
+    def get_expansions_concepts_queryset(expansions, params):
+        """The concepts in any of `expansions`, from whichever source, filtered by a concept list's `params`."""
+        concept_ids = Expansion.concepts.through.objects.filter(expansion__in=expansions).values('concept_id')
+        return Concept.get_base_queryset({**params, 'collection': None, 'version': None}).filter(id__in=concept_ids)
+
     def delete(self, using=None, keep_parents=False, force=False, sync=False):
         """
         The concepts and mappings in a deleted version's expansions (every version's, when HEAD is deleted) keep its
@@ -547,6 +555,50 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             return self.expansions.filter(uri=self.expansion_uri).first()
 
         return None
+
+    def release_waits_for_expansion(self, expansion_uri=None):
+        """
+        Why releasing it waits for its default expansion, or None: a version is released only once that's built. A
+        version being made waits when it will build one. A saved one waits while its default expansion (its own, or the
+        one expansion_uri names, which it's being given; '' for none) is processing, or until it's rebuilt when its last
+        build failed, or with none, while it expands itself and its seed, which makes that expansion, is still running
+        """
+        if not self.id:
+            return RELEASE_WAITS_FOR_EXPANSION if self.should_auto_expand else None
+        if expansion_uri is None:
+            expansion_uri = self.expansion_uri
+        if expansion_uri:
+            # every expansion with its URL, in one read; the first is the one read as its default, and rebuilt
+            states = list(self.expansions.filter(uri=expansion_uri).order_by('id').values_list(
+                'is_processing', 'build_failed_at'))
+            if any(is_processing for is_processing, _ in states):  # a rebuild too, until it ends
+                return RELEASE_WAITS_FOR_EXPANSION
+            return RELEASE_WAITS_FOR_REBUILD if states and states[0][1] else None
+        # is_processing leaves only the tasks still running, among which an export builds no expansion
+        if self.should_auto_expand and self.is_processing and Task.objects.filter(
+                id__in=self._background_process_ids, name__iendswith='seed_children_to_new_version').exists():
+            return RELEASE_WAITS_FOR_EXPANSION
+        return None
+
+    def wait_until_exportable(self):
+        """
+        Waits until its default expansion, which its export lists, is built. False when that build failed: its members
+        may be partial, so they aren't exported until a re-evaluation succeeds
+        """
+        expansion = self.expansion
+        if expansion:
+            expansion.wait_until_processed()
+            return not expansion.build_failed_at
+        return True
+
+    def get_servable_export_key_prefixes(self):
+        """Also those of its other expansions: it serves the export made from whichever is its default"""
+        prefixes = super().get_servable_export_key_prefixes()
+        version = copy.copy(self)
+        for uri in self.expansions.exclude(uri=self.expansion_uri or '').values_list('uri', flat=True):
+            version.expansion_uri = uri  # never saved: the paths of the files made from this expansion
+            prefixes += version.get_export_key_prefixes()
+        return prefixes
 
     @staticmethod
     def annotate_expansion_health(queryset):
@@ -840,6 +892,11 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def get_brief_serializer(self):
         from core.collections.serializers import CollectionVersionMinimalSerializer, CollectionMinimalSerializer
         return CollectionMinimalSerializer if self.is_head else CollectionVersionMinimalSerializer
+
+    @staticmethod
+    def get_export_task_function():
+        from core.common.tasks import export_collection
+        return export_collection
 
     def get_export_task(self):
         return Task.find(name__iendswith='export_collection', args__contains=[self.id])
@@ -3121,10 +3178,10 @@ class CollectionReference(models.Model):
         data = []
         if system_versions:
             from core.sources.serializers import SourceVersionListSerializer
-            data += SourceVersionListSerializer(system_versions, many=True).data
+            data += SourceVersionListSerializer(system_versions, many=True, context={'user': user}).data
         if valueset_versions:
             from core.collections.serializers import CollectionVersionListSerializer
-            data += CollectionVersionListSerializer(valueset_versions, many=True).data
+            data += CollectionVersionListSerializer(valueset_versions, many=True, context={'user': user}).data
         return data
 
     @property
