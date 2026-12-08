@@ -754,6 +754,13 @@ class MinIOTest(TestCase):
         self.assertEqual(
             url.replace('https://', 'http://'), "http://localhost/bucket/test-file.txt")
 
+    @patch("core.services.storages.cloud.minio.settings.MINIO_EXTERNAL_ENDPOINT", "files.example.org:9000")
+    @patch("core.services.storages.cloud.minio.Minio", Mock())
+    def test_public_url_for_uses_the_external_endpoint(self):
+        self.assertEqual(
+            MinIO().public_url_for('test-file.txt').replace('https://', 'http://'),
+            'http://files.example.org:9000/bucket/test-file.txt')
+
     @patch("core.services.storages.cloud.minio.Minio")
     def test_fetch_keys(self, mock_minio_client):
         # Mock list_objects method
