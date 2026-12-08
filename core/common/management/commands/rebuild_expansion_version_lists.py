@@ -82,8 +82,11 @@ class Command(BaseCommand):
         ids = set()
         for path in paths:
             with open(path, encoding='utf-8') as file:
-                for line in file:
-                    report = json.loads(line) if line.strip() else {}
+                for number, line in enumerate(file, 1):
+                    try:
+                        report = json.loads(line) if line.strip() else {}
+                    except json.JSONDecodeError as error:
+                        raise CommandError(f'{path}:{number}: not a report line') from error
                     if report.get('changed') or report.get('error'):
                         ids.add(report['id'])
         return ids
