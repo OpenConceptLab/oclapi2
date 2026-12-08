@@ -14,7 +14,7 @@ intentionally NOT implemented here.
 """
 
 from datetime import date
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from django.conf import settings
 
@@ -61,6 +61,10 @@ class ChangelogMarkdownGenerator:
         self._v1_meta = self.meta.get('version1', {})
         self._v2_meta = self.meta.get('version2', {})
         self._source_prefix = self._extract_source_prefix(self._v2_meta.get('uri', ''))
+        self._shared_concepts = {
+            label: info for section in self.concepts.values() if isinstance(section, dict)
+            for label, info in section.items() if label.startswith('/')
+        }
         self._mapping_collections_cache = None
         self._changed_mapping_rows_cache = None
         self.is_enriched = self._detect_enrichment()
@@ -875,13 +879,13 @@ class ChangelogMarkdownGenerator:
         normalized = dict(mapping or {})
         if mapping_id and not normalized.get('id'):
             normalized['id'] = mapping_id
-        if from_concept and not normalized.get('from_concept'):
+        if from_concept and (from_concept.startswith('/') or not normalized.get('from_concept')):
             normalized['from_concept'] = from_concept
         return normalized
 
     def _add_mapping_to_collection(self, collection, mapping, mapping_id=None, from_concept=None):
         normalized = self._normalize_mapping(mapping, mapping_id=mapping_id, from_concept=from_concept)
-        key = normalized.get('id') or (
+        key = normalized.get('id') and f'{normalized.get("source") or ""}{normalized["id"]}' or (
             f'{from_concept or ""}:{normalized.get("to_source") or ""}:'
             f'{normalized.get("to_concept") or ""}:{normalized.get("map_type") or ""}'
         )
@@ -1131,6 +1135,21 @@ class ChangelogMarkdownGenerator:
         except (ValueError, IndexError):
             return ''
 
+    def _shared_concept_url(self, label, version_uri):
+        """The compared revision, addressed through the compared version and the source, for a shared id."""
+        source_uri, mnemonic = label.strip('/').rsplit('/concepts/', 1)
+        info = self._shared_concepts.get(label) or {}
+        v1_uri, v2_uri = self._v1_meta.get('uri', ''), self._v2_meta.get('uri', '')
+        url = info.get('version_url') or label
+        if label in (self.concepts.get('removed') or {}):
+            version_uri = v1_uri
+        elif info.get('prev_version_url') and version_uri == v1_uri != v2_uri:
+            url = info['prev_version_url']
+        elif info:
+            version_uri = v2_uri
+        revision = url[len(label):] if url.startswith(label) else ''
+        return f'{version_uri}concepts/{quote(mnemonic, safe="")}/{revision}?uri=/{source_uri}/'
+
     def _concept_link(self, concept_id, version_uri=None):
         """
         Link to a concept, scoped to the specific source version being diffed
@@ -1141,16 +1160,16 @@ class ChangelogMarkdownGenerator:
         """
         if not concept_id:
             return ''
+        # Prefer the TermBrowser (WEB_URL, hash-routed) so readers land on a
+        # browsable page; the API URL requires token auth in a browser.
+        web_base = getattr(settings, 'WEB_URL', None)
+        base = f'{web_base.rstrip("/")}/#' if web_base else getattr(settings, 'API_BASE_URL', '')
         version_uri = version_uri if version_uri is not None else self._v2_meta.get('uri', '')
+        if concept_id.startswith('/'):  # an address, where several sources share the id
+            parts = concept_id.strip('/').split('/')
+            return f'[#{parts[-1]} ({parts[1]}/{parts[3]})]({base}{self._shared_concept_url(concept_id, version_uri)})'
         if version_uri:
-            # Prefer the TermBrowser (WEB_URL, hash-routed) so readers land on a
-            # browsable page; the API URL requires token auth in a browser.
-            web_base = getattr(settings, 'WEB_URL', None)
-            if web_base:
-                url = f'{web_base.rstrip("/")}/#{version_uri}concepts/{concept_id}/'
-            else:
-                url = f'{getattr(settings, "API_BASE_URL", "")}{version_uri}concepts/{concept_id}/'
-            return f'[#{concept_id}]({url})'
+            return f'[#{concept_id}]({base}{version_uri}concepts/{concept_id}/)'
         return f'#{concept_id}'
 
     @staticmethod

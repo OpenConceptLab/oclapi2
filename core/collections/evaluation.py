@@ -4,13 +4,16 @@ from contextlib import contextmanager
 
 from django.db import connection, connections, transaction, OperationalError, DEFAULT_DB_ALIAS
 from django.db.models import F
+from django.db.models.functions import Lower
+from django.db.models.lookups import In
 from django.utils.functional import cached_property
 from elastic_transport import ConnectionTimeout
 from psycopg2 import errorcodes
 from psycopg2.extensions import TRANSACTION_STATUS_INERROR
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE
-from core.common.utils import is_canonical_uri, decode_string, drop_version
+from core.common.models import ReferenceResolution
+from core.common.utils import is_canonical_uri, decode_string, drop_version, split_canonical
 from core.side_effects import refusing_side_effects, refuse, DeadlineExceeded, current_deadline
 from core.toggles.models import Toggle
 
@@ -86,7 +89,9 @@ class ExpansionEvaluation:
     read when first asked, so on one deployment a FHIR evaluation, which passes True, and an API request each get
     their own.
 
-    resolution: the ReferenceResolution stored repositories resolve under; None for the default rules.
+    resolution: the ReferenceResolution stored repositories resolve under; None for the default rules, which follow
+    the version rules (wildcards, a declared version algorithm) when fhir_rules does. A resolution given decides its
+    own version rules.
 
     caller: the user a request-time evaluation answers. What it resolves and what each reference finds is what they
     can view, not what the reference's creator can. None, or an anonymous user: public content only.
@@ -96,6 +101,8 @@ class ExpansionEvaluation:
     is_request_time = False
     deadline = None  # time.monotonic() by which a request-time evaluation ends
     answers_caller = False  # while open at request time for its caller (at_request_time's for_caller)
+    # the collection versions being evaluated under it, outermost first, as one's imports are (ValueSetImports)
+    import_chain = ()
 
     def __init__(self, fhir_rules=None, resolution=None, caller=None):
         self._fhir_rules = fhir_rules
@@ -103,9 +110,30 @@ class ExpansionEvaluation:
         self.caller = caller if getattr(caller, 'is_authenticated', False) else None
         self.own_expansion_ids = set()  # those built under it at request time (Expansion.build_at_request_time)
         self.viewable = {}  # (version class, version id, viewer id): what can_view answered while it's open
+        self.built = {}  # expansion id: the version parameters it was built under at request time under this
+        self.imports = {}  # (collection version id, parameters): an import evaluated at request time under this
+
+    def has_own(self, klass, url):  # pylint: disable=unused-argument
+        """
+        Whether it resolves `url`, for a repository of `klass`, to content of its own ahead of OCL's stored content:
+        none here; a subclass's own (a canonical a request carries). A stored expansion that used a repository at that
+        URL, or couldn't resolve it, is evaluated again rather than read when imported (ValueSetImports).
+        """
+        return False
 
     @contextmanager
-    def at_request_time(self, seconds, for_caller=True):
+    def importing(self, chain):
+        """While an import is evaluated under it: `chain`, the collection version ids being evaluated, outermost first,
+        the import last, so an import leading back to one of them loops"""
+        outer = self.import_chain
+        self.import_chain = tuple(chain)
+        try:
+            yield
+        finally:
+            self.import_chain = outer
+
+    @contextmanager
+    def at_request_time(self, seconds=None, for_caller=True):
         """
         Open for one request: in a transaction rolled back when it closes, so nothing it writes is kept, with side
         effects refused (core.side_effects: tasks, cache and search index writes, and on_commit hooks, which the
@@ -114,14 +142,20 @@ class ExpansionEvaluation:
         check it (check_deadline), and so does closing. Running out raises EvaluationTooCostly, once rolled back. It
         evaluates only expansions built under it (Expansion.build_at_request_time), at once, unindexed, with no
         write-back, health marks or tasks, and in what its caller can view. It doesn't open (EvaluationUnavailable)
-        once a link table's sequence reaches LINK_SEQUENCE_LIMIT, or can't be read. Not `for_caller`, it answers no
-        caller, as when an expansion built outside a request evaluates in it only so that nothing is kept: what each
+        once a link table's sequence reaches LINK_SEQUENCE_LIMIT, or can't be read. With no `seconds` it has no
+        deadline of its own, as when an expansion built outside a request evaluates an import
+        (ValueSetImports): one it opens within still applies. Not `for_caller`, it answers no caller, as when
+        an expansion built outside a request evaluates in it only so that nothing is kept (that case too): what each
         reference finds is what its creator can view, as outside a request, and nothing is hidden or refused for the
         caller.
         """
         outer = current_deadline()  # one this opens within: its own can't end later
         outer_answers = self.answers_caller
-        self.deadline = time.monotonic() + seconds if outer is None else min(time.monotonic() + seconds, outer)
+        built, imports = dict(self.built), dict(self.imports)  # what it builds while open is gone once it closes
+        if seconds is None:
+            self.deadline = outer
+        else:
+            self.deadline = time.monotonic() + seconds if outer is None else min(time.monotonic() + seconds, outer)
         try:
             with transaction.atomic(), refusing_side_effects(lambda: self.deadline), \
                     connection.execute_wrapper(self.within_deadline), refusing_on_commit():
@@ -149,6 +183,7 @@ class ExpansionEvaluation:
             raise EvaluationTooCostly() from ex
         finally:
             self.deadline = None
+            self.built, self.imports = built, imports
 
     def within_deadline(self, execute, sql, params, many, context):
         """
@@ -244,6 +279,11 @@ class ExpansionEvaluation:
             return bool(Toggle.get(EXPANSION_FHIR_RULES_TOGGLE))
         return self._fhir_rules
 
+    @property
+    def knows_fhir_rules(self):
+        """Whether asking fhir_rules reads nothing: its caller gave it, or it was read already"""
+        return self._fhir_rules is not None or 'fhir_rules' in self.__dict__
+
     def resolve(self, klass, url, namespace=None, version=None):
         """
         (repo version, registry entry) for what a reference, a value set or a system-version entry names, with the
@@ -251,7 +291,26 @@ class ExpansionEvaluation:
         the shared resolver, which with the URL registry on answers a canonical with no registry entry as unresolved
         without asking its resolution. What a version found here may give is decided apart (can_view, hides).
         """
-        return klass.resolve_reference_expression(url, namespace, version, resolution=self.resolution)
+        return klass.resolve_reference_expression(
+            url, namespace, version, resolution=self.resolution or EvaluationResolution(self))
+
+    def repository_of(self, klass, url, namespace):
+        """The key of the repository `url` names, whatever version it names (url|version, or in an OCL path); None when
+        there's none"""
+        url, _ = split_canonical(url)
+        found, _ = self.resolve(klass, url, namespace)
+        if not found.id and not is_canonical_uri(url):  # an OCL path naming a version that doesn't exist
+            found, _ = self.resolve(klass, drop_version(url if url.endswith('/') else url + '/'), namespace)
+        return found.repository_key if found.id else None
+
+    def holds_apart(self, entry, version, namespace):
+        """Whether a system-version entry naming a canonical URL resolved to another repository than its URL alone names
+        (VersionRules.canonical_key). Only an evaluation with its own resolve() can; the shared resolver isn't asked"""
+        from core.sources.models import Source
+        if type(self).resolve is ExpansionEvaluation.resolve:
+            return False
+        url, _ = split_canonical(entry)
+        return is_canonical_uri(url) and self.repository_of(Source, url, namespace) != version.repository_key
 
     @staticmethod
     def split_version(url, version=None):
@@ -275,15 +334,24 @@ class CodeReferenceBatch:
     time; later runs reuse what was found.
     """
 
-    def __init__(self, references=()):
+    def __init__(self, references=(), evaluation=None):
         # the codes of every reference it may be given, decoded, by the repository its system names (repository_key)
         self.codes = {}
         for reference in references:
             self.codes.setdefault(self.repository_key(reference.system), set()).add(decode_string(reference.code))
+        # the build's evaluation: under its rules (FHIR's) a code with no exact match is found ignoring case in a
+        # source that isn't case-sensitive, so neither is asked about a code that has an exact match
+        self.evaluation = evaluation
         self.references = []  # (reference, the source versions it's evaluated in), in order
         self.viewable = {}  # (version id, viewer id): whether the viewer can view all of the version
-        self.searched = {}  # version id: the codes it was searched for
+        self.searched = {}  # version id: the codes it was searched for exactly
+        self.folded = {}  # version id: the codes with no exact match it was searched for ignoring case
+        self.ignore_case = {}  # version id: whether its codes are matched ignoring case (ignores_case)
         self.found = {}  # (version id, code): the concept it finds
+
+    @property
+    def fhir_rules(self):
+        return bool(self.evaluation and self.evaluation.fhir_rules)
 
     @staticmethod
     def repository_key(url):
@@ -328,16 +396,71 @@ class CodeReferenceBatch:
             searched = self.searched.setdefault(version.id, set())
             if codes - searched:
                 self.search(version, (codes | self.told_codes(version, systems)) - searched)
+            folded = self.folded.setdefault(version.id, set())
+            if any((version.id, code) not in self.found for code in codes - folded) and self.ignores_case(version):
+                # every code it was searched for that has no exact match, at once
+                self.search_folded(version, {
+                    code for code in self.searched[version.id] - folded if (version.id, code) not in self.found})
         return [
             (reference, versions, {
                 self.found[key] for key in ((version.id, decode_string(reference.code)) for version in versions)
                 if key in self.found and self.viewable[(key[0], reference.evaluation.viewer_id(reference))]})
             for reference, versions in self.references]
 
+    def ignores_case(self, version):
+        """
+        Whether a version's codes are matched ignoring case: under the evaluation's rules (read at most once a build),
+        in a source that isn't case-sensitive (core.collections.filters.codes_ignore_case, asked once a version). Asked
+        only for a code with no exact match, so a build whose codes all match reads neither, and a source is asked only
+        under the rules.
+        """
+        if version.id not in self.ignore_case:
+            from core.collections.filters import codes_ignore_case
+            self.ignore_case[version.id] = self.fhir_rules and codes_ignore_case(version)
+        return self.ignore_case[version.id]
+
+    @staticmethod
+    def concepts_of(version):
+        concepts = version.concepts.all()
+        return concepts.filter(id=F('versioned_object_id')) if version.is_head else concepts
+
+    def found_by_version(self, reference, versions):
+        """[(version, the id of the concept it finds there)] for a reference evaluate() took, in the versions it found
+        one in"""
+        code = decode_string(reference.code)
+        return [
+            (version, self.found[(version.id, code)]) for version in versions
+            if (version.id, code) in self.found and self.viewable.get(
+                (version.id, reference.evaluation.viewer_id(reference)))]
+
     def search(self, version, codes):
-        concepts = version.concepts.filter(mnemonic__in=codes)
-        if version.is_head:
-            concepts = concepts.filter(id=F('versioned_object_id'))
-        for code, concept_id in concepts.values_list('mnemonic', 'id'):
+        """Each code's concept in the version, exactly: the newest, if it holds more than one"""
+        for code, concept_id in self.concepts_of(version).filter(mnemonic__in=codes).values_list('mnemonic', 'id'):
             self.found[(version.id, code)] = max(concept_id, self.found.get((version.id, code), concept_id))
         self.searched[version.id] |= codes
+
+    def search_folded(self, version, codes):
+        """Codes with no exact match: the newest concept with the code itself, if one has come since, else the newest
+        whose code differs only in case"""
+        newest, newest_folded = {}, {}
+        for code, concept_id in self.concepts_of(version).filter(
+                In(Lower('mnemonic'), {code.lower() for code in codes})).values_list('mnemonic', 'id'):
+            newest[code] = max(concept_id, newest.get(code, concept_id))
+            newest_folded[code.lower()] = max(concept_id, newest_folded.get(code.lower(), concept_id))
+        for code in codes:
+            found = newest.get(code) or newest_folded.get(code.lower())
+            if found:
+                self.found[(version.id, code)] = found
+        self.folded[version.id] |= codes
+
+
+class EvaluationResolution(ReferenceResolution):
+    """The default rules, with the version rules when its evaluation follows FHIR's: asked only when a version needs
+    them, so an evaluation that meets no wildcard and no declared version algorithm never reads the toggle"""
+
+    def __init__(self, evaluation):
+        self.evaluation = evaluation
+
+    @property
+    def version_rules(self):
+        return self.evaluation.fhir_rules

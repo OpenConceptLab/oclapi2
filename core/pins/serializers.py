@@ -4,22 +4,22 @@ from rest_framework import serializers
 from rest_framework.fields import SerializerMethodField
 
 from core.common.constants import INCLUDE_SUMMARY
+from core.common.serializers import get_requester_context
 from core.pins.models import Pin
 
 
-def build_resource_data(obj):
+def build_resource_data(obj, context):
     resource = obj.resource
     if not resource:
         return None
     resource_type = resource.resource_type.lower()
+    repo_context = {'request': {'query_params': {INCLUDE_SUMMARY: True}}, **get_requester_context(context)}
     if resource_type == 'source':
         from core.sources.serializers import SourceDetailSerializer
-        return SourceDetailSerializer(
-            resource, context={'request': {'query_params': {INCLUDE_SUMMARY: True}}}).data
+        return SourceDetailSerializer(resource, context=repo_context).data
     if resource_type == 'collection':
         from core.collections.serializers import CollectionDetailSerializer
-        return CollectionDetailSerializer(
-            resource, context={'request': {'query_params': {INCLUDE_SUMMARY: True}}}).data
+        return CollectionDetailSerializer(resource, context=repo_context).data
     if resource_type == 'organization':
         from core.orgs.serializers import OrganizationDetailSerializer
         return OrganizationDetailSerializer(resource).data
@@ -41,9 +41,8 @@ class PinUpdateSerializer(serializers.ModelSerializer):
         instance.to(validated_data.get('order', instance.order))
         return instance
 
-    @staticmethod
-    def get_resource(obj):
-        return build_resource_data(obj)
+    def get_resource(self, obj):
+        return build_resource_data(obj, self.context)
 
 
 class PinSerializer(serializers.ModelSerializer):
@@ -84,6 +83,5 @@ class PinSerializer(serializers.ModelSerializer):
 
         return item
 
-    @staticmethod
-    def get_resource(obj):
-        return build_resource_data(obj)
+    def get_resource(self, obj):
+        return build_resource_data(obj, self.context)

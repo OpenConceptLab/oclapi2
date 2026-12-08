@@ -3,18 +3,21 @@ from collections import Counter
 from django.db import transaction
 from django.db.models import Count, Exists, Max, OuterRef, Q, Sum
 from django.utils.functional import cached_property
+from pydash import get
 
 from core.collections.models import (
     Collection, CollectionReference, Expansion, ExpansionParameters, ReferencedConcept, ReferencedMapping)
 from core.common.constants import HEAD
 from core.common.utils import drop_version
+from core.concepts.models import Concept
+from core.mappings.models import Mapping
 
 EXPLICIT_SOURCES = 'explicit_source_versions'
 EVALUATED_SOURCES = 'evaluated_source_versions'
 EXPLICIT_COLLECTIONS = 'explicit_collection_versions'
 EVALUATED_COLLECTIONS = 'evaluated_collection_versions'
 MAX_SETTLE_ROUNDS = 10
-MAX_PASSES = 5
+MAX_PASSES = 8
 
 RULE = (
     'A reference naming a repo version records it as explicit. A resource-versioned reference records as explicit the '
@@ -28,7 +31,11 @@ RULE = (
     'repo. The version-less references of a repo, includes and excludes together, then settle: each moves to the '
     'newest version recorded for the repo that holds all its members, until none moves, so a second rebuild picks '
     'the same ones. The rebuild is then repeated on its own result until a repeat changes nothing, so a second rebuild '
-    'changes nothing. A version both kinds of reference use is in both lists. Members are never changed.')
+    'changes nothing. HEAD left beside a release of its source is then tried last: a build reads one of the two, the '
+    'release, and would miss members only later versions hold. Each version-less reference to that source records the '
+    'live release holding all its members: of several, the one holding the most members of them all, then the one '
+    'recorded, then the newest. Without one it records HEAD, else a recorded version, and the rebuild is repeated '
+    'again. A version both kinds of reference use is in both lists. Members are never changed.')
 
 
 class ExpansionVersionLists:
@@ -47,6 +54,13 @@ class ExpansionVersionLists:
         self._expansion_ids = {}
         self._visible = {}
         self._visible_filters = {}
+        # what the rebuild reads of references and members, looked up once: later passes ask again
+        self._resource_version_holders = {}
+        self._member_counts = {}
+        self._held_members = {}
+        self._latest_counts = {}
+        self.heads_last = set()
+        self.versionless = {}
         self.built_from = None
         self.passes = 0
         self.settled = False
@@ -93,6 +107,24 @@ class ExpansionVersionLists:
                 owned = repo_version.user_id == version.user_id
             self._visible[key] = owned or repo_version.is_publicly_viewable
         return self._visible[key]
+
+    def closest_then_head(self, source_version):
+        """Its releases, then HEAD, that the owner can view. The release holding the most members of the version-less
+        references comes first, HEAD's own rows counted as their latest version. Of equals, the one evaluated now, then
+        the newest"""
+        versions = self.releases_then_head(source_version)
+        version_ids = [version.id for version in versions]
+        evaluated_ids = {version.id for version in self.before[EVALUATED_SOURCES]}
+        held = Counter()
+        for (parent_id, include), (version, references) in self.versionless.items():
+            if drop_version(version.uri) == drop_version(source_version.uri):
+                reference_ids = [reference.id for reference in references]
+                for (_, version_id), count in self.count_members(
+                        reference_ids, include, parent_id, version_ids).items():
+                    held[version_id] += count
+                held += self.count_latest_versions(reference_ids, include, parent_id, version_ids)
+        return sorted(versions, reverse=True, key=lambda version: (
+            not version.is_head, held[version.id], version.id in evaluated_ids))
 
     def releases_then_head(self, repo_version):
         """Candidates beyond what the expansion records: its releases, then HEAD, that the owner can view"""
@@ -198,7 +230,23 @@ class ExpansionVersionLists:
                 for relation in self.RELATIONS},
             'references': set(self.expansion.collection_version.references.values_list('id', flat=True)),
             'members': self.get_member_summary(),
+            'memberships': self.get_membership_summary(),
         }
+
+    def get_membership_summary(self):
+        """What the rebuild reads of its references' members beyond the expansion: the repo versions holding each
+        version of them, and which version is latest. A source edit changes it without touching the expansion"""
+        summary = {}
+        for through, klass in ((ReferencedConcept, Concept), (ReferencedMapping, Mapping)):
+            field = klass.__name__.lower()
+            versions = klass.objects.filter(versioned_object_id__in=through.objects.filter(
+                reference__collection_id=self.expansion.collection_version_id).values(f'{field}__versioned_object_id'))
+            summary[field] = {
+                'holders': klass.sources.through.objects.filter(**{f'{field}__in': versions}).aggregate(
+                    count=Count('id'), id_sum=Sum('id')),
+                'latest': versions.filter(is_latest_version=True).aggregate(count=Count('id'), id_sum=Sum('id')),
+            }
+        return summary
 
     @staticmethod
     def get_ids(lists):
@@ -207,24 +255,34 @@ class ExpansionVersionLists:
 
     def build(self):
         """Rebuilds from the recorded lists, then from its own result, until a pass changes nothing: lists a second
-        rebuild would change again aren't written. Notes are the first pass's, then each later pass's new ones"""
+        rebuild would change again aren't written. Notes are the first pass's, then each later pass's new ones. Once it
+        would stop, it goes on with HEAD last for the sources that have it evaluated beside a release"""
         self.built_from = {**self.get_state(), 'lists': self.get_ids(self.before)}
-        given, notes = self.before, []
+        given, notes, seen = self.before, [], []
         for passes in range(1, MAX_PASSES + 1):
             self.build_pass()
-            notes += self.notes if passes == 1 else [
-                {**note, 'pass': passes} for note in self.notes if note not in notes]
-            self.passes, self.settled = passes, self.get_ids(self.after) == self.get_ids(self.before)
+            new = [note for note in self.notes if note not in seen]
+            seen += new
+            notes += new if passes == 1 else [{**note, 'pass': passes} for note in new]
+            repeats = self.get_ids(self.after) == self.get_ids(self.before)
+            beside_release = self.get_sources_with_head_beside_release() - self.heads_last if repeats else set()
+            self.passes, self.settled = passes, repeats and not beside_release
             if self.settled:
                 break
+            self.heads_last |= beside_release
             self.before = {relation: list(versions.values()) for relation, versions in self.after.items()}
         self.before, self.notes = given, notes
         return self
 
+    def get_sources_with_head_beside_release(self):
+        evaluated = self.after[EVALUATED_SOURCES].values()
+        return {drop_version(version.uri) for version in evaluated if version.is_head} & {
+            drop_version(version.uri) for version in evaluated if not version.is_head}
+
     def build_pass(self):
         self.after = {relation: {} for relation in self.RELATIONS}
         self.notes, self.fallbacks = [], []
-        versionless = {}
+        self.versionless = versionless = {}
         for reference in self.references:
             self.add_system_versions(reference, versionless)
             self.add_valueset_versions(reference)
@@ -283,9 +341,32 @@ class ExpansionVersionLists:
     def is_explicit(reference):
         return not reference.is_versionless_expression
 
+    def get_resource_version_holders(self, reference, version):
+        """The versions holding the reference's resource version, newest first, looked up at once for every
+        resource-versioned reference resolving to the same version, as adding them does"""
+        if version.id not in self._resource_version_holders:
+            from core.sources.models import Source
+            references = [
+                other for other in self.references
+                if other.system and other.can_resolve_to_repo_version_with_resource_version and
+                get(self.resolve(Source, other.system, other.resolution_namespace, other.version), 'id') == version.id]
+            holders = CollectionReference.get_repo_versions_holding_resource_versions(references, version)
+            self._resource_version_holders[version.id] = (version, references, holders)
+        return self._resource_version_holders[version.id][2].get(reference.resource_version_key, [])
+
+    def resource_version_holders_changed(self):
+        """Whether the versions holding a pinned resource version changed since the rebuild looked them up: a pin is
+        looked up by its code and version, so with no members of its own the members' summary doesn't cover it"""
+        def to_ids(holders):
+            return {key: [holder.id for holder in versions] for key, versions in holders.items()}
+        lookup = CollectionReference.get_repo_versions_holding_resource_versions
+        return any(
+            to_ids(lookup(references, version)) != to_ids(holders)
+            for version, references, holders in self._resource_version_holders.values())
+
     def add_resource_versioned_system_version(self, reference, version):
         repo_uri = drop_version(version.uri)
-        holders = list(reference.get_repo_versions_with_resource_version(version))
+        holders = self.get_resource_version_holders(reference, version)
         recorded_ids = {
             recorded.id for recorded in self.recorded_versions_of((EXPLICIT_SOURCES, EVALUATED_SOURCES), repo_uri)}
         locked = self.recorded_versions_of((EVALUATED_SOURCES,), repo_uri)
@@ -308,7 +389,30 @@ class ExpansionVersionLists:
         return rows
 
     def count_members(self, reference_ids, include, parent_id=None, version_ids=None):
-        """Per reference, its members; with version_ids, per (reference, version) those that version holds"""
+        """Per reference, its members; with version_ids, per (reference, version) those that version holds. Each
+        reference is counted once per rebuild, in every version of the repo: passes and rounds ask of other ones"""
+        by_version = version_ids is not None
+        if by_version and not parent_id:
+            return self.query_member_counts(reference_ids, include, parent_id, version_ids)
+        cache = self._member_counts.setdefault((include, parent_id, by_version), {})
+        missing = [reference_id for reference_id in reference_ids if reference_id not in cache]
+        if missing:
+            for reference_id in missing:
+                cache[reference_id] = {} if by_version else 0
+            for key, total in self.query_member_counts(missing, include, parent_id, by_version or None).items():
+                if by_version:
+                    cache[key[0]][key[1]] = total
+                else:
+                    cache[key] = total
+        if not by_version:
+            return Counter({reference_id: cache[reference_id] for reference_id in reference_ids if cache[reference_id]})
+        wanted = set(version_ids)
+        return Counter({
+            (reference_id, version_id): total for reference_id in reference_ids
+            for version_id, total in cache[reference_id].items() if version_id in wanted})
+
+    def query_member_counts(self, reference_ids, include, parent_id=None, version_ids=None):
+        """count_members from the database. version_ids True: per (reference, version) in every version"""
         counts = Counter()
         for through, field in ((ReferencedConcept, 'concept'), (ReferencedMapping, 'mapping')):
             rows = self.member_rows(through, field, reference_ids, include)
@@ -316,12 +420,31 @@ class ExpansionVersionLists:
                 rows = rows.filter(**{f'{field}__parent_id': parent_id})
             group = ['reference_id']
             if version_ids is not None:
-                rows = rows.filter(**{f'{field}__sources__id__in': version_ids})
+                if version_ids is not True:
+                    rows = rows.filter(**{f'{field}__sources__id__in': version_ids})
                 group.append(f'{field}__sources__id')
             for *key, total in rows.values(*group).annotate(
                     total=Count(f'{field}_id', distinct=True)).values_list(*group, 'total'):
                 counts[tuple(key) if version_ids is not None else key[0]] += total
         return counts
+
+    def count_latest_versions(self, reference_ids, include, parent_id, version_ids):
+        """Per version, how many of the references' members that are HEAD's own rows it holds the latest version of,
+        counted once per rebuild in every version"""
+        key = (tuple(reference_ids), include, parent_id)
+        if key not in self._latest_counts:
+            counts = Counter()
+            for through, field in ((ReferencedConcept, 'concept'), (ReferencedMapping, 'mapping')):
+                latest = f'{field}__versions_set'
+                for version_id, total in self.member_rows(through, field, reference_ids, include).filter(**{
+                        f'{field}__parent_id': parent_id, f'{latest}__is_latest_version': True,
+                }).values(f'{latest}__sources__id').annotate(total=Count('id')).values_list(
+                        f'{latest}__sources__id', 'total'):
+                    counts[version_id] += total
+            self._latest_counts[key] = counts
+        wanted = set(version_ids)
+        return Counter({
+            version_id: total for version_id, total in self._latest_counts[key].items() if version_id in wanted})
 
     def add_versionless_system_versions(self, repo_version, references, include):
         repo_uri = drop_version(repo_version.uri)
@@ -352,25 +475,34 @@ class ExpansionVersionLists:
             'partial': partial, 'references': {reference.id: reference for reference in references}}
 
     def pick_versionless(self, pending, include, parent_id, totals, recorded, repo_version):  # pylint: disable=too-many-arguments
-        """Each reference's version holding all its members: recorded ones first, then releases and HEAD"""
+        """Each reference's version holding all its members: recorded ones first, then releases and HEAD. With HEAD
+        last, the closest release first, then HEAD, then recorded ones"""
         picks = {}
-        for chosen_by in ('recorded', 'release'):
+        is_head_last = drop_version(repo_version.uri) in self.heads_last
+        for chosen_by in ('release', 'recorded') if is_head_last else ('recorded', 'release'):
             if not pending:
                 break
-            candidates = recorded if chosen_by == 'recorded' else self.releases_then_head(repo_version)
+            if chosen_by == 'recorded':
+                candidates = recorded
+            else:
+                candidates = (self.closest_then_head if is_head_last else self.releases_then_head)(repo_version)
             pending, found = self.pick_holders(pending, include, parent_id, totals, candidates, chosen_by)
             picks.update(found)
         return pending, picks
 
     def get_held_members(self, reference, include, parent_id, versions):
-        """Per version, the reference's members it holds"""
-        held = {}
-        for through, field in ((ReferencedConcept, 'concept'), (ReferencedMapping, 'mapping')):
-            rows = self.member_rows(through, field, [reference.id], include).filter(**{
-                f'{field}__parent_id': parent_id, f'{field}__sources__id__in': [version.id for version in versions]})
-            for member_id, version_id in rows.values_list(f'{field}_id', f'{field}__sources__id'):
-                held.setdefault(version_id, set()).add((field, member_id))
-        return held
+        """Per version, the reference's members it holds, read once per rebuild in every version"""
+        key = (reference.id, include, parent_id)
+        if key not in self._held_members:
+            held = {}
+            for through, field in ((ReferencedConcept, 'concept'), (ReferencedMapping, 'mapping')):
+                rows = self.member_rows(through, field, [reference.id], include).filter(
+                    **{f'{field}__parent_id': parent_id})
+                for member_id, version_id in rows.values_list(f'{field}_id', f'{field}__sources__id'):
+                    held.setdefault(version_id, set()).add((field, member_id))
+            self._held_members[key] = held
+        held = self._held_members[key]
+        return {version.id: held[version.id] for version in versions if version.id in held}
 
     def record_partial_holders(self, reference, partial, relations, repo_uri):
         """A value set's members from several versions: recorded ones covering them go in the list it reads, else it
@@ -408,7 +540,9 @@ class ExpansionVersionLists:
         would pick: each whole holder the newest of those recorded for the repo holding all its members, each partial
         one the versions covering its members, read evaluated first. Recorded once nothing moves"""
         repo_uri, parent_id = groups[0]['repo_uri'], groups[0]['parent_id']
-        recorded_evaluated = self.recorded_versions_of((EVALUATED_SOURCES,), repo_uri)
+        # with HEAD last, the picks alone: the lock they replace may be newer than the release that holds more
+        recorded_evaluated = [] if repo_uri in self.heads_last else self.recorded_versions_of(
+            (EVALUATED_SOURCES,), repo_uri)
         explicit = self.newest_first(
             [version for version in self.after[EXPLICIT_SOURCES].values() if drop_version(version.uri) == repo_uri])
         picks = {key: version for group in groups for key, version in group['picks'].items()}
@@ -617,7 +751,6 @@ class ExpansionVersionLists:
 
     def get_pinned_holders(self, before, after):
         """Per concept member, the live releases holding it that either set of lists pins"""
-        from core.concepts.models import Concept
         pinned = set().union(*(
             lists[relation] for lists in (before, after) for relation in (EXPLICIT_SOURCES, EVALUATED_SOURCES)))
         member_ids = self.expansion.concepts.through.objects.filter(expansion_id=self.expansion.id).values('concept_id')
@@ -638,7 +771,6 @@ class ExpansionVersionLists:
 
     def count_unpinned_changes(self, unpinned):
         """Of the members pinned on one side only, those whose newest live release isn't the pinned one"""
-        from core.concepts.models import Concept
         if not unpinned:
             return 0
         newest = dict(Concept.sources.through.objects.filter(
@@ -647,9 +779,10 @@ class ExpansionVersionLists:
         return sum(1 for concept_id, source_id in unpinned.items() if newest.get(concept_id) != source_id)
 
     def apply(self):
-        """Writes the rebuilt lists; nothing, if its lists, references or members changed since build"""
+        """Writes the rebuilt lists; nothing, if its lists, references, members, their repo versions or the versions
+        holding its pins changed since build"""
         with transaction.atomic():
-            if self.get_state() != self.built_from:
+            if self.get_state() != self.built_from or self.resource_version_holders_changed():
                 raise RuntimeError(f'{self.expansion.uri} changed since it was rebuilt; nothing was written')
             for relation in self.RELATIONS:
                 getattr(self.expansion, relation).set(list(self.after[relation]))

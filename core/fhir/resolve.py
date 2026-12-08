@@ -42,12 +42,13 @@ from urllib.parse import quote_plus
 from django.db.models import Case, Exists, OuterRef, Q, Subquery, Value, When
 from django.db.models.functions import Coalesce
 
-from core.collections.models import Collection
+from core.collections.models import Collection, Expansion
 from core.common.constants import HEAD
 from core.common.fhir_helpers import REPOSITORY_KINDS, to_fhir_path, to_ocl_path
 from core.common.mixins import SourceContainerMixin
 from core.common.models import BaseModel, ReferenceResolution
 from core.common.utils import canonical_url_to_url_and_version, decode_string, is_canonical_uri, to_parent_uri
+from core.concepts.models import Concept
 from core.fhir.outcomes import NotFoundError
 from core.fhir.utils import namespace_of
 from core.sources.models import Source
@@ -58,6 +59,7 @@ from core.url_registry.models import URLRegistry
 REPO_TYPES = {'CodeSystem': Source, 'ConceptMap': Source, 'ValueSet': Collection}
 REPO_PATHS = REPOSITORY_KINDS
 PUBLIC_ACCESS = BaseModel.PUBLIC_ACCESS_VALUES  # what public_can_view reads as public, as stored
+ROWS_CHECKED = 1000  # the most rows of an expansion that FhirResolver.shown_members has checked one by one
 # a HEAD served_repositories reads: what the resolver's pick and a CodeSystem's identifier depend on
 ServedHead = namedtuple(
     'ServedHead', 'id mnemonic organization_id user_id canonical_url uri organization_uri user_uri')
@@ -312,6 +314,40 @@ class FhirResolver:
         """
         shown = self.shown_q()
         return model.objects.filter(shown, with_head(model, shown))
+
+    def shown_concepts(self):
+        """
+        The condition, on a concept row (an expansion's member, say), that the base shows it to the caller: its code
+        system is shown (viewable_rows: its HEAD), and an active version of it the base shows holds the row, unless
+        no active version holds it (an older row OCL keeps for what took it), which goes with its code system. So a row
+        only versions the caller isn't shown hold (a private release of a public code system) leaves no trace. HEAD,
+        which holds nearly every row, is asked first: one probe of the (concept, source) index for most rows.
+        """
+        shown = self.viewable_rows(Source).filter(is_active=True)
+        held = Source.concepts.through.objects.filter(concept_id=OuterRef('id'))
+        return Exists(shown.filter(id=OuterRef('parent_id'))) & (
+            Exists(held.filter(source_id=OuterRef('parent_id'))) |
+            Exists(held.filter(Exists(shown.filter(id=OuterRef('source_id'))))) |
+            ~Exists(held.filter(source__is_active=True)))
+
+    def shown_members(self, expansion_id):
+        """
+        shown_concepts, for statements over a whole expansion's concepts. Row by row, in one process, it takes the
+        largest ones past the time an answer has, so in an expansion of more than ROWS_CHECKED rows the same rows are
+        found with joins, which run in parallel: their code system is shown, and they aren't among the expansion's rows
+        that active versions hold and none of them is shown. In a smaller one that is no faster, and Postgres nests the
+        joins without end where it has recorded the tables as empty (a test's are, once autovacuum passes: its rows are
+        in an open transaction).
+        """
+        if Expansion.concepts.through.objects.filter(
+                expansion_id=expansion_id)[:ROWS_CHECKED + 1].count() <= ROWS_CHECKED:
+            return self.shown_concepts()
+        shown = self.viewable_rows(Source).filter(is_active=True)
+        held = Source.concepts.through.objects.filter(concept_id=OuterRef('id'))
+        hidden = Concept.objects.filter(
+            Exists(held.filter(source__is_active=True)),
+            ~Exists(held.filter(Exists(shown.filter(id=OuterRef('source_id'))))), expansion_set=expansion_id)
+        return Exists(shown.filter(id=OuterRef('parent_id'))) & ~Exists(hidden.filter(id=OuterRef('id')))
 
     def visible_versions(self, resource_type):
         """
