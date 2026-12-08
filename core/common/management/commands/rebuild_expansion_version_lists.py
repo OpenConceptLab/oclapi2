@@ -6,6 +6,7 @@ from django.db import transaction
 
 from core.collections.models import Collection, Expansion
 from core.collections.version_lists import RULE, ExpansionVersionLists
+from core.common.utils import one_snapshot
 
 
 # printed even when 0, so a dry run after --apply can show that nothing is left to change
@@ -79,7 +80,8 @@ class Command(BaseCommand):
 
     def rebuild(self, expansion_id):
         try:
-            with transaction.atomic():
+            # a dry run reads one snapshot, as the rebuild reads each lookup once; apply checks it before writing
+            with transaction.atomic() if self.options['apply'] else one_snapshot():
                 # apply locks the expansion and its collection version, so a release committed meanwhile waits and is
                 # then skipped; a dry run takes no lock
                 expansions = Expansion.objects.select_related('collection_version').select_for_update(
