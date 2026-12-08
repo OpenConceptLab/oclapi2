@@ -577,12 +577,15 @@ def page_size(query):
     return settings.FHIR_SEARCH_MAX_COUNT if count is None else min(count, settings.FHIR_SEARCH_MAX_COUNT)
 
 
-def within_search_timeout(build, too_costly=SEARCH_TOO_COSTLY):
+def within_search_timeout(build, too_costly=SEARCH_TOO_COSTLY, parallel_hash=True):
     """
     build() within FHIR_SEARCH_TIMEOUT_MS in all: each query it runs may take only the time the search has left, so a
     search of several queries is bounded as a whole. A query the database cancels, or one with no time left, makes the
     answer too costly (422), saying `too_costly`: the search's wording by default (an operation passes its own).
     Inside a transaction (tests) the timeout would outlive the search, so it isn't set there.
+
+    Without `parallel_hash`, none of its queries builds a hash table that its parallel workers share. PostgreSQL keeps
+    those in shared memory, which a container often has little of, and an error is all a query gets when it runs out.
     """
     if connection.vendor != 'postgresql' or connection.in_atomic_block:
         return build()
@@ -598,6 +601,9 @@ def within_search_timeout(build, too_costly=SEARCH_TOO_COSTLY):
 
     try:
         with transaction.atomic(), connection.execute_wrapper(within_time_left):
+            if not parallel_hash:
+                with connection.cursor() as cursor:
+                    cursor.execute('SET LOCAL enable_parallel_hash = off')  # until this transaction ends
             return build()
     except OperationalError as ex:
         if getattr(ex.__cause__, 'pgcode', None) != errorcodes.QUERY_CANCELED:

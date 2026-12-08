@@ -12,13 +12,13 @@ from rest_framework.serializers import ModelSerializer, Serializer, ValidationEr
 
 from core.client_configs.serializers import ClientConfigSerializer
 from core.collections.constants import VERSION_EXPANSION_CHOICES, VERSION_EXPANSION_NONE
-from core.collections.health import ValueSetViewAccess, get_health_for, get_health_value_set_urls
+from core.collections.health import ValueSetViewAccess, get_health_for, get_health_urls
 from core.collections.models import Collection, CollectionReference, Expansion, ExpansionParameters
 from core.common.constants import HEAD, DEFAULT_ACCESS_TYPE, NAMESPACE_REGEX, INCLUDE_SUMMARY, \
     INCLUDE_CLIENT_CONFIGS, INVALID_EXPANSION_URL, INCLUDE_STATES, INCLUDE_TASKS, INCLUDE_RESOLVED_REPO_VERSIONS, \
     INCLUDE_EXTERNAL_EXPORTS, INCLUDE_LATEST_RELEASED_VERSION, VERSION_EXPORT_EXCLUDED_FIELDS
 from core.common.serializers import AbstractRepoResourcesSerializer, AbstractResourceSerializer, PublicAccessField, \
-    RepoVerificationSerializerMixin
+    RepoVerificationSerializerMixin, RequesterVersionsMixin
 from core.common.utils import get_truthy_values
 from core.orgs.models import Organization
 from core.settings import DEFAULT_LOCALE
@@ -48,7 +48,7 @@ class ValueSetAccessMixin:
 
     def prime_value_set_access(self, items):
         self.value_set_access.prime_urls(
-            url for item in items for url in get_health_value_set_urls(self.get_stored_health(item)))
+            url for item in items for url in get_health_urls(self.get_stored_health(item)))
 
     def get_health(self, obj):
         return get_health_for(obj.health, self.value_set_access)
@@ -69,7 +69,8 @@ class CollectionMinimalSerializer(AbstractResourceSerializer):
 
     class Meta:
         model = Collection
-        fields = AbstractResourceSerializer.Meta.fields + ('id', 'url', 'type', 'name', 'description')
+        fields = AbstractResourceSerializer.Meta.fields + (
+            'id', 'url', 'type', 'name', 'description', 'public_access')
 
 
 class CollectionVersionMinimalSerializer(ModelSerializer):
@@ -88,7 +89,7 @@ class CollectionVersionMinimalSerializer(ModelSerializer):
         return obj.should_auto_expand
 
 
-class CollectionListSerializer(AbstractResourceSerializer):
+class CollectionListSerializer(RequesterVersionsMixin, AbstractResourceSerializer):
     type = CharField(source='resource_type')
     short_code = CharField(source='mnemonic')
     owner = CharField(source='parent_resource')
@@ -104,7 +105,7 @@ class CollectionListSerializer(AbstractResourceSerializer):
         fields = AbstractResourceSerializer.Meta.fields + (
             'short_code', 'name', 'url', 'owner', 'owner_type', 'owner_url', 'version', 'created_at', 'id',
             'collection_type', 'updated_at', 'canonical_url', 'autoexpand_head',
-            'summary', 'type', 'checksums', 'latest_released_version'
+            'summary', 'type', 'checksums', 'latest_released_version', 'public_access'
         )
 
     def __init__(self, *args, **kwargs):
@@ -129,7 +130,7 @@ class CollectionListSerializer(AbstractResourceSerializer):
         summary = None
 
         if self.include_summary:
-            summary = CollectionSummarySerializer(obj).data
+            summary = CollectionSummarySerializer(obj, context=self.context).data
 
         return summary
 
@@ -137,13 +138,8 @@ class CollectionListSerializer(AbstractResourceSerializer):
     def get_checksums(obj):
         return obj.get_all_checksums()
 
-    def get_latest_released_version(self, obj):
-        return get(obj.get_latest_released_version(), 'version') if (
-                self.include_latest_released_version and obj.is_head
-        ) else None
 
-
-class CollectionVersionListSerializer(ExpansionHealthSummaryMixin, ModelSerializer):
+class CollectionVersionListSerializer(RequesterVersionsMixin, ExpansionHealthSummaryMixin, ModelSerializer):
     type = CharField(source='resource_version_type')
     short_code = CharField(source='mnemonic')
     owner = CharField(source='parent_resource')
@@ -152,7 +148,7 @@ class CollectionVersionListSerializer(ExpansionHealthSummaryMixin, ModelSerializ
     id = CharField(source='version')
     version_url = CharField(source='uri')
     url = CharField(source='versioned_object_url')
-    previous_version_url = CharField(source='prev_version_uri')
+    previous_version_url = SerializerMethodField()
     autoexpand = BooleanField(source='should_auto_expand')
     expansion_url = CharField(source='expansion_uri', read_only=True)
     checksums = SerializerMethodField()
@@ -372,8 +368,8 @@ class ExpansionSummarySerializer(Serializer):  # pylint: disable=abstract-method
         return instance.get_member_counts()
 
 
-class CollectionSummarySerializer(ModelSerializer):
-    versions = IntegerField(source='num_versions')
+class CollectionSummarySerializer(RequesterVersionsMixin, ModelSerializer):
+    versions = SerializerMethodField()
     expansions = IntegerField(source='expansions_count')
 
     class Meta:
@@ -395,7 +391,7 @@ class CollectionSummaryDetailSerializer(CollectionSummarySerializer):
 class AbstractCollectionSummaryVerboseSerializer(ModelSerializer):
     concepts = JSONField(source='concepts_distribution')
     mappings = JSONField(source='mappings_distribution')
-    versions = JSONField(source='versions_distribution')
+    versions = SerializerMethodField()
     references = JSONField(source='references_distribution')
     expansions = IntegerField(source='expansions_count')
     uuid = CharField(source='id')
@@ -405,6 +401,9 @@ class AbstractCollectionSummaryVerboseSerializer(ModelSerializer):
         fields = (
             'id', 'uuid', 'concepts', 'mappings', 'versions', 'references', 'expansions',
         )
+
+    def get_versions(self, obj):
+        return obj.get_viewable_version_counts(self.context['request'].user)
 
 
 class AbstractCollectionSummaryFieldDistributionSerializer(ModelSerializer):
@@ -524,7 +523,7 @@ class CollectionDetailSerializer(CollectionCreateOrUpdateSerializer, AbstractRep
         summary = None
 
         if self.include_summary:
-            summary = CollectionSummarySerializer(obj).data
+            summary = CollectionSummarySerializer(obj, context=self.context).data
 
         return summary
 
@@ -541,7 +540,8 @@ class CollectionDetailSerializer(CollectionCreateOrUpdateSerializer, AbstractRep
 
 
 class CollectionVersionDetailSerializer(
-        ExpansionHealthSummaryMixin, CollectionCreateOrUpdateSerializer, AbstractRepoResourcesSerializer):
+        RequesterVersionsMixin, ExpansionHealthSummaryMixin, CollectionCreateOrUpdateSerializer,
+        AbstractRepoResourcesSerializer):
     type = CharField(source='resource_version_type')
     uuid = CharField(source='id')
     id = CharField(source='version')
@@ -556,7 +556,7 @@ class CollectionVersionDetailSerializer(
     released = BooleanField(default=False)
     version_url = CharField(source='uri')
     url = CharField(source='versioned_object_url')
-    previous_version_url = CharField(source='prev_version_uri')
+    previous_version_url = SerializerMethodField()
     created_by = CharField(read_only=True, source='created_by.username')
     updated_by = CharField(read_only=True, source='updated_by.username')
     summary = SerializerMethodField()
@@ -738,9 +738,9 @@ class ExpansionSerializer(ExpansionParametersValidationMixin, ValueSetAccessMixi
         model = Expansion
         fields = (
             'mnemonic', 'id', 'parameters', 'canonical_url', 'url', 'summary', 'is_processing',
-            'collection_version', 'extras', 'health', 'health_is_current', 'built_with'
+            'collection_version', 'extras', 'health', 'health_is_current', 'built_with', 'build_failed_at'
         )
-        read_only_fields = ('health_is_current', 'built_with')
+        read_only_fields = ('health_is_current', 'built_with', 'build_failed_at')
         list_serializer_class = ValueSetAccessListSerializer
 
     def __init__(self, *args, **kwargs):
@@ -789,9 +789,9 @@ class ExpansionDetailSerializer(ExpansionParametersValidationMixin, ValueSetAcce
             'is_processing', 'unresolved_repo_versions', 'collection_version',
             'explicit_collection_versions', 'explicit_source_versions',
             'evaluated_collection_versions', 'evaluated_source_versions', 'extras', 'health', 'health_is_current',
-            'built_with'
+            'built_with', 'build_failed_at'
         )
-        read_only_fields = ('health_is_current', 'built_with')
+        read_only_fields = ('health_is_current', 'built_with', 'build_failed_at')
         list_serializer_class = ValueSetAccessListSerializer
 
     def __init__(self, *args, **kwargs):
@@ -825,7 +825,8 @@ class ExpansionDetailSerializer(ExpansionParametersValidationMixin, ValueSetAcce
         access.prime_versions(versions)
         # built without the request, as the nested lists always were: no external exports per row
         return CollectionVersionListSerializer(
-            [version for version in versions if access.can_view(version)], many=True).data
+            [version for version in versions if access.can_view(version)], many=True, context={'user': access.user}
+        ).data
 
     def get_explicit_collection_versions(self, obj):
         return self.get_viewable_collection_versions(obj.explicit_collection_versions.all())

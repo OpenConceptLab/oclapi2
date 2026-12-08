@@ -1,10 +1,12 @@
 import json
 import time
 from contextlib import nullcontext
+from io import StringIO
 
 from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied
+from django.core.management import call_command
 from django.db import connection, transaction, IntegrityError
 from django.db.models import F
 from django.test import override_settings
@@ -73,6 +75,19 @@ class ExpansionEvaluationTest(OCLTestCase):
             self.assertTrue(evaluation.fhir_rules)
             self.assertTrue(evaluation.fhir_rules)
         toggle_get.assert_called_once_with(EXPANSION_FHIR_RULES_TOGGLE)
+
+    def test_the_toggle_ships_off_in_every_environment(self):
+        toggle = Toggle.objects.get(name=EXPANSION_FHIR_RULES_TOGGLE)  # as core/fixtures/toggles.json has it
+        self.assertTrue(toggle.is_active)
+        self.assertEqual([
+            env for env in ('dev', 'qa', 'demo', 'staging', 'who_staging', 'production') if getattr(toggle, env)], [])
+        self.assertFalse(ExpansionEvaluation().fhir_rules)
+
+    def test_a_dry_run_can_turn_the_toggle_on(self):
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        out = StringIO()
+        call_command('dry_run_expansions', expansion.uri, '--toggle', EXPANSION_FHIR_RULES_TOGGLE, stdout=out)
+        self.assertIn(f'{expansion.uri} (', out.getvalue())  # its report; a failure reads "<uri>: failed"
 
     def test_split_version(self):
         split = ExpansionEvaluation.split_version
@@ -845,6 +860,66 @@ class CodeReferenceBatchTest(OCLTestCase):
         self.assertEqual(len(lookups), 3, lookups)
         self.assertEqual(one_by_one, [])
         self.assertTrue(snapshot['indexed_excluded'])
+
+    def test_code_references_ask_for_the_rules_only_for_a_code_with_no_exact_match(self):
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection, mnemonic='e1')
+
+        def add(code):
+            CollectionReference(
+                collection=collection, expression=self.source.uri, system=self.source.uri, code=code, version='v1',
+                created_by=self.user).save()
+
+        def build():
+            """(how often the build reads OCL's toggle for FHIR's rules, how many queries it runs, its codes)"""
+            with patch.object(Toggle, 'get', wraps=Toggle.get) as toggle_get, \
+                    CaptureQueriesContext(connection) as queries:
+                expansion.add_references(
+                    collection.references.all(), index=False, is_adding_all=True, force_reevaluate=True)
+            reads = [call.args[0] for call in toggle_get.call_args_list].count(EXPANSION_FHIR_RULES_TOGGLE)
+            return reads, len(queries), set(expansion.concepts.values_list('mnemonic', flat=True))
+
+        add('a')
+        add('b')
+        build()  # later builds clear what the one before found
+        reads, queries, codes = build()
+        self.assertEqual((reads, codes), (0, {'a', 'b'}))
+        Source.objects.filter(id=self.v1.id).update(case_sensitive=False)
+        self.assertEqual(build(), (0, queries, {'a', 'b'}))  # every code matches exactly: nothing more is asked
+        add('A')
+        reads, _, codes = build()
+        self.assertEqual((reads, codes), (1, {'a', 'b'}))  # the rules are off: no match ignoring case
+
+    def test_a_source_that_is_not_case_sensitive_is_searched_ignoring_case_once(self):
+        Source.objects.filter(id=self.v1.id).update(case_sensitive=False)
+        collection = OrganizationCollectionFactory()
+        # the cascade between them, which finds nothing in v1: two runs of code references
+        for kwargs in ({'code': 'A'}, {'code': 'c', 'cascade': 'sourcetoconcepts'}, {'code': 'B'}, {'code': 'D'}):
+            CollectionReference(
+                collection=collection, expression=self.source.uri, system=self.source.uri, version='v1',
+                created_by=self.user, **kwargs).save()
+        expansion = ExpansionFactory(collection_version=collection, mnemonic='e1')
+        with CaptureQueriesContext(connection) as queries:
+            expansion.add_references(
+                list(collection.references.order_by('id')), index=False, is_adding_all=True, force_reevaluate=True,
+                evaluation=ExpansionEvaluation(fhir_rules=True))
+        self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'a', 'b', 'd'})
+        folded = [query for query in queries.captured_queries if 'LOWER("concepts"."mnemonic")' in query['sql']]
+        self.assertEqual(len(folded), 1, folded)
+
+    def test_without_the_rules_no_source_is_asked_whether_it_is_case_sensitive(self):
+        collection = OrganizationCollectionFactory()
+        for version in ('v1', 'v2'):
+            CollectionReference(
+                collection=collection, expression=self.source.uri, system=self.source.uri, version=version,
+                code='nothing', created_by=self.user).save()
+        Source.objects.filter(id=self.source.id).update(case_sensitive=False)  # the releases say nothing: HEAD does
+        expansion = ExpansionFactory(collection_version=collection, mnemonic='e1')
+        with patch('core.collections.filters.codes_ignore_case', return_value=True) as asked:
+            expansion.add_references(
+                collection.references.all(), index=False, is_adding_all=True, force_reevaluate=True,
+                evaluation=ExpansionEvaluation(fhir_rules=False))
+        self.assertEqual(asked.call_count, 0)
 
     def test_each_version_is_searched_only_for_its_own_source_s_codes(self):
         other = OrganizationSourceFactory()

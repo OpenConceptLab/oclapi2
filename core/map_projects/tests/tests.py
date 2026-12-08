@@ -8,6 +8,8 @@ from django.utils import timezone
 from mock import patch, ANY, Mock
 from rest_framework.test import APIRequestFactory
 
+from core.capabilities.constants import MAPPER_PROJECTS_CAPABILITY_ID
+from core.capabilities.policy import GroupLimitPolicy
 from core.common.constants import PERSIST_NEW_ERROR_MESSAGE
 from core.common.tests import OCLAPITestCase, OCLTestCase, PREVIEW_GROUP_NAME
 from core.map_projects.models import MapProject, AutomatchRun
@@ -15,6 +17,11 @@ from core.map_projects.views import AutomatchRunListView
 from core.map_projects.tests.factories import MapProjectFactory, AutomatchRunFactory
 from core.orgs.tests.factories import OrganizationFactory
 from core.users.tests.factories import UserProfileFactory
+
+
+class CompletingPolicy(GroupLimitPolicy):
+    def complete_refusal(self, user, capability_id, body, owner=None):
+        return {**body, 'added': [user.username, capability_id, owner.url]}
 
 
 class MapProjectModelTest(OCLTestCase):
@@ -225,7 +232,6 @@ class MapProjectListViewTest(MapProjectAbstractViewTest):
         self.assertIsNotNone(response.data['id'])
         self.assertEqual(self.org.map_projects.count(), 1)
         self.assertEqual(response.data.get('input_locales'), ['pt-BR'])
-        from core.capabilities.constants import MAPPER_PROJECTS_CAPABILITY_ID
         from core.capabilities.models import UsageEvent
         self.assertEqual(self.user.get_capability_usage(MAPPER_PROJECTS_CAPABILITY_ID), 1)
         event = UsageEvent.objects.get(user=self.user, action='create_map_project')
@@ -238,7 +244,6 @@ class MapProjectListViewTest(MapProjectAbstractViewTest):
     @patch('core.services.storages.cloud.aws.S3.upload')
     def test_post_counts_projects_under_the_parent(self, _upload_mock):
         from django.contrib.auth.models import Permission
-        from core.capabilities.constants import MAPPER_PROJECTS_CAPABILITY_ID
         from core.capabilities.models import UserCapabilityOverride
         from core.capabilities.tests.tests import OwnerRecordingPolicy
         OwnerRecordingPolicy.calls = []
@@ -392,6 +397,43 @@ class MapProjectListViewTest(MapProjectAbstractViewTest):
         self.assertEqual(response.data['error_code'], 'mapper_projects_limit_reached')
         self.assertEqual(response.data['limit'], 1)
         self.assertEqual(response.data['used'], 1)
+
+    @override_settings(CAPABILITY_POLICY='core.map_projects.tests.tests.CompletingPolicy')
+    def test_post_project_limit_reached_is_completed_by_the_policy(self):
+        MapProjectFactory(organization=None, user=self.user, created_by=self.user)
+
+        response = self.client.post(
+            f'/users/{self.user.username}/map-projects/',
+            data={'name': 'One Too Many', 'columns': json.dumps([])},
+            HTTP_AUTHORIZATION='Token ' + self.user.get_token(),
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json(), {
+            'detail': 'Map project limit reached.', 'error_code': 'mapper_projects_limit_reached',
+            'limit': 1, 'used': 1,
+            'added': [self.user.username, MAPPER_PROJECTS_CAPABILITY_ID, self.user.url],
+        })
+
+    @override_settings(CAPABILITY_POLICY='core.map_projects.tests.tests.CompletingPolicy')
+    def test_post_project_refused_under_the_locks_is_completed_for_its_organization(self):
+        from django.contrib.auth.models import Permission
+        self.user.user_permissions.add(Permission.objects.get(codename='mapper_org_projects'))
+
+        # another create takes the last place between the two checks
+        with patch.object(CompletingPolicy, 'get_usage', side_effect=[{'used': 0}, {'used': 1}]) as get_usage:
+            response = self.client.post(
+                '/orgs/CIEL/map-projects/',
+                data={'name': 'One Too Many', 'file': self.file, 'columns': json.dumps([{'label': 'name'}])},
+                HTTP_AUTHORIZATION='Token ' + self.user.get_token(),
+            )
+
+        self.assertEqual(get_usage.call_count, 2)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data['error_code'], 'mapper_projects_limit_reached')
+        self.assertEqual(
+            response.data['added'], [self.user.username, MAPPER_PROJECTS_CAPABILITY_ID, '/orgs/CIEL/'])
+        self.assertEqual(self.org.map_projects.count(), 0)
 
     def test_get(self):
         response = self.client.get(
