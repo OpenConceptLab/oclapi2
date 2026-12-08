@@ -97,9 +97,15 @@ class ExpansionEvaluation:
     can view, not what the reference's creator can. None, or an anonymous user: public content only.
 
     at_request_time() opens it for one request.
+
+    codes: None, or the codes every reference evaluated under it is narrowed to, while narrowed_to() sets them. They're
+    compared with concepts' codes as OCL stores them (a reference's own code decoded), so a caller with a code spelled
+    otherwise gives each form OCL may store it in (FHIR's: core.fhir.ops.concepts.stored_codes).
     """
     is_request_time = False
     deadline = None  # time.monotonic() by which a request-time evaluation ends
+    codes = None
+    _folded = None  # its codes in lower case, while narrowed
     answers_caller = False  # while open at request time for its caller (at_request_time's for_caller)
     # the collection versions being evaluated under it, outermost first, as one's imports are (ValueSetImports)
     import_chain = ()
@@ -110,8 +116,10 @@ class ExpansionEvaluation:
         self.caller = caller if getattr(caller, 'is_authenticated', False) else None
         self.own_expansion_ids = set()  # those built under it at request time (Expansion.build_at_request_time)
         self.viewable = {}  # (version class, version id, viewer id): what can_view answered while it's open
-        self.built = {}  # expansion id: the version parameters it was built under at request time under this
-        self.imports = {}  # (collection version id, parameters): an import evaluated at request time under this
+        # expansion id: (the version parameters, the codes it's narrowed to) it was built under at request time under it
+        self.built = {}
+        # (collection version id, parameters, the codes it's narrowed to): an import evaluated at request time under it
+        self.imports = {}
 
     def has_own(self, klass, url):  # pylint: disable=unused-argument
         """
@@ -236,6 +244,30 @@ class ExpansionEvaluation:
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise EvaluationTooCostly()
 
+    @contextmanager
+    def narrowed_to(self, codes):  # (None: not narrowed)
+        """
+        While open, each reference evaluated under it selects only its concepts with one of these codes, as if what it
+        selects were then narrowed to them (CollectionReference.narrow_to_evaluation_codes; CodeReferenceBatch for a
+        reference to one code), so asking whether a few codes are members never reads or writes the whole of a source.
+        It never leaves out a member whose code is one of them as the reference compares codes. A reference with a
+        cascade is evaluated whole, its value sets too, and what it reaches is narrowed. Where no one source says how
+        to compare codes (a reference to one code, to value sets alone, what a cascade reaches, an exclusion), it keeps
+        any case, so it may keep a member whose code differs only in case: the caller matches the case it means.
+        """
+        outer = self.codes, self._folded
+        self.codes = None if codes is None else set(codes)
+        self._folded = None if codes is None else {code.lower() for code in self.codes}
+        try:
+            yield self
+        finally:
+            self.codes, self._folded = outer
+
+    def keeps_code(self, code):
+        """Whether a reference to one code (decoded) is kept as it's narrowed (narrowed_to): it isn't narrowed, or the
+        code is one of its codes, in any case"""
+        return self.codes is None or code.lower() in self._folded
+
     def check_own(self, expansion):
         """At request time it evaluates only expansions built under it: a stored one's rows would be locked, and its
         members cleared, until it rolls back"""
@@ -283,6 +315,11 @@ class ExpansionEvaluation:
     def knows_fhir_rules(self):
         """Whether asking fhir_rules reads nothing: its caller gave it, or it was read already"""
         return self._fhir_rules is not None or 'fhir_rules' in self.__dict__
+
+    @property
+    def narrowing(self):
+        """The codes it is narrowed to (narrowed_to), as a key: None when it isn't"""
+        return None if self.codes is None else frozenset(self.codes)
 
     def resolve(self, klass, url, namespace=None, version=None):
         """
@@ -363,10 +400,12 @@ class CodeReferenceBatch:
 
     def told_codes(self, version, systems):
         """The codes it was told of that may resolve to the version: of references naming its repository by its
-        OCL path or canonical URL, or as `systems` do. Another source's are left out"""
+        OCL path or canonical URL, or as `systems` do. Another source's are left out, and any its evaluation is
+        narrowed away from (narrowed_out)"""
         keys = {self.repository_key(system) for system in systems}
         keys |= {self.repository_key(version.uri), version.canonical_url}
-        return set().union(*(self.codes.get(key, ()) for key in keys if key))
+        return {code for code in set().union(*(self.codes.get(key, ()) for key in keys if key))
+                if not self.narrowed_out(code)}
 
     def add(self, reference, system_versions):
         self.references.append((reference, system_versions))
@@ -383,12 +422,17 @@ class CodeReferenceBatch:
             self.viewable[key] = reference.evaluation.can_view(version, reference)
         return self.viewable[key]
 
+    def narrowed_out(self, code):
+        """Whether its evaluation is narrowed away from a code (decoded; ExpansionEvaluation.keeps_code): a reference to
+        it then selects nothing, as one whose selection is narrowed would"""
+        return self.evaluation is not None and not self.evaluation.keeps_code(code)
+
     def evaluate(self):
         """[(reference, its source versions, the ids of the concepts it finds)], in the order added"""
         needed = {}
         for reference, versions in self.references:
             for version in versions:
-                if self.can_view(version, reference):
+                if self.can_view(version, reference) and not self.narrowed_out(decode_string(reference.code)):
                     _, codes, systems = needed.setdefault(version.id, (version, set(), set()))
                     codes.add(decode_string(reference.code))
                     systems.add(reference.system)
@@ -401,8 +445,8 @@ class CodeReferenceBatch:
                 # every code it was searched for that has no exact match, at once
                 self.search_folded(version, {
                     code for code in self.searched[version.id] - folded if (version.id, code) not in self.found})
-        return [
-            (reference, versions, {
+        return [  # a code narrowed away finds nothing, though a search under another narrowing found it
+            (reference, versions, set() if self.narrowed_out(decode_string(reference.code)) else {
                 self.found[key] for key in ((version.id, decode_string(reference.code)) for version in versions)
                 if key in self.found and self.viewable[(key[0], reference.evaluation.viewer_id(reference))]})
             for reference, versions in self.references]
