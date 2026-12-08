@@ -328,21 +328,23 @@ def bulk_import_inline(  # pylint: disable=too-many-arguments
 # pylint: disable=too-many-arguments
 @app.task(bind=True, base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0})
 def bulk_import_new(  # pylint: disable=too-many-arguments
-        self, path, username, owner_type, owner, import_type='default', index=None, isolated_version=False):
+        self, path, username, owner_type, owner, import_type='default', index=None, isolated_version=False,
+        update_if_exists=True):
     from core.importers.importer import Importer
     task_id = self.request.id
-    return Importer(task_id, path, username, owner_type, owner, import_type, index, isolated_version).run()
+    return Importer(
+        task_id, path, username, owner_type, owner, import_type, index, isolated_version, update_if_exists).run()
 
 
 # pylint: disable=too-many-arguments
 @app.task(retry_kwargs={'max_retries': 0}, compression='gzip')
 def bulk_import_subtask(  # pylint: disable=too-many-arguments
         path, username, owner_type, owner, resource_type, files, index=True, isolated=False, isolated_version=False,
-        previous_subtask_ids=None, import_task_id=None):
+        previous_subtask_ids=None, import_task_id=None, update_if_exists=True):
     from core.importers.importer import ImporterSubtask
     return ImporterSubtask(
         path, username, owner_type, owner, resource_type, files, index, isolated, isolated_version,
-        previous_subtask_ids, import_task_id).run()
+        previous_subtask_ids, import_task_id, update_if_exists).run()
 
 
 @app.task(retry_kwargs={'max_retries': 0}, compression='gzip')
