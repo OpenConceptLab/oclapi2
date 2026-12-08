@@ -1203,6 +1203,90 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         for prefix, key_pattern in self.get_export_key_prefixes():
             service.delete_objects(prefix, key_pattern=key_pattern)
 
+    def get_servable_export_key_prefixes(self):
+        """The prefixes of the exports it can serve: its own, and the one from before it had an expansion"""
+        prefixes = self.get_export_key_prefixes()
+        if self.get_version_export_path(suffix=None, with_expansion=False) != prefixes[0][0]:
+            prefixes += self.get_export_key_prefixes(with_expansion=False)
+        return prefixes
+
+    def get_stored_released(self):
+        """Whether its row says it's released, as stored now"""
+        return bool(type(self).objects.filter(id=self.id).values_list('released', flat=True).first())
+
+    def delete_export_once_release_stored(self):
+        """
+        Once its release or un-release is stored (a save that failed before writing keeps the export), the exports made
+        before it are deleted, and when it had one, a new one is queued: those who only download find one again
+        """
+        if self.get_stored_released() == bool(self.released) and self.delete_export_made_before_release_change():
+            try:
+                self.queue_export(self.updated_by)
+            except Exception:  # pylint: disable=broad-except
+                # the change stays saved; an export is made when one is asked for
+                logger.exception('Queuing an export of %s failed', self.uri)
+
+    def delete_export_if_release_changed(self, exported_as_released):
+        """
+        After an export of it is uploaded: a release or un-release saved while it was written deleted the exports before
+        it, but not this one, which says otherwise, so it's deleted too. True when it was
+        """
+        if self.is_head or self.get_stored_released() == exported_as_released:
+            return False
+        self.delete_export_made_before_release_change()
+        return True
+
+    def delete_export_made_before_release_change(self):
+        """
+        A version's export says whether it's released, and it's served whatever its date, so once a release or an
+        un-release is saved, every export it can serve that was made before is deleted. True when there was one, of any
+        expansion it has: the release may also have changed its default
+        """
+        try:
+            service = get_export_service()
+            had_export = False
+            for prefix, key_pattern in self.get_servable_export_key_prefixes():
+                try:
+                    had_export = service.has_path(prefix, key_pattern=key_pattern) or had_export
+                except Exception:  # pylint: disable=broad-except
+                    had_export = True  # it can't be told: there may be one, and the others are deleted all the same
+                service.delete_objects(prefix, key_pattern=key_pattern)
+            return had_export
+        except Exception:  # pylint: disable=broad-except
+            # the change stays saved; the export is made again once it's deleted
+            logger.exception('Deleting the export of %s after its release changed failed', self.uri)
+            return False
+
+    def wait_until_exportable(self):
+        """
+        Waits until what its export lists is all there, and says whether it can be exported: a source version's always
+        can
+        """
+        return True
+
+    @staticmethod
+    def get_export_task_function():
+        """The Celery task that writes its export"""
+        raise NotImplementedError
+
+    def queue_export(self, user=None):
+        """
+        Queues a new export of this version, with its id stored on the task so get_export_task finds it. False when one
+        is already queued or being made
+        """
+        from core.tasks.models import Task
+        export_task = self.get_export_task_function()
+        task = Task.new(queue='default', user=user, name=export_task.__name__)
+        try:
+            export_task.apply_async((self.id,), queue=task.queue, task_id=task.id, persist_args=True)
+            return True
+        except AlreadyQueued:
+            task.delete()
+            return False
+        except Exception:
+            task.delete()
+            raise
+
     def get_export_paths_to_delete(self, deleting=()):
         """
         Also the prefixes without the default expansion: a version exported before it had one keeps that export.
@@ -1571,6 +1655,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 # a collection's counts, and its references' results, are its default expansion's
                 is_expansion_switched = not is_source and obj.expansion_uri != original_repo.expansion_uri
                 should_reindex_resources = is_source and obj.released != original_repo.released
+                is_release_changed = not obj.is_head and bool(obj.released) != bool(original_repo.released)
                 concepts_reindex_filters = obj.get_concepts_reindex_filters(original_repo) if is_source else None
                 should_sync_vectors = is_source and (
                     bool(obj.has_semantic_match_algorithm) != bool(original_repo.has_semantic_match_algorithm))
@@ -1603,6 +1688,9 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                     obj.save(**kwargs)
                 finally:
                     obj._index_enqueue_reaches_write = False  # pylint: disable=protected-access
+                    # even if the save fails after writing; a rolled-back one keeps its export
+                    if is_release_changed:
+                        transaction.on_commit(obj.delete_export_once_release_stored, robust=True)
                 if keep_access and not lock:  # the access the row has now, which a concurrent write may have changed
                     obj.refresh_from_db(fields=['public_access'])
 

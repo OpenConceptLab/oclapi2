@@ -1642,8 +1642,8 @@ class ConceptContainerExportMixin:
         force_export = request.query_params.get('force', False) in TRUTHY
 
         if force_export or not version.has_export():
-            status_code = self.handle_export_version()
-            return Response(status=status_code)
+            queued = version.queue_export(request.user)
+            return Response(status=status.HTTP_202_ACCEPTED if queued else status.HTTP_409_CONFLICT)
 
         no_redirect = request.query_params.get('noRedirect', False) in TRUTHY
         if no_redirect:

@@ -1,6 +1,5 @@
 import logging
 
-from celery_once import AlreadyQueued
 from django.conf import settings
 from django.db import IntegrityError
 from django.db.models import Q
@@ -63,7 +62,7 @@ from core.common.serializers import TaskSerializer
 from core.common.swagger_parameters import q_param, compress_header, page_param, verbose_param, \
     include_facets_header, sort_asc_param, sort_desc_param, updated_since_param, include_retired_param, limit_param, \
     canonical_url_param, all_versions_param, include_summary_param, include_health_param
-from core.common.tasks import add_references, export_collection, delete_collection, index_expansion_concepts, \
+from core.common.tasks import add_references, delete_collection, index_expansion_concepts, \
     index_expansion_mappings, seed_children_to_expansion, collection_version_compare, expansion_compare
 from core.common.throttling import ThrottleUtil
 from core.common.utils import compact_dict_by_values, parse_boolean_query_param, get_truthy_values, to_int, \
@@ -82,7 +81,6 @@ from core.sources.mixins import SummaryMixin
 from core.tasks.mixins import TaskMixin, IndexingTaskMixin
 from core.collections.reference_conversions import ReferenceConversions, CONVERSIONS, MAX_REFERENCES
 from core.common.tasks import convert_references
-from core.tasks.models import Task
 from core.tasks.serializers import TaskBriefSerializer
 from core.toggles.models import Toggle
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
@@ -1548,17 +1546,6 @@ class CollectionVersionExportView(ConceptContainerExportMixin, CollectionVersion
     entity = 'Collection'
     permission_classes = (CanViewConceptDictionary, IsAuthenticated)
     serializer_class = CollectionVersionExportSerializer
-
-    def handle_export_version(self):
-        version = self.get_object()
-        task = Task.new(queue='default', user=self.request.user, name=export_collection.__name__)
-        try:
-            export_collection.apply_async((version.id,), task_id=task.id, queue=task.queue)
-            return status.HTTP_202_ACCEPTED
-        except AlreadyQueued:
-            if task:
-                task.delete()
-            return status.HTTP_409_CONFLICT
 
 
 class CollectionVersionExternalExportView(RepoExternalExportMixin, CollectionVersionBaseView):
