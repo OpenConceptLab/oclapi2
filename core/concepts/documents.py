@@ -89,7 +89,7 @@ class MappedCodes:
             for source_id, versioned_object_id, *values in Mapping.sources.through.objects.filter(
                     source_id__in=source_ids, mapping__from_concept__versioned_object_id__in=batch,
                     mapping__is_active=True
-            ).order_by('mapping_id').values_list(  # a concept's codes in the order its mappings were made
+            ).order_by('mapping_id').values_list(  # a concept's codes by mapping id, however many concepts are read
                 'source_id', 'mapping__from_concept__versioned_object_id', 'mapping_id',
                 *(f'mapping__{value}' for value in MAPPING_VALUES)):
                 self.mappings[(source_id, versioned_object_id)][values[0]] = dict(zip(MAPPING_VALUES, values[1:]))
@@ -104,9 +104,9 @@ class MappedCodes:
             codes = to_mapped_codes(
                 concept.get_unidirectional_mappings().filter(is_active=True).order_by('id').values(*MAPPING_VALUES))
         else:  # every public release's mappings, once each: a private release's are only in its entry
-            codes = to_mapped_codes({
+            codes = to_mapped_codes(values for _, values in sorted({
                 mapping_id: values for source_id in releases if source_id in self.public_releases
-                for mapping_id, values in self.get_release_mappings(concept, source_id).items()}.values())
+                for mapping_id, values in self.get_release_mappings(concept, source_id).items()}.items()))
         entries = {}  # one per distinct set of codes, with every release that has it
         own_key = get_codes_key(codes)
         for source_id in releases:
