@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+from collections import Counter
 from io import StringIO
 
 from django.core.management import call_command, CommandError
@@ -13,7 +14,7 @@ from core.collections.tests.factories import OrganizationCollectionFactory, Expa
 from core.collections.version_lists import ExpansionVersionLists
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
-from core.common.utils import drop_version
+from core.common.utils import drop_version, one_snapshot
 from core.concepts.tests.factories import ConceptFactory
 from core.mappings.tests.factories import MappingFactory
 from core.sources.tests.factories import OrganizationSourceFactory
@@ -420,6 +421,68 @@ class ExpansionVersionListsTest(OCLTestCase):
 
         self.assertEqual(count(), two)
 
+    def test_query_count_does_not_grow_with_resource_versioned_references(self):
+        self.reference([self.member], resource_version=self.member.version)
+        self.expansion.explicit_source_versions.set([self.v1])
+
+        def count():
+            with CaptureQueriesContext(connection) as context:
+                self.rebuild().to_report()
+            return len(context.captured_queries)
+
+        one = count()
+        for index in range(4):
+            member = ConceptFactory(parent=self.source, mnemonic=f'more{index}').get_latest_version()
+            member.sources.add(self.v1)
+            self.expansion.concepts.add(member)
+            reference = CollectionReference.objects.create(
+                expression=member.uri, collection=self.collection, system=self.source.uri, code=member.mnemonic,
+                resource_version=member.version, reference_type='concepts')
+            reference.concepts.set([member])
+
+        self.assertEqual(count(), one)
+
+    def test_counts_read_once_answer_for_any_versions_as_the_database_does(self):
+        v3 = self.release('v3')
+        later = self.added_after_v2(v3)
+        references = list(self.collection.references.order_by('id'))
+        ids = [reference.id for reference in references]
+        lists = ExpansionVersionLists(Expansion.objects.get(id=self.expansion.id))
+        everything = [self.v1, self.v2, v3, self.source]
+
+        for versions in (everything, [self.v1], [v3, self.source], []):
+            version_ids = [version.id for version in versions]
+            with self.subTest(versions=[version.version for version in versions]):
+                for asked in (ids, ids[1:]):
+                    self.assertEqual(
+                        lists.count_members(asked, True, self.source.id, version_ids),
+                        lists.query_member_counts(asked, True, self.source.id, version_ids))
+        self.assertEqual(lists.count_members(ids, True, self.source.id), Counter({ids[0]: 1, ids[1]: 1}))
+        self.assertEqual(
+            lists.get_held_members(references[1], True, self.source.id, [self.v1, v3]),
+            {v3.id: {('concept', later.id)}})
+
+    def test_a_rebuild_of_several_passes_reads_each_references_counts_once(self):
+        other = ConceptFactory(parent=self.source, mnemonic='c2').get_latest_version()
+        other.sources.add(self.v2)
+        self.expansion.concepts.add(other)
+        self.reference([self.member])
+        self.reference([other])
+        self.expansion.evaluated_source_versions.set([self.v1])
+        self.expansion.explicit_source_versions.set([self.v2])
+
+        with patch.object(
+                ExpansionVersionLists, 'query_member_counts', autospec=True,
+                side_effect=ExpansionVersionLists.query_member_counts) as query:
+            lists = self.rebuild()
+
+        self.assertGreater(lists.passes, 1)
+        asked = Counter()
+        for (_, reference_ids, include, parent_id, *version_ids), _ in query.call_args_list:
+            for reference_id in reference_ids:
+                asked[(reference_id, include, parent_id, bool(version_ids and version_ids[0]))] += 1
+        self.assertEqual(set(asked.values()), {1})
+
     def test_reference_naming_a_version_records_it_as_explicit(self):
         self.reference([self.member], version='v1')
         self.expansion.evaluated_source_versions.set([self.v1])
@@ -510,6 +573,53 @@ class ExpansionVersionListsTest(OCLTestCase):
 
         self.assertEqual(list(self.expansion.explicit_source_versions.all()), [self.v1])
         self.assertEqual(list(self.expansion.evaluated_source_versions.all()), [self.v2])
+
+    def test_apply_writes_nothing_when_a_member_left_a_version_since_the_build(self):
+        # a source edit, which changes neither the expansion's members nor its references
+        self.reference([self.member])
+        self.expansion.explicit_source_versions.set([self.v1])
+        lists = self.rebuild()
+        self.member.sources.remove(self.v1)
+
+        with self.assertRaises(RuntimeError):
+            lists.apply()
+
+        self.assertEqual(list(self.expansion.explicit_source_versions.all()), [self.v1])
+        self.assertEqual(list(self.expansion.evaluated_source_versions.all()), [])
+
+    def test_apply_writes_nothing_when_another_version_became_latest_since_the_build(self):
+        self.reference([self.member])
+        self.expansion.explicit_source_versions.set([self.v1])
+        lists = self.rebuild()
+        self.member.unmark_latest_version(index=False)
+
+        with self.assertRaises(RuntimeError):
+            lists.apply()
+
+        self.assertEqual(list(self.expansion.explicit_source_versions.all()), [self.v1])
+
+    def test_apply_writes_nothing_when_the_versions_holding_a_pin_without_members_changed_since_the_build(self):
+        # looked up by code and version, so the members' summary doesn't cover it
+        self.reference([], resource_version=self.member.version)
+        self.expansion.evaluated_source_versions.set([self.source])
+        lists = self.rebuild()
+        self.member.unmark_latest_version(index=False)  # leaves HEAD
+
+        with self.assertRaises(RuntimeError):
+            lists.apply()
+
+        self.assertEqual(list(self.expansion.evaluated_source_versions.all()), [self.source])
+        self.assertEqual(list(self.expansion.explicit_source_versions.all()), [])
+
+    def test_command_dry_run_reads_one_snapshot_and_apply_does_not(self):
+        self.reference([self.member])
+        for apply, calls in ((False, 1), (True, 0)):
+            with self.subTest(apply=apply), patch(
+                    'core.common.management.commands.rebuild_expansion_version_lists.one_snapshot',
+                    wraps=one_snapshot) as snapshot:
+                call_command('rebuild_expansion_version_lists', self.expansion.uri, apply=apply, stdout=StringIO())
+
+            self.assertEqual(snapshot.call_count, calls)
 
     def value_set_release(self):
         value_set = OrganizationCollectionFactory()

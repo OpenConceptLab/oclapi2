@@ -711,6 +711,8 @@ class CollectionReferenceDetailSerializer(CollectionReferenceSerializer):
 
 class CollectionVersionExportSerializer(CollectionVersionDetailSerializer):
     collection = JSONField(source='snapshot')
+    # a file is a finished snapshot, though the export's own task is still tracked while it writes
+    is_processing = SerializerMethodField()
 
     class Meta:
         model = Collection
@@ -719,6 +721,10 @@ class CollectionVersionExportSerializer(CollectionVersionDetailSerializer):
               if field not in VERSION_EXPORT_EXCLUDED_FIELDS),
             'collection'
         )
+
+    @staticmethod
+    def get_is_processing(_):
+        return False
 
 
 class ExpansionParametersValidationMixin:
