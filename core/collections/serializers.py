@@ -17,6 +17,7 @@ from core.collections.models import Collection, CollectionReference, Expansion, 
 from core.common.constants import HEAD, DEFAULT_ACCESS_TYPE, NAMESPACE_REGEX, INCLUDE_SUMMARY, \
     INCLUDE_CLIENT_CONFIGS, INVALID_EXPANSION_URL, INCLUDE_STATES, INCLUDE_TASKS, INCLUDE_RESOLVED_REPO_VERSIONS, \
     INCLUDE_EXTERNAL_EXPORTS, INCLUDE_LATEST_RELEASED_VERSION, VERSION_EXPORT_EXCLUDED_FIELDS
+from core.common.exceptions import Http409
 from core.common.serializers import AbstractRepoResourcesSerializer, AbstractResourceSerializer, PublicAccessField, \
     RepoVerificationSerializerMixin, RequesterVersionsMixin
 from core.common.utils import get_truthy_values
@@ -352,12 +353,19 @@ class CollectionCreateSerializer(CollectionCreateOrUpdateSerializer):
 
     def create_version(self, validated_data):
         collection = self.prepare_object(validated_data)
+        # the raw payload's autoexpand can be text ("false"): the version is made with its validated value
+        collection.autoexpand = self.validated_data.get('autoexpand', collection.autoexpand)
         user = self.context['request'].user
         expansion = validated_data.get('expansion')
         if expansion == VERSION_EXPANSION_NONE:
             collection.autoexpand = False
         elif expansion:
             collection.autoexpand = True
+        # Made released, it would be released before its seed builds its expansion: it's released once that's built, by
+        # an update. Only a request to versions/ comes here; an import or a FHIR write builds before it answers.
+        waits_for = collection.release_waits_for_expansion() if collection.released else None
+        if waits_for:
+            raise Http409(waits_for)
         errors = Collection.persist_new_version(collection, user, expansion=expansion)
         self._errors.update(errors)
         return collection
