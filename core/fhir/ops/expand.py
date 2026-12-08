@@ -11,7 +11,9 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
   a GET does. A version without one, or whose expansion is still being computed, can't be expanded (422); so can't one
   whose references named a code system, value set, or pinned version of a concept or mapping OCL didn't hold when it
   was computed (422 not-found, as FHIR answers a value set that draws on an unknown code system, naming what wasn't
-  found), because its stored expansion is incomplete.
+  found), because its stored expansion is incomplete. The 422 names what the base hides from the caller as it names
+  what doesn't exist (as_shown): a value set it couldn't apply as it has no default expansion is one not found, and a
+  pinned concept or mapping, or a filter, of a code system the caller isn't shown is that code system not found.
 - Members: the expansion's concepts (not deleted) whose code system the caller is shown (core.fhir.resolve's
   viewable_rows), as ValueSet $validate-code counts them. A member of a code system the caller isn't shown leaves no
   trace: not in contains, total or used-codesystem, and no other statement runs.
@@ -53,7 +55,7 @@ from django.db.models.lookups import Regex
 
 from core.collections.constants import UNRESOLVED_RESOURCE_VERSION_TYPE, REFERENCE_VALUESET_NOT_EXPANDED, \
     UNRESOLVED_FILTER_TYPE
-from core.collections.models import Expansion, ConceptMembership
+from core.collections.models import Collection, Expansion, ConceptMembership
 from core.collections.utils import is_mapping
 from core.common.constants import HEAD
 from core.common.serializers import IdentifierSerializer
@@ -226,11 +228,15 @@ def expand(parameters, resolver, instance_id=None):
     if not instance_id and not parameters.text('url'):
         raise outcomes.InvalidError('url is required: the value set to expand.', expression='url')
     return within_search_timeout(
-        lambda: Expander(parameters, inputs, resolver, instance_id).answer(), EXPANSION_TOO_COSTLY)
+        lambda: Expander(parameters, inputs, resolver, instance_id).answer(), EXPANSION_TOO_COSTLY,
+        parallel_hash=False)  # over a large expansion they'd take tens of megabytes of shared memory a request
 
 
-def stored_expansion(value_set, user=None):
-    """The value set version's default stored expansion, when it is one that can be served; else the 422 why not."""
+def stored_expansion(value_set, resolver):
+    """
+    The value set version's default stored expansion, when it is one that can be served; else the 422 why not, as the
+    request's base (the resolver's) shows it to its caller.
+    """
     name = f'{value_set.canonical_url or value_set.uri}|{value_set.version}'
     expansion = Expansion.objects.filter(uri=value_set.expansion_uri).only(
         'id', 'uri', 'created_at', 'is_processing', 'build_failed_at', 'unresolved_repo_versions',
@@ -245,8 +251,35 @@ def stored_expansion(value_set, user=None):
         raise outcomes.ProcessingError(
             f'The expansion of the value set {name} failed to build, so it may be incomplete: re-evaluate it.')
     if expansion.unresolved_repo_versions:
-        raise unresolved(expansion.get_unresolved_repo_versions_for(user)[0], value_set)
+        raise unresolved(as_shown(
+            expansion.get_unresolved_repo_versions_for(resolver.user)[0], expansion, value_set, resolver), value_set)
     return expansion
+
+
+def as_shown(entry, expansion, value_set, resolver):
+    """
+    An unresolved entry of the value set version's expansion, as OCL gives it to the caller
+    (Expansion.get_unresolved_repo_versions_for), as the request's base shows it, so that its 422 reads the same for
+    what the base hides from the caller as for what doesn't exist:
+    - a value set that couldn't be applied keeps why only when the base shows the caller each version of it the
+      expansion recorded that its URL may name (Expansion.get_recorded_valueset_versions); else it answers as one
+      not found;
+    - a pinned concept or mapping, or a filter, of a reference whose code system (as it resolves now) the base doesn't
+      show the caller, for any of the version's references with that expression, answers as that code system not
+      found: the entry the expansion records first for a code system that doesn't exist.
+    At /fhir/ only public content is shown, whatever the caller's access to private content elsewhere.
+    """
+    kind = entry.get('type')
+    if kind == 'reference.valueset' and entry.get('reason'):
+        ids = {version.id for version in expansion.get_recorded_valueset_versions(entry)}
+        if not ids or resolver.viewable_rows(Collection).filter(id__in=ids).count() < len(ids):
+            return {key: value for key, value in entry.items() if key != 'reason'}
+    elif kind in (UNRESOLVED_RESOURCE_VERSION_TYPE, UNRESOLVED_FILTER_TYPE):
+        for reference, system in value_set.get_reference_systems(entry.get('url')):
+            if not (system and resolver.viewable_rows(Source).filter(id=system.id).exists()):
+                return {'url': reference.system, 'namespace': reference.resolution_namespace,
+                        'version': reference.version, 'type': 'reference.system'}
+    return entry
 
 
 def unresolved(reference, value_set):
@@ -294,7 +327,7 @@ class Expander:
     def __init__(self, parameters, inputs, resolver, instance_id):
         self.inputs = inputs
         self.value_set = value_set_version(parameters, resolver, instance_id)
-        self.expansion = stored_expansion(self.value_set, resolver.user)
+        self.expansion = stored_expansion(self.value_set, resolver)
         self.resolver = resolver
 
     @cached_property

@@ -276,4 +276,6 @@ def check_map_project_capacity(user, policy, owner):
         return
     used = policy.get_usage(user, MAPPER_PROJECTS_CAPABILITY_ID, owner=owner)['used']
     if limit is None or used >= limit:
-        raise MapProjectCapacityExceeded(limit, used)
+        refusal = MapProjectCapacityExceeded(limit, used)
+        refusal.detail = policy.complete_refusal(user, MAPPER_PROJECTS_CAPABILITY_ID, refusal.detail, owner=owner)
+        raise refusal
