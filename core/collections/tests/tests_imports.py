@@ -21,6 +21,7 @@ from core.collections.tests.tests_version_rules import VersionRulesTestMixin, CO
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
 from core.concepts.tests.factories import ConceptFactory
+from core.mappings.tests.factories import MappingFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.users.models import UserProfile
@@ -333,6 +334,27 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
             self.assertEqual(len(evaluation.imports), 1)  # evaluated once for both
         self.assertEqual(Expansion.objects.count(), expansions)
 
+    def test_a_build_evaluates_a_private_import_again_as_its_importer_s_creator_views_it(self):
+        """Not at request time: the import, private, is evaluated again in a rollback that answers no caller, so its
+        importing reference's creator, a member of its organization, is who views what it finds"""
+        creator = UserProfileFactory()
+        self.organization.members.add(creator)
+        Collection.objects.filter(id=self.value_set_version.id).update(public_access=ACCESS_TYPE_NONE)
+        CollectionReference.objects.filter(collection=self.collection).update(created_by=creator)
+        self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2', 'code3'})
+
+    def test_at_request_time_an_import_is_kept_for_the_codes_it_is_narrowed_to(self):
+        """One evaluated narrowed to some codes isn't what an expansion narrowed to others, or to none, reads"""
+        evaluation = on()
+        parameters = {'system-version': f'{CODE_SYSTEM}|1.2.0'}
+        with evaluation.at_request_time(30):
+            for codes in ({'code2'}, {'code3'}, None):
+                with evaluation.narrowed_to(codes):
+                    expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
+                self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)),
+                                 codes or {'code1', 'code2', 'code3'})
+            self.assertEqual(len(evaluation.imports), 3)
+
     def test_one_built_under_the_evaluation_with_the_same_parameters_is_read(self):
         """A carried value set's expansion, built at request time under the request's parameters"""
         evaluation = on()
@@ -348,6 +370,52 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
             expansion = Expansion.build_at_request_time(
                 self.collection, evaluation, {'system-version': f'{CODE_SYSTEM}|1.0.0'})
             self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'code1', 'code2'})
+
+    def test_one_built_under_another_narrowing_is_evaluated_again(self):
+        """A carried value set's expansion built narrowed to code2 isn't what its importer, narrowed to code3, reads"""
+        evaluation = on()
+        parameters = {'system-version': f'{CODE_SYSTEM}|1.2.0'}
+        with evaluation.at_request_time(30):
+            with evaluation.narrowed_to({'code2'}):
+                built = Expansion.build_at_request_time(self.value_set_version, evaluation, parameters)
+            self.assertEqual(set(built.concepts.values_list('mnemonic', flat=True)), {'code2'})
+            Collection.objects.filter(id=self.value_set_version.id).update(expansion_uri=built.uri)
+            with evaluation.narrowed_to({'code3'}):
+                expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
+            self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'code3'})
+            with evaluation.narrowed_to({'code2'}):
+                expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
+            self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'code2'})
+
+
+
+class NarrowedCascadeTest(ImportsTestMixin, OCLTestCase):
+    def test_a_cascade_through_an_import_evaluated_again_starts_from_all_it_holds(self):
+        """The import, stale, is evaluated again under system-version 1.2.0, where it holds code1. The reference selects
+        code1 through it and cascades to code3, which code1's mapping reaches. Narrowed to code3, the import is still
+        evaluated whole for the cascade, so code3 is reached"""
+        self.value_set(VALUE_SET, [{'system': CODE_SYSTEM, 'code': 'code1'}], ['code1'], evaluated=[self.v100])
+        mapping = MappingFactory(from_concept=self.concepts['code1'], to_concept=self.concepts['code3'],
+                                 parent=self.source)
+        mapping.get_latest_version().sources.add(self.v120)
+        self.import_reference(system=CODE_SYSTEM, cascade='sourcetoconcepts')
+        evaluation = on()
+        parameters = {'system-version': f'{CODE_SYSTEM}|1.2.0'}
+        narrowings = []
+        original = ValueSetImports.evaluate
+
+        def evaluate(imports, version):
+            narrowings.append(imports.evaluation.codes)
+            return original(imports, version)
+
+        with evaluation.at_request_time(30), patch.object(ValueSetImports, 'evaluate', evaluate):
+            for codes, members in ((None, {'code1', 'code3'}), ({'code3'}, {'code3'}), ({'code1'}, {'code1'})):
+                with self.subTest(codes=codes):
+                    with evaluation.narrowed_to(codes):
+                        expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
+                    self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), members)
+        self.assertTrue(narrowings)
+        self.assertEqual(narrowings, [None] * len(narrowings))  # the import, read for the cascade, is never narrowed
 
 
 class ReadAsItIsTest(ImportsTestMixin, OCLTestCase):

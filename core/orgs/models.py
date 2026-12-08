@@ -1,14 +1,24 @@
+import base64
+import logging
+import re
+import uuid
+
 from django.contrib.contenttypes.fields import GenericRelation
 from django.core.validators import RegexValidator
 from django.db import models, transaction
 from pydash import get
 
+from core.capabilities.constants import WRITE_ACTION_SET_BANNER
+from core.capabilities.writes import check_write
 from core.client_configs.models import ClientConfig
 from core.common.checksums import ChecksumModel
 from core.common.constants import NAMESPACE_REGEX, ACCESS_TYPE_VIEW, ROLE_ADMIN_ID, ROLE_ID_BY_NAME, ROLE_MEMBER_ID
 from core.common.mixins import SourceContainerMixin
 from core.common.models import BaseResourceModel, Role
-from core.orgs.constants import ORG_OBJECT_TYPE
+from core.common.utils import get_export_service
+from core.orgs.constants import (
+    ORG_OBJECT_TYPE, BANNER_FILE_NAME_REGEX, BANNER_INVALID, BANNER_MAX_SIZE_MB, BANNER_TOO_LARGE, BANNER_TYPES
+)
 from core.users.models import Follow
 
 
@@ -23,6 +33,8 @@ class OrganizationMember(models.Model):
     # A new member is a plain member. Only a row inserted without a role gets the column's default: code older than
     # this column, as during a rollout or after a rollback, where any member could do everything an admin can.
     role = models.ForeignKey(Role, on_delete=models.PROTECT, default=ROLE_MEMBER_ID, db_default=ROLE_ADMIN_ID)
+
+logger = logging.getLogger('oclapi')
 
 
 class Organization(BaseResourceModel, SourceContainerMixin, ChecksumModel):
@@ -62,6 +74,88 @@ class Organization(BaseResourceModel, SourceContainerMixin, ChecksumModel):
         return f"/orgs/{self.mnemonic}/"
 
     @staticmethod
+    def validate_banner_data(data):
+        """
+        Why `data` can't be a banner, or None. It's read the way the storage services read it (upload_base64), once its
+        length shows that the image isn't too large.
+        """
+        try:
+            data_type, encoded = data.split(';base64,')
+            _, start = BANNER_TYPES[data_type]
+            size = len(encoded) * 3 // 4 - encoded[-2:].count('=')  # what it decodes to
+            if size > BANNER_MAX_SIZE_MB * 1024 * 1024:
+                return BANNER_TOO_LARGE
+            return None if base64.b64decode(encoded).startswith(start) else BANNER_INVALID
+        except (AttributeError, KeyError, ValueError):
+            return BANNER_INVALID
+
+    @property
+    def banner_folder(self):
+        return f'orgs/{self.mnemonic}/banner/'
+
+    def upload_base64_banner(self, data, updated_by):
+        """
+        Stores valid banner `data` under a new name each time, so browsers never show the banner it replaces. Each
+        upload is another banner, so it's asked about first, before `data` is validated: a refusal raises and stores
+        nothing. Returns why `data` can't be a banner (validate_banner_data), else None.
+        """
+        check_write(updated_by, self, WRITE_ACTION_SET_BANNER)
+        error = self.validate_banner_data(data)
+        if error:
+            return error
+        extension, _ = BANNER_TYPES[data.split(';base64,')[0]]
+        service = get_export_service()
+        path = service.upload_base64(data, f'{self.banner_folder}{uuid.uuid4().hex}.{extension}', False, True)
+        self.delete_banner_file(self.set_banner_image(service.public_url_for(path), updated_by))
+        return None
+
+    def remove_banner(self, updated_by):
+        self.delete_banner_file(self.set_banner_image(None, updated_by))
+
+    def delete_banner_file(self, url):
+        """
+        Deletes the file at `url` if it's one this organization uploaded: its admins can make any text the banner's
+        address, so it has to be exactly the address that an upload gets. If the file can't be deleted it stays in
+        storage: by then the organization has its new banner, or none.
+        """
+        name = url.split('/')[-1] if isinstance(url, str) else ''
+        if not re.fullmatch(BANNER_FILE_NAME_REGEX, name):
+            return
+        key = self.banner_folder + name
+        try:
+            service = get_export_service()
+            if service.public_url_for(key) == url:
+                service.remove(key)
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.warning('Could not delete the replaced or removed banner %s', key, exc_info=True)
+
+    def set_banner_image(self, image, updated_by=None):
+        with transaction.atomic():
+            org = Organization.objects.select_for_update().get(id=self.id)
+            # the overview is whatever JSON its admins saved
+            overview = dict(org.overview) if isinstance(org.overview, dict) else {}
+            background = dict(overview['background']) if isinstance(overview.get('background'), dict) else {}
+            previous = background.get('image')
+            if not image and not previous:
+                return None
+            if image:
+                background['image'] = image
+            else:
+                background.pop('image', None)
+            if background:
+                overview['background'] = background
+            else:
+                overview.pop('background', None)
+            org.overview = overview
+            if updated_by:
+                org.updated_by = updated_by
+            org.save()
+        self.overview = org.overview
+        self.updated_by = org.updated_by
+        self.updated_at = org.updated_at
+        return previous
+
+    @staticmethod
     def get_search_document():
         from core.orgs.documents import OrganizationDocument
         return OrganizationDocument
@@ -69,6 +163,24 @@ class Organization(BaseResourceModel, SourceContainerMixin, ChecksumModel):
     @property
     def org(self):
         return self.mnemonic
+
+    def gets_banner(self, overview):
+        """
+        Whether `overview` gives it a banner, the image across its Overview page, other than the one it has. An image
+        that isn't a string always counts as another one: equal values ([1] and [True]) can be different addresses.
+        """
+        banner = get(overview, 'background.image')
+        return bool(banner) and not (isinstance(banner, str) and banner == get(self.overview, 'background.image'))
+
+    def set_overview(self, overview, updated_by):
+        """
+        Saves `overview`, and only that (save_only). One that gives it another banner (gets_banner) is asked about
+        first, so a refusal saves nothing.
+        """
+        if self.gets_banner(overview):
+            check_write(updated_by, self, WRITE_ACTION_SET_BANNER)
+        self.overview = overview
+        self.save_only('overview', updated_by=updated_by)
 
     @property
     def num_members(self):

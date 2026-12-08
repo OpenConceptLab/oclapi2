@@ -17,9 +17,9 @@ from mock import patch, PropertyMock, Mock
 from psycopg2 import sql as psycopg2_sql
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, REFERENCE_FOUND_NOTHING, \
-    REFERENCE_EXCLUDED_BY_PARAMETERS
+    REFERENCE_EXCLUDED_BY_PARAMETERS, RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE
 from core.collections.evaluation import ExpansionEvaluation, EvaluationTooCostly, EvaluationUnavailable, \
-    LINK_SEQUENCE_TABLES, link_sequence_usage, STATEMENT_TIMEOUT_MARGIN
+    LINK_SEQUENCE_TABLES, link_sequence_usage, STATEMENT_TIMEOUT_MARGIN, CodeReferenceBatch
 from core.collections.models import CollectionReference, Expansion, Collection, ExpansionTextFilterParameter
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
@@ -1061,3 +1061,137 @@ class LinkSequenceCheckTest(OCLTestCase):
                 self.assertRaisesMessage(EvaluationUnavailable, 'concepts_sources'):
             with ExpansionEvaluation().at_request_time(seconds=30):
                 raise AssertionError('never opened')
+
+
+class NarrowedEvaluationTest(OCLTestCase):
+    """An evaluation narrowed to some codes: each reference selects only its concepts with those codes"""
+
+    def setUp(self):
+        super().setUp()
+        self.source = OrganizationSourceFactory()
+        for code, concept_class in (('c1', 'Drug'), ('c2', 'Drug'), ('c3', 'Test'), ('c4', 'Drug')):
+            ConceptFactory(parent=self.source, mnemonic=code, concept_class=concept_class)
+        self.collection = OrganizationCollectionFactory()
+
+    def reference(self, **kwargs):
+        CollectionReference(
+            collection=self.collection, system=self.source.uri, expression=self.source.uri, **kwargs).save()
+
+    def members(self, codes=None, fhir_rules=True):
+        with ExpansionEvaluation(fhir_rules=fhir_rules).at_request_time(seconds=30) as evaluation:
+            with evaluation.narrowed_to(codes):
+                expansion = Expansion.build_at_request_time(self.collection, evaluation)
+                found = set(expansion.concepts.values_list('mnemonic', flat=True))
+            self.assertIsNone(evaluation.codes)
+        return found
+
+    def test_a_whole_source_and_a_filter_select_only_the_codes_asked_about(self):
+        self.reference()
+        self.assertEqual(self.members(), {'c1', 'c2', 'c3', 'c4'})
+        self.assertEqual(self.members({'c3', 'missing'}), {'c3'})
+        self.collection.references.all().delete()
+        self.reference(filter=[{'property': 'concept_class', 'op': '=', 'value': 'Drug'}])
+        self.assertEqual(self.members(), {'c1', 'c2', 'c4'})
+        self.assertEqual(self.members({'c2', 'c3'}), {'c2'})
+
+    def test_exclusions_and_code_references_apply_as_without_narrowing(self):
+        self.reference()
+        self.reference(code='c2', include=False)
+        self.reference(filter=[{'property': 'concept_class', 'op': '=', 'value': 'Test'}], include=False)
+        self.assertEqual(self.members(), {'c1', 'c4'})
+        self.assertEqual(self.members({'c1', 'c2', 'c3'}), {'c1'})
+        self.collection.references.all().delete()
+        for code in ('c3', 'c4'):
+            self.reference(code=code)
+        self.assertEqual(self.members(), {'c3', 'c4'})
+        self.assertEqual(self.members({'c4'}), {'c4'})  # a reference to another code selects nothing
+        self.assertEqual(self.members({'C4'}), {'c4'})  # kept in any case: the caller matches the case it means
+        self.assertEqual(self.members({'c1'}), set())
+
+    def test_codes_ignore_case_where_the_rules_and_the_source_say_so(self):
+        self.reference()
+        self.assertEqual(self.members({'C1'}), set())
+        Source.objects.filter(id=self.source.id).update(case_sensitive=False)
+        self.assertEqual(self.members({'C1'}), {'c1'})
+        self.assertEqual(self.members({'C1'}, fhir_rules=False), set())
+
+    def test_a_reference_to_value_sets_alone_is_narrowed_ignoring_case(self):
+        """Its concepts may come from several sources, so no source says how to compare codes: the narrowing keeps
+        any case, and what it's narrowed for matches exactly"""
+        concept = Concept.objects.get(parent=self.source, mnemonic='c1', id=F('versioned_object_id'))
+        other = OrganizationCollectionFactory(organization=self.source.organization)
+        release = OrganizationCollectionFactory(
+            mnemonic=other.mnemonic, organization=other.organization, version='v1', released=True)
+        expansion = ExpansionFactory(collection_version=release, mnemonic='e1')
+        release.expansion_uri = expansion.uri
+        release.save()
+        expansion.concepts.add(concept)
+        CollectionReference(collection=self.collection, expression=release.uri, valueset=[release.uri]).save()
+        self.assertEqual(self.members({'C1'}), {'c1'})
+        self.assertEqual(self.members({'c2'}), set())
+
+    def test_a_cascade_starts_from_all_it_selects_and_what_it_reaches_is_narrowed(self):
+        """A reference to c1 that cascades to the concept its mapping reaches (c2): narrowed to c2, it still starts from
+        c1, and what it reaches is narrowed"""
+        c1, c2 = (Concept.objects.get(parent=self.source, mnemonic=code, id=F('versioned_object_id')) for code in
+                  ('c1', 'c2'))
+        MappingFactory(from_concept=c1, to_concept=c2, parent=self.source)
+        self.reference(code='c1', cascade='sourcetoconcepts')
+        self.assertEqual(self.members(), {'c1', 'c2'})
+        self.assertEqual(self.members({'c2'}), {'c2'})
+        self.assertEqual(self.members({'c1'}), {'c1'})
+
+    def test_a_pinned_concept_version_narrowed_away_selects_nothing_and_is_not_unresolved(self):
+        """Narrowed away, a reference to a concept version selects nothing, as it would were its selection narrowed:
+        not a version its source doesn't hold, whose saved concepts would be read instead"""
+        Toggle.objects.update_or_create(
+            name=RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE, defaults={'dev': True, 'is_active': True})
+        c1 = Concept.objects.get(parent=self.source, mnemonic='c1', id=F('versioned_object_id'))
+        self.reference(code='c1', resource_version=c1.get_latest_version().version)
+        for codes, members in (({'c2'}, set()), ({'c1'}, {'c1'}), (None, {'c1'})):
+            with self.subTest(codes=codes):
+                with ExpansionEvaluation(fhir_rules=True).at_request_time(seconds=30) as evaluation:
+                    with evaluation.narrowed_to(codes):
+                        expansion = Expansion.build_at_request_time(self.collection, evaluation)
+                        self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), members)
+                        self.assertEqual(expansion.unresolved_repo_versions or [], [])
+
+    def test_a_pinned_concept_version_in_another_case_is_not_narrowed_away(self):
+        """Narrowed to C1 in a case-sensitive source, a reference to a version of c1 is kept, in any case, for the
+        caller to match the case it means: not recorded as a version its source doesn't hold"""
+        Toggle.objects.update_or_create(
+            name=RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE, defaults={'dev': True, 'is_active': True})
+        c1 = Concept.objects.get(parent=self.source, mnemonic='c1', id=F('versioned_object_id'))
+        self.reference(code='c1', resource_version=c1.get_latest_version().version)
+        with ExpansionEvaluation(fhir_rules=True).at_request_time(seconds=30) as evaluation:
+            with evaluation.narrowed_to({'C1'}):
+                expansion = Expansion.build_at_request_time(self.collection, evaluation)
+                self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'c1'})
+                self.assertEqual(expansion.unresolved_repo_versions or [], [])
+
+    def test_an_exclusion_is_narrowed_in_any_case(self):
+        """HEAD ignores case and its release v1 doesn't: the whole of v1 excluded removes c1 from HEAD's members, and
+        still does narrowed to C1, which HEAD's include keeps"""
+        Source.objects.filter(id=self.source.id).update(case_sensitive=False)
+        release = OrganizationSourceFactory(
+            mnemonic=self.source.mnemonic, organization=self.source.organization, version='v1', case_sensitive=True)
+        Concept.objects.get(parent=self.source, mnemonic='c1', id=F('versioned_object_id')).get_latest_version() \
+            .sources.add(release)
+        self.reference()
+        self.reference(version='v1', include=False)
+        self.assertEqual(self.members(), {'c2', 'c3', 'c4'})
+        self.assertEqual(self.members({'C1'}), set())
+
+    def test_a_batch_evaluated_again_under_another_narrowing_finds_only_what_it_keeps(self):
+        """Evaluated narrowed to c2, then to c1, a batch gives the reference to c2 nothing the second time, though its
+        first search found the concept"""
+        evaluation = ExpansionEvaluation(fhir_rules=True)
+        reference = CollectionReference(
+            collection=self.collection, system=self.source.uri, expression=self.source.uri, code='c2')
+        reference.set_evaluation(evaluation)
+        batch = CodeReferenceBatch([reference], evaluation=evaluation)
+        batch.add(reference, [self.source])
+        with evaluation.narrowed_to({'c2'}):
+            self.assertEqual(len(batch.evaluate()[0][2]), 1)
+        with evaluation.narrowed_to({'c1'}):
+            self.assertEqual(batch.evaluate()[0][2], set())
