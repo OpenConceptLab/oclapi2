@@ -28,7 +28,7 @@ from core.common.swagger_parameters import update_if_exists_param, task_param, r
 from core.common.utils import queue_bulk_import, is_csv_file, get_truthy_values, get_queue_task_names, \
     get_export_service
 from core.importers.constants import ALREADY_QUEUED, INVALID_UPDATE_IF_EXISTS, NO_CONTENT_TO_IMPORT, INVALID_INDEX, \
-    INVALID_SEED_FROM_IMPORT, SEED_FROM_IMPORT_IMPORT_TYPE, SEED_FROM_IMPORT_ENDPOINT
+    INVALID_SEED_FROM_IMPORT, SEED_FROM_IMPORT_IMPORT_TYPE, SEED_FROM_IMPORT_ENDPOINT, IMPORT_TYPE_OCL_LINES
 from core.sources.constants import SEED_FROM_IMPORT_NEEDS_UPDATE
 from core.importers.importer import Importer, ResourceImporter
 from core.importers.input_parsers import ImportContentParser
@@ -334,6 +334,8 @@ class ImportView(BulkImportParallelInlineView, ImportRetrieveDestroyMixin):
                     else:
                         file = get(request.data, 'file')  # importing by uploading a file with multipart/form-data
                 if file:
+                    if not seed_from_import and Importer.starts_with_ocl_line(file):  # the importer checks every line
+                        return Response({'exception': IMPORT_TYPE_OCL_LINES}, status=status.HTTP_400_BAD_REQUEST)
                     file_url = self.store_upload(file)
 
             task = get_queue_task_names(

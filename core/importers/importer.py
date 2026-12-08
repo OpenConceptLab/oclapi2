@@ -4,13 +4,14 @@ import os
 import shutil
 from datetime import datetime
 from functools import cached_property
+from itertools import chain, zip_longest
 
 import tarfile
 import tempfile
 import zipfile
 from zipfile import ZipFile
 from celery.result import AsyncResult, result_from_tuple
-from celery import group
+from celery import group, states
 
 import ijson
 import requests
@@ -20,6 +21,7 @@ from packaging.version import Version
 from pydantic import BaseModel, computed_field, PrivateAttr
 
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from django.utils import timezone
 from pydash import get
 from rest_framework.exceptions import ValidationError
@@ -35,6 +37,7 @@ from core.sources.constants import ISOLATED_VERSION_NEEDS_ONE_SOURCE_VERSION
 from core.common.tasks import import_finisher
 from core.code_systems.converter import CodeSystemConverter
 from core.common.utils import get_export_service
+from core.importers.constants import IMPORT_TYPE_DELETE_LINE, IMPORT_TYPE_LINE_TYPE, IMPORT_TYPE_OCL_LINES
 from core.importers.models import SourceImporter, SourceVersionImporter, ConceptImporter, OrganizationImporter, \
     CollectionImporter, CollectionVersionImporter, MappingImporter, ReferenceImporter, ImportIndexer, CREATED, \
     UPDATED, FAILED, DELETED, NOT_FOUND, PERMISSION_DENIED, UNCHANGED, EXISTS, should_index_import, \
@@ -43,6 +46,7 @@ from core.orgs.models import Organization
 from core.sources.models import Source
 from core.users.models import UserProfile
 from core.collections.models import Collection
+from core.tasks.models import Task
 from core.code_systems.serializers import CodeSystemDetailSerializer
 from core.concept_maps.serializers import ConceptMapDetailSerializer
 from core.value_sets.serializers import ValueSetDetailSerializer
@@ -87,6 +91,54 @@ class ImportTaskSummary(BaseModel):
     dropped: dict | None = None
 
 
+class ResourceKind:
+    """
+    A resource's kind (`of`), read from a stream of ijson events, one top-level resource after another. A resource
+    starts and ends at the top level, as ijson.items reads it: an object held by a key "" has a resource's prefix, ''.
+    """
+    @staticmethod
+    def of(resource):
+        """A resource's type: its resourceType if it has one, a FHIR resource's, else its type, an OCL line's"""
+        resource_type = resource.get('resourceType')
+        return resource_type if resource_type and isinstance(resource_type, str) else resource.get('type')
+
+    def __init__(self):
+        self.fhir_type = self.type = None
+        self.depth = 0
+
+    def starts(self, event):
+        """Whether an event, not read yet, starts a resource"""
+        return not self.depth and event == 'start_map'
+
+    def read(self, prefix, event, value):
+        """Takes in an event. Returns whether it ends a resource, whose kind is then known."""
+        if event in {'end_map', 'end_array'}:
+            self.depth -= 1
+            return not self.depth and event == 'end_map'
+        if self.starts(event):
+            self.fhir_type = self.type = None
+        elif self.depth == 1 and prefix in {'resourceType', 'type'} and event != 'map_key':
+            value = value if event == 'string' else None  # the last value of a key repeated, as a dict keeps it
+            if prefix == 'type':
+                self.type = value
+            else:
+                self.fhir_type = value or None
+        if event in {'start_map', 'start_array'}:
+            self.depth += 1
+        return False
+
+    @property
+    def value(self):
+        return self.fhir_type or self.type
+
+    def get_ocl_type(self):
+        """The OCL type this resource is a line of, whatever the case it's written in, or None"""
+        if self.fhir_type or not self.type:
+            return None
+        return next((ocl_type for ocl_type in ResourceImporter.get_resource_types()
+                     if ocl_type.lower() == self.type.lower()), None)
+
+
 class ImportTask(BaseModel):
     import_task: tuple = ()
     _import_async_result: AsyncResult = PrivateAttr(default=None)
@@ -94,8 +146,11 @@ class ImportTask(BaseModel):
     _time_finished: datetime = PrivateAttr(default=None)
     dependencies: list = []
     subtask_ids: list = []
+    subtask_lines: list = []  # of each subtask: [type, file, start index, end index] of the lines it imports
     initial_summary: ImportTaskSummary = ImportTaskSummary()
-    final_summary: ImportTaskSummary = None
+    _ready_subtasks: int = PrivateAttr(default=0)  # counted with the summary, as is whether one of them failed
+    _has_failed_subtask: bool = PrivateAttr(default=False)
+    _ending: bool = PrivateAttr(default=False)  # finish() counts the subtasks, whatever an earlier finisher returned
 
     @staticmethod
     def import_task_from_async_result(async_result: AsyncResult):
@@ -137,8 +192,8 @@ class ImportTask(BaseModel):
     def time_finished(self) -> datetime:
         if self._time_finished:
             return self._time_finished
-        if self.import_async_result and self.import_async_result.ready():
-            self._time_finished = self.import_async_result.result.get('time_finished')
+        if self.import_async_result and self.import_async_result.ready():  # an import the previous finisher ended
+            self._time_finished = get(self.import_async_result.result, 'time_finished')
             return self._time_finished
         return None
 
@@ -149,17 +204,27 @@ class ImportTask(BaseModel):
     @computed_field
     @cached_property
     def summary(self) -> ImportTaskSummary:  # pylint: disable=too-many-branches
-        if self.import_async_result and self.import_async_result.ready():
-            return ImportTaskSummary(**self.import_async_result.result.get('final_summary'))
+        if not self._ending and self.import_async_result and self.import_async_result.ready() and \
+                get(self.import_async_result.result, 'final_summary'):  # the previous finisher's, while it's kept
+            return ImportTaskSummary(**self.import_async_result.result['final_summary'])
         summary = self.initial_summary.copy()
 
         if not self.import_async_result:
             return summary
 
-        for task_id in self.subtask_ids:
+        for task_id, lines in zip_longest(self.subtask_ids, self.subtask_lines, fillvalue=()):
             child = AsyncResult(task_id)
             if child.ready():
+                self._ready_subtasks += 1
                 results = child.result
+                if isinstance(results, Exception):  # its worker was lost, say, so nothing says what it imported
+                    self._has_failed_subtask = True
+                    count = sum(end - start for _, _, start, end in lines)
+                    summary.processed += count
+                    summary.failed += count
+                    summary.failures.append(
+                        f'{self.name_lines(lines) or "Some lines"} may not have been imported, due to: {results}')
+                    continue
                 if not isinstance(results, list):
                     results = [child.result]
 
@@ -187,9 +252,51 @@ class ImportTask(BaseModel):
                 break  # inspect further only if the current one is ready
         return summary
 
+    @staticmethod
+    def name_lines(lines):
+        """`Concept 51 to 150 of a.json`: the 51st to 150th Concept lines of that file."""
+        merged = []
+        for resource_type, file, start, end in lines:
+            if merged and merged[-1][:2] == [resource_type, file] and merged[-1][3] == start:
+                merged[-1][3] = end
+            else:
+                merged.append([resource_type, file, start, end])
+        return ', '.join(
+            f"{resource_type} {start + 1} to {end}{f' of {file}' if file else ''}"
+            for resource_type, file, start, end in merged)
+
+    def set_result(self, task):
+        """The import's result so far, as the fields of its task. Nothing is saved."""
+        task.result = self.model_dump_json(include={'json', 'report', 'detailed_summary'})
+        task.finished_at = self.time_finished
+        task.summary = {
+            **{key: getattr(self.summary, key) for key in (
+                'total', 'processed', 'created', 'updated', 'deleted', 'failed', 'permission_denied', 'unchanged',
+                'dependencies')},
+            'exists': self.summary.existing
+        }
+
+    def finish(self, task):
+        """
+        Ends the import: its result is saved with its task, since the subtasks' expire. It failed if a subtask did: no
+        later group was scheduled then, and the report names the lines left out. A cancelled import stays cancelled.
+        """
+        self._ending = True
+        self.time_finished = timezone.now()
+        summary = self.summary
+        if self._ready_subtasks < len(self.subtask_ids):
+            lines = self.name_lines(chain(*self.subtask_lines[self._ready_subtasks:]))
+            summary.failures.append(f'The import stopped before {lines or "its last lines"}.')
+        self.set_result(task)
+        task.state = states.FAILURE if self._has_failed_subtask or self._ready_subtasks < len(self.subtask_ids) \
+            else states.SUCCESS
+        with transaction.atomic():
+            if type(task).objects.select_for_update().filter(id=task.id).exclude(state=states.REVOKED).exists():
+                task.save()
+
     @computed_field
     def json(self) -> str:  # pylint: disable=arguments-differ
-        return self.model_dump(exclude={'json', 'import_task', 'initial_summary', 'final_summary'})
+        return self.model_dump(exclude={'json', 'import_task', 'initial_summary', 'subtask_lines'})
 
     @computed_field
     def report(self) -> str:
@@ -215,6 +322,7 @@ class ImportTask(BaseModel):
                f"Permission Denied: {summary.permission_denied} | " \
                f"Unchanged: {summary.unchanged} | Dependencies: {summary.dependencies} | " \
                f"Failed: {summary.failed} | " \
+               f"{f'Dropped: {summary.dropped} | ' if summary.dropped else ''}" \
                f"Time: {self.elapsed_seconds}secs | " \
                f"Failures: {failures} "
 
@@ -334,14 +442,11 @@ class Importer:
         self.index = should_index_import(self.index, sum(sum(files.values()) for files in resources.values()))
         tasks = self.prepare_tasks(resource_types, dependencies, resources)
         if tasks:
-            # In the future we will let the user approve the import before scheduling tasks.
-            task, subtask_ids = self.schedule_tasks(tasks)
-
             # Return the task id of the chain to track the end of execution.
             # We do not wait for the end of execution of tasks here to free up worker and memory.
             # It is also to be able to pick up running tasks in the event of restart and not having to handle restarting
             # the main task.
-            result = ImportTask(import_task=task.as_tuple(), subtask_ids=subtask_ids, time_started=time_started,
+            result = ImportTask(time_started=time_started, subtask_lines=self.get_subtask_lines(tasks),
                                 dependencies=dependencies)
 
             for _, files in resources.items():
@@ -349,7 +454,9 @@ class Importer:
                     result.initial_summary.total += count
 
             result.initial_summary.dependencies = dependencies
-            return result.model_dump(exclude={'summary', 'final_summary'})
+            # In the future we will let the user approve the import before scheduling tasks.
+            self.schedule_tasks(tasks, result)
+            return result.model_dump(exclude={'summary'})
 
         import_task = ImportTask(time_started=time_started, dependencies=dependencies)
         import_task.initial_summary.dependencies = dependencies
@@ -486,6 +593,13 @@ class Importer:
                     tasks.append(groups)
         return tasks
 
+    @staticmethod
+    def get_subtask_lines(tasks):
+        return [[
+            [subtask['resource_type'], f"{subtask['path']}/{file['filepath']}" if file['filepath'] else '',
+             file['start_index'], file['end_index']] for file in subtask['files']
+        ] for subtask in chain(*tasks)]
+
     def calculate_batch_size(self, resources):
         # Count all items to determine batch size
         all_count = 0
@@ -498,7 +612,11 @@ class Importer:
             task_batch_size = self.MIN_BATCH_SIZE
         return task_batch_size
 
-    def schedule_tasks(self, tasks):
+    def schedule_tasks(self, tasks, import_task=None):
+        """
+        Queues the import's subtasks, and with them import_finisher. The import's task records its plan, `import_task`,
+        before any of it runs, so the finisher can end the import even if the process running this one is lost.
+        """
         subtask_ids = []
         group_queue = []
         for task in tasks:
@@ -522,14 +640,22 @@ class Importer:
             group_queue.append(group(group_tasks))
 
         final_task_id = uuid()
-        group_queue.append(import_finisher.si(self.task_id).set(task_id=final_task_id))
-
-        # Celery cannot handle chain of groups that have hundreds of tasks thus we use a task that schedules
-        # a group of tasks once the previous group is done.
-        bulk_import_queue.si(group_queue).apply_async(queue='concurrent')
+        finisher = import_finisher.si(self.task_id).set(task_id=final_task_id, queue='concurrent')
+        finisher.link_error(finisher.clone())  # once more if its own worker is lost
+        group_queue.append(finisher)
 
         # We pass the final task id to be able to track the end of execution and track progress.
         final_task = AsyncResult(final_task_id)
+        if import_task:
+            import_task.import_task = final_task.as_tuple()
+            import_task.subtask_ids = subtask_ids
+            Task.objects.filter(id=self.task_id).update(
+                result=json.dumps(import_task.model_dump(exclude={'summary'}), default=str))
+
+        # Celery cannot handle chain of groups that have hundreds of tasks thus we use a task that schedules
+        # a group of tasks once the previous group is done.
+        bulk_import_queue.si(group_queue).apply_async(queue='concurrent', link_error=finisher)
+
         return final_task, subtask_ids
 
     def is_importable_file(self, file_name):
@@ -543,42 +669,65 @@ class Importer:
                 resources.update({resource_type: {}})
 
         try:
-            parser = ijson.parse(json_file, multiple_values=True, allow_comments=True)
+            # a seed's lines are built as its subtasks read them, for its preflight to check the values they import
+            parser = ijson.parse(
+                json_file, multiple_values=True, allow_comments=True, use_float=bool(self.isolated_version))
             builder = None  # the current resource, built whole only for a seeding import
+            # Expect {"resourceType": ""}{"resourceType": ""} or {"type": ""}{"type": ""}
+            kind = ResourceKind()
+            is_package_file = self.is_npm_import() and file_path  # one resource, as a package's file
             for prefix, event, value in parser:
-                builder = self.collect_seeding_line(builder, prefix, event, value)
-                # Expect {"resourceType": ""}{"resourceType": ""} or {"type": ""}{"type": ""}
-                if event == 'string' and (prefix in {'resourceType', 'type'}):
-                    # Categorize files based on resourceType
-                    if value in resource_types:
-                        resource_type = resources.get(value)
-                        # Remember count of resources of the given type within a file
-                        if file_path:
-                            path_key = path + '/' + file_path
-                        else:
-                            path_key = path
-                        resource_type.update({path_key: resource_type.get(path_key, 0) + 1})
-
-                    if self.is_npm_import():  # Expect only one resource per file for npm
+                starts = kind.starts(event)
+                is_read = kind.read(prefix, event, value)
+                builder = self.collect_seeding_line(builder, starts, is_read, event, value)
+                if is_read or (kind.fhir_type and is_package_file):
+                    self.check_line(kind)
+                    # Remember count of resources of the given type within a file
+                    if kind.value in resource_types:
+                        path_key = path + '/' + file_path if file_path else path
+                        resources[kind.value][path_key] = resources[kind.value].get(path_key, 0) + 1
+                    if is_package_file:
                         break
         except JSONError as json_error:
             raise JSONError(f'Failed to process {path}/{file_path}') from json_error
 
-    def collect_seeding_line(self, builder, prefix, event, value):
+    def check_line(self, kind):
+        """Refuses an OCL line, unless the import seeds a version and its type is written as the importers read it."""
+        ocl_type = kind.get_ocl_type()
+        if ocl_type and not self.isolated_version:
+            raise ValidationError(IMPORT_TYPE_OCL_LINES)
+        if ocl_type and ocl_type != kind.value:
+            raise ValidationError(IMPORT_TYPE_LINE_TYPE)
+
+    @staticmethod
+    def starts_with_ocl_line(file):
+        """Whether a file's first resource is an OCL line: not a FHIR resource, nor a package, which isn't JSON."""
+        kind = ResourceKind()
+        try:
+            for prefix, event, value in ijson.parse(file, multiple_values=True, allow_comments=True):
+                if kind.read(prefix, event, value) or kind.fhir_type:
+                    return bool(kind.get_ocl_type())
+        except (JSONError, UnicodeDecodeError):
+            pass
+        finally:
+            file.seek(0)
+        return False
+
+    def collect_seeding_line(self, builder, starts, ends, event, value):  # pylint: disable=too-many-arguments
         """Builds each resource of a seeding import whole, for preflight to read as the importers will."""
         if not self.isolated_version:
             return None
-        if not prefix and event == 'start_map':
+        if starts:
             builder = ijson.ObjectBuilder()
         if builder is None:
             return None
         builder.event(event, value)
-        if prefix or event != 'end_map':
+        if not ends:
             return builder
         line = builder.value
-        if line.get('type') == 'Source Version':
+        if ResourceKind.of(line) == 'Source Version':
             self.version_lines.append(line)
-        elif line.get('type') in ('Concept', 'Mapping'):
+        elif ResourceKind.of(line) in ('Concept', 'Mapping'):
             self.content_targets.add(Source.get_import_target(line))
             self.content_lines.append({key: line.get(key) for key in IsolatedVersionCommit.CONTENT_LINE_KEYS})
         return None
@@ -594,8 +743,9 @@ class ImportRequest:
 
 
 class ResourceImporter:
+    # the order they import in: a collection version holds the references before it
     resource_importers = [OrganizationImporter, SourceImporter, SourceVersionImporter, ConceptImporter, MappingImporter,
-                          CollectionImporter, CollectionVersionImporter, ReferenceImporter]
+                          CollectionImporter, ReferenceImporter, CollectionVersionImporter]
     converters = [CodeSystemConverter]
     result_type = [CREATED, UPDATED, FAILED, DELETED, NOT_FOUND, PERMISSION_DENIED, UNCHANGED, EXISTS]
 
@@ -843,7 +993,7 @@ class ImporterSubtask:
     def collect_hierarchy_map(self, temp, is_zipped, is_tarred):
         def collect(json_file):
             for item in ijson.items(json_file, '', multiple_values=True, allow_comments=True, use_float=True):
-                if isinstance(item, dict) and item.get('type') == 'Concept':
+                if isinstance(item, dict) and ResourceKind.of(item) == 'Concept':
                     self.hierarchy_map.update(Concept.get_import_hierarchy_map([item], include_parentless=True))
 
         temp.seek(0)
@@ -958,11 +1108,7 @@ class ImporterSubtask:
         results = []
         write_refusals = BatchWriteRefusals()
         for resource in ijson.items(parse, '', multiple_values=True, allow_comments=True, use_float=True):
-            if resource.get('__action', None) == 'DELETE':
-                continue
-
-            if resource.get('resourceType', None) == self.resource_type \
-                    or resource.get('type', None) == self.resource_type:
+            if ResourceKind.of(resource) == self.resource_type:
 
                 error = f'Failed to import resource with id {resource.get("id", None)} from {self.path}/' \
                         f'{filepath} to {self.owner_type}/{self.owner} by {self.username}'
@@ -972,7 +1118,11 @@ class ImporterSubtask:
                             resource['owner_type'] = self.owner_type
                         if 'owner' not in resource:
                             resource['owner'] = self.owner
-                    if self.isolated_version and self.resource_type == 'Source Version':
+                    if str(resource.get('__action')).lower() == 'delete':
+                        resource_importer, result = None, IMPORT_TYPE_DELETE_LINE
+                    elif not resource.get('resourceType') and not self.isolated:  # an OCL line: only a seed's
+                        resource_importer, result = None, IMPORT_TYPE_OCL_LINES
+                    elif self.isolated_version and self.resource_type == 'Source Version':
                         resource_importer = None
                         result = self.commit_isolated_version(resource)
                     else:
@@ -1002,20 +1152,17 @@ class ImporterSubtask:
                         break
         return results
 
-    # pylint: disable=too-many-nested-blocks
     def move_to_start_index(self, json_file, start_index):
         json_file.seek(0)  # position at the beginning of file
         if start_index != 0:
             index = 0
             parse_events = ijson.parse(json_file, multiple_values=True, allow_comments=True, use_float=True)
+            kind = ResourceKind()
             for prefix, event, value in parse_events:
-                if event == 'string' and prefix in ('resourceType', 'type') and value == self.resource_type:
+                if kind.read(prefix, event, value) and kind.value == self.resource_type:
                     index += 1
-                    if index == start_index:
-                        # Move the pointer to the next json top-level object
-                        for prefix_inner, event_inner, _ in parse_events:
-                            if event_inner == 'end_map' and prefix_inner == '':
-                                return parse_events
+                    if index == start_index:  # the pointer is at the next json top-level object
+                        return parse_events
             # We should end up here only if no resources of the specified type
             return parse_events
 

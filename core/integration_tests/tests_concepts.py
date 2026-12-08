@@ -283,6 +283,109 @@ class ConceptRetrieveUpdateDestroyViewTest(OCLAPITestCase):
         self.assertEqual(concept.parent.get_mappings_queryset().count(), 4)
         self.assertEqual(self.source.get_mappings_queryset().count(), 4)
 
+    def get_rows_of_another_source(self):
+        """Signs in a member of the organization. Returns a mapping of a private source they can't open, and its rows"""
+        self.user = UserProfileFactory()
+        self.organization.members.add(self.user)
+        self.token = self.user.get_token()
+        source = UserSourceFactory(user=UserProfileFactory(), public_access=ACCESS_TYPE_NONE)
+        mapping = MappingFactory(
+            parent=source, from_concept=ConceptFactory(parent=source), public_access=ACCESS_TYPE_NONE
+        ).versioned_object
+        self.assertEqual(Mapping.create_new_version_for(
+            mapping.clone(), {'map_type': 'BROADER-THAN'}, source.user), {})
+        response = self.client.get(mapping.uri, HTTP_AUTHORIZATION='Token ' + self.token)
+        self.assertEqual(response.status_code, 403)
+        return mapping, lambda: list(Mapping.objects.filter(
+            versioned_object_id=mapping.id).order_by('id').values())
+
+    def send_with_mappings(self, method, url, mappings, **fields):
+        return getattr(self.client, method)(
+            url, {**self.concept_payload, 'update_comment': 'with a mapping', 'mappings': mappings, **fields},
+            HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+    def test_mappings_of_a_concept_take_only_their_own_fields(self):  # pylint: disable=too-many-locals
+        """What picks a row isn't taken from the caller: a mapping made inside a concept is always a new one."""
+        url = f"/orgs/{self.organization.mnemonic}/sources/{self.source.mnemonic}/concepts/"
+        target = ConceptFactory(parent=self.source)
+        other_mapping, get_other_rows = self.get_rows_of_another_source()
+        other_rows = get_other_rows()
+        self.assertEqual(len(other_rows), 3)
+        latest = other_mapping.get_latest_version()
+        row_fields = [
+            {'pk': other_mapping.id}, {'pk': latest.id}, {'pk': other_mapping.id, 'id': ''}, {'uuid': other_mapping.id},
+            {'versioned_object_id': other_mapping.id}, {'versioned_object': other_mapping.id},
+            {'latest_version_id': latest.id}, {'parent_id': other_mapping.parent_id},
+            {'parent': other_mapping.parent_id}, {'to_concept_id': other_mapping.from_concept_id},
+            {'to_source_id': other_mapping.parent_id}, {'created_by_id': other_mapping.created_by_id},
+        ]
+        for method in ('post', 'put', 'patch'):
+            for index, fields in enumerate(row_fields):
+                with self.subTest(method=method, fields=list(fields)):
+                    mnemonic = f'{method}-{index}'
+                    concept_url = url
+                    if method != 'post':
+                        ConceptFactory(parent=self.source, mnemonic=mnemonic)
+                        concept_url = f'{url}{mnemonic}/'
+                    made_before = self.source.mappings_set.filter(id=F('versioned_object_id')).count()
+
+                    response = self.send_with_mappings(
+                        method, concept_url, [{'map_type': 'Same As', 'to_concept_url': target.url, **fields}],
+                        id=mnemonic)
+
+                    self.assertEqual(response.status_code, 201 if method == 'post' else 200, response.data)
+                    self.assertEqual(get_other_rows(), other_rows)
+                    concept = Concept.objects.get(
+                        mnemonic=mnemonic, parent=self.source, id=F('versioned_object_id'))
+                    made = self.source.mappings_set.filter(id=F('versioned_object_id'))
+                    self.assertEqual(made.count(), made_before + 1)
+                    made = made.get(from_concept=concept)
+                    self.assertEqual(made.to_concept_id, target.id)
+                    self.assertEqual(made.created_by.username, self.user.username)
+
+    def test_mappings_of_a_concept_that_fail_delete_only_what_they_made(self):
+        url = f"/orgs/{self.organization.mnemonic}/sources/{self.source.mnemonic}/concepts/"
+        existing = MappingFactory(parent=self.source, from_concept=ConceptFactory(parent=self.source)).versioned_object
+        other_mapping, get_other_rows = self.get_rows_of_another_source()
+        other_rows = get_other_rows()
+        ConceptFactory(parent=self.source, mnemonic='c2')
+        rows = set(Mapping.objects.values_list('id', flat=True))
+        failing = [
+            {'pk': other_mapping.id},  # no map type
+            {'pk': other_mapping.id, 'map_type': 'Same As', 'mnemonic': existing.mnemonic},  # an id in use
+            {'pk': other_mapping.id, 'map_type': 'Same As', 'to_concept': other_mapping.from_concept_id},
+        ]
+        for method, concept_url, mnemonic in (('post', url, 'c1'), ('put', url + 'c2/', 'c2')):
+            for mapping in failing:
+                with self.subTest(method=method, mapping=list(mapping)):
+                    response = self.send_with_mappings(
+                        method, concept_url,
+                        [{'map_type': 'Same As', 'to_concept_url': existing.from_concept.url}, mapping], id=mnemonic)
+
+                    self.assertEqual(response.status_code, 400, response.data)
+                    self.assertEqual(get_other_rows(), other_rows)
+                    self.assertEqual(set(Mapping.objects.values_list('id', flat=True)), rows)
+        self.assertFalse(Concept.objects.filter(mnemonic='c1').exists())
+
+    def test_mappings_of_a_concept_update_and_retire_only_its_own(self):
+        concept = ConceptFactory(parent=self.source)
+        sibling_mapping = MappingFactory(
+            parent=self.source, from_concept=ConceptFactory(parent=self.source)).versioned_object
+        other_mapping, get_other_rows = self.get_rows_of_another_source()
+        other_rows = get_other_rows()
+        for mapping in (sibling_mapping, other_mapping):
+            for mapping_id in (mapping.mnemonic, mapping.id):
+                for action in ({'action': '__delete'}, {'map_type': 'NARROWER-THAN'}):
+                    with self.subTest(mapping=mapping.uri, mapping_id=mapping_id, action=action):
+                        response = self.send_with_mappings(
+                            'put', concept.uri, [{'id': mapping_id, 'pk': mapping.id, **action}])
+
+                        self.assertEqual(response.status_code, 400, response.data)
+                        self.assertEqual(get_other_rows(), other_rows)
+                        sibling_mapping.refresh_from_db()
+                        self.assertFalse(sibling_mapping.retired)
+                        self.assertEqual(sibling_mapping.versions.count(), 1)
+
     def test_post_400_with_mappings_everything_or_nothing(self):
         concepts_url = f"/orgs/{self.organization.mnemonic}/sources/{self.source.mnemonic}/concepts/"
         random_concept = ConceptFactory()
@@ -780,6 +883,37 @@ class ConceptRetrieveUpdateDestroyViewTest(OCLAPITestCase):
             concept.get_bidirectional_mappings().filter(retired=False).count(),
             initial_active_mappings_count
         )
+
+    def test_put_400_with_mappings_leaves_the_others_as_they_were(self):
+        concept = ConceptFactory(parent=self.source)
+        mapping = MappingFactory(
+            parent=self.source, from_concept=concept, to_concept=ConceptFactory(parent=self.source)).versioned_object
+        self.source.update_mappings_count()
+
+        def state():
+            self.source.refresh_from_db()
+            return [
+                list(rows.order_by('id').values_list('id', 'is_latest_version', 'retired'))
+                for rows in (Concept.objects.filter(versioned_object_id=concept.id), self.source.mappings_set)
+            ], self.source.active_mappings
+
+        before = state()
+        new = {'to_concept_url': '/orgs/a/sources/b/concepts/c/', 'map_type': 'Same As'}
+        retired = {'id': mapping.mnemonic, 'action': '__delete'}
+        for mappings in (
+                [new, retired, {'action': '__delete'}], [retired, new, {'action': '__delete'}],
+                [new, retired, 'text'], [new, retired, ['text']]
+        ):
+            with self.subTest(mappings=mappings):
+                response = self.client.put(
+                    concept.uri,
+                    {**self.concept_payload, 'mappings': mappings},
+                    HTTP_AUTHORIZATION='Token ' + self.token,
+                    format='json'
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn('mappings', response.data)
+                self.assertEqual(state(), before)
 
     def test_put_200_openmrs_schema(self):  # pylint: disable=too-many-statements
         self.create_lookup_concept_classes()
@@ -4068,6 +4202,31 @@ class ConceptNameRetrieveUpdateDestroyViewTest(OCLAPITestCase):
         self.assertEqual(self.concept.get_latest_version().prev_version.names.first().retired, False)
         self.assertEqual(self.concept.names.first().name, 'brar')
         self.assertEqual(self.concept.names.first().retired, False)
+
+    def test_a_label_stays_on_its_concept(self):
+        ConceptDescriptionFactory(concept=self.concept, name='desc', locale='en')
+        other = ConceptFactory(
+            public_access=ACCESS_TYPE_NONE, names=[ConceptNameFactory.build()],
+            descriptions=[ConceptDescriptionFactory.build()])
+        others = [other, other.get_latest_version()]
+
+        def get_labels():
+            return [list(labels.values()) for concept in others for labels in (concept.names, concept.descriptions)]
+
+        labels = get_labels()
+        for kind, field in (('names', 'name'), ('descriptions', 'description')):
+            for method in ('put', 'patch'):
+                for concept in others:
+                    text = f'{method} {concept.id}'
+                    with self.subTest(kind=kind, method=method, concept=concept.version):
+                        response = getattr(self.client, method)(
+                            f'{self.concept.url}{kind}/{getattr(self.concept, kind).first().id}/',
+                            {field: text, 'concept_id': concept.id, 'concept': concept.id},
+                            HTTP_AUTHORIZATION='Token ' + self.token)
+
+                        self.assertEqual(response.status_code, 200, response.data)
+                        self.assertEqual(get_labels(), labels)
+                        self.assertEqual([row.name for row in getattr(self.concept, kind).all()], [text])
 
     def test_put_200_name_type(self):
         self.assertEqual(self.concept.versions.count(), 1)

@@ -21,6 +21,7 @@ from core.collections.models import CollectionReference
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.common.constants import OPENMRS_VALIDATION_SCHEMA, HEAD, ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, LATEST
 from core.common.search import Reranker
+from core.common.mixins import SourceChildMixin
 from core.common.tests import OCLTestCase, OCLAPITestCase, OCLAPITransactionTestCase, PREVIEW_GROUP_NAME
 from core.concepts.constants import (
     MAX_LOCALES_LIMIT,
@@ -42,6 +43,7 @@ from core.concepts.validators import ValidatorSpecifier
 from core.mappings.models import Mapping
 from core.mappings.tests.factories import MappingFactory
 from core.orgs.tests.factories import OrganizationFactory
+from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory, UserSourceFactory
 from core.users.models import UserProfile
 from core.users.tests.factories import UserProfileFactory
@@ -1920,7 +1922,6 @@ class ConceptTest(OCLTestCase):
         )
 
     def test_custom_validation_schema(self):
-        from core.sources.models import Source
         self.assertEqual(
             Concept(parent=Source(custom_validation_schema='foobar')).custom_validation_schema,
             'foobar'
@@ -2914,6 +2915,27 @@ class ConceptTest(OCLTestCase):
         self.assertTrue(any_with_errors)
         self.assertEqual(results[0]['errors'], {'__all__': ['Something bad happened while creating the mapping.']})
 
+    def test_persist_new_never_takes_the_id_of_a_row(self):
+        other = ConceptFactory(names=[ConceptNameFactory.build()])
+        source = OrganizationSourceFactory()
+        rows = Concept.objects.filter(versioned_object_id=other.id).order_by('id')
+        other_rows = list(rows.values())
+        self.assertEqual(len(other_rows), 2)
+        name = {'name': 'Any', 'locale': 'en', 'name_type': 'Fully Specified', 'locale_preferred': True}
+
+        for key in ('id', 'pk'):
+            for names, is_valid in (([], False), ([name], True)):
+                with self.subTest(key=key, is_valid=is_valid):
+                    concept = Concept.persist_new({
+                        key: other.id, 'mnemonic': f'new-{key}', 'parent': source, 'concept_class': 'Diagnosis',
+                        'datatype': 'None', 'names': names
+                    }, source.created_by)
+
+                    self.assertEqual(bool(concept.errors), not is_valid)
+                    self.assertNotEqual(concept.id, other.id)
+                    self.assertEqual(list(rows.values()), other_rows)
+                    self.assertEqual(other.names.count(), 1)
+
     def test_validate_mapping_create_from_self(self):
         # _validate_mapping_create_from_self never sets `version` on the candidate Mapping,
         # so full_clean() always raises -- there are no callers of this method anywhere.
@@ -2943,16 +2965,137 @@ class ConceptTest(OCLTestCase):
         concept2 = ConceptFactory(parent=source)
         mapping = MappingFactory(from_concept=concept1, to_concept=concept2, parent=source)
 
-        Concept._rollback_mapping_operations([  # pylint: disable=protected-access
-            {'__action': None, 'versioned_object_id': None},  # continue branch: no op_type/mapping_id
-            {'__action': 'create', 'versioned_object_id': mapping.versioned_object_id},
-        ])
+        Concept._rollback_mapping_operations([mapping.versioned_object])  # pylint: disable=protected-access
 
         self.assertFalse(Mapping.objects.filter(versioned_object_id=mapping.versioned_object_id).exists())
 
-    def test_rollback_latest_version_to_noop_without_prev(self):
-        concept = ConceptFactory()
-        self.assertIsNone(concept.rollback_latest_version_to(None))
+    @staticmethod
+    def _update(concept, mappings=None, **data):
+        """What one request does: `concept` as it's now, with `data` changed."""
+        return Concept.create_new_version_for(
+            Concept.objects.get(id=concept.id).clone(), {**data, 'mappings_payload': mappings}, concept.created_by,
+            is_patch=True)
+
+    def assert_versions(self, resource, field, *values):
+        """The values of `field` in its versions, oldest first. The last one is the latest, and HEAD is as it is."""
+        versions = list(resource.versions.order_by('id').values_list(field, 'is_latest_version'))
+        self.assertEqual(versions, [(value, value == values[-1]) for value in values])
+        resource.refresh_from_db()
+        self.assertEqual(getattr(resource, field), values[-1])
+
+    def test_a_failed_update_leaves_another_updates_version(self):
+        for method in ('save_as_new_version', 'upsert_or_delete_mappings'):  # theirs comes before mine, or after it
+            concept = ConceptFactory(datatype='first', names=[ConceptNameFactory.build()])
+            others = iter([{'datatype': 'theirs'}])
+
+            def run_after_another_update(
+                    *args, concept=concept, others=others, original=getattr(Concept, method), **kwargs):
+                for other in others:
+                    self.assertEqual(self._update(concept, **other), {})
+                return original(*args, **kwargs)
+
+            with self.subTest(method), patch.object(Concept, method, run_after_another_update):
+                errors = self._update(concept, datatype='mine', mappings=[{'action': '__delete'}])
+                self.assertIn('mappings', errors)
+                self.assert_versions(concept, 'datatype', 'first', 'theirs')
+
+    def test_a_failed_update_leaves_a_newer_version_of_a_mapping(self):
+        find = Concept.find_direct_mapping
+
+        for mine in ({'map_type': 'mine'}, {'action': '__delete'}):
+            concept = ConceptFactory(names=[ConceptNameFactory.build()])
+            mapping = MappingFactory(
+                from_concept=concept, to_concept=ConceptFactory(), parent=concept.parent, map_type='first'
+            ).versioned_object
+
+            def find_after_another_update(instance, mapping_id, mapping=mapping, user=concept.created_by):
+                if mapping_id == 'unknown':
+                    theirs = mapping.get_latest_version().clone()
+                    self.assertEqual(Mapping.create_new_version_for(theirs, {'map_type': 'theirs'}, user), {})
+                return find(instance, mapping_id)
+
+            with self.subTest(mine=mine), patch.object(Concept, 'find_direct_mapping', find_after_another_update):
+                errors = self._update(concept, mappings=[{'id': mapping.mnemonic, **mine}, {'id': 'unknown'}])
+                self.assertIn("Mapping 'unknown' not found", str(errors['mappings']))
+                self.assert_versions(mapping, 'map_type', 'first', 'theirs')
+
+    def test_a_failed_update_leaves_heads_external_id(self):
+        for head_id, version_id in ((None, None), ('', ''), ('A', ''), ('A', 'A')):
+            with self.subTest(head=head_id, version=version_id):
+                concept = ConceptFactory(names=[ConceptNameFactory.build()])
+                mapping = MappingFactory(from_concept=concept, to_concept=ConceptFactory(), parent=concept.parent)
+                for resource in (concept, mapping.versioned_object):
+                    resource.versions.update(external_id=version_id)
+                    resource.__class__.objects.filter(id=resource.id).update(external_id=head_id)
+
+                errors = self._update(concept, external_id='B', mappings=[
+                    {'id': mapping.mnemonic, 'external_id': 'B'}, {'action': '__delete'}])
+
+                self.assertIn('mappings', errors)
+                for resource in (concept, mapping.versioned_object):
+                    resource.refresh_from_db()
+                    self.assertEqual(
+                        (resource.external_id, resource.get_latest_version().external_id), (head_id, version_id))
+
+    def test_two_failed_updates_go_back_to_the_version_before_both(self):
+        for is_active in (True, False):
+            with self.subTest(is_active=is_active):
+                concept = ConceptFactory(datatype='first', names=[ConceptNameFactory.build()])
+                concept.versions.update(is_active=is_active)
+                saved = []
+                for datatype in ('mine', 'theirs'):
+                    version = concept.versions.get(is_latest_version=True).clone()
+                    version.datatype = datatype
+                    self.assertEqual(version.save_as_new_version(concept.created_by), {})
+                    saved.append(version)
+
+                saved[0].take_back()
+                self.assert_versions(concept, 'datatype', 'first', 'theirs')
+
+                saved[1].take_back()
+                self.assert_versions(concept, 'datatype', 'first')
+
+    def test_a_failed_update_indexes_the_concepts_as_they_were(self):
+        concept = ConceptFactory(names=[ConceptNameFactory.build()])
+        other = ConceptFactory(parent=concept.parent)
+        mapping = MappingFactory(from_concept=concept, to_concept=ConceptFactory(), parent=concept.parent)
+
+        def state():
+            return (
+                list(concept.parent.mappings_set.order_by('id').values_list(
+                    'id', 'map_type', 'retired', 'from_concept__versioned_object_id')),
+                concept.versions.get(is_latest_version=True).id)
+        before = state()
+
+        for saved, concepts in (
+                ({'map_type': 'mine', 'to_concept_url': '/orgs/a/sources/b/concepts/new/'}, {concept.id}),
+                ({'id': mapping.mnemonic, 'map_type': 'mine'}, {concept.id}),
+                ({'id': mapping.mnemonic, 'from_concept_url': other.uri}, {concept.id, other.id}),
+                ({'id': mapping.mnemonic, 'action': '__delete'}, {concept.id}),
+        ):
+            indexed = {}  # the last state each concept was indexed in
+            with self.subTest(saved=saved), self.captureOnCommitCallbacks(execute=True), patch(
+                    'core.mappings.models.batch_index_resources',
+                    lambda _, filters, indexed=indexed: indexed.update({filters['versioned_object_id']: state()})):
+                self.assertIn('mappings', self._update(concept, mappings=[saved, {'action': '__delete'}]))
+                self.assertEqual(indexed, {concept_id: before for concept_id in concepts})
+
+    def test_a_failed_update_of_a_concept_without_an_active_version(self):
+        for change, expected in (
+                (lambda versions: versions.update(is_active=False), 'first'),
+                (lambda versions: versions.all().delete(), 'mine'),  # there's none to go back to
+        ):
+            with self.subTest(expected):
+                concept = ConceptFactory(datatype='first', names=[ConceptNameFactory.build()])
+                change(concept.versions)
+
+                errors = Concept.create_new_version_for(
+                    Concept.objects.get(id=concept.id).clone(),
+                    {'datatype': 'mine', 'names': [{'locale': 'en', 'name': 'One'}], 'mappings_payload': [{}]},
+                    concept.created_by)
+
+                self.assertIn('mappings', errors)
+                self.assert_versions(concept, 'datatype', expected)
 
     def test_upsert_or_delete_mappings_mapping_not_found(self):
         concept = ConceptFactory()
@@ -3365,7 +3508,7 @@ class ConceptTest(OCLTestCase):
         collection = OrganizationCollectionFactory()
         concept = ConceptFactory()
 
-        result = concept.cascaded_resources_reverse_for_collection_version(collection)
+        result = concept.get_cascaded_resources(repo_version=collection, is_collection=True, reverse=True)
 
         self.assertEqual(list(result['concepts'].values_list('id', flat=True)), [concept.id])
 
@@ -3484,6 +3627,67 @@ class ConceptConcurrentNewVersionTest(OCLAPITransactionTestCase):
             list(concept.versions.filter(is_latest_version=True).values_list('id', flat=True)),
             [concept.versions.order_by('-id').first().id]
         )
+
+
+class NewResourceSourceAccessTest(OCLAPITransactionTestCase):
+    """Outside a transaction, as a request is: what runs on commit runs while the resource is still being made."""
+
+    def setUp(self):
+        super().setUp()
+        self.user = UserProfile.objects.get(username='ocladmin')
+        self.concept = ConceptFactory(names=[ConceptNameFactory.build()])
+        self.mapping_data = {
+            'map_type': 'Same As', 'from_concept_url': self.concept.uri, 'to_concept_url': ConceptFactory().uri}
+        self.mapping = Mapping.persist_new({**self.mapping_data, 'parent_id': self.concept.parent_id}, self.user)
+        self.assertEqual(self.mapping.errors, {})
+
+    def post(self, url, data):
+        response = self.client.post(
+            url, data, HTTP_AUTHORIZATION=f'Token {self.user.get_token()}', format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.public_can_view = response.data['public_can_view']
+
+    def clone(self, source, resource):
+        cloned = resource.get_latest_version().clone()
+        cloned.parent = source
+        cloned.save_cloned()
+        self.assertEqual(cloned.errors, {})
+
+    def get_accesses(self, make, edit_at):
+        """The accesses of the two rows that `make` adds to a source, whose access is edited at that one moment."""
+        source = OrganizationSourceFactory(version=HEAD)
+        keep_source_access_on_commit = SourceChildMixin.keep_source_access_on_commit
+        moments = iter(range(4))
+
+        def edit_access():
+            if next(moments) == edit_at:
+                for rows in (Source.objects.filter(id=source.id), source.concepts_set, source.mappings_set):
+                    rows.update(public_access=ACCESS_TYPE_NONE)
+
+        def keep_with_an_access_edit(resource):
+            edit_access()
+            keep_source_access_on_commit(resource)
+            edit_access()
+
+        with patch.object(SourceChildMixin, 'keep_source_access_on_commit', keep_with_an_access_edit):
+            make(source)
+        return [
+            *source.concepts_set.values_list('public_access', flat=True),
+            *source.mappings_set.values_list('public_access', flat=True)]
+
+    def test_a_new_resource_has_its_sources_access(self):
+        concept_data = {'id': 'c', 'concept_class': 'Misc', 'datatype': 'N/A', 'names': [{'locale': 'en', 'name': 'C'}]}
+        for name, make in {
+                'new concept': lambda source: self.post(source.concepts_url, concept_data),
+                'new mapping': lambda source: self.post(source.mappings_url, self.mapping_data),
+                'cloned concept': lambda source: self.clone(source, self.concept),
+                'cloned mapping': lambda source: self.clone(source, self.mapping),
+        }.items():
+            for edit_at in range(4):
+                with self.subTest(name, edit_at=edit_at):
+                    self.assertEqual(self.get_accesses(make, edit_at), [ACCESS_TYPE_NONE, ACCESS_TYPE_NONE])
+                    if name.startswith('new') and edit_at == 0:  # HEAD, which the response shows, took it
+                        self.assertFalse(self.public_can_view)
 
 
 class ConceptLocaleEditLockMixin:
