@@ -671,10 +671,11 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
 
     @classmethod
     def get_base_queryset(  # pylint: disable=too-many-branches,too-many-locals,too-many-statements
-            cls, params, collection_versions=None):
+            cls, params, collection_versions=None, requester=None):
         """
         The active mappings that `params` (a URL's kwargs, with the query string's over them) name.
-        `collection_versions`, when given, keeps a collection's members to those of these versions.
+        `collection_versions`, when given, keeps a collection's members to those of these versions. `latest` names a
+        repository's newest release, of those `requester` (a request's user) can view when it's given.
         """
         queryset = cls.objects.filter(is_active=True)
         user = params.get('user', None)
@@ -687,16 +688,8 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
         latest_released_version = None
         is_latest_released = container_version == LATEST
         if is_latest_released:
-            filters = {'user__username': user, 'organization__mnemonic': org}
-            if source:
-                from core.sources.models import Source
-                latest_released_version = Source.find_latest_released_version_by(
-                    {**filters, 'mnemonic': source})
-            elif collection:
-                from core.collections.models import Collection
-                latest_released_version = Collection.find_latest_released_version_by(
-                    {**filters, 'mnemonic': collection})
-
+            latest_released_version = cls.find_container_latest_release(
+                {'user__username': user, 'organization__mnemonic': org}, source, collection, requester)
             if not latest_released_version:
                 return cls.objects.none()
 
