@@ -8,6 +8,8 @@ from django.utils import timezone
 from mock import patch, ANY, Mock
 from rest_framework.test import APIRequestFactory
 
+from core.capabilities.constants import MAPPER_PROJECTS_CAPABILITY_ID
+from core.capabilities.policy import GroupLimitPolicy
 from core.common.constants import PERSIST_NEW_ERROR_MESSAGE
 from core.common.tests import OCLAPITestCase, OCLTestCase, PREVIEW_GROUP_NAME
 from core.map_projects.models import MapProject, AutomatchRun
@@ -15,6 +17,11 @@ from core.map_projects.views import AutomatchRunListView
 from core.map_projects.tests.factories import MapProjectFactory, AutomatchRunFactory
 from core.orgs.tests.factories import OrganizationFactory
 from core.users.tests.factories import UserProfileFactory
+
+
+class CompletingPolicy(GroupLimitPolicy):
+    def complete_refusal(self, user, capability_id, body, owner=None):
+        return {**body, 'added': [user.username, capability_id, owner.url]}
 
 
 class MapProjectModelTest(OCLTestCase):
@@ -225,7 +232,6 @@ class MapProjectListViewTest(MapProjectAbstractViewTest):
         self.assertIsNotNone(response.data['id'])
         self.assertEqual(self.org.map_projects.count(), 1)
         self.assertEqual(response.data.get('input_locales'), ['pt-BR'])
-        from core.capabilities.constants import MAPPER_PROJECTS_CAPABILITY_ID
         from core.capabilities.models import UsageEvent
         self.assertEqual(self.user.get_capability_usage(MAPPER_PROJECTS_CAPABILITY_ID), 1)
         event = UsageEvent.objects.get(user=self.user, action='create_map_project')
@@ -238,7 +244,6 @@ class MapProjectListViewTest(MapProjectAbstractViewTest):
     @patch('core.services.storages.cloud.aws.S3.upload')
     def test_post_counts_projects_under_the_parent(self, _upload_mock):
         from django.contrib.auth.models import Permission
-        from core.capabilities.constants import MAPPER_PROJECTS_CAPABILITY_ID
         from core.capabilities.models import UserCapabilityOverride
         from core.capabilities.tests.tests import OwnerRecordingPolicy
         OwnerRecordingPolicy.calls = []
@@ -348,6 +353,38 @@ class MapProjectListViewTest(MapProjectAbstractViewTest):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.data['error_code'], 'mapper_custom_algorithms_denied')
 
+    @override_settings(CAPABILITY_POLICY='core.capabilities.tests.tests.OrgContentPolicy')
+    @patch('core.services.storages.cloud.aws.S3.upload')
+    def test_post_is_decided_for_the_parent(self, _upload_mock):
+        # this policy gives an organization's members its permissions, whatever their own
+        def post(url):
+            return self.client.post(
+                url,
+                data={
+                    'name': 'Test Project',
+                    'file': SimpleUploadedFile('input.csv', b'content'),
+                    'columns': json.dumps([{'label': 'name', 'dataKey': 'name', 'original': 'name'}]),
+                    'algorithms': json.dumps([{'type': 'custom', 'url': 'https://example.com/match'}]),
+                },
+                HTTP_AUTHORIZATION='Token ' + self.user.get_token(),
+            )
+
+        self.assertEqual(post('/orgs/CIEL/map-projects/').status_code, 201)
+        self.assertEqual(self.org.map_projects.count(), 1)
+
+        response = post(f'/users/{self.user.username}/map-projects/')
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data['error_code'], 'mapper_projects_limit_reached')
+        MapProject.objects.all().delete()
+        response = post(f'/users/{self.user.username}/map-projects/')
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data['error_code'], 'mapper_custom_algorithms_denied')
+
+        # only for organizations whose content they may edit
+        other_org = OrganizationFactory()
+        self.assertEqual(post(f'/orgs/{other_org.mnemonic}/map-projects/').status_code, 403)
+        self.assertEqual(MapProject.objects.count(), 0)
+
     def test_post_project_limit_reached(self):
         MapProjectFactory(organization=None, user=self.user, created_by=self.user)
 
@@ -360,6 +397,43 @@ class MapProjectListViewTest(MapProjectAbstractViewTest):
         self.assertEqual(response.data['error_code'], 'mapper_projects_limit_reached')
         self.assertEqual(response.data['limit'], 1)
         self.assertEqual(response.data['used'], 1)
+
+    @override_settings(CAPABILITY_POLICY='core.map_projects.tests.tests.CompletingPolicy')
+    def test_post_project_limit_reached_is_completed_by_the_policy(self):
+        MapProjectFactory(organization=None, user=self.user, created_by=self.user)
+
+        response = self.client.post(
+            f'/users/{self.user.username}/map-projects/',
+            data={'name': 'One Too Many', 'columns': json.dumps([])},
+            HTTP_AUTHORIZATION='Token ' + self.user.get_token(),
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json(), {
+            'detail': 'Map project limit reached.', 'error_code': 'mapper_projects_limit_reached',
+            'limit': 1, 'used': 1,
+            'added': [self.user.username, MAPPER_PROJECTS_CAPABILITY_ID, self.user.url],
+        })
+
+    @override_settings(CAPABILITY_POLICY='core.map_projects.tests.tests.CompletingPolicy')
+    def test_post_project_refused_under_the_locks_is_completed_for_its_organization(self):
+        from django.contrib.auth.models import Permission
+        self.user.user_permissions.add(Permission.objects.get(codename='mapper_org_projects'))
+
+        # another create takes the last place between the two checks
+        with patch.object(CompletingPolicy, 'get_usage', side_effect=[{'used': 0}, {'used': 1}]) as get_usage:
+            response = self.client.post(
+                '/orgs/CIEL/map-projects/',
+                data={'name': 'One Too Many', 'file': self.file, 'columns': json.dumps([{'label': 'name'}])},
+                HTTP_AUTHORIZATION='Token ' + self.user.get_token(),
+            )
+
+        self.assertEqual(get_usage.call_count, 2)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data['error_code'], 'mapper_projects_limit_reached')
+        self.assertEqual(
+            response.data['added'], [self.user.username, MAPPER_PROJECTS_CAPABILITY_ID, '/orgs/CIEL/'])
+        self.assertEqual(self.org.map_projects.count(), 0)
 
     def test_get(self):
         response = self.client.get(
@@ -436,6 +510,45 @@ class MapProjectViewTest(MapProjectAbstractViewTest):
         self.assertEqual(self.org.map_projects.count(), 0)
         delete_s3_objects_mock.assert_called_once_with(
             (f"map_projects/{self.project.id}/input.csv",), queue='default', permanent=False)
+
+    @override_settings(CAPABILITY_POLICY='core.capabilities.tests.tests.OrgContentPolicy')
+    def test_put_custom_algorithm_is_decided_for_the_projects_owner(self):
+        own_project = MapProjectFactory(organization=None, user=self.user)
+        custom = {'name': 'Renamed', 'algorithms': [{'type': 'custom', 'url': 'https://example.com/match'}]}
+
+        def put(url, data, user=self.user):
+            return self.client.put(url, data, format='json', HTTP_AUTHORIZATION='Token ' + user.get_token())
+
+        self.assertEqual(put(f'/orgs/CIEL/map-projects/{self.project.id}/', custom).status_code, 200)
+
+        own_url = f'/users/{self.user.username}/map-projects/{own_project.id}/'
+        response = put(own_url, custom)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data['error_code'], 'mapper_custom_algorithms_denied')
+        # nor through an organization's address
+        self.assertNotEqual(put(f'/orgs/CIEL/map-projects/{own_project.id}/', custom).status_code, 200)
+        own_project.refresh_from_db()
+        self.assertNotEqual(own_project.name, 'Renamed')
+        self.assertEqual(put(own_url, {'name': 'Renamed'}).status_code, 200)
+
+        self.assertEqual(
+            put(f'/orgs/CIEL/map-projects/{self.project.id}/', custom, UserProfileFactory()).status_code, 403)
+
+    def test_put_custom_algorithm_denied_in_every_form_saving_reads(self):
+        custom = {'type': 'custom', 'url': 'https://example.com/match'}
+        for algorithms in [
+                [custom], json.dumps([custom]), [json.dumps([custom])], [json.dumps([json.dumps([custom])])],
+                json.dumps(json.dumps([custom])), [{'type': 'ocl-semantic'}, json.dumps(custom)],
+        ]:
+            response = self.client.put(
+                f'/orgs/CIEL/map-projects/{self.project.id}/', {'algorithms': algorithms}, format='json',
+                HTTP_AUTHORIZATION='Token ' + self.user.get_token())
+            self.assertEqual(response.status_code, 403, algorithms)
+            self.assertEqual(response.data['error_code'], 'mapper_custom_algorithms_denied')
+        for algorithms in [[], None, '', 'ocl-semantic', [{'type': 'ocl-semantic', 'name': 'custom'}]]:
+            self.assertNotEqual(self.client.put(
+                f'/orgs/CIEL/map-projects/{self.project.id}/', {'algorithms': algorithms}, format='json',
+                HTTP_AUTHORIZATION='Token ' + self.user.get_token()).status_code, 403, algorithms)
 
     @patch('core.services.storages.cloud.aws.S3.upload')
     def test_put(self, upload_mock):
