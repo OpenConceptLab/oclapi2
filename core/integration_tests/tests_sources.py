@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import time
 import zipfile
 
@@ -29,7 +30,7 @@ from core.common.tasks import export_source, index_source_concepts, index_source
     seed_children_to_new_version
 from core.common.tests import OCLAPITestCase
 from core.integration_tests.tests_access_control import PrivateHeadVersionAccessMixin
-from core.common.utils import get_latest_dir_in_path, get_export_key_pattern, write_export_file
+from core.common.utils import get_export_key_pattern, write_export_file
 from core.common.tasks import delete_s3_objects
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
@@ -43,7 +44,8 @@ from core.orgs.models import Organization
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.constants import SEED_MEMBERS_WRITTEN, SEED_RELEASE_INDEXED, SEED_STAGE
 from core.sources.models import Source, CloneLimitExceeded
-from core.sources.serializers import SourceDetailSerializer, SourceVersionExportSerializer
+from core.sources.serializers import SourceDetailSerializer, SourceVersionExportSerializer, \
+    SourceVersionDetailSerializer
 from core.sources.tests.factories import OrganizationSourceFactory, UserSourceFactory
 from core.services.storages.cloud.aws import S3
 from core.tasks.models import Task
@@ -1828,6 +1830,30 @@ class SourceVersionExternalExportViewTest(OCLAPITestCase):
 
 
 class ExportSourceTaskTest(OCLAPITestCase):
+    @patch('core.common.models.celery_app')
+    @patch('core.common.utils.get_export_service')
+    def test_export_source_is_not_processing(self, export_service_mock, celery_app_mock):
+        """The file doesn't say processing, though the export's own task is unfinished while it writes"""
+        s3_mock = Mock(url_for=Mock(return_value='https://s3-url'))
+        export_service_mock.return_value = s3_mock
+        celery_app_mock.backend.get_many.return_value = []
+        source = OrganizationSourceFactory()
+        source_v1 = OrganizationSourceFactory(mnemonic=source.mnemonic, organization=source.organization, version='v1')
+
+        # run with a task id but no worker: celery's tracer clears its Redis lock and closes the db connection
+        export_source.push_request(id='export-task-id')
+        try:
+            export_source.run(source_v1.id)
+        finally:
+            export_source.pop_request()
+
+        export_dir = os.path.dirname(s3_mock.upload_file.call_args.kwargs['file_path'])
+        with zipfile.ZipFile(export_dir + '/export.zip') as zipped_file:
+            exported_data = json.loads(zipped_file.read('export.json').decode('utf-8'))
+        self.assertFalse(exported_data['is_processing'])
+        source_v1.add_processing('export-task-id')
+        self.assertTrue(SourceVersionDetailSerializer(source_v1).data['is_processing'])
+
     @patch('core.common.utils.get_export_service')
     def test_export_source(self, export_service_mock):  # pylint: disable=too-many-locals
         s3_mock = Mock()
@@ -1846,8 +1872,9 @@ class ExportSourceTaskTest(OCLAPITestCase):
 
         export_source(source_v1.id)  # pylint: disable=no-value-for-parameter
 
-        latest_temp_dir = get_latest_dir_in_path('/tmp/')
-        zipped_file = zipfile.ZipFile(latest_temp_dir + '/export.zip')
+        # the folder this export was written to: the newest one in /tmp can be another test's export
+        export_dir = os.path.dirname(s3_mock.upload_file.call_args.kwargs['file_path'])
+        zipped_file = zipfile.ZipFile(export_dir + '/export.zip')
         exported_data = json.loads(zipped_file.read('export.json').decode('utf-8'))
 
         self.assertEqual(
@@ -1883,13 +1910,13 @@ class ExportSourceTaskTest(OCLAPITestCase):
 
         s3_upload_key = source_v1.version_export_path
         s3_mock.upload_file.assert_called_once_with(
-            key=s3_upload_key, file_path=latest_temp_dir + '/export.zip', binary=True,
+            key=s3_upload_key, file_path=export_dir + '/export.zip', binary=True,
             metadata={'ContentType': 'application/zip'}, headers={'content-type': 'application/zip'}
         )
         s3_mock.url_for.assert_called_once_with(s3_upload_key)
 
         import shutil
-        shutil.rmtree(latest_temp_dir)
+        shutil.rmtree(export_dir)
 
     @patch('core.common.utils.get_export_service')
     def test_export_source_keeps_checksums(self, export_service_mock):
@@ -1913,7 +1940,7 @@ class ExportSourceTaskTest(OCLAPITestCase):
             next(version['checksums'] for version in versions.data if version['id'] == 'v1'), checksums)
 
         import shutil
-        shutil.rmtree(get_latest_dir_in_path('/tmp/'))
+        shutil.rmtree(os.path.dirname(export_service_mock.return_value.upload_file.call_args.kwargs['file_path']))
 
 
 class SourceLogoViewTest(OCLAPITestCase):
