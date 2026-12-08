@@ -654,6 +654,16 @@ def get_queue_task_names(import_queue, username, **kwargs):
     return Task.new(queue=queue_id, username=username, import_queue=import_queue, **kwargs)
 
 
+def to_database_upper(values):
+    """Each value as PostgreSQL's UPPER gives it, which iexact compares by"""
+    values = list(values)
+    if not values:
+        return {}
+    with transaction.get_connection().cursor() as cursor:
+        cursor.execute('SELECT value, UPPER(value) FROM unnest(%s::text[]) AS value', [values])
+        return dict(cursor.fetchall())
+
+
 def drop_version(expression):
     if not expression:
         return expression

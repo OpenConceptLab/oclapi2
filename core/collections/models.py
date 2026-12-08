@@ -14,8 +14,7 @@ from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError, PermissionDenied
 from django.db import models, transaction, OperationalError
 from django.db.models import UniqueConstraint, F, QuerySet, Max, Exists, OuterRef
-from django.db.models.functions import Coalesce, Lower
-from django.db.models.lookups import In
+from django.db.models.functions import Coalesce, Upper
 from django.utils import timezone
 from django.utils.functional import cached_property
 from elasticsearch_dsl import Q
@@ -59,7 +58,8 @@ from core.common.utils import drop_version, to_owner_uri, generate_temp_version,
     es_to_pks, id_batches, split_list_by_condition, decode_string, is_canonical_uri, encode_string, \
     get_truthy_values, get_falsy_values, get_current_authorized_user, to_camel_case, to_parent_kwargs_from_uri, \
     is_versioned_uri, canonical_url_to_url_and_version, split_canonical, to_parent_uri
-from core.common.utils import is_version_wildcard, version_matches, newest_version, fhir_spelling, holdable
+from core.common.utils import is_version_wildcard, version_matches, newest_version, fhir_spelling, holdable, \
+    to_database_upper
 from core.concepts.constants import LOCALES_FULLY_SPECIFIED
 from core.concepts.models import Concept
 from core.mappings.models import Mapping
@@ -2573,23 +2573,29 @@ class CollectionReference(models.Model):
         holder_ids = {}
         for of_mappings, klass in ((False, Concept), (True, Mapping)):
             ignore_case = fold and not of_mappings
-            pairs = {}  # (code as matched, resource version): the keys asking for it
-            for key_of_mappings, code, resource_version in keys:
-                if bool(key_of_mappings) == of_mappings:
-                    pairs.setdefault((code.lower() if ignore_case else code, resource_version), []).append(
-                        (key_of_mappings, code, resource_version))
-            if not pairs:
+            requested = [key for key in keys if bool(key[0]) == of_mappings]
+            if not requested:
                 continue
+            # folded by the database, as iexact compares: Python's case mapping differs for some letters
+            folded = to_database_upper({code for _, code, _ in requested}) if ignore_case else {}
+            pairs = {}  # (code as matched, resource version): the keys asking for it
+            for key in requested:
+                _, code, resource_version = key
+                pairs.setdefault((folded.get(code, code), resource_version), []).append(key)
             resource = 'mapping' if of_mappings else 'concept'
-            codes = {code for code, _ in pairs}
+            mnemonic = f'{resource}__mnemonic'
             rows = klass.sources.through.objects.filter(
-                In(Lower(f'{resource}__mnemonic'), codes) if ignore_case else models.Q(**{
-                    f'{resource}__mnemonic__in': codes}),
                 source_id__in=version_ids,
-                **{f'{resource}__version__in': {resource_version for _, resource_version in pairs}},
-            ).values_list(f'{resource}__mnemonic', f'{resource}__version', 'source_id')
+                **{f'{resource}__version__in': {resource_version for _, resource_version in pairs}})
+            codes = {code for code, _ in pairs}
+            if ignore_case:
+                rows = rows.annotate(matched=Upper(mnemonic)).filter(matched__in=codes).values_list(
+                    'matched', f'{resource}__version', 'source_id')
+            else:
+                rows = rows.filter(**{f'{mnemonic}__in': codes}).values_list(
+                    mnemonic, f'{resource}__version', 'source_id')
             for code, resource_version, source_id in rows:
-                for key in pairs.get((code.lower() if ignore_case else code, resource_version), []):
+                for key in pairs.get((code, resource_version), []):
                     holder_ids.setdefault(key, set()).add(source_id)
         return {key: [version for version in versions if version.id in ids] for key, ids in holder_ids.items()}
 
