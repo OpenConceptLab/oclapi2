@@ -1,3 +1,4 @@
+from django.contrib.auth.models import AnonymousUser
 from django.contrib.syndication.views import Feed
 from django.http import Http404
 from django.utils.feedgenerator import Atom1Feed
@@ -19,7 +20,7 @@ class ConceptFeed(Feed, FeedFilterMixin):
             if not request.user.is_authenticated:
                 raise Http404()
             kwargs['user'] = request.user.username
-        concept = Concept.get_base_queryset(kwargs).first()
+        concept = Concept.get_base_queryset(kwargs, requester=AnonymousUser()).first()
         # feeds are served without authentication, so only concepts of public sources, under public versions, have one
         if not concept or not concept.parent.public_can_view or not self.is_public_url_version(kwargs):
             raise Http404()
@@ -44,7 +45,7 @@ class ConceptFeed(Feed, FeedFilterMixin):
             return False
         if 'version' not in kwargs:
             return True
-        versions = Source.get_url_versions(kwargs['source'], kwargs['version'], owner_filters)
+        versions = Source.get_url_versions(kwargs['source'], kwargs['version'], owner_filters, AnonymousUser())
         return bool(versions) and all(version.is_publicly_viewable for version in versions)
 
     def title(self, obj):

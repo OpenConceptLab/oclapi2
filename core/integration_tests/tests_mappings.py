@@ -880,6 +880,111 @@ class MappingRetrieveUpdateDestroyViewTest(OCLAPITestCase):
         self.assertFalse(Mapping.objects.filter(id=self.mapping.id).exists())
 
 
+class MappingSavedNameTest(OCLAPITestCase):
+    """The name saved on a mapping for a concept is that concept's: it goes when that end becomes another one's."""
+    def setUp(self):
+        super().setUp()
+        self.user = UserProfileFactory()
+        self.source, self.other_source = [UserSourceFactory(user=self.user) for _ in range(2)]
+        self.from_concept, self.concept, self.other_concept = [
+            ConceptFactory(parent=source) for source in (self.source, self.other_source, self.source)]
+        response = self.send('post', self.source.mappings_url, {
+            'map_type': 'SAME-AS', 'from_concept_url': self.from_concept.uri, 'to_concept_url': self.concept.uri,
+            'from_concept_name': 'From label', 'to_concept_name': 'Label'})
+        self.assertEqual(response.status_code, 201, response.data)
+        self.mapping = Mapping.objects.get(uri=response.data['url'])
+
+    def send(self, method, url, data):
+        return getattr(self.client, method)(url, data, HTTP_AUTHORIZATION=f'Token {self.user.get_token()}')
+
+    def update(self, **data):
+        response = self.send('put', self.mapping.uri, {'update_comment': 'Changed', **data})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['from_concept_name'], 'From label')
+        return response.data['to_concept_name']
+
+    def test_an_update_that_moves_the_mapping_drops_it(self):
+        for data, name in [
+                ({'map_type': 'BROADER-THAN'}, 'Label'),
+                ({'map_type': 'SAME-AS', 'to_concept_url': self.concept.uri}, 'Label'),
+                ({'map_type': 'NARROWER-THAN', 'to_source_url': self.other_source.uri,
+                  'to_concept_code': self.concept.mnemonic}, 'Label'),
+                ({'to_concept_url': self.other_concept.uri}, None),
+                ({'to_concept_url': self.concept.uri, 'to_concept_name': 'New label'}, 'New label'),
+                ({'to_concept_code': 'X'}, None),
+                ({'to_concept_url': f'{self.other_source.uri}concepts/Y/', 'to_concept_name': 'Of Y'}, 'Of Y'),
+                ({'to_concept_url': f'{self.source.uri}concepts/Y/'}, None)]:
+            with self.subTest(data=data):
+                self.assertEqual(self.update(**data), name)
+        self.assertEqual(
+            list(self.mapping.versions.order_by('id').values_list('to_concept_name', flat=True))[:4], ['Label'] * 4)
+
+    def test_a_mapping_whose_saved_source_url_is_another_or_missing(self):
+        """As a clone's was, and some old mappings' are: the linked concepts decide."""
+        same_code = ConceptFactory(parent=self.source, mnemonic=self.concept.mnemonic)
+        for url, concept, name in [
+                ('/orgs/origin/sources/S/', self.concept, 'Label'), (None, self.concept, 'Label'),
+                (None, same_code, None)]:
+            with self.subTest(url=url, concept=concept.uri):
+                Mapping.objects.filter(id=self.mapping.id).update(
+                    to_source_url=url, to_concept=self.concept, to_concept_name='Label')
+                self.assertEqual(self.update(to_concept_url=concept.uri, external_id=f'{url} {concept.id}'), name)
+
+    def test_concepts_ocl_does_not_have(self):
+        url = '/orgs/elsewhere/sources/S'
+        self.assertEqual(self.update(to_source_url=f'{url}/v1/', to_concept_code='A+', to_concept_name='Of A'), 'Of A')
+        for index, (source_url, code) in enumerate([(url, 'A+'), (f'{url}/', 'A%2B'), (f'{url}/v1', 'A+')]):
+            with self.subTest(source_url=source_url, code=code):  # other spellings of the same
+                self.assertEqual(
+                    self.update(to_source_url=source_url, to_concept_code=code, external_id=str(index)), 'Of A')
+        self.assertIsNone(self.update(to_source_url=f'{url}2', to_concept_code='A+'))
+
+    def test_spellings_of_a_code(self):
+        url = '/orgs/elsewhere/sources/S/'
+        for stored, sent, name in [
+                ('A+', 'A+', 'Of A'), ('A+', 'A%2B', 'Of A'), ('A%2B', 'A+', 'Of A'),
+                ('A+B', 'A B', 'Of A'), ('A%20B', 'A B', 'Of A'), ('A+', 'A', None), ('A+B', 'AB', None)]:
+            with self.subTest(stored=stored, sent=sent):
+                Mapping.objects.filter(id=self.mapping.id).update(
+                    to_concept=None, to_concept_code=stored, to_concept_name='Of A', to_source_url=url)
+                self.assertEqual(self.update(
+                    to_source_url=url, to_concept_code=sent, external_id=f'{stored} {sent}'), name)
+
+    def test_two_concepts_whose_codes_read_the_same(self):
+        concepts = [ConceptFactory(parent=self.source, mnemonic=mnemonic) for mnemonic in ('A%2fB', 'A%2FB')]
+        self.assertEqual(self.update(to_concept_url=concepts[0].uri, to_concept_name='First'), 'First')
+        self.assertIsNone(self.update(to_concept_url=concepts[1].uri, map_type='NARROWER-THAN'))
+
+    def test_from_one_ocl_does_not_have_to_one_it_has_with_the_same_code(self):
+        url, code = '/orgs/elsewhere/sources/S/', self.concept.mnemonic
+        self.assertEqual(self.update(to_source_url=url, to_concept_code=code, to_concept_name='Elsewhere'), 'Elsewhere')
+        self.assertIsNone(self.update(to_source_url=url, to_concept_url=self.concept.uri))
+        self.assertEqual(self.update(to_concept_url=self.concept.uri, to_concept_name='Label'), 'Label')
+        Mapping.objects.filter(id=self.mapping.id).update(to_source_url=None)
+        self.assertIsNone(self.update(to_concept_url=f'{url}concepts/{code}/'))
+
+    def test_a_source_that_s_in_ocl_since(self):
+        url = 'https://terms.org'
+        self.assertEqual(self.update(to_source_url=url, to_concept_code='A', to_concept_name='Of A'), 'Of A')
+        source = UserSourceFactory(user=self.user, canonical_url=url)
+        GlobalURLRegistryFactory(url=url, namespace=self.user.uri)
+        concept = ConceptFactory(parent=source, mnemonic='A')
+        self.assertEqual(self.update(to_concept_url=concept.uri), 'Of A')
+
+    def test_the_other_end(self):
+        response = self.send('put', self.mapping.uri, {
+            'from_concept_url': self.other_concept.uri, 'update_comment': 'Changed'})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual((response.data['from_concept_name'], response.data['to_concept_name']), (None, 'Label'))
+
+    def test_a_new_mapping_has_the_name_it_was_sent(self):
+        response = self.send('post', self.source.mappings_url, {
+            'map_type': 'NARROWER-THAN', 'from_concept_url': self.from_concept.uri,
+            'to_concept_url': self.concept.uri, 'to_concept_code': 'X', 'to_concept_name': 'As sent'})
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['to_concept_name'], 'As sent')
+
+
 class MappingVersionsViewTest(OCLAPITestCase):
     def setUp(self):
         super().setUp()

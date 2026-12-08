@@ -21,13 +21,15 @@ from rest_framework.exceptions import ErrorDetail
 from core.bundles.models import Bundle
 from core.capabilities.constants import CLONE_RESOURCES_PER_CALL_CAPABILITY_ID
 from core.capabilities.models import UserCapabilityOverride
+from core.capabilities.tests.tests import OwnerRecordingPolicy
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
+from core.common.constants import ROLE_ADMIN_ID, ROLE_MEMBER_ID
 from core.common.models import BaseModel
 from core.common.tasks import export_source, index_source_concepts, index_source_mappings, \
     seed_children_to_new_version
 from core.common.tests import OCLAPITestCase
 from core.integration_tests.tests_access_control import PrivateHeadVersionAccessMixin
-from core.common.utils import get_latest_dir_in_path, get_export_key_pattern
+from core.common.utils import get_latest_dir_in_path, get_export_key_pattern, write_export_file
 from core.common.tasks import delete_s3_objects
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
@@ -115,7 +117,8 @@ class SourceListViewTest(OCLAPITestCase):
                 'url': source.uri,
                 'type': 'Source',
                 'name': source.name,
-                'description': source.description
+                'description': source.description,
+                'public_access': source.public_access
             }
         )
 
@@ -641,7 +644,7 @@ class SourceVersionListViewTest(OCLAPITestCase):
             response.data, {'released': [ErrorDetail(string='Must be a valid boolean.', code='invalid')]})
         self.assertEqual(self.source.versions.count(), 1)
 
-    @patch('core.sources.views.export_source')
+    @patch('core.common.tasks.export_source')
     def test_post_400(self, export_source_mock):
         response = self.client.post(
             f'/orgs/{self.organization.mnemonic}/sources/{self.source.mnemonic}/versions/',
@@ -1349,7 +1352,7 @@ class SourceVersionExportViewTest(OCLAPITestCase):
         s3_has_path_mock.assert_any_call(
             "users/username/sources/source1/v1.", key_pattern=SOURCE_EXPORT_KEY_PATTERN)
 
-    @patch('core.sources.views.export_source')
+    @patch('core.common.tasks.export_source')
     @patch('core.services.storages.cloud.aws.S3.exists')
     def test_post_202_head(self, s3_exists_mock, export_source_mock):
         export_source_mock.__name__ = 'export_source'
@@ -1362,9 +1365,10 @@ class SourceVersionExportViewTest(OCLAPITestCase):
 
         self.assertEqual(response.status_code, 202)
         s3_exists_mock.assert_any_call(f"users/username/sources/source1/HEAD.{self.HEAD_updated_at}.zip")
-        export_source_mock.apply_async.assert_called_once_with((self.source.id,), queue='default', task_id=ANY)
+        export_source_mock.apply_async.assert_called_once_with(
+            (self.source.id,), queue='default', task_id=ANY, persist_args=True)
 
-    @patch('core.sources.views.export_source')
+    @patch('core.common.tasks.export_source')
     @patch('core.services.storages.cloud.aws.S3.has_path')
     def test_post_202_version(self, s3_has_path_mock, export_source_mock):
         export_source_mock.__name__ = 'export_source'
@@ -1378,9 +1382,10 @@ class SourceVersionExportViewTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 202)
         s3_has_path_mock.assert_any_call(
             "users/username/sources/source1/v1.", key_pattern=SOURCE_EXPORT_KEY_PATTERN)
-        export_source_mock.apply_async.assert_called_once_with((self.source_v1.id,), queue='default', task_id=ANY)
+        export_source_mock.apply_async.assert_called_once_with(
+            (self.source_v1.id,), queue='default', task_id=ANY, persist_args=True)
 
-    @patch('core.sources.views.export_source')
+    @patch('core.common.tasks.export_source')
     @patch('core.services.storages.cloud.aws.S3.has_path')
     def test_post_401_version_anonymous(self, s3_has_path_mock, export_source_mock):
         export_source_mock.__name__ = 'export_source'
@@ -1394,7 +1399,7 @@ class SourceVersionExportViewTest(OCLAPITestCase):
         s3_has_path_mock.assert_not_called()
         export_source_mock.apply_async.assert_not_called()
 
-    @patch('core.sources.views.export_source')
+    @patch('core.common.tasks.export_source')
     @patch('core.services.storages.cloud.aws.S3.exists')
     def test_post_409_head(self, s3_exists_mock, export_source_mock):
         export_source_mock.__name__ = 'export_source'
@@ -1408,9 +1413,10 @@ class SourceVersionExportViewTest(OCLAPITestCase):
 
         self.assertEqual(response.status_code, 409)
         s3_exists_mock.assert_any_call(f"users/username/sources/source1/HEAD.{self.HEAD_updated_at}.zip")
-        export_source_mock.apply_async.assert_called_once_with((self.source.id,), queue='default', task_id=ANY)
+        export_source_mock.apply_async.assert_called_once_with(
+            (self.source.id,), queue='default', task_id=ANY, persist_args=True)
 
-    @patch('core.sources.views.export_source')
+    @patch('core.common.tasks.export_source')
     @patch('core.services.storages.cloud.aws.S3.has_path')
     def test_post_409_version(self, s3_has_path_mock, export_source_mock):
         s3_has_path_mock.return_value = False
@@ -1425,7 +1431,8 @@ class SourceVersionExportViewTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 409)
         s3_has_path_mock.assert_any_call(
             "users/username/sources/source1/v1.", key_pattern=SOURCE_EXPORT_KEY_PATTERN)
-        export_source_mock.apply_async.assert_called_once_with((self.source_v1.id,), queue='default', task_id=ANY)
+        export_source_mock.apply_async.assert_called_once_with(
+            (self.source_v1.id,), queue='default', task_id=ANY, persist_args=True)
 
     def test_delete_405(self):
         random_user = UserProfileFactory()
@@ -1519,6 +1526,69 @@ class SourceVersionExportViewTest(OCLAPITestCase):
         s3_delete_objects_mock.assert_not_called()
 
 
+class SourceVersionForceExportViewTest(OCLAPITestCase):
+    """force=true remakes a released version's export for staff and the owning org's members, not its viewers"""
+    def setUp(self):
+        super().setUp()
+        self.org = OrganizationFactory(mnemonic='org1')
+        self.editor = UserProfileFactory(username='editor')
+        self.org_admin = UserProfileFactory(username='org-admin')
+        self.org.members.add(self.editor, through_defaults={'role_id': ROLE_MEMBER_ID})
+        self.org.members.add(self.org_admin, through_defaults={'role_id': ROLE_ADMIN_ID})
+        self.viewer = UserProfileFactory(username='viewer')
+        self.staff = UserProfile.objects.get(username='ocladmin')
+        OrganizationSourceFactory(mnemonic='source1', organization=self.org)
+        self.source_v1 = OrganizationSourceFactory(
+            version='v1', mnemonic='source1', organization=self.org, released=True)
+
+    def force_export(self, user):
+        return self.client.post(
+            self.source_v1.uri + 'export/?force=true',
+            HTTP_AUTHORIZATION='Token ' + user.get_token(),
+            format='json'
+        )
+
+    @patch('core.common.tasks.export_source')
+    @patch('core.services.storages.cloud.aws.S3.has_path')
+    def test_post_force_303_viewer_gets_existing_export(self, s3_has_path_mock, export_source_mock):
+        export_source_mock.__name__ = 'export_source'
+        s3_has_path_mock.return_value = True
+
+        response = self.force_export(self.viewer)
+
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response['URL'], self.source_v1.uri + 'export/')
+        export_source_mock.apply_async.assert_not_called()
+
+    @patch('core.common.tasks.export_source')
+    @patch('core.services.storages.cloud.aws.S3.has_path')
+    def test_post_force_202_viewer_when_no_export(self, s3_has_path_mock, export_source_mock):
+        export_source_mock.__name__ = 'export_source'
+        s3_has_path_mock.return_value = False
+
+        response = self.force_export(self.viewer)
+
+        self.assertEqual(response.status_code, 202)
+        export_source_mock.apply_async.assert_called_once_with(
+            (self.source_v1.id,), queue='default', task_id=ANY, persist_args=True)
+
+    @patch('core.common.tasks.export_source')
+    @patch('core.services.storages.cloud.aws.S3.has_path')
+    def test_post_force_202_editor_admin_and_staff(self, s3_has_path_mock, export_source_mock):
+        export_source_mock.__name__ = 'export_source'
+        s3_has_path_mock.return_value = True
+
+        for user in (self.editor, self.org_admin, self.staff):
+            with self.subTest(user=user.username):
+                export_source_mock.reset_mock()
+
+                response = self.force_export(user)
+
+                self.assertEqual(response.status_code, 202)
+                export_source_mock.apply_async.assert_called_once_with(
+                    (self.source_v1.id,), queue='default', task_id=ANY, persist_args=True)
+
+
 SOURCE_EXPORT_KEY_PATTERN = r'users/username/sources/source1/v1\.(\d{4})-?(\d{2})-?(\d{2})_?(\d{6})\.zip'
 
 
@@ -1592,7 +1662,7 @@ class SourceVersionExportSiblingVersionsViewTest(OCLAPITestCase):
             obj.key for obj in boto3.resource('s3', region_name='us-east-1').Bucket('oclapi2-dev').objects.all())
         self.assertEqual(remaining, sorted([key_1_8_24, key_1_8_24_1]))
 
-    @patch('core.sources.views.export_source')
+    @patch('core.common.tasks.export_source')
     def test_post_exports_when_only_siblings_have_exports(self, export_source_mock):
         export_source_mock.__name__ = 'export_source'
         self.upload(self.v1_8_24, '2026-10-01_090000')
@@ -1601,7 +1671,8 @@ class SourceVersionExportSiblingVersionsViewTest(OCLAPITestCase):
             self.v1_8.uri + 'export/', HTTP_AUTHORIZATION='Token ' + self.owner_token, format='json')
 
         self.assertEqual(response.status_code, 202)
-        export_source_mock.apply_async.assert_called_once_with((self.v1_8.id,), queue='default', task_id=ANY)
+        export_source_mock.apply_async.assert_called_once_with(
+            (self.v1_8.id,), queue='default', task_id=ANY, persist_args=True)
 
 
 
@@ -2748,6 +2819,15 @@ class SourceConceptsCloneViewTest(OCLAPITestCase):
         response = self.post_clone([self.concept.uri, other.uri])
         self.assertEqual(response.status_code, 200)
         self.assertEqual([call_[1]['resource_budget'] for call_ in bundle_clone_mock.call_args_list], [100, 40])
+
+    @override_settings(CAPABILITY_POLICY='core.capabilities.tests.tests.OwnerRecordingPolicy')
+    @patch('core.bundles.models.Bundle.clone', side_effect=CloneLimitExceeded(100, 150))
+    def test_post_budget_is_for_the_owner_of_the_source_cloned_to(self, _bundle_clone_mock):
+        OwnerRecordingPolicy.calls = []
+        self.post_clone([self.concept.uri])
+        self.assertEqual(
+            OwnerRecordingPolicy.owners('get_limit', CLONE_RESOURCES_PER_CALL_CAPABILITY_ID),
+            [self.clone_to_source.organization])
 
     @patch('core.bundles.models.Bundle.clone')
     def test_post_staff_has_no_budget(self, bundle_clone_mock):
@@ -3956,7 +4036,7 @@ class RepoExportCollidingVersionsViewTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(response['Location'], f'https://signed.example/{collection_key}')
 
-    @patch('core.sources.views.export_source')
+    @patch('core.common.tasks.export_source')
     def test_post_schedules_export_for_version_without_one(self, export_source_mock):
         export_source_mock.__name__ = 'export_source'
         self.upload(self.private_source)
@@ -3967,7 +4047,7 @@ class RepoExportCollidingVersionsViewTest(OCLAPITestCase):
         export_source_mock.apply_async.assert_called_once()
         self.assertEqual(export_source_mock.apply_async.call_args[0][0], (self.public_source.id,))
 
-    @patch('core.sources.views.export_source')
+    @patch('core.common.tasks.export_source')
     def test_post_does_not_schedule_when_own_export_exists(self, export_source_mock):
         self.upload(self.private_source)
 
@@ -4022,8 +4102,8 @@ class RepoExportCollidingVersionsViewTest(OCLAPITestCase):
         self.upload(other)
         self.assertFalse(collection.has_export())
 
-    @patch('core.collections.views.export_collection')
-    @patch('core.sources.views.export_source')
+    @patch('core.common.tasks.export_collection')
+    @patch('core.common.tasks.export_source')
     def test_post_for_private_collection_and_public_source(self, export_source_mock, export_collection_mock):
         export_source_mock.__name__ = 'export_source'
         export_collection_mock.__name__ = 'export_collection'
@@ -4084,3 +4164,85 @@ class RepoExportCollidingVersionsViewTest(OCLAPITestCase):
         self.assertFalse(private.owns_legacy_export_path())
         self.assertFalse(public.has_export())
         self.assertFalse(private.has_export())
+
+
+@mock_aws
+@patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
+@patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
+class SourceExportAfterReleaseChangeTest(OCLAPITestCase):
+    """A source version's export says whether it's released, and it's served whatever its date"""
+    def setUp(self):
+        super().setUp()
+        boto3.resource('s3', region_name='us-east-1').create_bucket(Bucket='oclapi2-dev')
+        self.owner = UserProfileFactory(username='owner')
+        self.head = UserSourceFactory(user=self.owner, mnemonic='src')
+        self.version = UserSourceFactory(user=self.owner, mnemonic='src', version='v1')
+        patcher = patch('core.common.tasks.export_source')
+        self.export_task = patcher.start()
+        self.export_task.__name__ = 'export_source'
+        self.addCleanup(patcher.stop)
+
+    def upload_export(self):
+        key = self.version.get_version_export_path(suffix='2026-10-01_090000.zip')
+        S3().upload(key, io.BytesIO(b'content'))
+        self.assertTrue(self.version.has_export())
+        return [key]
+
+    @staticmethod
+    def stored_keys():
+        bucket = boto3.resource('s3', region_name='us-east-1').Bucket('oclapi2-dev')
+        return sorted(obj.key for obj in bucket.objects.all())
+
+    def put_released(self, released):
+        with self.captureOnCommitCallbacks(execute=True):  # the export goes once the change is saved for good
+            response = self.client.put(
+                self.version.uri, {'released': released}, HTTP_AUTHORIZATION='Token ' + self.owner.get_token(),
+                format='json')
+        self.assertEqual(response.status_code, 200)
+
+    def test_releasing_and_un_releasing_a_version_replace_its_export(self):
+        for times, released in enumerate([True, False], start=1):
+            with self.subTest(released=released):
+                self.upload_export()
+
+                self.put_released(released)
+
+                self.assertEqual(self.stored_keys(), [])
+                self.assertEqual(self.export_task.apply_async.call_count, times)
+                self.export_task.apply_async.assert_called_with(
+                    (self.version.id,), queue='default', task_id=ANY, persist_args=True)
+
+    def test_a_release_whose_later_work_fails_still_deletes_its_export(self):
+        self.upload_export()
+        self.client.raise_request_exception = False
+
+        with patch('core.sources.models.Source.index_resources_for_self_as_latest_released',
+                   side_effect=Exception('broker down')), self.captureOnCommitCallbacks(execute=True):
+            response = self.client.put(
+                self.version.uri, {'released': True}, HTTP_AUTHORIZATION='Token ' + self.owner.get_token(),
+                format='json')
+
+        # the release was saved before that failed: a retry finds nothing to change
+        self.assertEqual(response.status_code, 500)
+        self.assertTrue(Source.objects.get(id=self.version.id).released)
+        self.assertEqual(self.stored_keys(), [])
+
+    def test_saving_the_same_release_keeps_the_export(self):
+        keys = self.upload_export()
+
+        self.put_released(False)
+
+        self.assertEqual(self.stored_keys(), keys)
+
+    def test_an_export_written_across_a_release_is_written_again_from_the_release(self):
+        read = Source.objects.get(id=self.version.id)
+        Source.objects.filter(id=self.version.id).update(released=True)
+
+        write_export_file(read, 'source', 'core.sources.serializers.SourceVersionExportSerializer', Mock(), 0)
+
+        bucket = boto3.resource('s3', region_name='us-east-1').Bucket('oclapi2-dev')
+        keys = self.stored_keys()
+        self.assertEqual(len(keys), 1)
+        self.assertTrue(Source.objects.get(id=self.version.id).has_export())
+        with zipfile.ZipFile(io.BytesIO(bucket.Object(keys[0]).get()['Body'].read())) as archive:
+            self.assertTrue(json.loads(archive.read('export.json'))['released'])
