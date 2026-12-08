@@ -101,6 +101,8 @@ class ExpansionEvaluation:
     is_request_time = False
     deadline = None  # time.monotonic() by which a request-time evaluation ends
     answers_caller = False  # while open at request time for its caller (at_request_time's for_caller)
+    # the collection versions being evaluated under it, outermost first, as one's imports are (ValueSetImports)
+    import_chain = ()
 
     def __init__(self, fhir_rules=None, resolution=None, caller=None):
         self._fhir_rules = fhir_rules
@@ -108,9 +110,30 @@ class ExpansionEvaluation:
         self.caller = caller if getattr(caller, 'is_authenticated', False) else None
         self.own_expansion_ids = set()  # those built under it at request time (Expansion.build_at_request_time)
         self.viewable = {}  # (version class, version id, viewer id): what can_view answered while it's open
+        self.built = {}  # expansion id: the version parameters it was built under at request time under this
+        self.imports = {}  # (collection version id, parameters): an import evaluated at request time under this
+
+    def has_own(self, klass, url):  # pylint: disable=unused-argument
+        """
+        Whether it resolves `url`, for a repository of `klass`, to content of its own ahead of OCL's stored content:
+        none here; a subclass's own (a canonical a request carries). A stored expansion that used a repository at that
+        URL, or couldn't resolve it, is evaluated again rather than read when imported (ValueSetImports).
+        """
+        return False
 
     @contextmanager
-    def at_request_time(self, seconds, for_caller=True):
+    def importing(self, chain):
+        """While an import is evaluated under it: `chain`, the collection version ids being evaluated, outermost first,
+        the import last, so an import leading back to one of them loops"""
+        outer = self.import_chain
+        self.import_chain = tuple(chain)
+        try:
+            yield
+        finally:
+            self.import_chain = outer
+
+    @contextmanager
+    def at_request_time(self, seconds=None, for_caller=True):
         """
         Open for one request: in a transaction rolled back when it closes, so nothing it writes is kept, with side
         effects refused (core.side_effects: tasks, cache and search index writes, and on_commit hooks, which the
@@ -119,14 +142,20 @@ class ExpansionEvaluation:
         check it (check_deadline), and so does closing. Running out raises EvaluationTooCostly, once rolled back. It
         evaluates only expansions built under it (Expansion.build_at_request_time), at once, unindexed, with no
         write-back, health marks or tasks, and in what its caller can view. It doesn't open (EvaluationUnavailable)
-        once a link table's sequence reaches LINK_SEQUENCE_LIMIT, or can't be read. Not `for_caller`, it answers no
-        caller, as when an expansion built outside a request evaluates in it only so that nothing is kept: what each
+        once a link table's sequence reaches LINK_SEQUENCE_LIMIT, or can't be read. With no `seconds` it has no
+        deadline of its own, as when an expansion built outside a request evaluates an import
+        (ValueSetImports): one it opens within still applies. Not `for_caller`, it answers no caller, as when
+        an expansion built outside a request evaluates in it only so that nothing is kept (that case too): what each
         reference finds is what its creator can view, as outside a request, and nothing is hidden or refused for the
         caller.
         """
         outer = current_deadline()  # one this opens within: its own can't end later
         outer_answers = self.answers_caller
-        self.deadline = time.monotonic() + seconds if outer is None else min(time.monotonic() + seconds, outer)
+        built, imports = dict(self.built), dict(self.imports)  # what it builds while open is gone once it closes
+        if seconds is None:
+            self.deadline = outer
+        else:
+            self.deadline = time.monotonic() + seconds if outer is None else min(time.monotonic() + seconds, outer)
         try:
             with transaction.atomic(), refusing_side_effects(lambda: self.deadline), \
                     connection.execute_wrapper(self.within_deadline), refusing_on_commit():
@@ -154,6 +183,7 @@ class ExpansionEvaluation:
             raise EvaluationTooCostly() from ex
         finally:
             self.deadline = None
+            self.built, self.imports = built, imports
 
     def within_deadline(self, execute, sql, params, many, context):
         """

@@ -616,8 +616,8 @@ class UnrecordedImportTest(MemberVersionsTestMixin, OCLTestCase):
         self.assertSameUnrecorded(
             {('code1', '1.0.0'), ('code2', '1.0.0')}, [self.FROM_1], self.FROM_1,
             {**self.FROM_1, 'code': 'code3', 'include': False})
-        self.assertSameUnrecorded(
-            {('code1', '2.0.0'), ('code4', '2.0.0')}, [{'version': '2.0.0'}], self.FROM_1, self.CODE4)
+        # one that used two versions of a source is evaluated again (ValueSetImports)
+        self.assertSameUnrecorded({('code4', '2.0.0')}, [{'version': '2.0.0'}], self.FROM_1, self.CODE4)
 
     def test_with_references_to_concept_versions(self):
         pin = {'code': 'code1', 'resource_version': self.rows['code1'].version}

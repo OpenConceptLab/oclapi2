@@ -616,6 +616,23 @@ class DatabaseFilterTest(OCLTestCase):
         references[0].set_evaluation(ExpansionEvaluation(fhir_rules=False))
         self.assertEqual(list(references[0].get_repo_versions_with_resource_version(source)), [])
 
+    def test_the_batched_lookup_folds_case_as_the_one_per_reference_does(self):
+        # the long s upper-cases to S in PostgreSQL, as iexact compares, but Python lower-cases it to itself
+        source = OrganizationSourceFactory(case_sensitive=False)
+        old = ConceptFactory(parent=source, mnemonic='s').get_latest_version()
+        release = OrganizationSourceFactory(mnemonic=source.mnemonic, organization=source.organization, version='v1')
+        release.concepts.add(old)
+        reference = CollectionReference(
+            system=source.uri, code='ſ', resource_version=old.version, created_by=source.created_by)
+        reference.expression = reference.build_expression()
+        reference.set_evaluation(ExpansionEvaluation(fhir_rules=True))
+
+        one = list(reference.get_repo_versions_with_resource_version(source))
+        batched = CollectionReference.get_repo_versions_holding_resource_versions([reference], source)
+
+        self.assertIn(release, one)
+        self.assertEqual(batched.get(reference.resource_version_key, []), one)
+
     def test_an_expansion_s_code_references_ignore_case_in_a_source_that_isn_t_case_sensitive(self):
         collection = OrganizationCollectionFactory()
         expansion = ExpansionFactory(collection_version=collection)
