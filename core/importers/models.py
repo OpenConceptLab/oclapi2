@@ -163,6 +163,7 @@ DELETED = 4
 NOT_FOUND = 5
 PERMISSION_DENIED = 6
 UNCHANGED = 7
+EXISTS = 8  # a package's line for something that exists and was left alone (an inline import's None)
 
 
 class BaseResourceImporter:
@@ -272,6 +273,10 @@ class BaseResourceImporter:
     def exists(self):
         return False
 
+    def is_left_alone(self):
+        """An existing resource an import told not to update: its line's result is None, already there."""
+        return not self.update_if_exists and self.exists()
+
     def clean(self):
         if not self.is_valid():
             return False
@@ -353,6 +358,8 @@ class OrganizationImporter(BaseResourceImporter):
         if self.exists():
             org = self.get_queryset().first()
             if org.has_admin_access(self.user):
+                if not self.update_if_exists:
+                    return None
                 org.updated_by = self.user
                 org.save(update_fields=['updated_by'])
                 delete_organization(org.id)
@@ -415,6 +422,8 @@ class SourceImporter(BaseResourceImporter):
             source = self.get_queryset().first()
             try:
                 if source.has_parent_edit_access(self.user):
+                    if not self.update_if_exists:
+                        return None
                     # deleting the HEAD deletes the repository; deleting another version is an edit
                     refusal = self.get_write_refusal(source, get_own_write_action(source, 'DELETE', None))
                     if refusal is not None:
@@ -529,6 +538,98 @@ class SourceVersionImporter(BaseResourceImporter):
             source.match_algorithms = head.get_match_algorithms_for_new_version()
 
 
+class MappingIdentity:
+    """
+    Which saved mapping a line without an id is: its map type, then each end by the concept its URL resolves to, or
+    by its code within the same source, which finds a mapping saved before that concept existed or resolved. A code
+    or to_source_url the line names is required as well. MappingImporter queries with it (as_q) and MappingMatcher
+    checks HEAD's rows with it (matches), so an import and a seed's preflight find the same mapping.
+    """
+    ENDS = ('from', 'to')
+
+    def __init__(self, line, get_concept_id, get_source_id):
+        """get_concept_id(versionless concept URL) and get_source_id(source URL): the ids they resolve to, or None."""
+        self.map_type = line.get('map_type')
+        self.ends = {}
+        for end in self.ENDS:
+            url = drop_version(line.get(f'{end}_concept_url') or '')
+            code = line.get(f'{end}_concept_code')
+            named_source_url = line.get('to_source_url') if end == 'to' else None
+            source_url = named_source_url or (to_parent_uri(url) if url else None)
+            self.ends[end] = {
+                'concept_id': get_concept_id(url) if url else None,
+                'codes': self.variations(code) if code else ({self.last_segment(url)} if url else set()),
+                'requires_code': bool(code),
+                'source_url': drop_version(source_url) if source_url else None,
+                'source_id': get_source_id(source_url) if source_url else None,
+                'requires_source': bool(named_source_url),
+            }
+
+    @staticmethod
+    def variations(code):
+        code = str(code)
+        return {*Concept.get_encoded_str_variations(code), code.replace(' ', '+')}
+
+    @staticmethod
+    def last_segment(url):
+        return compact(url.split('/'))[-1]
+
+    @property
+    def from_concept_id(self):
+        return self.ends['from']['concept_id']
+
+    @property
+    def from_codes(self):
+        return self.ends['from']['codes']
+
+    @staticmethod
+    def get_same_source_q(end, spec):
+        """Unlinked and saved with the URL, or linked to the source the URL resolves to, as saving it would."""
+        criteria = Q(**{f'{end}_source__isnull': True, f'{end}_source_url': spec['source_url']})
+        return criteria | Q(**{f'{end}_source_id': spec['source_id']}) if spec['source_id'] else criteria
+
+    @staticmethod
+    def is_same_source(row, end, spec):
+        if row[f'{end}_source_id']:
+            return row[f'{end}_source_id'] == spec['source_id']
+        return row[f'{end}_source_url'] == spec['source_url']
+
+    def get_end_q(self, end):
+        spec = self.ends[end]
+        by_code = Q(**{f'{end}_concept_code__in': sorted(spec['codes'])}) if spec['codes'] else Q()
+        if spec['source_url']:
+            by_code &= self.get_same_source_q(end, spec)
+        criteria = by_code
+        if spec['concept_id']:
+            criteria = Q(**{f'{end}_concept__versioned_object_id': spec['concept_id']}) | by_code
+        if spec['requires_code']:
+            criteria &= Q(**{f'{end}_concept_code__in': sorted(spec['codes'])})
+        if spec['requires_source']:
+            criteria &= self.get_same_source_q(end, spec)
+        return criteria
+
+    def as_q(self):
+        criteria = Q(map_type=self.map_type)
+        for end in self.ENDS:
+            criteria &= self.get_end_q(end)
+        return criteria
+
+    def end_matches(self, row, end):
+        spec = self.ends[end]
+        by_code = (not spec['codes'] or row[f'{end}_concept_code'] in spec['codes']) and (
+            not spec['source_url'] or self.is_same_source(row, end, spec))
+        matched = by_code or bool(
+            spec['concept_id'] and row[f'{end}_concept__versioned_object_id'] == spec['concept_id'])
+        if spec['requires_code'] and row[f'{end}_concept_code'] not in spec['codes']:
+            return False
+        if spec['requires_source'] and not self.is_same_source(row, end, spec):
+            return False
+        return matched
+
+    def matches(self, row):
+        return row['map_type'] == self.map_type and all(self.end_matches(row, end) for end in self.ENDS)
+
+
 class MappingMatcher:
     """
     Which of HEAD's mappings an import's lines would update, found as MappingImporter finds them: by id, else by map
@@ -537,7 +638,7 @@ class MappingMatcher:
     """
     FIELDS = ('id', 'mnemonic', 'retired', 'is_active', 'map_type', 'from_concept__versioned_object_id',
               'from_concept_code', 'from_source_id', 'from_source_url', 'to_concept__versioned_object_id',
-              'to_concept_code', 'to_source_url', 'to_source__uri')
+              'to_concept_code', 'to_source_id', 'to_source_url')
 
     def __init__(self, head):
         self.rows, self.by_mnemonic, self.by_from_id, self.by_from_code = {}, {}, {}, {}
@@ -552,15 +653,6 @@ class MappingMatcher:
     def active_ids(self):
         return {row_id for row_id, row in self.rows.items() if row['is_active']}
 
-    @staticmethod
-    def variations(code):
-        code = str(code)
-        return {*Concept.get_encoded_str_variations(code), code.replace(' ', '+')}
-
-    @staticmethod
-    def last_segment(url):
-        return compact(url.split('/'))[-1]
-
     def kept(self, lines):
         """The ids of HEAD's active mappings these lines would update."""
         unnamed = [line for line in lines if line.get('id') in (None, '')]
@@ -568,18 +660,19 @@ class MappingMatcher:
                         for key in ('from_concept_url', 'to_concept_url') if line.get(key)}
         resolved = {uri: concept_id for uri, (concept_id, _) in Concept.get_versioned_objects_by_uri(
             concept_urls).items()}
-        source_uris = {to_parent_uri(drop_version(line['to_concept_url'])) for line in unnamed
-                       if line.get('to_concept_url') and not line.get('to_source_url')}
-        existing_sources = set(Source.objects.filter(uri__in=source_uris).values_list('uri', flat=True))
-        from_source_ids = {url: MappingImporter.get_source_id_by_url(url) for url in {
-            to_parent_uri(drop_version(line['from_concept_url'])) for line in unnamed
-            if line.get('from_concept_url') and drop_version(line['from_concept_url']) not in resolved}}
+        source_ids = {}
+
+        def get_source_id(url):
+            if url not in source_ids:
+                source_ids[url] = MappingImporter.get_source_id_by_url(url)
+            return source_ids[url]
+
         kept = set()
         for line in lines:
             if line.get('id') not in (None, ''):
                 row_id = self.by_mnemonic.get(str(line['id']))
             else:
-                row_id = self.choose(self.get_candidates(line, resolved, existing_sources, from_source_ids))
+                row_id = self.choose(self.get_candidates(MappingIdentity(line, resolved.get, get_source_id)))
             if row_id:
                 # a seeding import leaves a field it doesn't send at its default, so the next line sees this
                 self.rows[row_id]['retired'] = line.get('retired') in (True, 'true', 'True')
@@ -587,43 +680,13 @@ class MappingMatcher:
                     kept.add(row_id)
         return kept
 
-    @staticmethod
-    def is_same_from_source(row, from_source_url, from_source_id):
-        """MappingImporter.get_same_from_source_criteria, for one row."""
-        if row['from_source_id']:
-            return row['from_source_id'] == from_source_id
-        return row['from_source_url'] == drop_version(from_source_url)
-
-    def get_candidates(self, line, resolved, existing_sources, from_source_ids):  # pylint: disable=too-many-locals
-        map_type, from_code = line.get('map_type'), line.get('from_concept_code')
-        from_url = drop_version(line.get('from_concept_url') or '')
-        from_id = resolved.get(from_url)
-        checks = []
-        if from_id:
-            candidates = self.by_from_id.get((map_type, from_id), [])
-        else:
-            codes = self.variations(from_code) if from_code else {self.last_segment(from_url)} if from_url else set()
-            candidates = [row_id for code in codes for row_id in self.by_from_code.get((map_type, code), [])]
-            from_source_url = to_parent_uri(from_url)
-            checks.append(lambda row: self.is_same_from_source(
-                row, from_source_url, from_source_ids.get(from_source_url)))
-        if from_code and from_id:
-            checks.append(lambda row: row['from_concept_code'] in self.variations(from_code))
-        to_url, to_code, to_source_url = drop_version(line.get('to_concept_url') or ''), line.get(
-            'to_concept_code'), line.get('to_source_url')
-        if to_url:
-            to_id = resolved.get(to_url)
-            if to_id:
-                checks.append(lambda row: row['to_concept__versioned_object_id'] == to_id)
-            else:
-                checks.append(lambda row: row['to_concept_code'] == self.last_segment(to_url))
-                if not to_source_url and to_parent_uri(to_url) in existing_sources:
-                    checks.append(lambda row: row['to_source__uri'] == to_parent_uri(to_url))
-        if to_source_url:
-            checks.append(lambda row: row['to_source_url'] == drop_version(to_source_url))
-        if to_code:
-            checks.append(lambda row: row['to_concept_code'] in self.variations(to_code))
-        return [row_id for row_id in dict.fromkeys(candidates) if all(check(self.rows[row_id]) for check in checks)]
+    def get_candidates(self, identity):
+        """The rows the identity matches, looked up by its from concept and from codes."""
+        candidates = list(self.by_from_id.get((identity.map_type, identity.from_concept_id), [])) if \
+            identity.from_concept_id else []
+        for code in identity.from_codes:
+            candidates += self.by_from_code.get((identity.map_type, code), [])
+        return [row_id for row_id in dict.fromkeys(candidates) if identity.matches(self.rows[row_id])]
 
     def choose(self, candidates):
         if len(candidates) <= 1:
@@ -840,6 +903,8 @@ class CollectionImporter(BaseResourceImporter):
             collection = self.get_queryset().first()
             try:
                 if collection.has_parent_edit_access(self.user):
+                    if not self.update_if_exists:
+                        return None
                     # deleting the HEAD deletes the repository; deleting another version is an edit
                     refusal = self.get_write_refusal(collection, get_own_write_action(collection, 'DELETE', None))
                     if refusal is not None:
@@ -960,6 +1025,8 @@ class ConceptImporter(BaseResourceImporter):
             errors['source'] = 'Not Found'
             return errors
         if parent.has_edit_access(self.user):
+            if self.is_left_alone():
+                return None
             refusal = self.get_write_refusal(parent)
             if refusal is not None:
                 return refusal
@@ -990,7 +1057,7 @@ class ConceptImporter(BaseResourceImporter):
 
         return PERMISSION_DENIED
 
-    def delete(self):
+    def delete(self):  # pylint: disable=too-many-return-statements
         is_clean = self.clean()
         if not is_clean:
             return is_clean
@@ -998,6 +1065,8 @@ class ConceptImporter(BaseResourceImporter):
             parent = self.data.get('parent')
             try:
                 if parent.has_edit_access(self.user):
+                    if self.is_left_alone():
+                        return None
                     refusal = self.get_write_refusal(parent)
                     if refusal is not None:
                         return refusal
@@ -1041,13 +1110,7 @@ class MappingImporter(BaseResourceImporter):
                 'versioned_object_id', flat=True).first()
         return cache[uri]
 
-    def get_cached_source_exists_by_uri(self, uri):
-        cache = self.cache.setdefault('source_exists_by_uri', {})
-        if uri not in cache:
-            cache[uri] = Source.objects.filter(uri=uri).exists()
-        return cache[uri]
-
-    def get_queryset(self):  # pylint: disable=too-many-branches
+    def get_queryset(self):
         if self.queryset:
             return self.queryset
 
@@ -1057,52 +1120,10 @@ class MappingImporter(BaseResourceImporter):
                 parent__uri=parent_uri, id=F('versioned_object_id'), mnemonic=self.get('id'))
             return self.queryset
 
-        from_concept_url = self.get('from_concept_url')
-        to_concept_url = self.get('to_concept_url')
-        to_concept_code = self.get('to_concept_code')
-        from_concept_code = self.get('from_concept_code')
-        to_source_url = self.get('to_source_url')
-        filters = {
-            'parent__uri': parent_uri,
-            'id': F('versioned_object_id'),
-            'map_type': self.get('map_type'),
-        }
-        if from_concept_code:
-            filters['from_concept_code__in'] = [
-                *Concept.get_encoded_str_variations(from_concept_code), from_concept_code.replace(' ', '+')
-            ]
-
-        versionless_from_concept_url = drop_version(from_concept_url)
-        from_concept_id = self.get_cached_versioned_concept_id_by_uri(versionless_from_concept_url)
-        same_from_source = Q()
-        if from_concept_id is not None:
-            filters['from_concept__versioned_object_id'] = from_concept_id
-        else:
-            # a code the URL doesn't resolve matches only within the URL's source, never another source's mapping
-            same_from_source = self.get_same_from_source_criteria(to_parent_uri(versionless_from_concept_url))
-            if not from_concept_code:
-                filters['from_concept_code'] = compact(versionless_from_concept_url.split('/'))[-1]
-        if to_concept_url:
-            versionless_to_concept_url = drop_version(to_concept_url)
-            to_concept_id = self.get_cached_versioned_concept_id_by_uri(versionless_to_concept_url)
-            if to_concept_id is not None:
-                filters['to_concept__versioned_object_id'] = to_concept_id
-            else:
-                filters['to_concept_code'] = compact(versionless_to_concept_url.split('/'))[-1]
-                if not to_source_url:
-                    to_source_uri = to_parent_uri(versionless_to_concept_url)
-                    if self.get_cached_source_exists_by_uri(drop_version(to_source_uri)):
-                        filters['to_source__uri'] = to_source_uri
-
-        if to_source_url:
-            to_source_uri = drop_version(to_source_url)
-            filters['to_source_url'] = to_source_uri
-
-        if to_concept_code:
-            filters['to_concept_code__in'] = [
-                *Concept.get_encoded_str_variations(to_concept_code), to_concept_code.replace(' ', '+')]
-
-        self.queryset = Mapping.objects.filter(same_from_source, **filters)
+        identity = MappingIdentity(
+            self.data, self.get_cached_versioned_concept_id_by_uri, self.get_cached_source_id_by_url)
+        self.queryset = Mapping.objects.filter(
+            identity.as_q(), parent__uri=parent_uri, id=F('versioned_object_id'))
 
         return self.queryset
 
@@ -1117,15 +1138,6 @@ class MappingImporter(BaseResourceImporter):
         if url not in cache:
             cache[url] = self.get_source_id_by_url(url)
         return cache[url]
-
-    def get_same_from_source_criteria(self, from_source_url):
-        """
-        A mapping from the source a from source URL names: one linked to a source, if that's the source the URL
-        resolves to, and one that isn't, if it was saved with that URL. MappingMatcher.is_same_from_source alike.
-        """
-        from_source_id = self.get_cached_source_id_by_url(from_source_url)
-        criteria = Q(from_source__isnull=True, from_source_url=drop_version(from_source_url))
-        return criteria | Q(from_source_id=from_source_id) if from_source_id else criteria
 
     def parse(self):
         source = self.get_cached_parent_source()
@@ -1158,6 +1170,8 @@ class MappingImporter(BaseResourceImporter):
             errors['source'] = 'Not Found'
             return errors
         if parent.has_edit_access(self.user):
+            if self.is_left_alone():
+                return None
             refusal = self.get_write_refusal(parent)
             if refusal is not None:
                 return refusal
@@ -1192,7 +1206,7 @@ class MappingImporter(BaseResourceImporter):
 
         return PERMISSION_DENIED
 
-    def delete(self):
+    def delete(self):  # pylint: disable=too-many-return-statements
         is_clean = self.clean()
         if not is_clean:
             return is_clean
@@ -1200,6 +1214,8 @@ class MappingImporter(BaseResourceImporter):
             parent = self.data.get('parent')
             try:
                 if parent.has_edit_access(self.user):
+                    if self.is_left_alone():
+                        return None
                     refusal = self.get_write_refusal(parent)
                     if refusal is not None:
                         return refusal
@@ -1295,6 +1311,8 @@ class ReferenceImporter(BaseResourceImporter):
                 if expressions == ALL:
                     if not collection.references.exists():
                         return NOT_FOUND
+                    if not self.update_if_exists:
+                        return None
                     collection.delete_references(ALL)
                     return DELETED
 
@@ -1311,6 +1329,8 @@ class ReferenceImporter(BaseResourceImporter):
                         to_delete += references
 
                 if to_delete:
+                    if not self.update_if_exists:
+                        return None
                     collection.remove_references(collection.references.filter(id__in=[ref.id for ref in to_delete]))
                     return DELETED
                 return NOT_FOUND
@@ -2031,8 +2051,12 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
                 prev_line = line
 
     def collect_concept_hierarchy_map(self):
-        self.concept_hierarchy_map = Concept.get_import_hierarchy_map(
-            self.input_list, include_parentless=self.isolated_version)
+        """Without update_if_exists, the concepts that exist are left alone, so only new ones get the file's links."""
+        hierarchy_map = Concept.get_import_hierarchy_map(self.input_list, include_parentless=self.isolated_version)
+        if not self.update_if_exists and hierarchy_map:
+            existing = Concept.get_versioned_objects_by_uri(hierarchy_map.keys())
+            hierarchy_map = {uri: parents for uri, parents in hierarchy_map.items() if uri not in existing}
+        self.concept_hierarchy_map = hierarchy_map
 
     @staticmethod
     def get_resource_id(resource):
@@ -2123,12 +2147,24 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
     def has_hierarchy_reconciliation_step(self):
         return bool(self.concept_hierarchy_map)
 
+    def get_created_lines(self):
+        """The lines the parts' tasks report as created."""
+        lines = []
+        for task in self.tasks:
+            result = task.result if isinstance(task.result, dict) else None
+            lines += get(result, 'json.created') or []
+        return lines
+
     def reconcile_hierarchy(self):
         # an import-seeded version's hierarchy is rebuilt only by its commit, inside the version's transaction
         if self.isolated_version or self.hierarchy_reconciliation_done or not self.concept_hierarchy_map:
             return
-        user = UserProfile.objects.filter(username=self.username).first()
-        Concept.reconcile_import_hierarchy(self.concept_hierarchy_map, user)
+        hierarchy_map = self.concept_hierarchy_map
+        if not self.update_if_exists:  # only a row that created its concept gives it links, not a skipped duplicate
+            hierarchy_map = Concept.get_import_hierarchy_map(self.get_created_lines())
+        if hierarchy_map:
+            user = UserProfile.objects.filter(username=self.username).first()
+            Concept.reconcile_import_hierarchy(hierarchy_map, user)
         self.hierarchy_reconciliation_done = True
         self.notify_progress()
 
