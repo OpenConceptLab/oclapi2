@@ -523,6 +523,9 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
 @app.task
 def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False):
     from core.collections.models import Expansion
+    # queued before a new expansion commits: read once that's ended, and marked started as before_start couldn't
+    Expansion.wait_until_committed(expansion_id)
+    Task.mark_started(seed_children_to_expansion.request.id)
     expansion = Expansion.objects.filter(id=expansion_id).first()
     if expansion:
         was_default = expansion.is_default

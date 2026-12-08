@@ -5673,6 +5673,19 @@ class CollectionVersionExpansionsViewTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(self.collection.expansions.count(), 1)
 
+    def test_post_the_versions_automatic_mnemonic_400(self):
+        response = self.post_expansion(self.collection.url + 'HEAD/', 'autoexpand-HEAD')
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data,
+            {'mnemonic': ["'autoexpand-HEAD' is the mnemonic of this collection version's automatic expansion. "
+                          "Use another one."]})
+        self.assertEqual(self.collection.expansions.count(), 0)
+
+        # another version's automatic name is only a name here
+        self.assertEqual(self.post_expansion(self.collection.url + 'HEAD/', 'autoexpand-v1').status_code, 201)
+
     def test_post_another_mnemonic_201(self):
         head_url = self.collection.url + 'HEAD/'
         self.assertEqual(self.post_expansion(head_url, 'e1').status_code, 201)

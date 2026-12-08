@@ -3993,20 +3993,103 @@ class TasksTest(OCLTestCase):
         collection_v1.refresh_from_db()
         self.assertEqual(collection_v1.expansion_uri, made[0].uri)
 
-    def test_cascade_children_to_expansion_asked_for_names_a_new_one_once_another_seed_made_the_auto_expansion(self):
+    def test_cascade_children_to_expansion_names_an_unnamed_request_by_its_id_not_the_automatic_name(self):
         collection = OrganizationCollectionFactory()
-        made = []
 
-        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False), \
-                patch.object(Collection, 'lock_for_new_expansion', autospec=True,
-                             side_effect=self.another_seed_makes('autoexpand-HEAD', made)):
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
             expansion = collection.cascade_children_to_expansion(
                 expansion_data={'parameters': {'activeOnly': True}}, index=False)
 
         expansion.refresh_from_db()
-        self.assertNotEqual(expansion, made[0])
         self.assertEqual(expansion.mnemonic, str(expansion.id))
-        self.assertEqual(collection.expansions.count(), 2)
+        self.assertEqual(collection.expansions.count(), 1)
+
+    def test_cascade_children_to_expansion_refuses_a_request_for_the_automatic_name(self):
+        collection = OrganizationCollectionFactory()
+
+        with self.assertRaises(ValidationError) as context:
+            collection.cascade_children_to_expansion(
+                expansion_data={'mnemonic': 'autoexpand-HEAD', 'parameters': {'activeOnly': True}}, index=False)
+
+        self.assertEqual(
+            context.exception.message_dict,
+            {'mnemonic': ["'autoexpand-HEAD' is the mnemonic of this collection version's automatic expansion. "
+                          "Use another one."]})
+        self.assertEqual(collection.expansions.count(), 0)
+
+    def test_cascade_children_to_expansion_makes_the_automatic_expansion_beside_a_requested_one(self):
+        collection = OrganizationCollectionFactory()
+        collection_v1 = OrganizationCollectionFactory(
+            organization=collection.organization, mnemonic=collection.mnemonic, version='v1')
+        requested = ExpansionFactory(collection_version=collection_v1, mnemonic='e1')
+
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
+            expansion = collection_v1.cascade_children_to_expansion(index=False)
+
+        self.assertNotEqual(expansion, requested)
+        self.assertEqual(sorted(collection_v1.expansions.values_list('mnemonic', flat=True)), ['autoexpand-v1', 'e1'])
+
+    def test_persist_suffixes_an_unnamed_ones_id_that_another_expansion_is_named(self):
+        collection = OrganizationCollectionFactory()
+        get_id_mnemonic = Expansion.get_id_mnemonic
+
+        def named_after_its_id_meanwhile(instance):
+            for mnemonic in (str(instance.id), f'{instance.id}-1'):
+                ExpansionFactory(collection_version=collection, mnemonic=mnemonic)
+            return get_id_mnemonic(instance)
+
+        with patch.object(Expansion, 'get_id_mnemonic', autospec=True, side_effect=named_after_its_id_meanwhile):
+            expansion = Expansion.persist(index=False, collection_version=collection)
+
+        self.assertEqual(expansion.mnemonic, f'{expansion.id}-2')
+        self.assertEqual(expansion.uri, collection.uri + f'HEAD/expansions/{expansion.id}-2/')
+        self.assertEqual(len(set(collection.expansions.values_list('uri', flat=True))), 3)
+
+    @override_settings(TEST_MODE=False)
+    @patch('core.collections.models.seed_children_to_expansion')
+    def test_persist_queues_the_build_inside_its_transaction(self, seed_children_mock):
+        seed_children_mock.__name__ = 'seed_children_to_expansion'
+        collection = OrganizationCollectionFactory()
+        collection_v1 = OrganizationCollectionFactory(
+            organization=collection.organization, mnemonic=collection.mnemonic, version='v1')
+        tasks = Task.objects.filter(name='seed_children_to_expansion')
+        seen = []
+
+        def queue(args, **kwargs):  # pylint: disable=unused-argument
+            seen.append((hold_mock.called, Expansion.objects.filter(id=args[0]).exists()))
+
+        # the worker that queues it is lost: neither the expansion nor its task is committed
+        seed_children_mock.apply_async.side_effect = ConnectionError('broker unreachable')
+        with patch.object(Expansion, 'hold_until_committed', autospec=True) as hold_mock, \
+                self.assertRaises(ConnectionError):
+            Expansion.persist(index=False, collection_version=collection_v1, auto_mnemonic='autoexpand-v1')
+        self.assertEqual(collection_v1.expansions.count(), 0)
+        self.assertEqual(tasks.count(), 0)
+
+        # so the version's seed, run again, makes it and queues its build
+        seed_children_mock.apply_async.side_effect = queue
+        with patch.object(Expansion, 'hold_until_committed', autospec=True) as hold_mock:
+            expansion = Expansion.persist(index=False, collection_version=collection_v1, auto_mnemonic='autoexpand-v1')
+
+        self.assertEqual(expansion.mnemonic, 'autoexpand-v1')
+        self.assertEqual(seen, [(True, True)])
+        hold_mock.assert_called_once_with(expansion)
+        self.assertEqual(seed_children_mock.apply_async.call_args.args, ((expansion.id, False),))
+        self.assertEqual(tasks.count(), 1)
+
+    def test_seed_children_to_expansion_marks_its_task_started_when_before_start_found_none(self):
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        task = Task.new(user=expansion.created_by, name='core.common.tasks.seed_children_to_expansion')
+
+        seed_children_to_expansion.push_request(id=task.id)
+        try:
+            seed_children_to_expansion.run(expansion.id, False)
+        finally:
+            seed_children_to_expansion.pop_request()
+
+        task.refresh_from_db()
+        self.assertEqual(task.state, 'STARTED')
+        self.assertIsNotNone(task.started_at)
 
     def test_persist_refuses_a_mnemonic_its_version_uses(self):
         collection = OrganizationCollectionFactory()
@@ -4424,6 +4507,48 @@ class AutoExpansionConcurrencyTest(OCLAPITransactionTestCase):
         seed_children_to_expansion_mock.assert_called_once()
 
 
+class ExpansionBuildWaitTest(OCLAPITransactionTestCase):
+    """A build queued inside the transaction making its expansion, run on another connection. One test per class, as a
+    transaction test's flush removes the fixtures."""
+
+    def test_a_build_reads_its_expansion_only_once_the_transaction_making_it_has_committed(self):
+        collection = OrganizationCollectionFactory()
+        queued, may_commit = threading.Event(), threading.Event()
+        made, seen = [], []
+
+        def make():
+            try:
+                with transaction.atomic():
+                    expansion = ExpansionFactory(collection_version=collection, mnemonic='e1')
+                    expansion.hold_until_committed()
+                    made.append(expansion.id)
+                    queued.set()
+                    may_commit.wait(30)
+            finally:
+                connection.close()
+
+        def build():
+            try:
+                Expansion.wait_until_committed(made[0])
+                seen.append(Expansion.objects.filter(id=made[0]).exists())
+            finally:
+                connection.close()
+
+        maker = threading.Thread(target=make, daemon=True)
+        maker.start()
+        self.assertTrue(queued.wait(30))
+        builder = threading.Thread(target=build, daemon=True)
+        builder.start()
+        builder.join(timeout=1)
+        self.assertTrue(builder.is_alive())  # waits for the commit
+        may_commit.set()
+        for thread in (maker, builder):
+            thread.join(timeout=30)
+        self.assertFalse(maker.is_alive() or builder.is_alive())
+
+        self.assertEqual(seen, [True])
+
+
 @tag('es')
 class ExpansionTest(OCLTestCase):
     def test_get_ids_tagged_in_index_are_those_the_index_tags_with_the_expansion(self):
@@ -4448,7 +4573,7 @@ class ExpansionTest(OCLTestCase):
         expansion = Expansion.persist(index=False, collection_version=collection)
 
         self.assertIsNotNone(expansion.id)
-        self.assertEqual(expansion.id, expansion.mnemonic)
+        self.assertEqual(expansion.mnemonic, str(expansion.id))
         self.assertEqual(expansion.collection_version, collection)
         seed_children_to_expansion_mock.assert_called_once_with(expansion.id, False)
 

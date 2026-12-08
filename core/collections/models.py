@@ -12,7 +12,7 @@ from dirtyfields import DirtyFieldsMixin
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError, PermissionDenied
-from django.db import models, transaction, OperationalError
+from django.db import models, transaction, OperationalError, connection
 from django.db.models import UniqueConstraint, F, QuerySet, Max, Exists, OuterRef
 from django.db.models.functions import Coalesce, Lower, Upper
 from django.db.models.lookups import In
@@ -35,7 +35,8 @@ from core.collections.constants import (
     VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT, UNRESOLVED_ENTRY_IDS,
     REFERENCE_SEARCH_OPTIONS_TOGGLE, SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION,
     DEFAULT_VALUESET_VERSION, PARAMETERS, VERSIONS_MATCH, MEMBERSHIP_BATCH_SIZE, PROPAGATED_TYPES,
-    RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD, EXPANSION_MNEMONIC_TAKEN)
+    RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD, EXPANSION_MNEMONIC_TAKEN,
+    EXPANSION_MNEMONIC_RESERVED)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
 from core.collections import filters as database_filters
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
@@ -520,15 +521,17 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         return mapping_uris
 
     def cascade_children_to_expansion(self, expansion_data=None, index=True, sync=False):  # pylint: disable=arguments-differ
-        # made by its seed, not asked for: it reuses the auto-expansion another seed made at the same time
+        # none from its own seed: its automatic expansion, the one name a request can't take
         is_automatic = expansion_data is None
         if not expansion_data:
             expansion_data = {}
         should_auto_expand = self.should_auto_expand
 
-        if should_auto_expand and not get(expansion_data, 'mnemonic'):
-            expansion_data['auto_mnemonic'] = Expansion.get_auto_expand_mnemonic(self.version)
-            expansion_data['reuse_auto_expansion'] = is_automatic
+        auto_mnemonic = Expansion.get_auto_expand_mnemonic(self.version)
+        if is_automatic and should_auto_expand:
+            expansion_data['auto_mnemonic'] = auto_mnemonic
+        elif get(expansion_data, 'mnemonic') == auto_mnemonic:
+            raise ValidationError({'mnemonic': [EXPANSION_MNEMONIC_RESERVED.format(auto_mnemonic)]})
         if 'created_by_id' not in expansion_data:
             expansion_data['created_by_id'] = self.created_by_id
             expansion_data['updated_by_id'] = self.created_by_id
@@ -4616,21 +4619,21 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         sync = kwargs.pop('sync', False)
         claim_default = kwargs.pop('claim_default', False)
         auto_mnemonic = kwargs.pop('auto_mnemonic', None)
-        reuse_auto_expansion = kwargs.pop('reuse_auto_expansion', False)
         expansion = cls(**kwargs)
+        builds_now = get(settings, 'TEST_MODE', False) or sync
         with transaction.atomic():
-            existing = expansion.take_mnemonic(auto_mnemonic, reuse_auto_expansion)
+            existing = expansion.take_mnemonic(auto_mnemonic)
             if existing:
                 return existing
-            temp_version = not bool(expansion.mnemonic)
-            if temp_version:
+            is_unnamed = not expansion.mnemonic
+            if is_unnamed:
                 expansion.mnemonic = generate_temp_version()
             expansion.is_processing = True
             expansion.clean()
             expansion.full_clean()
             expansion.save()
-            if temp_version and expansion.id:
-                expansion.mnemonic = expansion.id
+            if is_unnamed and expansion.id:
+                expansion.mnemonic = expansion.get_id_mnemonic()
                 expansion.save()
             if claim_default:
                 # before seeding, so the seed knows it builds the version's default expansion
@@ -4640,30 +4643,54 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 ).update(expansion_uri=expansion.uri)
                 expansion.collection_version.refresh_from_db(fields=['expansion_uri'])
 
-        task = Task.new(queue='indexing', username=expansion.created_by, name=seed_children_to_expansion.__name__)
-        if get(settings, 'TEST_MODE', False) or sync:
+            task = Task.new(queue='indexing', username=expansion.created_by, name=seed_children_to_expansion.__name__)
+            if not builds_now:
+                # queued before it commits, so it's never committed without its build, which waits for the commit
+                expansion.hold_until_committed()
+                seed_children_to_expansion.apply_async(
+                    (expansion.id, index), queue=task.queue, task_id=task.id, persist_args=True)
+        if builds_now:
             seed_children_to_expansion(expansion.id, index)
-        else:
-            seed_children_to_expansion.apply_async(
-                (expansion.id, index), queue=task.queue, task_id=task.id, persist_args=True)
 
         return expansion
 
-    def take_mnemonic(self, auto_mnemonic=None, reuse_auto_expansion=False):
+    def take_mnemonic(self, auto_mnemonic=None):
         """Its mnemonic, so its URL, settled under its version's lock: one its version's expansions use, active or not,
-        is refused, or with reuse_auto_expansion that expansion returned. Unnamed, auto_mnemonic if it's the first"""
+        is refused. With auto_mnemonic it's the version's automatic expansion, returned instead if a seed made it"""
         version = self.collection_version
         version.lock_for_new_expansion()
         expansions = Expansion.objects.filter(collection_version_id=version.id)
-        if auto_mnemonic and not self.mnemonic:
-            existing = expansions.filter(mnemonic=auto_mnemonic).first() if reuse_auto_expansion else None
+        if auto_mnemonic:
+            existing = expansions.filter(mnemonic=auto_mnemonic).first()
             if existing:
                 return existing
-            if not expansions.exists():
-                self.mnemonic = auto_mnemonic
+            self.mnemonic = auto_mnemonic
         if self.mnemonic and expansions.filter(mnemonic=self.mnemonic).exists():
             raise ValidationError({'mnemonic': [EXPANSION_MNEMONIC_TAKEN.format(self.mnemonic)]})
         return None
+
+    def get_id_mnemonic(self):
+        """An unnamed one's mnemonic, under its version's lock: its id, with a suffix if another of its version's
+        expansions was named that"""
+        taken = set(Expansion.objects.filter(collection_version_id=self.collection_version_id).exclude(
+            id=self.id).values_list('mnemonic', flat=True))
+        mnemonic, suffix = str(self.id), 0
+        while mnemonic in taken:
+            suffix += 1
+            mnemonic = f'{self.id}-{suffix}'
+        return mnemonic
+
+    def hold_until_committed(self):
+        """Until this transaction ends, its build, queued inside it, waits to read it (wait_until_committed)"""
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', [f'Expansion.persist.{self.id}'])
+
+    @staticmethod
+    def wait_until_committed(expansion_id):
+        """Until the transaction that made it and queued its build (hold_until_committed) has ended"""
+        with transaction.atomic(), connection.cursor() as cursor:
+            cursor.execute(
+                'SELECT pg_advisory_xact_lock_shared(hashtextextended(%s, 0))', [f'Expansion.persist.{expansion_id}'])
 
     @classmethod
     def build_at_request_time(cls, collection_version, evaluation, parameters=None, locks_of=None):

@@ -187,6 +187,12 @@ class Task(models.Model):
         return task
 
     @classmethod
+    def mark_started(cls, task_id):
+        """One that began before its record was committed, which before_start then couldn't find"""
+        if task_id:
+            cls.objects.filter(id=task_id, state=PENDING).update(state=STARTED, started_at=timezone.now())
+
+    @classmethod
     def after_return(cls, status, retval, task_id, args, kwargs, einfo):  # pylint: disable=too-many-arguments
         task = cls.objects.filter(id=task_id).first()
         if not task:
