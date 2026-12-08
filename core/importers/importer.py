@@ -37,7 +37,8 @@ from core.code_systems.converter import CodeSystemConverter
 from core.common.utils import get_export_service
 from core.importers.models import SourceImporter, SourceVersionImporter, ConceptImporter, OrganizationImporter, \
     CollectionImporter, CollectionVersionImporter, MappingImporter, ReferenceImporter, ImportIndexer, CREATED, \
-    UPDATED, FAILED, DELETED, NOT_FOUND, PERMISSION_DENIED, UNCHANGED, should_index_import, IsolatedVersionCommit
+    UPDATED, FAILED, DELETED, NOT_FOUND, PERMISSION_DENIED, UNCHANGED, should_index_import, IsolatedVersionCommit, \
+    BaseResourceImporter
 from core.orgs.models import Organization
 from core.sources.models import Source
 from core.users.models import UserProfile
@@ -965,7 +966,9 @@ class ImporterSubtask:
                         resource_importer = ResourceImporter(self.indexer, self.isolated, write_refusals)
                         result = resource_importer.import_resource(
                             resource, self.username, self.owner_type, self.owner)
-                    if isinstance(result, int):
+                    if result is False:
+                        results.append(f'{error} due to: {json.dumps(BaseResourceImporter.get_line_errors(resource))}')
+                    elif isinstance(result, int):
                         results.append(result)
                         self.add_seen(get(resource_importer, 'importer'), result)
                         if self.dropped is not None:

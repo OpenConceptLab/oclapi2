@@ -62,6 +62,10 @@ class ImportResults:
 
 
 class BaseImporter:
+    # the lists of a result's lines that the task's summary counts as the import runs
+    COUNTED_RESULTS = (
+        'created', 'updated', 'deleted', 'invalid', 'failed', 'exists', 'not_found', 'permission_denied', 'unchanged')
+
     def __init__(
             self, content, username, update_if_exists, user=None, parse_data=True, set_user=True
     ):  # pylint: disable=too-many-arguments
@@ -191,6 +195,17 @@ class BaseResourceImporter:
     def can_handle(cls, obj):
         return isinstance(obj, dict) and obj.get('type', '').lower() == cls.get_resource_type().lower()
 
+    @classmethod
+    def get_line_errors(cls, line):
+        """Each field an invalid line lacks (is_valid), in the words of the API's own answer."""
+        if line.get('type'):
+            for importer in cls.__subclasses__():
+                if importer.can_handle(line):
+                    missing = importer.mandatory_fields.difference(line)
+                    return {field: ['This field is required.'] for field in sorted(missing)}
+            return {'type': [f'"{line["type"]}" can\'t be imported.']}
+        return {'type': ['This field is required.']}
+
     @staticmethod
     def get_resource_type():
         raise NotImplementedError()
@@ -292,14 +307,17 @@ class BaseResourceImporter:
         """
         Retires a concept or mapping and keeps the version the retire saved as the instance, marked by that save with
         the versions it demoted, as process() keeps what it saves. All are left deferred (_index=False) when the latest
-        version was.
+        version was. Like what process() saves, it's left for the count job (_counted=None). Returns the line's result.
         """
+        if resource.versioned_object.retired:
+            return UNCHANGED
         prev_latest = resource.get_latest_version()
-        resource.retire(
+        errors = resource.retire(
             self.user, self.data.get('update_comment') or self.data.get('comment'), self.data.get('retire_reason'),
-            index=get(prev_latest, '_index', True)
+            index=get(prev_latest, '_index', True), counted=None
         )
         self.instance = get(resource, 'last_retire_version') or resource.get_latest_version()
+        return errors or self.track_result(DELETED)
 
 
 class OrganizationImporter(BaseResourceImporter):
@@ -983,8 +1001,7 @@ class ConceptImporter(BaseResourceImporter):
                     refusal = self.get_write_refusal(parent)
                     if refusal is not None:
                         return refusal
-                    self.retire_resource(self.get_queryset().first())
-                    return self.track_result(DELETED)
+                    return self.retire_resource(self.get_queryset().first())
                 return PERMISSION_DENIED
             except Exception as ex:
                 return {'errors': ex.args}
@@ -1186,8 +1203,7 @@ class MappingImporter(BaseResourceImporter):
                     refusal = self.get_write_refusal(parent)
                     if refusal is not None:
                         return refusal
-                    self.retire_resource(self.get_queryset().first())
-                    return self.track_result(DELETED)
+                    return self.retire_resource(self.get_queryset().first())
                 return PERMISSION_DENIED
             except Exception as ex:
                 return {'errors': ex.args}
@@ -1733,6 +1749,7 @@ class BulkImportInline(BaseImporter):
             self.exists.append(item)
             return
         if result is False:
+            item['errors'] = BaseResourceImporter.get_line_errors(item)
             self.invalid.append(item)
             return
         if result == FAILED:
@@ -1778,14 +1795,7 @@ class BulkImportInline(BaseImporter):
         self.task.summary = {  # pragma: no cover
             'total': self.total,
             'processed': self.processed,
-            'created': len(self.created),
-            'updated': len(self.updated),
-            'invalid': len(self.invalid),
-            'failed': len(self.failed),
-            'deleted': len(self.deleted),
-            'not_found': len(self.not_found),
-            'permission_denied': len(self.permission_denied),
-            'unchanged': len(self.unchanged),
+            **{key: len(getattr(self, key)) for key in self.COUNTED_RESULTS}
         }
         self.task.save()
 
@@ -1872,6 +1882,8 @@ class BulkImportInline(BaseImporter):
                         reference_importer.delete() if action == 'delete' else reference_importer.run(), original_item
                     )
                     continue
+                if item_type:
+                    self.handle_item_import_result(False, original_item)
 
             self.notify_progress(force=True)
         finally:
@@ -1886,7 +1898,8 @@ class BulkImportInline(BaseImporter):
     def detailed_summary(self):
         return f"Processed: {self.processed}/{self.total} | Created: {len(self.created)} | " \
             f"Updated: {len(self.updated)} | DELETED: {len(self.deleted)} | Existing: {len(self.exists)} | " \
-            f"Permission Denied: {len(self.permission_denied)} | Failed: {len(self.failed)} | " \
+            f"Permission Denied: {len(self.permission_denied)} | Invalid: {len(self.invalid)} | " \
+            f"Failed: {len(self.failed)} | " \
             f"Unchanged (standard checksum): {len(self.unchanged)} | " \
             f"Time: {self.elapsed_seconds}secs"
 
@@ -2100,6 +2113,13 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
     def get_overall_tasks_progress(self):
         return sum(compact(self.get_sub_tasks().values_list('summary__processed', flat=True)))
 
+    def get_result_counts(self):
+        summaries = compact(self.get_sub_tasks().values_list('summary', flat=True))
+        return {
+            key: sum(summary.get(key) or 0 for summary in summaries) + len(self.isolated_version_results.get(key, []))
+            for key in self.COUNTED_RESULTS
+        }
+
     def has_hierarchy_reconciliation_step(self):
         return bool(self.concept_hierarchy_map)
 
@@ -2136,7 +2156,11 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
         self.dropped = commit.dropped
         # the commit owns the hierarchy, so a rejected version leaves it untouched
         self.hierarchy_reconciliation_done = True
-        errors = result.detail if isinstance(result, WriteRefused) else result if isinstance(result, dict) else None
+        errors = result if isinstance(result, dict) else None
+        if isinstance(result, WriteRefused):
+            errors = result.detail
+        elif result is False:
+            errors = BaseResourceImporter.get_line_errors(version_line)
         self.isolated_version_results.setdefault(self.get_result_key(result), []).append(
             version_line if errors is None else {**version_line, 'errors': errors})
         self.notify_progress()
@@ -2168,7 +2192,10 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
 
     def notify_progress(self):
         if self.task:
-            self.task.summary = {'processed': self.get_completed_progress(), 'total': self.get_total_progress_target()}
+            self.task.summary = {
+                'processed': self.get_completed_progress(), 'total': self.get_total_progress_target(),
+                **self.get_result_counts()
+            }
             self.task.save()
 
     def wait_till_tasks_alive(self):
@@ -2231,6 +2258,10 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
             message += f" | Existing: {len(result.get('exists'))}"
         if len(result.get('permission_denied')):
             message += f" | Permission Denied: {len(result.get('permission_denied'))}"
+        if len(result.get('invalid')):
+            message += f" | Invalid: {len(result.get('invalid'))}"
+        if len(result.get('failed')):
+            message += f" | Failed: {len(result.get('failed'))}"
         if len(result.get('unchanged')):
             message += f" | Unchanged: {len(result.get('unchanged'))}"
         message += f" | Time: {self.elapsed_seconds}secs"
@@ -2256,6 +2287,7 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
             'failed': [],
             'exception': [],
             'deleted': [],
+            'not_found': [],
             'others': [],
             'unknown': [],
             'permission_denied': [],

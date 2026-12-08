@@ -884,6 +884,37 @@ class ConceptRetrieveUpdateDestroyViewTest(OCLAPITestCase):
             initial_active_mappings_count
         )
 
+    def test_put_400_with_mappings_leaves_the_others_as_they_were(self):
+        concept = ConceptFactory(parent=self.source)
+        mapping = MappingFactory(
+            parent=self.source, from_concept=concept, to_concept=ConceptFactory(parent=self.source)).versioned_object
+        self.source.update_mappings_count()
+
+        def state():
+            self.source.refresh_from_db()
+            return [
+                list(rows.order_by('id').values_list('id', 'is_latest_version', 'retired'))
+                for rows in (Concept.objects.filter(versioned_object_id=concept.id), self.source.mappings_set)
+            ], self.source.active_mappings
+
+        before = state()
+        new = {'to_concept_url': '/orgs/a/sources/b/concepts/c/', 'map_type': 'Same As'}
+        retired = {'id': mapping.mnemonic, 'action': '__delete'}
+        for mappings in (
+                [new, retired, {'action': '__delete'}], [retired, new, {'action': '__delete'}],
+                [new, retired, 'text'], [new, retired, ['text']]
+        ):
+            with self.subTest(mappings=mappings):
+                response = self.client.put(
+                    concept.uri,
+                    {**self.concept_payload, 'mappings': mappings},
+                    HTTP_AUTHORIZATION='Token ' + self.token,
+                    format='json'
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn('mappings', response.data)
+                self.assertEqual(state(), before)
+
     def test_put_200_openmrs_schema(self):  # pylint: disable=too-many-statements
         self.create_lookup_concept_classes()
         source = OrganizationSourceFactory(custom_validation_schema=OPENMRS_VALIDATION_SCHEMA)
