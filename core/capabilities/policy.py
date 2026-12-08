@@ -82,6 +82,14 @@ class CapabilityPolicy(ABC):
         """
         return None
 
+    def complete_refusal(self, user, capability_id, body, owner=None):  # pylint: disable=unused-argument
+        """
+        The body to send when a use of `capability_id` is refused by a check oclapi2 makes itself, from `body`, the one
+        it built (a policy's own refusals are already as it built them): a policy may add keys to it. `user` and
+        `owner` are as for get_limit(). It can run inside a transaction. By default, `body` as it is.
+        """
+        return body
+
     def get_write_refusal(self, user, content, action):  # pylint: disable=unused-argument
         """
         Whether `user` may write to `content`: a policy may keep content read-only and refuse writes to it. Asked only
