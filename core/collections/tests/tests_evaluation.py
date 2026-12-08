@@ -664,10 +664,10 @@ class OwnerEvaluatesReferencesTest(OCLTestCase):
         return reference
 
     @staticmethod
-    def build(collection, default=False):
+    def build(collection, default=False, **kwargs):
         """(its members' codes, its unresolved entries) once a stored expansion, its collection's default one or not,
         is built"""
-        expansion = ExpansionFactory(collection_version=collection)
+        expansion = ExpansionFactory(collection_version=collection, **kwargs)
         if default:
             collection.expansion_uri = expansion.uri
             collection.save()
@@ -745,6 +745,42 @@ class OwnerEvaluatesReferencesTest(OCLTestCase):
         release.refresh_from_db()
         self.assertTrue(release.expansion.is_auto_generated)
         self.assertEqual(set(release.expansion.concepts.values_list('mnemonic', flat=True)), {'a', 'q'})
+
+    def test_an_auto_generated_expansion_evaluates_a_value_set_only_reference_again_as_its_owner(self):
+        """With lock and FHIR's rules off, a reference to a private value set of the same organization, with no
+        creator: its saved results (none) are its creator's, so it's evaluated against its value set, as get_concepts
+        evaluates it"""
+        value_set = OrganizationCollectionFactory(organization=self.organization, public_access=ACCESS_TYPE_NONE)
+        expansion = ExpansionFactory(collection_version=value_set)
+        expansion.concepts.add(self.a.versioned_object)
+        value_set.expansion_uri = expansion.uri
+        value_set.save()
+        collection = OrganizationCollectionFactory(organization=self.organization)
+        reference = CollectionReference(collection=collection, expression=value_set.uri, valueset=[value_set.uri])
+        reference.save()
+        self.assertEqual(set(reference.get_concepts()[0].values_list('mnemonic', flat=True)), {'a'})
+
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
+            self.assertEqual(self.build(collection, mnemonic='autoexpand-HEAD')[0], {'a'})
+
+    def test_an_auto_generated_expansion_evaluates_a_cascade_again_when_its_walk_version_is_viewed_otherwise(self):
+        """A public source whose release v1, the cascade's walk version, is private to its organization: its member
+        created the reference, and what it saved (c, and d reached in v1) is read only where the collection's owner
+        views v1 as they do. Elsewhere it's evaluated again, as its owner, who walks nothing"""
+        public = OrganizationSourceFactory(organization=self.other.organization)
+        ConceptFactory(parent=public, mnemonic='c')
+        d = ConceptFactory(parent=public, mnemonic='d')
+        OrganizationSourceFactory(
+            mnemonic=public.mnemonic, organization=public.organization, version='v1', public_access=ACCESS_TYPE_NONE)
+        cascade = {'method': 'sourcetoconcepts', 'source_version': 'v1'}
+        for owner, members in ((self.other.organization, {'c', 'd'}), (self.organization, {'c'})):
+            with self.subTest(owner=owner.mnemonic):
+                collection = OrganizationCollectionFactory(organization=owner)
+                reference = self.reference(
+                    collection, public, code='c', cascade=cascade, created_by=self.other_member)
+                reference.concepts.add(Concept.objects.get(parent=public, mnemonic='c', id=F('versioned_object_id')), d)
+                with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
+                    self.assertEqual(self.build(collection, mnemonic='autoexpand-HEAD')[0], members)
 
     def test_a_user_s_collection_resolves_what_the_user_can_view(self):
         user = UserProfileFactory()

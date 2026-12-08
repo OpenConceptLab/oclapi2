@@ -2583,15 +2583,21 @@ class CollectionReference(models.Model):
     def may_hold_creator_results(self, system_versions):
         """Whether its saved results may be what its creator could view, as OCL evaluated references before it asked
         their collection's owner: the two view a version it reaches differently (its system's, its value sets', a
-        cascade's omit_if_exists_in). An auto-generated expansion, which reads saved results, evaluates it again"""
+        cascade's walk version and omit_if_exists_in). An auto-generated expansion, which reads saved results,
+        evaluates it again"""
         evaluation = self.evaluation
         creator_key = (USER_OBJECT_TYPE, self.created_by_id) if self.created_by_id else None
         if evaluation.viewer_key(self) == creator_key:
             return False
         versions = [*system_versions, *self.resolve_valueset_versions]
-        omit_if_exists_in = get(self.cascade, 'omit_if_exists_in') if isinstance(self.cascade, dict) else None
-        if omit_if_exists_in:
-            versions.append(ConceptContainerModel.resolve_expression_to_version(omit_if_exists_in)[0])
+        cascade = self.cascade if isinstance(self.cascade, dict) else {}
+        if cascade.get('source_version'):  # the walk's version, by label (_get_viewable_cascade_version)
+            if not system_versions:
+                return True  # among the versions of whatever its value sets hold: unknown until walked
+            label = decode_string(cascade['source_version'])
+            versions += [walked for version in system_versions for walked in version.versions.filter(version=label)]
+        if cascade.get('omit_if_exists_in'):
+            versions.append(ConceptContainerModel.resolve_expression_to_version(cascade['omit_if_exists_in'])[0])
         return any(
             evaluation.views_as_creator(version, self) != evaluation.can_view(version, self)
             for version in versions if get(version, 'id'))
@@ -4027,9 +4033,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 code_batch.add(ref, ref_system_versions)  # evaluated with the run of them it's in
                 _concepts = None
             elif should_reevaluate or ref.may_hold_creator_results(ref_system_versions):
-                # with no system, a reference evaluates against the value sets it names
+                # with no system, a reference evaluates against the value sets it names; one an auto-generated
+                # expansion evaluates again in place of its saved results does too, as get_concepts would
                 is_valueset_only = not ref.system and bool(ref.valueset) and (
-                    use_any_lock or build_evaluation.fhir_rules)
+                    use_any_lock or build_evaluation.fhir_rules or not should_reevaluate)
                 # keeping versions apart, one with no system is evaluated in each version its first value set has
                 # members in
                 member_versions = kept.import_versions(ref) if kept.on and is_valueset_only and \
