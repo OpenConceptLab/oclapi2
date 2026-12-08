@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import time
 import zipfile
 
@@ -29,7 +30,7 @@ from core.common.tasks import export_source, index_source_concepts, index_source
     seed_children_to_new_version
 from core.common.tests import OCLAPITestCase
 from core.integration_tests.tests_access_control import PrivateHeadVersionAccessMixin
-from core.common.utils import get_latest_dir_in_path, get_export_key_pattern, write_export_file
+from core.common.utils import get_export_key_pattern, write_export_file
 from core.common.tasks import delete_s3_objects
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
@@ -1846,8 +1847,9 @@ class ExportSourceTaskTest(OCLAPITestCase):
 
         export_source(source_v1.id)  # pylint: disable=no-value-for-parameter
 
-        latest_temp_dir = get_latest_dir_in_path('/tmp/')
-        zipped_file = zipfile.ZipFile(latest_temp_dir + '/export.zip')
+        # the folder this export was written to: the newest one in /tmp can be another test's export
+        export_dir = os.path.dirname(s3_mock.upload_file.call_args.kwargs['file_path'])
+        zipped_file = zipfile.ZipFile(export_dir + '/export.zip')
         exported_data = json.loads(zipped_file.read('export.json').decode('utf-8'))
 
         self.assertEqual(
@@ -1883,13 +1885,13 @@ class ExportSourceTaskTest(OCLAPITestCase):
 
         s3_upload_key = source_v1.version_export_path
         s3_mock.upload_file.assert_called_once_with(
-            key=s3_upload_key, file_path=latest_temp_dir + '/export.zip', binary=True,
+            key=s3_upload_key, file_path=export_dir + '/export.zip', binary=True,
             metadata={'ContentType': 'application/zip'}, headers={'content-type': 'application/zip'}
         )
         s3_mock.url_for.assert_called_once_with(s3_upload_key)
 
         import shutil
-        shutil.rmtree(latest_temp_dir)
+        shutil.rmtree(export_dir)
 
     @patch('core.common.utils.get_export_service')
     def test_export_source_keeps_checksums(self, export_service_mock):
@@ -1913,7 +1915,7 @@ class ExportSourceTaskTest(OCLAPITestCase):
             next(version['checksums'] for version in versions.data if version['id'] == 'v1'), checksums)
 
         import shutil
-        shutil.rmtree(get_latest_dir_in_path('/tmp/'))
+        shutil.rmtree(os.path.dirname(export_service_mock.return_value.upload_file.call_args.kwargs['file_path']))
 
 
 class SourceLogoViewTest(OCLAPITestCase):
