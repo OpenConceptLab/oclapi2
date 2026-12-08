@@ -34,7 +34,8 @@ from core.collections.constants import (
     EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS,
     VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT, UNRESOLVED_ENTRY_IDS,
     REFERENCE_SEARCH_OPTIONS_TOGGLE, SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION,
-    DEFAULT_VALUESET_VERSION, PARAMETERS, VERSIONS_MATCH, MEMBERSHIP_BATCH_SIZE, PROPAGATED_TYPES)
+    DEFAULT_VALUESET_VERSION, PARAMETERS, VERSIONS_MATCH, MEMBERSHIP_BATCH_SIZE, PROPAGATED_TYPES,
+    RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
 from core.collections import filters as database_filters
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
@@ -553,6 +554,30 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         if self.expansion_uri:
             return self.expansions.filter(uri=self.expansion_uri).first()
 
+        return None
+
+    def release_waits_for_expansion(self, expansion_uri=None):
+        """
+        Why releasing it waits for its default expansion, or None: a version is released only once that's built. A
+        version being made waits when it will build one. A saved one waits while its default expansion (its own, or the
+        one expansion_uri names, which it's being given; '' for none) is processing, or until it's rebuilt when its last
+        build failed, or with none, while it expands itself and its seed, which makes that expansion, is still running
+        """
+        if not self.id:
+            return RELEASE_WAITS_FOR_EXPANSION if self.should_auto_expand else None
+        if expansion_uri is None:
+            expansion_uri = self.expansion_uri
+        if expansion_uri:
+            # every expansion with its URL, in one read; the first is the one read as its default, and rebuilt
+            states = list(self.expansions.filter(uri=expansion_uri).order_by('id').values_list(
+                'is_processing', 'build_failed_at'))
+            if any(is_processing for is_processing, _ in states):  # a rebuild too, until it ends
+                return RELEASE_WAITS_FOR_EXPANSION
+            return RELEASE_WAITS_FOR_REBUILD if states and states[0][1] else None
+        # is_processing leaves only the tasks still running, among which an export builds no expansion
+        if self.should_auto_expand and self.is_processing and Task.objects.filter(
+                id__in=self._background_process_ids, name__iendswith='seed_children_to_new_version').exists():
+            return RELEASE_WAITS_FOR_EXPANSION
         return None
 
     def wait_until_exportable(self):

@@ -1009,6 +1009,12 @@ class CollectionVersionRetrieveUpdateDestroyView(CollectionBaseView, RetrieveAPI
         serializer = self.get_serializer(self.object, data=request.data, partial=True)
 
         if serializer.is_valid():
+            # its default expansion: the one it has, or is given here ('' for none)
+            expansion_uri = serializer.validated_data.get('expansion_uri', self.object.expansion_uri) or ''
+            waits_for = self.object.release_waits_for_expansion(expansion_uri) if \
+                serializer.validated_data.get('released') and not was_released else None
+            if waits_for:
+                return Response({'detail': waits_for}, status=status.HTTP_409_CONFLICT)
             self.object = serializer.save(force_update=True)
             if serializer.is_valid():
                 if self.object.released and not was_released:
