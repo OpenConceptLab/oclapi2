@@ -379,14 +379,14 @@ class LatestReleaseTest(LatestReleaseMixin, OCLAPITestCase):
                     self.assertEqual(response.status_code, status_code)
                     self.assertEqual([call.args[0].version for call in delete_export_keys.call_args_list], deleted)
 
-    @patch('core.sources.views.export_source.apply_async')
-    @patch('core.collections.views.export_collection.apply_async')
-    def test_an_export_of_the_latest_version_is_made_only_by_those_who_can_view_it(self, *_):
+    @patch('core.common.models.ConceptContainerModel.queue_export')
+    def test_an_export_of_the_latest_version_is_made_only_by_those_who_can_view_it(self, queue_export):
         for repo in self.repos:
             repo.versions.filter(version='3').delete()
             repo.versions.filter(version='2').update(is_latest_version=True)
             for method in ('post', 'delete'):
                 self.assertEqual(self.request(method, repo.uri + 'latest/export/', self.outsider).status_code, 403)
+        queue_export.assert_not_called()
 
     def test_a_private_repository_s_latest_release_is_refused(self):
         all_private = [('1', ACCESS_TYPE_NONE, True)]
