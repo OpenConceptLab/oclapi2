@@ -163,6 +163,7 @@ DELETED = 4
 NOT_FOUND = 5
 PERMISSION_DENIED = 6
 UNCHANGED = 7
+EXISTS = 8  # a package's line for something that exists and was left alone (an inline import's None)
 
 
 class BaseResourceImporter:
@@ -271,6 +272,10 @@ class BaseResourceImporter:
 
     def exists(self):
         return False
+
+    def is_left_alone(self):
+        """An existing resource an import told not to update: its line's result is None, already there."""
+        return not self.update_if_exists and self.exists()
 
     def clean(self):
         if not self.is_valid():
@@ -960,6 +965,8 @@ class ConceptImporter(BaseResourceImporter):
             errors['source'] = 'Not Found'
             return errors
         if parent.has_edit_access(self.user):
+            if self.is_left_alone():
+                return None
             refusal = self.get_write_refusal(parent)
             if refusal is not None:
                 return refusal
@@ -990,7 +997,7 @@ class ConceptImporter(BaseResourceImporter):
 
         return PERMISSION_DENIED
 
-    def delete(self):
+    def delete(self):  # pylint: disable=too-many-return-statements
         is_clean = self.clean()
         if not is_clean:
             return is_clean
@@ -998,6 +1005,8 @@ class ConceptImporter(BaseResourceImporter):
             parent = self.data.get('parent')
             try:
                 if parent.has_edit_access(self.user):
+                    if self.is_left_alone():
+                        return None
                     refusal = self.get_write_refusal(parent)
                     if refusal is not None:
                         return refusal
@@ -1158,6 +1167,8 @@ class MappingImporter(BaseResourceImporter):
             errors['source'] = 'Not Found'
             return errors
         if parent.has_edit_access(self.user):
+            if self.is_left_alone():
+                return None
             refusal = self.get_write_refusal(parent)
             if refusal is not None:
                 return refusal
@@ -1192,7 +1203,7 @@ class MappingImporter(BaseResourceImporter):
 
         return PERMISSION_DENIED
 
-    def delete(self):
+    def delete(self):  # pylint: disable=too-many-return-statements
         is_clean = self.clean()
         if not is_clean:
             return is_clean
@@ -1200,6 +1211,8 @@ class MappingImporter(BaseResourceImporter):
             parent = self.data.get('parent')
             try:
                 if parent.has_edit_access(self.user):
+                    if self.is_left_alone():
+                        return None
                     refusal = self.get_write_refusal(parent)
                     if refusal is not None:
                         return refusal

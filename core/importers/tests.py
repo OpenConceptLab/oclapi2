@@ -43,7 +43,7 @@ from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
 from core.importers.importer import ImporterSubtask, ImportTask, ImportTaskSummary, Importer, ResourceImporter
 from core.importers.input_parsers import ImportContentParser
 from core.importers.models import BulkImport, BulkImportInline, BulkImportParallelRunner, \
-    CREATED, UPDATED, DELETED, PERMISSION_DENIED, UNCHANGED, FAILED, NOT_FOUND, \
+    CREATED, UPDATED, DELETED, PERMISSION_DENIED, UNCHANGED, FAILED, NOT_FOUND, EXISTS, \
     BaseImporter, BaseResourceImporter, OrganizationImporter, SourceImporter, SourceVersionImporter, \
     CollectionImporter, CollectionVersionImporter, ConceptImporter, MappingImporter, ReferenceImporter, ImportIndexer, \
     IsolatedVersionCommit, MappingMatcher, DeferredImportIndex
@@ -1337,9 +1337,8 @@ class BulkImportInlineTest(OCLTestCase):
             '/orgs/External/sources/Old/')
 
     @patch('core.importers.models.batch_index_resources')
-    def test_mapping_import_with_id_without_update_if_exists_still_reports_duplicate(
-            self, batch_index_resources_mock):
-        """Without update_if_exists the explicit ID keeps failing as already existing."""
+    def test_mapping_import_with_id_without_update_if_exists_is_left_alone(self, batch_index_resources_mock):
+        """Without update_if_exists a mapping the explicit ID finds is left alone, and reported as existing."""
         batch_index_resources_mock.__name__ = 'batch_index_resources'
         source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='NoUpdateOrg'))
         ConceptFactory(parent=source, mnemonic='From')
@@ -1350,8 +1349,123 @@ class BulkImportInlineTest(OCLTestCase):
             self.external_target_mapping_line(source, to_source_url='/orgs/External/sources/New/')])
         importer.run()
 
-        self.assertEqual((len(importer.created), len(importer.updated), len(importer.failed)), (0, 0, 1))
-        self.assertEqual(importer.failed[0]['errors'], {'__all__': ['Mapping ID must be unique within a source.']})
+        self.assertEqual(
+            (len(importer.created), len(importer.updated), len(importer.exists), len(importer.failed)), (0, 0, 1, 0))
+        self.assertEqual(Mapping.objects.get(
+            parent=source, mnemonic='fixture-map', id=F('versioned_object_id')).to_source_url,
+            '/orgs/External/sources/Old/')
+
+    @staticmethod
+    def concept_line_for(source, mnemonic, **extra):
+        return {
+            'type': 'Concept', 'id': mnemonic, 'concept_class': 'Misc', 'datatype': 'None',
+            'owner_type': 'Organization', 'owner': source.organization.mnemonic, 'source': source.mnemonic,
+            'names': [{'name': mnemonic, 'locale': 'en', 'locale_preferred': True, 'name_type': 'Fully Specified'}],
+            **extra
+        }
+
+    @patch('core.importers.models.batch_index_resources')
+    def test_concept_import_without_update_if_exists_leaves_an_existing_concept_alone(
+            self, batch_index_resources_mock):
+        """An existing concept isn't versioned, and is reported as existing rather than failed."""
+        batch_index_resources_mock.__name__ = 'batch_index_resources'
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='KeepConceptOrg'))
+        BulkImportInline(content=None, username='ocladmin', update_if_exists=True, input_list=[
+            self.concept_line_for(source, 'Kept', external_id='before')]).run()
+
+        importer = BulkImportInline(content=None, username='ocladmin', update_if_exists=False, input_list=[
+            self.concept_line_for(source, 'Kept', external_id='after')])
+        importer.run()
+
+        self.assertEqual(
+            (len(importer.created), len(importer.updated), len(importer.exists), len(importer.failed)), (0, 0, 1, 0))
+        concept = Concept.objects.get(parent=source, mnemonic='Kept', id=F('versioned_object_id'))
+        self.assertEqual(concept.external_id, 'before')
+        self.assertEqual(Concept.objects.filter(versioned_object_id=concept.id).count(), 2)  # HEAD, first version
+
+        importer = BulkImportInline(content=None, username='ocladmin', update_if_exists=True, input_list=[
+            self.concept_line_for(source, 'Kept', external_id='after')])
+        importer.run()
+
+        self.assertEqual((len(importer.updated), len(importer.exists)), (1, 0))
+        concept.refresh_from_db()
+        self.assertEqual(concept.external_id, 'after')
+
+    @patch('core.importers.models.batch_index_resources')
+    def test_mapping_import_without_id_or_update_if_exists_leaves_an_existing_mapping_alone(
+            self, batch_index_resources_mock):
+        """A mapping line without an id that matches an existing mapping adds no second copy."""
+        batch_index_resources_mock.__name__ = 'batch_index_resources'
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='KeepMappingOrg'))
+        ConceptFactory(parent=source, mnemonic='From')
+        line = {**self.external_target_mapping_line(source)}
+        line.pop('id')
+        BulkImportInline(content=None, username='ocladmin', update_if_exists=False, input_list=[line]).run()
+
+        importer = BulkImportInline(
+            content=None, username='ocladmin', update_if_exists=False, input_list=[{**line, 'sort_weight': 2}])
+        importer.run()
+
+        self.assertEqual(
+            (len(importer.created), len(importer.updated), len(importer.exists), len(importer.failed)), (0, 0, 1, 0))
+        mappings = Mapping.objects.filter(parent=source, id=F('versioned_object_id'))
+        self.assertEqual(mappings.count(), 1)
+        self.assertIsNone(mappings.first().sort_weight)
+
+    @patch('core.importers.models.batch_index_resources')
+    def test_mapping_import_without_id_or_update_if_exists_leaves_a_retired_mapping_alone(
+            self, batch_index_resources_mock):
+        """A retired mapping the line matches is left alone too: no second copy is created."""
+        batch_index_resources_mock.__name__ = 'batch_index_resources'
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='KeepRetiredOrg'))
+        from_concept = ConceptFactory(parent=source, mnemonic='RetiredFrom')
+        to_concept = ConceptFactory(parent=source, mnemonic='RetiredTo')
+        MappingFactory(
+            parent=source, from_concept=from_concept, to_concept=to_concept, map_type='Same As', retired=True)
+        line = {
+            'type': 'Mapping', 'map_type': 'Same As', 'owner_type': 'Organization',
+            'owner': source.organization.mnemonic, 'source': source.mnemonic,
+            'from_concept_url': from_concept.uri, 'to_concept_url': to_concept.uri
+        }
+
+        importer = BulkImportInline(content=None, username='ocladmin', update_if_exists=False, input_list=[line])
+        importer.run()
+
+        self.assertEqual((len(importer.created), len(importer.exists), len(importer.failed)), (0, 1, 0))
+        mappings = Mapping.objects.filter(parent=source, id=F('versioned_object_id'))
+        self.assertEqual(mappings.count(), 1)
+        self.assertTrue(mappings.first().retired)
+
+    @patch('core.importers.models.batch_index_resources')
+    def test_delete_lines_without_update_if_exists_leave_existing_content_alone(self, batch_index_resources_mock):
+        """A delete line changes nothing that exists when the import isn't told to update; with it, it retires."""
+        batch_index_resources_mock.__name__ = 'batch_index_resources'
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='KeepDeleteOrg'))
+        ConceptFactory(parent=source, mnemonic='From')
+        BulkImportInline(content=None, username='ocladmin', update_if_exists=True, input_list=[
+            self.concept_line_for(source, 'Doomed'), self.external_target_mapping_line(source)]).run()
+        delete_lines = [
+            {**self.concept_line_for(source, 'Doomed'), '__action': 'DELETE'},
+            {**self.external_target_mapping_line(source), '__action': 'DELETE'},
+        ]
+
+        importer = BulkImportInline(content=None, username='ocladmin', update_if_exists=False, input_list=delete_lines)
+        importer.run()
+
+        self.assertEqual((len(importer.deleted), len(importer.exists), len(importer.failed)), (0, 2, 0))
+        concept = Concept.objects.get(parent=source, mnemonic='Doomed', id=F('versioned_object_id'))
+        mapping = Mapping.objects.get(parent=source, mnemonic='fixture-map', id=F('versioned_object_id'))
+        self.assertFalse(concept.retired)
+        self.assertFalse(mapping.retired)
+
+        importer = BulkImportInline(content=None, username='ocladmin', update_if_exists=True, input_list=delete_lines)
+        importer.run()
+
+        self.assertEqual((len(importer.deleted), len(importer.exists)), (2, 0))
+        concept.refresh_from_db()
+        mapping.refresh_from_db()
+        self.assertTrue(concept.retired)
+        self.assertTrue(mapping.retired)
 
     @patch('core.importers.models.batch_index_resources')
     def test_mapping_import_with_id_relinks_the_target_when_only_its_code_changes(self, batch_index_resources_mock):
@@ -2946,6 +3060,20 @@ class ResourceImporterModelsTest(OCLTestCase):
         )
         self.assertEqual(importer.delete(), PERMISSION_DENIED)
 
+    def test_concept_importer_without_update_if_exists_still_denies_a_user_without_edit_access(self):
+        """A user who can't edit the source learns nothing about what it holds: permission denied, not existing."""
+        source = OrganizationSourceFactory(
+            organization=OrganizationFactory(mnemonic='ConceptNoEditOrg'), public_access=ACCESS_TYPE_NONE)
+        concept = ConceptFactory(parent=source, mnemonic='Private')
+        importer = ConceptImporter(
+            {
+                'id': concept.mnemonic, 'concept_class': concept.concept_class, 'datatype': concept.datatype,
+                'owner_type': 'Organization', 'owner': source.organization.mnemonic, 'source': source.mnemonic,
+            },
+            UserProfileFactory(), False
+        )
+        self.assertEqual(importer.run(), PERMISSION_DENIED)
+
     def test_concept_importer_process_with_update_comment_and_skip_hierarchy(self):
         source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='ConceptCommentOrg'))
         admin = UserProfile.objects.get(username='ocladmin')
@@ -3317,7 +3445,7 @@ class ResourceImporterModelsTest(OCLTestCase):
                 'id': concept.mnemonic, 'concept_class': concept.concept_class, 'datatype': concept.datatype,
                 'owner_type': 'Organization', 'owner': source.organization.mnemonic, 'source': source.mnemonic,
             },
-            admin, False
+            admin, True
         )
         with patch.object(Concept, 'retire', side_effect=Exception('retire boom')):
             result = importer.delete()
@@ -3334,7 +3462,7 @@ class ResourceImporterModelsTest(OCLTestCase):
                 'map_type': 'Same As', 'from_concept_url': concept1.uri, 'to_concept_url': concept2.uri,
                 'owner_type': 'Organization', 'owner': source.organization.mnemonic, 'source': source.mnemonic,
             },
-            admin, False
+            admin, True
         )
         with patch.object(Mapping, 'retire', side_effect=Exception('retire boom')):
             result = importer.delete()
@@ -4387,6 +4515,30 @@ class BulkImportViewTest(OCLAPITestCase):
         self.assertEqual(response.data, {'exception': "index must be either 'true' or 'false'"})
         self.assertEqual(bulk_import_new_mock.apply_async.call_count, 1)
 
+    @patch('core.importers.views.bulk_import_new')
+    def test_post_import_type_update_if_exists_param(self, bulk_import_new_mock):
+        """A package import sends update_if_exists to its task only when it's false."""
+        bulk_import_new_mock.apply_async = Mock(return_value=Mock(id='task-id', state='PENDING'))
+        data = {'import_type': 'npm', 'file_url': 'http://fetch/package.zip'}
+
+        response = self.client.post(
+            '/importers/bulk-import/', data, HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+        self.assertEqual(response.status_code, 202)
+        self.assertNotIn('kwargs', bulk_import_new_mock.apply_async.call_args[1])
+
+        response = self.client.post(
+            '/importers/bulk-import/?update_if_exists=false', data, HTTP_AUTHORIZATION='Token ' + self.token,
+            format='json')
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(bulk_import_new_mock.apply_async.call_args[1]['kwargs'], {'update_if_exists': False})
+
+        response = self.client.post(
+            '/importers/bulk-import/?update_if_exists=no', data, HTTP_AUTHORIZATION='Token ' + self.token,
+            format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data, {'exception': "update_if_exists must be either 'true' or 'false'"})
+        self.assertEqual(bulk_import_new_mock.apply_async.call_count, 2)
+
     @patch('core.common.tasks.bulk_import_parallel_inline')
     def test_post_202(self, bulk_import_mock):
         bulk_import_mock.__name__ = 'bulk_import_parallel_inline'
@@ -5279,6 +5431,25 @@ class ImportTaskTest(OCLTestCase):
         self.assertGreaterEqual(import_task.elapsed_seconds, 0)
         self.assertIn('some failure', import_task.detailed_summary)
 
+    def test_summary_counts_resources_left_alone_as_existing(self):
+        import_task = ImportTask(subtask_ids=['t1'])
+        import_task.import_async_result = Mock(ready=Mock(return_value=False))
+        child = Mock(ready=Mock(return_value=True), result=[EXISTS, EXISTS, CREATED])
+
+        with patch('core.importers.importer.AsyncResult', return_value=child):
+            summary = import_task.summary
+
+        self.assertEqual((summary.processed, summary.existing, summary.created, summary.failed), (3, 2, 1, 0))
+        self.assertIn('Existing: 2', import_task.detailed_summary)
+
+    @patch('core.importers.importer.ResourceImporter.import_resource', return_value=None)
+    def test_a_resource_left_alone_is_reported_as_existing(self, _):
+        subtask = ImporterSubtask('path', 'ocladmin', 'user', 'ocladmin', 'Concept', [])
+
+        results = subtask.import_resource(io.BytesIO(b'{"type": "Concept", "id": "T99"}'), 'file.json', 0, 1)
+
+        self.assertEqual(results, [EXISTS])
+
     @patch('core.importers.importer.ResourceImporter.import_resource', return_value=False)
     def test_an_invalid_resource_says_which_fields_are_missing(self, _):
         subtask = ImporterSubtask('path', 'ocladmin', 'user', 'ocladmin', 'Concept', [])
@@ -5794,6 +5965,11 @@ class ImporterTest(OCLTestCase):
         Importer('task-id', 'path', 'root', 'users', 'root', index=False).schedule_tasks(tasks)
         subtask_mock.si.assert_called_once_with('p', 'root', 'users', 'root', 'ValueSet', [], False)
 
+        subtask_mock.si.reset_mock()
+        Importer('task-id', 'path', 'root', 'users', 'root', index=False, update_if_exists=False).schedule_tasks(tasks)
+        subtask_mock.si.assert_called_once_with(
+            'p', 'root', 'users', 'root', 'ValueSet', [], False, update_if_exists=False)
+
     def test_categorize_resources_json_error(self):
         importer = Importer('1', 'path', 'root', 'users', 'root')
         with patch('core.importers.importer.ijson.parse', side_effect=JSONError('bad json')):
@@ -6229,6 +6405,45 @@ class ImporterSubtaskTest(OCLTestCase):
 
 class ResourceImporterTest(OCLAPITestCase):
 
+    @patch('core.importers.models.batch_index_resources', Mock(__name__='batch_index_resources'))
+    def test_import_resource_without_update_if_exists_leaves_an_existing_concept_alone(self):
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='PackageKeepOrg'))
+        concept = ConceptFactory(parent=source, mnemonic='Kept', external_id='before')
+        line = {
+            'type': 'Concept', 'id': 'Kept', 'concept_class': 'Misc', 'datatype': 'None', 'external_id': 'after',
+            'owner_type': 'Organization', 'owner': source.organization.mnemonic, 'source': source.mnemonic,
+            'names': [{'name': 'Kept', 'locale': 'en', 'locale_preferred': True, 'name_type': 'Fully Specified'}],
+        }
+
+        resource_importer = ResourceImporter(update_if_exists=False)
+        result = resource_importer.import_resource(line, 'ocladmin', 'orgs', source.organization.mnemonic)
+
+        self.assertIsNone(result)
+        self.assertFalse(resource_importer.importer.update_if_exists)
+        concept.refresh_from_db()
+        self.assertEqual(concept.external_id, 'before')
+
+        resource_importer = ResourceImporter()
+        result = resource_importer.import_resource(dict(line), 'ocladmin', 'orgs', source.organization.mnemonic)
+
+        self.assertEqual(result, UPDATED)
+
+    def test_save_fhir_resource_without_update_if_exists_leaves_an_existing_repository_alone(self):
+        serializer_class = Mock()
+        existing = Mock(has_edit_access=Mock(return_value=True))
+
+        result = ResourceImporter.save_fhir_resource(
+            serializer_class, existing, None, {}, Mock(user=Mock()), update_if_exists=False)
+
+        self.assertIsNone(result)
+        serializer_class.assert_not_called()
+
+        existing.has_edit_access.return_value = False
+        self.assertEqual(
+            ResourceImporter.save_fhir_resource(
+                serializer_class, existing, None, {}, Mock(user=Mock()), update_if_exists=False),
+            PERMISSION_DENIED)
+
     @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
     @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
     def test_import_code_system(self):
@@ -6319,7 +6534,7 @@ class ResourceImporterTest(OCLAPITestCase):
             {'resourceType': 'ValueSet', 'url': 'http://x'}, 'ocladmin', 'orgs', 'OCL')
         self.assertEqual(result, CREATED)
         import_value_set_mock.assert_called_once_with(
-            'OCL', 'orgs', {'resourceType': 'ValueSet', 'url': 'http://x'}, 'ValueSet', 'http://x', 'ocladmin')
+            'OCL', 'orgs', {'resourceType': 'ValueSet', 'url': 'http://x'}, 'ValueSet', 'http://x', 'ocladmin', True)
 
     @patch.object(ResourceImporter, 'import_concept_map')
     def test_import_resource_dispatches_concept_map(self, import_concept_map_mock):
@@ -6328,7 +6543,7 @@ class ResourceImporterTest(OCLAPITestCase):
             {'resourceType': 'ConceptMap', 'url': 'http://y'}, 'ocladmin', 'orgs', 'OCL')
         self.assertEqual(result, CREATED)
         import_concept_map_mock.assert_called_once_with(
-            'OCL', 'orgs', {'resourceType': 'ConceptMap', 'url': 'http://y'}, 'ConceptMap', 'http://y', 'ocladmin')
+            'OCL', 'orgs', {'resourceType': 'ConceptMap', 'url': 'http://y'}, 'ConceptMap', 'http://y', 'ocladmin', True)
 
     def test_import_resource_returns_none_for_unhandled_fhir_resource_type(self):
         result = ResourceImporter().import_resource({'resourceType': 'Patient'}, 'ocladmin', 'orgs', 'OCL')

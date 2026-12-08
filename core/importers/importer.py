@@ -37,8 +37,8 @@ from core.code_systems.converter import CodeSystemConverter
 from core.common.utils import get_export_service
 from core.importers.models import SourceImporter, SourceVersionImporter, ConceptImporter, OrganizationImporter, \
     CollectionImporter, CollectionVersionImporter, MappingImporter, ReferenceImporter, ImportIndexer, CREATED, \
-    UPDATED, FAILED, DELETED, NOT_FOUND, PERMISSION_DENIED, UNCHANGED, should_index_import, IsolatedVersionCommit, \
-    BaseResourceImporter
+    UPDATED, FAILED, DELETED, NOT_FOUND, PERMISSION_DENIED, UNCHANGED, EXISTS, should_index_import, \
+    IsolatedVersionCommit, BaseResourceImporter
 from core.orgs.models import Organization
 from core.sources.models import Source
 from core.users.models import UserProfile
@@ -178,6 +178,8 @@ class ImportTask(BaseModel):
                         summary.permission_denied += 1
                     elif result == UNCHANGED:
                         summary.unchanged += 1
+                    elif result == EXISTS:
+                        summary.existing += 1
                     else:
                         summary.failed += 1
                         summary.failures.append(result)
@@ -226,13 +228,14 @@ class Importer:
     import_type: str = 'default'
     index: bool | None = None  # None: whether the import is small enough (should_index_import)
     isolated_version: bool = False
+    update_if_exists: bool = True
     MIN_BATCH_SIZE: int = 50
     IMPORT_CACHE: str = "import_cache/"
 
     # pylint: disable=too-many-arguments
     def __init__(  # pylint: disable=too-many-arguments
             self, task_id, path, username, owner_type, owner, import_type='default', index=None,
-            isolated_version=False):
+            isolated_version=False, update_if_exists=True):
         super().__init__()
         self.task_id = task_id
         self.path = path
@@ -242,6 +245,7 @@ class Importer:
         self.import_type = import_type
         self.index = index
         self.isolated_version = isolated_version
+        self.update_if_exists = update_if_exists
         self.version_lines = []
         self.content_targets = set()
         self.content_lines = []  # what preflight needs of each Concept and Mapping line in a seeding import
@@ -509,7 +513,9 @@ class Importer:
                 if self.isolated_version:
                     is_version = group_task['resource_type'] == 'Source Version'
                     args = (*args, True, is_version, *((previous_subtask_ids, self.task_id) if is_version else ()))
-                group_tasks.append(bulk_import_subtask.si(*args).set(task_id=subtask_id))
+                # sent only when false, so a worker of an older release isn't sent an argument it doesn't know
+                kwargs = {} if self.update_if_exists else {'update_if_exists': False}
+                group_tasks.append(bulk_import_subtask.si(*args, **kwargs).set(task_id=subtask_id))
             if len(group_tasks) == 1:  # Prevent celery from converting group to a single task
                 group_tasks.append(bulk_import_subtask_empty.si())
 
@@ -591,11 +597,12 @@ class ResourceImporter:
     resource_importers = [OrganizationImporter, SourceImporter, SourceVersionImporter, ConceptImporter, MappingImporter,
                           CollectionImporter, CollectionVersionImporter, ReferenceImporter]
     converters = [CodeSystemConverter]
-    result_type = [CREATED, UPDATED, FAILED, DELETED, NOT_FOUND, PERMISSION_DENIED, UNCHANGED]
+    result_type = [CREATED, UPDATED, FAILED, DELETED, NOT_FOUND, PERMISSION_DENIED, UNCHANGED, EXISTS]
 
-    def __init__(self, indexer=None, isolated=False, write_refusals=None):
+    def __init__(self, indexer=None, isolated=False, write_refusals=None, update_if_exists=True):
         self.indexer = indexer  # collects the concepts and mappings imported with _index=False
         self.isolated = isolated
+        self.update_if_exists = update_if_exists
         self.write_refusals = write_refusals  # the write checks the rows of one file share (BatchWriteRefusals)
         self.importer = None
 
@@ -613,13 +620,16 @@ class ResourceImporter:
             url = resource.get('url')
             if resource_type == 'CodeSystem':
                 # TODO: use url registry
-                return self.import_code_system(owner, owner_type, resource, resource_type, url, username)
+                return self.import_code_system(
+                    owner, owner_type, resource, resource_type, url, username, self.update_if_exists)
             if resource_type == 'ValueSet':
                 # TODO: use url registry
-                return self.import_value_set(owner, owner_type, resource, resource_type, url, username)
+                return self.import_value_set(
+                    owner, owner_type, resource, resource_type, url, username, self.update_if_exists)
             if resource_type == 'ConceptMap':
                 # TODO: use url registry
-                return self.import_concept_map(owner, owner_type, resource, resource_type, url, username)
+                return self.import_concept_map(
+                    owner, owner_type, resource, resource_type, url, username, self.update_if_exists)
         else:
             # Handle other resources
             for resource_importer in self.resource_importers:
@@ -627,7 +637,7 @@ class ResourceImporter:
                     user_profile = UserProfile.objects.get(username=username)
                     is_content = resource_importer in (ConceptImporter, MappingImporter)
                     importer = resource_importer(
-                        resource, user_profile, True, write_refusals=self.write_refusals,
+                        resource, user_profile, self.update_if_exists, write_refusals=self.write_refusals,
                         **({'isolated': self.isolated} if is_content else {}))
                     self.importer = importer
                     result = importer.run()
@@ -653,15 +663,17 @@ class ResourceImporter:
 
     # pylint: disable=too-many-arguments
     @staticmethod
-    def save_fhir_resource(serializer_class, existing, owner, resource, request):
+    def save_fhir_resource(serializer_class, existing, owner, resource, request, update_if_exists=True):
         """
         Updates need edit access on the existing repo, and no refusal from the capability policy (the WriteRefused
         then is the resource's result, as it is when the policy refuses a write that makes a repository private),
-        creates need edit access on the owner.
+        creates need edit access on the owner. Without update_if_exists an existing repo is left alone (None).
         """
         if existing:
             if not existing.has_edit_access(request.user):
                 return PERMISSION_DENIED
+            if not update_if_exists:
+                return None
             # the update saves onto the HEAD, whichever row has the canonical URL
             refusal = get_write_refusal(request.user, get_write_target(existing.head), WRITE_ACTION_EDIT)
             if refusal is not None:
@@ -682,11 +694,11 @@ class ResourceImporter:
 
     # pylint: disable=too-many-arguments
     @staticmethod
-    def import_concept_map(owner, owner_type, resource, resource_type, url, username):
+    def import_concept_map(owner, owner_type, resource, resource_type, url, username, update_if_exists=True):
         source = ResourceImporter.find_existing_source(owner, owner_type, url)
         return ResourceImporter.save_fhir_resource(
             ConceptMapDetailSerializer, source.first(), ResourceImporter.get_owner(owner_type, owner), resource,
-            ImportRequest(owner_type, owner, username, resource_type))
+            ImportRequest(owner_type, owner, username, resource_type), update_if_exists)
 
     @staticmethod
     def find_existing_source(owner, owner_type, url):
@@ -714,7 +726,7 @@ class ResourceImporter:
 
     # pylint: disable=too-many-arguments
     @staticmethod
-    def import_value_set(owner, owner_type, resource, resource_type, url, username):
+    def import_value_set(owner, owner_type, resource, resource_type, url, username, update_if_exists=True):
         org, user = None, None
         owner_object = ResourceImporter.get_owner(owner_type, owner)
         if isinstance(owner_object, Organization):
@@ -738,15 +750,15 @@ class ResourceImporter:
                 collection = Collection.objects.filter(uri=url, user=user)
         return ResourceImporter.save_fhir_resource(
             ValueSetDetailSerializer, collection.first(), owner_object, resource,
-            ImportRequest(owner_type, owner, username, resource_type))
+            ImportRequest(owner_type, owner, username, resource_type), update_if_exists)
 
     # pylint: disable=too-many-arguments
     @staticmethod
-    def import_code_system(owner, owner_type, resource, resource_type, url, username):
+    def import_code_system(owner, owner_type, resource, resource_type, url, username, update_if_exists=True):
         source = ResourceImporter.find_existing_source(owner, owner_type, url)
         return ResourceImporter.save_fhir_resource(
             CodeSystemDetailSerializer, source.first(), ResourceImporter.get_owner(owner_type, owner), resource,
-            ImportRequest(owner_type, owner, username, resource_type))
+            ImportRequest(owner_type, owner, username, resource_type), update_if_exists)
 
 
 class ImporterSubtask:
@@ -762,7 +774,7 @@ class ImporterSubtask:
     # pylint: disable=too-many-arguments
     def __init__(
             self, path, username, owner_type, owner, resource_type, files, index=True, isolated=False,
-            isolated_version=False, previous_subtask_ids=None, import_task_id=None):
+            isolated_version=False, previous_subtask_ids=None, import_task_id=None, update_if_exists=True):
         super().__init__()
         self.path = path
         self.username = username
@@ -773,6 +785,7 @@ class ImporterSubtask:
         self.indexer = ImportIndexer(index, import_task_id)
         self.isolated = isolated
         self.isolated_version = isolated_version
+        self.update_if_exists = update_if_exists
         self.previous_subtask_ids = previous_subtask_ids or []
         self.import_task_id = import_task_id
         self.dropped = None
@@ -963,11 +976,14 @@ class ImporterSubtask:
                         resource_importer = None
                         result = self.commit_isolated_version(resource)
                     else:
-                        resource_importer = ResourceImporter(self.indexer, self.isolated, write_refusals)
+                        resource_importer = ResourceImporter(
+                            self.indexer, self.isolated, write_refusals, self.update_if_exists)
                         result = resource_importer.import_resource(
                             resource, self.username, self.owner_type, self.owner)
                     if result is False:
                         results.append(f'{error} due to: {json.dumps(BaseResourceImporter.get_line_errors(resource))}')
+                    elif result is None:  # it exists and was left alone
+                        results.append(EXISTS)
                     elif isinstance(result, int):
                         results.append(result)
                         self.add_seen(get(resource_importer, 'importer'), result)

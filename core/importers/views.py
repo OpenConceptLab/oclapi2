@@ -61,6 +61,14 @@ def get_index_param(request):
     return index == 'true', None
 
 
+def get_update_if_exists_param(request):
+    """(update_if_exists, None), true when the request leaves it out, or (None, a 400 response) when it's invalid."""
+    update_if_exists = request.GET.get('update_if_exists', 'true')
+    if update_if_exists not in ['true', 'false']:
+        return None, Response({'exception': INVALID_UPDATE_IF_EXISTS}, status=status.HTTP_400_BAD_REQUEST)
+    return update_if_exists == 'true', None
+
+
 def get_seed_from_import_param(request, supported=True):
     seed_from_import = request.GET.get('seed_from_import', 'false')
     if seed_from_import not in ['true', 'false']:
@@ -81,13 +89,9 @@ def import_response(  # pylint: disable=too-many-arguments
     import_queue = sanitize_import_queue(request.user, import_queue)
     user = request.user
     username = user.username
-    update_if_exists = request.GET.get('update_if_exists', 'true')
-    if update_if_exists not in ['true', 'false']:
-        return Response(
-            {'exception': INVALID_UPDATE_IF_EXISTS},
-            status=status.HTTP_400_BAD_REQUEST
-        )
-    update_if_exists = update_if_exists == 'true'
+    update_if_exists, error_response = get_update_if_exists_param(request)
+    if error_response:
+        return error_response
     index, error_response = get_index_param(request)
     if error_response:
         return error_response
@@ -295,6 +299,9 @@ class ImportView(BulkImportParallelInlineView, ImportRetrieveDestroyMixin):
             index, error_response = get_index_param(request)
             if error_response:
                 return error_response
+            update_if_exists, error_response = get_update_if_exists_param(request)
+            if error_response:
+                return error_response
             seed_from_import, error_response = get_seed_from_import_param(request)
             if error_response:
                 return error_response
@@ -335,6 +342,8 @@ class ImportView(BulkImportParallelInlineView, ImportRetrieveDestroyMixin):
             new_task = bulk_import_new.apply_async(
                 (file_url, self.request.user.username, owner_type, owner,
                  request.data.get('import_type', 'npm'), index, *([True] if seed_from_import else [])),
+                # sent only when false, so a worker of an older release isn't sent an argument it doesn't know
+                **({} if update_if_exists else {'kwargs': {'update_if_exists': False}}),
                 task_id=task.id, queue=task.queue)
             return Response({
                 'task': new_task.id,
