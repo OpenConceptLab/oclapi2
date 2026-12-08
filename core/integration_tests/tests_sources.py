@@ -21,6 +21,7 @@ from rest_framework.exceptions import ErrorDetail
 from core.bundles.models import Bundle
 from core.capabilities.constants import CLONE_RESOURCES_PER_CALL_CAPABILITY_ID
 from core.capabilities.models import UserCapabilityOverride
+from core.capabilities.tests.tests import OwnerRecordingPolicy
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
 from core.common.constants import ROLE_ADMIN_ID, ROLE_MEMBER_ID
 from core.common.models import BaseModel
@@ -2818,6 +2819,15 @@ class SourceConceptsCloneViewTest(OCLAPITestCase):
         response = self.post_clone([self.concept.uri, other.uri])
         self.assertEqual(response.status_code, 200)
         self.assertEqual([call_[1]['resource_budget'] for call_ in bundle_clone_mock.call_args_list], [100, 40])
+
+    @override_settings(CAPABILITY_POLICY='core.capabilities.tests.tests.OwnerRecordingPolicy')
+    @patch('core.bundles.models.Bundle.clone', side_effect=CloneLimitExceeded(100, 150))
+    def test_post_budget_is_for_the_owner_of_the_source_cloned_to(self, _bundle_clone_mock):
+        OwnerRecordingPolicy.calls = []
+        self.post_clone([self.concept.uri])
+        self.assertEqual(
+            OwnerRecordingPolicy.owners('get_limit', CLONE_RESOURCES_PER_CALL_CAPABILITY_ID),
+            [self.clone_to_source.organization])
 
     @patch('core.bundles.models.Bundle.clone')
     def test_post_staff_has_no_budget(self, bundle_clone_mock):

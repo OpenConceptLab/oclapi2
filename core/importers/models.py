@@ -24,6 +24,7 @@ from core.celery import app
 from core.collections.models import Collection
 from core.common import ERRBIT_LOGGER
 from core.common.constants import HEAD, ALL, INDEX_BATCH_SIZE
+from core.common.exceptions import Http400
 from core.common.models import BatchIndexRun
 from core.common.tasks import bulk_import_parts_inline, delete_organization, batch_index_resources, \
     post_import_update_resource_counts, index_concepts_mapped_codes, get_batch_index_relations, \
@@ -86,6 +87,43 @@ class BaseImporter:
         else:
             for line in self.content.splitlines():
                 self.input_list.append(line if isinstance(line, dict) else json.loads(line))
+
+    @staticmethod
+    def get_lines(content):
+        """
+        The lines an importer reads `content` as, more forgivingly than populate_input_list. One that isn't JSON is left
+        out: it fails the import. One nested too deeply to read here is refused: the import might still read it, and
+        nothing would have said whose content it writes.
+        """
+        if isinstance(content, str):
+            content = content.splitlines()
+        for line in content if isinstance(content, list) else []:
+            if isinstance(line, str):
+                try:
+                    line = json.loads(line)
+                except ValueError:
+                    continue
+                except RecursionError as ex:
+                    raise Http400('A line is nested too deeply.') from ex
+            if isinstance(line, dict):
+                yield line
+
+    @classmethod
+    def get_owners(cls, user, content):
+        """
+        Whose content an import writes: each of `user`'s organizations its lines name, and `user` for any other line,
+        be it their own content, a line they may not import or the content of an organization the import itself
+        creates. An Organization line writes no content: it creates an organization, or deletes one, which no file size
+        changes.
+        """
+        organizations = {organization.mnemonic: organization for organization in user.organizations.all()}
+        owners = {}
+        for line in cls.get_lines(content):
+            line_type = str(line.get('type')).lower()
+            if line_type != 'organization':
+                importer = ReferenceImporter if line_type == 'reference' else BaseResourceImporter
+                owners[organizations.get(importer.get_line_org(line), user)] = True
+        return list(owners) or [user]
 
     def set_user(self):
         self.user = UserProfile.objects.get(username=self.username)
@@ -165,7 +203,7 @@ class BaseResourceImporter:
         key = (self.get_owner_type_filter(), self.get('owner'), self.get('source'))
         if key not in cache:
             cache[key] = Source.objects.filter(
-                **{self.get_owner_type_filter(): self.get('owner')}, mnemonic=self.get('source'), version=HEAD
+                **self.get_owner_filter(), mnemonic=self.get('source'), version=HEAD
             ).first()
         return cache[key]
 
@@ -193,6 +231,20 @@ class BaseResourceImporter:
             return 'user__username'
 
         return 'organization__mnemonic'
+
+    @classmethod
+    def get_line_org(cls, line):
+        """
+        The mnemonic of the organization whose repository `line` writes to, as its importer finds that repository
+        (get_owner_type_filter). None for a user's.
+        """
+        owner = line.get('owner')
+        return None if owner is None or str(line.get('owner_type')).lower() == 'user' else str(owner)
+
+    def get_owner_filter(self):
+        """A line without an owner finds no repository: None would find one whose owner is of the other type."""
+        owner = self.get('owner')
+        return {self.get_owner_type_filter(): '' if owner is None else owner}
 
     def get_owner(self):
         owner = self.get('owner')
@@ -311,7 +363,7 @@ class SourceImporter(BaseResourceImporter):
 
     def get_queryset(self):
         return Source.objects.filter(
-            **{self.get_owner_type_filter(): self.get('owner'), 'mnemonic': self.get('id')}
+            **self.get_owner_filter(), mnemonic=self.get('id')
         )
 
     def parse(self):
@@ -371,8 +423,7 @@ class SourceVersionImporter(BaseResourceImporter):
 
     def exists(self):
         return Source.objects.filter(
-            **{self.get_owner_type_filter(): self.get('owner'),
-               'mnemonic': self.get('source'), 'version': self.get('id')}
+            **self.get_owner_filter(), mnemonic=self.get('source'), version=self.get('id')
         ).exists()
 
     def parse(self):
@@ -737,7 +788,7 @@ class CollectionImporter(BaseResourceImporter):
 
     def get_queryset(self):
         return Collection.objects.filter(
-            **{self.get_owner_type_filter(): self.get('owner'), 'mnemonic': self.get('id')}
+            **self.get_owner_filter(), mnemonic=self.get('id')
         )
 
     def parse(self):
@@ -794,8 +845,7 @@ class CollectionVersionImporter(BaseResourceImporter):
 
     def exists(self):
         return Collection.objects.filter(
-            **{self.get_owner_type_filter(): self.get('owner'),
-               'mnemonic': self.get('collection'), 'version': self.get('id')}
+            **self.get_owner_filter(), mnemonic=self.get('collection'), version=self.get('id')
         ).exists()
 
     def parse(self):
@@ -1162,12 +1212,20 @@ class ReferenceImporter(BaseResourceImporter):
 
         if self.get('collection', None):
             self.queryset = Collection.objects.filter(
-                **{self.get_owner_type_filter(): self.get('owner')}, mnemonic=self.get('collection'), version=HEAD
+                **self.get_owner_filter(), mnemonic=self.get('collection'), version=HEAD
             )
         elif self.get('collection_url', None):
             self.queryset = Collection.objects.filter(uri=self.get('collection_url'))
 
         return self.queryset
+
+    @classmethod
+    def get_line_org(cls, line):
+        """A line without `collection` finds its collection by `collection_url` (get_queryset)."""
+        if not line.get('collection'):
+            path = str(line.get('collection_url')).split('/')
+            return path[2] if path[:2] == ['', 'orgs'] and len(path) > 2 else None
+        return super().get_line_org(line)
 
     def process(self):
         queryset = self.get_queryset()

@@ -630,7 +630,7 @@ class ConceptCloneView(ConceptCascadeView):
         """
         clone_to_source = self.get_clone_to_source()
         self.set_cascade_repo()
-        budget = get_clone_budget(request.user)
+        budget = get_clone_budget(request.user, clone_to_source.parent)
         parameters = dict(request.data.get('parameters') or {})
         parameters.pop('resource_budget', None)
         try:

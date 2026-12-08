@@ -389,7 +389,7 @@ class SourceConceptsCloneView(SourceBaseView):
         if not expressions:
             raise Http400()
         instance = self.get_object()
-        budget = get_clone_budget(request.user)
+        budget = get_clone_budget(request.user, instance.parent)
         if budget is not None and isinstance(expressions, list) and len(expressions) > budget:
             raise CloneGuardrailError(clone_limit_error_detail(budget, len(expressions)))  # each creates at least one
         remaining = budget

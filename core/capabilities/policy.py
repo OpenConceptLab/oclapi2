@@ -70,6 +70,33 @@ class CapabilityPolicy(ABC):
             **self.get_usage(user, capability_id, owner=owner)
         }
 
+    def get_highest_limit(self, user, capability_id):
+        """
+        The highest limit `user` could get for `capability_id` under any owner whose content they may edit, as
+        get_limit() gives them: for a check that runs before a request shows whose content it writes. By default,
+        get_limit()'s answer with no owner, so a policy whose get_limit() goes by `owner` overrides this too.
+        """
+        return self.get_limit(user, capability_id)
+
+    def has_permission(self, user, permission, owner):  # pylint: disable=unused-argument
+        """
+        Whether `user` may use, on `owner`'s content, the feature that `permission` (`users.<codename>`) gates. Asked
+        only where there's such an owner. By default, the user's own permission decides.
+        """
+        return user.has_own_permission(permission)
+
+    def get_import_refusal(self, user, size_bytes, owners):  # pylint: disable=unused-argument
+        """
+        Whether an import may write to the content its lines name, asked once they can be read and before anything is
+        queued. `size_bytes` is its size as the size check measured it (a zip file's own), which get_highest_limit()'s
+        answer has allowed, except for staff: that check exempts them. `owners` is a function that reads every line, so
+        call it only if the answer depends on it: it returns those of `user`'s organizations whose repositories the
+        lines write to, and `user` for any other line (core.importers.models.BaseImporter.get_owners).
+
+        Returns None to allow the import, or the refusal body to send. By default, allows every import.
+        """
+        return None
+
     def listed_capabilities(self, user):  # pylint: disable=unused-argument
         """The capabilities a user detail with `includeCapabilities` lists for `user`: by default, all of them."""
         return Capability.objects.all()
