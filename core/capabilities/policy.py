@@ -135,6 +135,10 @@ class CapabilityPolicy(ABC):
         yet), and the question is asked on every path that saves it (ConceptContainerModel.persist_new and
         persist_changes: the REST routes, import lines and FHIR writes), after any question about the write itself.
 
+        `set_banner` is the one action on an organization itself: `content` is the Organization, as it is before it gets
+        a banner other than the one it has (Organization.gets_banner). Removing its banner isn't asked about, nor is any
+        other change to it.
+
         Not asked: reads, and generating or downloading an export (uploading or removing an external export is an
         `edit` of its version); creating a repository others can view, and creating a version, which takes its HEAD's
         public_access; writes that change no content (`writes_content = False`);
