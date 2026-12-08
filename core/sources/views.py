@@ -18,7 +18,7 @@ from core.client_configs.views import ResourceClientConfigsView
 from core.common.constants import HEAD, RELEASED_PARAM, PROCESSING_PARAM
 from core.common.exceptions import Http405, Http400
 from core.common.mixins import ListWithHeadersMixin, ConceptDictionaryCreateMixin, ConceptDictionaryUpdateMixin, \
-    ConceptContainerExportMixin, ConceptContainerProcessingMixin, RepoVersionListMixin
+    ConceptContainerExportMixin, ConceptContainerProcessingMixin, RepoLatestVersionMixin, RepoVersionListMixin
 from core.common.permissions import CanViewConceptDictionary, CanEditConceptDictionary, \
     CanEditConceptDictionaryVersion, CanViewConceptDictionaryVersion
 from core.common.swagger_parameters import q_param, limit_param, sort_desc_param, sort_asc_param, \
@@ -210,12 +210,6 @@ class SourceVersionListView(
 
         return [IsAuthenticated(), CanEditConceptDictionaryVersion()]
 
-    def get_head(self):
-        head = get(self.get_queryset().first(), 'head')
-        if head:
-            self.check_object_permissions(self.request, head)
-        return head
-
     def get_serializer_class(self):
         if self.request.method in ['GET', 'HEAD'] and self.is_verbose():
             return SourceVersionDetailSerializer
@@ -275,7 +269,8 @@ class SourceVersionListView(
         return queryset.order_by('-created_at')
 
 
-class SourceLatestVersionRetrieveUpdateView(SourceVersionBaseView, RetrieveAPIView, UpdateAPIView):
+class SourceLatestVersionRetrieveUpdateView(
+        RepoLatestVersionMixin, SourceVersionBaseView, RetrieveAPIView, UpdateAPIView):
     serializer_class = SourceVersionDetailSerializer
     writes_own_object = True  # its PUT/PATCH can publish the version it resolves to
 
@@ -284,17 +279,6 @@ class SourceLatestVersionRetrieveUpdateView(SourceVersionBaseView, RetrieveAPIVi
             return [CanViewConceptDictionaryVersion(), ]
 
         return [IsAuthenticated(), CanEditConceptDictionaryVersion()]
-
-    def get_object(self, queryset=None):
-        obj = self.get_queryset().first()
-        if not obj:
-            raise Http404
-        self.check_object_permissions(self.request, obj)
-        return obj
-
-    def get_queryset(self):
-        queryset = super().get_queryset().filter(released=True)
-        return queryset.order_by('-created_at')
 
     def update(self, request, *args, **kwargs):
         self.object = self.get_object()
@@ -642,7 +626,8 @@ class SourceVersionSummaryView(SummaryMixin, SourceVersionBaseView, RetrieveAPIV
         return SourceVersionSummaryDetailSerializer
 
 
-class SourceLatestVersionSummaryView(SourceVersionBaseView, RetrieveAPIView):
+class SourceLatestVersionSummaryView(
+        RepoLatestVersionMixin, SourceVersionBaseView, RetrieveAPIView):
     serializer_class = SourceVersionSummaryDetailSerializer
     permission_classes = (CanViewConceptDictionary,)
 
@@ -652,17 +637,6 @@ class SourceLatestVersionSummaryView(SourceVersionBaseView, RetrieveAPIView):
                 return SourceVersionSummaryFieldDistributionSerializer
             return SourceVersionSummaryVerboseSerializer
         return SourceVersionSummaryDetailSerializer
-
-    def get_object(self, queryset=None):
-        obj = self.get_queryset().first()
-        if not obj:
-            raise Http404
-        self.check_object_permissions(self.request, obj)
-        return obj
-
-    def get_queryset(self):
-        queryset = super().get_queryset().filter(released=True)
-        return queryset.order_by('-created_at')
 
 
 class SourceClientConfigsView(SourceBaseView, ResourceClientConfigsView):

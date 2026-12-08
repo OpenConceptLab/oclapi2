@@ -23,6 +23,7 @@ from core.capabilities.constants import CLONE_RESOURCES_PER_CALL_CAPABILITY_ID
 from core.capabilities.models import UserCapabilityOverride
 from core.capabilities.tests.tests import OwnerRecordingPolicy
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
+from core.common.constants import ROLE_ADMIN_ID, ROLE_MEMBER_ID
 from core.common.models import BaseModel
 from core.common.tasks import export_source, index_source_concepts, index_source_mappings, \
     seed_children_to_new_version
@@ -1523,6 +1524,69 @@ class SourceVersionExportViewTest(OCLAPITestCase):
 
         self.assertEqual(response.status_code, 401)
         s3_delete_objects_mock.assert_not_called()
+
+
+class SourceVersionForceExportViewTest(OCLAPITestCase):
+    """force=true remakes a released version's export for staff and the owning org's members, not its viewers"""
+    def setUp(self):
+        super().setUp()
+        self.org = OrganizationFactory(mnemonic='org1')
+        self.editor = UserProfileFactory(username='editor')
+        self.org_admin = UserProfileFactory(username='org-admin')
+        self.org.members.add(self.editor, through_defaults={'role_id': ROLE_MEMBER_ID})
+        self.org.members.add(self.org_admin, through_defaults={'role_id': ROLE_ADMIN_ID})
+        self.viewer = UserProfileFactory(username='viewer')
+        self.staff = UserProfile.objects.get(username='ocladmin')
+        OrganizationSourceFactory(mnemonic='source1', organization=self.org)
+        self.source_v1 = OrganizationSourceFactory(
+            version='v1', mnemonic='source1', organization=self.org, released=True)
+
+    def force_export(self, user):
+        return self.client.post(
+            self.source_v1.uri + 'export/?force=true',
+            HTTP_AUTHORIZATION='Token ' + user.get_token(),
+            format='json'
+        )
+
+    @patch('core.common.tasks.export_source')
+    @patch('core.services.storages.cloud.aws.S3.has_path')
+    def test_post_force_303_viewer_gets_existing_export(self, s3_has_path_mock, export_source_mock):
+        export_source_mock.__name__ = 'export_source'
+        s3_has_path_mock.return_value = True
+
+        response = self.force_export(self.viewer)
+
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response['URL'], self.source_v1.uri + 'export/')
+        export_source_mock.apply_async.assert_not_called()
+
+    @patch('core.common.tasks.export_source')
+    @patch('core.services.storages.cloud.aws.S3.has_path')
+    def test_post_force_202_viewer_when_no_export(self, s3_has_path_mock, export_source_mock):
+        export_source_mock.__name__ = 'export_source'
+        s3_has_path_mock.return_value = False
+
+        response = self.force_export(self.viewer)
+
+        self.assertEqual(response.status_code, 202)
+        export_source_mock.apply_async.assert_called_once_with(
+            (self.source_v1.id,), queue='default', task_id=ANY, persist_args=True)
+
+    @patch('core.common.tasks.export_source')
+    @patch('core.services.storages.cloud.aws.S3.has_path')
+    def test_post_force_202_editor_admin_and_staff(self, s3_has_path_mock, export_source_mock):
+        export_source_mock.__name__ = 'export_source'
+        s3_has_path_mock.return_value = True
+
+        for user in (self.editor, self.org_admin, self.staff):
+            with self.subTest(user=user.username):
+                export_source_mock.reset_mock()
+
+                response = self.force_export(user)
+
+                self.assertEqual(response.status_code, 202)
+                export_source_mock.apply_async.assert_called_once_with(
+                    (self.source_v1.id,), queue='default', task_id=ANY, persist_args=True)
 
 
 SOURCE_EXPORT_KEY_PATTERN = r'users/username/sources/source1/v1\.(\d{4})-?(\d{2})-?(\d{2})_?(\d{6})\.zip'
