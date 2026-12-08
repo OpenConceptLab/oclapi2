@@ -483,7 +483,7 @@ class OmitIfExistsInAccessTest(CrossRepoAccessBaseTest):
                 self.cascade(user, self.private_collection.uri), sorted([self.public_concept.uri, self.mapping.uri]),
                 user)
 
-    def test_reference_ignores_omit_repo_its_creator_cannot_view(self):
+    def test_reference_in_no_collection_yet_ignores_omit_repo_its_creator_cannot_view(self):
         for user, kept in [(self.outsider, False), (self.member, True), (self.admin, True), (None, False)]:
             reference = CollectionReference(
                 expression=self.public_source.uri,
@@ -491,6 +491,22 @@ class OmitIfExistsInAccessTest(CrossRepoAccessBaseTest):
                 created_by=user)
 
             self.assertEqual('omit_if_exists_in' in reference.get_concept_cascade_params(), kept, user)
+
+    def test_collection_s_reference_ignores_omit_repo_its_owner_cannot_view(self):
+        """Its collection's owner decides, an organization or a user, whoever created it"""
+        for collection, kept in [
+                (OrganizationCollectionFactory(organization=self.private_org), True),
+                (UserCollectionFactory(user=self.member), True),
+                (OrganizationCollectionFactory(), False),
+                (UserCollectionFactory(user=self.outsider), False)]:
+            for creator in (None, self.member, self.outsider):
+                reference = CollectionReference(
+                    collection=collection, expression=self.public_source.uri,
+                    cascade={'method': 'sourcetoconcepts', 'omit_if_exists_in': self.private_collection.uri},
+                    created_by=creator)
+
+                self.assertEqual(
+                    'omit_if_exists_in' in reference.get_concept_cascade_params(), kept, (collection.uri, creator))
 
 
 class CascadeRepoAccessTest(CrossRepoAccessBaseTest):

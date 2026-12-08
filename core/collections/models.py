@@ -11,7 +11,7 @@ from celery_once import AlreadyQueued
 from dirtyfields import DirtyFieldsMixin
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
-from django.core.exceptions import ValidationError, PermissionDenied
+from django.core.exceptions import ValidationError, PermissionDenied, ObjectDoesNotExist
 from django.db import models, transaction, OperationalError
 from django.db.models import UniqueConstraint, F, QuerySet, Max, Exists, OuterRef
 from django.db.models.functions import Coalesce, Lower, Upper
@@ -65,9 +65,11 @@ from core.common.utils import is_version_wildcard, version_matches, newest_versi
 from core.concepts.constants import LOCALES_FULLY_SPECIFIED
 from core.concepts.models import Concept
 from core.mappings.models import Mapping
+from core.orgs.constants import ORG_OBJECT_TYPE
 from core.tasks.models import Task
 from core.toggles.models import Toggle
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
+from core.users.constants import USER_OBJECT_TYPE
 
 TRUTHY = get_truthy_values()
 FALSEY = get_falsy_values()
@@ -1346,7 +1348,7 @@ class ImportedValueSet:
     @cached_property
     def recorded_ids(self):
         """The source versions its expansion recorded and, for its members of sources it recorded none of (OCL built it
-        before it recorded them), those its references resolve to, but one the creator of the collection importing it
+        before it recorded them), those its references resolve to, but one the owner of the collection importing it
         (at request time, the caller) can't view"""
         from core.sources.models import Source
         recorded = set(self.expansion.explicit_source_versions.values_list('id', flat=True)) | set(
@@ -1354,8 +1356,7 @@ class ImportedValueSet:
         head_id, can_view = self.member_versions.head_id, self.member_versions.evaluation.can_view
         head_ids = {head_id(version) for version in Source.objects.filter(id__in=recorded)}
         if self.expansion.concepts.exclude(parent_id__in=head_ids).exists():
-            importer = CollectionReference(
-                created_by_id=self.member_versions.expansion.collection_version.created_by_id)
+            importer = CollectionReference(collection=self.member_versions.expansion.collection_version)
             recorded |= {version.id for version in self.resolve_references() if
                          head_id(version) not in head_ids and can_view(version, importer)}
         return recorded
@@ -1553,12 +1554,12 @@ class ImportedValueSet:
         if not able:  # none can be at that version: all of them count
             return models.Q(versioned_object_id__in=self.expansion.concepts.values('versioned_object_id'))
         held = [self.members_at(version)]
-        codes = {}  # viewer id: (a reference they view for, the codes of those plain code references), one query each
+        codes = {}  # viewer key: (a reference they view for, the codes of those plain code references), one query each
         for reference in able:
             if reference.stated_version == version.version or self.forced(reference):
                 continue  # its members in that version are its own
             if reference.is_plain_code_reference:
-                codes.setdefault(reference.evaluation.viewer_id(reference), (reference, set()))[1].add(
+                codes.setdefault(reference.evaluation.viewer_key(reference), (reference, set()))[1].add(
                     decode_string(reference.code))
             else:
                 held.append(self.leaving(self.evaluated(reference, version), version, head_id))
@@ -1867,7 +1868,7 @@ class CollectionReference(models.Model):
 
     def _get_viewable_cascade_version(self, concept, repo_version, viewable_by_version):
         """The repo version a cascade walks (named by label, or the reference's system or value set version), if the
-        reference's creator can view it. A label resolves as the walk would, among the source versions that hold the
+        reference's viewer can view it. A label resolves as the walk would, among the source versions that hold the
         concept, and must name exactly one. Otherwise None: the walk adds only the concept, as for an unknown label.
         """
         if isinstance(repo_version, str):
@@ -2029,7 +2030,7 @@ class CollectionReference(models.Model):
             if omit_if_exists_in:
                 # a repo its viewer can't view is ignored, as if the expression didn't resolve
                 repo, _ = ConceptContainerModel.resolve_expression_to_version(omit_if_exists_in)
-                if get(repo, 'id') and not repo.has_view_access(self.viewer):
+                if get(repo, 'id') and not self.evaluation.can_view(repo, self):
                     cascade_params.pop('omit_if_exists_in')
             map_types = get(self.cascade, 'map_types', None)
             exclude_map_types = get(self.cascade, 'exclude_map_types', None)
@@ -2206,7 +2207,7 @@ class CollectionReference(models.Model):
         declared = set()
         for version in versions:
             if version is not None:
-                key = (version.id, self.evaluation.viewer_id(self))
+                key = (version.id, self.evaluation.viewer_key(self))
                 if key not in cache:
                     cache[key] = database_filters.declared_properties(
                         version) if self.evaluation.can_view(version, self) else set()
@@ -2574,8 +2575,32 @@ class CollectionReference(models.Model):
 
     @property
     def viewer(self):
-        """Who what it finds must be viewable by: its creator, or the caller of a request-time evaluation"""
+        """Who what it finds must be viewable by: its evaluator, or the caller of a request-time evaluation"""
         return self.evaluation.viewer(self)
+
+    @property
+    def collection_or_none(self):
+        """The collection version it's in; None for one in none yet, without reading anything"""
+        try:
+            return self.collection
+        except ObjectDoesNotExist:
+            return None
+
+    @property
+    def evaluator(self):
+        """Whose access decides what it finds when an expansion evaluates it: its collection's owner, an org or a user,
+        whoever created it. One in no collection yet (being parsed or checked) is evaluated as its creator"""
+        collection = self.collection_or_none
+        return collection.parent if collection is not None else self.created_by
+
+    @property
+    def evaluator_key(self):
+        """(owner type, id) of its evaluator, None for none, without loading it"""
+        collection = self.collection_or_none
+        if collection is not None:
+            return (ORG_OBJECT_TYPE, collection.organization_id) if collection.organization_id else (
+                USER_OBJECT_TYPE, collection.user_id)
+        return (USER_OBJECT_TYPE, self.created_by_id) if self.created_by_id else None
 
     def set_evaluation(self, evaluation):
         """The evaluation an expansion evaluates it under (None: the default again). What it resolved before is
@@ -2782,7 +2807,7 @@ class CollectionReference(models.Model):
 
     @cached_property
     def valueset_expansions(self):
-        """{value set version id: its default expansion} for those the reference's creator can view. Under FHIR's
+        """{value set version id: its default expansion} for those the reference's viewer can view. Under FHIR's
         rules, what the expansion evaluating it reads for each that doesn't loop (ValueSetImports): for a
         reference with a cascade, as if its evaluation weren't narrowed, since the cascade starts from all it selects"""
         if self._imports is not None:
@@ -2798,7 +2823,7 @@ class CollectionReference(models.Model):
 
     @cached_property
     def unapplied_valuesets(self):
-        """[(value set, reason)] for those the reference names that can't narrow it. One its creator can't view
+        """[(value set, reason)] for those the reference names that can't narrow it. One its viewer can't view
         answers as one that doesn't exist"""
         unapplied = []
         for valueset, version in self.resolved_valuesets:
@@ -5631,7 +5656,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
     # --- loops ---
     def imports(self):
         """The value set versions the references of the version this answers for import, as its evaluation resolves
-        them: each reference's own creator able to view them"""
+        them: each reference's own viewer able to view them"""
         if self._imports is None:
             stored = self.default_expansion(self.collection_version)
             # as Expansion.add_references reads them for an expansion built from that one (build_at_request_time)
@@ -5873,7 +5898,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
                     self.evaluation.imports[key] = Expansion.build_at_request_time(
                         version, self.evaluation, parameters, locks_of=stored)
             return self.evaluation.imports[key]
-        # nothing it evaluates is kept, and it's evaluated as the stored build is, for its references' creators
+        # nothing it evaluates is kept, and it's evaluated as the stored build is, as its collection's owner
         with self.evaluation.at_request_time(for_caller=False), self.evaluation.importing((*self.chain, version.id)):
             return EvaluatedImport(
                 Expansion.build_at_request_time(version, self.evaluation, parameters, locks_of=stored))
