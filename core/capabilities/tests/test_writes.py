@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from django.test import override_settings
 
 from core.capabilities.constants import (
-    WRITE_ACTION_DELETE, WRITE_ACTION_EDIT, WRITE_ACTION_PUBLISH,
+    WRITE_ACTION_DELETE, WRITE_ACTION_EDIT, WRITE_ACTION_PUBLISH, WRITE_ACTION_SET_BANNER,
 )
 from core.capabilities.exceptions import WriteRefused
 from core.capabilities.policy import GroupLimitPolicy
@@ -18,7 +18,7 @@ from core.code_systems.views import CodeSystemRetrieveUpdateView
 from core.collections.tests.factories import ExpansionFactory, OrganizationCollectionFactory
 from core.collections.serializers import CollectionVersionDetailSerializer
 from core.collections.views import CollectionRetrieveUpdateDestroyView
-from core.common.constants import ACCESS_TYPE_NONE
+from core.common.constants import ACCESS_TYPE_NONE, ROLE_ADMIN, ROLE_MEMBER
 from core.common.permissions import ChecksWrites
 from core.common.tasks import add_references
 from core.common.tests import OCLAPITestCase
@@ -568,6 +568,118 @@ class MapProjectWriteCheckpointTest(WriteCheckpointTestMixin, OCLAPITestCase):
     def test_reads_are_not_asked_about(self):
         self.assertEqual(self.request('get', self.url).status_code, 200)
         self.assertEqual(self.request('get', self.url + 'logs/').status_code, 200)
+        self.assertEqual(ReadOnlyPolicy.calls, [])
+
+
+class OrganizationBannerTestMixin(WriteCheckpointTestMixin):
+    BANNER = 'https://example.org/banner.png'
+
+    def setUp(self):
+        super().setUp()
+        self.org.set_member_role(self.user, ROLE_ADMIN)
+        self.url = self.org.uri + 'overview/'
+
+    def put_overview(self, overview):
+        return self.request('put', self.url, {'overview': overview})
+
+    def upload_banner(self):
+        return self.request('post', self.org.uri + 'banner/', {'base64': 'data:image/png;base64,iVBORw0KGgo='})
+
+    def assert_banner(self, banner):
+        self.org.refresh_from_db()
+        self.assertEqual(self.org.overview, {'background': {'image': banner}} if banner else {})
+
+
+class DefaultPolicyAllowsBannersTest(OrganizationBannerTestMixin, OCLAPITestCase):
+    def test_an_admin_gives_the_organization_a_banner_changes_it_and_removes_it(self):
+        self.assert_banner(None)
+        for banner in (self.BANNER, 'https://example.org/other.png'):
+            self.assertEqual(self.put_overview({'background': {'image': banner}}).status_code, 200)
+            self.assert_banner(banner)
+        self.assertEqual(self.request('delete', self.url).status_code, 204)
+        self.assert_banner(None)
+
+
+@override_settings(CAPABILITY_POLICY=READ_ONLY_POLICY)
+class OrganizationBannerWriteCheckpointTest(OrganizationBannerTestMixin, OCLAPITestCase):
+    def setUp(self):
+        super().setUp()
+        ReadOnlyPolicy.read_only = [self.org]
+
+    def test_a_first_banner_and_another_one_are_refused(self):
+        self.assert_refused(
+            self.put_overview({'background': {'image': self.BANNER}}), self.org, WRITE_ACTION_SET_BANNER)
+        self.assert_banner(None)
+
+        for banner, other in (
+                (self.BANNER, 'https://example.org/other.png'),
+                (self.BANNER, ['https://example.org/other.png']),
+                ([self.BANNER, 1], [self.BANNER, True])):
+            with self.subTest(banner=banner, other=other):
+                self.org.overview = {'background': {'image': banner}}
+                self.org.save()
+                self.assert_refused(
+                    self.put_overview({'background': {'image': other}}), self.org, WRITE_ACTION_SET_BANNER)
+                self.org.refresh_from_db()
+                self.assertEqual(json.dumps(self.org.overview['background']['image']), json.dumps(banner))
+
+    def test_a_banner_the_policy_allows_is_saved(self):
+        ReadOnlyPolicy.read_only = []
+        self.assertEqual(self.put_overview({'background': {'image': self.BANNER}}).status_code, 200)
+
+        self.assertEqual(ReadOnlyPolicy.calls, [(self.user, self.org, WRITE_ACTION_SET_BANNER)])
+        self.assert_banner(self.BANNER)
+
+    def test_keeping_or_removing_a_banner_and_any_other_change_are_not_asked_about(self):
+        self.org.overview = {'background': {'image': self.BANNER}}
+        self.org.save()
+
+        kept = {'background': {'image': self.BANNER, 'color': 'red'}, 'other': True}
+        self.assertEqual(self.put_overview(kept).status_code, 200)
+        self.org.refresh_from_db()
+        self.assertEqual(self.org.overview, kept)
+        self.assertEqual(self.request('put', self.org.uri, {'name': 'Renamed', 'text': 'About'}).status_code, 200)
+
+        for removed in ({'background': {'image': ''}}, {'background': None}, {}, []):
+            with self.subTest(overview=removed):
+                self.assertEqual(self.put_overview(removed).status_code, 200)
+                self.org.refresh_from_db()
+                self.assertEqual(self.org.overview, removed)
+        self.assertEqual(self.request('delete', self.url).status_code, 204)
+        self.assertEqual(ReadOnlyPolicy.calls, [])
+
+    def test_an_upload_is_refused_before_it_is_stored_and_a_removal_is_not_asked_about(self):
+        self.org.overview = {'background': {'image': self.BANNER}}
+        self.org.save()
+
+        with patch('core.services.storages.cloud.aws.S3.upload_base64') as upload_mock:
+            self.assert_refused(self.upload_banner(), self.org, WRITE_ACTION_SET_BANNER)
+        upload_mock.assert_not_called()
+        self.assert_banner(self.BANNER)
+
+        ReadOnlyPolicy.calls = []
+        self.assertEqual(self.request('delete', self.org.uri + 'banner/').status_code, 204)
+        self.assert_banner(None)
+        self.assertEqual(ReadOnlyPolicy.calls, [])
+
+    def test_an_upload_whose_body_cannot_be_read_is_answered_before_it_is_asked_about(self):
+        # the view reads `base64` from the body before the model asks the checkpoint, so the parser answers first
+        self.org.overview = {'background': {'image': self.BANNER}}
+        self.org.save()
+        for body, content_type, status_code in (('{"base64": ', 'application/json', 400), ('a', 'text/plain', 415)):
+            with self.subTest(content_type=content_type):
+                response = self.client.post(
+                    self.org.uri + 'banner/', body, content_type=content_type,
+                    HTTP_AUTHORIZATION='Token ' + self.user.get_token())
+                self.assertEqual(response.status_code, status_code)
+        self.assert_banner(self.BANNER)
+        self.assertEqual(ReadOnlyPolicy.calls, [])
+
+    def test_someone_who_may_not_edit_the_organization_is_not_asked_about(self):
+        self.org.set_member_role(self.user, ROLE_MEMBER)
+        for response in (self.put_overview({'background': {'image': self.BANNER}}), self.upload_banner()):
+            self.assertEqual(response.status_code, 403)
+            self.assertNotEqual(response.json(), ReadOnlyPolicy.body)
         self.assertEqual(ReadOnlyPolicy.calls, [])
 
 
