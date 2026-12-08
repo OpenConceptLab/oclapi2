@@ -30,12 +30,13 @@ from core.capabilities.constants import WRITE_ACTION_PUBLISH
 from core.capabilities.writes import check_make_private, check_publish
 from core.celery import app as celery_app
 from core.common.tasks import update_collection_active_concepts_count, update_collection_active_mappings_count, \
-    delete_s3_objects, batch_index_resources, export_source, export_collection
+    delete_s3_objects, batch_index_resources
 from core.common.utils import reverse_resource, reverse_resource_version, parse_updated_since_param, drop_version, \
     to_parent_uri, is_canonical_uri, get_export_service, from_string_to_date, get_truthy_values, \
     canonical_url_to_url_and_version, get_current_authorized_user, encode_string, decode_string, \
     normalize_public_access, get_export_key_pattern, EXPORT_KEY_TIMESTAMP_PATTERN
 from core.common.utils import to_owner_uri, chunks
+from core.common.utils import is_version_wildcard, version_matches, newest_version
 from core.common.constants import VERSION_UNCOPYABLE_EXTRAS, SERIALIZATION_RETRY_ATTEMPTS, REINDEX_CHUNK_SIZE
 from core.settings import DEFAULT_LOCALE
 from core.side_effects import refuse, is_refusing
@@ -768,6 +769,42 @@ class VersionedModel(BaseResourceModel):
         return versions.order_by('-created_at').first()
 
     @property
+    def repository_key(self):
+        """What identifies the repository it's a version of: its type, owner and short code, read exactly"""
+        return type(self).__name__, self.organization_id, self.user_id, self.mnemonic
+
+    def get_repository_q(self, prefix=''):
+        """The versions of the repository it is a version of"""
+        return Q(**{
+            f'{prefix}organization_id': self.organization_id, f'{prefix}user_id': self.user_id,
+            f'{prefix}mnemonic': self.mnemonic})
+
+    @property
+    def declared_version_algorithm(self):
+        """How its versions are ordered, if it says (version_order_key); None: by when they were created"""
+        return None
+
+    def get_newest_released_version(self, spec=None):
+        """
+        The version rules' latest release: the newest released version that isn't retired and that `spec` names (a
+        version or a wildcard, version_matches; none names any), by the declared version algorithm, else the most
+        recently created. HEAD, which has no version to match or rank, only as get_latest_released_version() has it,
+        with neither a spec nor an algorithm.
+        """
+        algorithm = self.declared_version_algorithm
+        if not spec and not algorithm:
+            return self.get_latest_released_version()
+        versions = self.released_versions.filter(retired=False).exclude(version=HEAD)
+        rows = versions.order_by('-created_at').values_list('id', 'version')
+        named = [(version_id, version) for version_id, version in rows if version_matches(spec, version)]
+        if not named:
+            return None
+        if algorithm:
+            chosen = newest_version([version for _, version in named], algorithm)
+            named = [row for row in named if row[1] == chosen]
+        return versions.filter(id=named[0][0]).first()
+
+    @property
     def is_latest_released(self):
         latest_released = self.get_latest_released_version()
         return bool(self.released and latest_released and self.id == latest_released.id)
@@ -791,7 +828,14 @@ class ReferenceResolution:
     How ConceptContainerModel.resolve_reference_expression picks a repository and the version it answers with: the
     rules $resolveReference has always used. A caller with stricter rules (FHIR's, core.fhir.resolve) passes a
     subclass; the resolver itself holds none of them.
+
+    With `version_rules` (an expansion evaluation's, core.collections.evaluation), a wildcard named names the newest
+    release it matches, and a repository that declares a version algorithm has its latest release by it
+    (VersionedModel.get_newest_released_version). It's read only for those two, so a resolution that meets neither
+    never asks. Without, a version names itself only and the latest release is the most recently created, as
+    $resolveReference answers.
     """
+    version_rules = False
 
     def repository(self, criteria):
         """The repository a canonical URL or an OCL path matches: the lowest-id one, a Source before a Collection."""
@@ -813,8 +857,15 @@ class ReferenceResolution:
     def version(self, repository, version):
         """The repository's version named, else its latest release, else itself; None when no version is so named."""
         if version:
-            return repository.versions.filter(version=decode_string(version)).first()
+            version = decode_string(version)
+            # one named exactly so first; else the wildcard's newest
+            if is_version_wildcard(version) and self.version_rules:
+                return repository.versions.filter(version=version).first() or \
+                    repository.get_newest_released_version(version)
+            return repository.versions.filter(version=version).first()
         if repository.is_head:
+            if repository.declared_version_algorithm and self.version_rules:
+                return repository.get_newest_released_version() or repository
             return repository.get_latest_released_version() or repository
         return repository
 
@@ -1169,7 +1220,11 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         before it are deleted, and when it had one, a new one is queued: those who only download find one again
         """
         if self.get_stored_released() == bool(self.released) and self.delete_export_made_before_release_change():
-            self.queue_export(self.updated_by)
+            try:
+                self.queue_export(self.updated_by)
+            except Exception:  # pylint: disable=broad-except
+                # the change stays saved; an export is made when one is asked for
+                logger.exception('Queuing an export of %s failed', self.uri)
 
     def delete_export_if_release_changed(self, exported_as_released):
         """
@@ -1203,22 +1258,34 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             return False
 
     def wait_until_exportable(self):
-        """Waits until what its export lists is all there: a source version's is"""
+        """
+        Waits until what its export lists is all there, and says whether it can be exported: a source version's always
+        can
+        """
+        return True
+
+    @staticmethod
+    def get_export_task_function():
+        """The Celery task that writes its export"""
+        raise NotImplementedError
 
     def queue_export(self, user=None):
-        """Queues a new export of this version. False when one is already queued or being made, or it can't be"""
+        """
+        Queues a new export of this version, with its id stored on the task so get_export_task finds it. False when one
+        is already queued or being made
+        """
         from core.tasks.models import Task
-        export_task = export_source if self.__class__.__name__ == 'Source' else export_collection
+        export_task = self.get_export_task_function()
         task = Task.new(queue='default', user=user, name=export_task.__name__)
         try:
-            export_task.apply_async((self.id,), queue=task.queue, task_id=task.id)
+            export_task.apply_async((self.id,), queue=task.queue, task_id=task.id, persist_args=True)
             return True
         except AlreadyQueued:
             task.delete()
-        except Exception:  # pylint: disable=broad-except
+            return False
+        except Exception:
             task.delete()
-            logger.exception('Queuing an export of %s failed', self.uri)
-        return False
+            raise
 
     def get_export_paths_to_delete(self, deleting=()):
         """

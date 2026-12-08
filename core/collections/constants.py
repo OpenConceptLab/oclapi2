@@ -78,6 +78,10 @@ REFERENCE_TYPE_CHOICES = (
 
 RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE = 'RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE'
 UNRESOLVED_RESOURCE_VERSION_TYPE = 'reference.resource_version'
+# a version a reference used that its expansion's check-system-version doesn't name
+VERSION_CHECK_FAILED_TYPE = 'reference.version_check'
+# ids of the repo versions an unresolved entry names, recorded for OCL's own checks and not given to its readers
+UNRESOLVED_ENTRY_IDS = ('version_id',)
 INTENSIONAL_REFERENCE_RESOURCE_VERSIONS_TOGGLE = 'INTENSIONAL_REFERENCE_RESOURCE_VERSIONS_TOGGLE'
 EXPANSION_LOCKED_REPO_VERSION_TOGGLE = 'EXPANSION_LOCKED_REPO_VERSION_TOGGLE'
 EXPANSION_HEALTH_TOGGLE = 'EXPANSION_HEALTH_TOGGLE'
@@ -96,3 +100,14 @@ VERSION_EXPANSION_LOCK = 'lock'
 VERSION_EXPANSION_LATEST = 'latest'
 VERSION_EXPANSION_NONE = 'none'
 VERSION_EXPANSION_CHOICES = (VERSION_EXPANSION_LOCK, VERSION_EXPANSION_LATEST, VERSION_EXPANSION_NONE)
+
+# the version parameters FHIR's rules apply (VersionRules)
+SYSTEM_VERSION = 'system-version'
+FORCE_SYSTEM_VERSION = 'force-system-version'
+CHECK_SYSTEM_VERSION = 'check-system-version'
+DEFAULT_VALUESET_VERSION = 'default-valueset-version'
+PARAMETERS = (SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION)
+
+# an expansion that keeps two versions of one source apart (MemberVersions)
+VERSIONS_MATCH = 'versionsMatch'
+MEMBERSHIP_BATCH_SIZE = 5000
