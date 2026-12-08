@@ -304,6 +304,25 @@ class Task(models.Model):
         return task
 
     @classmethod
+    def queue_on_commit(cls, job, args, queue='default', user=None, **options):
+        """Queues `job` with its task row once the caller's transaction commits (at once outside one), so its worker
+        reads what was written. A row not queued is removed; in a transaction a failure is logged, not raised."""
+        def publish():
+            task = cls.new(queue=queue, user=user, name=job.__name__)
+            queued = False
+            try:
+                job.apply_async(args, task_id=task.id, queue=task.queue, **options)
+                queued = True
+            except AlreadyQueued:
+                pass
+            finally:
+                if not queued:
+                    task.delete()
+
+        connection = transaction.get_connection()
+        connection.on_commit(publish, robust=connection.in_atomic_block)
+
+    @classmethod
     def generate_user_task_id(cls, username, queue):
         return str(uuid.uuid4()) + '-' + username + '~' + queue
 
