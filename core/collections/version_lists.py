@@ -350,9 +350,19 @@ class ExpansionVersionLists:
                 other for other in self.references
                 if other.system and other.can_resolve_to_repo_version_with_resource_version and
                 get(self.resolve(Source, other.system, other.resolution_namespace, other.version), 'id') == version.id]
-            self._resource_version_holders[version.id] = \
-                CollectionReference.get_repo_versions_holding_resource_versions(references, version)
-        return self._resource_version_holders[version.id].get(reference.resource_version_key, [])
+            holders = CollectionReference.get_repo_versions_holding_resource_versions(references, version)
+            self._resource_version_holders[version.id] = (version, references, holders)
+        return self._resource_version_holders[version.id][2].get(reference.resource_version_key, [])
+
+    def resource_version_holders_changed(self):
+        """Whether the versions holding a pinned resource version changed since the rebuild looked them up: a pin is
+        looked up by its code and version, so with no members of its own the members' summary doesn't cover it"""
+        def to_ids(holders):
+            return {key: [holder.id for holder in versions] for key, versions in holders.items()}
+        lookup = CollectionReference.get_repo_versions_holding_resource_versions
+        return any(
+            to_ids(lookup(references, version)) != to_ids(holders)
+            for version, references, holders in self._resource_version_holders.values())
 
     def add_resource_versioned_system_version(self, reference, version):
         repo_uri = drop_version(version.uri)
@@ -769,10 +779,10 @@ class ExpansionVersionLists:
         return sum(1 for concept_id, source_id in unpinned.items() if newest.get(concept_id) != source_id)
 
     def apply(self):
-        """Writes the rebuilt lists; nothing, if its lists, references, members or their repo versions changed since
-        build"""
+        """Writes the rebuilt lists; nothing, if its lists, references, members, their repo versions or the versions
+        holding its pins changed since build"""
         with transaction.atomic():
-            if self.get_state() != self.built_from:
+            if self.get_state() != self.built_from or self.resource_version_holders_changed():
                 raise RuntimeError(f'{self.expansion.uri} changed since it was rebuilt; nothing was written')
             for relation in self.RELATIONS:
                 getattr(self.expansion, relation).set(list(self.after[relation]))

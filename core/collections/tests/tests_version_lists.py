@@ -598,6 +598,19 @@ class ExpansionVersionListsTest(OCLTestCase):
 
         self.assertEqual(list(self.expansion.explicit_source_versions.all()), [self.v1])
 
+    def test_apply_writes_nothing_when_the_versions_holding_a_pin_without_members_changed_since_the_build(self):
+        # looked up by code and version, so the members' summary doesn't cover it
+        self.reference([], resource_version=self.member.version)
+        self.expansion.evaluated_source_versions.set([self.source])
+        lists = self.rebuild()
+        self.member.unmark_latest_version(index=False)  # leaves HEAD
+
+        with self.assertRaises(RuntimeError):
+            lists.apply()
+
+        self.assertEqual(list(self.expansion.evaluated_source_versions.all()), [self.source])
+        self.assertEqual(list(self.expansion.explicit_source_versions.all()), [])
+
     def test_command_dry_run_reads_one_snapshot_and_apply_does_not(self):
         self.reference([self.member])
         for apply, calls in ((False, 1), (True, 0)):
