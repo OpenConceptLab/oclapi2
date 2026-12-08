@@ -23,6 +23,7 @@ from core.concepts.models import Concept
 from core.concepts.search import ConceptFuzzySearch
 from core.concepts.views import ConceptListView
 from core.importers.models import BulkImportInline
+from core.mappings.models import Mapping
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
@@ -289,6 +290,23 @@ class ReleaseMapCodesTest(ReleasesFixture, OCLTestCase):
             mapped_codes = MappedCodes(rows)
 
         self.assertEqual({row.id: mapped_codes.get_fields(row) for row in rows}, fields)
+
+    def test_mapped_codes_list_a_concepts_mappings_in_the_order_they_were_made(self):
+        """
+        Wherever its mappings' rows sit in the table (M1's and M2's are rewritten here, after M5's and M3's), a
+        concept's codes are listed in the order its mappings were made, read all at once or a concept at a time
+        """
+        self.edit_a_in_v3()
+        Mapping.objects.filter(mnemonic__in=['M1', 'M2']).update(mnemonic=F('mnemonic'))
+        rows = list(Concept.objects.filter(parent__mnemonic='LOINC'))
+        old_a, head_b = self.row('v1', 'A'), self.row('HEAD', 'B')  # v1 and v2's mappings; HEAD's
+
+        for size in (50, 1):
+            with patch('core.concepts.documents.MAPPED_CODES_QUERY_SIZE', size):
+                mapped_codes = MappedCodes(rows)
+            for row, codes in ((old_a, ['X01', 'X05']), (head_b, ['X02', 'X03'])):
+                with self.subTest(size=size, concept=row.mnemonic):
+                    self.assertEqual([code['code'] for code in mapped_codes.get_fields(row)[MAPPED_CODES_PATH]], codes)
 
     @patch('core.concepts.search.get_embeddings', Mock(return_value=numpy.zeros(4)))
     def test_match_scopes_its_vector_filters_to_the_release(self):
