@@ -96,6 +96,180 @@ class ExpansionVersionListsTest(OCLTestCase):
         self.assertEqual(self.ids(lists, 'evaluated_source_versions'), {self.source.id})
         self.assertEqual(lists.notes[0]['chosen_by'], 'HEAD')
 
+    def added_after_v2(self, *releases):
+        """A member added to the source after v2: in its HEAD, and in the releases given"""
+        later = ConceptFactory(parent=self.source, mnemonic='c2').get_latest_version()
+        later.sources.add(*releases)
+        self.expansion.concepts.add(later)
+        self.reference([self.member])
+        self.reference([later])
+        return later
+
+    def test_a_release_holding_the_members_comes_before_recorded_head(self):
+        v3 = self.release('v3')
+        self.added_after_v2(v3)
+        self.expansion.explicit_source_versions.set([self.v2, self.source])
+
+        lists = self.assert_a_second_rebuild_changes_nothing()
+
+        # with HEAD recorded beside it, v2 would be the lock, and a build that keeps the locks would lose c2
+        self.assertEqual(self.ids(lists, 'evaluated_source_versions'), {self.v2.id, v3.id})
+        self.assertEqual(self.ids(lists, 'explicit_source_versions'), set())
+        self.assertEqual([note['chosen_by'] for note in lists.notes if note['recorded'] == v3.uri], ['release'])
+
+    def test_references_settle_on_the_release_that_replaces_recorded_head(self):
+        v3 = self.release('v3')
+        self.member.sources.add(v3)
+        self.added_after_v2(v3)
+        self.expansion.evaluated_source_versions.set([self.v2, self.source])  # as an earlier rebuild left it
+
+        lists = self.assert_a_second_rebuild_changes_nothing()
+
+        self.assertEqual(self.ids(lists, 'evaluated_source_versions'), {v3.id})
+        self.assert_a_second_rebuild_changes_nothing()
+
+    def test_the_release_holding_the_most_members_replaces_recorded_head(self):
+        v3, v4 = self.release('v3'), self.release('v4')
+        self.member.sources.add(v3)
+        self.added_after_v2(v3, v4)
+        self.expansion.explicit_source_versions.set([self.v2, self.source])
+
+        # v4 is newer, but a build from it would change c1
+
+        lists = self.assert_a_second_rebuild_changes_nothing()
+
+        self.assertEqual(self.ids(lists, 'evaluated_source_versions'), {v3.id})
+
+    def test_a_version_another_reference_names_does_not_replace_recorded_head_when_one_holds_more(self):
+        v3, v4 = self.release('v3'), self.release('v4')
+        self.member.sources.add(v4)
+        self.added_after_v2(v3, v4)
+        self.reference([], version='v3')
+        self.expansion.evaluated_source_versions.set([self.v2, self.source])
+        self.expansion.explicit_source_versions.set([v3])
+
+        lists = self.assert_a_second_rebuild_changes_nothing()
+
+        self.assertEqual(self.ids(lists, 'evaluated_source_versions'), {v4.id})
+
+    def test_a_release_older_than_the_lock_replaces_it_when_it_holds_more(self):
+        later = self.added_after_v2(self.v1)
+        self.expansion.evaluated_source_versions.set([self.v2, self.source])
+
+        # v2 is the lock and holds c1, v1 holds both
+        self.assertIn(self.v1, later.sources.all())
+        lists = self.assert_a_second_rebuild_changes_nothing()
+
+        self.assertEqual(self.ids(lists, 'evaluated_source_versions'), {self.v1.id})
+
+    def test_the_lock_stays_when_no_other_release_holds_more(self):
+        self.member.sources.add(self.release('v3'))
+        self.added_after_v2()  # only HEAD holds it
+        self.expansion.evaluated_source_versions.set([self.v2, self.source])
+
+        lists = self.assert_a_second_rebuild_changes_nothing()
+
+        self.assertEqual(self.ids(lists, 'evaluated_source_versions'), {self.v2.id, self.source.id})
+
+    def test_heads_own_row_counts_for_the_release_holding_its_latest_version(self):
+        edited = ConceptFactory(parent=self.source, mnemonic='c2')
+        first = edited.get_latest_version()
+        type(first).objects.filter(id=first.id).update(is_latest_version=False)
+        latest = ConceptFactory(
+            parent=self.source, mnemonic='c2', versioned_object=edited, version='new', is_latest_version=True)
+        v3 = self.release('v3')
+        self.v2.concepts.add(first)
+        v3.concepts.add(self.member, latest)
+        self.expansion.concepts.add(edited)
+        self.reference([self.member])
+        self.reference([edited])
+        self.expansion.evaluated_source_versions.set([self.v2, self.source])
+
+        # v2 and v3 both hold c1; c2 is the source's own row, with the content v3 has
+        lists = self.assert_a_second_rebuild_changes_nothing()
+
+        self.assertEqual(self.ids(lists, 'evaluated_source_versions'), {v3.id, self.source.id})
+
+    def test_a_retired_version_another_reference_names_does_not_replace_recorded_head(self):
+        v3, v4 = self.release('v3'), self.release('v4')
+        self.member.sources.add(v3, v4)
+        self.added_after_v2(v3, v4)
+        type(v4).objects.filter(id=v4.id).update(retired=True)
+        self.reference([], version='v4')
+        self.expansion.evaluated_source_versions.set([self.v2, self.source])
+        self.expansion.explicit_source_versions.set([v4])
+
+        lists = self.assert_a_second_rebuild_changes_nothing()
+
+        self.assertEqual(self.ids(lists, 'evaluated_source_versions'), {v3.id})
+        self.assertEqual(self.ids(lists, 'explicit_source_versions'), {v4.id})
+
+    def test_a_draft_another_reference_names_does_not_replace_recorded_head(self):
+        draft = self.release('draft')
+        type(draft).objects.filter(id=draft.id).update(released=False)
+        self.added_after_v2(draft)
+        self.reference([], version='draft')
+        self.expansion.evaluated_source_versions.set([self.v2, self.source])
+        self.expansion.explicit_source_versions.set([draft])
+
+        lists = self.assert_a_second_rebuild_changes_nothing()
+
+        self.assertEqual(self.ids(lists, 'evaluated_source_versions'), {self.v2.id, self.source.id})
+
+    def test_includes_and_excludes_count_together_for_the_release_that_replaces_recorded_head(self):
+        v3, v4 = self.release('v3'), self.release('v4')
+        self.member.sources.add(v3)
+        excluded = ConceptFactory(parent=self.source, mnemonic='c2').get_latest_version()
+        excluded.sources.add(v3, v4)
+        self.reference([self.member])
+        self.reference([excluded], include=False)
+        self.expansion.evaluated_source_versions.set([self.v2, self.source])
+
+        lists = self.assert_a_second_rebuild_changes_nothing()
+
+        self.assertEqual(self.ids(lists, 'evaluated_source_versions'), {v3.id})
+
+    def test_head_stays_when_no_reference_uses_the_release_recorded_beside_it(self):
+        v3 = self.release('v3')
+        later = ConceptFactory(parent=self.source, mnemonic='c2').get_latest_version()
+        later.sources.add(v3)
+        self.expansion.concepts.set([later])
+        self.reference([later])
+        self.expansion.evaluated_source_versions.set([self.v2, self.source])
+
+        lists = self.assert_a_second_rebuild_changes_nothing()
+
+        self.assertEqual(self.ids(lists, 'evaluated_source_versions'), {self.source.id})
+
+    def test_head_recorded_without_a_release_is_kept(self):
+        # no lock on a release can stand in for it, and the next add still finds what the source has now
+        v3 = self.release('v3')
+        self.member.sources.add(v3)
+        self.added_after_v2(v3)
+        self.expansion.explicit_source_versions.set([self.source])
+
+        lists = self.assert_a_second_rebuild_changes_nothing()
+
+        self.assertEqual(self.ids(lists, 'evaluated_source_versions'), {self.source.id})
+
+    def test_recorded_head_is_kept_for_members_no_release_holds(self):
+        self.added_after_v2()
+        self.expansion.explicit_source_versions.set([self.v2, self.source])
+
+        lists = self.assert_a_second_rebuild_changes_nothing()
+
+        self.assertEqual(self.ids(lists, 'evaluated_source_versions'), {self.v2.id, self.source.id})
+
+    def test_recorded_head_the_owner_cannot_view_is_kept_for_members_no_release_holds(self):
+        self.added_after_v2()
+        self.source.public_access = ACCESS_TYPE_NONE
+        self.source.save()
+        self.expansion.explicit_source_versions.set([self.v2, self.source])
+
+        lists = self.assert_a_second_rebuild_changes_nothing()
+
+        self.assertEqual(self.ids(lists, 'evaluated_source_versions'), {self.v2.id, self.source.id})
+
     def members_split_across_v1_and_v2(self):
         other = ConceptFactory(parent=self.source, mnemonic='c2').get_latest_version()
         self.member.sources.remove(self.v2)

@@ -35,3 +35,9 @@ class ToggleTest(OCLTestCase):
 
         self.assertTrue(toggle_dict['qa-active-default-true'])
         self.assertFalse(toggle_dict['qa-default-active-false'])
+
+    def test_expansion_marks_toggle_is_off_in_production(self):
+        # the web app reads it: the API's own health work has EXPANSION_HEALTH_TOGGLE
+        toggle = Toggle.objects.get(name='EXPANSION_MARKS_TOGGLE')  # as core/fixtures/toggles.json has it
+        envs = ('dev', 'qa', 'demo', 'staging', 'who_staging', 'production')
+        self.assertEqual([env for env in envs if getattr(toggle, env)], ['dev', 'qa', 'staging'])

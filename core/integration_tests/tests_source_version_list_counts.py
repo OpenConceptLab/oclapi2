@@ -91,6 +91,32 @@ class SourceVersionListCountTest(OCLAPITestCase):
             self.assertEqual(response['num_found'], '1', resources)
             self.assertEqual(len(self.join_counts(queries, resources)), 1, resources)
 
+    def test_a_stored_zero_counts_through_the_join_so_the_list_doesnt_end_early(self):
+        concept = ConceptFactory(parent=self.source, mnemonic='c3')
+        mapping = MappingFactory(parent=self.source, from_concept=concept, to_concept=self.concept)
+        self.v1.concepts.add(concept.get_latest_version())
+        self.v1.mappings.add(mapping.get_latest_version())
+        Source.objects.filter(id=self.v1.id).update(active_concepts=0, active_mappings=0)
+
+        for resources in ('concepts', 'mappings'):
+            response, queries = self.get('v1', resources, '?limit=1')
+
+            self.assertEqual(response['num_found'], '2', resources)  # not the page's own rows
+            self.assertEqual(len(response.data), 1, resources)
+            self.assertTrue(response.has_header('next'), resources)
+            self.assertEqual(len(self.join_counts(queries, resources)), 1, resources)
+
+    def test_a_version_without_members_answers_zero(self):
+        empty = OrganizationSourceFactory(mnemonic='MySource', organization=self.org, version='v3', released=True)
+        empty.update_children_counts(sync=True)
+        self.assertEqual((empty.active_concepts, empty.active_mappings), (0, 0))
+
+        for resources in ('concepts', 'mappings'):
+            response, _ = self.get('v3', resources)
+
+            self.assertEqual(response['num_found'], '0', resources)
+            self.assertEqual(response.data, [], resources)
+
     def test_released_versions_lists_are_cached(self):
         for resources in ('concepts', 'mappings'):
             for repo_version in (self.v1, self.v2):
