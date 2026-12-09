@@ -674,9 +674,10 @@ class UnrecordedImportTest(MemberVersionsTestMixin, OCLTestCase):
         self.assertSameUnrecorded(
             all_of_2, alone, {'version': '2.0.0'}, **{'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
 
-    def importing(self, collection, importers, **kwargs):
-        """The members of a build under the rules, by `created_by` when given, whose references import it"""
-        self.collection = OrganizationCollectionFactory(organization=self.source.organization, **kwargs)
+    def importing(self, collection, importers, owner=None, **kwargs):
+        """The members of a build under the rules, by `created_by` when given, whose references import it, of a
+        collection of `owner`'s (an organization), else of the source's organization"""
+        self.collection = OrganizationCollectionFactory(organization=owner or self.source.organization, **kwargs)
         self.expansion = ExpansionFactory(collection_version=self.collection, mnemonic='e1')
         for fields in importers:
             self.reference(**{'valueset': [collection.canonical_url], **kwargs, **fields})
@@ -725,17 +726,20 @@ class UnrecordedImportTest(MemberVersionsTestMixin, OCLTestCase):
                 MemberVersions(self.expansion, evaluation, []), collection, collection.expansion)
             self.assertEqual([version.version for version in imported.versions], ['1.1.0'])
 
-    def test_a_release_the_importing_collection_s_creator_can_t_view(self):
-        """It's neither used nor named"""
+    def test_a_release_the_importing_collection_s_owner_can_t_view(self):
+        """It's neither used nor named. Its owner, not the creator of the collection or its references, decides: a
+        private release of the source's organization is used in that organization's collection"""
         user = UserProfileFactory()
+        owner = OrganizationFactory()
         collection = self.value_set({}, evaluation=OFF)
         collection.expansion.evaluated_source_versions.clear()
         alone = [{'system': None}]
-        self.assertEqual(self.importing(collection, alone, created_by=user), {
-            ('code1', '2.0.0'), ('code2', '2.0.0'), ('code4', '2.0.0')})
+        released = {('code1', '2.0.0'), ('code2', '2.0.0'), ('code4', '2.0.0')}
+        self.assertEqual(self.importing(collection, alone, owner, created_by=user), released)
         Source.objects.filter(id=self.v2.id).update(public_access=ACCESS_TYPE_NONE)
-        self.assertEqual(self.importing(collection, alone, created_by=user), {
+        self.assertEqual(self.importing(collection, alone, owner, created_by=user), {
             ('code1', 'HEAD'), ('code2', 'HEAD'), ('code4', 'HEAD')})
+        self.assertEqual(self.importing(collection, alone, created_by=user), released)
 
     def test_its_references_are_read_by_how_they_name_their_sources(self):
         """However many they are"""

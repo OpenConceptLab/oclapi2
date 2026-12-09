@@ -523,6 +523,9 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
 @app.task
 def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False):
     from core.collections.models import Expansion
+    # queued before a new expansion commits: read once that's ended, and marked started as before_start couldn't
+    Expansion.wait_until_committed(expansion_id)
+    Task.mark_started(seed_children_to_expansion.request.id)
     expansion = Expansion.objects.filter(id=expansion_id).first()
     if expansion:
         was_default = expansion.is_default
@@ -1228,6 +1231,20 @@ def try_job_lock(name):
         with lock_connection.cursor() as cursor:
             cursor.execute('SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))', [name])
             yield cursor.fetchone()[0]
+    finally:
+        lock_connection.close()
+
+
+@contextmanager
+def job_lock(name):
+    """As try_job_lock, but waits for the lock `name`, then holds it until the block ends or its connection closes"""
+    from django.db import connections
+    lock_connection = connections.create_connection(DEFAULT_DB_ALIAS)
+    try:
+        lock_connection.set_autocommit(False)
+        with lock_connection.cursor() as cursor:
+            cursor.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', [name])
+        yield
     finally:
         lock_connection.close()
 
