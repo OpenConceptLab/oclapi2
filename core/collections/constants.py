@@ -73,6 +73,8 @@ VERSION_ALREADY_EXISTS = "Collection version '{}' already exist."
 RELEASE_WAITS_FOR_EXPANSION = "This version's expansion is still being built. Release it once the build has " \
     'finished.'
 RELEASE_WAITS_FOR_REBUILD = "This version's expansion failed to build. Rebuild it, then release the version."
+EXPANSION_MNEMONIC_TAKEN = "This collection version already has an expansion with mnemonic '{}'."
+EXPANSION_MNEMONIC_RESERVED = "'{}' is the mnemonic of this collection version's automatic expansion. Use another one."
 SOURCE_MAPPINGS = 'sourcemappings'
 SOURCE_TO_CONCEPTS = 'sourcetoconcepts'
 TRANSFORM_TO_RESOURCE_VERSIONS = 'resourceversions'  # intentional
@@ -95,6 +97,8 @@ UNRESOLVED_ENTRY_IDS = ('version_id', 'via_versions')
 INTENSIONAL_REFERENCE_RESOURCE_VERSIONS_TOGGLE = 'INTENSIONAL_REFERENCE_RESOURCE_VERSIONS_TOGGLE'
 EXPANSION_LOCKED_REPO_VERSION_TOGGLE = 'EXPANSION_LOCKED_REPO_VERSION_TOGGLE'
 EXPANSION_HEALTH_TOGGLE = 'EXPANSION_HEALTH_TOGGLE'
+# on once every indexing worker waits for the commit before reading a new expansion's build
+EXPANSION_BUILD_QUEUED_IN_TRANSACTION_TOGGLE = 'EXPANSION_BUILD_QUEUED_IN_TRANSACTION_TOGGLE'
 # expansions an API request builds follow the rules FHIR's terminology operations need; FHIR's own always do
 EXPANSION_FHIR_RULES_TOGGLE = 'EXPANSION_FHIR_RULES_TOGGLE'
 # a reference's search options (excludeWildcard and the like, in either spelling) apply to its `q` and never match as
