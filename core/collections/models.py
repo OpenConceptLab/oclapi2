@@ -1798,26 +1798,13 @@ class CollectionReference(models.Model):
                 concept_queryset, mapping_queryset = self.get_concepts(system_version)
             return self.narrow_to_evaluation_codes(concept_queryset, None), mapping_queryset
         system_version = system_version or self.resolve_system_version
-        concept_queryset = self.get_resource_queryset_from_system_and_valueset('concepts', system_version)
+        concept_queryset = self.select_concepts(system_version)
         valueset_versions = self.resolve_valueset_versions
         mapping_queryset = Mapping.objects.none()
 
         if concept_queryset is None:
             return Concept.objects.none(), mapping_queryset
 
-        if self.is_narrowed_away:
-            return Concept.objects.none(), mapping_queryset
-        if self.code:  # not narrowed away: kept, in any case (ExpansionEvaluation.narrowed_to)
-            concept_queryset = self.filter_by_code(concept_queryset, system_version)
-            if self.resource_version:
-                concept_queryset = concept_queryset.filter(version=self.resource_version)
-            elif concept_queryset.count() > 1:
-                concept_queryset = Concept.objects.filter(id=concept_queryset.order_by('-id').first().id)
-        else:
-            concept_queryset = self.narrow_to_evaluation_codes(concept_queryset, system_version)
-
-        if self.should_apply_filter():
-            concept_queryset = self._apply_filters(concept_queryset, Concept, system_version)
         if self.cascade:
             concept_queryset, mapping_queryset = self._apply_cascade(
                 concept_queryset, mapping_queryset, system_version, valueset_versions)
@@ -1829,6 +1816,24 @@ class CollectionReference(models.Model):
             concept_queryset = Concept.objects.none()
 
         return concept_queryset, mapping_queryset
+
+    def select_concepts(self, system_version):
+        """The concepts it selects in a system version and its value sets, by its code and filters, before a cascade
+        or transform: those a cascade starts from. None when it selects nothing"""
+        concept_queryset = self.get_resource_queryset_from_system_and_valueset('concepts', system_version)
+        if concept_queryset is None or self.is_narrowed_away:
+            return None
+        if self.code:  # not narrowed away: kept, in any case (ExpansionEvaluation.narrowed_to)
+            concept_queryset = self.filter_by_code(concept_queryset, system_version)
+            if self.resource_version:
+                concept_queryset = concept_queryset.filter(version=self.resource_version)
+            elif concept_queryset.count() > 1:
+                concept_queryset = Concept.objects.filter(id=concept_queryset.order_by('-id').first().id)
+        else:
+            concept_queryset = self.narrow_to_evaluation_codes(concept_queryset, system_version)
+        if self.should_apply_filter():
+            concept_queryset = self._apply_filters(concept_queryset, Concept, system_version)
+        return concept_queryset
 
     def _apply_transform(self, concept_queryset, mapping_queryset, system_version):
         if self.should_transform_to_latest_version():
@@ -2608,10 +2613,12 @@ class CollectionReference(models.Model):
 
     def get_cascade_walk_versions(self, system_versions, label):
         """The versions labelled `label` its cascade may walk, as _get_viewable_cascade_version picks one per concept
-        it starts from: its system versions', else those of the sources holding what its value sets select"""
+        it starts from: its system versions', else those of the sources holding the concepts it starts from in its
+        value sets (select_concepts, as get_concepts selects them for a cascade: not narrowed)"""
         if system_versions:
             return [walked for version in system_versions for walked in version.versions.filter(version=label)]
-        concepts = self.get_resource_queryset_from_system_and_valueset('concepts')
+        with self.evaluation.narrowed_to(None):
+            concepts = self.select_concepts(self.resolve_system_version)
         if concepts is None:
             return []
         from core.sources.models import Source
