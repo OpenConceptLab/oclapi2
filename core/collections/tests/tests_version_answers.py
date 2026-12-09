@@ -166,7 +166,9 @@ class ReferencePreviewTest(VersionAnswersTestCase):
         self.assertEqual(set(other.concepts.values_list('mnemonic', flat=True)), {'code1', 'code2'})
 
     def test_another_expansion_reads_a_mapping_by_its_own_parameters(self):
-        """A mapping of a private source its creator can't view, held by a public value set: there, as before"""
+        """A mapping reference naming a release of a private source its collection's owner can't view, and a public
+        value set holding a mapping of another source: it selects nothing, under either parameters, never the value
+        set's mappings alone"""
         private = OrganizationSourceFactory(canonical_url='http://example.org/CodeSystem/private')
         release = OrganizationSourceFactory(
             canonical_url=private.canonical_url, mnemonic=private.mnemonic, organization=private.organization,
@@ -184,7 +186,7 @@ class ReferencePreviewTest(VersionAnswersTestCase):
         for parameters in ({}, {'force-system-version': f'{private.canonical_url}|{release.version}'}):
             self.give(**parameters)
             Expansion.objects.get(id=other.id).seed_children(index=False, force_reevaluate=True)
-            self.assertEqual(list(other.mappings.all()), [mapping], parameters)
+            self.assertEqual(list(other.mappings.all()), [], parameters)
 
     def test_another_expansion_reports_a_filter_by_its_own_parameters(self):
         """The filter applies in 1.2.0, which the reference names, and not in 1.0.0, which the default forces"""
