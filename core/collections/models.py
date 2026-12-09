@@ -7,7 +7,6 @@ from operator import or_
 import time
 from contextlib import nullcontext
 
-from celery_once import AlreadyQueued
 from dirtyfields import DirtyFieldsMixin
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
@@ -3504,18 +3503,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if get(settings, 'TEST_MODE', False):
                 index_expansion_concepts(self.id, self.concepts.count(), concept_ids)
             else:
-                task = None
-                try:
-                    task = Task.new(
-                        queue='indexing', user=get_current_authorized_user() or self.updated_by,
-                        name=index_expansion_concepts.__name__
-                    )
-                    index_expansion_concepts.apply_async(
-                        (self.id, self.concepts.count(), concept_ids),
-                        task_id=task.id, queue=task.queue, persist_args=True)
-                except AlreadyQueued:
-                    if task:
-                        task.delete()
+                Task.queue_on_commit(
+                    index_expansion_concepts, (self.id, self.concepts.count(), concept_ids), queue='indexing',
+                    user=get_current_authorized_user() or self.updated_by, persist_args=True)
 
     def index_mappings(self, mapping_ids=None):
         should_run = len(mapping_ids) > 0 if mapping_ids is not None else self.mappings.exists()
@@ -3523,18 +3513,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if get(settings, 'TEST_MODE', False):
                 index_expansion_mappings(self.id, self.mappings.count(), mapping_ids)
             else:
-                task = None
-                try:
-                    task = Task.new(
-                        queue='indexing', user=get_current_authorized_user() or self.updated_by,
-                        name=index_expansion_mappings.__name__
-                    )
-                    index_expansion_mappings.apply_async(
-                        (self.id, self.mappings.count(), mapping_ids),
-                        task_id=task.id, queue=task.queue, persist_args=True)
-                except AlreadyQueued:
-                    if task:
-                        task.delete()
+                Task.queue_on_commit(
+                    index_expansion_mappings, (self.id, self.mappings.count(), mapping_ids), queue='indexing',
+                    user=get_current_authorized_user() or self.updated_by, persist_args=True)
 
     @staticmethod
     def to_ref_list(references):
