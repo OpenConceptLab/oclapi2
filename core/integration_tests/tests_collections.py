@@ -6869,6 +6869,18 @@ class ExportAfterReleaseChangeTest(OCLAPITestCase):
         self.assertEqual(times, 1)
         self.assertFalse(Collection.objects.filter(id=self.version.id).exists())
 
+    def test_an_export_whose_version_is_deleted_while_it_first_waits_writes_nothing(self):
+        def delete_version(_expansion):  # its expansions go with it, which ends the wait
+            Collection.objects.filter(id=self.version.id).delete()
+
+        with patch('core.collections.models.Expansion.wait_until_processed', autospec=True,
+                   side_effect=delete_version), \
+                patch('core.common.tasks.write_export_file') as write_mock:
+            export_collection(self.version.id)  # pylint: disable=no-value-for-parameter
+
+        write_mock.assert_not_called()
+        self.assertFalse(Collection.objects.filter(id=self.version.id).exists())
+
     def test_a_release_during_an_export_deletes_its_file_and_queues_nothing_more(self):
         # the export being made writes itself again from the release
         self.upload_exports()
