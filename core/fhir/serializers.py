@@ -1,5 +1,9 @@
 """Shared fields and resource representations for FHIR repository serializers."""
+from django.db import transaction
+from django.utils import timezone
 from rest_framework.fields import CharField
+
+from core.common.constants import HEAD
 
 SUBSETTED = {'system': 'http://terminology.hl7.org/CodeSystem/v3-ObservationValue', 'code': 'SUBSETTED'}
 
@@ -68,3 +72,56 @@ class FhirRepositorySerializerMixin:
             return False
         self._errors.update({'id': [f'The id must be {instance.mnemonic}, the id of the resource being updated.']})
         return True
+
+    def update_head(self, instance, validated_data, prepare_object):
+        """
+        Saves an update onto the HEAD of the repository whose version `instance` the URL resolved, and returns HEAD and
+        the save's errors. HEAD is the stored HEAD with what the resource says: a field the resource leaves out keeps
+        HEAD's value, not `instance`'s, so an edit made to HEAD since that version stays. HEAD is read for update in the
+        transaction that saves it, so an edit committed meanwhile is the one kept. That includes HEAD's access, which a
+        FHIR resource doesn't carry: a concurrent write that makes HEAD private, or publishes it, isn't undone
+        (persist_changes keep_private and keep_access). Its validation schema is HEAD's, which a FHIR resource can't
+        change, so its concepts aren't revalidated. The resource's id never renames HEAD.
+        """
+        klass, head_id = type(instance), instance.head.id
+        with transaction.atomic():
+            head = klass.objects.select_for_update(no_key=True).get(id=head_id)
+            mnemonic, schema = head.mnemonic, head.custom_validation_schema
+            repo = prepare_object(validated_data, head)
+            repo.mnemonic = mnemonic
+            repo.version = HEAD
+            repo.released = False  # HEAD is never released
+            return repo, klass.persist_changes(
+                repo, self.context['request'].user, schema, keep_private=True, keep_access=True,
+                revalidates_schema=False)
+
+    @staticmethod
+    def as_unreleased_head(repo):
+        """
+        Makes a create's repository the HEAD it saves first, which is never released, and returns whether the version
+        it then makes from it is. That version takes HEAD's revision date (update_version_data), so when it's released
+        and the resource gives no date, HEAD is dated now, as saving a released repository dates it (clean).
+        """
+        released, repo.released = repo.released, False
+        if released and not repo.revision_date:
+            repo.revision_date = timezone.now()
+        return released
+
+    @staticmethod
+    def as_new_version(head, instance, validated_data):
+        """
+        HEAD as it's stored once the update has written it, made into the update's new version (unsaved), so the
+        version says what HEAD says, a concurrent edit since included. Its version label and status (released, retired)
+        are the resource's, else those of the version the URL resolved (`instance`). It's the latest version, and like
+        any new version it starts with no background tasks, member counts or record of removed members.
+        """
+        head.refresh_from_db()
+        head.id = None
+        head.version = validated_data.get('version', instance.version)
+        head.released = validated_data.get('released', instance.released)
+        head.retired = validated_data.get('retired', instance.retired)
+        head.is_latest_version = True
+        head._background_process_ids = []  # pylint: disable=protected-access
+        head.active_concepts = head.active_mappings = None
+        head.last_child_removal_at = None
+        return head
