@@ -4622,23 +4622,27 @@ class AutoExpansionConcurrencyTest(OCLAPITransactionTestCase):
 
 
 class PostCommitDispatchConcurrencyTest(OCLAPITransactionTestCase):
-    """Two seeds of one version whose builds are queued once committed (the toggle off), on separate connections. One
-    test per class, as a transaction test's flush removes the fixtures."""
+    """Two seeds of one version, the first queuing its build once committed (the toggle off), on separate connections.
+    One test per class, as a transaction test's flush removes the fixtures."""
 
     @override_settings(TEST_MODE=False, ES_SYNC=False)
-    @patch.object(Expansion, 'is_build_queued_in_transaction', Mock(return_value=False))
+    @patch.object(Expansion, 'hold_until_committed', Mock())
+    @patch.object(Expansion, 'is_build_queued_in_transaction')
     @patch('core.collections.models.seed_children_to_expansion')
-    def test_a_seed_entering_before_the_first_records_its_build_reuses_it(self, seed_children_mock):
+    def test_a_seed_entering_before_the_first_records_its_build_reuses_it_across_a_toggle_switch(
+            self, seed_children_mock, toggle_mock):
         seed_children_mock.__name__ = 'seed_children_to_expansion'
         collection = OrganizationCollectionFactory()
         collection_v1 = OrganizationCollectionFactory(
             organization=collection.organization, mnemonic=collection.mnemonic, version='v1')
         first_published, first_may_record = threading.Event(), threading.Event()
         expansions = {}
+        toggle_mock.return_value = False
 
         def publish(*args, **kwargs):  # pylint: disable=unused-argument
-            # in the first seed's on_commit callback: committed and published, not yet recorded
+            # in the first seed's on_commit callback: committed and published, not yet recorded. The toggle goes on
             if threading.current_thread().name == 'first':
+                toggle_mock.return_value = True
                 first_published.set()
                 first_may_record.wait(30)
 
@@ -4661,7 +4665,7 @@ class PostCommitDispatchConcurrencyTest(OCLAPITransactionTestCase):
         second = threading.Thread(target=seed, name='second', daemon=True)
         second.start()
         second.join(timeout=1)
-        self.assertTrue(second.is_alive())  # waits for the first seed's dispatch
+        self.assertTrue(second.is_alive())  # waits for the first seed's dispatch, though it reads the toggle on
         first_may_record.set()
         for thread in (first, second):
             thread.join(timeout=30)

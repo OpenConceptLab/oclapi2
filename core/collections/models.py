@@ -4624,13 +4624,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         auto_mnemonic = kwargs.pop('auto_mnemonic', None)
         expansion = cls(**kwargs)
         builds_now = get(settings, 'TEST_MODE', False) or sync
-        queues_in_transaction = not builds_now and cls.is_build_queued_in_transaction()
-        # a seed's build recorded as queued only after commit: another seed waits for that, or for this one to be gone
-        waits_for_dispatch = auto_mnemonic and not builds_now and not queues_in_transaction and \
-            not transaction.get_connection().in_atomic_block
+        # a seed's build is recorded as queued under this lock, however it's queued: another seed waits for that record,
+        # or for this one to be gone. The toggle is read inside it, so seeds on either side of a switch take turns too
+        waits_for_dispatch = auto_mnemonic and not builds_now and not transaction.get_connection().in_atomic_block
         dispatch_lock = job_lock(f'Expansion.dispatch.{expansion.collection_version_id}') if waits_for_dispatch \
             else nullcontext()
         with dispatch_lock, transaction.atomic():  # the atomic block ends first, running queue_build
+            queues_in_transaction = not builds_now and cls.is_build_queued_in_transaction()
             existing = expansion.take_mnemonic(auto_mnemonic)
             if existing:
                 return existing
