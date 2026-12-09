@@ -764,14 +764,13 @@ class OwnerEvaluatesReferencesTest(OCLTestCase):
             self.assertEqual(self.build(collection, mnemonic='autoexpand-HEAD')[0], {'a'})
 
     def test_an_auto_generated_expansion_evaluates_a_cascade_again_when_its_walk_version_is_viewed_otherwise(self):
-        """A public source whose release v1, the cascade's walk version, is private to its organization: its member
-        created the reference, and what it saved (c, and d reached in v1) is read only where the collection's owner
-        views v1 as they do. Elsewhere it's evaluated again, as its owner, who walks nothing"""
+        """A public source whose release v1, the cascade's walk version, holding c, is private to its organization:
+        its member created the reference, and what it saved (c, and d reached in v1) is read only where the
+        collection's owner views v1 as they do. Elsewhere it's evaluated again, as its owner, who walks nothing"""
         public = OrganizationSourceFactory(organization=self.other.organization)
-        ConceptFactory(parent=public, mnemonic='c')
+        ConceptFactory(parent=public, mnemonic='c').sources.add(OrganizationSourceFactory(
+            mnemonic=public.mnemonic, organization=public.organization, version='v1', public_access=ACCESS_TYPE_NONE))
         d = ConceptFactory(parent=public, mnemonic='d')
-        OrganizationSourceFactory(
-            mnemonic=public.mnemonic, organization=public.organization, version='v1', public_access=ACCESS_TYPE_NONE)
         cascade = {'method': 'sourcetoconcepts', 'source_version': 'v1'}
         for owner, members in ((self.other.organization, {'c', 'd'}), (self.organization, {'c'})):
             with self.subTest(owner=owner.mnemonic):
@@ -781,6 +780,24 @@ class OwnerEvaluatesReferencesTest(OCLTestCase):
                 reference.concepts.add(Concept.objects.get(parent=public, mnemonic='c', id=F('versioned_object_id')), d)
                 with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
                     self.assertEqual(self.build(collection, mnemonic='autoexpand-HEAD')[0], members)
+
+    def test_a_cascade_from_a_named_system_checks_only_a_release_holding_its_concept(self):
+        """The named system's release v1 is private to its organization and doesn't hold c, the concept the cascade
+        starts from, so the cascade never walks it: the saved members (c, d) are read, though only the creator views
+        v1"""
+        public = OrganizationSourceFactory(organization=self.other.organization)
+        ConceptFactory(parent=public, mnemonic='c')
+        d = ConceptFactory(parent=public, mnemonic='d')
+        OrganizationSourceFactory(
+            mnemonic=public.mnemonic, organization=public.organization, version='v1', public_access=ACCESS_TYPE_NONE)
+        collection = OrganizationCollectionFactory(organization=self.organization)
+        reference = self.reference(
+            collection, public, code='c', cascade={'method': 'sourcetoconcepts', 'source_version': 'v1'},
+            created_by=self.other_member)
+        reference.concepts.add(Concept.objects.get(parent=public, mnemonic='c', id=F('versioned_object_id')), d)
+
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
+            self.assertEqual(self.build(collection, mnemonic='autoexpand-HEAD')[0], {'c', 'd'})
 
     def test_a_value_set_only_cascade_is_evaluated_again_only_when_its_walk_version_is_viewed_otherwise(self):
         """A cascade from a public value set's members, walked in v1, a release of the public source holding them.

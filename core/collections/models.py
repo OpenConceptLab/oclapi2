@@ -1937,14 +1937,14 @@ class CollectionReference(models.Model):
         mapping_ids = set()
         traversed = []
         viewable_by_version = {}
+        walk_versions = self.get_cascade_walk_versions(concept_queryset, cascade_params['repo_version'])
 
         for concept in concept_queryset:
             concept_uri = drop_version(concept.uri)
             if concept_uri in traversed:
                 continue
             traversed.append(concept_uri)
-            repo_version = self._get_viewable_cascade_version(
-                concept, cascade_params['repo_version'], viewable_by_version)
+            repo_version = self._get_viewable_cascade_version(walk_versions.get(concept.id), viewable_by_version)
             result = concept.cascade(**{**cascade_params, 'repo_version': repo_version})
             concept_ids.update(set(result['concepts'].values_list('id', flat=True)))
             mapping_ids.update(set(result['mappings'].values_list('id', flat=True)))
@@ -1954,14 +1954,23 @@ class CollectionReference(models.Model):
 
         return Concept.objects.filter(id__in=concept_ids), Mapping.objects.filter(id__in=mapping_ids)
 
-    def _get_viewable_cascade_version(self, concept, repo_version, viewable_by_version):
-        """The repo version a cascade walks (named by label, or the reference's system or value set version), if the
-        reference's viewer can view it. A label resolves as the walk would, among the source versions that hold the
-        concept, and must name exactly one. Otherwise None: the walk adds only the concept, as for an unknown label.
-        """
-        if isinstance(repo_version, str):
-            versions = list(concept.sources.filter(version=decode_string(repo_version))[:2])
-            repo_version = versions[0] if len(versions) == 1 else None
+    @staticmethod
+    def get_cascade_walk_versions(concepts, repo_version):
+        """{concept id: the repo version a cascade from it walks}: `repo_version` (the reference's system or value set
+        version), or for a label (its cascade's source_version) the one source version with that label that holds the
+        concept, read for all of them in one query. None for a concept no such version, or more than one, holds"""
+        ids = list(concepts.values_list('id', flat=True))
+        if not isinstance(repo_version, str):
+            return dict.fromkeys(ids, repo_version or None)
+        holders = {}
+        for held in Concept.sources.through.objects.filter(
+                concept_id__in=ids, source__version=decode_string(repo_version)).select_related('source'):
+            holders.setdefault(held.concept_id, []).append(held.source)
+        return {concept_id: versions[0] if len(versions) == 1 else None for concept_id, versions in holders.items()}
+
+    def _get_viewable_cascade_version(self, repo_version, viewable_by_version):
+        """The repo version a cascade from a concept walks (get_cascade_walk_versions), if the reference's viewer can
+        view it. Otherwise None: the walk adds only the concept, as for an unknown label"""
         if not repo_version:
             return None
         key = (repo_version.__class__.__name__, repo_version.id)
@@ -2683,9 +2692,17 @@ class CollectionReference(models.Model):
             versions.append(ConceptContainerModel.resolve_expression_to_version(cascade['omit_if_exists_in'])[0])
         if self.views_otherwise(versions):
             return True
-        # the walk's versions, read only once both view where it starts alike
-        return bool(cascade.get('source_version')) and self.views_otherwise(
-            self.get_cascade_walk_versions(system_versions, decode_string(cascade['source_version'])))
+        if not cascade.get('source_version'):
+            return False
+        # the versions its cascade walks, read only once both view where it starts alike: one per concept it starts
+        # from, as the cascade picks it (get_cascade_walk_versions), from what get_concepts selects for a cascade
+        walked = set()
+        with evaluation.narrowed_to(None):
+            for system_version in system_versions or [self.resolve_system_version]:
+                concepts = self.select_concepts(system_version)
+                if concepts is not None:
+                    walked |= set(self.get_cascade_walk_versions(concepts, cascade['source_version']).values())
+        return self.views_otherwise(walked)
 
     def views_otherwise(self, versions):
         """Whether its creator and its viewer (viewer()) view any of these versions differently"""
@@ -2693,19 +2710,6 @@ class CollectionReference(models.Model):
         return any(
             evaluation.views_as_creator(version, self) != evaluation.can_view(version, self)
             for version in versions if get(version, 'id'))
-
-    def get_cascade_walk_versions(self, system_versions, label):
-        """The versions labelled `label` its cascade may walk, as _get_viewable_cascade_version picks one per concept
-        it starts from: its system versions', else those of the sources holding the concepts it starts from in its
-        value sets (select_concepts, as get_concepts selects them for a cascade: not narrowed)"""
-        if system_versions:
-            return [walked for version in system_versions for walked in version.versions.filter(version=label)]
-        with self.evaluation.narrowed_to(None):
-            concepts = self.select_concepts(self.resolve_system_version)
-        if concepts is None:
-            return []
-        from core.sources.models import Source
-        return list(Source.objects.filter(version=label, concepts__id__in=concepts.values('id')).distinct())
 
     @property
     def collection_or_none(self):
