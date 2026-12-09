@@ -14,7 +14,7 @@ from core.collections.constants import REFERENCE_VALUESET_NOT_EXPANDED, UNRESOLV
 from core.common.constants import HEAD
 from core.common.utils import drop_version, is_canonical_uri, to_parent_uri
 
-RULES_VERSION = 6
+RULES_VERSION = 7
 
 # member classes
 RELEASE = 'release'
@@ -60,7 +60,8 @@ class ExpansionHealth:
         self.collection_version = expansion.collection_version
         # {include reference id: keys of the resolved repo versions its classified members came from}
         self.versions_used_by_reference = {}
-        # repositories of the members a resource-versioned reference names that only HEAD, and no release, holds
+        # repositories of the members a resource-versioned reference names that only HEAD, and no release, holds, and of
+        # those an import evaluated again took from HEAD
         self.pinned_head_repositories = set()
         # {include reference id: the repo versions it resolved to}, filled for the references a classification needs
         self._resolved = {}
@@ -69,6 +70,9 @@ class ExpansionHealth:
         self._system_version_cache, self._valueset_version_cache = {}, {}
         # {concept id: ids of the source versions it's a member in}, for the members classify judges last
         self.member_versions = {}
+        # {id: source version} of those, and {member id: its version}
+        self.membership_versions, self.row_versions = {}, {}
+        self._evaluated_again = {}  # {value set version id: is_evaluated_again}
 
     @cached_property
     def references(self):
@@ -114,13 +118,16 @@ class ExpansionHealth:
             key = (reference.system, reference.resolution_namespace)
             if key not in self._repo_versions:
                 repo_version, _ = Source.resolve_reference_expression(*key) if reference.system else (None, None)
-                version = self.collection_version
-                owner = Q(organization_id=version.organization_id) if version.organization_id else Q(
-                    user_id=version.user_id)
                 self._repo_versions[key] = list(repo_version.active_versions.filter(
-                    Source.get_viewable_versions_criteria(None) | owner)) if repo_version and repo_version.id else []
+                    self.viewable_versions)) if repo_version and repo_version.id else []
             self._pinned_versions[reference_id] = self._repo_versions[key]
         return self._pinned_versions[reference_id]
+
+    @cached_property
+    def viewable_versions(self):
+        """A filter of the source versions the collection's owner can view"""
+        from core.sources.models import Source
+        return self.collection_version.get_owner_viewable_versions_criteria(Source)
 
     @staticmethod
     def version_key(version):
@@ -375,6 +382,15 @@ class ExpansionHealth:
             return None, set()
         holders = [
             version for version in candidates if self.version_key(version) in containments.get(member_id, set())]
+        # none once a removal without FHIR's rules clears versions_apart (Expansion.forget_memberships): an import then
+        # reads as for any expansion, and so does a concept version a reference names, until a build under the rules
+        recorded_in = self.member_versions.get(member_id)
+        if not holders and recorded_in and not is_pinned and candidates and all(
+                self.is_evaluated_again(version, reference_id) for version in candidates):
+            # its own expansion needn't hold what that gave: judged by the source versions its memberships record
+            holders = [self.membership_versions[_id] for _id in recorded_in & self.membership_versions.keys()]
+            self.pinned_head_repositories.update(
+                drop_version(version.uri) for version in holders if version.version == HEAD)
         holder_keys = {self.version_key(version) for version in holders}
         # a resolved one is in HEAD if all its holders are HEAD; a pinned one if HEAD is among them
         in_head = bool(holders) and (any if is_pinned else all)(version.version == HEAD for version in holders)
@@ -418,11 +434,12 @@ class ExpansionHealth:
             self.get_pinned_member_ids(member_rows, attributions))
         released_or_head_ids = self.get_released_or_head_member_ids(
             resource_type, self.get_unheld_member_ids(member_rows, attributions, containments))
-        self.member_versions = self.get_member_versions(resource_type, member_ids)
+        self.read_member_versions(resource_type, members, member_ids)
         classes = {}
         for member in member_rows:
             reference_ids = self.get_selecting_references(
-                sorted(attributions.get(member[1], set())), self.member_versions.get(member[0]))
+                sorted(attributions.get(member[1], set())), self.member_versions.get(member[0]),
+                self.row_versions.get(member[0]))
             judgements = set()
             for reference_id in reference_ids:
                 member_class, holder_keys = self.judge(member, reference_id, containments, released_or_head_ids)
@@ -433,6 +450,15 @@ class ExpansionHealth:
             classes[member[0]] = (
                 self.get_member_class(resource_type, judgements), reference_ids, member[0] == member[1])
         return classes
+
+    def read_member_versions(self, resource_type, members, member_ids):
+        """What the memberships of these members say: member_versions, the source versions those are, and each
+        member's own version"""
+        from core.sources.models import Source
+        self.member_versions = self.get_member_versions(resource_type, member_ids)
+        self.membership_versions = Source.objects.filter(self.viewable_versions).in_bulk(
+            set().union(*self.member_versions.values()))
+        self.row_versions = dict(members.values_list('id', 'version')) if self.member_versions else {}
 
     def get_member_versions(self, resource_type, member_ids=None):
         """{concept id: ids of the source versions it's a member in}, for an expansion that keeps two versions of one
@@ -448,16 +474,38 @@ class ExpansionHealth:
             versions.setdefault(concept_id, set()).add(version_id)
         return versions
 
-    def get_selecting_references(self, reference_ids, version_ids):
-        """Of the references a member is attributed to, those that resolved to a version it's a member in, when it
-        records its versions and some did: a member a reference took from the older version it names is judged by
-        that reference, not by one that resolved to a newer version without it"""
+    @cached_property
+    def imports(self):
+        """The value sets its references import, as a build under FHIR's rules reads them (ValueSetImports)"""
+        from core.collections.evaluation import ExpansionEvaluation
+        from core.collections.models import ValueSetImports
+        return ValueSetImports(
+            ExpansionEvaluation(fhir_rules=True), self.collection_version, self.expansion.parameters)
+
+    def is_evaluated_again(self, version, reference_id):
+        """Whether the build evaluated this value set version again for the reference under FHIR's rules rather than
+        read its default expansion as it was: then that expansion needn't hold what the reference took. As the build
+        recorded it; for one built before it did, as a build now would (ValueSetImports.is_stable)"""
+        if self.version_key(version)[0] != 'collection':
+            return False
+        if self.expansion.evaluated_again is not None:  # as its build recorded
+            return version.id in self.expansion.evaluated_again.get(str(reference_id), [])
+        if version.id not in self._evaluated_again:
+            stored = self.imports.default_expansion(version)
+            self._evaluated_again[version.id] = bool(stored) and not self.imports.is_stable(version, stored)
+        return self._evaluated_again[version.id]
+
+    def get_selecting_references(self, reference_ids, version_ids, resource_version):
+        """Of the references a member is attributed to, those that resolved to a version it's a member in or that
+        name its concept version, when it records its versions and some did: a member a reference took from the older
+        version it names is judged by that reference, not by one that resolved to a newer version without it"""
         if not version_ids:
             return reference_ids
         selecting = [
             reference_id for reference_id in reference_ids if any(
                 self.version_key(version) == ('source', version_id)
-                for version in self._resolved.get(reference_id, []) for version_id in version_ids)]
+                for version in self._resolved.get(reference_id, []) for version_id in version_ids) or
+            self.include_references[reference_id].resource_version == resource_version]
         return selecting or reference_ids
 
     def get_repository_versions(self):

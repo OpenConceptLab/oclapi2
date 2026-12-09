@@ -109,6 +109,9 @@ class ReferenceConversionsTest(OCLAPITestCase):
             public_access=ACCESS_TYPE_NONE)
         concept.sources.add(release)
         reference = self.add(concept.uri)
+        # recorded by an expansion built as the reference's creator, before the owner rule: the collection's owner
+        # can't view it, and this editor can't either
+        self.head().expansion.explicit_source_versions.add(release)
         editor = UserProfileFactory()
         self.collection.organization.members.add(editor)
 

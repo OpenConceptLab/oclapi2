@@ -26,7 +26,6 @@ from core.sources.constants import CONTENT_TYPE_SUPPLEMENT
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.users.models import UserProfile
-from core.users.tests.factories import UserProfileFactory
 
 VALUE_SET = 'http://example.org/ValueSet/imported'
 OTHER_SYSTEM = 'http://example.org/CodeSystem/other'
@@ -326,16 +325,14 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
         self.assertEqual(self.build(on()), {'code2', 'code3'})  # stored: code1, from 1.0.0 only
         self.assertEqual(self.build(on(), **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'}), set())
 
-    def test_a_stored_build_evaluates_a_private_import_again_as_its_references_creators(self):
-        """Outside a request an import evaluated again is evaluated as the stored build is, for what its references'
-        creators can view; at request time, for the caller"""
-        member = UserProfileFactory()
-        self.organization.members.add(member)
+    def test_a_stored_build_evaluates_a_private_import_again_as_its_collections_owner(self):
+        """Outside a request an import evaluated again is evaluated as the stored build is, for what its collections'
+        owner, the organization, can view, though its references have no creator; at request time, for the caller"""
         Source.objects.filter(id__in=[self.source.id, self.v100.id, self.v120.id]).update(
             public_access=ACCESS_TYPE_NONE)
         Collection.objects.filter(id=self.value_set_version.id).update(public_access=ACCESS_TYPE_NONE)
-        CollectionReference.objects.filter(
-            collection__in=[self.value_set_version, self.collection]).update(created_by=member)
+        self.assertFalse(CollectionReference.objects.filter(
+            collection__in=[self.value_set_version, self.collection], created_by__isnull=False).exists())
         system_version = {'system-version': f'{CODE_SYSTEM}|1.2.0'}
         self.assertEqual(self.build(on(), **system_version), {'code1', 'code2', 'code3'})
         with ExpansionEvaluation(fhir_rules=True).at_request_time(30) as evaluation:
@@ -368,13 +365,10 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
             self.assertEqual(len(evaluation.imports), 1)  # evaluated once for both
         self.assertEqual(Expansion.objects.count(), expansions)
 
-    def test_a_build_evaluates_a_private_import_again_as_its_importer_s_creator_views_it(self):
-        """Not at request time: the import, private, is evaluated again in a rollback that answers no caller, so its
-        importing reference's creator, a member of its organization, is who views what it finds"""
-        creator = UserProfileFactory()
-        self.organization.members.add(creator)
+    def test_a_build_evaluates_a_private_import_again_as_its_importer_s_owner_views_it(self):
+        """Not at request time: the import, private, is evaluated again in a rollback that answers no caller, so the
+        importing collection's owner, its organization, is who views what it finds; its references have no creator"""
         Collection.objects.filter(id=self.value_set_version.id).update(public_access=ACCESS_TYPE_NONE)
-        CollectionReference.objects.filter(collection=self.collection).update(created_by=creator)
         self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2', 'code3'})
 
     def test_at_request_time_an_import_is_kept_for_the_codes_it_is_narrowed_to(self):
