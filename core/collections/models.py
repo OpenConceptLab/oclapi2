@@ -828,6 +828,13 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         result = Expansion.changelog(expansion1, expansion2, verbosity)
         return Collection._with_version_meta_uris(result, version1, version2)
 
+    def get_owner_viewable_versions_criteria(self, klass):
+        """A filter of klass's repo versions this collection's owner can view: publicly viewable ones (their HEAD public
+        too) and the owner's own. What OCL records for the collection's expansions names no other's private one"""
+        owner = models.Q(organization_id=self.organization_id) if self.organization_id else models.Q(
+            user_id=self.user_id)
+        return klass.get_viewable_versions_criteria(None) | owner
+
     def get_reference_systems(self, expression):
         """
         (reference, the code system version it resolves to now) for each of this version's references with that
@@ -1067,6 +1074,7 @@ class MemberVersions:
         self.captured = []  # (version, ids of the concepts it added) for each include while undecided
         self.heads = {}  # source: its HEAD's id
         self.imports = {}  # value set version id: its ImportedValueSet
+        self.evaluated_again = {}  # reference id: the ids of the value set versions it read evaluated again
         if expansion.versions_apart or evaluation.knows_fhir_rules or self.versions_match or any(
                 reference.valueset for reference in references):
             self.decide()
@@ -1161,10 +1169,34 @@ class MemberVersions:
             version.references.exclude(id__in=self.given_ids).exists())
 
     def finish(self):
-        """Of a whole build that met nothing the rules could change, records whether it followed them"""
-        if self.on is None and not self.evaluation.is_request_time and self.is_whole:
-            built_under = False if self.evaluation.fhir_rules else None
-            if self.expansion.versions_apart is not built_under:
+        """Records how the build went, for health (Expansion.built_under_fhir_rules, evaluated_again). A whole build
+        sets both. An add of references under other rules than the members' makes the first not known, and records the
+        second for references that have no record: one the build recorded keeps it, as its members are that build's.
+        A removal's re-add (is_add False, on either path) changes neither. A whole build that met nothing the rules
+        could change also records whether it kept versions apart"""
+        if self.evaluation.is_request_time:
+            return
+        expansion = self.expansion
+        again = {reference_id: sorted(ids) for reference_id, ids in self.evaluated_again.items()}
+        fields = {}
+        if self.is_whole:
+            fields = {'built_under_fhir_rules': bool(self.evaluation.fhir_rules), 'evaluated_again': again}
+        elif self.is_add and self.given_ids:  # an add that brought references in
+            # the rules its version parameters followed, if it asked (Expansion.add_references): its memberships may
+            # follow OCL's own, as an edit of one built without them does (MemberVersions.decide)
+            followed = bool(self.evaluation.fhir_rules) if self.evaluation.knows_fhir_rules else None
+            if followed is not None and expansion.built_under_fhir_rules not in (None, followed):
+                fields['built_under_fhir_rules'] = None
+            if expansion.evaluated_again is not None and set(again) - set(expansion.evaluated_again):
+                fields['evaluated_again'] = {**again, **expansion.evaluated_again}
+        fields = {name: value for name, value in fields.items() if getattr(expansion, name) != value}
+        if fields:
+            for name, value in fields.items():
+                setattr(expansion, name, value)
+            Expansion.objects.filter(id=expansion.id).update(**fields)
+        if self.is_whole and self.on is None:
+            built_under = False if expansion.built_under_fhir_rules else None
+            if expansion.versions_apart is not built_under:
                 self.set_versions_apart(built_under)
 
     def set_versions_apart(self, value):
@@ -1393,6 +1425,9 @@ class MemberVersions:
                 if key not in self.imports:
                     self.imports[key] = ImportedValueSet(self, version, expansion, imports)
                 found.append(self.imports[key])
+                read = self.evaluated_again.setdefault(str(reference.id), set())  # one read as it was is recorded too
+                if expansion.id is None:  # an EvaluatedImport: evaluated again, not read as it was
+                    read.add(version.id)
         return found
 
     def import_versions(self, reference):
@@ -2838,12 +2873,14 @@ class CollectionReference(models.Model):
             'include': self.include, 'reason': REFERENCE_FILTER_NOT_APPLIED, 'filter': self.unapplied_filters
         }
 
-    def to_unresolved_system(self, parameter):
-        """As unresolved by a version parameter's entry, which names no version that exists"""
-        return {
+    def to_unresolved_system(self, parameter=None):
+        """The entry a build records when it couldn't resolve the reference's code system version; with `parameter`, as
+        unresolved by that version parameter's entry, which names no version that exists"""
+        entry = {
             'url': self.system, 'namespace': self.resolution_namespace, 'version': self.version,
-            'type': 'reference.system', 'parameter': parameter
+            'type': 'reference.system'
         }
+        return entry if parameter is None else {**entry, 'parameter': parameter}
 
     def to_unresolved_resource_version(self):
         return {
@@ -3474,10 +3511,17 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     # which rules it was built under (MemberVersions). Null: not FHIR's. False: FHIR's, with one
     # version of each source. True: FHIR's, with its concept members recorded by source version (ConceptMembership)
     versions_apart = models.BooleanField(null=True, blank=True)
+    # whether its members came from builds under FHIR's rules (True) or OCL's own (False), as its last whole build
+    # recorded (MemberVersions.finish). Null: not known (an add under other rules, or older): versions_apart says
+    built_under_fhir_rules = models.BooleanField(null=True, blank=True)
+    # {reference id: the value set versions its build under FHIR's rules evaluated again for it, rather than read their
+    # default expansions as they were (ValueSetImports.expansion_of)}. Null: not recorded (built before it was)
+    evaluated_again = models.JSONField(null=True, blank=True)
     # when the build it's processing for was known to be queued (record_build_queued); cleared as a build starts or ends
     build_queued_at = models.DateTimeField(null=True, blank=True)
     SEPARATELY_WRITTEN_FIELDS = (
-        *HEALTH_FIELDS, 'deleted_locked_repo_versions', 'build_failed_at', 'versions_apart', 'build_queued_at')
+        *HEALTH_FIELDS, 'deleted_locked_repo_versions', 'build_failed_at', 'versions_apart', 'build_queued_at',
+        'built_under_fhir_rules', 'evaluated_again')
 
     @property
     def is_head(self):
@@ -4141,22 +4185,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 if _system_version:
                     ref_system_versions.append(_system_version)
                 elif ref.system:
-                    unresolved_repo_versions.append(
-                        {
-                            'url': ref.system,
-                            'namespace': ref.resolution_namespace,
-                            'version': ref.version,
-                            'type': 'reference.system'
-                        }
-                    )
+                    unresolved_repo_versions.append(ref.to_unresolved_system())
             if ref_system_versions:
                 ref_system_versions = list(set(ref_system_versions))
             if evaluation and ref.system and ref_system_versions and all(map(evaluation.hides, ref_system_versions)):
                 # at request time, versions its caller can't view are answered as not found
                 ref_system_versions = []
-                unresolved_repo_versions.append({
-                    'url': ref.system, 'namespace': ref.resolution_namespace, 'version': ref.version,
-                    'type': 'reference.system'})
+                unresolved_repo_versions.append(ref.to_unresolved_system())
             elif evaluation:
                 ref_system_versions = [version for version in ref_system_versions if not evaluation.hides(version)]
             if version_rules:  # checked against the versions it uses, once those it may not view are left out
@@ -5031,11 +5066,27 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         return VersionRules.of(
             self, ExpansionEvaluation(), system_version_differs=True, falls_back=self.system_versions_that_fall_back)
 
+    @cached_property
+    def built_version_rules(self):
+        """version_rules as its builds applied them, whatever the switch says now: FHIR's or OCL's own, as
+        built_under_fhir_rules records. Not known, FHIR's for one that keeps them (versions_apart), else as the switch
+        says"""
+        if self.built_under_fhir_rules is None:
+            fhir_rules = True if self.versions_apart is not None else None
+        else:
+            fhir_rules = self.built_under_fhir_rules
+        return VersionRules.of(
+            self, ExpansionEvaluation(fhir_rules=fhir_rules),
+            system_version_differs=True, falls_back=self.system_versions_that_fall_back)
+
     def get_source_versions_given(self, reference):
         """The source version FHIR's rules gave a reference when this was built, as recorded: by a version parameter ([]
-        when it named none that existed), or by the wildcard it names. None when they gave it none: neither applies, or
-        it was built without them"""
-        rule = self.version_rules.rule_for(reference) if self.version_rules else None
+        when it named none that existed), or by the wildcard it names ([] when the build recorded it as naming none, as
+        one without the rules does). None when nothing recorded says: neither applies, or the version is gone"""
+        if reference.names_wildcard_version and self.is_unresolved_system(reference):
+            return []  # what the build recorded, whatever the switch or a parameter says now
+        rules = self.built_version_rules
+        rule = rules.rule_for(reference) if rules else None
         if rule:
             if reference.to_unresolved_system(rule.entry) in (self.unresolved_repo_versions or []):
                 return []
@@ -5045,9 +5096,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 if version.repository_key == key and version_matches(rule.spec, version.version)]
             if recorded:
                 return recorded
-        picked = reference.get_kept_wildcard_version(
-            self.recorded_explicit_source_versions) if reference.names_wildcard_version else None
-        return [picked] if picked and reference.evaluation.fhir_rules else None
+        if not reference.names_wildcard_version:
+            return None
+        picked = reference.get_kept_wildcard_version(self.recorded_explicit_source_versions)
+        return [picked] if picked else None
+
+    def is_unresolved_system(self, reference):
+        """Whether the build recorded the reference's code system version as naming none, as a build without FHIR's
+        rules records a wildcard"""
+        return reference.to_unresolved_system() in (self.unresolved_repo_versions or [])
 
     def get_source_versions_resolved_by(self, reference, repo_version):
         """The source versions of repo_version's repository this expansion recorded for the reference"""
