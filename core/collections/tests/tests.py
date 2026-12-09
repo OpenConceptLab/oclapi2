@@ -4621,6 +4621,58 @@ class AutoExpansionConcurrencyTest(OCLAPITransactionTestCase):
         seed_children_to_expansion_mock.assert_called_once()
 
 
+class PostCommitDispatchConcurrencyTest(OCLAPITransactionTestCase):
+    """Two seeds of one version whose builds are queued once committed (the toggle off), on separate connections. One
+    test per class, as a transaction test's flush removes the fixtures."""
+
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
+    @patch.object(Expansion, 'is_build_queued_in_transaction', Mock(return_value=False))
+    @patch('core.collections.models.seed_children_to_expansion')
+    def test_a_seed_entering_before_the_first_records_its_build_reuses_it(self, seed_children_mock):
+        seed_children_mock.__name__ = 'seed_children_to_expansion'
+        collection = OrganizationCollectionFactory()
+        collection_v1 = OrganizationCollectionFactory(
+            organization=collection.organization, mnemonic=collection.mnemonic, version='v1')
+        first_published, first_may_record = threading.Event(), threading.Event()
+        expansions = {}
+
+        def publish(*args, **kwargs):  # pylint: disable=unused-argument
+            # in the first seed's on_commit callback: committed and published, not yet recorded
+            if threading.current_thread().name == 'first':
+                first_published.set()
+                first_may_record.wait(30)
+
+        def seed():
+            try:
+                version = Collection.objects.get(id=collection_v1.id)
+                expansions[threading.current_thread().name] = Expansion.persist(
+                    index=False, collection_version=version, auto_mnemonic='autoexpand-v1',
+                    created_by_id=version.created_by_id, updated_by_id=version.created_by_id)
+            finally:
+                connection.close()
+
+        seed_children_mock.apply_async.side_effect = publish
+        first = threading.Thread(target=seed, name='first', daemon=True)
+        first.start()
+        self.assertTrue(first_published.wait(30))
+        committed = Expansion.objects.get(collection_version_id=collection_v1.id)
+        self.assertTrue(committed.is_processing)
+        self.assertIsNone(committed.build_queued_at)
+        second = threading.Thread(target=seed, name='second', daemon=True)
+        second.start()
+        second.join(timeout=1)
+        self.assertTrue(second.is_alive())  # waits for the first seed's dispatch
+        first_may_record.set()
+        for thread in (first, second):
+            thread.join(timeout=30)
+        self.assertFalse(first.is_alive() or second.is_alive())
+
+        self.assertEqual(list(collection_v1.expansions.values_list('mnemonic', flat=True)), ['autoexpand-v1'])
+        self.assertEqual(expansions['first'].id, expansions['second'].id)
+        seed_children_mock.apply_async.assert_called_once()
+        self.assertIsNotNone(Expansion.objects.get(id=expansions['first'].id).build_queued_at)
+
+
 class ExpansionBuildWaitTest(OCLAPITransactionTestCase):
     """A build queued inside the transaction making its expansion, run on another connection. One test per class, as a
     transaction test's flush removes the fixtures."""

@@ -1235,6 +1235,20 @@ def try_job_lock(name):
         lock_connection.close()
 
 
+@contextmanager
+def job_lock(name):
+    """As try_job_lock, but waits for the lock `name`, then holds it until the block ends or its connection closes"""
+    from django.db import connections
+    lock_connection = connections.create_connection(DEFAULT_DB_ALIAS)
+    try:
+        lock_connection.set_autocommit(False)
+        with lock_connection.cursor() as cursor:
+            cursor.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', [name])
+        yield
+    finally:
+        lock_connection.close()
+
+
 @app.task(base=QueueOnceCustomTask, once=POST_IMPORT_COUNTS_ONCE, ignore_result=True, reject_on_worker_lost=True)
 def post_import_update_resource_counts():
     with try_job_lock(POST_IMPORT_COUNTS_LOCK) as acquired:

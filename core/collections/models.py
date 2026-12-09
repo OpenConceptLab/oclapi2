@@ -55,7 +55,7 @@ from core.common.models import ConceptContainerModel, BaseResourceModel
 from core.common.search import CustomESSearch
 from core.common.tasks import seed_children_to_expansion, batch_index_resources, index_expansion_concepts, \
     index_expansion_mappings, readd_references_to_expansion_on_references_removal, compute_expansion_health, \
-    refresh_reference_results
+    refresh_reference_results, job_lock
 from core.common.utils import drop_version, to_owner_uri, generate_temp_version, es_id_in, \
     get_resource_class_from_resource_name, to_snake_case, \
     es_to_pks, id_batches, split_list_by_condition, decode_string, is_canonical_uri, encode_string, \
@@ -4624,7 +4624,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         auto_mnemonic = kwargs.pop('auto_mnemonic', None)
         expansion = cls(**kwargs)
         builds_now = get(settings, 'TEST_MODE', False) or sync
-        with transaction.atomic():
+        queues_in_transaction = not builds_now and cls.is_build_queued_in_transaction()
+        # a seed's build recorded as queued only after commit: another seed waits for that, or for this one to be gone
+        waits_for_dispatch = auto_mnemonic and not builds_now and not queues_in_transaction and \
+            not transaction.get_connection().in_atomic_block
+        dispatch_lock = job_lock(f'Expansion.dispatch.{expansion.collection_version_id}') if waits_for_dispatch \
+            else nullcontext()
+        with dispatch_lock, transaction.atomic():  # the atomic block ends first, running queue_build
             existing = expansion.take_mnemonic(auto_mnemonic)
             if existing:
                 return existing
@@ -4652,7 +4658,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     seed_children_to_expansion.apply_async(
                         (expansion.id, index), queue=task.queue, task_id=task.id, persist_args=True)
                     expansion.record_build_queued()  # only once it's published
-                if cls.is_build_queued_in_transaction():
+                if queues_in_transaction:
                     # never committed without its build, which waits for the commit (no worker on older code does)
                     expansion.hold_until_committed()
                     queue_build()
