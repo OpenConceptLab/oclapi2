@@ -2129,6 +2129,14 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         return bool(get(user, 'is_staff') or self.is_publicly_viewable or (user and (self.user_id == user.id or (
             self.organization_id and self.organization.members.filter(id=user.id).exists()))))
 
+    def can_be_viewed_by(self, viewer):
+        """can_view_all_content for a user or an org (a collection's owner evaluating its references): an org views
+        public versions and its own"""
+        from core.orgs.models import Organization
+        if isinstance(viewer, Organization):
+            return self.is_publicly_viewable or self.organization_id == viewer.id
+        return self.can_view_all_content(viewer)
+
     @classmethod
     def resolve_expression_to_version(cls, expression, namespace=None):
         """`namespace` is the namespace of an expression that doesn't name its own (a dict without the key, or a url)"""
