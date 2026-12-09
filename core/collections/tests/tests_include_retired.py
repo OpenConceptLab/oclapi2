@@ -104,6 +104,6 @@ class ComposeDetailsMigrationTest(SimpleTestCase):
         """Reversed, a migration's operations run last first: the reverse's own timeout is its last operation"""
         lock = "SET LOCAL lock_timeout = '300ms'"
         operations = importlib.import_module(
-            'core.collections.migrations.0082_value_set_compose_details').Migration.operations
+            'core.collections.migrations.0085_value_set_compose_details').Migration.operations
         self.assertEqual((operations[0].sql, operations[0].reverse_sql), (lock, RunSQL.noop))
         self.assertEqual((operations[-1].sql, operations[-1].reverse_sql), (RunSQL.noop, lock))

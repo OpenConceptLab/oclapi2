@@ -17,6 +17,7 @@ from core.common.utils import is_canonical_uri, decode_string, drop_version, spl
 from core.side_effects import refusing_side_effects, refuse, DeadlineExceeded, current_deadline
 from core.toggles.models import Toggle
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
+from core.users.constants import USER_OBJECT_TYPE
 
 
 class EvaluationTooCostly(Exception):
@@ -95,7 +96,7 @@ class ExpansionEvaluation:
     own version rules.
 
     caller: the user a request-time evaluation answers. What it resolves and what each reference finds is what they
-    can view, not what the reference's creator can. None, or an anonymous user: public content only.
+    can view, not what the reference's collection's owner can. None, or an anonymous user: public content only.
 
     at_request_time() opens it for one request.
 
@@ -126,7 +127,7 @@ class ExpansionEvaluation:
         self.supplement_uses = {}
         self.found_supplements = {}  # (entry named or declared, viewer id): the supplement version it names, or None
         self.own_expansion_ids = set()  # those built under it at request time (Expansion.build_at_request_time)
-        self.viewable = {}  # (version class, version id, viewer id): what can_view answered while it's open
+        self.viewable = {}  # (version class, version id, viewer key): what can_view answered while it's open
         # expansion id: (the version parameters, the codes it's narrowed to) it was built under at request time under it
         self.built = {}
         # (collection version id, parameters, the codes it's narrowed to): an import evaluated at request time under it
@@ -165,8 +166,8 @@ class ExpansionEvaluation:
         deadline of its own, as when an expansion built outside a request evaluates an import
         (ValueSetImports): one it opens within still applies. Not `for_caller`, it answers no caller, as when
         an expansion built outside a request evaluates in it only so that nothing is kept (that case too): what each
-        reference finds is what its creator can view, as outside a request, and nothing is hidden or refused for the
-        caller.
+        reference finds is what its collection's owner can view, as outside a request, and nothing is hidden or
+        refused for the caller.
         """
         outer = current_deadline()  # one this opens within: its own can't end later
         outer_answers = self.answers_caller
@@ -288,24 +289,24 @@ class ExpansionEvaluation:
                 'At request time only an expansion built under the evaluation is evaluated (build_at_request_time)')
 
     def viewer(self, reference):
-        """Who what a reference finds must be viewable by: its creator, or at request time for its caller the caller"""
-        return self.caller if self.answers_caller else reference.created_by
+        """Who what a reference finds must be viewable by: its evaluator (CollectionReference.evaluator, its
+        collection's owner), or at request time for its caller the caller"""
+        return self.caller if self.answers_caller else reference.evaluator
 
     def can_view(self, version, reference=None):
         """Whether what's found in a repo version may reach whom it answers: the reference's viewer (viewer()), or
         with none the caller, read once per version and viewer. A subclass with content of its own can let its own
         versions through"""
-        viewer_id = getattr(self.caller, 'id', None) if reference is None else self.viewer_id(reference)
-        key = (type(version).__name__, version.id, viewer_id)
+        viewer_key = self.caller_key if reference is None else self.viewer_key(reference)
+        key = (type(version).__name__, version.id, viewer_key)
         if key not in self.viewable:
-            self.viewable[key] = version.can_view_all_content(
-                self.caller if reference is None else self.viewer(reference))
+            self.viewable[key] = version.can_be_viewed_by(self.caller if reference is None else self.viewer(reference))
         return self.viewable[key]
 
     def can_build(self, collection_version):
         """Whether a collection version may be built at request time: its caller can view it, as the API's views
         ask (has_view_access); with no caller to answer (at_request_time's for_caller), any its references reached as
-        their creators view them. A subclass with content of its own can let its own value sets through"""
+        their collections' owners view them. A subclass with content of its own can let its own value sets through"""
         return not self.answers_caller or collection_version.has_view_access(self.caller)
 
     def hides(self, version):
@@ -313,9 +314,23 @@ class ExpansionEvaluation:
         and the expansion records it as unresolved, not as a version it was evaluated in"""
         return self.answers_caller and bool(getattr(version, 'id', None)) and not self.can_view(version)
 
-    def viewer_id(self, reference):
-        """viewer()'s id, None for anonymous, without loading a creator"""
-        return getattr(self.caller, 'id', None) if self.answers_caller else reference.created_by_id
+    def views_as_creator(self, version, reference):
+        """Whether a reference's creator, who OCL evaluated it as before its collection's owner, can view a version,
+        read once per version and creator"""
+        creator_key = (USER_OBJECT_TYPE, reference.created_by_id) if reference.created_by_id else None
+        key = (type(version).__name__, version.id, creator_key)
+        if key not in self.viewable:
+            self.viewable[key] = version.can_be_viewed_by(reference.created_by)
+        return self.viewable[key]
+
+    def viewer_key(self, reference):
+        """viewer() as a key, None for anonymous, without loading it (CollectionReference.evaluator_key)"""
+        return self.caller_key if self.answers_caller else reference.evaluator_key
+
+    @property
+    def caller_key(self):
+        """Its caller as a viewer_key"""
+        return (USER_OBJECT_TYPE, self.caller.id) if self.caller else None
 
     @cached_property
     def fhir_rules(self):
@@ -524,7 +539,7 @@ class CodeReferenceBatch:
         # source that isn't case-sensitive, so neither is asked about a code that has an exact match
         self.evaluation = evaluation
         self.references = []  # (reference, the source versions it's evaluated in), in order
-        self.viewable = {}  # (version id, viewer id): whether the viewer can view all of the version
+        self.viewable = {}  # (version id, viewer key): whether the viewer can view all of the version
         self.searched = {}  # version id: the codes it was searched for exactly
         self.folded = {}  # version id: the codes with no exact match it was searched for ignoring case
         self.ignore_case = {}  # version id: whether its codes are matched ignoring case (ignores_case)
@@ -561,7 +576,7 @@ class CodeReferenceBatch:
         return results
 
     def can_view(self, version, reference):
-        key = (version.id, reference.evaluation.viewer_id(reference))
+        key = (version.id, reference.evaluation.viewer_key(reference))
         if key not in self.viewable:
             self.viewable[key] = reference.evaluation.can_view(version, reference)
         return self.viewable[key]
@@ -572,7 +587,8 @@ class CodeReferenceBatch:
         return self.evaluation is not None and not self.evaluation.keeps_code(code)
 
     def evaluate(self):
-        """[(reference, its source versions, the ids of the concepts it finds)], in the order added"""
+        """[(reference, its source versions its viewer can view, the ids of the concepts it finds)], in the order added:
+        one with none it can view is evaluated in none, so isn't resolved"""
         needed = {}
         for reference, versions in self.references:
             for version in versions:
@@ -589,11 +605,14 @@ class CodeReferenceBatch:
                 # every code it was searched for that has no exact match, at once
                 self.search_folded(version, {
                     code for code in self.searched[version.id] - folded if (version.id, code) not in self.found})
-        return [  # a code narrowed away finds nothing, though a search under another narrowing found it
-            (reference, versions, set() if self.narrowed_out(decode_string(reference.code)) else {
-                self.found[key] for key in ((version.id, decode_string(reference.code)) for version in versions)
-                if key in self.found and self.viewable[(key[0], reference.evaluation.viewer_id(reference))]})
-            for reference, versions in self.references]
+        results = []
+        for reference, versions in self.references:
+            viewable = [version for version in versions if self.can_view(version, reference)]
+            # a code narrowed away finds nothing, though a search under another narrowing found it
+            results.append((reference, viewable, set() if self.narrowed_out(decode_string(reference.code)) else {
+                self.found[key] for key in ((version.id, decode_string(reference.code)) for version in viewable)
+                if key in self.found}))
+        return results
 
     def ignores_case(self, version):
         """
@@ -619,7 +638,7 @@ class CodeReferenceBatch:
         return [
             (version, self.found[(version.id, code)]) for version in versions
             if (version.id, code) in self.found and self.viewable.get(
-                (version.id, reference.evaluation.viewer_id(reference)))]
+                (version.id, reference.evaluation.viewer_key(reference)))]
 
     def search(self, version, codes):
         """Each code's concept in the version, exactly: the newest, if it holds more than one"""
