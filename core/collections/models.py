@@ -2377,7 +2377,7 @@ class CollectionReference(models.Model):
                 not self.evaluation.can_view(version, self):
             return {}
         cache = self.__dict__.setdefault('_filter_supplements', {})  # by evaluation too: each names its own
-        key = (self.evaluation, version.id, self.evaluation.viewer_id(self))
+        key = (self.evaluation, version.id, self.evaluation.viewer_key(self))
         if key not in cache:
             found = {}
             for use in self.evaluation.supplements_for(version, self.collection if self.collection_id else None):
