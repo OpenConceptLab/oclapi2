@@ -161,6 +161,9 @@ def export_collection(self, version_id):
         if not version.wait_until_exportable():
             logger.info('Not exporting collection version %s: its expansion failed to build', version.version)
             return
+        if not Collection.objects.filter(id=version.id).first():  # deleted while waiting, which ends the wait
+            logger.info('Not exporting collection version %s: it was deleted meanwhile', version.version)
+            return
         logger.info('Found collection version %s.  Beginning export...', version.version)
         write_export_file(
             version,
