@@ -933,8 +933,8 @@ class TaskSerializerTest(OCLTestCase):
             'dependencies': [],
             'subtask_ids': [],
             'initial_summary': {
-                'total': 5, 'processed': 5, 'created': 5, 'updated': 0, 'deleted': 0, 'existing': 0,
-                'failed': 0, 'permission_denied': 0, 'unchanged': 0, 'failures': [], 'dependencies': [],
+                'total': 9, 'processed': 9, 'created': 3, 'updated': 2, 'deleted': 1, 'existing': 0,
+                'failed': 1, 'permission_denied': 1, 'unchanged': 1, 'failures': ['one'], 'dependencies': ['a'],
             },
         }
         task = Task(
@@ -948,7 +948,9 @@ class TaskSerializerTest(OCLTestCase):
             data = TaskDetailSerializer(task, context={'request': request}).data
 
         self.assertEqual(data['state'], STARTED)  # reassigned from the import task's PENDING state
-        self.assertEqual(data['summary']['total'], 5)
+        self.assertEqual(data['summary'], {
+            'total': 9, 'processed': 9, 'created': 3, 'updated': 2, 'deleted': 1, 'exists': 0, 'failed': 1,
+            'permission_denied': 1, 'unchanged': 1, 'dependencies': ['a']})
 
     def test_get_result_json_type(self):
         user = UserProfile.objects.filter(is_superuser=True).first()

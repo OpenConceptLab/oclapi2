@@ -337,6 +337,17 @@ class BaseModel(models.Model):
         self.save(update_fields=self.get_fields_but_access())
         self.refresh_from_db(fields=['public_access'])
 
+    def save_only(self, *fields, updated_by=None):
+        """
+        Saves `fields`, and when and (if given) by whom, so whatever a concurrent write changed stays, then reads back
+        the row as it is now.
+        """
+        if updated_by:
+            self.updated_by = updated_by
+            fields = (*fields, 'updated_by')
+        self.save(update_fields=[*fields, 'updated_at'])
+        self.refresh_from_db()
+
     @property
     def is_versioned(self):
         return False
@@ -647,10 +658,10 @@ class CommonLogoModel(models.Model):
 
         return url
 
-    def upload_base64_logo(self, data, name):
+    def upload_base64_logo(self, data, name, updated_by):
         name = self.uri[1:] + name
         self.logo_path = get_export_service().upload_base64(data, name, False, True)
-        self.save_keeping_access()
+        self.save_only('logo_path', updated_by=updated_by)
 
 
 class BaseResourceModel(BaseModel, CommonLogoModel):
@@ -715,10 +726,6 @@ class VersionedModel(BaseResourceModel):
     @property
     def num_versions(self):
         return self.versions.count()
-
-    @property
-    def released_versions_count(self):
-        return self.versions.filter(released=True).count()
 
     @property
     def sibling_versions(self):
@@ -1203,6 +1210,90 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         for prefix, key_pattern in self.get_export_key_prefixes():
             service.delete_objects(prefix, key_pattern=key_pattern)
 
+    def get_servable_export_key_prefixes(self):
+        """The prefixes of the exports it can serve: its own, and the one from before it had an expansion"""
+        prefixes = self.get_export_key_prefixes()
+        if self.get_version_export_path(suffix=None, with_expansion=False) != prefixes[0][0]:
+            prefixes += self.get_export_key_prefixes(with_expansion=False)
+        return prefixes
+
+    def get_stored_released(self):
+        """Whether its row says it's released, as stored now"""
+        return bool(type(self).objects.filter(id=self.id).values_list('released', flat=True).first())
+
+    def delete_export_once_release_stored(self):
+        """
+        Once its release or un-release is stored (a save that failed before writing keeps the export), the exports made
+        before it are deleted, and when it had one, a new one is queued: those who only download find one again
+        """
+        if self.get_stored_released() == bool(self.released) and self.delete_export_made_before_release_change():
+            try:
+                self.queue_export(self.updated_by)
+            except Exception:  # pylint: disable=broad-except
+                # the change stays saved; an export is made when one is asked for
+                logger.exception('Queuing an export of %s failed', self.uri)
+
+    def delete_export_if_release_changed(self, exported_as_released):
+        """
+        After an export of it is uploaded: a release or un-release saved while it was written deleted the exports before
+        it, but not this one, which says otherwise, so it's deleted too. True when it was
+        """
+        if self.is_head or self.get_stored_released() == exported_as_released:
+            return False
+        self.delete_export_made_before_release_change()
+        return True
+
+    def delete_export_made_before_release_change(self):
+        """
+        A version's export says whether it's released, and it's served whatever its date, so once a release or an
+        un-release is saved, every export it can serve that was made before is deleted. True when there was one, of any
+        expansion it has: the release may also have changed its default
+        """
+        try:
+            service = get_export_service()
+            had_export = False
+            for prefix, key_pattern in self.get_servable_export_key_prefixes():
+                try:
+                    had_export = service.has_path(prefix, key_pattern=key_pattern) or had_export
+                except Exception:  # pylint: disable=broad-except
+                    had_export = True  # it can't be told: there may be one, and the others are deleted all the same
+                service.delete_objects(prefix, key_pattern=key_pattern)
+            return had_export
+        except Exception:  # pylint: disable=broad-except
+            # the change stays saved; the export is made again once it's deleted
+            logger.exception('Deleting the export of %s after its release changed failed', self.uri)
+            return False
+
+    def wait_until_exportable(self):
+        """
+        Waits until what its export lists is all there, and says whether it can be exported: a source version's always
+        can
+        """
+        return True
+
+    @staticmethod
+    def get_export_task_function():
+        """The Celery task that writes its export"""
+        raise NotImplementedError
+
+    def queue_export(self, user=None):
+        """
+        Queues a new export of this version, with its id stored on the task so get_export_task finds it. False when one
+        is already queued or being made
+        """
+        from core.tasks.models import Task
+        export_task = self.get_export_task_function()
+        task = Task.new(queue='default', user=user, name=export_task.__name__)
+        try:
+            export_task.apply_async((self.id,), queue=task.queue, task_id=task.id, persist_args=True)
+            return True
+        except AlreadyQueued:
+            task.delete()
+            return False
+        except Exception:
+            task.delete()
+            raise
+
     def get_export_paths_to_delete(self, deleting=()):
         """
         Also the prefixes without the default expansion: a version exported before it had one keeps that export.
@@ -1336,11 +1427,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         """
         if get(user, 'is_staff'):
             return None
-        # A version shares its mnemonic and owner with its HEAD (its active one, as `head` reads it). One of
-        # organization_id and user_id is NULL, and NULL never equals, so the OR matches on the owner that is set.
-        private_head = cls.objects.filter(
-            Q(organization_id=OuterRef('organization_id')) | Q(user_id=OuterRef('user_id')),
-            mnemonic=OuterRef('mnemonic'), version=HEAD, is_active=True).exclude(
+        private_heads = cls.objects.filter(version=HEAD, is_active=True).exclude(
             public_access__in=cls.PUBLIC_ACCESS_VALUES)
         criteria = Q(public_access__in=cls.PUBLIC_ACCESS_VALUES)
         if get(user, 'is_authenticated'):
@@ -1348,14 +1435,83 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             criteria |= own
             # Their own and their orgs' versions have their own or their orgs' HEADs, which the check leaves out.
             # That keeps the check outside the OR, where the database can run it once for all versions.
-            private_head = private_head.exclude(own)
-        return Q(is_active=True) & criteria & ~Exists(private_head)
+            private_heads = private_heads.exclude(own)
+        criteria &= Q(is_active=True)
+        # A version shares its mnemonic and owner with its HEAD (its active one, as `head` reads it). The owner is an
+        # org or a user: one check each, as the database can join on either and not on one or the other.
+        for owner in ('organization_id', 'user_id'):
+            criteria &= ~Exists(private_heads.filter(mnemonic=OuterRef('mnemonic'), **{owner: OuterRef(owner)}))
+        return criteria
 
     @classmethod
     def get_viewable(cls, queryset, user):
         """The repositories of `queryset` `user` can view (get_viewable_versions_criteria)."""
         criteria = cls.get_viewable_versions_criteria(user)
         return queryset if criteria is None else queryset.filter(criteria)
+
+    @classmethod
+    def get_version_ids_hidden_by_head(cls, user):
+        """
+        The ids of the active versions with public access of their own that only their HEAD hides from `user`, or None
+        when `user` can view every version.
+        """
+        viewable = cls.get_viewable_versions_criteria(user)
+        if viewable is None:
+            return None
+        return list(cls.objects.filter(
+            ~viewable, is_active=True, public_access__in=cls.PUBLIC_ACCESS_VALUES).values_list('id', flat=True))
+
+    def get_viewable_versions(self, user):
+        """Its repository's versions that `user` can view."""
+        return self.get_viewable(self.versions, user)
+
+    def get_viewable_version_counts(self, user):
+        return self.get_viewable_versions(user).aggregate(
+            total=Count('id'), released=Count('id', filter=Q(released=True)))
+
+    def get_latest_viewable_release(self, user):
+        """get_latest_released_version, of the versions `user` can view."""
+        return self.get_viewable_versions(user).filter(is_active=True, released=True, retired=False).first()
+
+    @classmethod
+    def get_newest_version(cls, versions, user, released=False, viewable_only=True):
+        """
+        The newest of `versions` (releases only, when `released`) that `user` can view, or of them all when not
+        `viewable_only`.
+        """
+        if released:
+            versions = versions.filter(released=True)
+        if viewable_only:
+            versions = cls.get_viewable(versions, user)
+        return versions.order_by('-created_at').first()
+
+    @classmethod
+    def find_latest_release_for(cls, filters, user):
+        """find_latest_released_version_by, of the versions `user` can view: what `latest` in a URL names to them."""
+        return cls.get_newest_version(cls.objects.filter(**filters, released=True), user)
+
+    @classmethod
+    def load_previous_version_uris(cls, versions, user):
+        """Sets each version's _prev_version_uri, as get_previous_version_uri finds it, from one query for the page."""
+        repo_fields = ('organization_id', 'user_id', 'mnemonic')
+        repos = {tuple(getattr(version, field) for field in repo_fields) for version in versions}
+        siblings = {}
+        for *repo, version_id, created_at, uri in cls.get_viewable(cls.objects.filter(
+                Q(organization_id__in={repo[0] for repo in repos}) | Q(user_id__in={repo[1] for repo in repos}),
+                mnemonic__in={repo[2] for repo in repos}, is_active=True
+        ), user).order_by('-created_at').values_list(*repo_fields, 'id', 'created_at', 'uri'):
+            siblings.setdefault(tuple(repo), []).append((version_id, created_at, uri))
+        for version in versions:
+            repo = tuple(getattr(version, field) for field in repo_fields)
+            version._prev_version_uri = next((  # pylint: disable=protected-access
+                uri for version_id, created_at, uri in siblings.get(repo, [])
+                if version_id != version.id and created_at <= version.created_at), None)
+
+    def get_previous_version_uri(self, user):
+        """The URI of the newest version before this one that `user` can view."""
+        if not hasattr(self, '_prev_version_uri'):  # loaded for a whole page by load_previous_version_uris
+            self.load_previous_version_uris([self], user)
+        return self._prev_version_uri
 
     @staticmethod
     def get_version_url_kwarg():
@@ -1571,6 +1727,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 # a collection's counts, and its references' results, are its default expansion's
                 is_expansion_switched = not is_source and obj.expansion_uri != original_repo.expansion_uri
                 should_reindex_resources = is_source and obj.released != original_repo.released
+                is_release_changed = not obj.is_head and bool(obj.released) != bool(original_repo.released)
                 concepts_reindex_filters = obj.get_concepts_reindex_filters(original_repo) if is_source else None
                 should_sync_vectors = is_source and (
                     bool(obj.has_semantic_match_algorithm) != bool(original_repo.has_semantic_match_algorithm))
@@ -1603,6 +1760,9 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                     obj.save(**kwargs)
                 finally:
                     obj._index_enqueue_reaches_write = False  # pylint: disable=protected-access
+                    # even if the save fails after writing; a rolled-back one keeps its export
+                    if is_release_changed:
+                        transaction.on_commit(obj.delete_export_once_release_stored, robust=True)
                 if keep_access and not lock:  # the access the row has now, which a concurrent write may have changed
                     obj.refresh_from_db(fields=['public_access'])
 
@@ -2134,13 +2294,6 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             'retired': self.retired_mappings_count,
             'map_type': self._to_clean_facets(facets.mapType or []),
             'contributors': self._to_clean_facets(facets.updatedBy or [])
-        }
-
-    @property
-    def versions_distribution(self):
-        return {
-            'total': self.num_versions,
-            'released': self.released_versions_count
         }
 
     def get_concepts_extras_distribution(self):

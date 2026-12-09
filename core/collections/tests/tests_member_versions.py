@@ -870,6 +870,23 @@ class SwitchOffTest(MemberVersionsTestMixin, OCLTestCase):
             self.rows['code1'].id, self.code2_v2.id, self.rows['code3'].id, self.rows['code4'].id})
         self.assertEqual(self.members(ON), ALL)  # the leftovers cleared
 
+    def test_an_add_whose_references_are_all_refused_leaves_the_expansion_as_it_is(self):
+        """Without the rules too: here the one it's given already exists. Nothing it doesn't select changes, so code2's
+        1.0.0 row stays beside its 2.0.0 one, kept apart"""
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        existing = self.reference(version='1.0.0')
+        self.reference(version='2.0.0')
+        self.build(ON)
+        members = self.concepts()
+        self.assertIn(self.rows['code2'].id, members)
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        added, errors = self.collection.add_references([
+            CollectionReference(expression=existing.expression, system=CODE_SYSTEM, version='1.0.0')])
+        self.assertEqual((added, list(errors)), ([], [existing.expression]))
+        self.assertEqual(self.concepts(), members)
+        self.assertTrue(Expansion.objects.get(id=self.expansion.id).versions_apart)
+
     def test_a_deleted_concept_takes_its_memberships(self):
         self.reference(version='1.0.0')
         self.reference(version='2.0.0')

@@ -2726,62 +2726,59 @@ class TaskTest(OCLTestCase):
         )
 
         importer_mock.assert_called_once_with(
-            ANY, 'some/path', 'ocladmin', 'Organization', 'org1', 'npm', False, False)
+            ANY, 'some/path', 'ocladmin', 'Organization', 'org1', 'npm', False, False, True)
+
+    @patch('core.importers.importer.Importer')
+    def test_bulk_import_new_passes_update_if_exists(self, importer_mock):
+        bulk_import_new(  # pylint: disable=no-value-for-parameter
+            'some/path', 'ocladmin', 'Organization', 'org1', 'npm', None, update_if_exists=False
+        )
+
+        importer_mock.assert_called_once_with(
+            ANY, 'some/path', 'ocladmin', 'Organization', 'org1', 'npm', None, False, False)
 
     @patch('core.importers.importer.ImporterSubtask')
     def test_bulk_import_subtask_passes_index(self, subtask_mock):
         bulk_import_subtask('some/path', 'ocladmin', 'Organization', 'org1', 'Concept', ['f1.json'], False)
 
         subtask_mock.assert_called_once_with(
-            'some/path', 'ocladmin', 'Organization', 'org1', 'Concept', ['f1.json'], False, False, False, None, None)
+            'some/path', 'ocladmin', 'Organization', 'org1', 'Concept', ['f1.json'], False, False, False, None, None,
+            True)
+
+    @patch('core.importers.importer.ImporterSubtask')
+    def test_bulk_import_subtask_passes_update_if_exists(self, subtask_mock):
+        bulk_import_subtask(
+            'some/path', 'ocladmin', 'Organization', 'org1', 'Concept', ['f1.json'], True, update_if_exists=False)
+
+        subtask_mock.assert_called_once_with(
+            'some/path', 'ocladmin', 'Organization', 'org1', 'Concept', ['f1.json'], True, False, False, None, None,
+            False)
 
     @patch('core.common.tasks.chord')
     def test_bulk_import_queue(self, chord_mock):
-        chord_instance_mock = Mock()
-        chord_mock.return_value = chord_instance_mock
-        task_queue = [['task1'], ['task2']]
+        finisher = import_finisher.si('import-task-id').set(task_id='final-task-id')
 
-        bulk_import_queue(task_queue)
+        bulk_import_queue([['task1'], ['task2'], finisher])
 
         chord_mock.assert_called_once_with(['task1'], ANY)
-        chord_instance_mock.apply_async.assert_called_once_with(queue='concurrent')
+        chord_mock.return_value.apply_async.assert_called_once_with(queue='concurrent')
+        next_queue = chord_mock.call_args[0][1]
+        self.assertEqual(next_queue.args, ([['task2'], finisher], ))
+        self.assertEqual(next_queue.options['link_error'], [finisher])  # it ends an import whose group failed
+
+    @patch('core.common.tasks.chord')
+    def test_bulk_import_queue_ends_with_the_finisher(self, chord_mock):
+        finisher = import_finisher.si('import-task-id').set(task_id='final-task-id')
+
+        with patch.object(import_finisher, 'apply_async') as apply_async_mock:
+            bulk_import_queue([dict(finisher)])
+
+        chord_mock.assert_not_called()
+        self.assertEqual(apply_async_mock.call_args[0][0], ('import-task-id', ))
+        self.assertEqual(apply_async_mock.call_args[1]['task_id'], 'final-task-id')
 
     def test_bulk_import_subtask_empty(self):
         self.assertEqual(bulk_import_subtask_empty(), [])
-
-    def test_import_finisher_no_task(self):
-        result = import_finisher('does-not-exist')
-        self.assertIn('time_finished', result)
-
-    def test_import_finisher_task_without_result(self):
-        from core.tasks.models import Task
-        task = Task.objects.create(id=str(uuid.uuid4()), name='some-task')
-
-        result = import_finisher(task.id)
-
-        self.assertIn('time_finished', result)
-
-    @patch('core.importers.importer.ImportTask.import_task_from_json')
-    def test_import_finisher_with_valid_import_task(self, import_task_from_json_mock):
-        from core.tasks.models import Task
-        import_task_mock = Mock()
-        import_task_mock.model_dump.return_value = {'final_summary': 'done'}
-        import_task_from_json_mock.return_value = import_task_mock
-        task = Task.objects.create(id=str(uuid.uuid4()), name='some-task', result=json.dumps({'foo': 'bar'}))
-
-        result = import_finisher(task.id)
-
-        self.assertEqual(result, {'final_summary': 'done'})
-
-    @patch('core.importers.importer.ImportTask.import_task_from_json')
-    def test_import_finisher_import_task_none_falls_back(self, import_task_from_json_mock):
-        from core.tasks.models import Task
-        import_task_from_json_mock.return_value = None
-        task = Task.objects.create(id=str(uuid.uuid4()), name='some-task', result=json.dumps({'foo': 'bar'}))
-
-        result = import_finisher(task.id)
-
-        self.assertIsNotNone(result)
 
     def test_process_hierarchy_for_new_parent_concept_version(self):
         parent_concept = ConceptFactory()

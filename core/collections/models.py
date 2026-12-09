@@ -1,3 +1,4 @@
+import copy
 import json
 import logging
 from collections import Counter
@@ -6,14 +7,13 @@ from operator import or_
 import time
 from contextlib import nullcontext
 
-from celery_once import AlreadyQueued
 from dirtyfields import DirtyFieldsMixin
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError, PermissionDenied
 from django.db import models, transaction, OperationalError
 from django.db.models import UniqueConstraint, F, QuerySet, Max, Exists, OuterRef
-from django.db.models.functions import Coalesce, Lower
+from django.db.models.functions import Coalesce, Lower, Upper
 from django.db.models.lookups import In
 from django.utils import timezone
 from django.utils.functional import cached_property
@@ -33,7 +33,8 @@ from core.collections.constants import (
     EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS,
     VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT, UNRESOLVED_ENTRY_IDS,
     REFERENCE_SEARCH_OPTIONS_TOGGLE, SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION,
-    DEFAULT_VALUESET_VERSION, PARAMETERS, VERSIONS_MATCH, MEMBERSHIP_BATCH_SIZE, PROPAGATED_TYPES)
+    DEFAULT_VALUESET_VERSION, PARAMETERS, VERSIONS_MATCH, MEMBERSHIP_BATCH_SIZE, PROPAGATED_TYPES,
+    RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
 from core.collections import filters as database_filters
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
@@ -58,7 +59,8 @@ from core.common.utils import drop_version, to_owner_uri, generate_temp_version,
     es_to_pks, id_batches, split_list_by_condition, decode_string, is_canonical_uri, encode_string, \
     get_truthy_values, get_falsy_values, get_current_authorized_user, to_camel_case, to_parent_kwargs_from_uri, \
     is_versioned_uri, canonical_url_to_url_and_version, split_canonical, to_parent_uri
-from core.common.utils import is_version_wildcard, version_matches, newest_version, fhir_spelling, holdable
+from core.common.utils import is_version_wildcard, version_matches, newest_version, fhir_spelling, holdable, \
+    to_database_upper
 from core.concepts.constants import LOCALES_FULLY_SPECIFIED
 from core.concepts.models import Concept
 from core.mappings.models import Mapping
@@ -405,11 +407,10 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             **{expression: error for expression, error in unapplied_errors.items()
                if expression not in added_expressions}, **errors}
 
-        if self.expansion_uri:
+        if self.expansion_uri and added_references:  # one that saved none changes nothing it doesn't select
             expansion = self.expansion
             expansion.add_references(added_references)
-            if added_references:
-                expansion.mark_health_out_of_date()
+            expansion.mark_health_out_of_date()
         if added_references:
             Expansion.mark_health_not_current_for_value_set(self)
         self.__dict__.pop('locked_source_versions', None)
@@ -443,6 +444,12 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     @property
     def expansions_count(self):
         return self.expansions.count()
+
+    @staticmethod
+    def get_expansions_concepts_queryset(expansions, params):
+        """The concepts in any of `expansions`, from whichever source, filtered by a concept list's `params`."""
+        concept_ids = Expansion.concepts.through.objects.filter(expansion__in=expansions).values('concept_id')
+        return Concept.get_base_queryset({**params, 'collection': None, 'version': None}).filter(id__in=concept_ids)
 
     def delete(self, using=None, keep_parents=False, force=False, sync=False):
         """
@@ -547,6 +554,50 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             return self.expansions.filter(uri=self.expansion_uri).first()
 
         return None
+
+    def release_waits_for_expansion(self, expansion_uri=None):
+        """
+        Why releasing it waits for its default expansion, or None: a version is released only once that's built. A
+        version being made waits when it will build one. A saved one waits while its default expansion (its own, or the
+        one expansion_uri names, which it's being given; '' for none) is processing, or until it's rebuilt when its last
+        build failed, or with none, while it expands itself and its seed, which makes that expansion, is still running
+        """
+        if not self.id:
+            return RELEASE_WAITS_FOR_EXPANSION if self.should_auto_expand else None
+        if expansion_uri is None:
+            expansion_uri = self.expansion_uri
+        if expansion_uri:
+            # every expansion with its URL, in one read; the first is the one read as its default, and rebuilt
+            states = list(self.expansions.filter(uri=expansion_uri).order_by('id').values_list(
+                'is_processing', 'build_failed_at'))
+            if any(is_processing for is_processing, _ in states):  # a rebuild too, until it ends
+                return RELEASE_WAITS_FOR_EXPANSION
+            return RELEASE_WAITS_FOR_REBUILD if states and states[0][1] else None
+        # is_processing leaves only the tasks still running, among which an export builds no expansion
+        if self.should_auto_expand and self.is_processing and Task.objects.filter(
+                id__in=self._background_process_ids, name__iendswith='seed_children_to_new_version').exists():
+            return RELEASE_WAITS_FOR_EXPANSION
+        return None
+
+    def wait_until_exportable(self):
+        """
+        Waits until its default expansion, which its export lists, is built. False when that build failed: its members
+        may be partial, so they aren't exported until a re-evaluation succeeds
+        """
+        expansion = self.expansion
+        if expansion:
+            expansion.wait_until_processed()
+            return not expansion.build_failed_at
+        return True
+
+    def get_servable_export_key_prefixes(self):
+        """Also those of its other expansions: it serves the export made from whichever is its default"""
+        prefixes = super().get_servable_export_key_prefixes()
+        version = copy.copy(self)
+        for uri in self.expansions.exclude(uri=self.expansion_uri or '').values_list('uri', flat=True):
+            version.expansion_uri = uri  # never saved: the paths of the files made from this expansion
+            prefixes += version.get_export_key_prefixes()
+        return prefixes
 
     @staticmethod
     def annotate_expansion_health(queryset):
@@ -847,6 +898,11 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def get_brief_serializer(self):
         from core.collections.serializers import CollectionVersionMinimalSerializer, CollectionMinimalSerializer
         return CollectionMinimalSerializer if self.is_head else CollectionVersionMinimalSerializer
+
+    @staticmethod
+    def get_export_task_function():
+        from core.common.tasks import export_collection
+        return export_collection
 
     def get_export_task(self):
         return Task.find(name__iendswith='export_collection', args__contains=[self.id])
@@ -2777,23 +2833,29 @@ class CollectionReference(models.Model):
         holder_ids = {}
         for of_mappings, klass in ((False, Concept), (True, Mapping)):
             ignore_case = fold and not of_mappings
-            pairs = {}  # (code as matched, resource version): the keys asking for it
-            for key_of_mappings, code, resource_version in keys:
-                if bool(key_of_mappings) == of_mappings:
-                    pairs.setdefault((code.lower() if ignore_case else code, resource_version), []).append(
-                        (key_of_mappings, code, resource_version))
-            if not pairs:
+            requested = [key for key in keys if bool(key[0]) == of_mappings]
+            if not requested:
                 continue
+            # folded by the database, as iexact compares: Python's case mapping differs for some letters
+            folded = to_database_upper({code for _, code, _ in requested}) if ignore_case else {}
+            pairs = {}  # (code as matched, resource version): the keys asking for it
+            for key in requested:
+                _, code, resource_version = key
+                pairs.setdefault((folded.get(code, code), resource_version), []).append(key)
             resource = 'mapping' if of_mappings else 'concept'
-            codes = {code for code, _ in pairs}
+            mnemonic = f'{resource}__mnemonic'
             rows = klass.sources.through.objects.filter(
-                In(Lower(f'{resource}__mnemonic'), codes) if ignore_case else models.Q(**{
-                    f'{resource}__mnemonic__in': codes}),
                 source_id__in=version_ids,
-                **{f'{resource}__version__in': {resource_version for _, resource_version in pairs}},
-            ).values_list(f'{resource}__mnemonic', f'{resource}__version', 'source_id')
+                **{f'{resource}__version__in': {resource_version for _, resource_version in pairs}})
+            codes = {code for code, _ in pairs}
+            if ignore_case:
+                rows = rows.annotate(matched=Upper(mnemonic)).filter(matched__in=codes).values_list(
+                    'matched', f'{resource}__version', 'source_id')
+            else:
+                rows = rows.filter(**{f'{mnemonic}__in': codes}).values_list(
+                    mnemonic, f'{resource}__version', 'source_id')
             for code, resource_version, source_id in rows:
-                for key in pairs.get((code.lower() if ignore_case else code, resource_version), []):
+                for key in pairs.get((code, resource_version), []):
                     holder_ids.setdefault(key, set()).add(source_id)
         return {key: [version for version in versions if version.id in ids] for key, ids in holder_ids.items()}
 
@@ -3243,10 +3305,10 @@ class CollectionReference(models.Model):
         data = []
         if system_versions:
             from core.sources.serializers import SourceVersionListSerializer
-            data += SourceVersionListSerializer(system_versions, many=True).data
+            data += SourceVersionListSerializer(system_versions, many=True, context={'user': user}).data
         if valueset_versions:
             from core.collections.serializers import CollectionVersionListSerializer
-            data += CollectionVersionListSerializer(valueset_versions, many=True).data
+            data += CollectionVersionListSerializer(valueset_versions, many=True, context={'user': user}).data
         return data
 
     @property
@@ -3571,18 +3633,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if get(settings, 'TEST_MODE', False):
                 index_expansion_concepts(self.id, self.concepts.count(), concept_ids)
             else:
-                task = None
-                try:
-                    task = Task.new(
-                        queue='indexing', user=get_current_authorized_user() or self.updated_by,
-                        name=index_expansion_concepts.__name__
-                    )
-                    index_expansion_concepts.apply_async(
-                        (self.id, self.concepts.count(), concept_ids),
-                        task_id=task.id, queue=task.queue, persist_args=True)
-                except AlreadyQueued:
-                    if task:
-                        task.delete()
+                Task.queue_on_commit(
+                    index_expansion_concepts, (self.id, self.concepts.count(), concept_ids), queue='indexing',
+                    user=get_current_authorized_user() or self.updated_by, persist_args=True)
 
     def index_mappings(self, mapping_ids=None):
         should_run = len(mapping_ids) > 0 if mapping_ids is not None else self.mappings.exists()
@@ -3590,18 +3643,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if get(settings, 'TEST_MODE', False):
                 index_expansion_mappings(self.id, self.mappings.count(), mapping_ids)
             else:
-                task = None
-                try:
-                    task = Task.new(
-                        queue='indexing', user=get_current_authorized_user() or self.updated_by,
-                        name=index_expansion_mappings.__name__
-                    )
-                    index_expansion_mappings.apply_async(
-                        (self.id, self.mappings.count(), mapping_ids),
-                        task_id=task.id, queue=task.queue, persist_args=True)
-                except AlreadyQueued:
-                    if task:
-                        task.delete()
+                Task.queue_on_commit(
+                    index_expansion_mappings, (self.id, self.mappings.count(), mapping_ids), queue='indexing',
+                    user=get_current_authorized_user() or self.updated_by, persist_args=True)
 
     @staticmethod
     def to_ref_list(references):
