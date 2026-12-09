@@ -8,6 +8,7 @@ where an expansion evaluates as it always has. The code system is the HL7 Termin
 import importlib
 from functools import partial
 
+from django.apps import apps as django_apps
 from django.db.migrations import RunSQL
 from mock import patch
 
@@ -33,6 +34,7 @@ from core.users.tests.factories import UserProfileFactory
 
 CODE_SYSTEM = 'http://example.org/CodeSystem/version'
 VALUE_SET = 'http://example.org/ValueSet/version'
+OTHER_SYSTEM = 'http://example.org/fhir/CodeSystem/other'
 ON = ExpansionEvaluation(fhir_rules=True)
 OFF = ExpansionEvaluation(fhir_rules=False)
 
@@ -106,6 +108,38 @@ class WildcardTest(VersionRulesTestMixin, OCLTestCase):
                 self.assertEqual(
                     self.unresolved(), [{'url': CODE_SYSTEM, 'namespace': None, 'version': '1.x.x',
                                          'type': 'reference.system'}])
+
+    def test_health_reads_a_wildcard_by_its_build_not_the_switch_now(self):
+        """Built under the rules, it holds the release its wildcard picked, whichever way the switch is turned when
+        health is computed. Built without them it named nothing, though another reference names a release it matches"""
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        wildcard = self.reference(system=CODE_SYSTEM, version='1.0.x')
+        self.expand(ON)
+        for switch in (False, True):
+            with self.subTest(switch=switch):
+                set_toggle(EXPANSION_FHIR_RULES_TOGGLE, switch)
+                health = ExpansionHealth(Expansion.objects.get(id=self.expansion.id))
+                self.assertEqual(health.resolved_versions[wildcard.id], [self.v100])
+                self.assertEqual(health.compute()['state'], 'healthy')
+
+        self.reference(system=CODE_SYSTEM, version='1.0.0')
+        self.expand(OFF)
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        health = ExpansionHealth(Expansion.objects.get(id=self.expansion.id))
+        self.assertEqual(health.resolved_versions[wildcard.id], [])
+
+    def test_a_wildcard_built_without_the_rules_takes_nothing_from_a_parameter_read_now(self):
+        """Its force-system-version was stored, not applied: with the switch on now, the release another reference
+        used doesn't become the wildcard's"""
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        wildcard = self.reference(system=CODE_SYSTEM, version='1.x')
+        self.reference(system=CODE_SYSTEM)  # the latest release, 1.2.0
+        self.expand(OFF, **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'})
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        health = ExpansionHealth(Expansion.objects.get(id=self.expansion.id))
+        self.assertEqual(health.resolved_versions[wildcard.id], [])
 
     def test_a_version_named_like_a_wildcard_is_found_by_its_name(self):
         """Before the wildcard's newest, released or not"""
@@ -424,6 +458,124 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(self.expand(OFF), {'code3'})
         self.assertEqual(self.expand(ON, **self.FORCE, **self.CHECK), {'code3'})
         self.assertEqual(self.unresolved(), [])
+
+    def test_health_reads_force_system_version_by_its_build_not_the_switch_now(self):
+        """Built under the rules, its force-system-version took the 1.0.0 reference to 1.2.0: with the switch off too"""
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        reference = self.reference(system=CODE_SYSTEM, version='1.0.0')
+        self.assertEqual(
+            self.expand(ON, **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2', 'code3'})
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        health = ExpansionHealth(Expansion.objects.get(id=self.expansion.id))
+        self.assertEqual(health.resolved_versions[reference.id], [self.v120])
+        self.assertEqual(health.compute()['state'], 'healthy')
+
+    def test_the_sources_distribution_reads_force_system_version_by_its_build_not_the_switch_now(self):
+        """Not health alone: what reads get_source_versions_given, as the collection's sources distribution does, goes
+        by the build's rules too. One whose build recorded nothing goes by the switch, as before"""
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        self.reference(system=CODE_SYSTEM, version='1.0.0')
+        self.expand(ON, **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'})
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+
+        def distribution():
+            collection = type(self.collection).objects.get(id=self.collection.id)
+            return [(summary['version'], summary['distribution']['references'])
+                    for summary in collection.referenced_sources_distribution]
+
+        self.assertEqual(distribution(), [('1.2.0', 1)])
+        Expansion.objects.filter(id=self.expansion.id).update(versions_apart=None)  # as a removal with the switch off
+        self.assertEqual(distribution(), [('1.2.0', 1)])  # the build's record alone says
+        Expansion.objects.filter(id=self.expansion.id).update(built_under_fhir_rules=None)
+        self.assertEqual(distribution(), [('1.0.0', 1)])
+
+    def test_health_reads_force_system_version_by_its_build_after_a_removal_with_the_switch_off(self):
+        """A removal with the switch off clears versions_apart (MemberVersions), but leaves the members the build made
+        under the rules: health still reads force-system-version as that build applied it"""
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        reference = self.reference(system=CODE_SYSTEM, version='1.0.0')
+        other = OrganizationSourceFactory(organization=self.source.organization, canonical_url=OTHER_SYSTEM)
+        ConceptFactory(parent=other, mnemonic='other1').get_latest_version().sources.add(OrganizationSourceFactory(
+            mnemonic=other.mnemonic, organization=other.organization, version='1', released=True,
+            canonical_url=OTHER_SYSTEM))
+        removed = self.reference(system=OTHER_SYSTEM)  # nothing the forced reference selected
+        self.assertEqual(self.expand(ON, **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'}),
+                         {'code1', 'code2', 'code3', 'other1'})
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        self.expansion.delete_references([removed])
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'code1', 'code2', 'code3'})
+        self.assertIsNone(expansion.versions_apart)
+        self.assertTrue(expansion.built_under_fhir_rules)  # its last whole build's
+        health = ExpansionHealth(expansion)
+        self.assertEqual(health.resolved_versions[reference.id], [self.v120])
+        self.assertEqual(health.compute()['state'], 'healthy')
+        # one built before that was recorded: versions_apart says, as it did
+        Expansion.objects.filter(id=expansion.id).update(built_under_fhir_rules=None, versions_apart=False)
+        health = ExpansionHealth(Expansion.objects.get(id=expansion.id))
+        self.assertEqual(health.resolved_versions[reference.id], [self.v120])
+
+    def test_an_add_under_other_rules_than_the_build_is_read_as_the_switch_says(self):
+        """Built under the rules, then given a reference with the switch off: its members are now of both, so health
+        reads it as the switch says, as before the build's rules were recorded"""
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        self.reference(system=CODE_SYSTEM, version='1.0.0')
+        self.expand(ON, **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'})
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        added = self.reference(system=CODE_SYSTEM, version='1.0.0', code='code1')
+        self.expansion.add_references([added], index=False)
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertIsNone(expansion.built_under_fhir_rules)
+        self.assertEqual(ExpansionHealth(expansion).resolved_versions[added.id], [self.v100])
+
+    def test_an_add_that_brings_no_reference_in_leaves_the_build_rules(self):
+        """As when every reference given was refused: its members are still the build's"""
+        self.reference(system=CODE_SYSTEM, version='1.0.0')
+        self.expand(ON, **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'})
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        Expansion.objects.get(id=self.expansion.id).add_references([], index=False)
+        self.assertTrue(Expansion.objects.get(id=self.expansion.id).built_under_fhir_rules)
+
+    def test_an_add_whose_parameters_follow_other_rules_than_the_build_is_read_as_the_switch_says(self):
+        """Built without the rules, its force-system-version stored; with the switch on, an add applies it, though its
+        memberships follow OCL's own (MemberVersions.decide): its members are now of both, read as the switch says"""
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        self.reference(system=CODE_SYSTEM, version='1.0.0')
+        self.expand(OFF, **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'})
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        added = self.reference(system=CODE_SYSTEM, version='1.0.0', code='code3')  # only 1.2.0 holds code3
+        self.expansion.add_references([added], index=False)
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertIn('code3', set(expansion.concepts.values_list('mnemonic', flat=True)))
+        self.assertIsNone(expansion.built_under_fhir_rules)
+        self.assertEqual(ExpansionHealth(expansion).resolved_versions[added.id], [self.v120])
+
+    def test_health_reads_a_build_without_the_rules_so_whatever_the_switch_says_now(self):
+        """Its force-system-version was stored, not applied: with the switch on now, it doesn't take the 1.0.0
+        reference to 1.2.0"""
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        reference = self.reference(system=CODE_SYSTEM, version='1.0.0')
+        self.reference(system=CODE_SYSTEM)  # the latest release, 1.2.0
+        self.expand(OFF, **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'})
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertIs(expansion.built_under_fhir_rules, False)
+        self.assertEqual(ExpansionHealth(expansion).resolved_versions[reference.id], [self.v100])
+
+    def test_the_migration_records_an_expansion_that_keeps_the_rules_as_built_under_them(self):
+        migration = importlib.import_module('core.collections.migrations.0084_expansion_build_record')
+        built = {
+            apart: ExpansionFactory(collection_version=self.collection, mnemonic=f'm-{apart}', versions_apart=apart)
+            for apart in (True, False, None)}
+        migration.record_rules_built(django_apps, None)
+        self.assertEqual({apart: Expansion.objects.get(id=expansion.id).built_under_fhir_rules
+                          for apart, expansion in built.items()}, {True: True, False: True, None: None})
 
     def test_a_failed_check_is_its_own_health_reason(self):
         reference = self.reference(system=CODE_SYSTEM, version='1.2.0')
