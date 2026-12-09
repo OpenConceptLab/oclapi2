@@ -310,6 +310,25 @@ class Task(models.Model):
         return task
 
     @classmethod
+    def queue_on_commit(cls, job, args, queue='default', user=None, **options):
+        """Queues `job` with its task row once the caller's transaction commits (at once outside one), so its worker
+        reads what was written. A row not queued is removed; in a transaction a failure is logged, not raised."""
+        def publish():
+            task = cls.new(queue=queue, user=user, name=job.__name__)
+            queued = False
+            try:
+                job.apply_async(args, task_id=task.id, queue=task.queue, **options)
+                queued = True
+            except AlreadyQueued:
+                pass
+            finally:
+                if not queued:
+                    task.delete()
+
+        connection = transaction.get_connection()
+        connection.on_commit(publish, robust=connection.in_atomic_block)
+
+    @classmethod
     def generate_user_task_id(cls, username, queue):
         return str(uuid.uuid4()) + '-' + username + '~' + queue
 
@@ -323,7 +342,10 @@ class Task(models.Model):
             name__iendswith=cls.READD_REFERENCES_TASK_NAME.rsplit('.', 1)[-1]).exclude(state=SUCCESS)
 
     def clear_superseded_readd_references_tasks(self):
-        """A successful re-add rebuilds the whole expansion, so earlier unfinished re-adds no longer matter"""
+        """A successful re-add rebuilds the whole expansion, so earlier unfinished re-adds no longer matter. One of some
+        concepts and mappings (its third argument) says nothing of the others', so earlier ones stay to be run again"""
+        if get(self.args, '2'):
+            return
         self.unfinished_readd_references_tasks().filter(
             args__0=get(self.args, '0'), created_at__lt=self.created_at, state__in=(FAILURE, REVOKED)).delete()
 

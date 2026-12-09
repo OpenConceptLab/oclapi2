@@ -8,7 +8,6 @@ from billiard.exceptions import WorkerLostError
 from celery import chord, current_task, signature
 from celery.states import REVOKED, STARTED
 from celery.utils.log import get_task_logger
-from celery_once import AlreadyQueued
 from dateutil.relativedelta import relativedelta
 from django.apps import apps
 from django.conf import settings
@@ -160,6 +159,9 @@ def export_collection(self, version_id):
     try:
         if not version.wait_until_exportable():
             logger.info('Not exporting collection version %s: its expansion failed to build', version.version)
+            return
+        if not Collection.objects.filter(id=version.id).first():  # deleted while waiting, which ends the wait
+            logger.info('Not exporting collection version %s: it was deleted meanwhile', version.version)
             return
         logger.info('Found collection version %s.  Beginning export...', version.version)
         write_export_file(
@@ -504,18 +506,16 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
                 instance.update_children_counts(sync)
 
             if export:
-                instance.queue_export(instance.updated_by)
+                # a synchronous seed runs in the version's transaction: its workers wait for the commit
+                db_connection = transaction.get_connection()
+                db_connection.on_commit(
+                    lambda: instance.queue_export(instance.updated_by), robust=db_connection.in_atomic_block)
 
                 prev_version = instance.prev_version
                 if prev_version:
-                    _task = Task.new(
-                        queue='default', username=instance.updated_by, name=changelog_task.__name__)
-                    try:
-                        changelog_task.apply_async(
-                            (prev_version.uri, instance.uri, True, 4, 'json', True),
-                            queue=_task.queue, task_id=_task.id, persist_args=True)
-                    except AlreadyQueued:
-                        _task.delete()
+                    Task.queue_on_commit(
+                        changelog_task, (prev_version.uri, instance.uri, True, 4, 'json', True),
+                        user=instance.updated_by, persist_args=True)
         finally:
             instance.remove_processing(task_id)
 
@@ -1349,12 +1349,17 @@ def generate_source_resources_checksums(repo_id, only_latest=False):  # pragma: 
 
 
 @app.task(ignore_result=True)
-def readd_references_to_expansion_on_references_removal(expansion_id, removed_reference_ids):
+def readd_references_to_expansion_on_references_removal(expansion_id, removed_reference_ids, selected=None):
+    """selected: of an expansion that keeps versions apart, what the references removed selected, the only concepts and
+    mappings added again (Expansion.readd_selected)"""
     from core.collections.models import Expansion
     expansion = Expansion.objects.filter(id=expansion_id).first()
     if expansion and removed_reference_ids:
-        reference_to_readd = expansion.collection_version.references.exclude(id__in=removed_reference_ids)
-        expansion.add_references(reference_to_readd, True, True, False)
+        if selected is None:
+            reference_to_readd = expansion.collection_version.references.exclude(id__in=removed_reference_ids)
+            expansion.add_references(reference_to_readd, True, True, False)
+        else:
+            expansion.readd_selected(selected, removed_reference_ids)
         # re-adding changes members after the removal marked them, so its own recompute may have read them early
         expansion.mark_health_out_of_date()
         current = Task.objects.filter(id=get(current_task, 'request.id')).first()

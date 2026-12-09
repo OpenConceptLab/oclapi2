@@ -64,7 +64,7 @@ from core.mappings.tests.factories import MappingFactory
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
-from core.tasks.models import Task
+from core.tasks.models import Task, AsyncTask, QueueOnceCustomTask
 from core.toggles.models import Toggle
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
 from core.url_registry.factories import GlobalURLRegistryFactory, OrganizationURLRegistryFactory
@@ -4296,6 +4296,85 @@ class TasksTest(OCLTestCase):
         seed_mock.assert_called_once_with('collection', collection_v1.id, True, True, expansion='latest')
         self.assertEqual(callbacks, [])
 
+    def test_persist_new_version_sync_queues_index_export_and_compare_once_the_version_commits(self):
+        collection = OrganizationCollectionFactory()
+        concept = ConceptFactory()
+        mapping = MappingFactory()
+        collection.add_expressions(
+            {'expressions': [concept.get_latest_version().version_url, mapping.get_latest_version().version_url]},
+            collection.created_by)
+        OrganizationCollectionFactory(
+            organization=collection.organization, mnemonic=collection.mnemonic, version='v0')
+        collection_v1 = Collection(version='v1', mnemonic=collection.mnemonic, organization=collection.organization)
+        published = []
+
+        def record(task, *args, **kwargs):
+            published.append((task.name.rsplit('.', 1)[-1], args[0] if args else kwargs.get('args')))
+
+        def published_names():
+            return sorted(name for name, _ in published if name in (
+                'index_expansion_concepts', 'index_expansion_mappings', 'export_collection',
+                'collection_version_compare'))
+
+        # as the bulk import creates a collection version
+        with override_settings(TEST_MODE=False), \
+                patch.object(AsyncTask, 'apply_async', autospec=True, side_effect=record), \
+                patch.object(QueueOnceCustomTask, 'apply_async', autospec=True, side_effect=record):
+            with self.captureOnCommitCallbacks(execute=False) as callbacks:
+                errors = Collection.persist_new_version(collection_v1, collection.created_by, sync=True)
+            published_before_commit = published_names()
+            for callback in callbacks:
+                callback()
+
+        self.assertEqual(errors, {})
+        self.assertEqual(published_before_commit, [])
+        self.assertEqual(
+            published_names(),
+            ['collection_version_compare', 'export_collection', 'index_expansion_concepts',
+             'index_expansion_mappings'])
+        expansion = collection_v1.expansions.get()
+        self.assertEqual(expansion.concepts.count(), 1)
+        args_by_name = dict(published)
+        self.assertEqual(args_by_name['index_expansion_concepts'][0], expansion.id)
+        self.assertEqual(args_by_name['index_expansion_mappings'][0], expansion.id)
+        self.assertEqual(args_by_name['export_collection'], (collection_v1.id,))
+        self.assertEqual(args_by_name['collection_version_compare'][1], collection_v1.uri)
+        self.assertEqual(
+            sorted(Task.objects.filter(name__in=[
+                'index_expansion_concepts', 'index_expansion_mappings', 'export_collection',
+                'collection_version_compare']).values_list('name', flat=True)),
+            ['collection_version_compare', 'export_collection', 'index_expansion_concepts',
+             'index_expansion_mappings'])
+
+    @override_settings(TEST_MODE=False)
+    @patch('core.collections.models.index_expansion_concepts')
+    def test_index_concepts_in_a_transaction_queues_once_it_commits(self, index_expansion_concepts_mock):
+        index_expansion_concepts_mock.__name__ = 'index_expansion_concepts'
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        expansion.concepts.add(ConceptFactory())
+
+        with self.captureOnCommitCallbacks(execute=True):
+            expansion.index_concepts()
+            index_expansion_concepts_mock.apply_async.assert_not_called()
+            self.assertFalse(Task.objects.filter(name='index_expansion_concepts').exists())
+
+        index_expansion_concepts_mock.apply_async.assert_called_once_with(
+            (expansion.id, 1, None), task_id=ANY, queue='indexing', persist_args=True)
+
+    @override_settings(TEST_MODE=False)
+    @patch('core.collections.models.index_expansion_concepts')
+    def test_index_concepts_a_failed_publish_in_a_transaction_leaves_no_task(self, index_expansion_concepts_mock):
+        index_expansion_concepts_mock.__name__ = 'index_expansion_concepts'
+        index_expansion_concepts_mock.apply_async.side_effect = ConnectionError('broker unreachable')
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        expansion.concepts.add(ConceptFactory())
+
+        with self.captureOnCommitCallbacks(execute=True):
+            expansion.index_concepts()
+
+        index_expansion_concepts_mock.apply_async.assert_called_once()
+        self.assertFalse(Task.objects.filter(name='index_expansion_concepts').exists())
+
     @override_settings(TEST_MODE=False)
     @patch('core.common.models.handle_m2m_changed', Mock())
     @patch('core.common.models.handle_save', Mock())
@@ -4480,7 +4559,8 @@ class TasksTest(OCLTestCase):
         self.assertEqual(collection_v1.expansions.count(), 0)
         self.assertEqual(collection_v1.references.count(), 0)
 
-        seed_children_to_new_version('collection', collection_v1.id)  # pylint: disable=no-value-for-parameter
+        with self.captureOnCommitCallbacks(execute=True):
+            seed_children_to_new_version('collection', collection_v1.id)  # pylint: disable=no-value-for-parameter
         collection_v1.refresh_from_db()
 
         self.assertEqual(collection_v1.expansions.count(), 1)
@@ -5262,7 +5342,8 @@ class ExpansionTest(OCLTestCase):
         concept = ConceptFactory()
         expansion.concepts.add(concept)
 
-        expansion.index_concepts()
+        with self.captureOnCommitCallbacks(execute=True):
+            expansion.index_concepts()
 
         index_expansion_concepts_mock.apply_async.assert_called_once_with(
             (expansion.id, 1, None), task_id=ANY, queue='indexing', persist_args=True)
@@ -5279,7 +5360,8 @@ class ExpansionTest(OCLTestCase):
         expansion.concepts.add(concept)
 
         task_count_before = Task.objects.count()
-        expansion.index_concepts()
+        with self.captureOnCommitCallbacks(execute=True):
+            expansion.index_concepts()
 
         self.assertEqual(Task.objects.count(), task_count_before)
 
@@ -5294,7 +5376,8 @@ class ExpansionTest(OCLTestCase):
         mapping = MappingFactory(from_concept=concept1, to_concept=concept2, parent=concept1.parent)
         expansion.mappings.add(mapping)
 
-        expansion.index_mappings()
+        with self.captureOnCommitCallbacks(execute=True):
+            expansion.index_mappings()
 
         index_expansion_mappings_mock.apply_async.assert_called_once_with(
             (expansion.id, 1, None), task_id=ANY, queue='indexing', persist_args=True)
@@ -5313,7 +5396,8 @@ class ExpansionTest(OCLTestCase):
         expansion.mappings.add(mapping)
 
         task_count_before = Task.objects.count()
-        expansion.index_mappings()
+        with self.captureOnCommitCallbacks(execute=True):
+            expansion.index_mappings()
 
         self.assertEqual(Task.objects.count(), task_count_before)
 

@@ -201,26 +201,26 @@ class VersionAlgorithmTest(VersionRulesTestMixin, OCLTestCase):
             build()
         return [call.args[0] for call in toggle_get.call_args_list].count(EXPANSION_FHIR_RULES_TOGGLE)
 
-    def test_the_toggle_is_read_only_for_a_wildcard_or_a_declared_algorithm(self):
-        # 1.1.0, as the unversioned reference resolves to: two versions of one source would read it too
-        # (MemberVersions)
+    def test_a_build_reads_the_toggle_once(self):
+        """To record which rules it was built under (MemberVersions), or where it meets a declared
+        algorithm"""
         self.reference(system=CODE_SYSTEM, version='1.1.0')
-        self.assertEqual(self.toggle_reads(self.expand), 0)
+        self.assertEqual(self.toggle_reads(self.expand), 1)
 
         Source.objects.filter(id=self.source.id).update(version_algorithm='semver')
-        self.assertGreater(self.toggle_reads(self.expand), 0)
+        self.assertEqual(self.toggle_reads(self.expand), 1)
         self.assertEqual(self.expand(), {'code1'})  # the toggle is off: by creation
 
-    def test_version_parameters_read_the_toggle_once_a_build_at_most(self):
+    def test_with_version_parameters_too(self):
         self.reference(system=CODE_SYSTEM, code='code1')
-        for parameters, reads in (
-                ({'system-version': f'{CODE_SYSTEM}|1.0.0'}, 0),  # resolves: the rules apply it alike
-                ({'system-version': f'{CODE_SYSTEM}|1.0.0,{self.source.uri}1.0.0/'}, 0),  # one release, two names
-                ({'system-version': f'{CODE_SYSTEM}|1.0.x'}, 1),
-                ({'force-system-version': f'{CODE_SYSTEM}|1.0.0', 'check-system-version': f'{CODE_SYSTEM}|1.0.0'}, 1)):
+        for parameters in (
+                {'system-version': f'{CODE_SYSTEM}|1.0.0'},  # resolves: the rules apply it alike
+                {'system-version': f'{CODE_SYSTEM}|1.0.0,{self.source.uri}1.0.0/'},  # one release, two names
+                {'system-version': f'{CODE_SYSTEM}|1.0.x'},
+                {'force-system-version': f'{CODE_SYSTEM}|1.0.0', 'check-system-version': f'{CODE_SYSTEM}|1.0.0'}):
             with self.subTest(parameters=parameters):
                 self.expansion.parameters = {}
-                self.assertEqual(self.toggle_reads(partial(self.expand, **parameters)), reads)
+                self.assertEqual(self.toggle_reads(partial(self.expand, **parameters)), 1)
 
     def test_the_toggle_turns_the_rules_on_for_an_expansion_given_no_evaluation(self):
         Source.objects.filter(id=self.source.id).update(version_algorithm='semver')

@@ -29,6 +29,7 @@ from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
+from core.orgs.tests.factories import OrganizationFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.toggles.models import Toggle
@@ -75,10 +76,11 @@ class MemberVersionsTestMixin:
         self.collection = OrganizationCollectionFactory(organization=self.source.organization)
         self.expansion = ExpansionFactory(collection_version=self.collection, mnemonic='e1')
 
-    def release(self, version, *rows, **kwargs):
+    def release(self, version, *rows, source=None, **kwargs):
+        source = source or self.source
         release = OrganizationSourceFactory(
-            mnemonic=self.source.mnemonic, organization=self.source.organization, version=version, released=True,
-            canonical_url=CODE_SYSTEM, **kwargs)
+            mnemonic=source.mnemonic, organization=source.organization, version=version, released=True,
+            canonical_url=source.canonical_url, **kwargs)
         for row in rows:
             row.sources.add(release)
         return release
@@ -671,9 +673,10 @@ class UnrecordedImportTest(MemberVersionsTestMixin, OCLTestCase):
         self.assertSameUnrecorded(
             all_of_2, alone, {'version': '2.0.0'}, **{'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
 
-    def importing(self, collection, importers, **kwargs):
-        """The members of a build under the rules, by `created_by` when given, whose references import it"""
-        self.collection = OrganizationCollectionFactory(organization=self.source.organization, **kwargs)
+    def importing(self, collection, importers, owner=None, **kwargs):
+        """The members of a build under the rules, by `created_by` when given, whose references import it, of a
+        collection of `owner`'s (an organization), else of the source's organization"""
+        self.collection = OrganizationCollectionFactory(organization=owner or self.source.organization, **kwargs)
         self.expansion = ExpansionFactory(collection_version=self.collection, mnemonic='e1')
         for fields in importers:
             self.reference(**{'valueset': [collection.canonical_url], **kwargs, **fields})
@@ -722,17 +725,20 @@ class UnrecordedImportTest(MemberVersionsTestMixin, OCLTestCase):
                 MemberVersions(self.expansion, evaluation, []), collection, collection.expansion)
             self.assertEqual([version.version for version in imported.versions], ['1.1.0'])
 
-    def test_a_release_the_importing_collection_s_creator_can_t_view(self):
-        """It's neither used nor named"""
+    def test_a_release_the_importing_collection_s_owner_can_t_view(self):
+        """It's neither used nor named. Its owner, not the creator of the collection or its references, decides: a
+        private release of the source's organization is used in that organization's collection"""
         user = UserProfileFactory()
+        owner = OrganizationFactory()
         collection = self.value_set({}, evaluation=OFF)
         collection.expansion.evaluated_source_versions.clear()
         alone = [{'system': None}]
-        self.assertEqual(self.importing(collection, alone, created_by=user), {
-            ('code1', '2.0.0'), ('code2', '2.0.0'), ('code4', '2.0.0')})
+        released = {('code1', '2.0.0'), ('code2', '2.0.0'), ('code4', '2.0.0')}
+        self.assertEqual(self.importing(collection, alone, owner, created_by=user), released)
         Source.objects.filter(id=self.v2.id).update(public_access=ACCESS_TYPE_NONE)
-        self.assertEqual(self.importing(collection, alone, created_by=user), {
+        self.assertEqual(self.importing(collection, alone, owner, created_by=user), {
             ('code1', 'HEAD'), ('code2', 'HEAD'), ('code4', 'HEAD')})
+        self.assertEqual(self.importing(collection, alone, created_by=user), released)
 
     def test_its_references_are_read_by_how_they_name_their_sources(self):
         """However many they are"""
@@ -828,13 +834,15 @@ class SwitchOffTest(MemberVersionsTestMixin, OCLTestCase):
                 self.heads[deleted].delete()
             self.assert_no_membership_queries(queries)
 
-    def test_one_version_a_source_never_asks_the_toggle(self):
+    def test_one_version_a_source_asks_the_toggle_once(self):
+        """Only to record that it wasn't built under the rules"""
         self.reference(version='2.0.0')
         self.reference(code='code1')  # the default, 2.0.0
         self.reference(version='2.0.0', code='code2', include=False)
         with patch('core.collections.evaluation.Toggle.get', return_value=None) as get:
             self.build()
-        self.assertNotIn(EXPANSION_FHIR_RULES_TOGGLE, [call.args[0] for call in get.call_args_list])
+        self.assertEqual([call.args[0] for call in get.call_args_list].count(EXPANSION_FHIR_RULES_TOGGLE), 1)
+        self.assertIsNone(Expansion.objects.get(id=self.expansion.id).versions_apart)
 
     def test_an_exclusion_in_another_version_asks_the_toggle(self):
         self.reference(version='2.0.0')
@@ -865,6 +873,23 @@ class SwitchOffTest(MemberVersionsTestMixin, OCLTestCase):
             self.rows['code1'].id, self.code2_v2.id, self.rows['code3'].id, self.rows['code4'].id})
         self.assertEqual(self.members(ON), ALL)  # the leftovers cleared
 
+    def test_an_add_whose_references_are_all_refused_leaves_the_expansion_as_it_is(self):
+        """Without the rules too: here the one it's given already exists. Nothing it doesn't select changes, so code2's
+        1.0.0 row stays beside its 2.0.0 one, kept apart"""
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        existing = self.reference(version='1.0.0')
+        self.reference(version='2.0.0')
+        self.build(ON)
+        members = self.concepts()
+        self.assertIn(self.rows['code2'].id, members)
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        added, errors = self.collection.add_references([
+            CollectionReference(expression=existing.expression, system=CODE_SYSTEM, version='1.0.0')])
+        self.assertEqual((added, list(errors)), ([], [existing.expression]))
+        self.assertEqual(self.concepts(), members)
+        self.assertTrue(Expansion.objects.get(id=self.expansion.id).versions_apart)
+
     def test_a_deleted_concept_takes_its_memberships(self):
         self.reference(version='1.0.0')
         self.reference(version='2.0.0')
@@ -877,12 +902,14 @@ class SwitchOffTest(MemberVersionsTestMixin, OCLTestCase):
 
 
 class StoredExpansionTest(MemberVersionsTestMixin, OCLTestCase):
-    def test_a_reference_added_to_an_expansion_built_without_the_rules(self):
-        """Its members are recorded in the versions it recorded, then the new reference's in its own"""
+    def test_a_reference_added_to_an_expansion_built_with_one_version(self):
+        """Its members are recorded in the version it recorded, then the new reference's in its own"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
         self.reference(version='1.0.0')
-        self.build(OFF)
-        reference = self.reference(version='2.0.0')
-        self.expansion.add_references([reference], index=False, evaluation=ON)
+        self.build()
+        self.assertIs(Expansion.objects.get(id=self.expansion.id).versions_apart, False)
+        self.assertFalse(ConceptMembership.objects.exists())
+        self.expansion.add_references([self.reference(version='2.0.0')], index=False)
         self.assertEqual(set(ConceptMembership.objects.filter(expansion_id=self.expansion.id).values_list(
             'concept__mnemonic', 'source_version__version')), ALL)
 
@@ -1366,12 +1393,17 @@ class TransitionsTest(MemberVersionsTestMixin, OCLTestCase):
         self.expansion.save()
 
     def test_built_without_the_rules_then_added_to_under_them(self):
-        """What it held was kept by concept version (no 1.0.0 code2): rebuilt under the rules"""
+        """What it held was kept by concept version (no 1.0.0 code2), and it stays so until it's rebuilt"""
         self.reference(version='1.0.0')
         self.reference(version='2.0.0')
         self.build(OFF)
-        self.assertNotIn(self.rows['code2'].id, self.concepts())
-        self.expansion.add_references([self.reference(version='2.0.0', code='code4')], index=False, evaluation=ON)
+        before = self.concepts()
+        self.assertNotIn(self.rows['code2'].id, before)
+        self.expansion.add_references([self.reference(version='1.0.0', code='code2')], index=False, evaluation=ON)
+        self.assertEqual(self.concepts(), before)
+        self.assertFalse(ConceptMembership.objects.exists())
+        self.assertIsNone(Expansion.objects.get(id=self.expansion.id).versions_apart)
+        self.build(ON)
         self.assertEqual(set(ConceptMembership.objects.filter(expansion_id=self.expansion.id).values_list(
             'concept__mnemonic', 'source_version__version')), ALL)
 
@@ -1391,24 +1423,33 @@ class TransitionsTest(MemberVersionsTestMixin, OCLTestCase):
         self.assertEqual(set(expansion.concepts.values_list('id', flat=True)), {
             self.rows['code1'].id, self.code2_v2.id, self.rows['code3'].id, self.rows['code4'].id})
 
-    def test_a_rebuild_for_new_rules_keeps_its_version_locks(self):
-        self.reference()  # locked to 1.0.0, as when 1.0.0 was the latest release
+    def test_an_edit_once_they_are_off_again_rebuilds_nothing(self):
+        """Locked to 1.0.0, where a rebuild would leave code2 at its older version, and no code4"""
+        self.reference()
         self.build(ON)
+        before = self.concepts()
         self.expansion.evaluated_source_versions.set([self.v1])
         self.expansion.add_references([self.reference(version='1.0.0', code='code3')], index=False, evaluation=OFF)
-        self.assertEqual(self.concepts(), {self.rows['code1'].id, self.rows['code2'].id, self.rows['code3'].id})
+        self.assertEqual(self.concepts(), before | {self.rows['code3'].id})
+        self.assertEqual(self.locks(), {'1.0.0'})
+        self.assertIsNone(Expansion.objects.get(id=self.expansion.id).versions_apart)
+
+    def rebuild(self, evaluation):
+        self.expansion.seed_children(index=False, force_reevaluate=True, evaluation=evaluation, keep_locks=True)
 
     def locks(self, relation='evaluated_source_versions'):
         return set(getattr(self.expansion, relation).values_list('version', flat=True))
 
     def test_a_rebuild_for_the_rules_drops_the_locks_no_reference_used(self):
         """Two versions recorded for one source, as its older builds left them: its references all take the newer, so
-        after the first edit under the rules it uses one version, and has nothing newer to move to"""
+        once rebuilt under the rules it uses one version, and has nothing newer to move to. An edit leaves them"""
         self.make_default()
         self.reference()
         self.build(OFF)
         self.expansion.evaluated_source_versions.set([self.v1, self.v2])
         self.expansion.add_references([self.reference(code='code4')], index=False, evaluation=ON)
+        self.assertEqual(self.locks(), {'1.0.0', '2.0.0'})
+        self.rebuild(ON)
         self.assertEqual(self.locks(), {'2.0.0'})
         expansion = Expansion.objects.get(id=self.expansion.id)
         self.assertNotIn(
@@ -1439,7 +1480,7 @@ class TransitionsTest(MemberVersionsTestMixin, OCLTestCase):
         self.reference(code='code1')
         self.build(OFF)
         self.expansion.evaluated_source_versions.set([self.v1, self.v2])
-        self.expansion.add_references([self.reference(code='code4')], index=False, evaluation=ON)
+        self.rebuild(ON)
         self.assertEqual((self.locks(), self.locks('explicit_source_versions')), ({'2.0.0'}, {'1.0.0'}))
 
     def test_a_rebuild_for_the_rules_drops_the_value_set_locks_no_reference_used(self):
@@ -1454,9 +1495,10 @@ class TransitionsTest(MemberVersionsTestMixin, OCLTestCase):
             self.build(ON, release.expansion)
             releases.append(release)
         self.reference(valueset=[VALUE_SET])
+        self.reference(code='code4')
         self.build(OFF)
         self.expansion.evaluated_collection_versions.set(releases)
-        self.expansion.add_references([self.reference(code='code4')], index=False, evaluation=ON)
+        self.rebuild(ON)
         self.assertEqual(self.concepts(), {self.rows['code1'].id, self.rows['code4'].id})
         self.assertEqual(self.locks('evaluated_collection_versions'), {'v2'})
 
@@ -1568,11 +1610,12 @@ class LateDecisionsTest(MemberVersionsTestMixin, OCLTestCase):
         self.assertEqual(self.members(ON), {('code2', '1.0.0'), ('code3', '1.0.0')})
 
     def test_a_rebuild_for_new_rules_reads_only_the_references_it_was_given(self):
-        """As the re-add after a reference is removed gives them: the removed one isn't read again"""
+        """A default expansion that starts from what was saved for its references, which doesn't say which version
+        selected what"""
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
         first, second = self.reference(version='1.0.0'), self.reference(version='2.0.0')
         self.reference(version='2.0.0', code='code4', include=False)  # still in the collection, not given
         self.build(OFF)
-        self.expansion.add_references([first, second], index=False, is_adding_all=True, attempt_reevaluate=False)
+        self.expansion.add_references([first, second], index=False, is_adding_all=True)
         self.assertEqual(set(ConceptMembership.objects.filter(expansion_id=self.expansion.id).values_list(
             'concept__mnemonic', 'source_version__version')), ALL)
