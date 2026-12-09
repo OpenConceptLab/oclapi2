@@ -2583,7 +2583,7 @@ class CollectionReference(models.Model):
     def may_hold_creator_results(self, system_versions):
         """Whether its saved results may be what its creator could view, as OCL evaluated references before it asked
         their collection's owner: the two view a version it reaches differently (its system's, its value sets', a
-        cascade's walk version and omit_if_exists_in). An auto-generated expansion, which reads saved results,
+        cascade's omit_if_exists_in and walk versions). An auto-generated expansion, which reads saved results,
         evaluates it again"""
         evaluation = self.evaluation
         creator_key = (USER_OBJECT_TYPE, self.created_by_id) if self.created_by_id else None
@@ -2591,16 +2591,31 @@ class CollectionReference(models.Model):
             return False
         versions = [*system_versions, *self.resolve_valueset_versions]
         cascade = self.cascade if isinstance(self.cascade, dict) else {}
-        if cascade.get('source_version'):  # the walk's version, by label (_get_viewable_cascade_version)
-            if not system_versions:
-                return True  # among the versions of whatever its value sets hold: unknown until walked
-            label = decode_string(cascade['source_version'])
-            versions += [walked for version in system_versions for walked in version.versions.filter(version=label)]
         if cascade.get('omit_if_exists_in'):
             versions.append(ConceptContainerModel.resolve_expression_to_version(cascade['omit_if_exists_in'])[0])
+        if self.views_otherwise(versions):
+            return True
+        # the walk's versions, read only once both view where it starts alike
+        return bool(cascade.get('source_version')) and self.views_otherwise(
+            self.get_cascade_walk_versions(system_versions, decode_string(cascade['source_version'])))
+
+    def views_otherwise(self, versions):
+        """Whether its creator and its viewer (viewer()) view any of these versions differently"""
+        evaluation = self.evaluation
         return any(
             evaluation.views_as_creator(version, self) != evaluation.can_view(version, self)
             for version in versions if get(version, 'id'))
+
+    def get_cascade_walk_versions(self, system_versions, label):
+        """The versions labelled `label` its cascade may walk, as _get_viewable_cascade_version picks one per concept
+        it starts from: its system versions', else those of the sources holding what its value sets select"""
+        if system_versions:
+            return [walked for version in system_versions for walked in version.versions.filter(version=label)]
+        concepts = self.get_resource_queryset_from_system_and_valueset('concepts')
+        if concepts is None:
+            return []
+        from core.sources.models import Source
+        return list(Source.objects.filter(version=label, concepts__id__in=concepts.values('id')).distinct())
 
     @property
     def collection_or_none(self):

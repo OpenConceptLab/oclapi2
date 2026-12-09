@@ -782,6 +782,33 @@ class OwnerEvaluatesReferencesTest(OCLTestCase):
                 with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
                     self.assertEqual(self.build(collection, mnemonic='autoexpand-HEAD')[0], members)
 
+    def test_a_value_set_only_cascade_is_evaluated_again_only_when_its_walk_version_is_viewed_otherwise(self):
+        """A cascade from a public value set's members, walked in v1, a release of the public source holding them.
+        What its creator, a member of the source's organization, saved (c, and d reached in v1) is read while the
+        collection's owner views v1 as they do. Once v1 is private to that organization, it's evaluated again, as its
+        owner, who walks nothing"""
+        public = OrganizationSourceFactory(organization=self.other.organization)
+        c = ConceptFactory(parent=public, mnemonic='c')
+        d = ConceptFactory(parent=public, mnemonic='d')
+        release = OrganizationSourceFactory(mnemonic=public.mnemonic, organization=public.organization, version='v1')
+        c.sources.add(release)
+        value_set = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=value_set)
+        expansion.concepts.add(c)
+        value_set.expansion_uri = expansion.uri
+        value_set.save()
+        for access, members in ((ACCESS_TYPE_VIEW, {'c', 'd'}), (ACCESS_TYPE_NONE, {'c'})):
+            with self.subTest(access=access):
+                Source.objects.filter(id=release.id).update(public_access=access)
+                collection = OrganizationCollectionFactory(organization=self.organization)
+                reference = CollectionReference(
+                    collection=collection, expression=value_set.uri, valueset=[value_set.uri],
+                    cascade={'method': 'sourcetoconcepts', 'source_version': 'v1'}, created_by=self.other_member)
+                reference.save()
+                reference.concepts.add(c, d)
+                with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
+                    self.assertEqual(self.build(collection, mnemonic='autoexpand-HEAD')[0], members)
+
     def test_a_user_s_collection_resolves_what_the_user_can_view(self):
         user = UserProfileFactory()
         self.organization.members.add(user)
