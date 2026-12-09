@@ -486,7 +486,9 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
                     for summary in collection.referenced_sources_distribution]
 
         self.assertEqual(distribution(), [('1.2.0', 1)])
-        Expansion.objects.filter(id=self.expansion.id).update(built_under_fhir_rules=None, versions_apart=None)
+        Expansion.objects.filter(id=self.expansion.id).update(versions_apart=None)  # as a removal with the switch off
+        self.assertEqual(distribution(), [('1.2.0', 1)])  # the build's record alone says
+        Expansion.objects.filter(id=self.expansion.id).update(built_under_fhir_rules=None)
         self.assertEqual(distribution(), [('1.0.0', 1)])
 
     def test_health_reads_force_system_version_by_its_build_after_a_removal_with_the_switch_off(self):
