@@ -30,7 +30,7 @@ from core.common.constants import HEAD, ACCESS_TYPE_NONE, INCLUDE_FACETS, \
     SEARCH_STATS_ONLY, INCLUDE_SEARCH_STATS, UPDATED_BY_USERNAME_PARAM, CHECKSUM_STANDARD_HEADER, \
     CHECKSUM_SMART_HEADER, SEARCH_LATEST_REPO_VERSION, SAME_STANDARD_CHECKSUM_ERROR, ACCESS_TYPE_VIEW, \
     INCLUDE_PARENT_CONCEPTS, INCLUDE_CHILD_CONCEPTS, INCLUDE_PARENT_CONCEPT_URLS, INCLUDE_CHILD_CONCEPT_URLS, \
-    INCLUDE_HIERARCHY_PATH, INCLUDE_SUMMARY, INDEX_BATCH_SIZE
+    INCLUDE_HIERARCHY_PATH, INCLUDE_SUMMARY, INDEX_BATCH_SIZE, MAX_ROOTS_IN_QUERY
 from core.common.es import ESScript
 from core.common.permissions import HasPrivateAccess, HasOwnership, CanViewConceptDictionary, \
     CanViewConceptDictionaryVersion, CanEditConceptDictionary
@@ -1626,6 +1626,15 @@ class SourceChildMixin(ChecksumModel):
                     errors['non_field_errors'] = [PERSIST_CLONE_ERROR]
 
         return errors
+
+    @classmethod
+    def ids_of(cls, resources, roots):
+        """The ids of the concepts or mappings (a queryset) whose versioned object is one of these. Many are compared
+        here: sent with the queries of each reference a build evaluates, they took minutes"""
+        if len(roots) <= MAX_ROOTS_IN_QUERY:
+            return list(resources.filter(versioned_object_id__in=roots).values_list('id', flat=True))
+        return [resource_id for resource_id, root in resources.values_list('id', 'versioned_object_id')
+                if root in roots]
 
 
 class RepoExportVersionMixin:

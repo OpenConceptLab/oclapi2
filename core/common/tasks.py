@@ -1332,12 +1332,17 @@ def generate_source_resources_checksums(repo_id, only_latest=False):  # pragma: 
 
 
 @app.task(ignore_result=True)
-def readd_references_to_expansion_on_references_removal(expansion_id, removed_reference_ids):
+def readd_references_to_expansion_on_references_removal(expansion_id, removed_reference_ids, selected=None):
+    """selected: of an expansion that keeps versions apart, what the references removed selected, the only concepts and
+    mappings added again (Expansion.readd_selected)"""
     from core.collections.models import Expansion
     expansion = Expansion.objects.filter(id=expansion_id).first()
     if expansion and removed_reference_ids:
-        reference_to_readd = expansion.collection_version.references.exclude(id__in=removed_reference_ids)
-        expansion.add_references(reference_to_readd, True, True, False)
+        if selected is None:
+            reference_to_readd = expansion.collection_version.references.exclude(id__in=removed_reference_ids)
+            expansion.add_references(reference_to_readd, True, True, False)
+        else:
+            expansion.readd_selected(selected, removed_reference_ids)
         # re-adding changes members after the removal marked them, so its own recompute may have read them early
         expansion.mark_health_out_of_date()
         current = Task.objects.filter(id=get(current_task, 'request.id')).first()

@@ -336,7 +336,10 @@ class Task(models.Model):
             name__iendswith=cls.READD_REFERENCES_TASK_NAME.rsplit('.', 1)[-1]).exclude(state=SUCCESS)
 
     def clear_superseded_readd_references_tasks(self):
-        """A successful re-add rebuilds the whole expansion, so earlier unfinished re-adds no longer matter"""
+        """A successful re-add rebuilds the whole expansion, so earlier unfinished re-adds no longer matter. One of some
+        concepts and mappings (its third argument) says nothing of the others', so earlier ones stay to be run again"""
+        if get(self.args, '2'):
+            return
         self.unfinished_readd_references_tasks().filter(
             args__0=get(self.args, '0'), created_at__lt=self.created_at, state__in=(FAILURE, REVOKED)).delete()
 
