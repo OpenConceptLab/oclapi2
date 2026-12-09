@@ -11,7 +11,7 @@ from dirtyfields import DirtyFieldsMixin
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError, PermissionDenied, ObjectDoesNotExist
-from django.db import models, transaction, OperationalError
+from django.db import models, transaction, OperationalError, connection
 from django.db.models import UniqueConstraint, F, QuerySet, Max, Exists, OuterRef
 from django.db.models.functions import Coalesce, Lower, Upper
 from django.db.models.lookups import In
@@ -34,7 +34,8 @@ from core.collections.constants import (
     VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT, UNRESOLVED_ENTRY_IDS,
     REFERENCE_SEARCH_OPTIONS_TOGGLE, SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION,
     DEFAULT_VALUESET_VERSION, PARAMETERS, VERSIONS_MATCH, MEMBERSHIP_BATCH_SIZE, PROPAGATED_TYPES,
-    RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD)
+    RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD, EXPANSION_MNEMONIC_TAKEN,
+    EXPANSION_MNEMONIC_RESERVED, EXPANSION_BUILD_QUEUED_IN_TRANSACTION_TOGGLE)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
 from core.collections import filters as database_filters
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
@@ -53,7 +54,7 @@ from core.common.models import ConceptContainerModel, BaseResourceModel
 from core.common.search import CustomESSearch
 from core.common.tasks import seed_children_to_expansion, batch_index_resources, index_expansion_concepts, \
     index_expansion_mappings, readd_references_to_expansion_on_references_removal, compute_expansion_health, \
-    refresh_reference_results
+    refresh_reference_results, job_lock
 from core.common.utils import drop_version, to_owner_uri, generate_temp_version, es_id_in, \
     get_resource_class_from_resource_name, to_snake_case, \
     es_to_pks, id_batches, split_list_by_condition, decode_string, is_canonical_uri, encode_string, \
@@ -520,13 +521,17 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         return mapping_uris
 
     def cascade_children_to_expansion(self, expansion_data=None, index=True, sync=False):  # pylint: disable=arguments-differ
+        # none from its own seed: its automatic expansion, the one name a request can't take
+        is_automatic = expansion_data is None
         if not expansion_data:
             expansion_data = {}
         should_auto_expand = self.should_auto_expand
 
-        if should_auto_expand and not self.expansions.exists() and not get(expansion_data, 'mnemonic'):
-            expansion_data['mnemonic'] = Expansion.get_auto_expand_mnemonic(self.version)
-            expansion_data['is_processing'] = True
+        auto_mnemonic = Expansion.get_auto_expand_mnemonic(self.version)
+        if is_automatic and should_auto_expand:
+            expansion_data['auto_mnemonic'] = auto_mnemonic
+        elif get(expansion_data, 'mnemonic') == auto_mnemonic:
+            raise ValidationError({'mnemonic': [EXPANSION_MNEMONIC_RESERVED.format(auto_mnemonic)]})
         if 'created_by_id' not in expansion_data:
             expansion_data['created_by_id'] = self.created_by_id
             expansion_data['updated_by_id'] = self.created_by_id
@@ -549,6 +554,11 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 expansion.update_health()
 
         return expansion
+
+    def lock_for_new_expansion(self):
+        """Holds its row until the transaction ends, so its expansions are made one at a time. An update, not a lock
+        alone: a REPEATABLE READ transaction that waited on it then fails to serialize, and its retry sees new rows"""
+        Collection.objects.filter(id=self.id).update(expansion_uri=F('expansion_uri'))
 
     @property
     def expansion(self):
@@ -681,6 +691,7 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             if is_outermost:
                 with transaction.get_connection().cursor() as cursor:
                     cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+            self.lock_for_new_expansion()  # a seed running at the same time finds this one's expansion
             mnemonic = Expansion.get_auto_expand_mnemonic(self.version)
             expansion = self.expansions.filter(mnemonic=mnemonic).first()
             if expansion:
@@ -3463,7 +3474,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     # which rules it was built under (MemberVersions). Null: not FHIR's. False: FHIR's, with one
     # version of each source. True: FHIR's, with its concept members recorded by source version (ConceptMembership)
     versions_apart = models.BooleanField(null=True, blank=True)
-    SEPARATELY_WRITTEN_FIELDS = (*HEALTH_FIELDS, 'deleted_locked_repo_versions', 'build_failed_at', 'versions_apart')
+    # when the build it's processing for was known to be queued (record_build_queued); cleared as a build starts or ends
+    build_queued_at = models.DateTimeField(null=True, blank=True)
+    SEPARATELY_WRITTEN_FIELDS = (
+        *HEALTH_FIELDS, 'deleted_locked_repo_versions', 'build_failed_at', 'versions_apart', 'build_queued_at')
 
     @property
     def is_head(self):
@@ -4808,32 +4822,115 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     def persist(cls, index, **kwargs):
         sync = kwargs.pop('sync', False)
         claim_default = kwargs.pop('claim_default', False)
+        auto_mnemonic = kwargs.pop('auto_mnemonic', None)
         expansion = cls(**kwargs)
-        temp_version = not bool(expansion.mnemonic)
-        if temp_version:
-            expansion.mnemonic = generate_temp_version()
-        expansion.is_processing = True
-        expansion.clean()
-        expansion.full_clean()
-        expansion.save()
-        if temp_version and expansion.id:
-            expansion.mnemonic = expansion.id
+        builds_now = get(settings, 'TEST_MODE', False) or sync
+        # a seed's build is recorded as queued under this lock, however it's queued: another seed waits for that record,
+        # or for this one to be gone. The toggle is read inside it, so seeds on either side of a switch take turns too
+        waits_for_dispatch = auto_mnemonic and not builds_now and not transaction.get_connection().in_atomic_block
+        dispatch_lock = job_lock(f'Expansion.dispatch.{expansion.collection_version_id}') if waits_for_dispatch \
+            else nullcontext()
+        with dispatch_lock, transaction.atomic():  # the atomic block ends first, running queue_build
+            queues_in_transaction = not builds_now and cls.is_build_queued_in_transaction()
+            existing = expansion.take_mnemonic(auto_mnemonic)
+            if existing:
+                return existing
+            is_unnamed = not expansion.mnemonic
+            if is_unnamed:
+                expansion.mnemonic = generate_temp_version()
+            expansion.is_processing = True
+            expansion.clean()
+            expansion.full_clean()
             expansion.save()
-        if claim_default:
-            # before seeding, so the seed knows it builds the version's default expansion
-            Collection.objects.filter(
-                models.Q(expansion_uri__isnull=True) | models.Q(expansion_uri=''), id=expansion.collection_version_id
-            ).update(expansion_uri=expansion.uri)
-            expansion.collection_version.refresh_from_db(fields=['expansion_uri'])
+            if is_unnamed and expansion.id:
+                expansion.mnemonic = expansion.get_id_mnemonic()
+                expansion.save()
+            if claim_default:
+                # before seeding, so the seed knows it builds the version's default expansion
+                Collection.objects.filter(
+                    models.Q(expansion_uri__isnull=True) | models.Q(expansion_uri=''),
+                    id=expansion.collection_version_id
+                ).update(expansion_uri=expansion.uri)
+                expansion.collection_version.refresh_from_db(fields=['expansion_uri'])
 
-        task = Task.new(queue='indexing', username=expansion.created_by, name=seed_children_to_expansion.__name__)
-        if get(settings, 'TEST_MODE', False) or sync:
+            task = Task.new(queue='indexing', username=expansion.created_by, name=seed_children_to_expansion.__name__)
+            if not builds_now:
+                def queue_build():
+                    seed_children_to_expansion.apply_async(
+                        (expansion.id, index), queue=task.queue, task_id=task.id, persist_args=True)
+                    expansion.record_build_queued()  # only once it's published
+                if queues_in_transaction:
+                    # never committed without its build, which waits for the commit (no worker on older code does)
+                    expansion.hold_until_committed()
+                    queue_build()
+                else:
+                    transaction.on_commit(queue_build)
+        if builds_now:
             seed_children_to_expansion(expansion.id, index)
-        else:
-            seed_children_to_expansion.apply_async(
-                (expansion.id, index), queue=task.queue, task_id=task.id, persist_args=True)
 
         return expansion
+
+    def take_mnemonic(self, auto_mnemonic=None):
+        """Its mnemonic, so its URL, settled under its version's lock: one its version's expansions use, active or not,
+        is refused. With auto_mnemonic it's the version's automatic expansion: an existing one is reused if it can be"""
+        version = self.collection_version
+        version.lock_for_new_expansion()
+        expansions = Expansion.objects.filter(collection_version_id=version.id)
+        if auto_mnemonic:
+            existing = expansions.filter(mnemonic=auto_mnemonic).first()
+            if existing and existing.is_reusable_as_automatic:
+                return existing
+            if not existing:
+                self.mnemonic = auto_mnemonic
+            # else not one to reuse (a request named so before the name was the seed's, or a build maybe never
+            # queued), so this one is named by its id
+        if self.mnemonic and expansions.filter(mnemonic=self.mnemonic).exists():
+            raise ValidationError({'mnemonic': [EXPANSION_MNEMONIC_TAKEN.format(self.mnemonic)]})
+        return None
+
+    @property
+    def is_reusable_as_automatic(self):
+        """Active with the automatic expansion's parameters; still building only if that build is recorded as queued
+        (record_build_queued), else it may never have been"""
+        parameters = ExpansionParameters.normalize_keys(self.parameters or {})
+        return self.is_active and (not parameters or parameters == default_expansion_parameters()) and (
+            not self.is_processing or bool(self.build_queued_at))
+
+    def record_build_queued(self):
+        """Its build is queued: read by is_reusable_as_automatic. Not once it's ended, so a fast build leaves none"""
+        self.build_queued_at = timezone.now()
+        Expansion.objects.filter(id=self.id, is_processing=True).update(build_queued_at=self.build_queued_at)
+
+    def clear_build_queued(self):
+        self.build_queued_at = None
+        Expansion.objects.filter(id=self.id, build_queued_at__isnull=False).update(build_queued_at=None)
+
+    @staticmethod
+    def is_build_queued_in_transaction():
+        return bool(Toggle.get(EXPANSION_BUILD_QUEUED_IN_TRANSACTION_TOGGLE))
+
+    def get_id_mnemonic(self):
+        """An unnamed one's mnemonic, under its version's lock: its id, with a suffix if another of its version's
+        expansions was named that"""
+        taken = set(Expansion.objects.filter(collection_version_id=self.collection_version_id).exclude(
+            id=self.id).values_list('mnemonic', flat=True))
+        mnemonic, suffix = str(self.id), 0
+        while mnemonic in taken:
+            suffix += 1
+            mnemonic = f'{self.id}-{suffix}'
+        return mnemonic
+
+    def hold_until_committed(self):
+        """Until this transaction ends, its build, queued inside it, waits to read it (wait_until_committed)"""
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', [f'Expansion.persist.{self.id}'])
+
+    @staticmethod
+    def wait_until_committed(expansion_id):
+        """Until the transaction that made it and queued its build (hold_until_committed) has ended"""
+        with transaction.atomic(), connection.cursor() as cursor:
+            cursor.execute(
+                'SELECT pg_advisory_xact_lock_shared(hashtextextended(%s, 0))', [f'Expansion.persist.{expansion_id}'])
 
     @classmethod
     def build_at_request_time(cls, collection_version, evaluation, parameters=None, locks_of=None):
@@ -5569,7 +5666,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """Its build failed: it's no longer processing, so it can be re-evaluated, and it says it may be partial"""
         self.is_processing = False
         self.build_failed_at = timezone.now()
-        Expansion.objects.filter(id=self.id).update(is_processing=False, build_failed_at=self.build_failed_at)
+        self.build_queued_at = None
+        Expansion.objects.filter(id=self.id).update(
+            is_processing=False, build_failed_at=self.build_failed_at, build_queued_at=None)
 
     def clear_build_failed(self):
         if Expansion.objects.filter(id=self.id, build_failed_at__isnull=False).update(build_failed_at=None):
@@ -5582,6 +5681,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 self.save()
             else:
                 self.save(update_fields=['is_processing'])
+            self.clear_build_queued()
 
     def get_legacy_memberships(self):
         """(concept id, source version id) for each concept member of an expansion that doesn't keep versions apart: in
