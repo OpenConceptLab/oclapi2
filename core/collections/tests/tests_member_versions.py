@@ -18,10 +18,10 @@ from rest_framework.test import APIClient
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, VERSION_EXPANSION_LATEST
 from core.collections.evaluation import ExpansionEvaluation
-from core.collections.health import ExpansionHealth, RELEASE, AMBIGUOUS
+from core.collections.health import ExpansionHealth, RELEASE, AMBIGUOUS, MISMATCH
 from core.collections.constants import VERSIONS_MATCH
 from core.collections.models import ImportedValueSet, MemberVersions
-from core.collections.models import CollectionReference, ConceptMembership, Expansion, ExpansionParameters
+from core.collections.models import Collection, CollectionReference, ConceptMembership, Expansion, ExpansionParameters
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.collections.tests.tests_version_rules import HoldersEvaluation
 from core.common.checksums import get_source_key
@@ -29,6 +29,7 @@ from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
+from core.orgs.tests.factories import OrganizationFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.toggles.models import Toggle
@@ -37,6 +38,7 @@ from core.users.tests.factories import UserProfileFactory
 
 CODE_SYSTEM = 'http://example.org/CodeSystem/overload'
 VALUE_SET = 'http://example.org/ValueSet/overload-import'
+OTHER_VALUE_SET = 'http://example.org/ValueSet/overload-other'
 MEMBERSHIPS_TABLE = ConceptMembership._meta.db_table  # pylint: disable=protected-access
 ON = ExpansionEvaluation(fhir_rules=True)
 OFF = ExpansionEvaluation(fhir_rules=False)
@@ -672,9 +674,10 @@ class UnrecordedImportTest(MemberVersionsTestMixin, OCLTestCase):
         self.assertSameUnrecorded(
             all_of_2, alone, {'version': '2.0.0'}, **{'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
 
-    def importing(self, collection, importers, **kwargs):
-        """The members of a build under the rules, by `created_by` when given, whose references import it"""
-        self.collection = OrganizationCollectionFactory(organization=self.source.organization, **kwargs)
+    def importing(self, collection, importers, owner=None, **kwargs):
+        """The members of a build under the rules, by `created_by` when given, whose references import it, of a
+        collection of `owner`'s (an organization), else of the source's organization"""
+        self.collection = OrganizationCollectionFactory(organization=owner or self.source.organization, **kwargs)
         self.expansion = ExpansionFactory(collection_version=self.collection, mnemonic='e1')
         for fields in importers:
             self.reference(**{'valueset': [collection.canonical_url], **kwargs, **fields})
@@ -723,17 +726,20 @@ class UnrecordedImportTest(MemberVersionsTestMixin, OCLTestCase):
                 MemberVersions(self.expansion, evaluation, []), collection, collection.expansion)
             self.assertEqual([version.version for version in imported.versions], ['1.1.0'])
 
-    def test_a_release_the_importing_collection_s_creator_can_t_view(self):
-        """It's neither used nor named"""
+    def test_a_release_the_importing_collection_s_owner_can_t_view(self):
+        """It's neither used nor named. Its owner, not the creator of the collection or its references, decides: a
+        private release of the source's organization is used in that organization's collection"""
         user = UserProfileFactory()
+        owner = OrganizationFactory()
         collection = self.value_set({}, evaluation=OFF)
         collection.expansion.evaluated_source_versions.clear()
         alone = [{'system': None}]
-        self.assertEqual(self.importing(collection, alone, created_by=user), {
-            ('code1', '2.0.0'), ('code2', '2.0.0'), ('code4', '2.0.0')})
+        released = {('code1', '2.0.0'), ('code2', '2.0.0'), ('code4', '2.0.0')}
+        self.assertEqual(self.importing(collection, alone, owner, created_by=user), released)
         Source.objects.filter(id=self.v2.id).update(public_access=ACCESS_TYPE_NONE)
-        self.assertEqual(self.importing(collection, alone, created_by=user), {
+        self.assertEqual(self.importing(collection, alone, owner, created_by=user), {
             ('code1', 'HEAD'), ('code2', 'HEAD'), ('code4', 'HEAD')})
+        self.assertEqual(self.importing(collection, alone, created_by=user), released)
 
     def test_its_references_are_read_by_how_they_name_their_sources(self):
         """However many they are"""
@@ -1044,6 +1050,171 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
         self.build(OFF)  # without the rules the newest code2 is judged by both references
         classes = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).classify('concepts')
         self.assertEqual(classes[self.code2_v2.id][0], AMBIGUOUS)
+
+    def test_health_judges_a_concept_version_by_the_reference_that_names_it(self):
+        """code2 from 1.0.0, which a reference names by its concept version, isn't a version mismatch of the reference
+        that took 2.0.0's"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.make_default()
+        named = self.reference(code='code2', resource_version=self.rows['code2'].version)
+        self.reference()
+        self.build()
+        classes = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).classify('concepts')
+        self.assertEqual(classes[self.rows['code2'].id][:2], (RELEASE, [named.id]))
+        self.assertEqual({member_class for member_class, _, _ in classes.values()}, {RELEASE})
+
+    def test_health_judges_what_an_import_took_by_the_version_it_is_recorded_in(self):
+        """The importer's force-system-version evaluates the value set again at 1.0.0, so it takes 1.0.0's code2 and
+        code3, which the value set's own expansion, at 2.0.0, doesn't hold: they came from a release. Once only another
+        organization can view 1.0.0, it tells nothing about them"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.make_default()
+        self.value_set({})
+        reference = self.reference(system=None, valueset=[VALUE_SET])
+        self.build(**{'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertEqual(
+            expansion.evaluated_again, {str(reference.id): [Collection.objects.get(canonical_url=VALUE_SET).id]})
+        classes = ExpansionHealth(expansion).classify('concepts')
+        self.assertEqual({classes[self.rows[code].id][0] for code in ('code2', 'code3')}, {RELEASE})
+
+        Source.objects.filter(id=self.v1.id).update(public_access=ACCESS_TYPE_NONE, organization=OrganizationFactory())
+        classes = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).classify('concepts')
+        self.assertEqual(classes[self.rows['code3'].id][0], MISMATCH)
+
+    def test_one_built_before_its_imports_were_recorded_is_read_as_a_build_now_would(self):
+        """Nothing recorded which value sets it evaluated again (built before evaluated_again was): health asks what a
+        build now would do (ValueSetImports.is_stable). The forced import is evaluated again, so code2 and code3 still
+        came from a release"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.make_default()
+        self.value_set({})
+        self.reference(system=None, valueset=[VALUE_SET])
+        self.build(**{'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
+        Expansion.objects.filter(id=self.expansion.id).update(evaluated_again=None)
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertTrue(expansion.versions_apart)
+        classes = ExpansionHealth(expansion).classify('concepts')
+        self.assertEqual({classes[self.rows[code].id][0] for code in ('code2', 'code3')}, {RELEASE})
+
+    def test_one_built_before_its_imports_were_recorded_still_tells_a_dropped_member(self):
+        """Read the same way, an import a build now reads as it is stays as it was: code3, which its value set dropped,
+        is out of date"""
+        self.assert_dropped_member_is_out_of_date(unrecorded=True)
+
+    def test_a_build_at_request_time_records_nothing(self):
+        """For a request under the rules, evaluating an import again: neither its own expansion nor the stored one
+        records how it was built (MemberVersions.finish)"""
+        self.make_default()
+        self.value_set({})
+        self.reference(system=None, valueset=[VALUE_SET])
+        self.build(OFF)
+        stored = Expansion.objects.get(id=self.expansion.id)
+        record = (stored.built_under_fhir_rules, stored.evaluated_again)
+        self.assertEqual(record, (False, {}))  # evaluated nothing again, without the rules
+        evaluation = ExpansionEvaluation(fhir_rules=True)
+        with evaluation.at_request_time(30):
+            built = Expansion.build_at_request_time(
+                self.collection, evaluation, {'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
+            row = Expansion.objects.get(id=built.id)
+            self.assertTrue(row.concepts.exists())
+            self.assertEqual((row.built_under_fhir_rules, row.evaluated_again), (None, None))
+        stored = Expansion.objects.get(id=self.expansion.id)
+        self.assertEqual((stored.built_under_fhir_rules, stored.evaluated_again), record)
+
+    def test_a_head_an_import_evaluated_again_took_is_resolved_at_head(self):
+        """Forced to HEAD, the value set gives code4, which its own expansion, at 1.0.0, doesn't hold: from HEAD"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.make_default()
+        self.value_set({'version': '1.0.0'})
+        self.reference(system=None, valueset=[VALUE_SET])
+        self.build(**{'force-system-version': f'{CODE_SYSTEM}|HEAD'})
+        health = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).compute()
+        self.assertIn(self.source.uri, health['head_resolved_repositories'])
+
+    def test_health_still_tells_an_import_its_value_set_dropped_a_member(self):
+        """Read as before when the build reads the value set's expansion as it is: it holds only code1 now, so code3 is
+        out of date"""
+        self.assert_dropped_member_is_out_of_date()
+
+    def test_a_parameter_that_leaves_the_import_as_it_is_doesnt_hide_it(self):
+        self.assert_dropped_member_is_out_of_date(**{'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
+
+    def test_an_import_read_as_it_was_is_read_so_when_its_value_set_now_imports_another(self):
+        """The build read the value set's expansion as it was. Rebuilt since to import another value set, which a build
+        now would evaluate again, it no longer holds code3: health reads the import as the build did
+        (Expansion.evaluated_again), so code3 is still out of date"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.make_default()
+        value_set = self.value_set({'version': '1.0.0'})
+        include = self.reference(system=None, valueset=[VALUE_SET])
+        self.build()
+        self.assertEqual(Expansion.objects.get(id=self.expansion.id).evaluated_again, {str(include.id): []})
+        self.value_set({'version': '1.0.0', 'code': 'code1'}, url=OTHER_VALUE_SET)
+        CollectionReference.objects.filter(collection=value_set).delete()
+        self.reference(collection=value_set, system=None, valueset=[OTHER_VALUE_SET])
+        self.build(expansion=value_set.expansion)
+        classes = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).classify('concepts')
+        self.assertEqual(classes[self.rows['code3'].id][0], MISMATCH)
+        # an exclusion added since, which a build evaluates it again for, doesn't make the include's reading its own
+        exclusion = self.reference(version='1.0.0', code='code2', valueset=[VALUE_SET], include=False)
+        self.expansion.add_references([exclusion], index=False, evaluation=ON)
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertEqual(expansion.evaluated_again, {str(include.id): [], str(exclusion.id): [value_set.id]})
+        classes = ExpansionHealth(expansion).classify('concepts')
+        self.assertEqual(classes[self.rows['code3'].id][0], MISMATCH)
+
+    def test_a_removal_doesnt_make_an_import_read_as_it_was_evaluated_again(self):
+        """Its re-add evaluates the value set again, rebuilt since to import another, for the code another include
+        selected too: the include's own reading, and so code3's mismatch, stay as the build made them"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.make_default()
+        value_set = self.value_set({'version': '1.0.0'})
+        include = self.reference(system=None, valueset=[VALUE_SET])
+        separate = self.reference(version='1.0.0', code='code1')
+        self.build()
+        self.value_set({'version': '1.0.0', 'code': 'code1'}, url=OTHER_VALUE_SET)
+        CollectionReference.objects.filter(collection=value_set).delete()
+        self.reference(collection=value_set, system=None, valueset=[OTHER_VALUE_SET])
+        self.build(expansion=value_set.expansion)
+        self.expansion.delete_references([separate])
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertEqual(expansion.evaluated_again, {str(include.id): []})
+        classes = ExpansionHealth(expansion).classify('concepts')
+        self.assertEqual(classes[self.rows['code3'].id][0], MISMATCH)
+
+    def test_a_second_removal_with_the_switch_off_leaves_the_build_rules(self):
+        """The first removal with the switch off clears versions_apart, so the second re-adds by OCL's own path, which
+        the value set include makes read the switch. Still a removal, it leaves the members' rules as the build made
+        them"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.make_default()
+        self.value_set({'version': '1.0.0'})
+        self.reference(system=None, valueset=[VALUE_SET])
+        removed = [self.reference(version='2.0.0', code='code4'), self.reference(version='2.0.0', code='code1')]
+        self.build()
+        self.assertTrue(Expansion.objects.get(id=self.expansion.id).versions_apart)
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        for reference in removed:  # each as a request finds the expansion
+            Expansion.objects.get(id=self.expansion.id).delete_references([reference])
+            self.assertTrue(Expansion.objects.get(id=self.expansion.id).built_under_fhir_rules)
+        self.assertIsNone(Expansion.objects.get(id=self.expansion.id).versions_apart)
+
+    def assert_dropped_member_is_out_of_date(self, unrecorded=False, **parameters):
+        """`unrecorded`: as one built before evaluated_again was recorded"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.make_default()
+        value_set = self.value_set({'version': '1.0.0'})
+        self.reference(system=None, valueset=[VALUE_SET])
+        self.build(**parameters)
+        if unrecorded:
+            Expansion.objects.filter(id=self.expansion.id).update(evaluated_again=None)
+        CollectionReference.objects.filter(collection=value_set).delete()
+        self.reference(collection=value_set, version='1.0.0', code='code1')
+        self.build(expansion=value_set.expansion)
+        classes = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).classify('concepts')
+        self.assertNotEqual(classes[self.rows['code1'].id][0], MISMATCH)
+        self.assertEqual(classes[self.rows['code3'].id][0], MISMATCH)
 
     def test_a_dry_run_rebuild_shows_each_version(self):
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
