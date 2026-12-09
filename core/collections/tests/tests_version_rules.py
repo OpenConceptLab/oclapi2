@@ -549,7 +549,7 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(ExpansionHealth(expansion).resolved_versions[reference.id], [self.v100])
 
     def test_the_migration_records_an_expansion_that_keeps_the_rules_as_built_under_them(self):
-        migration = importlib.import_module('core.collections.migrations.0082_expansion_build_record')
+        migration = importlib.import_module('core.collections.migrations.0084_expansion_build_record')
         built = {
             apart: ExpansionFactory(collection_version=self.collection, mnemonic=f'm-{apart}', versions_apart=apart)
             for apart in (True, False, None)}
