@@ -3316,7 +3316,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     # True when its concept members are recorded by the source version that selected each (ConceptMembership), as a
     # build under FHIR's rules records them (MemberVersions); null otherwise
     versions_apart = models.BooleanField(null=True, blank=True)
-    SEPARATELY_WRITTEN_FIELDS = (*HEALTH_FIELDS, 'deleted_locked_repo_versions', 'build_failed_at', 'versions_apart')
+    # when the build it's processing for was known to be queued (record_build_queued); cleared as a build starts or ends
+    build_queued_at = models.DateTimeField(null=True, blank=True)
+    SEPARATELY_WRITTEN_FIELDS = (
+        *HEALTH_FIELDS, 'deleted_locked_repo_versions', 'build_failed_at', 'versions_apart', 'build_queued_at')
 
     @property
     def is_head(self):
@@ -4648,6 +4651,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 def queue_build():
                     seed_children_to_expansion.apply_async(
                         (expansion.id, index), queue=task.queue, task_id=task.id, persist_args=True)
+                    expansion.record_build_queued()  # only once it's published
                 if cls.is_build_queued_in_transaction():
                     # never committed without its build, which waits for the commit (no worker on older code does)
                     expansion.hold_until_committed()
@@ -4679,11 +4683,20 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     @property
     def is_reusable_as_automatic(self):
-        """Active with the automatic expansion's parameters; still building only if its build was queued before it was
-        committed (is_build_queued_in_transaction), else that build may never have been queued"""
+        """Active with the automatic expansion's parameters; still building only if that build is recorded as queued
+        (record_build_queued), else it may never have been"""
         parameters = ExpansionParameters.normalize_keys(self.parameters or {})
         return self.is_active and (not parameters or parameters == default_expansion_parameters()) and (
-            not self.is_processing or self.is_build_queued_in_transaction())
+            not self.is_processing or bool(self.build_queued_at))
+
+    def record_build_queued(self):
+        """Its build is queued: read by is_reusable_as_automatic. Not once it's ended, so a fast build leaves none"""
+        self.build_queued_at = timezone.now()
+        Expansion.objects.filter(id=self.id, is_processing=True).update(build_queued_at=self.build_queued_at)
+
+    def clear_build_queued(self):
+        self.build_queued_at = None
+        Expansion.objects.filter(id=self.id, build_queued_at__isnull=False).update(build_queued_at=None)
 
     @staticmethod
     def is_build_queued_in_transaction():
@@ -5446,7 +5459,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """Its build failed: it's no longer processing, so it can be re-evaluated, and it says it may be partial"""
         self.is_processing = False
         self.build_failed_at = timezone.now()
-        Expansion.objects.filter(id=self.id).update(is_processing=False, build_failed_at=self.build_failed_at)
+        self.build_queued_at = None
+        Expansion.objects.filter(id=self.id).update(
+            is_processing=False, build_failed_at=self.build_failed_at, build_queued_at=None)
 
     def clear_build_failed(self):
         if Expansion.objects.filter(id=self.id, build_failed_at__isnull=False).update(build_failed_at=None):
@@ -5459,6 +5474,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 self.save()
             else:
                 self.save(update_fields=['is_processing'])
+            self.clear_build_queued()
 
     def get_legacy_memberships(self):
         """(concept id, source version id) for each concept member of an expansion that doesn't keep versions apart: in

@@ -1201,7 +1201,7 @@ class CollectionVersionExpansionReEvaluateView(CollectionVersionExpansionBaseVie
         # marked in one update, so of two requests only one goes on, and only it can take the mark off
         expansions = Expansion.objects.filter(id=obj.id)
         if obj.is_processing or not expansions.filter(is_processing=False).update(
-                is_processing=True, updated_at=timezone.now()):
+                is_processing=True, build_queued_at=None, updated_at=timezone.now()):
             return Response({'detail': 'Expansion is already being processed'}, status=status.HTTP_409_CONFLICT)
         obj.is_processing = True
         # an export being written would list members from before and after, and be uploaded after the clean-up. Marked
