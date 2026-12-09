@@ -2988,7 +2988,8 @@ class TasksTest(OCLTestCase):
         self.assertEqual(source_v1.concepts.count(), 0)
         self.assertEqual(source_v1.mappings.count(), 0)
 
-        seed_children_to_new_version('source', source_v1.id)  # pylint: disable=no-value-for-parameter
+        with self.captureOnCommitCallbacks(execute=True):
+            seed_children_to_new_version('source', source_v1.id)  # pylint: disable=no-value-for-parameter
 
         self.assertEqual(source_v1.concepts.count(), 1)
         self.assertEqual(source_v1.mappings.count(), 1)
@@ -3019,7 +3020,8 @@ class TasksTest(OCLTestCase):
         self.assertEqual(source_v1.concepts.count(), 0)
         self.assertEqual(source_v1.mappings.count(), 0)
 
-        seed_children_to_new_version('source', source_v1.id)  # pylint: disable=no-value-for-parameter
+        with self.captureOnCommitCallbacks(execute=True):
+            seed_children_to_new_version('source', source_v1.id)  # pylint: disable=no-value-for-parameter
 
         self.assertEqual(source_v1.concepts.count(), 1)
         self.assertEqual(source_v1.mappings.count(), 1)
@@ -3059,7 +3061,8 @@ class TasksTest(OCLTestCase):
         self.assertEqual(source_v2.concepts.count(), 0)
         self.assertEqual(source_v2.mappings.count(), 0)
 
-        seed_children_to_new_version('source', source_v2.id)  # pylint: disable=no-value-for-parameter
+        with self.captureOnCommitCallbacks(execute=True):
+            seed_children_to_new_version('source', source_v2.id)  # pylint: disable=no-value-for-parameter
 
         self.assertEqual(source_v2.concepts.count(), 1)
         self.assertEqual(source_v2.mappings.count(), 1)
