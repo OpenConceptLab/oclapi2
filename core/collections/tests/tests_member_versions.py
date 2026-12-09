@@ -1082,6 +1082,46 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
         classes = ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).classify('concepts')
         self.assertEqual(classes[self.rows['code3'].id][0], MISMATCH)
 
+    def test_one_built_before_its_imports_were_recorded_is_read_as_a_build_now_would(self):
+        """Nothing recorded which value sets it evaluated again (built before evaluated_again was): health asks what a
+        build now would do (ValueSetImports.is_stable). The forced import is evaluated again, so code2 and code3 still
+        came from a release"""
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.make_default()
+        self.value_set({})
+        self.reference(system=None, valueset=[VALUE_SET])
+        self.build(**{'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
+        Expansion.objects.filter(id=self.expansion.id).update(evaluated_again=None)
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertTrue(expansion.versions_apart)
+        classes = ExpansionHealth(expansion).classify('concepts')
+        self.assertEqual({classes[self.rows[code].id][0] for code in ('code2', 'code3')}, {RELEASE})
+
+    def test_one_built_before_its_imports_were_recorded_still_tells_a_dropped_member(self):
+        """Read the same way, an import a build now reads as it is stays as it was: code3, which its value set dropped,
+        is out of date"""
+        self.assert_dropped_member_is_out_of_date(unrecorded=True)
+
+    def test_a_build_at_request_time_records_nothing(self):
+        """For a request under the rules, evaluating an import again: neither its own expansion nor the stored one
+        records how it was built (MemberVersions.finish)"""
+        self.make_default()
+        self.value_set({})
+        self.reference(system=None, valueset=[VALUE_SET])
+        self.build(OFF)
+        stored = Expansion.objects.get(id=self.expansion.id)
+        record = (stored.built_under_fhir_rules, stored.evaluated_again)
+        self.assertEqual(record, (False, {}))  # evaluated nothing again, without the rules
+        evaluation = ExpansionEvaluation(fhir_rules=True)
+        with evaluation.at_request_time(30):
+            built = Expansion.build_at_request_time(
+                self.collection, evaluation, {'force-system-version': f'{CODE_SYSTEM}|1.0.0'})
+            row = Expansion.objects.get(id=built.id)
+            self.assertTrue(row.concepts.exists())
+            self.assertEqual((row.built_under_fhir_rules, row.evaluated_again), (None, None))
+        stored = Expansion.objects.get(id=self.expansion.id)
+        self.assertEqual((stored.built_under_fhir_rules, stored.evaluated_again), record)
+
     def test_a_head_an_import_evaluated_again_took_is_resolved_at_head(self):
         """Forced to HEAD, the value set gives code4, which its own expansion, at 1.0.0, doesn't hold: from HEAD"""
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
@@ -1103,7 +1143,7 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
     def test_an_import_read_as_it_was_is_read_so_when_its_value_set_now_imports_another(self):
         """The build read the value set's expansion as it was. Rebuilt since to import another value set, which a build
         now would evaluate again, it no longer holds code3: health reads the import as the build did
-        (Expansion.evaluated_again_ids), so code3 is still out of date"""
+        (Expansion.evaluated_again), so code3 is still out of date"""
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
         self.make_default()
         value_set = self.value_set({'version': '1.0.0'})
@@ -1160,12 +1200,15 @@ class ReadersTest(MemberVersionsTestMixin, OCLTestCase):
             self.assertTrue(Expansion.objects.get(id=self.expansion.id).built_under_fhir_rules)
         self.assertIsNone(Expansion.objects.get(id=self.expansion.id).versions_apart)
 
-    def assert_dropped_member_is_out_of_date(self, **parameters):
+    def assert_dropped_member_is_out_of_date(self, unrecorded=False, **parameters):
+        """`unrecorded`: as one built before evaluated_again was recorded"""
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
         self.make_default()
         value_set = self.value_set({'version': '1.0.0'})
         self.reference(system=None, valueset=[VALUE_SET])
         self.build(**parameters)
+        if unrecorded:
+            Expansion.objects.filter(id=self.expansion.id).update(evaluated_again=None)
         CollectionReference.objects.filter(collection=value_set).delete()
         self.reference(collection=value_set, version='1.0.0', code='code1')
         self.build(expansion=value_set.expansion)

@@ -3511,9 +3511,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     # which rules it was built under (MemberVersions). Null: not FHIR's. False: FHIR's, with one
     # version of each source. True: FHIR's, with its concept members recorded by source version (ConceptMembership)
     versions_apart = models.BooleanField(null=True, blank=True)
-    # whether its members are those of builds that followed FHIR's rules (True) or OCL's own (False), as its last whole
-    # build recorded (MemberVersions.finish). A removal leaves it, though one without the rules clears versions_apart;
-    # another edit under other rules makes it null. Null: not known, so versions_apart says, as before it was recorded
+    # whether its members came from builds under FHIR's rules (True) or OCL's own (False), as its last whole build
+    # recorded (MemberVersions.finish). Null: not known (an add under other rules, or older): versions_apart says
     built_under_fhir_rules = models.BooleanField(null=True, blank=True)
     # {reference id: the value set versions its build under FHIR's rules evaluated again for it, rather than read their
     # default expansions as they were (ValueSetImports.expansion_of)}. Null: not recorded (built before it was)

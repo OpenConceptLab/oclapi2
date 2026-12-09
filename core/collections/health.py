@@ -382,6 +382,8 @@ class ExpansionHealth:
             return None, set()
         holders = [
             version for version in candidates if self.version_key(version) in containments.get(member_id, set())]
+        # none once a removal without FHIR's rules clears versions_apart (Expansion.forget_memberships): an import then
+        # reads as for any expansion, and so does a concept version a reference names, until a build under the rules
         recorded_in = self.member_versions.get(member_id)
         if not holders and recorded_in and not is_pinned and candidates and all(
                 self.is_evaluated_again(version, reference_id) for version in candidates):

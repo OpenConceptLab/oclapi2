@@ -471,6 +471,24 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(health.resolved_versions[reference.id], [self.v120])
         self.assertEqual(health.compute()['state'], 'healthy')
 
+    def test_the_sources_distribution_reads_force_system_version_by_its_build_not_the_switch_now(self):
+        """Not health alone: what reads get_source_versions_given, as the collection's sources distribution does, goes
+        by the build's rules too. One whose build recorded nothing goes by the switch, as before"""
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        self.reference(system=CODE_SYSTEM, version='1.0.0')
+        self.expand(ON, **{'force-system-version': f'{CODE_SYSTEM}|1.2.0'})
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+
+        def distribution():
+            collection = type(self.collection).objects.get(id=self.collection.id)
+            return [(summary['version'], summary['distribution']['references'])
+                    for summary in collection.referenced_sources_distribution]
+
+        self.assertEqual(distribution(), [('1.2.0', 1)])
+        Expansion.objects.filter(id=self.expansion.id).update(built_under_fhir_rules=None, versions_apart=None)
+        self.assertEqual(distribution(), [('1.0.0', 1)])
+
     def test_health_reads_force_system_version_by_its_build_after_a_removal_with_the_switch_off(self):
         """A removal with the switch off clears versions_apart (MemberVersions), but leaves the members the build made
         under the rules: health still reads force-system-version as that build applied it"""
