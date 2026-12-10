@@ -410,11 +410,8 @@ class ChecksumDiff:
         from core.concepts.models import Concept
         for batch in chunks(list(self.changed_smart), 1000):
             ids = {key: (get_map_id(self.resources1_map, key), self.changed_smart[key]['id']) for key in batch}
-            concepts = {
-                concept.id: concept for concept in Concept.objects.filter(
-                    id__in={_id for pair in ids.values() for _id in pair}
-                ).only('id', 'concept_class', 'datatype', 'retired').prefetch_related('names')
-            }
+            concepts = Concept.objects.only('id', 'concept_class', 'datatype', 'retired').prefetch_related(
+                'names').in_bulk({_id for pair in ids.values() for _id in pair})
             for key, (id1, id2) in ids.items():
                 if is_added_translation(concepts.get(id1), concepts.get(id2)):
                     self.changed_standard[key] = self.changed_smart.pop(key)

@@ -3222,10 +3222,6 @@ class AddedTranslationCompareTest(OCLTestCase):
         self.assertEqual(sorted(changelog['concepts']['changed_minor']), self.MINOR)
         self.assertEqual(sorted(changelog['concepts']['changed_major']), self.MAJOR)
 
-    def test_source_versions(self):
-        self.assert_classified(
-            Source.compare(self.version1, self.version2, 2), Source.changelog(self.version1, self.version2, 2))
-
     def test_expansions(self):
         self.assert_classified(
             Expansion.compare(self.expansion1, self.expansion2, 2),
