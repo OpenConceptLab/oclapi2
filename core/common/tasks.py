@@ -6,7 +6,6 @@ from json import JSONDecodeError
 
 from billiard.exceptions import WorkerLostError
 from celery import chord, current_task, signature
-from celery.signals import task_revoked
 from celery.states import REVOKED, STARTED
 from celery.utils.log import get_task_logger
 from dateutil.relativedelta import relativedelta
@@ -35,7 +34,7 @@ from core.importers.constants import DEFERRED_INDEX_QUEUED_SECONDS
 from core.reports.models import ResourceUsageReport
 from core.sources.constants import SEED_MEMBERS_WRITTEN
 from core.side_effects import refuse
-from core.tasks.models import QueueOnceCustomTask, Task
+from core.tasks.models import QueueOnceCustomTask, OneQueuedCopyTask, Task
 
 logger = get_task_logger(__name__)
 
@@ -763,8 +762,7 @@ def index_concepts_mapped_codes(concept_ids):
     Concept.index_mapped_codes(Concept.objects.filter(id__in=concept_ids))
 
 
-@app.task(ignore_result=True, base=QueueOnceCustomTask, once={
-    'graceful': True, 'unlock_before_run': True, 'timeout': DEFERRED_INDEX_QUEUED_SECONDS})
+@app.task(ignore_result=True, base=OneQueuedCopyTask, queued_lock_seconds=DEFERRED_INDEX_QUEUED_SECONDS)
 def run_deferred_import_indexing():
     """
     Indexes what large imports left for IMPORT_INDEX_WINDOW, while it's open (DeferredImportIndex.run). Beat sends it
@@ -773,13 +771,6 @@ def run_deferred_import_indexing():
     """
     from core.importers.models import DeferredImportIndex
     return DeferredImportIndex.run()
-
-
-@task_revoked.connect
-def release_deferred_import_indexing(sender=None, request=None, terminated=False, **kwargs):  # pylint: disable=unused-argument
-    """A queued run that's dropped without running, as when it expires, lets beat queue the next one."""
-    if not terminated and get(sender, 'name') == run_deferred_import_indexing.name:
-        sender.once_backend.clear_lock(sender.get_key(get(request, 'args'), get(request, 'kwargs')))
 
 
 def batch_index_with_summary(index_func, *args, **kwargs):
