@@ -3406,7 +3406,7 @@ class TasksTest(OCLTestCase):
         self.assertEqual(fixed.references.count(), 1)
         self.assertTrue(any(
             query['sql'].endswith('FOR UPDATE') and 'FROM "collections"' in query['sql']
-            for query in queries.captured))
+            for query in queries.captured_queries))
 
     def test_locked_system_version_parameter_keeps_sources_the_parameters_name(self):
         source, _, v1, _ = CollectionReferenceTest.source_with_replaced_concept_version()
