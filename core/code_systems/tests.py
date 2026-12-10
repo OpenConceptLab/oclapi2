@@ -211,6 +211,33 @@ class CodeSystemTest(OCLTestCase):
                         user=self.user, mnemonic=mnemonic, version__in=['HEAD', '9'])],
                     ['2020-01-02T03:04:05+00:00'] * 2)
 
+    @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
+    @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
+    def test_a_date_fhir_allows_without_a_day_or_time_is_read_as_its_first_day(self):
+        for given, stored in (('2020', '2020-01-01'), ('2020-02', '2020-02-01'), ('2020-02-03', '2020-02-03')):
+            with self.subTest(given):
+                mnemonic = f'dated_{given}'.replace('-', '_')
+                response = self.client.post(
+                    f'/users/{self.user.mnemonic}/CodeSystem/',
+                    {'resourceType': 'CodeSystem', 'id': mnemonic, 'version': '9', 'name': mnemonic,
+                     'status': 'active', 'content': 'fragment', 'date': given},
+                    HTTP_AUTHORIZATION='Token ' + self.user_token, format='json')
+
+                self.assertEqual(response.status_code, 201, response.content)
+                self.assertEqual(response.data['date'], f'{stored}T00:00:00Z')
+
+    @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
+    @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
+    def test_a_form_update_takes_the_date_as_revision_date(self):
+        response = self.client.put(
+            f'/users/{self.user.mnemonic}/CodeSystem/{self.user_source.mnemonic}/',
+            {'id': self.user_source.mnemonic, 'version': '9', 'name': 'formed', 'status': 'active',
+             'content': 'fragment', 'revisionDate': '2020-01-02T03:04:05Z'},
+            HTTP_AUTHORIZATION='Token ' + self.user_token, format='multipart')
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual([response.data['version'], response.data['date']], ['9', '2020-01-02T03:04:05Z'])
+
     def test_languages_are_bcp_47_tags_in_fhir_only(self):
         """
         OCL's pt_BR is pt-BR in the CodeSystem's language and its designations; OCL's own API still shows the locale as

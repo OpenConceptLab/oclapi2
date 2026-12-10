@@ -16,7 +16,7 @@ from core.common.serializers import ReadSerializerMixin, StatusField, Identifier
 from core.concepts.models import Concept, ConceptName, in_order
 from core.concepts.serializers import ConceptDetailSerializer
 from core.fhir import search as fhir_search
-from core.fhir.serializers import CanonicalUrlField, FhirRepositorySerializerMixin, TitleField
+from core.fhir.serializers import CanonicalUrlField, FhirDateTimeField, FhirRepositorySerializerMixin, TitleField
 from core.sources.constants import CONTENT_TYPE_SUPPLEMENT
 from core.sources.models import Source
 from core.sources.serializers import SourceCreateOrUpdateSerializer
@@ -270,7 +270,7 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
     versionNeeded = BooleanField(source='version_needed', required=False)
     collectionReference = CharField(source='collection_reference', required=False)
     hierarchyMeaning = CharField(source='hierarchy_meaning', required=False)
-    date = DateTimeField(source='revision_date', required=False)
+    date = FhirDateTimeField(source='revision_date', required=False)
     text = TextField(required=False)
 
     class Meta:
@@ -292,7 +292,8 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         `revisionDate`, the name OCL used before, is still read when `date` isn't given.
         """
         if 'revisionDate' in data and 'date' not in data:
-            data = {**data, 'date': data['revisionDate']}
+            data = data.copy()  # a form's QueryDict stays one, so its fields keep their single values
+            data['date'] = data['revisionDate']
         head = get(self.instance, 'head')
         self.context.update(
             supplement=get(data, 'content', get(head, 'content_type')) == CONTENT_TYPE_SUPPLEMENT,

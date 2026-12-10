@@ -128,8 +128,8 @@ def conform_value(value_model, value):
 
 def conform(model_class, data):
     """
-    FHIR JSON reduced to what the R4 model defines, at every depth. A key R4 doesn't define (OCL's collectionReference) and
-    a value of the wrong shape are left out, each kind logged once: that is the content's problem, not the wire
+    FHIR JSON reduced to what the R4 model defines, at every depth. A key R4 doesn't define (OCL's collectionReference)
+    and a value of the wrong shape are left out, each kind logged once: that is the content's problem, not the wire
     format's. The JSON response itself is not changed.
     """
     elements, result = model_elements(model_class), {}
