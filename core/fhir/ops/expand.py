@@ -394,13 +394,14 @@ class Expander:
         holds, as release() picks it (explicit pin, then evaluated, then newest by source id), for all of them at once:
         the links of the expansion's rows to those releases in one plain statement, the best of each row's kept here.
         It reads them by the expansion alone, not by the rows shown, which a large expansion takes longer to check; a
-        row not named is passed over. Those no live release holds are left out.
+        row not named is passed over. Those no live release holds are left out. The pins are read first, whatever the
+        links: so what's read never depends on a row the caller isn't shown.
         """
-        best = {}
+        pins, best = self.pins, {}
         for member, source_id, version, url in Concept.sources.through.objects.filter(
                 concept__expansion_set=self.expansion.id, source_id__in=self.live_releases().values('id')).values_list(
                     'concept_id', 'source_id', 'source__version', 'source__canonical_url').order_by():
-            rank = (self.pins.get(source_id, 0), source_id)
+            rank = (pins.get(source_id, 0), source_id)
             if member in member_ids and (member not in best or rank > best[member][0]):
                 best[member] = (rank, {'version': version, 'url': url})
         return {member: release for member, (_, release) in best.items()}

@@ -532,6 +532,20 @@ class ExpandCases(OpsCorpusMixin):
         with self.subTest(selected='the only row'):
             self.assert_same_when_missing(select([(own, hidden)]), select([]))
 
+    def test_a_deleted_row_a_live_release_holds_changes_no_answer_and_no_statement(self):
+        """Its links are read with the expansion's (Expander.direct_releases), and passed over: the expansion answers
+        as it does when no live release holds it"""
+        expansion = self.fevers_v1.expansion
+        deleted = ConceptFactory(parent=self.ciel, mnemonic='gone', sources=[self.ciel], is_active=False)
+        requests = [('GET', '/fhir/ValueSet/$expand', {'url': FEVERS, **params}, [
+            ('anonymous', None), ('outsider', self.outsider)]) for params in ({}, {'count': '0'})]
+        expansion.concepts.set([deleted])  # the only row: no row shown has a release
+
+        def held_by(*versions):
+            deleted.sources.set(versions)
+            return self.sent(requests)
+        self.assert_same_when_missing(held_by(self.ciel, self.ciel_v2), held_by(self.ciel))
+
     def test_a_release_retired_while_a_request_is_answered_is_still_reported(self):
         """In an expansion that keeps versions apart, the total, the page and used-codesystem are of one reading"""
         expansion, used_by = self.fevers_v1.expansion, Expander.used
