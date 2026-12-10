@@ -5040,21 +5040,22 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         parameters = self.parameters
         if access.is_staff or not isinstance(parameters, dict):
             return parameters
-        is_insider = access.is_insider(self.collection_version)
-        namespace = self.get_system_version_namespace(self.collection_version.parent_url)
-        evaluation = ExpansionEvaluation()
-        shown = dict(parameters)
+        shown, resolution = dict(parameters), {}
         for key, value in parameters.items():
             klasses = self.get_parameter_repo_classes(key)
-            if not klasses:
+            if not klasses or not value:
                 continue
             if not isinstance(value, str):
-                if not is_insider:
+                if not access.is_insider(self.collection_version):
                     shown.pop(key)
                 continue
+            if not resolution:  # read only when an entry is judged, so a page of the defaults reads nothing more
+                resolution.update(
+                    namespace=self.get_system_version_namespace(self.collection_version.parent_url),
+                    evaluation=ExpansionEvaluation())
             entries = ExpansionParameters.entries_of(value)
             kept = [entry for entry in entries if self.is_parameter_entry_visible(
-                entry, klasses, access, namespace, evaluation)]
+                entry, klasses, access, resolution['namespace'], resolution['evaluation'])]
             if len(kept) < len(entries):
                 shown[key] = ','.join(kept)
                 if not kept:
@@ -5081,9 +5082,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         for klass in klasses:
             url, version = ExpansionEvaluation.split_version(entry)
             found, _ = evaluation.resolve(klass, url, namespace, version)
-            if found.id:
-                criteria = klass.get_viewable_versions_criteria(access.user)
-                return criteria is None or klass.objects.filter(criteria, id=found.id).exists()
+            if found.id:  # a source's resolver can answer a collection URL too
+                found_class = type(found)
+                criteria = found_class.get_viewable_versions_criteria(access.user)
+                return criteria is None or found_class.objects.filter(criteria, id=found.id).exists()
             record = self.get_deleted_lock_record(klass, url, version, namespace, evaluation)
             if record:
                 return may_know_deleted_version(record.get('url'), record.get('public'), access)

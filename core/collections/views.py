@@ -1039,23 +1039,31 @@ class CollectionVersionRetrieveUpdateDestroyView(CollectionBaseView, RetrieveAPI
 
 class ExpansionsCSVMixin:
     @staticmethod
-    def get_csv_headers():
-        """The columns values() gives, as the export had them"""
-        return [field.attname for field in Expansion._meta.concrete_fields]  # pylint: disable=protected-access
+    def get_csv_columns():
+        """{field attname: its column}, as a values() export named them: a field's verbose name, an FK's attname"""
+        return {
+            field.attname: field.verbose_name if field.attname == field.name else field.attname
+            for field in Expansion._meta.concrete_fields}  # pylint: disable=protected-access
+
+    def get_csv_headers(self):
+        return list(self.get_csv_columns().values())
 
     def get_csv_rows(self, queryset):
         """A row of its columns per expansion, read once, with the parameters the reader may see"""
         access = ValueSetViewAccess(self.request.user)
-        headers = self.get_csv_headers()
-        return [{
-            **{header: getattr(expansion, header) for header in headers},
-            'parameters': expansion.get_parameters_for(access)
-        } for expansion in queryset.select_related('collection_version')]
+        columns = self.get_csv_columns()
+        rows = []
+        for expansion in queryset.select_related('collection_version'):
+            row = {column: getattr(expansion, attname) for attname, column in columns.items()}
+            row[columns['parameters']] = expansion.get_parameters_for(access)
+            rows.append(row)
+        return rows
 
     def get_csv_field_serializers(self):
         access = ValueSetViewAccess(self.request.user)
-        return {'health': lambda value: str(get_health_for(value, access)),
-                'deleted_locked_repo_versions': lambda value: str(get_deleted_locks_for(value, access))}
+        columns = self.get_csv_columns()
+        return {columns['health']: lambda value: str(get_health_for(value, access)),
+                columns['deleted_locked_repo_versions']: lambda value: str(get_deleted_locks_for(value, access))}
 
 
 class CollectionVersionExpansionsView(ExpansionsCSVMixin, CollectionBaseView, ListWithHeadersMixin, CreateAPIView):

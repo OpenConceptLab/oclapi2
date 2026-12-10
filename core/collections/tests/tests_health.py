@@ -94,7 +94,7 @@ class ExpansionHealthTest(OCLTestCase):
         self.assertEqual(health['reasons'], [])
         self.assertEqual(health['members']['concepts'][RELEASE], 1)
         # a literal, so a change of rules has to bump it knowingly
-        self.assertEqual(health['rules_version'], 7)
+        self.assertEqual(health['rules_version'], 8)
 
     def test_member_of_head_makes_the_expansion_head_resolved(self):
         concept = ConceptFactory(parent=self.source)
@@ -2059,8 +2059,10 @@ class ExpansionHealthOwnerOrgReleaseTest(OCLAPITestCase):
                 zip_file.open(zip_file.namelist()[0]) as csv_file:
             return [row['parameters'] for row in csv.DictReader(io.TextIOWrapper(csv_file, 'utf-8-sig'))]
 
-    def assert_parameters_shown(self, expansion, collection_version, private, public=()):
-        """The owner gets every entry, the others only the public ones, in JSON and CSV alike"""
+    def assert_parameters_shown(  # pylint: disable=too-many-arguments
+            self, expansion, collection_version, private, public=(), unnamed=()):
+        """The owner gets every entry, the others only the public ones, in JSON and CSV alike. Unnamed: what no one
+        else may find anywhere in a response"""
         for reader, is_owner in ((self.owner, True), (self.outsider, False), (None, False)):
             with self.subTest(reader=get(reader, 'username', 'anonymous')):
                 responses = [
@@ -2075,7 +2077,7 @@ class ExpansionHealthOwnerOrgReleaseTest(OCLAPITestCase):
                         self.assertEqual(entry in data, is_owner, entry)
                 if not is_owner:
                     for data in responses:
-                        for entry in private:
+                        for entry in [*private, *unnamed]:
                             self.assertNotIn(entry, str(data))
 
     @patch('core.common.models.delete_s3_objects', Mock())
@@ -2089,11 +2091,11 @@ class ExpansionHealthOwnerOrgReleaseTest(OCLAPITestCase):
         expansion = collection_v1.expansions.get()
         entry = f'{self.release.versioned_object_url}|{self.release.version}'
         self.assertIn(entry, expansion.parameters['system-version'])
-        self.assert_parameters_shown(expansion, collection_v1, [entry, self.release.uri])
+        self.assert_parameters_shown(expansion, collection_v1, [entry], unnamed=[self.release.uri])
 
         # gone, it no longer resolves: still named only to whom may know it
         self.release.delete()
-        self.assert_parameters_shown(expansion, collection_v1, [entry, self.release.uri])
+        self.assert_parameters_shown(expansion, collection_v1, [entry], unnamed=[self.release.uri])
         expansion.refresh_from_db()
         self.assertIn(entry, expansion.parameters['system-version'])
 
