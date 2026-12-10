@@ -668,7 +668,8 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def seed_from_head_expansion(self, lock=True, index=True, references_from=None):
         """
         References from HEAD, evaluated again with HEAD's expansion parameters (and its locks, with lock). With
-        `references_from`, another version of this collection, its references, parameters and locks instead.
+        `references_from`, another version of this collection, its references instead, and with lock its parameters
+        and locks.
         """
         is_outermost = not transaction.get_connection().in_atomic_block
         attempts = SERIALIZATION_RETRY_ATTEMPTS if is_outermost else 1
@@ -703,7 +704,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             head = references_from or self.head  # the version it copies, which neither this nor its seed changes
             head_expansion = Expansion.objects.filter(uri=head.expansion_uri).first() if head.expansion_uri else None
             self.seed_references(references_from)
-            parameters = dict(get(head_expansion, 'parameters') or {})
+            # an older version's parameters hold its lock's pins (system-version), so latest takes HEAD's
+            parameters = dict(get(
+                head_expansion if lock or not references_from else get(self.head, 'expansion'), 'parameters') or {})
             system_versions = head_expansion.get_locked_system_version_parameter() if lock and head_expansion else None
             if system_versions:
                 parameters[ExpansionParameters.INCLUDE_SYSTEM] = system_versions
