@@ -605,6 +605,18 @@ class BlobStorageTest(TestCase):
         container_client_mock.get_blob_client.assert_called_once_with(blob='foo/bar/foobar.json')
         client_mock.delete_blob.assert_called_once()
 
+    @patch('core.services.storages.cloud.azure.BlobServiceClient')
+    def test_remove_failure_is_logged(self, blob_service_client):
+        client_mock = Mock(delete_blob=Mock(side_effect=Exception('forbidden')))
+        container_client_mock = Mock(get_blob_client=Mock(return_value=client_mock))
+        container_mock = Mock(get_container_client=Mock(return_value=container_client_mock))
+        blob_service_client.from_connection_string = Mock(return_value=container_mock)
+
+        with self.assertLogs('oclapi', level='WARNING') as logs:
+            self.assertIsNone(BlobStorage().remove('foo/bar/foobar.json'))
+
+        self.assertIn('Could not delete foo/bar/foobar.json', logs.output[0])
+
 
 @patch("core.services.storages.cloud.minio.settings.MINIO_ENDPOINT", "localhost")
 @patch("core.services.storages.cloud.minio.settings.MINIO_ACCESS_KEY", "access_key")
