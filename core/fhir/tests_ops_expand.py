@@ -157,11 +157,14 @@ class ExpandCases(OpsCorpusMixin):
         self.assertEqual(expansion['parameter'], [{'name': 'count', 'valueInteger': 0}, *used(*USED)])
 
     def test_count_is_at_most_1000(self):
-        with patch.object(Expander, 'page', autospec=True, side_effect=Expander.page) as page:
-            expansion = self.expansion(self.expand(url=FEVERS, count='5000'))
+        expansion = self.expansion(self.expand(url=FEVERS, count='5000'))
         self.assertEqual(expansion['parameter'][0], {'name': 'count', 'valueInteger': 1000})
         self.assertEqual(len(expansion['contains']), 3)
-        self.assertEqual(len(page.call_args.args[1]), 3)  # the rows' ids, at most 1000 of them
+        for params in ({'count': '5000'}, {}):  # a page of the rows' ids: at most the cap, with or without count
+            with override_settings(FHIR_EXPAND_MAX_COUNT=2), patch.object(
+                    Expander, 'page', autospec=True, side_effect=Expander.page) as page:
+                expansion = self.expansion(self.expand(url=FEVERS, **params))
+            self.assertEqual((len(page.call_args.args[1]), len(expansion['contains'])), (2, 2), params)
         with CaptureQueriesContext(connection) as context:  # activeOnly: the page is chosen in its statement
             expansion = self.expansion(self.expand(url=FEVERS, count='5000', activeOnly='true'))
         self.assertEqual(len(expansion['contains']), 2)

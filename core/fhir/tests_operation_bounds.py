@@ -83,7 +83,9 @@ def unbounded_expansion_reads(queries, expansion_id):
         alias = re.search(r'"collection_expansions_concepts" ([A-Z]\d+) ON', sql)
         table = f'(?:"collection_expansions_concepts"|{alias[1]})' if alias else '"collection_expansions_concepts"'
         expansion = re.search(rf'{table}\."expansion_id" = {expansion_id}\b', sql)
-        named = NAMED_ROWS.search(sql) or re.search(r'("concept_id"|\b[A-Z]\d+\."id") IN \(\d', sql)  # or a subquery's
+        aliases = '|'.join(re.findall(r'FROM "concepts" ([A-Z]\d+)\b', sql))  # a subquery's concept rows
+        named = NAMED_ROWS.search(sql) or re.search(r'"concept_id" IN \(\d', sql) or (
+            aliases and re.search(rf'\b({aliases})\."id" IN \(\d', sql))
         if not (expansion or named) or any(int(limit) > 1000 for limit in re.findall(r'LIMIT (\d+)', sql)):
             unbounded.append(sql)
     return unbounded
@@ -295,6 +297,15 @@ class FhirOperationBoundsTest(OCLTestCase):
                 self.assertEqual(unbounded_reads(queries), [], msg)
                 self.assertEqual(response.status_code, 400, msg)
         self.assertEqual({name: mock.call_count for name, mock in mocks.items()}, dict.fromkeys(mocks, 0))
+
+    def test_a_subquery_bounds_a_read_only_by_naming_concept_rows(self):
+        """unbounded_expansion_reads: ids named in a subquery bound a read only when they're of its concept rows"""
+        read = 'SELECT "concepts"."id" FROM "concepts" WHERE "concepts"."versioned_object_id" IN ({})'
+        self.assertEqual(unbounded_expansion_reads([{'sql': read.format(
+            'SELECT U0."versioned_object_id" FROM "concepts" U0 WHERE U0."id" IN (21)')}], 1), [])
+        other = read.format('SELECT U0."versioned_object_id" FROM "concepts" U0 INNER JOIN "sources" V0 ON '
+                            '(U0."parent_id" = V0."id") WHERE V0."id" IN (21)')
+        self.assertEqual(unbounded_expansion_reads([{'sql': other}], 1), [other])
 
     def test_expand_reads_only_the_expansion_named(self):
         """$expand reads the concepts of the stored expansion its value set names, a page of them at a time; without
