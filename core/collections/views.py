@@ -1038,6 +1038,14 @@ class CollectionVersionRetrieveUpdateDestroyView(CollectionBaseView, RetrieveAPI
 
 
 class ExpansionsCSVMixin:
+    # fields the API doesn't show, so the CSV doesn't list them either
+    CSV_LEFT_OUT = ('supplements_used', 'reserved_codes')
+
+    def get_csv_rows(self, queryset):
+        """The expansions' fields as values() gives them, but those the API doesn't show (CSV_LEFT_OUT)"""
+        fields = queryset.model._meta.concrete_fields  # pylint: disable=protected-access
+        return queryset.values(*(field.attname for field in fields if field.name not in self.CSV_LEFT_OUT))
+
     def get_csv_field_serializers(self):
         access = ValueSetViewAccess(self.request.user)
         return {'health': lambda value: str(get_health_for(value, access)),

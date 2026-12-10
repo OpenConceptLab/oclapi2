@@ -8,6 +8,7 @@ from rest_framework.fields import CharField, IntegerField, DateTimeField, JSONFi
 from rest_framework.relations import PrimaryKeyRelatedField
 from rest_framework.serializers import ModelSerializer, ValidationError
 
+from core.concepts.constants import ANY_LANGUAGE
 from core.client_configs.serializers import ClientConfigSerializer
 from core.common.constants import DEFAULT_ACCESS_TYPE, NAMESPACE_REGEX, HEAD, \
     INCLUDE_SUMMARY, INCLUDE_CLIENT_CONFIGS, INCLUDE_HIERARCHY_ROOT, INCLUDE_STATES, INCLUDE_TASKS, \
@@ -169,7 +170,11 @@ class SourceCreateOrUpdateSerializer(RepoVerificationSerializerMixin, ModelSeria
         # a stored row keeps its own access when the write sends none, a blank (private) one included
         source.public_access = validated_data.get(
             'public_access', source.public_access if instance else DEFAULT_ACCESS_TYPE)
-        source.default_locale = validated_data.get('default_locale', source.default_locale or DEFAULT_LOCALE)
+        # a code system supplement with no language (ANY_LANGUAGE: its names are valid in any language) keeps none
+        # when a write doesn't say, and supports no locale of its own
+        no_language = instance is not None and source.is_supplement and source.default_locale == ANY_LANGUAGE
+        source.default_locale = validated_data.get(
+            'default_locale', ANY_LANGUAGE if no_language else source.default_locale or DEFAULT_LOCALE)
 
         supported_locales = validated_data.get('supported_locales')
         if not supported_locales:
@@ -177,7 +182,8 @@ class SourceCreateOrUpdateSerializer(RepoVerificationSerializerMixin, ModelSeria
         if supported_locales and isinstance(supported_locales, str):
             supported_locales = supported_locales.split(',')
 
-        source.supported_locales = supported_locales or [source.default_locale]
+        source.supported_locales = supported_locales or (
+            [] if no_language and source.default_locale == ANY_LANGUAGE else [source.default_locale])
 
         for attr in [
                 'website', 'description', 'source_type', 'name', 'custom_validation_schema',

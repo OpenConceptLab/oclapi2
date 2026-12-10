@@ -22,6 +22,7 @@ from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
 from core.concepts.tests.factories import ConceptFactory
 from core.mappings.tests.factories import MappingFactory
+from core.sources.constants import CONTENT_TYPE_SUPPLEMENT
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.users.models import UserProfile
@@ -104,6 +105,39 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
     def test_without_parameters_the_stored_expansion_is_read(self):
         self.assertEqual(self.build(on()), {'code1'})
         self.assertEqual(self.build(off()), {'code1'})
+
+    def test_a_supplement_that_applies_to_a_version_it_used_evaluates_it_again(self):
+        """A filter on a property a supplement declares reads its values, which the stored expansion, built without
+        them, didn't: one named by the request, or declared by the imported version, that applies to a source version
+        the stored expansion used evaluates it again; one of another code system doesn't"""
+        supplement = 'http://example.org/CodeSystem/supplement'
+        head = OrganizationSourceFactory(
+            organization=self.organization, canonical_url=supplement, content_type=CONTENT_TYPE_SUPPLEMENT,
+            supplements=CODE_SYSTEM)
+        OrganizationSourceFactory(
+            mnemonic=head.mnemonic, organization=self.organization, version='1', released=True,
+            canonical_url=supplement, content_type=CONTENT_TYPE_SUPPLEMENT, supplements=CODE_SYSTEM)
+        other = OrganizationSourceFactory(
+            organization=self.organization, canonical_url=f'{supplement}-other', content_type=CONTENT_TYPE_SUPPLEMENT,
+            supplements=OTHER_SYSTEM)
+        OrganizationSourceFactory(
+            mnemonic=other.mnemonic, organization=self.organization, version='1', released=True,
+            canonical_url=f'{supplement}-other', content_type=CONTENT_TYPE_SUPPLEMENT, supplements=OTHER_SYSTEM)
+
+        self.assertEqual(self.build(ExpansionEvaluation(fhir_rules=True, supplements=[f'{supplement}-other'])),
+                         {'code1'})
+        self.assertNotEqual(self.build(ExpansionEvaluation(fhir_rules=True, supplements=[supplement])), {'code1'})
+        self.value_set_version.declared_supplements = [supplement]
+        self.value_set_version.save()
+        self.assertNotEqual(self.build(on()), {'code1'})
+        self.assertEqual(self.build(off()), {'code1'})  # OCL's own rules read it as it always has
+
+        # and so when it recorded no version: what its references resolve to is what it used
+        self.value_set_version.expansion.evaluated_source_versions.clear()
+        self.assertNotEqual(self.build(on()), {'code1'})
+        self.value_set_version.declared_supplements = [f'{supplement}-other']
+        self.value_set_version.save()
+        self.assertEqual(self.build(on()), {'code1'})
 
     def test_system_version_naming_another_version_evaluates_it_again(self):
         """The IG's vs-expand-stale-import: the import's own expansion doesn't count"""
