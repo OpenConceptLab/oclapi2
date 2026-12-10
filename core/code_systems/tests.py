@@ -221,9 +221,10 @@ class CodeSystemTest(OCLTestCase):
 
         self.assertTrue(serializer.is_valid(), serializer.errors)
         self.assertNotIn('revision_date', serializer.validated_data)
-        serializer = CodeSystemDetailSerializer(data=form.dict())  # in JSON it's a date, so refused
-        self.assertFalse(serializer.is_valid())
-        self.assertEqual(list(serializer.errors), ['revisionDate'])
+        for value in ('', None):  # in JSON it's a date, so refused
+            serializer = CodeSystemDetailSerializer(data={**form.dict(), 'revisionDate': value})
+            self.assertFalse(serializer.is_valid())
+            self.assertEqual(list(serializer.errors), ['revisionDate'])
 
     @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
     @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))

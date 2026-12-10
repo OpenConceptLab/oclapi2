@@ -297,9 +297,9 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
             supplement=get(data, 'content', get(head, 'content_type')) == CONTENT_TYPE_SUPPLEMENT,
             language=get(data, 'language') or get(head, 'default_locale') or settings.DEFAULT_LOCALE)
         validated_data = super().to_internal_value(data)
-        legacy = data.get('revisionDate') if 'date' not in data else None
-        if legacy is not None and not (legacy == '' and html.is_html_input(data)):  # a blank form field is left out
-            try:
+        legacy = data.get('revisionDate')
+        if 'revisionDate' in data and 'date' not in data and not (legacy == '' and html.is_html_input(data)):
+            try:  # a blank form field is left out, as DRF leaves out a blank optional form field
                 validated_data['revision_date'] = self.fields['date'].run_validation(legacy)
             except serializers.ValidationError as error:
                 raise serializers.ValidationError({'revisionDate': error.detail}) from error
