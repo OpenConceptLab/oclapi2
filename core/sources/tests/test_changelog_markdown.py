@@ -426,6 +426,22 @@ class TestChangelogMarkdownGeneratorConceptsSection(SimpleTestCase):
         md = ChangelogMarkdownGenerator(data).generate()
         self.assertIn('### Retired', md)
 
+    def test_unretired_section(self):
+        """Retired in the older version and active in the newer: counted with the additions, shown on its own"""
+        data = _make_data(
+            concepts={'changed_unretired': {'c3': {'id': 'c3', 'display_name': 'Back in use'}}},
+            mappings={'changed_unretired': {'m1': _make_mapping('m1', 'c9', 'x')}},
+        )
+        md = ChangelogMarkdownGenerator(data).generate()
+        overview_line = [line for line in md.splitlines() if line.startswith('| Concepts |')][0]
+        self.assertTrue(overview_line.endswith('| 1 | 0 | 0 |'), overview_line)
+        self.assertIn('| Un-retired concepts | 1 |', md)
+        self.assertIn('  - [Un-retired](#concepts-unretired)', md)
+        self.assertIn('*Concepts: 1 un-retirement.*', md)
+        self.assertIn('### Un-retired', md)
+        self.assertIn('#c3', md)
+        self.assertIn('  - [Updated](#mappings-updated)', md)
+
     def test_empty_concepts_section_omitted(self):
         data = _make_data()
         md = ChangelogMarkdownGenerator(data).generate()

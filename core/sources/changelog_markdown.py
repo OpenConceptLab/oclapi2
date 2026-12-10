@@ -41,6 +41,7 @@ class ChangelogMarkdownGenerator:
                 "new": {"id": {"id": "...", "display_name": "...", "names": [...], ...}},
                 "removed": {...},
                 "changed_retired": {...},
+                "changed_unretired": {...},
                 "changed_major": {...},
                 "changed_minor": {...},
                 "changed_mappings_only": {...},
@@ -76,7 +77,7 @@ class ChangelogMarkdownGenerator:
         rendering so a low-verbosity input still yields a useful document
         (Summary + Added/Removed/Retired/Updated lists) rather than an empty one.
         """
-        for key in ('new', 'changed_major', 'changed_minor', 'removed', 'changed_retired'):
+        for key in ('new', 'changed_major', 'changed_minor', 'removed', 'changed_retired', 'changed_unretired'):
             for info in (self.concepts.get(key) or {}).values():
                 if info.get('names') is not None or info.get('prev_names') is not None:
                     return True
@@ -182,8 +183,8 @@ class ChangelogMarkdownGenerator:
         v1_mappings = self._v1_meta.get('mappings', 0)
         v2_mappings = self._v2_meta.get('mappings', 0)
 
-        concepts_added   = len(self.concepts.get('new') or {})
-        # "Removed" in the overview encompasses both hard-removes and retirements.
+        # "Added" in the overview encompasses additions and un-retirements; "Removed", removals and retirements.
+        concepts_added = len(self.concepts.get('new') or {}) + len(self.concepts.get('changed_unretired') or {})
         concepts_removed = (
             len(self.concepts.get('removed') or {}) +
             len(self.concepts.get('changed_retired') or {})
@@ -221,6 +222,7 @@ class ChangelogMarkdownGenerator:
         concepts_new           = len(self.concepts.get('new') or {})
         concepts_removed       = len(self.concepts.get('removed') or {})
         concepts_retired       = len(self.concepts.get('changed_retired') or {})
+        concepts_unretired     = len(self.concepts.get('changed_unretired') or {})
         concepts_major         = len(self.concepts.get('changed_major') or {})
         concepts_minor         = len(self.concepts.get('changed_minor') or {})
         concepts_mappings_only = len(self.concepts.get('changed_mappings_only') or {})
@@ -244,6 +246,10 @@ class ChangelogMarkdownGenerator:
             (
                 f'| Retired concepts | {concepts_retired:,} | Concepts flagged as retired — '
                 'kept for reference but no longer recommended for use. |'
+            ),
+            (
+                f'| Un-retired concepts | {concepts_unretired:,} | Concepts retired in the older version '
+                'and in use again in this one. |'
             ),
             (
                 f'| Major changes | {concepts_major:,} | Changes to the core definition of a concept: '
@@ -294,6 +300,8 @@ class ChangelogMarkdownGenerator:
             subs.append(('Removed', 'concepts-removed'))
         if self.concepts.get('changed_retired'):
             subs.append(('Retired', 'concepts-retired'))
+        if self.concepts.get('changed_unretired'):
+            subs.append(('Un-retired', 'concepts-unretired'))
         if self._visible_changed(self.concepts.get('changed_major') or {}):
             subs.append(('Updated (Major)', 'concepts-updated-major'))
         if self._visible_changed(self.concepts.get('changed_minor') or {}):
@@ -355,6 +363,7 @@ class ChangelogMarkdownGenerator:
         added = self.concepts.get('new') or {}
         removed = self.concepts.get('removed') or {}
         retired = self.concepts.get('changed_retired') or {}
+        unretired = self.concepts.get('changed_unretired') or {}
         changed_major = self.concepts.get('changed_major') or {}
         changed_minor = self.concepts.get('changed_minor') or {}
 
@@ -366,6 +375,7 @@ class ChangelogMarkdownGenerator:
             added=len(added),
             removed=len(removed),
             retired=len(retired),
+            unretired=len(unretired),
             changed=len(visible_major) + len(visible_minor),
         )
 
@@ -383,6 +393,9 @@ class ChangelogMarkdownGenerator:
         if retired:
             parts += ['', self._anchor('concepts-retired'), '### Retired', '']
             parts += self._concept_table(retired, version_uri=v2_uri)
+        if unretired:
+            parts += ['', self._anchor('concepts-unretired'), '### Un-retired', '']
+            parts += self._concept_table(unretired, version_uri=v2_uri)
         if visible_major:
             parts += ['', self._anchor('concepts-updated-major'), '### Updated (Major)', '']
             parts += self._concept_table(
@@ -918,6 +931,7 @@ class ChangelogMarkdownGenerator:
             ('changed_major', changed),
             ('changed_minor', changed),
             ('changed_retired', changed),
+            ('changed_unretired', changed),
         ):
             for mapping_id, mapping in (self.mappings.get(change_key) or {}).items():
                 self._add_mapping_to_collection(bucket, mapping, mapping_id=mapping_id)
@@ -1078,7 +1092,7 @@ class ChangelogMarkdownGenerator:
     # ------------------------------------------------------------------
 
     def _has_concepts(self):
-        for key in ('new', 'removed', 'changed_retired', 'changed_major', 'changed_minor'):
+        for key in ('new', 'removed', 'changed_retired', 'changed_unretired', 'changed_major', 'changed_minor'):
             if self.concepts.get(key):
                 return True
         return False
@@ -1093,7 +1107,7 @@ class ChangelogMarkdownGenerator:
 
     @staticmethod
     def _static_highlight(  # pylint: disable=too-many-arguments
-        section, added=0, removed=0, changed=0, updated=0, retired=0, extra=None
+        section, added=0, removed=0, changed=0, updated=0, retired=0, extra=None, unretired=0
     ):
         """
         Returns a short descriptive string for a changelog section.
@@ -1111,6 +1125,8 @@ class ChangelogMarkdownGenerator:
             parts.append(f'{removed:,} removal{"s" if removed != 1 else ""}')
         if retired:
             parts.append(f'{retired:,} retirement{"s" if retired != 1 else ""}')
+        if unretired:
+            parts.append(f'{unretired:,} un-retirement{"s" if unretired != 1 else ""}')
         summary = ', '.join(parts) if parts else 'No changes'
         if extra:
             summary += f'. {extra}.'
