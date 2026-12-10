@@ -13,6 +13,7 @@ from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from core.celery import app
 from core.common.tasks import rerun_indexing_job
 from core.common.tests import OCLTestCase, OCLAPITestCase
 from core.tasks.constants import TASK_NOT_COMPLETED
@@ -948,9 +949,23 @@ class TaskSerializerTest(OCLTestCase):
             data = TaskDetailSerializer(task, context={'request': request}).data
 
         self.assertEqual(data['state'], STARTED)  # reassigned from the import task's PENDING state
-        self.assertEqual(data['summary'], {
-            'total': 9, 'processed': 9, 'created': 3, 'updated': 2, 'deleted': 1, 'exists': 0, 'failed': 1,
-            'permission_denied': 1, 'unchanged': 1, 'dependencies': ['a']})
+        self.assertEqual(data['summary'], {  # as an import without import_type keeps it while it runs
+            'total': 9, 'processed': 9, 'created': 3, 'updated': 2, 'deleted': 1, 'invalid': 0, 'failed': 1,
+            'exists': 0, 'not_found': 0, 'permission_denied': 1, 'unchanged': 1})
+
+    def test_a_poll_reads_the_finisher_s_state_once(self):
+        user = UserProfile.objects.filter(is_superuser=True).first()
+        plan = {
+            'import_task': [['finisher-id', None], None], 'subtask_ids': ['a', 'b'], 'initial_summary': {'total': 2}}
+        task = Task(id='poll-task-id', name='x', state=SUCCESS, result=json.dumps(plan), created_by=user)
+        task.save()
+        request = Mock(query_params=QueryDict(''))
+
+        with patch.object(app.backend, 'get_task_meta', return_value={'status': PENDING, 'result': None}) as meta_mock:
+            data = TaskDetailSerializer(task, context={'request': request}).data
+
+        self.assertEqual((data['state'], data['summary']['total']), (STARTED, 2))
+        meta_mock.assert_called_once_with('finisher-id')
 
     def test_get_result_json_type(self):
         user = UserProfile.objects.filter(is_superuser=True).first()

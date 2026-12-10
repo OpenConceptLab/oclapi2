@@ -5664,14 +5664,12 @@ class ImportTaskTest(OCLTestCase):
 
     def test_time_finished_from_ready_import_async_result(self):
         import_task = ImportTask()
-        import_task.import_async_result = Mock(
-            ready=Mock(return_value=True), result={'time_finished': 'sometime'}
-        )
+        import_task.import_async_result = Mock(state=SUCCESS, result={'time_finished': 'sometime'})
         self.assertEqual(import_task.time_finished, 'sometime')
 
     def test_an_import_the_previous_finisher_ended_keeps_its_summary(self):
         import_task = ImportTask(subtask_ids=['a'])
-        import_task.import_async_result = Mock(ready=Mock(return_value=True), result={
+        import_task.import_async_result = Mock(state=SUCCESS, result={
             'time_finished': 'sometime', 'final_summary': {'total': 2, 'processed': 2, 'created': 2}})
 
         self.assertEqual((import_task.summary.processed, import_task.summary.created), (2, 2))
@@ -5684,7 +5682,7 @@ class ImportTaskTest(OCLTestCase):
         for subtask_ids, state in ((['a'], SUCCESS), (['a', 'b'], FAILURE)):  # all ended, or one never started
             lines = [[['Concept', '', 0, 2]], [['Mapping', '', 0, 1]]][:len(subtask_ids)]
             import_task = ImportTask(subtask_ids=subtask_ids, subtask_lines=lines)
-            import_task.import_async_result = Mock(ready=Mock(return_value=True), result={
+            import_task.import_async_result = Mock(state=SUCCESS, result={
                 'time_finished': 'sometime', 'final_summary': {'total': 2, 'processed': 2, 'created': 2}})
             task = Task.new(username='ocladmin', state=SUCCESS)
 
@@ -5696,7 +5694,7 @@ class ImportTaskTest(OCLTestCase):
 
     def test_time_finished_of_a_lost_finisher(self):
         import_task = ImportTask()
-        import_task.import_async_result = Mock(ready=Mock(return_value=True), result=WorkerLostError('Lost'))
+        import_task.import_async_result = Mock(state=FAILURE, result=WorkerLostError('Lost'))
 
         self.assertIsNone(import_task.time_finished)
         self.assertEqual(import_task.summary.processed, 0)
@@ -5709,6 +5707,7 @@ class ImportTaskTest(OCLTestCase):
     def test_summary_and_related_computed_fields(self):
         import_task = ImportTask(subtask_ids=['t1', 't2', 't3', 't4', 't5', 't6', 't7'])
         import_task.import_async_result = Mock(ready=Mock(return_value=False))
+        import_task._ending = True  # pylint: disable=protected-access  # as the finisher counts them
 
         def make_child(ready, result):
             return Mock(ready=Mock(return_value=ready), result=result)
@@ -5743,6 +5742,7 @@ class ImportTaskTest(OCLTestCase):
     def test_summary_counts_resources_left_alone_as_existing(self):
         import_task = ImportTask(subtask_ids=['t1'])
         import_task.import_async_result = Mock(ready=Mock(return_value=False))
+        import_task._ending = True  # pylint: disable=protected-access  # as the finisher counts them
         child = Mock(ready=Mock(return_value=True), result=[EXISTS, EXISTS, CREATED])
 
         with patch('core.importers.importer.AsyncResult', return_value=child):
@@ -5799,6 +5799,7 @@ class ImportTypeTasksTest(OCLTestCase):
         super().setUp()
         OrganizationFactory(mnemonic='Regen')
         self.results = {}
+        self.read_ids = []  # of the results read
         for target, replacement in (
                 ('core.importers.importer.AsyncResult', self.get_result),
                 ('core.importers.importer.result_from_tuple', lambda as_tuple: self.get_result(as_tuple[0][0])),
@@ -5809,16 +5810,22 @@ class ImportTypeTasksTest(OCLTestCase):
             self.addCleanup(patcher.stop)
 
     def get_result(self, task_id):
+        self.read_ids.append(task_id)
         result = self.results.get(task_id)
         state = PENDING if task_id not in self.results else FAILURE if isinstance(result, Exception) else SUCCESS
         return Mock(
             state=state, result=result, ready=lambda: state != PENDING, as_tuple=lambda: ((task_id, None), None))
 
-    def run_import(self, lines, lost_subtask=None, isolated_version=True, finish=True):  # pylint: disable=too-many-locals
-        """The import's task, once its subtasks ran in turn. The groups after a lost one don't run, as with Celery."""
+    def run_import(  # pylint: disable=too-many-locals,too-many-arguments
+            self, lines, lost_subtask=None, isolated_version=True, finish=True, slow_subtask=None):
+        """
+        The import's task, once its subtasks ran in turn. The groups after a lost one don't run, as with Celery, nor
+        those after a slow one, which still runs (run_rest).
+        """
         task = Task.new(username='ocladmin', queue='bulk_import_root', name='core.common.tasks.bulk_import_new')
-        with tempfile.NamedTemporaryFile('w', suffix='.json') as file, \
+        with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as file, \
                 self.captureOnCommitCallbacks(execute=True):
+            self.addCleanup(os.remove, file.name)  # read again by a slow subtask (run_rest)
             file.write('\n'.join(json.dumps(line) for line in lines))
             file.flush()
             args = (file.name, 'ocladmin', 'Organization', 'Regen', 'default', False, isolated_version)
@@ -5831,18 +5838,30 @@ class ImportTypeTasksTest(OCLTestCase):
             finally:
                 bulk_import_new.pop_request()
             bulk_import_new.on_success(result, task.id, args, {})
-            *groups, finisher = queue_mock.si.call_args[0][0]
+            *self.groups, self.finisher = queue_mock.si.call_args[0][0]
             lost_id = 'none' if lost_subtask is None else result['subtask_ids'][lost_subtask]
-            for group in groups:
-                for part in group.tasks:
-                    task_id = part.options.get('task_id')
-                    self.results[task_id] = \
-                        WorkerLostError('Worker exited prematurely: signal 9 (SIGKILL) Job: 1.') \
-                        if task_id == lost_id else json.loads(json.dumps(part()))
-                if lost_id in self.results:
+            slow_id = 'none' if slow_subtask is None else result['subtask_ids'][slow_subtask]
+            for group in self.groups:
+                task_ids = [part.options.get('task_id') for part in group.tasks]
+                for task_id, part in zip(task_ids, group.tasks):
+                    if task_id != slow_id:
+                        self.results[task_id] = \
+                            WorkerLostError('Worker exited prematurely: signal 9 (SIGKILL) Job: 1.') \
+                            if task_id == lost_id else json.loads(json.dumps(part()))
+                if lost_id in self.results or slow_id in task_ids:
                     break
         if finish:
-            finisher()
+            self.finisher()
+        task.refresh_from_db()
+        return task
+
+    def run_rest(self, task):
+        """The import's task, once the subtasks that hadn't ended ran, and the finisher"""
+        for group in self.groups:
+            for part in group.tasks:
+                if part.options.get('task_id') not in self.results:
+                    self.results[part.options.get('task_id')] = json.loads(json.dumps(part()))
+        self.finisher()
         task.refresh_from_db()
         return task
 
@@ -5870,7 +5889,7 @@ class ImportTypeTasksTest(OCLTestCase):
         self.assertIsNotNone(data['finished_at'])
         self.assertEqual(data['summary'], {
             'total': 4, 'processed': 4, 'created': 1, 'updated': 0, 'deleted': 0, 'exists': 0, 'failed': 0,
-            'permission_denied': 0, 'unchanged': 3, 'dependencies': ANY})
+            'not_found': 0, 'permission_denied': 0, 'unchanged': 3, 'dependencies': ANY})
         self.assertEqual(data['result']['summary']['dropped'], {'concepts': 1, 'mappings': 0})
         self.assertIn('Processed: 4/4', data['report'])
         self.assertIn("Dropped: {'concepts': 1, 'mappings': 0}", data['report'])
@@ -5888,7 +5907,7 @@ class ImportTypeTasksTest(OCLTestCase):
         self.assertEqual(data['state'], FAILURE)
         self.assertEqual(data['summary'], {
             'total': 8, 'processed': 6, 'created': 4, 'updated': 0, 'deleted': 0, 'exists': 0, 'failed': 2,
-            'permission_denied': 0, 'unchanged': 0, 'dependencies': ANY})
+            'not_found': 0, 'permission_denied': 0, 'unchanged': 0, 'dependencies': ANY})
         self.assertEqual(task.json_result['summary']['failures'], [
             'Concept 3 to 4 may not have been imported, due to: '
             'Worker exited prematurely: signal 9 (SIGKILL) Job: 1.',
@@ -5900,9 +5919,70 @@ class ImportTypeTasksTest(OCLTestCase):
 
         data = json.loads(json.dumps(TaskListSerializer(task).data, default=str))
 
+        self.assertEqual(data['state'], STARTED)  # the finisher counts the lines of the lost subtask as failed
+        self.assertEqual((data['summary']['processed'], data['summary']['failed']), (4, 0))
+        self.assertIn('Processed: 4/8', data['message'])
+
+    def test_a_running_import_counts_the_subtasks_that_ended_in_any_order_without_reading_their_results(self):
+        task = self.run_import(self.get_lines(['A', 'B', 'C', 'D', 'E'], 'v1'), slow_subtask=2, finish=False)
+        subtask_ids = task.result_all['subtask_ids']
+        self.read_ids.clear()
+
+        data = json.loads(json.dumps(TaskListSerializer(task).data, default=str))
+
         self.assertEqual(data['state'], STARTED)
-        self.assertEqual(data['summary']['failed'], 2)
-        self.assertIn('Worker exited prematurely', data['message'])
+        self.assertEqual(data['summary'], {  # the source, and the concepts but those of the slow subtask, C and D
+            'total': 8, 'processed': 4, 'created': 4, 'updated': 0, 'deleted': 0, 'invalid': 0, 'failed': 0,
+            'exists': 0, 'not_found': 0, 'permission_denied': 0, 'unchanged': 0})
+        self.assertIn('Processed: 4/8', data['message'])
+        self.assertIsNone(data['finished_at'])
+        self.assertEqual(set(self.read_ids) & set(subtask_ids), set())
+
+        task = self.run_rest(task)
+
+        self.assertEqual(task.state, SUCCESS)
+        self.assertEqual((task.json_result['summary']['processed'], task.json_result['summary']['created']), (8, 8))
+
+    def test_a_running_import_s_summary_is_that_of_an_import_without_import_type(self):
+        task = self.run_import(self.get_lines(['A', 'B'], 'v1'), finish=False)
+        old = Task.new(username='ocladmin', name='core.common.tasks.bulk_import_parallel_inline')
+        importer = BulkImportInline('', 'ocladmin', False, input_list=[{'type': 'noop'}])
+        importer.self_task_id = old.id
+        importer.set_task()
+        importer.total, importer.processed, importer.not_found = 5, 1, [{'type': 'Concept', 'id': 'X'}]
+        importer.notify_progress(force=True)
+        old.refresh_from_db()
+        ImportTask.add_progress(task.id, [NOT_FOUND])  # a subtask's delete of a missing resource
+        task.refresh_from_db()
+        summary = dict(task.summary)
+
+        data = TaskListSerializer(task).data
+
+        self.assertEqual(set(summary), {*old.summary, 'dropped'})  # with what the seed dropped
+        self.assertEqual((data['state'], data['summary']), (STARTED, summary))
+        self.assertEqual((summary['total'], summary['processed'], summary['created']), (5, 6, 5))
+        self.assertEqual((summary['not_found'], summary['failed']), (dict(old.summary)['not_found'], 0))
+
+    def test_a_seeding_import_reports_what_it_dropped_as_it_runs_and_keeps_the_finisher_s_summary(self):
+        self.run_import(self.get_lines(['A', 'B', 'C'], 'v1'))
+        task = self.run_import(self.get_lines(['A', 'B'], 'v2')[1:], finish=False)
+
+        running = TaskListSerializer(task).data
+
+        self.assertEqual((running['state'], running['summary']), (STARTED, {
+            'total': 4, 'processed': 4, 'created': 1, 'updated': 0, 'deleted': 0, 'invalid': 0, 'failed': 0,
+            'exists': 0, 'not_found': 0, 'permission_denied': 0, 'unchanged': 3,
+            'dropped': {'concepts': 1, 'mappings': 0}}))
+        self.finisher()
+        ImportTask.add_progress(task.id, [CREATED])  # a subtask's message delivered again
+        self.results.clear()
+        task.refresh_from_db()
+        data = TaskListSerializer(task).data
+        self.assertEqual((data['state'], data['summary']), (SUCCESS, {
+            'total': 4, 'processed': 4, 'created': 1, 'updated': 0, 'deleted': 0, 'exists': 0, 'failed': 0,
+            'not_found': 0, 'permission_denied': 0, 'unchanged': 3, 'dependencies': ANY}))
+        self.assertIsNotNone(data['finished_at'])
+        self.assertIn("Dropped: {'concepts': 1, 'mappings': 0}", data['message'])
 
     @patch('core.tasks.models.QueueOnce.once_backend', new_callable=PropertyMock)
     def test_an_import_whose_own_task_loses_its_worker_fails(self, once_backend_mock):
@@ -6634,7 +6714,8 @@ class ImporterTest(OCLTestCase):
 
         self.assertEqual(len(subtask_ids), 1)
         self.assertIsNotNone(final_task)
-        subtask_mock.si.assert_called_once_with('p', 'root', 'users', 'root', 'ValueSet', [], True)
+        subtask_mock.si.assert_called_once_with(
+            'p', 'root', 'users', 'root', 'ValueSet', [], True, import_task_id='task-id')
         queue_mock.si.assert_called_once()
         finisher = finisher_mock.si.return_value.set.return_value
         self.assertIs(queue_mock.si.call_args[0][0][-1], finisher)
@@ -6644,12 +6725,13 @@ class ImporterTest(OCLTestCase):
 
         subtask_mock.si.reset_mock()
         Importer('task-id', 'path', 'root', 'users', 'root', index=False).schedule_tasks(tasks)
-        subtask_mock.si.assert_called_once_with('p', 'root', 'users', 'root', 'ValueSet', [], False)
+        subtask_mock.si.assert_called_once_with(
+            'p', 'root', 'users', 'root', 'ValueSet', [], False, import_task_id='task-id')
 
         subtask_mock.si.reset_mock()
         Importer('task-id', 'path', 'root', 'users', 'root', index=False, update_if_exists=False).schedule_tasks(tasks)
         subtask_mock.si.assert_called_once_with(
-            'p', 'root', 'users', 'root', 'ValueSet', [], False, update_if_exists=False)
+            'p', 'root', 'users', 'root', 'ValueSet', [], False, update_if_exists=False, import_task_id='task-id')
 
     def test_categorize_resources_json_error(self):
         importer = Importer('1', 'path', 'root', 'users', 'root')
@@ -9453,9 +9535,10 @@ class IsolatedVersionZipImportTest(OCLTestCase):
         _, subtask_ids = importer.schedule_tasks([
             [{**task, 'resource_type': 'Concept'}], [{**task, 'resource_type': 'Source Version'}]])
 
-        concept_args, version_args = [call_.args for call_ in subtask_mock.si.call_args_list]
-        self.assertEqual(concept_args[-2:], (True, False))
-        self.assertEqual(version_args[-4:], (True, True, [subtask_ids[0]], 'zip-task-id'))
+        (concept_args, concept_kwargs), (version_args, version_kwargs) = [
+            (call_.args, call_.kwargs) for call_ in subtask_mock.si.call_args_list]
+        self.assertEqual((concept_args[-2:], concept_kwargs), ((True, False), {'import_task_id': 'zip-task-id'}))
+        self.assertEqual((version_args[-4:], version_kwargs), ((True, True, [subtask_ids[0]], 'zip-task-id'), {}))
 
     def test_isolated_version_resource_types(self):
         self.assertEqual(
