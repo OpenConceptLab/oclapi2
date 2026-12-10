@@ -4267,6 +4267,56 @@ class TasksTest(OCLTestCase):
         self.assertEqual(list(collection_v1.expansions.all()), made)
         self.assertEqual(collection_v1.references.count(), 0)
 
+    def test_seed_from_head_expansion_reuses_the_auto_expansion_whose_build_is_queued(self):
+        _, _, collection_v1 = self.head_with_head_concept_member()
+        queued = ExpansionFactory(
+            collection_version=collection_v1, mnemonic='autoexpand-v1', is_processing=True,
+            build_queued_at=timezone.now())
+        collection_v1.expansion_uri = queued.uri
+        collection_v1.save()
+
+        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+
+        self.assertEqual(list(collection_v1.expansions.all()), [queued])
+        collection_v1.refresh_from_db()
+        self.assertEqual(collection_v1.expansion_uri, queued.uri)
+        self.assertEqual(collection_v1.references.count(), 0)
+
+    def test_seed_from_head_expansion_replaces_the_auto_expansion_whose_build_was_never_queued(self):
+        _, concept, collection_v1 = self.head_with_head_concept_member()
+        abandoned = ExpansionFactory(
+            collection_version=collection_v1, mnemonic='autoexpand-v1', is_processing=True, build_queued_at=None)
+        collection_v1.expansion_uri = abandoned.uri
+        collection_v1.save()
+
+        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+
+        collection_v1.refresh_from_db()
+        replacement = collection_v1.expansion
+        self.assertNotEqual(replacement.id, abandoned.id)
+        self.assertEqual(replacement.mnemonic, str(replacement.id))
+        self.assertFalse(replacement.is_processing)
+        self.assertEqual(list(replacement.concepts.all()), [concept.get_latest_version()])
+        self.assertEqual(collection_v1.references.count(), 1)
+        self.assertIsNone(collection_v1.release_waits_for_expansion())
+        abandoned.refresh_from_db()
+        self.assertEqual(abandoned.mnemonic, 'autoexpand-v1')
+
+    def test_seed_from_head_expansion_replacement_keeps_references_already_seeded(self):
+        _, concept, collection_v1 = self.head_with_head_concept_member()
+        collection_v1.seed_references()
+        abandoned = ExpansionFactory(
+            collection_version=collection_v1, mnemonic='autoexpand-v1', is_processing=True, build_queued_at=None)
+        collection_v1.expansion_uri = abandoned.uri
+        collection_v1.save()
+
+        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+
+        collection_v1.refresh_from_db()
+        self.assertEqual(collection_v1.references.count(), 1)
+        self.assertNotEqual(collection_v1.expansion.id, abandoned.id)
+        self.assertEqual(list(collection_v1.expansion.concepts.all()), [concept.get_latest_version()])
+
     @patch('core.common.tasks.export_collection')
     def test_seed_from_head_expansion_converts_head_resources_held_only_by_references(self, _):
         expansion, concept, collection_v1 = self.head_with_head_concept_member()

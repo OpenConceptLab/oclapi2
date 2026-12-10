@@ -693,12 +693,13 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                     cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
             self.lock_for_new_expansion()  # a seed running at the same time finds this one's expansion
             mnemonic = Expansion.get_auto_expand_mnemonic(self.version)
-            expansion = self.expansions.filter(mnemonic=mnemonic).first()
-            if expansion:
-                return expansion
+            existing = self.expansions.filter(mnemonic=mnemonic).first()
+            if existing and existing.is_reusable_as_automatic:
+                return existing
             head = self.head
             head_expansion = Expansion.objects.filter(uri=head.expansion_uri).first() if head.expansion_uri else None
-            self.seed_references()
+            if not existing or not self.references.exists():  # what made the existing one may have seeded them
+                self.seed_references()
             parameters = dict(get(head_expansion, 'parameters') or {})
             system_versions = head_expansion.get_locked_system_version_parameter() if lock and head_expansion else None
             if system_versions:
@@ -706,8 +707,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             if lock and head_expansion:
                 parameters = head_expansion.pin_wildcard_parameters(parameters)
             expansion = Expansion(
-                mnemonic=mnemonic, collection_version=self, parameters=parameters,
-                built_with=VERSION_EXPANSION_LOCK if lock else VERSION_EXPANSION_LATEST,
+                # one not to reuse (take_mnemonic) keeps its name, so this one is named by its id
+                mnemonic=generate_temp_version() if existing else mnemonic, collection_version=self,
+                parameters=parameters, built_with=VERSION_EXPANSION_LOCK if lock else VERSION_EXPANSION_LATEST,
                 created_by_id=self.created_by_id, updated_by_id=self.created_by_id,
                 # built under HEAD's locks, so it stands on HEAD's deleted ones too
                 deleted_locked_repo_versions=list(get(head_expansion, 'deleted_locked_repo_versions') or [])
@@ -718,11 +720,14 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             expansion.clean()
             expansion.full_clean()
             expansion.save()
+            if existing:
+                expansion.mnemonic = expansion.get_id_mnemonic()
+                expansion.save()
             if lock and head_expansion:
                 # system-version doesn't reach value sets, so they start from HEAD's value set lock
                 expansion.evaluated_collection_versions.set(
                     head_expansion.evaluated_collection_versions.filter(is_active=True))
-            if not self.expansion_uri:
+            if not self.expansion_uri or (existing and self.expansion_uri == existing.uri):
                 self.expansion_uri = expansion.uri
                 self.save()
             references = list(self.references.all())
