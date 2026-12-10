@@ -3365,6 +3365,30 @@ class RetiredMemberCompareTest(OCLTestCase):
         self.assertEqual(
             changelog['mappings']['removed']['retired-then-dropped'], {'id': 'retired-then-dropped', 'retired': True})
 
+    def test_a_removed_concept_deleted_since_its_versions_map_was_saved_still_says_retired(self):
+        Source.changelog(self.version1, self.version2, 2)  # saves both versions' checksum maps
+        Concept.objects.filter(mnemonic='retired-then-dropped').delete()
+
+        row = Source.changelog(self.version1, self.version2, 2)['concepts']['removed']['retired-then-dropped']
+
+        self.assertTrue(row['retired'])
+
+    def test_a_mapping_from_another_sources_concept_with_a_members_id_is_not_put_under_that_member(self):
+        concept = self.version1.concepts.get(mnemonic='stays-retired')
+        other = ConceptFactory(mnemonic='stays-retired')  # in another source
+        mapping = MappingFactory(parent=concept.parent, from_concept=other, mnemonic='from-other')
+        changed = MappingFactory(
+            parent=concept.parent, from_concept=other, to_concept=mapping.to_concept, mnemonic='from-other',
+            map_type='NARROWER-THAN', version='v2', versioned_object=mapping, is_latest_version=False)
+        for revision, version in ((mapping, self.version1), (changed, self.version2)):
+            revision.set_checksums()
+            version.mappings.add(revision)
+
+        changelog = Source.changelog(self.version1, self.version2, 2)
+
+        self.assertNotIn('changed_mappings_only', changelog['concepts'])
+        self.assertIn('from-other', changelog['mappings']['changed_major'])
+
 
 class URIValidatorTest(OCLTestCase):
     validator = URIValidator()

@@ -85,7 +85,7 @@ class ChangelogMarkdownGenerator:
             for info in (self.concepts.get(key) or {}).values():
                 if info.get('names') is not None or info.get('prev_names') is not None:
                     return True
-        for key in ('changed_major', 'changed_minor', 'new'):
+        for key in (*self.CHANGED_KEYS, 'new'):
             for m in (self.mappings.get(key) or {}).values():
                 if self._mapping_is_enriched(m):
                     return True
@@ -138,7 +138,8 @@ class ChangelogMarkdownGenerator:
     def _visible_changed(self, items):
         """Filter out checksum-only changes when enriched data lets us detect them."""
         return (
-            {cid: info for cid, info in items.items() if self._changed_axes(info)}
+            {cid: info for cid, info in items.items()
+             if self._changed_axes(info) or not ('prev_names' in info or 'prev_descriptions' in info)}
             if self.is_enriched else items
         )
 
@@ -198,6 +199,9 @@ class ChangelogMarkdownGenerator:
         )
 
         mappings_added, mappings_removed, _ = self._mapping_collections()
+        # active mappings, as for concepts; their retirements and returns are changes
+        mappings_added, mappings_removed = [
+            [m for m in mappings.values() if not m.get('retired')] for mappings in (mappings_added, mappings_removed)]
         mappings_changed = self._changed_mapping_rows()
 
         lines = [
@@ -507,12 +511,15 @@ class ChangelogMarkdownGenerator:
                 return f'[{label}](#{section})'
             return label
 
+        # Names and descriptions are compared only when the older revision's are known
         # Default-locale names → Names section
-        if self._names_changed(info.get('prev_names') or [], info.get('names') or [], self.default_locale):
+        names_known = 'prev_names' in info
+        if names_known and self._names_changed(info['prev_names'] or [], info.get('names') or [], self.default_locale):
             axes.append(_link('Names', 'names'))
 
         # Non-default-locale names → Translations section
-        if self._names_changed(info.get('prev_names') or [], info.get('names') or [], self.default_locale, invert=True):
+        if names_known and self._names_changed(
+                info['prev_names'] or [], info.get('names') or [], self.default_locale, invert=True):
             axes.append(_link('Translations', 'translations'))
 
         # Descriptions
@@ -524,7 +531,7 @@ class ChangelogMarkdownGenerator:
             (d.get('type'), d.get('locale'), d.get('description'))
             for d in info.get('descriptions') or []
         )
-        if prev_descs != curr_descs:
+        if 'prev_descriptions' in info and prev_descs != curr_descs:
             axes.append(_link('Descriptions', 'descriptions'))
 
         # Metadata (class or datatype changed) — no dedicated section
@@ -980,22 +987,23 @@ class ChangelogMarkdownGenerator:
 
         _, _, changed = self._mapping_collections()
         rows = []
+        fields = ('to_concept', 'to_source', 'map_type')
         for m in changed.values():
-            updated = self._inline_mapping(m.get('to_concept'), m.get('to_source'), m.get('map_type'))
-            prev_to = m.get('prev_to_concept')
-            prev_source = m.get('prev_to_source')
-            prev_map_type = m.get('prev_map_type')
-            has_prev = prev_to is not None or prev_source is not None or prev_map_type is not None
-            # a prev_* field that is there is the older value, even when it's null
-            previous = self._inline_mapping(*(
-                m[f'prev_{field}'] if f'prev_{field}' in m else m.get(field)
-                for field in ('to_concept', 'to_source', 'map_type')))
+            known = m.get('to_concept') or m.get('map_type')  # else only its id is known, and its row stays
+            if known:
+                updated = self._inline_mapping(*(m.get(field) for field in fields))
+                # a prev_* field that is there is the older value, even when it's null
+                previous = self._inline_mapping(*(
+                    m[f'prev_{field}'] if f'prev_{field}' in m else m.get(field) for field in fields))
+            else:
+                updated = previous = self._escape(m.get('id'))
+            has_prev = any(m.get(f'prev_{field}') is not None for field in fields)
             # a mapping's retirement or return shows though its target is the same
             if m.get('change') == 'changed_unretired' or (m.get('retired') and m.get('change') != 'changed_retired'):
                 previous += self.RETIRED_MARK
             if m.get('retired'):
                 updated += self.RETIRED_MARK
-            if (has_prev or self.is_enriched) and previous == updated:
+            if known and (has_prev or self.is_enriched) and previous == updated:
                 continue
             rows.append((m.get('from_concept'), previous, updated))
 

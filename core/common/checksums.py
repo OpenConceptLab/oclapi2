@@ -205,7 +205,7 @@ def label_members(resource, *maps):
 class ChecksumDiff:
     def __init__(  # pylint: disable=too-many-arguments
             self, resources1=None, resources2=None, resources1_map=None, resources2_map=None,
-            identity='mnemonic', verbosity=0, labels=None, shared_members=None, resource=None):
+            identity='mnemonic', verbosity=0, labels=None, shared_members=None, resource=None, source_id=None):
         self.resources1 = resources1  # older version resources (queryset; unused if resources1_map given)
         self.resources2 = resources2  # newer version resources (queryset; unused if resources2_map given)
         self.identity = identity
@@ -213,6 +213,7 @@ class ChecksumDiff:
         self.resource = resource  # 'concepts' or 'mappings'
         self.labels = labels  # of members from several sources, see label_members; None when they're from one
         self.shared_members = shared_members or {}
+        self.source_id = source_id  # of the members, when they're from one source and labelled by id alone
         self.same_standard = {}
         self.same_smart = {}
         self.changed_smart = {}
@@ -512,7 +513,9 @@ class ChecksumDiff:
 
     def get_label(self, source_id, mnemonic):
         """What a member is called in this diff. None when it isn't a member."""
-        return mnemonic if self.labels is None else self.labels.get(get_source_key(source_id, mnemonic))
+        if self.labels is None:
+            return mnemonic if None in (self.source_id, source_id) or source_id == self.source_id else None
+        return self.labels.get(get_source_key(source_id, mnemonic))
 
     def get_member_summary(self, label):
         """A member's id, and its source when the id alone doesn't tell it apart."""
@@ -778,7 +781,7 @@ class ChecksumChangelog:
                             **self.concepts_diff.get_member_summary(concept_id),
                             'display_name': concept_display_name
                         }
-                        if get(concept, 'retired'):
+                        if concept_id not in self.concepts_diff.get_active_map(key):
                             summary['retired'] = True
                         if include_changelog_enrichment and concept:
                             summary['concept_class'] = getattr(concept, 'concept_class', None)
@@ -861,7 +864,7 @@ class ChecksumChangelog:
                                     'display_name': display_names.get(mapping.from_concept_id),
                                     'mappings': {}
                                 }
-                                if from_concept_label not in self.concepts_diff.resources2_map:
+                                if from_concept_label not in self.concepts_diff.get_active_map(key):
                                     changed_only[from_concept_label]['retired'] = True
                             changed_only[from_concept_label]['mappings'].setdefault(key, []).append(mapping_summary)
                         else:
@@ -906,12 +909,14 @@ class VersionCompareMixin:
     @classmethod
     def get_diff(cls, version1, version2, resource, verbosity):
         maps = [cls.get_checksum_map(version, resource) for version in (version1, version2)]
-        labels, shared_members = None, None
+        labels, shared_members, source_id = None, None, None
         if cls.COMPARES_BY_SOURCE:
             maps, labels, shared_members = label_members(resource, *maps)
+        else:  # a repo version's members are its repo's
+            source_id = get(version2, 'head.id')
         diff = ChecksumDiff(
             resources1_map=maps[0], resources2_map=maps[1], verbosity=verbosity,
-            labels=labels, shared_members=shared_members, resource=resource)
+            labels=labels, shared_members=shared_members, resource=resource, source_id=source_id)
         diff.process()
         return diff
 
