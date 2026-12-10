@@ -186,7 +186,12 @@ def subsumes_parameters(answer):
 
 
 def validate_code_parameters(answer):
-    """$validate-code's answer (core.fhir.ops.validate_code) as R4 Parameters."""
+    """
+    $validate-code's answer (core.fhir.ops.validate_code) as R4 Parameters. The engine's (core.fhir.engine) is its
+    output parameters already, in the form R4 and R5 share.
+    """
+    if 'parameters' in answer:
+        return parameters(answer['parameters'])
     unknown_name, unknown_system = answer.get('unknown') or (None, None)
     issues = answer['issues']
     return parameters([
@@ -200,6 +205,15 @@ def validate_code_parameters(answer):
         (unknown_name, 'valueCanonical', unknown_system),
         ('issues', 'resource', {'resourceType': 'OperationOutcome', 'issue': issues} if issues else None),
     ])
+
+
+def batch_validate_parameters(answer):
+    """$batch-validate-code's answer (core.fhir.ops.batch_validate) as R4 Parameters: one validation per entry, in
+    order, each its $validate-code Parameters or its OperationOutcome."""
+    return {'resourceType': 'Parameters', 'parameter': [
+        {'name': 'validation',
+         'resource': validate_code_parameters(item['answer']) if 'answer' in item else item['outcome']}
+        for item in answer['validations']]}
 
 
 def equivalence(relationship_code):
