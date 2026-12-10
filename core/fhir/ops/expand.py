@@ -540,7 +540,7 @@ class Expander:
         elif self.inputs.active_only:
             total = matching.count()
             ids = matching.order_by('id').values('id')
-        else:  # every row shown matches: those used() reads, so the expansion is walked once
+        else:  # every row used() reads matches
             ids = sorted(row[0] for row in self.rows)
             total = len(ids)
         used = self.used()
