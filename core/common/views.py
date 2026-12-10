@@ -1488,12 +1488,14 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         results = self.__apply_scope_filters(results)
 
         sort_attrs = self._get_sort_attribute()
-        if has_search_string and self.is_concept_document() and (
-                not sort_attrs or (
-                    '_score' in get(sort_attrs, '0', {}) and
-                    get(sort_attrs, '0._score.order') == 'desc'
-                )
+        sorts_by_score = not sort_attrs or (
+            '_score' in get(sort_attrs, '0', {}) and get(sort_attrs, '0._score.order') == 'desc'
+        )
+        if has_search_string and sorts_by_score and (
+                self.is_repo_document_model() or self.is_concept_container_document_model()
         ):
+            results = results.extra(rescore=self.get_repo_exact_match_rescore())
+        if has_search_string and self.is_concept_document() and sorts_by_score:
             search_str = self.get_search_string(lower=False)
             results = results.extra(
                 rescore={
@@ -1529,6 +1531,47 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         results = self.scope_map_codes(
             results.source(excludes=['_synonyms_embeddings', '_embeddings']), self.map_codes_release)
         return results.sort(*sort_attrs) if sort else results
+
+    def get_repo_exact_match_rescore(self):
+        """
+        Ranks a repository whose id or name is exactly the search string (any case) above every partial match: an
+        exact id first, then an exact name, then an owner of that name too, so "CIEL" puts CIEL/CIEL first
+        (OpenConceptLab/ocl_issues#3111). Sources and collections are scored in separate indexes, so their raw scores
+        can't settle it. The weight is far above the raw repository scores seen on production (the largest about 4,700),
+        so the tiers don't mix, and the raw score orders the repositories within each one.
+        """
+        search_str = self.get_search_string(lower=False, decode=False)
+
+        def exact(field):
+            return {'term': {field: {'value': search_str, 'case_insensitive': True}}}
+
+        def points(criteria, boost):
+            return {'constant_score': {'filter': criteria, 'boost': boost}}
+
+        owner_and_exact = {
+            'bool': {
+                'filter': [exact('owner')],
+                'should': [exact('_mnemonic'), exact('_name')],
+                'minimum_should_match': 1
+            }
+        }
+        return {
+            'window_size': 400,
+            'query': {
+                'score_mode': 'total',
+                'query_weight': 1.0,
+                'rescore_query_weight': 10000.0,
+                'rescore_query': {
+                    'bool': {
+                        'should': [
+                            points(exact('_mnemonic'), 4.0),
+                            points(exact('_name'), 2.0),
+                            points(owner_and_exact, 1.0),
+                        ]
+                    }
+                }
+            }
+        }
 
     def get_mandatory_words_criteria(self):
         criterion = None
