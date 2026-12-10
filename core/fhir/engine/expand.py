@@ -15,7 +15,12 @@ is expanded.
 - What can't be expanded fails: a code system (or version) an include or exclude names that the request can't resolve
   (UNKNOWN_CODESYSTEM_VERSION_EXP when other versions are known), one check-system-version disagrees with
   (VALUESET_VERSION_CHECK), an import that can't be found (VS_EXP_IMPORT_UNK_PINNED when default-valueset-version
-  named it), a filter OCL can't apply, and a supplement the request or a value set would use, which isn't supported.
+  named it), a filter OCL can't apply, a supplement the request names (useSupplement) or the value set declares
+  (valueset-supplement) that applies to none of the code system versions it used (VALUESET_SUPPLEMENT_MISSING), and
+  a carried global supplement of a code system a stored value set it imports holds, which isn't supported yet.
+- Supplements: those named, those the value set declares and the global ones the request carries apply to the code
+  system versions they supplement (ExpansionEvaluation.supplements_for); each code is written from OCL's merged concept
+  (core.fhir.engine.supplemented), and each supplement OCL's expansion recorded is a used-supplement.
 - The size: count / offset page the members; with no count, more than the expansion limit (FHIR_TX_EXPANSION_LIMIT, or
   a lower X-TOO-COSTLY-THRESHOLD) is too costly (VALUESET_TOO_COSTLY), and a page holds at most that many. total is
   given when every member was read.
@@ -41,8 +46,13 @@ is expanded.
   took effect, and the version rules that chose a version; then what the expansion used: used-codesystem
   (url|version, an excluded version's too), used-valueset, used-fragment, and a warning-<status> for a code system
   that is draft, experimental, deprecated or withdrawn, and for a value set that is deprecated or withdrawn.
-- The value set's metadata is repeated, its definition (compose, contained) only with includeDefinition.
-- An expansion that is knowingly incomplete (a fragment) is marked unclosed, with the reason.
+- The value set's metadata is repeated, its definition (its extensions, compose and contained) only with
+  includeDefinition.
+- An expansion that is knowingly incomplete (a fragment, or every code of a code system's reserved code spaces) is
+  marked unclosed, with the reason.
+- A code a value set lists in a reserved code space that no concept defines is a member (OCL's expansion holds it):
+  written with the names of the extension-codes supplement in use that defines it, else its space's default display
+  (core.fhir.engine.supplemented).
 """
 import datetime
 import re
@@ -59,7 +69,8 @@ from core.fhir.engine import versions
 from core.fhir.engine.definition import Definition, DefinitionReader, StoredImport, filter_error, filter_refusal
 from core.fhir.engine.designations import Designations, DesignationUse, token_matches
 from core.fhir.engine.params import value_set_parameters
-from core.fhir.ops.concepts import stored_member
+from core.fhir.engine.supplemented import check_imports, require_applied, used_supplements
+from core.fhir.ops.concepts import stored_member, with_listed
 from core.fhir.stored import StoredCodeSystemProvider, StoredValueSet, expansion_entry
 from core.fhir.workspace.readers import readers_of
 from core.fhir.workspace.workspace import stored_forms
@@ -79,7 +90,8 @@ EXTENSION_PROPERTIES = (
     ('label', 'label', 'valueString', (f'{SD}/valueset-label', f'{SD}/codesystem-label')),
     ('weight', 'itemWeight', 'valueDecimal', (f'{SD}/itemWeight',)),
 )
-# The value set's metadata the expansion repeats (its definition, narrative and extensions are left out)
+# The value set's metadata the expansion repeats (its narrative is left out, and its definition but with
+# includeDefinition)
 METADATA = ('id', 'language', 'url', 'version', 'name', 'title', 'status', 'experimental', 'date', 'publisher')
 WORD = re.compile(r'\w+', re.UNICODE)
 MAX_NESTING = 50  # an expansion's hierarchy deeper than this is written flat
@@ -182,6 +194,16 @@ def missed_through(entry, recorded):
                for step in [[item.get('via')], *(item.get('via_path') or [])] if step and step[0])
 
 
+def refuse_stored_supplements(context, definition):
+    """A carried global supplement of a code system a stored value set the definition imports holds members of is
+    refused, as OCL doesn't present stored content supplemented yet (context.refuse_stored_supplements). Each stored
+    import is checked once, within the request's time."""
+    for current in definition.reachable():
+        context.check_time()
+        if isinstance(current, StoredImport):
+            context.refuse_stored_supplements(StoredValueSet(StoredRepository(current.row, current.url), context))
+
+
 def refuse_supplements(context, definition):
     """A supplement a carried value set, or one it imports, would use is refused (context.refuse_supplements); for a
     stored import, a global one of a code system its stored expansion holds. Each value set is checked once, within
@@ -243,6 +265,7 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
         self.declared = {}  # property code -> its uri (None when it has none), in the order first returned
         self.versions = {}  # system -> the versions of it the expansion holds
         self.built = None  # the members of OCL's expansion (evaluated)
+        self.expansion = None  # OCL's expansion of the value set, once built (evaluated)
         self.truncated = False  # whether evaluated() read only up to a page, of more than the build limit
 
     # --- the inputs ---
@@ -304,7 +327,8 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
                 for imported in current.imported:  # a carried one's (a stored one's are OCL's to evaluate)
                     if isinstance(imported, StoredImport):
                         self.check_stored_import(self.workspace.version_loaded(current.resource), imported)
-            expansion = self.workspace.expand(self.value_set)
+            expansion = self.expansion = self.workspace.expand(self.value_set)
+            self.check_supplements()  # a missing supplement before a filter error it would cause
             self.raise_filter_errors()
             if expansion.concepts.count() > self.context.build_limit:  # one count, before any row is read
                 if not self.windowed():
@@ -445,7 +469,7 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
             position = self.positions.get(id(part.definition), len(includes))
         entry = part.entry_for(row.code) if part is not None and part.concepts else None
         listed = next((index for index, item in enumerate(part.concepts) if item is entry), 0) if entry else 0
-        return position, listed, row.concept_id
+        return position, listed, row.concept_id is None, row.concept_id or 0  # a reserved code has no concept
 
     def raise_filter_errors(self):
         """A filter OCL couldn't apply to a code system the value set (or one it imports) includes fails the
@@ -606,9 +630,10 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
 
     def entry(self, member):
         if isinstance(member.provider, StoredCodeSystemProvider):  # as stored $expand lists a stored code system's
-            entry = expansion_entry(stored_member(
-                member.concept, member.system, member.version, self.stored_language,
-                self.boolean('includeDesignations') is True))
+            with_designations = self.boolean('includeDesignations') is True
+            entry = expansion_entry(with_listed(stored_member(
+                member.concept, member.system, member.version, self.stored_language, with_designations),
+                member.vs_concept, with_designations, ECHOED_EXTENSIONS))
             if not self.names_version(member):
                 entry.pop('version', None)
             return entry
@@ -740,6 +765,8 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
             canonical = f'{provider.system()}|{provider.version()}' if provider.version() else provider.system()
             warnings += [(status, canonical) for status in self.code_system_warnings(provider)]
         warnings += self.value_set_warnings()
+        used += [{'name': 'used-supplement', 'valueUri': canonical}
+                 for canonical in sorted(used_supplements(self.workspace, self.supplement_entries()))]
         used += [{'name': 'used-fragment', 'valueUri': canonical} for canonical in fragments]
         seen = set()
         for status, canonical in warnings:
@@ -747,6 +774,46 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
                 seen.add((status, canonical))
                 used.append({'name': f'warning-{status}', 'valueUri': canonical})
         return used, fragments
+
+    def check_supplements(self):
+        """
+        The supplements it would use, checked once OCL's expansion is built: a carried global one of a code system a
+        stored value set it imports holds is refused (refuse_stored_supplements); one the request names, or the value
+        set declares, that applies to none of the code system versions its evaluations used (its own and its imports')
+        is VALUESET_SUPPLEMENT_MISSING; and each carried value set it imports, with its own declarations
+        (check_imports). Nothing is read when no supplement is in play (Workspace.has_supplements).
+        """
+        if not self.workspace.has_supplements:
+            return
+        refuse_stored_supplements(self.context, self.definition)
+        bases = {base.id: base for base in [*self.expansion.supplement_bases(), *self.workspace.bases_of()]}
+        require_applied(self.workspace, list(bases.values()), self.workspace.declaring)
+        check_imports(self.workspace, self.definition)
+
+    def built_imports(self, included=False):
+        """OCL's expansions of the carried value sets it imports, however deep, as the workspace built them; with
+        `included`, of only those whose members are its own: imported by an include, never an exclude, all the way"""
+        reached = self.definition.reachable() if not included else self.included_imports()
+        for current in reached:
+            if isinstance(current, Definition) and current is not self.definition:
+                built = self.workspace.built.get(self.workspace.version_loaded(current.resource).id)
+                if built is not None:
+                    yield built
+
+    def included_imports(self):
+        """The value set and those its includes import, however deep, each once, along includes alone"""
+        seen, stack = set(), [self.definition]
+        while stack:
+            current = stack.pop()
+            if id(current) not in seen:
+                seen.add(id(current))
+                yield current
+                stack += [imported for part in current.includes for imported in part.imports if imported is not None]
+
+    def supplement_entries(self):
+        """What OCL's expansion of the value set, and of each carried value set it imports, recorded it applied
+        (Expansion.supplements_used): an import's own declarations select its members too"""
+        return [entry for built in (self.expansion, *self.built_imports()) for entry in built.supplements_used or []]
 
     def used_code_systems(self, evaluated):
         """The code system versions the expansion used: those included, the releases its stored members are reported
@@ -882,7 +949,6 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
 
     def answer(self):
         self.evaluated()  # a filter OCL can't apply is the definition's error, before what it would use is checked
-        refuse_supplements(self.context, self.definition)
         self.raise_errors()
         self.check_code_systems()
         members, text_filtered, complete = self.members()
@@ -913,15 +979,25 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
         data = self.value_set.data
         result = {'resourceType': 'ValueSet', **{key: data[key] for key in METADATA if key in data}}
         if self.boolean('includeDefinition') is True:
-            result.update({key: data[key] for key in ('contained', 'compose') if data.get(key)})
+            result.update({key: data[key] for key in ('extension', 'contained', 'compose') if data.get(key)})
         result['expansion'] = expansion
         return result
 
     def unclosed(self, fragments):
-        if self.definition.closed and not fragments:
+        """valueset-unclosed, with the reason: a fragment taken from, every code of a reserved code space a member
+        (OCL's expansion has_unlisted_members), or an include that can't list its codes"""
+        reserved = list(dict.fromkeys(  # its own, and those of the value sets it imports, whose members it holds
+            f"{entry.get('url')}|{entry.get('version')}" if entry.get('version') else entry.get('url')
+            for built in (self.expansion, *self.built_imports(included=True)) if built.has_unlisted_members
+            for entry in built.reserved_codes or [] if entry.get('all')))
+        if self.definition.closed and not fragments and not reserved:
             return []
-        reason = messages.text('expand_unclosed_fragment', systems=fragments) if fragments else \
-            messages.text('expand_unclosed')
+        if fragments:
+            reason = messages.text('expand_unclosed_fragment', systems=fragments)
+        elif reserved:
+            reason = messages.text('expand_unclosed_reserved', systems=reserved)
+        else:
+            reason = messages.text('expand_unclosed')
         return [{'url': UNCLOSED, 'valueBoolean': True}, {'url': UNCLOSED_REASON, 'valueString': reason}]
 
 
@@ -935,4 +1011,5 @@ def expand(parameters, context):
         if not value_set.data.get('compose') and value_set.data.get('expansion'):
             raise messages.issue('error', 'not-supported', 'not-supported', 'expand_no_definition',
                                  value_set=value_set.url or 'the valueSet input')
+        workspace.declaring = workspace.version_loaded(value_set)  # its declared supplements apply to its codes
         return Expansion(parameters, context, value_set, workspace).answer()

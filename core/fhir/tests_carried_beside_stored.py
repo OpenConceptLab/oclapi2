@@ -156,6 +156,24 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
         refused = self.call('ValueSet', '$expand', expand + carried(importing, supplement(SIMPLE)))
         self.assertEqual(refused.status_code // 100, 4, refused.data)
         self.assertIn("supplements yet", str(refused.data))
+        # pinned: refused only for the release the stored expansion's members are in (v2)
+        refused = self.call('ValueSet', '$expand', expand + carried(importing, supplement(f'{SIMPLE}|v2')))
+        self.assertIn("supplements yet", str(refused.data))
+        answered = self.call('ValueSet', '$expand', expand + carried(importing, supplement(f'{SIMPLE}|v1')))
+        self.assertEqual(answered.status_code, 200, answered.data)
+        nameless = {key: value for key, value in supplement(SIMPLE).items() if key != 'url'}  # global, with no url
+        refused = self.call('ValueSet', '$expand', expand + carried(importing, nameless))
+        self.assertIn("supplements yet", str(refused.data))
+        nameless['extension'] = [{'url': GLOBAL_SUPPLEMENT, 'valueBoolean': False}, *nameless['extension']]
+        refused = self.call('ValueSet', '$expand', expand + carried(importing, nameless))  # any that says global
+        self.assertIn("supplements yet", str(refused.data))
+        validate = [{'name': 'url', 'valueUri': CARRIED_VS},
+                    {'name': 'coding', 'valueCoding': {'system': SIMPLE, 'code': 'code2'}}]
+        answered = self.call('ValueSet', '$validate-code', validate + carried(importing, supplement(OTHER)))
+        self.assertIn({'name': 'result', 'valueBoolean': True}, answered.data['parameter'])
+        refused = self.call('ValueSet', '$validate-code', validate + carried(importing, supplement(SIMPLE)))
+        self.assertEqual(refused.status_code // 100, 4, refused.data)
+        self.assertIn("supplements yet", str(refused.data))
 
     def test_a_stored_value_set_as_a_carried_map_s_scope(self):
         concept_map = {
