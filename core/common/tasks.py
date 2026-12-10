@@ -30,10 +30,11 @@ from core.common.exceptions import BatchIndexingError
 from core.common.utils import write_export_file, web_url, get_resource_class_from_resource_name, get_export_service, \
     get_date_range_label
 from core.concepts.embeddings import sync_concept_vectors
+from core.importers.constants import DEFERRED_INDEX_QUEUED_SECONDS
 from core.reports.models import ResourceUsageReport
 from core.sources.constants import SEED_MEMBERS_WRITTEN
 from core.side_effects import refuse
-from core.tasks.models import QueueOnceCustomTask, Task
+from core.tasks.models import QueueOnceCustomTask, OneQueuedCopyTask, Task
 
 logger = get_task_logger(__name__)
 
@@ -761,11 +762,12 @@ def index_concepts_mapped_codes(concept_ids):
     Concept.index_mapped_codes(Concept.objects.filter(id__in=concept_ids))
 
 
-@app.task(ignore_result=True)
+@app.task(ignore_result=True, base=OneQueuedCopyTask, queued_lock_seconds=DEFERRED_INDEX_QUEUED_SECONDS)
 def run_deferred_import_indexing():
     """
     Indexes what large imports left for IMPORT_INDEX_WINDOW, while it's open (DeferredImportIndex.run). Beat sends it
-    every few minutes, routed to the indexing queue.
+    every few minutes, routed to the indexing queue. While one copy waits to run, the next ones aren't queued; one
+    that starts while another runs returns at once (DeferredImportIndex.run's lock).
     """
     from core.importers.models import DeferredImportIndex
     return DeferredImportIndex.run()

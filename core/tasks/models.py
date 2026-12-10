@@ -5,11 +5,13 @@ import uuid
 from celery import Task as CeleryTask
 from celery.result import AsyncResult
 from celery.states import PENDING, ALL_STATES, FAILURE, RETRY, SUCCESS, REJECTED, REVOKED, STARTED
+from celery.signals import task_revoked
 from celery.worker.request import Request
 from celery_once import QueueOnce, AlreadyQueued
 from django.contrib.postgres.fields import ArrayField
 from django.db import models, transaction
 from django.utils import timezone
+from django_redis import get_redis_connection
 from pydash import get
 
 from core.celery import app
@@ -469,6 +471,53 @@ class AsyncTask(CeleryTask):  # pylint: disable=abstract-method
         if task_id and self.name and should_persist:
             Task.objects.filter(id=task_id).update(name=self.name, args=args if persist_args else None)
         return super().apply_async(args, kwargs, task_id, producer, link, link_error, shadow, **options)
+
+
+class OneQueuedCopyTask(AsyncTask):  # pylint: disable=abstract-method
+    """
+    Keeps at most one copy of a task waiting in its queue: a send while one waits is skipped, and returns None. The
+    lock holds the waiting message's id, so only that message frees it: as it starts, when it's dropped without
+    running (expired or revoked), or when it couldn't be sent. Should it be lost unrun, the lock lasts
+    queued_lock_seconds.
+    """
+    queued_lock_seconds = 60 * 60
+    RELEASE_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0"
+
+    @property
+    def queued_lock_key(self):
+        return f'queued_copy:{self.name}'
+
+    @staticmethod
+    def get_lock_client():
+        return get_redis_connection('default')
+
+    def apply_async(self, args=None, kwargs=None, task_id=None, **options):  # pylint: disable=arguments-differ
+        if refuse('task', self.name):  # before its lock is taken
+            return None
+        task_id = task_id or str(uuid.uuid4())
+        if not self.get_lock_client().set(self.queued_lock_key, task_id, nx=True, ex=self.queued_lock_seconds):
+            return None
+        try:
+            return super().apply_async(args, kwargs, task_id=task_id, **options)
+        except Exception:
+            self.release_queued_lock(task_id)
+            raise
+
+    def release_queued_lock(self, task_id):
+        """Frees the lock if this message holds it: atomically, so a stale message never frees a newer one's."""
+        if task_id:
+            self.get_lock_client().eval(self.RELEASE_SCRIPT, 1, self.queued_lock_key, task_id)
+
+    def __call__(self, *args, **kwargs):
+        self.release_queued_lock(self.request.id)
+        return super().__call__(*args, **kwargs)
+
+
+@task_revoked.connect
+def release_dropped_copy(sender=None, request=None, **kwargs):  # pylint: disable=unused-argument
+    """A copy dropped without running, as when it expires in the queue, lets the next one be queued."""
+    if isinstance(sender, OneQueuedCopyTask):
+        sender.release_queued_lock(get(request, 'id'))
 
 
 class QueueOnceCustomTask(QueueOnce, AsyncTask):  # pylint: disable=abstract-method
