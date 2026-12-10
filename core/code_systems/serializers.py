@@ -291,14 +291,17 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         language. An update that doesn't say keeps HEAD's, which it saves onto (update_head). Its date is FHIR's `date`;
         `revisionDate`, the name OCL used before, is still read when `date` isn't given.
         """
-        if 'revisionDate' in data and 'date' not in data:
-            data = data.copy()  # a form's QueryDict stays one, so its fields keep their single values
-            data['date'] = data['revisionDate']
         head = get(self.instance, 'head')
         self.context.update(
             supplement=get(data, 'content', get(head, 'content_type')) == CONTENT_TYPE_SUPPLEMENT,
             language=get(data, 'language') or get(head, 'default_locale') or settings.DEFAULT_LOCALE)
-        return super().to_internal_value(data)
+        validated_data = super().to_internal_value(data)
+        if 'revisionDate' in data and 'date' not in data:
+            try:
+                validated_data['revision_date'] = self.fields['date'].run_validation(data['revisionDate'])
+            except serializers.ValidationError as error:
+                raise serializers.ValidationError({'revisionDate': error.detail}) from error
+        return validated_data
 
     def get_total_count(self, obj):
         """A read's concept count; a search's summary has none (it only checks the limit)."""

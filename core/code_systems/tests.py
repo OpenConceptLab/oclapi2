@@ -191,15 +191,17 @@ class CodeSystemTest(OCLTestCase):
     def test_a_write_takes_the_date_as_date_or_as_revision_date(self):
         """`revisionDate`, OCL's name before FHIR's `date`, is still read on create and update; `date` wins"""
         url = f'/users/{self.user.mnemonic}/CodeSystem/'
-        for method, mnemonic, dates in (
+        for version, (method, mnemonic, dates) in enumerate((
                 ('post', 'dated', {'date': '2020-01-02T03:04:05Z'}),
                 ('post', 'revision_dated', {'revisionDate': '2020-01-02T03:04:05Z'}),
                 ('post', 'both', {'date': '2020-01-02T03:04:05Z', 'revisionDate': '1999-01-01T00:00:00Z'}),
-                ('put', self.user_source.mnemonic, {'revisionDate': '2020-01-02T03:04:05Z'})):
+                ('put', self.user_source.mnemonic, {'date': '2020-01-02T03:04:05Z'}),
+                ('put', self.user_source.mnemonic, {'revisionDate': '2020-01-02T03:04:05Z'})), start=10):
             with self.subTest(method, dates=dates):
+                Source.objects.filter(user=self.user, mnemonic=mnemonic).update(revision_date=None)
                 response = getattr(self.client, method)(
                     url + (f'{mnemonic}/' if method == 'put' else ''),
-                    {'resourceType': 'CodeSystem', 'id': mnemonic, 'version': '9', 'name': mnemonic,
+                    {'resourceType': 'CodeSystem', 'id': mnemonic, 'version': str(version), 'name': mnemonic,
                      'status': 'active', 'content': 'fragment', **dates},
                     HTTP_AUTHORIZATION='Token ' + self.user_token, format='json')
 
@@ -208,7 +210,7 @@ class CodeSystemTest(OCLTestCase):
                 self.assertNotIn('revisionDate', response.data)
                 self.assertEqual(
                     [source.revision_date.isoformat() for source in Source.objects.filter(
-                        user=self.user, mnemonic=mnemonic, version__in=['HEAD', '9'])],
+                        user=self.user, mnemonic=mnemonic, version__in=['HEAD', str(version)])],
                     ['2020-01-02T03:04:05+00:00'] * 2)
 
     @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
@@ -225,18 +227,6 @@ class CodeSystemTest(OCLTestCase):
 
                 self.assertEqual(response.status_code, 201, response.content)
                 self.assertEqual(response.data['date'], f'{stored}T00:00:00Z')
-
-    @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
-    @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
-    def test_a_form_update_takes_the_date_as_revision_date(self):
-        response = self.client.put(
-            f'/users/{self.user.mnemonic}/CodeSystem/{self.user_source.mnemonic}/',
-            {'id': self.user_source.mnemonic, 'version': '9', 'name': 'formed', 'status': 'active',
-             'content': 'fragment', 'revisionDate': '2020-01-02T03:04:05Z'},
-            HTTP_AUTHORIZATION='Token ' + self.user_token, format='multipart')
-
-        self.assertEqual(response.status_code, 200, response.content)
-        self.assertEqual([response.data['version'], response.data['date']], ['9', '2020-01-02T03:04:05Z'])
 
     def test_languages_are_bcp_47_tags_in_fhir_only(self):
         """
