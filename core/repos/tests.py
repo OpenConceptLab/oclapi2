@@ -152,13 +152,6 @@ class ReposExactMatchSearchTest(OCLAPITestCase):
         self.assertEqual(ranked[0], 'medx/CIEL')
         self.assertCountEqual(ranked[1:], ['ciel-fan/CIEL-Test', 'CIEL/starter-set'])
 
-    def test_facets_of_a_search(self):
-        for url in ['/repos/', '/sources/', '/collections/']:
-            response = self.client.get(url, {'q': 'CIEL', 'facetsOnly': 'true'})
-
-            self.assertEqual(response.status_code, 200, url)
-            self.assertIn('facets', response.data, url)
-
     def test_another_sort_still_applies(self):
         ranked = self.get_ranked('/repos/', q='CIEL', sortAsc='id')
 

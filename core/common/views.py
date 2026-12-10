@@ -402,14 +402,12 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
 
     def get_repo_exact_match_criterion(self):
         """
-        Points that rank a repository whose id or name is exactly the search string (any case) above every partial
-        match: an exact id first, then an exact name, then an owner of that name too, so "CIEL" puts CIEL/CIEL first
-        (OpenConceptLab/ocl_issues#3111). Sources and collections are scored in separate indexes, so their raw scores
-        can't settle it. The points are far above the raw repository scores seen on production (the largest about
-        4,700), so the tiers don't mix, and small enough that a float score still keeps the raw score's order within
-        each tier. The search string is compared as typed and without its quotes, so a name with an apostrophe matches.
+        Points that rank a repository whose id or name is exactly the search string (any case, as typed or without its
+        quotes) above every partial match: an exact id first, then an exact name, then an owner of that name too, so
+        "CIEL" puts CIEL/CIEL first (OpenConceptLab/ocl_issues#3111). They're far above the raw scores (about 4,700 at
+        most on production), which can't settle it because sources and collections are scored in separate indexes.
         """
-        values = list(dict.fromkeys([self.get_raw_search_string(), self.get_search_string(lower=False, decode=False)]))
+        values = [self.get_raw_search_string(), self.get_search_string(lower=False, decode=False)]
 
         def exact(field):
             return Q('bool', should=[
