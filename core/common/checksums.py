@@ -478,14 +478,8 @@ class ChecksumDiff:
 
     def set_concise_result(self):
         self.result_concise = {
-            'new': len(self.new or []),
-            'removed': len(self.deleted or []),
-            'changed_total': self.result['changed_total'],
-            'changed_retired': len(self.retired or []),
-            'changed_unretired': len(self.unretired or []),
-            'changed_major': len(self.changed_smart or []),
-            'changed_minor': len(self.changed_standard or []),
-        }
+            key: value['total'] if isinstance(value, dict) else value
+            for key, value in self.result.items() if not key.startswith('same_')}
 
     def process(self, refresh=False):
         if refresh:
@@ -521,9 +515,13 @@ class ChecksumDiff:
         """A member's id, and its source when the id alone doesn't tell it apart."""
         return self.shared_members.get(label) or {'id': label}
 
-    def get_active_map(self, diff_key):
-        """The active members of the version a diff key's rows are shown from: the older one for removed"""
-        return self.resources1_map if diff_key == 'removed' else self.resources2_map
+    def get_row_summary(self, diff_key, label):
+        """A member's summary in a diff key's rows, retired when it is in the version they show: the older one for
+        removed"""
+        summary = {**self.get_member_summary(label)}
+        if label not in (self.resources1_map if diff_key == 'removed' else self.resources2_map):
+            summary['retired'] = True
+        return summary
 
     def get_db_id_for(self, diff_key, identity):
         """Return the concrete resource DB id represented by a changelog diff key."""
@@ -778,11 +776,9 @@ class ChecksumChangelog:
                         if concept_display_name:
                             concept_display_name = concept_display_name.replace('"', "'")
                         summary = {
-                            **self.concepts_diff.get_member_summary(concept_id),
+                            **self.concepts_diff.get_row_summary(key, concept_id),
                             'display_name': concept_display_name
                         }
-                        if concept_id not in self.concepts_diff.get_active_map(key):
-                            summary['retired'] = True
                         if include_changelog_enrichment and concept:
                             summary['concept_class'] = getattr(concept, 'concept_class', None)
                             summary['datatype'] = getattr(concept, 'datatype', None)
@@ -846,10 +842,7 @@ class ChecksumChangelog:
                         mapping_db_id = self.mappings_diff.get_db_id_for(key, mapping_id)
                         mapping = mappings_cache.get(mapping_db_id)
                         if mapping is None:  # deleted since its version's checksum map was saved
-                            summary = {**self.mappings_diff.get_member_summary(mapping_id)}
-                            if mapping_id not in self.mappings_diff.get_active_map(key):
-                                summary['retired'] = True
-                            section_summary[mapping_id] = summary
+                            section_summary[mapping_id] = self.mappings_diff.get_row_summary(key, mapping_id)
                             continue
                         v1_mapping = None
                         if include_changelog_enrichment and key in self.CHANGED_KEYS:
@@ -860,12 +853,10 @@ class ChecksumChangelog:
                             changed_only = concepts_result.setdefault('changed_mappings_only', {})
                             if from_concept_label not in changed_only:
                                 changed_only[from_concept_label] = {
-                                    **self.concepts_diff.get_member_summary(from_concept_label),
+                                    **self.concepts_diff.get_row_summary('changed_mappings_only', from_concept_label),
                                     'display_name': display_names.get(mapping.from_concept_id),
                                     'mappings': {}
                                 }
-                                if from_concept_label not in self.concepts_diff.get_active_map(key):
-                                    changed_only[from_concept_label]['retired'] = True
                             changed_only[from_concept_label]['mappings'].setdefault(key, []).append(mapping_summary)
                         else:
                             section_summary[mapping_id] = mapping_summary

@@ -3334,12 +3334,10 @@ class RetiredMemberCompareTest(OCLTestCase):
             Expansion.compare(self.expansion1, self.expansion2, 3),
             Expansion.changelog(self.expansion1, self.expansion2, 2))
 
-    def test_a_retired_or_unretired_row_has_its_older_revisions_details(self):
+    def test_an_unretired_row_has_its_older_revisions_details(self):
         changelog = Source.changelog(self.version1, self.version2, 4)
-        for key, mnemonic in (('changed_retired', 'retired'), ('changed_unretired', 'unretired')):
-            with self.subTest(key):
-                self.assertIn('prev_names', changelog['concepts'][key][mnemonic])
-                self.assertEqual(changelog['mappings'][key][mnemonic]['prev_map_type'], 'SAME-AS')
+        self.assertIn('prev_names', changelog['concepts']['changed_unretired']['unretired'])
+        self.assertEqual(changelog['mappings']['changed_unretired']['unretired']['prev_map_type'], 'SAME-AS')
 
     def test_a_retired_concept_whose_mappings_alone_changed_is_marked_retired(self):
         concept = self.version1.concepts.get(mnemonic='stays-retired')

@@ -190,8 +190,9 @@ class ChangelogMarkdownGenerator:
 
         # The overview counts active concepts, as its version columns do: "Added" are active additions and
         # un-retirements; "Removed", removals of active concepts and retirements.
-        concepts_added = self._count_active('new') + len(self.concepts.get('changed_unretired') or {})
-        concepts_removed = self._count_active('removed') + len(self.concepts.get('changed_retired') or {})
+        concepts = self.concepts
+        concepts_added = self._count_active(concepts.get('new')) + len(concepts.get('changed_unretired') or {})
+        concepts_removed = self._count_active(concepts.get('removed')) + len(concepts.get('changed_retired') or {})
         concepts_changed = (
             len(self.concepts.get('changed_major') or {}) +
             len(self.concepts.get('changed_minor') or {}) +
@@ -199,9 +200,6 @@ class ChangelogMarkdownGenerator:
         )
 
         mappings_added, mappings_removed, _ = self._mapping_collections()
-        # active mappings, as for concepts; their retirements and returns are changes
-        mappings_added, mappings_removed = [
-            [m for m in mappings.values() if not m.get('retired')] for mappings in (mappings_added, mappings_removed)]
         mappings_changed = self._changed_mapping_rows()
 
         lines = [
@@ -216,16 +214,18 @@ class ChangelogMarkdownGenerator:
                 f'| {concepts_removed:,} | {concepts_changed:,} |'
             ),
             (
-                f'| Mappings | {v1_mappings:,} | {v2_mappings:,} | {len(mappings_added):,} '
-                f'| {len(mappings_removed):,} | {len(mappings_changed):,} |'
+                # active mappings, as for concepts; their retirements and returns are changes
+                f'| Mappings | {v1_mappings:,} | {v2_mappings:,} | {self._count_active(mappings_added):,} '
+                f'| {self._count_active(mappings_removed):,} | {len(mappings_changed):,} |'
             ),
             '',
             '---',
         ]
         return '\n'.join(lines)
 
-    def _count_active(self, key):
-        return sum(1 for info in (self.concepts.get(key) or {}).values() if not info.get('retired'))
+    @staticmethod
+    def _count_active(rows):
+        return sum(1 for row in (rows or {}).values() if not row.get('retired'))
 
     def _summary_table(self):
         concepts_new           = len(self.concepts.get('new') or {})
@@ -946,14 +946,8 @@ class ChangelogMarkdownGenerator:
         added, removed, changed = {}, {}, {}
         collections = {'added': added, 'removed': removed, 'changed': changed}
 
-        for change_key, bucket in (
-            ('new', added),
-            ('removed', removed),
-            ('changed_major', changed),
-            ('changed_minor', changed),
-            ('changed_retired', changed),
-            ('changed_unretired', changed),
-        ):
+        for change_key in ('new', 'removed', 'changed_major', 'changed_minor', 'changed_retired', 'changed_unretired'):
+            bucket = collections[self._mapping_bucket_for(change_key)]
             for mapping_id, mapping in (self.mappings.get(change_key) or {}).items():
                 self._add_mapping_to_collection(bucket, mapping, mapping_id=mapping_id, change=change_key)
 
