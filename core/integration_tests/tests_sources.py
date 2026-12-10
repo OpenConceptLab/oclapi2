@@ -3285,6 +3285,7 @@ class SourceVersionsComparisonViewTest(OCLAPITestCase):
                     'total': 1,
                     'mnemonic': ['concept3']
                 },
+                'changed_unretired': 0,
                 'changed_major': {
                     'total': 1,
                     'mnemonic': ['concept2']
@@ -3311,6 +3312,7 @@ class SourceVersionsComparisonViewTest(OCLAPITestCase):
                     'total': 1,
                     'mnemonic': ['mapping3']
                 },
+                'changed_unretired': 0,
                 'changed_major': {
                     'total': 1,
                     'mnemonic': ['mapping2']
@@ -3443,6 +3445,7 @@ class SourceVersionsChangelogViewTest(OCLAPITestCase):
                             'removed': 1,
                             'changed_total': 3,
                             'changed_retired': 1,
+                            'changed_unretired': 0,
                             'changed_major': 1,
                             'changed_minor': 1
                         },
@@ -3451,6 +3454,7 @@ class SourceVersionsChangelogViewTest(OCLAPITestCase):
                             'removed': 1,
                             'changed_total': 4,
                             'changed_retired': 1,
+                            'changed_unretired': 0,
                             'changed_major': 1,
                             'changed_minor': 2
                         }
@@ -3481,6 +3485,7 @@ class SourceVersionsChangelogViewTest(OCLAPITestCase):
                         'concept3': {
                             'id': 'concept3',
                             'display_name': None,
+                            'retired': True,
                             'concept_class': 'Diagnosis',
                             'datatype': 'None',
                             'names': [],
@@ -3569,6 +3574,7 @@ class SourceVersionsChangelogViewTest(OCLAPITestCase):
                             'to_concept': mapping3.to_concept.mnemonic,
                             'to_source': None,
                             'map_type': 'SAME-AS',
+                            'retired': True,
                             'external_id': None
                         }
                     },

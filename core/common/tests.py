@@ -3241,6 +3241,100 @@ class AddedTranslationCompareTest(OCLTestCase):
         self.assertEqual(saved.extras, {'kept': 1, 'rules': COMPARE_RULES})
 
 
+class RetiredMemberCompareTest(OCLTestCase):
+    """A member is matched with its other side, active or retired there, and lands in exactly one category"""
+    CASES = (  # id, what it is in version 1 and in version 2 (None: not a member), whether its definition changed
+        ('kept', 'active', 'active', False),
+        ('added', None, 'active', False),
+        ('dropped', 'active', None, False),
+        ('retired', 'active', 'retired', False),
+        ('unretired', 'retired', 'active', False),
+        ('enters-retired', None, 'retired', False),
+        ('retired-then-dropped', 'retired', None, False),
+        ('stays-retired', 'retired', 'retired', False),
+        ('changed-while-retired', 'retired', 'retired', True),
+    )
+    CHANGES = {'concepts': {'concept_class': 'Finding'}, 'mappings': {'map_type': 'NARROWER-THAN'}}
+    CATEGORIES = {
+        'new': ['added', 'enters-retired'],
+        'removed': ['dropped', 'retired-then-dropped'],
+        'changed_retired': ['retired'],
+        'changed_unretired': ['unretired'],
+        'changed_major': ['changed-while-retired'],
+        'changed_minor': [],
+    }
+    SAME = ['kept', 'stays-retired']
+    MARKED_RETIRED = {  # a changelog row says retired when the revision it shows is retired
+        'new': ['enters-retired'],
+        'removed': ['retired-then-dropped'],
+        'changed_retired': ['retired'],
+        'changed_unretired': [],
+        'changed_major': ['changed-while-retired'],
+        'changed_minor': [],
+    }
+
+    def setUp(self):
+        super().setUp()
+        source = OrganizationSourceFactory()
+        self.version1, self.version2 = [
+            OrganizationSourceFactory(organization=source.organization, mnemonic=source.mnemonic, version=version)
+            for version in ('v1', 'v2')]
+        collection = OrganizationCollectionFactory()
+        self.expansion1, self.expansion2 = [ExpansionFactory(collection_version=collection) for _ in range(2)]
+        for resource, make in (('concepts', ConceptFactory), ('mappings', MappingFactory)):
+            for mnemonic, state1, state2, changed in self.CASES:
+                revision1 = state1 and make(parent=source, mnemonic=mnemonic, retired=state1 == 'retired')
+                revision2 = revision1 if state2 == state1 and not changed else state2 and make(
+                    parent=source, mnemonic=mnemonic, retired=state2 == 'retired',
+                    **(self.CHANGES[resource] if changed else {}), **self.next_revision_of(revision1))
+                for revision, containers in (
+                        (revision1, (self.version1, self.expansion1)), (revision2, (self.version2, self.expansion2))):
+                    if revision:
+                        revision.set_checksums()
+                        for container in containers:
+                            getattr(container, resource).add(revision)
+
+    @staticmethod
+    def next_revision_of(revision):
+        if not revision:
+            return {}
+        kwargs = {'version': 'v2', 'versioned_object': revision, 'is_latest_version': False}
+        if isinstance(revision, Mapping):
+            kwargs.update(from_concept=revision.from_concept, to_concept=revision.to_concept)
+        return kwargs
+
+    @staticmethod
+    def ids(value):
+        return sorted(value['mnemonic']) if isinstance(value, dict) else []
+
+    def assert_classified(self, compare, changelog):
+        for resource in ('concepts', 'mappings'):
+            with self.subTest(resource=resource):
+                result = compare[resource]
+                self.assertEqual({key: self.ids(result.get(key)) for key in self.CATEGORIES}, self.CATEGORIES)
+                self.assertEqual(sorted(self.ids(result['same_major']) + self.ids(result['same_minor'])), self.SAME)
+                self.assertEqual((result['changed_total'], result['same_total']), (3, 2))
+
+                rows = changelog[resource]
+                self.assertEqual({key: sorted(rows.get(key, {})) for key in self.CATEGORIES}, self.CATEGORIES)
+                self.assertEqual(
+                    {key: sorted(_id for _id, row in rows.get(key, {}).items() if row.get('retired'))
+                     for key in self.CATEGORIES},
+                    self.MARKED_RETIRED)
+                self.assertEqual(
+                    changelog['meta']['diff'][resource],
+                    {**{key: len(ids) for key, ids in self.CATEGORIES.items()}, 'changed_total': 3})
+
+    def test_repo_versions(self):
+        self.assert_classified(
+            Source.compare(self.version1, self.version2, 3), Source.changelog(self.version1, self.version2, 2))
+
+    def test_expansions(self):
+        self.assert_classified(
+            Expansion.compare(self.expansion1, self.expansion2, 3),
+            Expansion.changelog(self.expansion1, self.expansion2, 2))
+
+
 class URIValidatorTest(OCLTestCase):
     validator = URIValidator()
 
