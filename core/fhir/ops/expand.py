@@ -358,6 +358,18 @@ class Expander:
         return self.resolver.viewable_rows(Source).filter(
             is_active=True, released=True, retired=False).exclude(version=HEAD)
 
+    @cached_property
+    def pins(self):
+        """{release id: 2 when the expansion pins it explicitly, 1 when it evaluated it}, read once, in one statement
+        whatever they are: release()'s order, for direct_releases"""
+        ranks = {}
+        explicit, evaluated = (versions.through.objects.filter(expansion_id=self.expansion.id).annotate(
+            rank=Value(rank)).values_list('source_id', 'rank').order_by() for versions, rank in (
+                (Expansion.explicit_source_versions, 2), (Expansion.evaluated_source_versions, 1)))
+        for source_id, rank in explicit.union(evaluated, all=True):
+            ranks[source_id] = max(rank, ranks.get(source_id, 0))
+        return ranks
+
     def release(self):
         """
         The live release the caller is shown that holds the member's row, as {version, url}: explicit pin first,
@@ -375,6 +387,23 @@ class Expander:
             release=JSONObject(version='source__version', url='source__canonical_url')).values('release')[:1],
             output_field=JSONField()) for holding in (pinned, links.order_by('-source_id'))),
             output_field=JSONField())
+
+    def direct_releases(self, member_ids):
+        """
+        {member id: release} of each of the expansion's rows `member_ids` names that a live release the caller is shown
+        holds, as release() picks it (explicit pin, then evaluated, then newest by source id), for all of them at once:
+        the links of the expansion's rows to those releases in one plain statement, the best of each row's kept here.
+        It reads them by the expansion alone, not by the rows shown, which a large expansion takes longer to check; a
+        row not named is passed over. Those no live release holds are left out.
+        """
+        best = {}
+        for member, source_id, version, url in Concept.sources.through.objects.filter(
+                concept__expansion_set=self.expansion.id, source_id__in=self.live_releases().values('id')).values_list(
+                    'concept_id', 'source_id', 'source__version', 'source__canonical_url').order_by():
+            rank = (self.pins.get(source_id, 0), source_id)
+            if member in member_ids and (member not in best or rank > best[member][0]):
+                best[member] = (rank, {'version': version, 'url': url})
+        return {member: release for member, (_, release) in best.items()}
 
     def releases(self, members, rows):
         """
@@ -414,9 +443,12 @@ class Expander:
 
     @cached_property
     def rows(self):
-        """(id, versioned-object id, parent id, release, the parent's canonical URL and URI) of each shown row"""
-        return list(self.shown_rows().annotate(release=self.release()).values_list(
-            'id', 'versioned_object_id', 'parent_id', 'release', 'parent__canonical_url', 'parent__uri').order_by())
+        """(id, versioned-object id, parent id, release, the parent's canonical URL and URI) of each shown row: the
+        rows in one statement, their releases in another (direct_releases)"""
+        rows = list(self.shown_rows().values_list(
+            'id', 'versioned_object_id', 'parent_id', 'parent__canonical_url', 'parent__uri').order_by())
+        releases = self.direct_releases({row[0] for row in rows})
+        return [(member, root, parent, releases.get(member), url, uri) for member, root, parent, url, uri in rows]
 
     @cached_property
     def selected_releases(self):
