@@ -62,11 +62,10 @@ from core.collections.constants import UNRESOLVED_RESOURCE_VERSION_TYPE, REFEREN
 from core.collections.models import Collection, Expansion, ConceptMembership
 from core.collections.utils import is_mapping
 from core.common.constants import HEAD
-from core.common.serializers import IdentifierSerializer
 from core.concepts.models import Concept, ConceptName
 from core.fhir import outcomes
 from core.fhir.constants import EXPANSION_TOO_COSTLY
-from core.fhir.ops.concepts import designations, display_of, fhir_code
+from core.fhir.ops.concepts import code_system, stored_member
 from core.fhir.ops.validate_code import value_set_version
 from core.fhir.search import within_search_timeout
 from core.sources.models import Source
@@ -320,17 +319,6 @@ def unresolved(reference, value_set):
                                   message_id=message_id, status_code=422)
 
 
-def code_system(canonical_url, uri, release=None):
-    """
-    (system, version) of a member of the repository with this canonical URL and OCL path, reported in `release`
-    ({version, url}, or None): the release's own canonical URL, else the repository's, else its OCL path as a
-    CodeSystem (/orgs/{org}/CodeSystem/{id}/), as a read names the release; and the release's version.
-    """
-    release = release or {}
-    system = release.get('url') or canonical_url or IdentifierSerializer.convert_ocl_uri_to_fhir_url(uri, 'CodeSystem')
-    return system, release.get('version')
-
-
 class Expander:
     """One $expand: the value set version, its stored expansion, and the members the caller is shown."""
 
@@ -349,6 +337,13 @@ class Expander:
         """The expansion's concepts the caller is shown: not deleted, of a code system they are shown, in a version of
         it they are shown. Its members, unless it keeps versions apart: then `entries`"""
         return Concept.objects.filter(self.shown_condition, expansion_set=self.expansion.id, is_active=True)
+
+    def members(self):
+        """The expansion's concepts that are its members for the caller, for a look at some of them: where it keeps
+        versions apart, what selected each is checked row by row. The whole of it is read with `entries`"""
+        rows = self.shown_rows()
+        return rows.filter(self.resolver.selected_shown(OuterRef('id'), self.expansion.id)) if \
+            self.expansion.versions_apart else rows
 
     def matching(self):
         """The shown rows activeOnly and filter keep."""
@@ -463,8 +458,8 @@ class Expander:
         An expansion that keeps versions apart: one entry for each concept the caller is shown and each live release
         they're shown that selected it; none for a concept only other releases selected; and one for a concept no
         release they're shown selected (HEAD did, beside releases they aren't shown or none, or its version was
-        deleted), by its newest version, reported as any other member is. (concept id, source version id or None) in a
-        fixed order, before activeOnly and filter. None for any other expansion.
+        deleted: FhirResolver.selected_at_head), by its newest version, reported as any other member is. (concept id,
+        source version id or None) in a fixed order, before activeOnly and filter. None for any other expansion.
 
         The rows and what selected them are read in one plain statement each, and compared here. In SQL each row would
         be compared with the others, which takes a large expansion longer than a request may. They're of one snapshot
@@ -520,12 +515,8 @@ class Expander:
 
         def member(concept, release):
             parent = concept.parent
-            system, version = code_system(parent.canonical_url, parent.uri, release)
-            return {
-                'system': system, 'version': version, 'code': fhir_code(concept.mnemonic),
-                'display': display_of(concept, self.inputs.language), 'inactive': concept.retired or None,
-                'designations': designations(concept) if self.inputs.designations else None,
-            }
+            return stored_member(concept, *code_system(parent.canonical_url, parent.uri, release),
+                                 self.inputs.language, self.inputs.designations)
         if entries is None:
             return [member(concept, releases[concept.id]) for concept in concepts]
         by_id = {concept.id: concept for concept in concepts}
