@@ -223,7 +223,8 @@ class OrganizationLogoAccessTest(AccessTestMixin, OCLAPITestCase):
     def test_staff_can_upload(self):
         self.assert_uploaded(self.upload(self.staff))
 
-    def test_delete_clears_logo_only(self):
+    @patch('core.services.storages.cloud.aws.S3.remove')
+    def test_delete_clears_logo_only(self, remove_mock):
         for user, status_code in [(None, 401), (self.outsider, 403), (self.member, 403)]:
             self.org.logo_path = f'orgs/{self.org.mnemonic}/logo.png'
             self.org.save()
@@ -241,6 +242,7 @@ class OrganizationLogoAccessTest(AccessTestMixin, OCLAPITestCase):
             self.assertIsNone(self.org.logo_path)
             self.assertTrue(self.org.is_active)
             self.assertEqual(self.org.updated_by, user)
+        self.assertEqual(remove_mock.call_count, 2)
 
 
 class OrganizationResourceListAccessMixin(AccessTestMixin):

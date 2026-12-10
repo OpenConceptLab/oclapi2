@@ -1080,6 +1080,53 @@ class OrganizationLogoViewTest(OCLAPITestCase):
         self.assertEqual(self.organization.updated_by, self.user)
         upload_base64_mock.assert_called_once_with('base64-data', 'orgs/org-1/logo.png', False, True)
 
+    def delete(self):
+        return self.client.delete(self.organization.uri + 'logo/', HTTP_AUTHORIZATION='Token ' + self.token)
+
+    def set_logo_path(self, logo_path):
+        self.organization.logo_path = logo_path
+        self.organization.save()
+
+    @patch('core.services.storages.cloud.aws.S3.remove')
+    def test_delete_204_removes_file(self, remove_mock):
+        self.set_logo_path('orgs/org-1/logo.png')
+
+        self.assertEqual(self.delete().status_code, 204)
+
+        self.organization.refresh_from_db()
+        self.assertIsNone(self.organization.logo_path)
+        self.assertEqual(self.organization.updated_by, self.user)
+        remove_mock.assert_called_once_with('orgs/org-1/logo.png')
+
+    @patch('core.services.storages.cloud.aws.S3.remove')
+    def test_delete_204_keeps_file_outside_org_folder(self, remove_mock):
+        for logo_path in ['orgs/org-10/logo.png', 'users/someone/logo.png']:
+            self.set_logo_path(logo_path)
+
+            self.assertEqual(self.delete().status_code, 204)
+
+            self.organization.refresh_from_db()
+            self.assertIsNone(self.organization.logo_path)
+        remove_mock.assert_not_called()
+
+    @patch('core.services.storages.cloud.aws.S3.remove')
+    def test_delete_204_without_logo(self, remove_mock):
+        self.assertEqual(self.delete().status_code, 204)
+
+        self.organization.refresh_from_db()
+        self.assertIsNone(self.organization.logo_path)
+        remove_mock.assert_not_called()
+
+    @patch('core.services.storages.cloud.aws.S3.remove', side_effect=Exception('storage is down'))
+    def test_delete_204_when_file_cannot_be_deleted(self, remove_mock):
+        self.set_logo_path('orgs/org-1/logo.png')
+
+        self.assertEqual(self.delete().status_code, 204)
+
+        self.organization.refresh_from_db()
+        self.assertIsNone(self.organization.logo_path)
+        remove_mock.assert_called_once_with('orgs/org-1/logo.png')
+
 
 def to_data_url(content, data_type='image/png'):
     return f'data:{data_type};base64,{base64.b64encode(content).decode()}'

@@ -663,6 +663,21 @@ class CommonLogoModel(models.Model):
         self.logo_path = get_export_service().upload_base64(data, name, False, True)
         self.save_only('logo_path', updated_by=updated_by)
 
+    def remove_logo(self, updated_by):
+        """
+        Clears the logo, then deletes its file if it's in this object's own folder, where an upload puts it. If the
+        file can't be deleted it stays in storage: by then the object has no logo.
+        """
+        path = self.logo_path
+        self.logo_path = None
+        self.save_only('logo_path', updated_by=updated_by)
+        if not isinstance(path, str) or not path.startswith(self.uri[1:]):
+            return
+        try:
+            get_export_service().remove(path)
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.warning('Could not delete the removed logo %s', path, exc_info=True)
+
 
 class BaseResourceModel(BaseModel, CommonLogoModel):
     """
