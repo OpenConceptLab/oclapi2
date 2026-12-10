@@ -4438,7 +4438,7 @@ class CollectionVersionListViewTest(OCLAPITestCase):
                     seed_mock.assert_not_called()
                     self.assertFalse(version.expansions.exists())
                 else:
-                    seed_mock.assert_called_once_with(version, lock=choice == 'lock', references_from=v1)
+                    seed_mock.assert_called_once_with(version, lock=choice == 'lock', references_from=v1.id)
                     self.assertEqual(version.expansion.concepts.count(), 1)
         self.assertEqual(v1.references.count(), 1)
         self.assertEqual(self.collection.references.count(), 2)

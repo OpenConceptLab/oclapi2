@@ -27,7 +27,7 @@ from core.collections.constants import SOURCE_TO_CONCEPTS, TRANSFORM_TO_RESOURCE
     EXPANSION_LOCKED_REPO_VERSION_TOGGLE, RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE, REFERENCE_FOUND_NOTHING, \
     REFERENCE_SEARCH_OPTIONS_TOGGLE, \
     REFERENCE_VERSION_NOT_HELD, REFERENCE_EXCLUDED_BY_PARAMETERS, VERSION_EXPANSION_LOCK, VERSION_EXPANSION_LATEST, \
-    REFERENCES_FROM_GONE, \
+    REFERENCES_FROM_GONE, VERSION_EXPANSION_NONE, \
     REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_ALREADY_EXISTS, \
     REFERENCE_FILTER_NOT_APPLIED
 from core.collections.dry_runs import ExpansionDryRun
@@ -3356,14 +3356,57 @@ class TasksTest(OCLTestCase):
 
     @patch('core.common.tasks.export_collection')
     def test_seed_children_task_takes_references_only_from_its_own_collections_versions(self, _):
-        _, _, _, head, _, fixed = self.older_version_and_moved_head()
+        _, _, _, _, _, fixed = self.older_version_and_moved_head()
         other = OrganizationCollectionFactory(version='v1')
 
-        seed_children_to_new_version(  # pylint: disable=no-value-for-parameter
-            'collection', fixed.id, False, expansion='lock', references_from=other.id)
+        with self.assertRaisesMessage(Collection.DoesNotExist, REFERENCES_FROM_GONE.format(other.id)):
+            seed_children_to_new_version(  # pylint: disable=no-value-for-parameter
+                'collection', fixed.id, False, expansion='lock', references_from=other.id)
 
         fixed.refresh_from_db()
-        self.assertEqual(fixed.references.count(), head.references.count())
+        self.assertEqual(fixed.references.count(), 0)
+        self.assertFalse(fixed.expansions.exists())
+
+    def assert_fails_when_the_version_it_copies_is_deleted_after_its_first_read(self, expansion):
+        _, _, _, head, version, fixed = self.older_version_and_moved_head()
+        if expansion == VERSION_EXPANSION_NONE:  # references only, no expansion seeded from the version
+            Collection.objects.filter(id=fixed.id).update(autoexpand=False)
+        version_id = version.id
+        get_expansion_choice = Collection.get_expansion_choice
+
+        def delete_then_choose(collection, *args):
+            # the version goes after the task found it, before its seed reads it
+            Collection.objects.filter(id=version_id).delete()
+            return get_expansion_choice(collection, *args)
+
+        with patch.object(Collection, 'get_expansion_choice', autospec=True, side_effect=delete_then_choose), \
+                self.assertRaisesMessage(Collection.DoesNotExist, REFERENCES_FROM_GONE.format(version_id)):
+            seed_children_to_new_version(  # pylint: disable=no-value-for-parameter
+                'collection', fixed.id, False, expansion=expansion, references_from=version_id)
+
+        fixed.refresh_from_db()
+        self.assertEqual(fixed.references.count(), 0)  # not HEAD's either
+        self.assertFalse(fixed.expansions.exists())
+        self.assertEqual(head.references.count(), 2)
+
+    @patch('core.common.tasks.export_collection')
+    def test_seed_from_head_expansion_fails_when_the_version_it_copies_is_deleted_after_its_first_read(self, _):
+        self.assert_fails_when_the_version_it_copies_is_deleted_after_its_first_read(VERSION_EXPANSION_LOCK)
+
+    @patch('core.common.tasks.export_collection')
+    def test_seed_references_fails_when_the_version_it_copies_is_deleted_after_its_first_read(self, _):
+        self.assert_fails_when_the_version_it_copies_is_deleted_after_its_first_read(VERSION_EXPANSION_NONE)
+
+    def test_seed_references_locks_the_version_it_copies_while_it_reads_it(self):
+        _, _, _, _, version, fixed = self.older_version_and_moved_head()
+
+        with CaptureQueriesContext(connection) as queries:
+            fixed.seed_references(version.id)
+
+        self.assertEqual(fixed.references.count(), 1)
+        self.assertTrue(any(
+            query['sql'].endswith('FOR UPDATE') and 'FROM "collections"' in query['sql']
+            for query in queries.captured))
 
     def test_locked_system_version_parameter_keeps_sources_the_parameters_name(self):
         source, _, v1, _ = CollectionReferenceTest.source_with_replaced_concept_version()

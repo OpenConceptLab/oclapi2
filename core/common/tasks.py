@@ -469,7 +469,8 @@ def seed_children_to_new_version(  # pylint: disable=too-many-arguments,too-many
                 task_kwargs = Task.objects.filter(id=task_id).values_list('kwargs', flat=True).first()
                 expansion = expansion or get(task_kwargs, 'expansion')
                 references_from = references_from or get(task_kwargs, 'references_from')
-            # the version of this collection whose references it copies, else HEAD; one named but gone since fails it
+            # the version of this collection whose references it copies, else HEAD; one named but gone since fails it.
+            # Read here for the default choice; the seed reads it again, locked, with the references it copies.
             references_from_id = references_from if is_collection else None
             references_from = instance.sibling_versions.filter(
                 id=references_from_id).first() if references_from_id else None
@@ -477,9 +478,9 @@ def seed_children_to_new_version(  # pylint: disable=too-many-arguments,too-many
                 raise klass.DoesNotExist(REFERENCES_FROM_GONE.format(references_from_id))
             choice = instance.get_expansion_choice(expansion, references_from) if is_collection else None
             seed_from_head = bool(choice) and instance.seed_from_head_expansion(
-                lock=choice == VERSION_EXPANSION_LOCK, references_from=references_from)
+                lock=choice == VERSION_EXPANSION_LOCK, references_from=references_from_id)
             if not seed_from_head:
-                instance.seed_references(references_from)
+                instance.seed_references(references_from_id)
             if is_source:
                 # Together, so a doc rebuilt meanwhile never sees the release hold a concept without its mappings: it
                 # would get an entry with no codes for the release, which the append below keeps (MappedCodes)
