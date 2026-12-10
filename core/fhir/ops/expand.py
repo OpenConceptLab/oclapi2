@@ -378,6 +378,26 @@ class Expander:
             output_field=JSONField()) for holding in (pinned, links.order_by('-source_id'))),
             output_field=JSONField())
 
+    def direct_releases(self, member_ids):
+        """
+        {member id: release} of the rows `member_ids` names that a live release the caller is shown holds, as release()
+        picks it, for all of them in one statement. Links are read by the expansion, not by the rows shown, which a
+        large expansion takes longer to check; rows not named are passed over.
+        """
+        links = Concept.sources.through.objects.filter(
+            concept__expansion_set=self.expansion.id, source_id__in=self.live_releases().values('id'))
+        newest = [links.filter(source_id__in=versions.through.objects.filter(
+            expansion_id=self.expansion.id).values('source_id')) for versions in (
+                Expansion.explicit_source_versions, Expansion.evaluated_source_versions)] + [links]
+        first, *rest = (holding.annotate(rank=Value(rank)).order_by('concept_id', '-source_id').distinct(
+            'concept_id').values_list('concept_id', 'rank', 'source__version', 'source__canonical_url')
+            for rank, holding in zip((2, 1, 0), newest))
+        best = {}
+        for member, rank, version, url in first.union(*rest, all=True):
+            if member in member_ids and rank > best.get(member, (-1,))[0]:
+                best[member] = (rank, {'version': version, 'url': url})
+        return {member: release for member, (_, release) in best.items()}
+
     def releases(self, members, rows):
         """
         {member id: release} from (id, versioned-object id, parent id, direct release) rows of `members`.
@@ -417,8 +437,10 @@ class Expander:
     @cached_property
     def rows(self):
         """(id, versioned-object id, parent id, release, the parent's canonical URL and URI) of each shown row"""
-        return list(self.shown_rows().annotate(release=self.release()).values_list(
-            'id', 'versioned_object_id', 'parent_id', 'release', 'parent__canonical_url', 'parent__uri').order_by())
+        rows = list(self.shown_rows().values_list(
+            'id', 'versioned_object_id', 'parent_id', 'parent__canonical_url', 'parent__uri').order_by())
+        releases = self.direct_releases({row[0] for row in rows})
+        return [(member, root, parent, releases.get(member), url, uri) for member, root, parent, url, uri in rows]
 
     @cached_property
     def selected_releases(self):
