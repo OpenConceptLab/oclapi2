@@ -11,16 +11,20 @@ from io import StringIO
 from unittest.mock import patch, Mock
 
 import numpy
+from celery.exceptions import Retry
+from celery.states import STARTED, SUCCESS, FAILURE, REVOKED
 from django.core.management import call_command, CommandError
 from django.test import override_settings, tag
 from elasticsearch.helpers import streaming_bulk
 from elasticsearch_dsl.connections import connections
+from pydash import get
 
+from core.common.constants import BULK_INDEXING_PRIORITY
 from core.common.models import BatchIndexRun
 from core.common.exceptions import BatchIndexingError
 from core.common.tasks import index_source_concepts, batch_index_resources, index_concepts_mapped_codes, \
     handle_save, sync_source_concept_vectors, seed_children_to_new_version, index_concepts_locale_change, \
-    get_concepts_to_index, index_in_parts
+    get_concepts_to_index, index_in_parts, sync_source_concept_vectors_chunk
 from core.common.tests import OCLTestCase, OCLAPITestCase
 from core.concepts.documents import ConceptDocument
 from core.concepts.embeddings import sync_concept_vectors, ConceptVectors, get_concept_ids_needing_vectors
@@ -31,7 +35,7 @@ from core.orgs.models import Organization
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
-from core.tasks.models import Task
+from core.tasks.models import Task, HandOffTask
 from core.users.models import UserProfile
 from core.users.tests.factories import UserProfileFactory
 
@@ -731,41 +735,6 @@ class VectorSyncQueuingTest(OCLTestCase):
 
         sync_async_mock.assert_called_once_with(recheck=False, countdown=600)
 
-    def run_sync_task(self):
-        """
-        Runs the sync task's body under its own Task row's id, as a worker would. Returns that row, the recheck's, and
-        what the sync raised.
-        """
-        user = self.version.created_by
-        parent = Task.new(queue='indexing', user=user, name='core.common.tasks.sync_source_concept_vectors')
-        recheck = Task.new(queue='indexing', user=user, name='core.common.tasks.sync_source_concept_vectors')
-        raised = None
-        with patch('core.sources.models.Source.sync_concept_vectors_async', return_value=recheck) as async_mock:
-            sync_source_concept_vectors.push_request(id=parent.id)
-            try:
-                sync_source_concept_vectors.run(self.version.id)
-            except BatchIndexingError as ex:
-                raised = ex
-            finally:
-                sync_source_concept_vectors.pop_request()
-        async_mock.assert_called_once_with(recheck=False, countdown=600)
-        return Task.objects.get(id=parent.id), recheck, raised
-
-    @patch('core.common.tasks.sync_concept_vectors', Mock(return_value={}))
-    def test_the_recheck_is_a_child_of_the_sync_task(self):
-        parent, recheck, raised = self.run_sync_task()
-
-        self.assertIsNone(raised)
-        self.assertEqual(parent.children, [recheck.id])
-        self.assertEqual(list(parent.child_tasks), [recheck])  # so revoking or rerunning the sync revokes it too
-
-    @patch('core.common.tasks.sync_concept_vectors', Mock(side_effect=BatchIndexingError('failed')))
-    def test_a_failed_syncs_recheck_is_its_child_too(self):
-        parent, recheck, raised = self.run_sync_task()
-
-        self.assertIsInstance(raised, BatchIndexingError)
-        self.assertEqual(parent.children, [recheck.id])
-
     @patch('celery.app.task.Task.apply_async')
     def test_a_queued_sync_keeps_its_arguments_for_recovery(self, celery_apply_async_mock):
         with override_settings(TEST_MODE=False):
@@ -789,6 +758,275 @@ class VectorSyncQueuingTest(OCLTestCase):
 
         sync_task_mock.assert_called_once_with(self.version.id, True)
         self.assertEqual(Task.objects.count(), tasks)  # nothing queued, so no Task
+
+
+@override_settings(VECTOR_SYNC_CHUNK_SIZE=2)
+class VectorSyncChunksTest(OCLTestCase):
+    """
+    A queued vector sync runs as a chain of short chunk tasks (VectorSyncRun), Celery mocked: each chunk queues the
+    next one at bulk priority, and the sync's own Task row follows the whole run.
+    """
+    def setUp(self):
+        super().setUp()
+        self.source = OrganizationSourceFactory()
+        self.version = OrganizationSourceFactory(
+            mnemonic=self.source.mnemonic, organization=self.source.organization, version='v1', match_algorithms=LLM)
+        self.concept_ids = []
+        for _ in range(5):
+            concept = ConceptFactory(parent=self.source)
+            concept.sources.add(self.version)
+            self.concept_ids.append(concept.id)
+        self.concept_ids.sort(reverse=True)
+        self.synced = []
+        self.recheck = Task.new(
+            queue='indexing', user=self.version.created_by, name='core.common.tasks.sync_source_concept_vectors')
+        patches = [
+            patch('core.concepts.embeddings.sync_concept_vectors', side_effect=self.fake_sync),
+            patch('core.sources.models.Source.sync_concept_vectors_async', return_value=self.recheck),
+            patch.object(sync_source_concept_vectors_chunk, 'apply_async', return_value=Mock()),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.recheck_mock = Source.sync_concept_vectors_async
+        self.queue_mock = sync_source_concept_vectors_chunk.apply_async
+
+    def fake_sync(self, version, ids):
+        self.assertEqual(version.id, self.version.id)
+        self.synced.append(list(ids))
+        return {'batches': 1, 'failed_batches': 0, 'docs': len(ids), 'failed_docs': 0, 'filled': len(ids)}
+
+    def new_run(self, version=None, recheck=True):
+        version = version or self.version
+        return Task.new(
+            queue='indexing', user=version.created_by, name='core.common.tasks.sync_source_concept_vectors',
+            args=[version.id, recheck], state=STARTED)
+
+    def start(self, task):
+        """Runs the sync's own task under its Task row, as a worker would."""
+        sync_source_concept_vectors.push_request(id=task.id)
+        try:
+            with self.captureOnCommitCallbacks(execute=True):
+                return sync_source_concept_vectors.run(*task.args)
+        finally:
+            sync_source_concept_vectors.pop_request()
+
+    def run_last_queued_chunk(self):
+        """Runs the chunk queued last under its own Task row, as a worker would. Returns its arguments."""
+        args, kwargs = self.queue_mock.call_args
+        sync_source_concept_vectors_chunk.push_request(id=kwargs['task_id'])
+        try:
+            with self.captureOnCommitCallbacks(execute=True):
+                sync_source_concept_vectors_chunk.run(*args[0])
+        finally:
+            sync_source_concept_vectors_chunk.pop_request()
+        return args[0]
+
+    def run_to_the_end(self, task):
+        self.start(task)
+        for _ in range(10):
+            if Task.objects.get(id=task.id).state != STARTED:
+                return
+            self.run_last_queued_chunk()
+        self.fail('the run never ended')
+
+    def test_chunks_are_queued_one_after_another_at_bulk_priority(self):
+        task = self.new_run()
+
+        self.assertEqual(self.start(task), HandOffTask.HANDED_OFF)
+        self.assertEqual(self.queue_mock.call_count, 1)  # only the first chunk; it queues the next itself
+        for queued in range(1, 4):
+            args, kwargs = self.queue_mock.call_args
+            self.assertEqual(args[0][:2], (task.id, queued - 1))
+            self.assertEqual(kwargs['queue'], 'indexing')
+            self.assertEqual(kwargs['priority'], BULK_INDEXING_PRIORITY)
+            self.assertTrue(kwargs['persist_args'])
+            self.assertEqual(self.queue_mock.call_count, queued)
+            self.run_last_queued_chunk()
+
+        self.assertEqual(self.queue_mock.call_count, 3)
+        self.assertEqual(self.synced, [self.concept_ids[:2], self.concept_ids[2:4], self.concept_ids[4:]])
+        chunk_ids = [call[1]['task_id'] for call in self.queue_mock.call_args_list]
+        self.assertEqual(Task.objects.get(id=task.id).children, [*chunk_ids, self.recheck.id])
+
+    def test_the_recheck_is_queued_once_after_the_last_chunk(self):
+        task = self.new_run()
+        self.start(task)
+        self.run_last_queued_chunk()
+        self.run_last_queued_chunk()
+
+        self.recheck_mock.assert_not_called()
+
+        self.run_last_queued_chunk()
+
+        self.recheck_mock.assert_called_once_with(recheck=False, countdown=600)
+        task.refresh_from_db()
+        self.assertEqual(task.children[-1], self.recheck.id)
+        self.assertIn(self.recheck, task.child_tasks)  # so revoking or rerunning the sync revokes it too
+
+    def test_the_recheck_queues_no_recheck(self):
+        self.run_to_the_end(self.new_run(recheck=False))
+
+        self.recheck_mock.assert_not_called()
+
+    def test_the_task_reports_running_then_the_final_summary(self):
+        task = self.new_run()
+        self.start(task)
+        for done in range(2):
+            self.run_last_queued_chunk()
+            task.refresh_from_db()
+            self.assertEqual(task.state, STARTED)
+            self.assertIsNone(task.finished_at)
+            self.assertEqual(get(task.summary, 'chunks'), done + 1)
+
+        self.run_last_queued_chunk()
+
+        task.refresh_from_db()
+        self.assertEqual(task.state, SUCCESS)
+        self.assertIsNotNone(task.finished_at)
+        self.assertIsNone(task.error_message)
+        self.assertEqual(
+            task.summary, {'batches': 3, 'failed_batches': 0, 'docs': 5, 'failed_docs': 0, 'filled': 5, 'chunks': 3})
+
+    def test_handing_off_leaves_the_task_started(self):
+        task = self.new_run()
+
+        sync_source_concept_vectors.on_success(HandOffTask.HANDED_OFF, task.id, task.args, {})
+        sync_source_concept_vectors.after_return(SUCCESS, HandOffTask.HANDED_OFF, task.id, task.args, {}, None)
+
+        task.refresh_from_db()
+        self.assertEqual(task.state, STARTED)
+        self.assertIsNone(task.finished_at)
+
+    def test_a_chunk_that_raises_ends_the_run_as_failed_and_queues_the_recheck(self):
+        task = self.new_run()
+        self.start(task)
+        self.run_last_queued_chunk()
+        Source.sync_concept_vectors_async.reset_mock()
+        with patch('core.concepts.embeddings.sync_concept_vectors', side_effect=RuntimeError('ES is down')):
+            self.run_last_queued_chunk()
+
+        task.refresh_from_db()
+        self.assertEqual(task.state, FAILURE)
+        self.assertIsNotNone(task.finished_at)
+        self.assertEqual(task.error_message, 'Vector sync stopped at chunk 2: RuntimeError: ES is down')
+        self.assertEqual(get(task.summary, 'chunks'), 2)
+        self.assertEqual(get(task.summary, 'docs'), 2)  # what the chunks before it did
+        self.assertEqual(self.queue_mock.call_count, 2)  # no chunk after it
+        self.recheck_mock.assert_called_once_with(recheck=False, countdown=600)
+
+    def test_failed_batches_let_the_next_chunks_run_then_fail_the_run(self):
+        failed = {'batches': 1, 'failed_batches': 1, 'docs': 2, 'failed_docs': 2}
+        task = self.new_run()
+        self.start(task)
+        with patch('core.concepts.embeddings.sync_concept_vectors', side_effect=BatchIndexingError('failed', failed)):
+            self.run_last_queued_chunk()
+        self.assertEqual(self.queue_mock.call_count, 2)
+        self.run_last_queued_chunk()
+        self.run_last_queued_chunk()
+
+        task.refresh_from_db()
+        self.assertEqual(task.state, FAILURE)
+        self.assertEqual(
+            task.error_message, 'Vector sync failed: 1 of 3 batch(es) and 2 of 5 document(s) failed to index')
+        self.recheck_mock.assert_called_once()
+
+    def test_es_refusing_writes_ends_the_run_at_that_chunk(self):
+        failed = {'batches': 1, 'failed_batches': 1, 'docs': 2, 'failed_docs': 2}
+        task = self.new_run()
+        self.start(task)
+        with patch('core.concepts.embeddings.sync_concept_vectors',
+                   side_effect=BatchIndexingError('read-only', failed, rejected=True)):
+            self.run_last_queued_chunk()
+
+        task.refresh_from_db()
+        self.assertEqual(task.state, FAILURE)
+        self.assertEqual(self.queue_mock.call_count, 1)
+        self.assertEqual(get(task.summary, 'failed_docs'), 2)
+
+    def test_a_lost_workers_chunk_runs_again_and_resumes_the_run(self):
+        self.assertTrue(sync_source_concept_vectors_chunk.acks_late)
+        self.assertTrue(sync_source_concept_vectors_chunk.reject_on_worker_lost)
+        task = self.new_run()
+        self.start(task)
+        self.run_last_queued_chunk()
+        chunk_id = self.queue_mock.call_args[1]['task_id']
+        Task.objects.filter(id=chunk_id).update(retry=1)  # its first run was lost before it recorded anything
+
+        self.run_last_queued_chunk()
+
+        self.assertEqual(self.synced[-1], self.concept_ids[2:4])
+        task.refresh_from_db()
+        self.assertEqual(task.state, STARTED)
+        self.assertEqual(get(task.summary, 'chunks'), 2)
+
+    def test_a_chunk_lost_too_often_ends_the_run_as_failed(self):
+        task = self.new_run()
+        self.start(task)
+        Task.objects.filter(id=self.queue_mock.call_args[1]['task_id']).update(retry=3)
+
+        self.run_last_queued_chunk()
+
+        task.refresh_from_db()
+        self.assertEqual(task.state, FAILURE)
+        self.assertEqual(
+            task.error_message, 'Vector sync stopped at chunk 1: RuntimeError: its worker was lost 3 times')
+        self.assertEqual(self.synced, [])
+
+    def test_a_chunk_run_twice_counts_once(self):
+        task = self.new_run()
+        self.start(task)
+        self.run_last_queued_chunk()
+        args, kwargs = self.queue_mock.call_args_list[0]
+
+        sync_source_concept_vectors_chunk.push_request(id=kwargs['task_id'])
+        try:
+            with self.captureOnCommitCallbacks(execute=True):
+                sync_source_concept_vectors_chunk.run(*args[0])  # redelivered after it recorded
+        finally:
+            sync_source_concept_vectors_chunk.pop_request()
+
+        task.refresh_from_db()
+        self.assertEqual(get(task.summary, 'chunks'), 1)
+        self.assertEqual(get(task.summary, 'docs'), 2)
+        self.assertEqual(self.queue_mock.call_count, 2)
+        self.assertEqual(len(self.synced), 1)
+
+    def test_a_revoked_run_queues_no_more_chunks(self):
+        task = self.new_run()
+        self.start(task)
+        Task.objects.filter(id=task.id).update(state=REVOKED)
+
+        self.run_last_queued_chunk()
+
+        self.assertEqual(self.synced, [])
+        self.assertEqual(self.queue_mock.call_count, 1)
+        self.recheck_mock.assert_not_called()
+
+    def test_a_second_sync_of_the_version_waits_for_the_first(self):
+        first, second = self.new_run(), self.new_run()
+        self.start(first)
+
+        with patch.object(sync_source_concept_vectors, 'retry', side_effect=Retry()) as retry_mock:
+            with self.assertRaises(Retry):
+                self.start(second)
+        retry_mock.assert_called_once_with(countdown=60, max_retries=None)
+        self.assertEqual(self.queue_mock.call_count, 1)  # only the first run's chunk
+        self.assertNotIn('chunks', Task.objects.get(id=second.id).summary or {})
+
+        self.run_last_queued_chunk()
+        self.run_last_queued_chunk()
+        self.run_last_queued_chunk()  # the first run ends
+        self.assertEqual(self.start(second), HandOffTask.HANDED_OFF)
+        self.assertEqual(self.queue_mock.call_args[0][0], (second.id, 0, None))
+
+    def test_a_sync_of_another_version_does_not_wait(self):
+        other = OrganizationSourceFactory(
+            mnemonic=self.source.mnemonic, organization=self.source.organization, version='v2', match_algorithms=LLM)
+        self.start(self.new_run())
+
+        self.assertEqual(self.start(self.new_run(other)), HandOffTask.HANDED_OFF)
+        self.assertEqual(self.queue_mock.call_count, 2)
 
 
 class SourceConceptsIndexViewSyncVectorsTest(OCLAPITestCase):

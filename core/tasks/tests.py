@@ -566,6 +566,29 @@ class RerunIndexingJobTest(OCLTestCase):
 
         self.assertEqual(rerun_mock.call_count, 2)
 
+    @patch('core.tasks.models.Task.rerun')
+    @patch('core.common.tasks.app')
+    def test_skips_job_whose_queued_child_carries_it_on(self, app_mock, rerun_mock):
+        app_mock.control.inspect = Mock(return_value=self.inspector_mock())
+        Task(id='done-chunk', name='x', state=SUCCESS, queue='indexing').save()
+        Task(id='queued-chunk', name='x', state=PENDING, queue='indexing').save()
+        Task.objects.filter(id='stranded-id').update(children=['done-chunk', 'queued-chunk'])
+
+        rerun_indexing_job()
+
+        rerun_mock.assert_not_called()
+
+    @patch('core.tasks.models.Task.rerun')
+    @patch('core.common.tasks.app')
+    def test_reruns_job_whose_children_have_all_ended(self, app_mock, rerun_mock):
+        app_mock.control.inspect = Mock(return_value=self.inspector_mock())
+        Task(id='done-chunk', name='x', state=SUCCESS, queue='indexing').save()
+        Task.objects.filter(id='stranded-id').update(children=['done-chunk'])
+
+        rerun_indexing_job()
+
+        rerun_mock.assert_called_once_with(force=True)
+
 
 class TaskAPITest(OCLAPITestCase):
     def setUp(self):

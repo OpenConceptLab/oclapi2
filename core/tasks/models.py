@@ -520,6 +520,22 @@ def release_dropped_copy(sender=None, request=None, **kwargs):  # pylint: disabl
         sender.release_queued_lock(get(request, 'id'))
 
 
+class HandOffTask(AsyncTask):  # pylint: disable=abstract-method
+    """
+    A task that can hand its Task row on to tasks it queued: when it returns HANDED_OFF, the row isn't ended here,
+    and stays STARTED for them to end.
+    """
+    HANDED_OFF = 'handed_off'
+
+    def on_success(self, retval, task_id, args, kwargs):
+        if retval != self.HANDED_OFF:
+            super().on_success(retval, task_id, args, kwargs)
+
+    def after_return(self, status, retval, task_id, args, kwargs, einfo):  # pylint: disable=too-many-arguments
+        if status != SUCCESS or retval != self.HANDED_OFF:
+            super().after_return(status, retval, task_id, args, kwargs, einfo)
+
+
 class QueueOnceCustomTask(QueueOnce, AsyncTask):  # pylint: disable=abstract-method
     def apply_async(self, args=None, kwargs=None, **options):
         if refuse('task', self.name):  # before its once lock is taken
