@@ -56,7 +56,7 @@ def released_code_system(**overrides):
         'meta': {'lastUpdated': '2026-10-14T10:00:00.123456Z'}, 'version': 'v1',
         'identifier': [{'system': 'http://testserver', 'value': '/orgs/X/CodeSystem/codes/', 'type': {
             'text': 'Accession ID', 'coding': [{'system': 'http://hl7.org/fhir/v2/0203', 'code': 'ACSN'}]}}],
-        'name': 'codes', 'publisher': 'X', 'revisionDate': '2026-10-14T10:00:00Z', 'experimental': False,
+        'name': 'codes', 'publisher': 'X', 'date': '2026-10-14T10:00:00Z', 'experimental': False,
         'caseSensitive': True, 'compositional': False, 'versionNeeded': False,
         'collectionReference': '/orgs/X/collections/c/', 'hierarchyMeaning': 'is-a',
         'concept': [{'code': 'c1', 'display': 'One', 'designation': [{'language': 'en', 'value': 'One'}],
@@ -312,7 +312,8 @@ class XmlElementOrderTest(SimpleTestCase):
         root = etree.fromstring(xml)
         self.assert_in_model_order(root, CodeSystem)
         self.assertEqual(child_names(root)[:4], ['id', 'meta', 'language', 'text'])
-        for name in ('revisionDate', 'collectionReference', 'filters'):
+        self.assertIn('date', child_names(root))
+        for name in ('collectionReference', 'filters'):
             self.assertNotIn(name, child_names(root))
         concept = root.find(f'{FHIR}concept')
         self.assert_in_model_order(concept, CodeSystemConcept)
@@ -359,8 +360,8 @@ class XmlElementOrderTest(SimpleTestCase):
             to_xml(released_code_system())
 
         dropped = [line for line in logs.output if 'does not define' in line]
-        self.assertEqual(len(dropped), 3, dropped)
-        self.assertTrue(any('CodeSystem.revisionDate' in line for line in dropped), dropped)
+        self.assertEqual(len(dropped), 2, dropped)
+        self.assertTrue(any('CodeSystem.collectionReference' in line for line in dropped), dropped)
 
     def test_values_of_the_wrong_shape_are_dropped(self):
         outcome = {'resourceType': 'OperationOutcome', 'issue': [
