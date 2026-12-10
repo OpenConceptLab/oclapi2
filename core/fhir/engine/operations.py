@@ -15,6 +15,7 @@ import time
 from contextvars import ContextVar
 
 import core.fhir.stored  # pylint: disable=unused-import  # installs the stored provider
+from core.collections.evaluation import STATEMENT_TIMEOUT_MARGIN
 from core.fhir import outcomes
 from core.fhir.engine import expand, messages
 from core.fhir.engine.context import (
@@ -234,10 +235,12 @@ def answer_of(operation, parameters, context):
 
 
 def timed_answer(operation, parameters, context):
-    """answer_of, each database query it runs bounded by the time the request has left (its deadline): a query the
-    database cancels makes it too costly."""
+    """answer_of, each database query it runs bounded by the time the request has left (its deadline), the timeout set
+    again only once that has dropped by the evaluation's margin (STATEMENT_TIMEOUT_MARGIN): a query the database
+    cancels makes it too costly."""
     return within_search_timeout(lambda: answer_of(operation, parameters, context), messages.text('too_slow'),
-                                 deadline=context.deadline, parallel_hash=False)  # as stored $expand's are
+                                 deadline=context.deadline, margin=STATEMENT_TIMEOUT_MARGIN,
+                                 parallel_hash=False)  # as stored $expand's are
 
 
 WORKSPACE_OFF = ("This server doesn't evaluate terminology resources carried in a request now (tx-resource, or an "

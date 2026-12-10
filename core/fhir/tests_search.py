@@ -6,17 +6,19 @@ an opaque id per released version at the global base, the mnemonic at an owner b
 the concept limit, else not-present. OpenConceptLab/ocl_online#451.
 """
 import time
+from types import SimpleNamespace
 from datetime import datetime, timezone as dt_timezone
 from urllib.parse import parse_qs, urlsplit
 
 from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
-from django.db import connection, OperationalError
+from django.db import connection, OperationalError, transaction
 from django.test import TransactionTestCase, tag
 from django.test.utils import CaptureQueriesContext, override_settings
-from mock import patch
+from mock import Mock, patch
 from rest_framework.test import APIClient
 
+from core.collections.evaluation import STATEMENT_TIMEOUT_MARGIN, ExpansionEvaluation
 from core.collections.models import Collection
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE, HEAD
@@ -1262,6 +1264,13 @@ class VisibleVersionsTest(SearchCorpusMixin, OCLTestCase):
             'CodeSystem').values_list('id', flat=True))
 
 
+def live_timeout():
+    """The statement_timeout in effect, in milliseconds (a query through the wrappers, which may set it first)"""
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout'")
+        return cursor.fetchone()[0]
+
+
 class SearchTimeoutTest(TransactionTestCase):
     """A search the database cancels at FHIR_SEARCH_TIMEOUT_MS is too costly (a 422 outcome), never a 5xx."""
     def test_a_cancelled_query_is_too_costly(self):
@@ -1301,6 +1310,57 @@ class SearchTimeoutTest(TransactionTestCase):
         with override_settings(FHIR_SEARCH_TIMEOUT_MS=50):
             with self.assertRaises(TooCostlyError):
                 fhir_search.within_search_timeout(late)
+
+    def test_with_a_margin_the_timeout_is_set_again_only_once_the_time_left_drops_by_it(self):
+        def timeouts():
+            found = []
+            with connection.cursor() as cursor:
+                for _ in range(4):
+                    cursor.execute('SELECT pg_sleep(0.01)')
+                    found.append(connection.evaluation_statement_timeout)
+            return found
+
+        strict = fhir_search.within_search_timeout(timeouts)
+        self.assertEqual(len(set(strict)), 4)  # set again before each query
+        lenient = fhir_search.within_search_timeout(timeouts, margin=STATEMENT_TIMEOUT_MARGIN)
+        self.assertEqual(len(set(lenient)), 1)  # set once: the time left stays within the margin of it
+        self.assertIsNone(connection.evaluation_statement_timeout)  # it ended with the search
+
+    def test_with_a_margin_the_timeout_is_set_again_once_it_s_crossed_and_after_a_savepoint_s_rollback(self):
+        margin, now = 0.05, [1000.0]  # the search's clock, moved by hand
+
+        def crossing():
+            first = live_timeout()
+            now[0] += margin * 2
+            second = live_timeout()  # the time left has dropped by more than the margin: set again
+            with transaction.atomic():
+                now[0] += margin * 2
+                inside = live_timeout()  # set again in the savepoint
+                transaction.set_rollback(True)  # which undoes it
+            third = live_timeout()  # no time has passed: set again only because the rollback undid it
+            return first, second, inside, third, round(connection.evaluation_statement_timeout * 1000)
+
+        with override_settings(FHIR_SEARCH_TIMEOUT_MS=30000), \
+                patch.object(fhir_search, 'time', SimpleNamespace(monotonic=lambda: now[0])):
+            first, second, inside, third, recorded = fhir_search.within_search_timeout(crossing, margin=margin)
+        self.assertLess(second, first)
+        self.assertLess(inside, second)
+        self.assertEqual((third, recorded), (inside, inside))  # the one in effect is the one it keeps
+    def test_an_evaluation_within_it_reads_the_timeout_it_sets(self):
+        def evaluated(seconds):
+            counted = Mock(wraps=ExpansionEvaluation.set_statement_timeout)
+            with patch.object(ExpansionEvaluation, 'set_statement_timeout', staticmethod(counted)), \
+                    ExpansionEvaluation().at_request_time(seconds=seconds):
+                for _ in range(3):
+                    Collection.objects.count()
+                return counted.call_count, live_timeout()
+
+        with override_settings(FHIR_SEARCH_TIMEOUT_MS=30000):
+            calls, _ = fhir_search.within_search_timeout(lambda: evaluated(30), margin=STATEMENT_TIMEOUT_MARGIN)
+            self.assertEqual(calls, 0)  # the search's own stands: as long as the evaluation's time
+            calls, in_effect = fhir_search.within_search_timeout(lambda: evaluated(1), margin=STATEMENT_TIMEOUT_MARGIN)
+            self.assertGreater(calls, 0)  # a shorter evaluation sets its own
+            self.assertLessEqual(in_effect, 1000)
 
     def test_other_database_errors_are_raised(self):
         def broken():

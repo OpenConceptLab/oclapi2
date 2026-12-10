@@ -6,10 +6,12 @@ its hierarchy. core.fhir.adapters.r4 writes the answer as R4 Parameters.
   without a system is of `system`. At the type level both must name one code system, and a version named anywhere
   (version, a coding's) must be the same; at the instance level the id names it, as $lookup's does
   (CodeSystem/{id}/$subsumes), and any system or version named (a url|version, an OCL path's, too) must be its.
-- The code system: resolved as $lookup resolves it (core.fhir.resolve: a released version, the newest the caller is
-  shown unless one is named; one the caller isn't shown answers as a missing one). code_system() is where a request's
-  code systems are found; today only stored ones (StoredCodeSystem), which is where a tx-resource one will be looked
-  for first.
+- The code system: at the type level, one the request carries in tx-resource first (a CarriedCodeSystem, loaded in
+  the request's workspace, core.fhir.workspace, and read through its loaded rows as a stored one is: complete or
+  fragment ones only, by FHIR's version rules through OCL's resolution); else resolved as $lookup resolves it
+  (core.fhir.resolve: a released version, the newest the caller is shown unless one is named; one the caller isn't
+  shown answers as a missing one), a StoredCodeSystem. outcome() is where both are found; a carried one's outcome is
+  worked out while its workspace is open.
 - The codes: the version's concepts, retired ones included; in a code system that says it isn't case-sensitive, in
   upper or lower case too (locate_concept).
 - The outcome: equivalent for the same code; subsumes when A is B's ancestor, subsumed-by when B is A's, else
@@ -20,7 +22,9 @@ its hierarchy. core.fhir.adapters.r4 writes the answer as R4 Parameters.
   it's too costly (422), never a guess.
 - Errors, as the IG's tests have them: no code is a 400; no system at the type level a 400 (SUBSUMPTION_NO_SYSTEM,
   invalid-data); two code systems or versions a 400; a code system that doesn't resolve a 422 not-found; a code it
-  doesn't hold a 404 code-invalid (invalid-code) naming the code and the code system, at the input it came in.
+  doesn't hold a 404 code-invalid (invalid-code) naming the code and the code system, at the input it came in. A
+  carried code system the request names in a version it doesn't carry, or that holds no concepts (content not
+  present, example, a supplement), is an error, as is a supplement it would use.
 - Cost: resolution, the two concepts, and two walks up the hierarchy, each a query a concept; all within
   FHIR_SEARCH_TIMEOUT_MS, past which it's too costly.
 """
@@ -28,13 +32,18 @@ from rest_framework import status
 
 from core.fhir import outcomes
 from core.fhir.constants import SUBSUMPTION_TOO_COSTLY
+from core.fhir.engine import messages, operations as engine
 from core.fhir.hierarchy import ancestors
 from core.fhir.ops.concepts import fhir_code, instance_version, is_system_of, locate_concept, system_of
 from core.fhir.parameters import Coding
 from core.fhir.resolve import UnresolvedError, path_version
 from core.fhir.search import within_search_timeout
+from core.fhir.engine.definition import code_system_resolution
+from core.fhir.workspace.readers import Readers
+from core.fhir.workspace.requests import request_workspace
 
 EQUIVALENT, SUBSUMES, SUBSUMED_BY, NOT_SUBSUMED = 'equivalent', 'subsumes', 'subsumed-by', 'not-subsumed'
+USABLE_CONTENT = ('complete', 'fragment')
 
 
 class Side:  # pylint: disable=too-few-public-methods
@@ -85,6 +94,67 @@ class StoredCodeSystem:
         return NOT_SUBSUMED
 
 
+class CarriedCodeSystem(StoredCodeSystem):
+    """
+    A code system the request carries, loaded in its workspace: $subsumes reads its loaded rows as it reads a stored
+    one's ($cascade's step), and names a code it doesn't define as the IG does (Unknown_Code_in, or
+    Unknown_Code_in_Version when it has a version).
+    """
+    def __init__(self, resolution, named):
+        super().__init__(resolution.source_version, named)
+        self.system, self.resolution = named, resolution
+
+    def concept(self, side):
+        concept = Readers.locate_carried(self.version, self.resolution.provider, side.coding.code)
+        if concept is None:
+            version = self.resolution.version
+            raise messages.issue(
+                'error', 'code-invalid', 'invalid-code', 'Unknown_Code_in_Version' if version else 'Unknown_Code_in',
+                expression=side.expression, http_status=404, code=side.coding.code, system=self.system,
+                **({'version': version} if version else {}))
+        return concept
+
+
+def carried_code_system(context, workspace, url, version):
+    """The code system the request carries for the system (and version) named, by FHIR's version rules through OCL's
+    resolution, as a CarriedCodeSystem; None for one OCL stores, or that nobody has: the stored path answers."""
+    resolution = code_system_resolution(context, workspace, url, version)
+    if resolution.row is not None or resolution.provider is None and resolution.unknown_system:
+        return None
+    if resolution.provider is None:
+        raise resolution.issue(expression='system', status=404)
+    provider = resolution.provider
+    context.refuse_supplements(systems=[f'{url}|{provider.version()}' if provider.version() else url])
+    if provider.content_mode() not in USABLE_CONTENT:
+        raise messages.issue('error', 'not-supported', 'not-supported', 'subsumes_content', expression='system',
+                             http_status=422, system=url, content=provider.content_mode())
+    return CarriedCodeSystem(resolution, url)
+
+
+def carried_outcome(parameters, resolver, systems, version, sides):  # pylint: disable=too-many-arguments
+    """
+    The outcome for a code system the request carries in tx-resource for the system named, worked out in its
+    workspace; None for a request that carries no tx-resource ($subsumes has no inline code system), or none for that
+    system, which the stored path answers. Every system named must be that one.
+    """
+    if 'tx-resource' not in parameters or not engine.takes(parameters, resolver, 'CodeSystem', [s for s, _ in systems]):
+        return None
+    engine.refuse_when_off(parameters)
+    url = systems[0][0].partition('|')[0]
+
+    def answer(_parameters, context):
+        with request_workspace(context, parameters, resolver) as workspace:
+            found = carried_code_system(context, workspace, url, version)
+            if found is None:
+                return None
+            for system, expression in systems:
+                if system.partition('|')[0] != url:
+                    raise outcomes.InvalidError(f"'{system}' is not the code system '{url}' this $subsumes is on.",
+                                                expression=expression)
+            return found.outcome(*sides)
+    return engine.answer_of(answer, parameters, engine.context_for(parameters, resolver))
+
+
 def systems_and_versions(parameters, sides):
     """(the systems, the versions) the request names, each with the input naming it, the empty ones left out."""
     systems = [(parameters.text('system'), 'system')] + [
@@ -96,10 +166,11 @@ def systems_and_versions(parameters, sides):
     return [item for item in systems if item[0]], [item for item in versions if item[0]]
 
 
-def code_system(parameters, resolver, instance_id, sides):
+def outcome(parameters, resolver, instance_id, sides):
     """
-    The code system version both codes are of: the instance, else the system the inputs name, in the version they
-    name. Every system and version named must be that one's.
+    The outcome for the code system version both codes are of: the instance; else the system the inputs name, in the
+    version they name, one the request carries first (carried_outcome), else a stored one. Every system and version
+    named must be that one's.
     """
     systems, versions = systems_and_versions(parameters, sides)
     if len({version for version, _ in versions}) > 1:
@@ -107,6 +178,7 @@ def code_system(parameters, resolver, instance_id, sides):
                                     f"'{versions[0][0]}' and '{versions[-1][0]}' are two.", expression=versions[-1][1])
     version_named = versions[0][0] if versions else None
     if instance_id:
+        engine.refuse_supplements_on_stored(parameters)
         version = instance_version('CodeSystem', instance_id, version_named, resolver)
     else:
         if not systems or any(not side.coding.system for side in sides) and not parameters.text('system'):
@@ -114,6 +186,10 @@ def code_system(parameters, resolver, instance_id, sides):
                 '$subsumes needs the system the codes are from: system, or the codings\' system.',
                 expression=next((side.expression for side in sides if not side.coding.system), 'system'),
                 message_id='SUBSUMPTION_NO_SYSTEM')
+        carried = carried_outcome(parameters, resolver, systems, version_named, sides)
+        if carried is not None:
+            return carried
+        engine.refuse_supplements_on_stored(parameters)
         try:
             version = resolver.resolve('CodeSystem', systems[0][0], version_named)
         except UnresolvedError as ex:
@@ -128,12 +204,11 @@ def code_system(parameters, resolver, instance_id, sides):
         raise outcomes.InvalidError(
             f"Version '{version_named}' is not the version '{version.version}' this $subsumes is on.",
             expression=versions[0][1])
-    return StoredCodeSystem(version, None if instance_id else systems[0][0])
+    return StoredCodeSystem(version, None if instance_id else systems[0][0]).outcome(*sides)
 
 
 def subsumes(parameters, resolver, instance_id=None):
     """$subsumes for the resolver's base and caller, optionally on an instance."""
     sides = Side(parameters, 'A'), Side(parameters, 'B')
-    return within_search_timeout(
-        lambda: {'outcome': code_system(parameters, resolver, instance_id, sides).outcome(*sides)},
-        SUBSUMPTION_TOO_COSTLY)
+    return within_search_timeout(lambda: {'outcome': outcome(parameters, resolver, instance_id, sides)},
+                                 SUBSUMPTION_TOO_COSTLY)
