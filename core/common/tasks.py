@@ -24,7 +24,7 @@ from pydash import get, compact
 
 from core.celery import app
 from core.common import ERRBIT_LOGGER
-from core.collections.constants import VERSION_EXPANSION_LOCK
+from core.collections.constants import VERSION_EXPANSION_LOCK, REFERENCES_FROM_GONE
 from core.common.constants import CONFIRM_EMAIL_ADDRESS_MAIL_SUBJECT, PASSWORD_RESET_MAIL_SUBJECT
 from core.common.exceptions import BatchIndexingError
 from core.common.utils import write_export_file, web_url, get_resource_class_from_resource_name, get_export_service, \
@@ -469,9 +469,12 @@ def seed_children_to_new_version(  # pylint: disable=too-many-arguments,too-many
                 task_kwargs = Task.objects.filter(id=task_id).values_list('kwargs', flat=True).first()
                 expansion = expansion or get(task_kwargs, 'expansion')
                 references_from = references_from or get(task_kwargs, 'references_from')
-            # the version of this collection whose references it copies, else HEAD
+            # the version of this collection whose references it copies, else HEAD; one named but gone since fails it
+            references_from_id = references_from if is_collection else None
             references_from = instance.sibling_versions.filter(
-                id=references_from).first() if is_collection and references_from else None
+                id=references_from_id).first() if references_from_id else None
+            if references_from_id and not references_from:
+                raise klass.DoesNotExist(REFERENCES_FROM_GONE.format(references_from_id))
             choice = instance.get_expansion_choice(expansion, references_from) if is_collection else None
             seed_from_head = bool(choice) and instance.seed_from_head_expansion(
                 lock=choice == VERSION_EXPANSION_LOCK, references_from=references_from)

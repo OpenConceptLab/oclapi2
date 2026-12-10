@@ -27,6 +27,7 @@ from core.collections.constants import SOURCE_TO_CONCEPTS, TRANSFORM_TO_RESOURCE
     EXPANSION_LOCKED_REPO_VERSION_TOGGLE, RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE, REFERENCE_FOUND_NOTHING, \
     REFERENCE_SEARCH_OPTIONS_TOGGLE, \
     REFERENCE_VERSION_NOT_HELD, REFERENCE_EXCLUDED_BY_PARAMETERS, VERSION_EXPANSION_LOCK, VERSION_EXPANSION_LATEST, \
+    REFERENCES_FROM_GONE, \
     REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_ALREADY_EXISTS, \
     REFERENCE_FILTER_NOT_APPLIED
 from core.collections.dry_runs import ExpansionDryRun
@@ -4545,6 +4546,31 @@ class TasksTest(OCLTestCase):
         self.assertEqual(collection_v3.references.count(), 1)
         self.assertEqual(list(collection_v3.expansion.concepts.all()), [old])
         self.assertEqual(list(collection_v3.expansion.evaluated_source_versions.all()), [v1])
+
+    @patch('core.common.tasks.export_collection')
+    @patch('core.common.models.handle_m2m_changed', Mock())
+    @patch('core.common.models.handle_save', Mock())
+    @patch('core.common.models.seed_children_to_new_version.apply_async')
+    def test_seed_children_task_fails_when_the_version_it_copies_is_deleted_before_it_runs(self, *_):
+        _, _, _, head, version, _ = self.older_version_and_moved_head()
+        collection_v3 = Collection(version='v3', mnemonic=head.mnemonic, organization=head.organization)
+        with override_settings(TEST_MODE=False), self.captureOnCommitCallbacks(execute=True):
+            Collection.persist_new_version(collection_v3, head.created_by, references_from=version)
+        task = Task.objects.get(name='seed_children_to_new_version', args__1=collection_v3.id)
+        version_id = version.id
+        Collection.objects.filter(id=version_id).delete()
+
+        seed_children_to_new_version.push_request(id=task.id)
+        try:
+            with self.assertRaisesMessage(Collection.DoesNotExist, REFERENCES_FROM_GONE.format(version_id)):
+                seed_children_to_new_version.run('collection', collection_v3.id, False)
+        finally:
+            seed_children_to_new_version.pop_request()
+
+        collection_v3.refresh_from_db()
+        self.assertEqual(collection_v3.references.count(), 0)  # not HEAD's, which it would otherwise take
+        self.assertFalse(collection_v3.expansions.exists())
+        self.assertEqual(head.references.count(), 2)
 
     @override_settings(TEST_MODE=False)
     def test_persist_new_version_retries_serialization_failures_for_overlapping_versions(self):

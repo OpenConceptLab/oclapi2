@@ -71,6 +71,7 @@ DELETE_SUCCESS = 'Successfully deleted Collection.'
 NO_MATCH = 'No Collection matches the given query.'
 VERSION_ALREADY_EXISTS = "Collection version '{}' already exist."
 REFERENCES_FROM_NOT_FOUND = "This collection has no version '{}' to copy references from."
+REFERENCES_FROM_GONE = "Collection version {} was deleted before this version copied its references."
 REFERENCES_FROM_PROCESSING = "Collection version '{}' is still being built. Try again once it's done."
 RELEASE_WAITS_FOR_EXPANSION = "This version's expansion is still being built. Release it once the build has " \
     'finished.'
