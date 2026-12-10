@@ -406,8 +406,8 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         match: an exact id first, then an exact name, then an owner of that name too, so "CIEL" puts CIEL/CIEL first
         (OpenConceptLab/ocl_issues#3111). Sources and collections are scored in separate indexes, so their raw scores
         can't settle it. The points are far above the raw repository scores seen on production (the largest about
-        4,700), so the tiers don't mix, and the raw score orders the repositories within each one. The search string
-        is compared as typed and without its quotes, so a name with an apostrophe matches too.
+        4,700), so the tiers don't mix, and small enough that a float score still keeps the raw score's order within
+        each tier. The search string is compared as typed and without its quotes, so a name with an apostrophe matches.
         """
         values = list(dict.fromkeys([self.get_raw_search_string(), self.get_search_string(lower=False, decode=False)]))
 
@@ -418,9 +418,9 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         exact_id, exact_name = exact('_mnemonic'), exact('_name')
         owner_too = Q('bool', filter=[exact('owner'), Q('bool', should=[exact_id, exact_name])])
         return Q('bool', should=[
-            Q('constant_score', filter=exact_id, boost=40000),
-            Q('constant_score', filter=exact_name, boost=20000),
-            Q('constant_score', filter=owner_too, boost=10000),
+            Q('constant_score', filter=exact_id, boost=400000),
+            Q('constant_score', filter=exact_name, boost=200000),
+            Q('constant_score', filter=owner_too, boost=100000),
         ])
 
     def get_declared_property_types(self):
