@@ -378,12 +378,9 @@ class Expander:
 
     def direct_releases(self, member_ids):
         """
-        {member id: release} of each of the expansion's rows `member_ids` names that a live release the caller is shown
-        holds, as release() picks it: its newest explicit pin, else its newest evaluated release, else its newest. In
-        one statement for all of them: for each row, the newest of its links to those releases that the expansion pins,
-        that it evaluated, and of all (DISTINCT ON each), so at most three a row, however many releases hold it. It
-        reads them by the expansion alone, not by the rows shown, which a large expansion takes longer to check; a row
-        not named is passed over. Those no live release holds are left out.
+        {member id: release} of the rows `member_ids` names that a live release the caller is shown holds, as release()
+        picks it, for all of them in one statement. Links are read by the expansion, not by the rows shown, which a
+        large expansion takes longer to check; rows not named are passed over.
         """
         links = Concept.sources.through.objects.filter(
             concept__expansion_set=self.expansion.id, source_id__in=self.live_releases().values('id'))
@@ -437,8 +434,7 @@ class Expander:
 
     @cached_property
     def rows(self):
-        """(id, versioned-object id, parent id, release, the parent's canonical URL and URI) of each shown row: the
-        rows in one statement, their releases in another (direct_releases)"""
+        """(id, versioned-object id, parent id, release, the parent's canonical URL and URI) of each shown row"""
         rows = list(self.shown_rows().values_list(
             'id', 'versioned_object_id', 'parent_id', 'parent__canonical_url', 'parent__uri').order_by())
         releases = self.direct_releases({row[0] for row in rows})
