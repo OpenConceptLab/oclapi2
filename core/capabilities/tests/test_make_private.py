@@ -11,17 +11,19 @@ from core.capabilities.policy import GroupLimitPolicy
 from core.capabilities.writes import makes_private
 from core.code_systems.serializers import CodeSystemDetailSerializer
 from core.collections.models import Collection
+from core.collections.serializers import CollectionCreateOrUpdateSerializer
 from core.collections.tests.factories import OrganizationCollectionFactory
 from core.common.models import CelerySignalProcessor
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, ROLE_ADMIN_ID
 from core.common.tests import OCLAPITestCase, OCLAPITransactionTestCase
 from core.concepts.tests.factories import ConceptFactory
 from core.importers.importer import ImportRequest, ResourceImporter
-from core.importers.models import BulkImportInline
+from core.importers.models import BulkImportInline, UPDATED
 from core.mappings.tests.factories import MappingFactory
 from core.orgs.models import Organization
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.models import Source
+from core.sources.serializers import SourceCreateOrUpdateSerializer
 from core.sources.tests.factories import OrganizationSourceFactory, UserSourceFactory
 from core.users.models import UserProfile
 from core.users.tests.factories import UserProfileFactory
@@ -249,26 +251,24 @@ class UpdateToPrivateTest(MakePrivateTestMixin, OCLAPITestCase):
                 self.assertEqual(repo.versions.get(version=resource['version']).public_access, ACCESS_TYPE_NONE)
                 self.assertEqual([call[2] for call in self.take_calls()], [WRITE_ACTION_EDIT])
 
-    def test_a_fhir_update_that_would_copy_a_private_release_onto_a_viewable_head_is_refused(self):
+    def test_a_fhir_update_keeps_a_viewable_head_s_access_whatever_the_release_s(self):
         """
-        It copies the release's other values too, so HEAD takes the release's access and asks make_private. A blank
-        access is private (public_can_view), so a blank release's is copied as it is, not as View.
+        The update saves onto HEAD from HEAD, not from the release the URL resolves, so a private release's access isn't
+        copied onto a viewable HEAD, nothing is asked about making HEAD private, and the new version, made from HEAD,
+        is viewable as HEAD is. A blank access is private (public_can_view) too.
         """
         for release_access in (ACCESS_TYPE_NONE, ''):
             for repo, factory, resource_type, extra in self.fhir_repositories():
+                kind = f'{type(repo).__name__.lower()}s'
                 with self.subTest(resource_type=resource_type, release_access=release_access):
                     response, resource = self.fhir_update(repo, factory, resource_type, release_access, **extra)
 
-                    # FHIR routes answer every refusal as an OperationOutcome, with the body's message as its issue
-                    self.assertEqual(response.status_code, 403, response.content)
-                    self.assertEqual(response.json()['resourceType'], 'OperationOutcome')
-                    self.assertEqual(
-                        [item['details']['text'] for item in response.json()['issue']],
-                        [PrivateGatePolicy.body['detail']])
-                    self.assert_asked_to_make_private(self.take_calls(), row_id=repo.id)
+                    self.assertEqual(response.status_code, 200, response.content)
+                    self.assertEqual([call[2] for call in self.take_calls()], [WRITE_ACTION_EDIT])
                     repo.refresh_from_db()
                     self.assertEqual(repo.public_access, ACCESS_TYPE_VIEW)
-                    self.assertFalse(repo.versions.filter(version=resource['version']).exists())
+                    self.assertTrue(repo.versions.get(version=resource['version']).public_can_view)
+                    self.assertIn(repo.mnemonic, self.anonymous_list_ids(kind))
 
         for release, version in (('r-None', 'v3'), ('r-', 'v4')):
             with self.subTest(imported_onto=release):
@@ -278,29 +278,10 @@ class UpdateToPrivateTest(MakePrivateTestMixin, OCLAPITestCase):
                      'version': version},
                     ImportRequest('orgs', self.org.mnemonic, self.user.username, 'CodeSystem'))
 
-                self.assertIsInstance(result, WriteRefused)
-                self.assertEqual(result.detail, PrivateGatePolicy.body)
+                self.assertEqual(result, UPDATED)
+                self.assertEqual([call[2] for call in self.take_calls()], [WRITE_ACTION_EDIT])
                 self.source.refresh_from_db()
                 self.assertEqual(self.source.public_access, ACCESS_TYPE_VIEW)
-
-    def test_a_blank_release_the_policy_allows_leaves_head_and_the_new_version_private(self):
-        """Stored as None, which the anonymous lists read as private too."""
-        PrivateGatePolicy.refuse = False
-        for repo, factory, resource_type, extra in self.fhir_repositories():
-            kind = f'{type(repo).__name__.lower()}s'
-            with self.subTest(resource_type=resource_type):
-                self.assertIn(repo.mnemonic, self.anonymous_list_ids(kind))
-
-                response, resource = self.fhir_update(repo, factory, resource_type, '', **extra)
-
-                self.assertEqual(response.status_code, 200, response.content)
-                # HEAD's row: the serializer then saves the same object as the new version, so it's not checked by id
-                self.assertEqual(
-                    [call[2] for call in self.take_calls()], [WRITE_ACTION_EDIT, WRITE_ACTION_MAKE_PRIVATE])
-                repo.refresh_from_db()
-                self.assertEqual(repo.public_access, ACCESS_TYPE_NONE)
-                self.assertFalse(repo.versions.get(version=resource['version']).public_can_view)
-                self.assertNotIn(repo.mnemonic, self.anonymous_list_ids(kind))
 
     @staticmethod
     def made_private_first(model, method, access=ACCESS_TYPE_NONE):
@@ -330,6 +311,22 @@ class UpdateToPrivateTest(MakePrivateTestMixin, OCLAPITestCase):
                 repo.refresh_from_db()
                 self.assertEqual(repo.public_access, ACCESS_TYPE_NONE)
                 self.assertFalse(repo.versions.get(version=resource['version']).public_can_view)
+
+    def test_a_fhir_update_keeps_a_head_published_after_the_update_read_it(self):
+        """The update keeps the access HEAD has when it's saved, so a publish since it read HEAD isn't undone"""
+        for repo, factory, resource_type, extra in self.fhir_repositories():
+            model = type(repo)
+            model.objects.filter(id=repo.id).update(public_access=ACCESS_TYPE_NONE)
+            with self.subTest(resource_type=resource_type):
+                with patch.object(
+                        model, 'persist_changes', self.made_private_first(model, 'persist_changes', ACCESS_TYPE_VIEW)):
+                    response, resource = self.fhir_update(repo, factory, resource_type, ACCESS_TYPE_NONE, **extra)
+
+                self.assertEqual(response.status_code, 200, response.content)
+                self.assertNotIn(WRITE_ACTION_MAKE_PRIVATE, [call[2] for call in self.take_calls()])
+                repo.refresh_from_db()
+                self.assertEqual(repo.public_access, ACCESS_TYPE_VIEW)
+                self.assertTrue(repo.versions.get(version=resource['version']).public_can_view)
 
     def test_a_value_set_update_s_references_keep_a_head_made_private_after_head_was_saved(self):
         """Adding the resource's references saves HEAD again, after the lock: only who changed it, not its access."""
@@ -369,6 +366,33 @@ class UpdateToPrivateTest(MakePrivateTestMixin, OCLAPITestCase):
                 savepoint = sqls[lock - 1]
                 self.assertTrue(savepoint.startswith('SAVEPOINT '), savepoint)
                 self.assertGreater(sqls.index(f'RELEASE {savepoint}'), save)
+
+    @staticmethod
+    def counted(prepare_object, queries, calls):
+        """`prepare_object`, recording in `calls` how many queries `queries` had captured at each call"""
+        def prepare(serializer, data, instance=None):
+            calls.append(len(queries.captured_queries))
+            return prepare_object(serializer, data, instance)
+        return prepare
+
+    def test_a_fhir_update_applies_the_resource_to_head_as_read_for_update(self):
+        """So what it keeps of HEAD is HEAD as it is once locked, an edit committed before that included"""
+        for repo, factory, resource_type, extra in self.fhir_repositories():
+            row = f'"{type(repo)._meta.db_table}"."id" = {repo.id}'  # pylint: disable=protected-access
+            klass = SourceCreateOrUpdateSerializer
+            if isinstance(repo, Collection):
+                klass = CollectionCreateOrUpdateSerializer
+            prepared_at = []
+            with self.subTest(resource_type=resource_type):
+                with CaptureQueriesContext(connection) as queries, patch.object(
+                        klass, 'prepare_object', self.counted(klass.prepare_object, queries, prepared_at)):
+                    response, _ = self.fhir_update(repo, factory, resource_type, ACCESS_TYPE_VIEW, **extra)
+
+                self.assertEqual(response.status_code, 200, response.content)
+                locks = [index for index, query in enumerate(queries.captured_queries) if
+                         query['sql'].startswith('SELECT') and f'WHERE {row}' in query['sql'] and
+                         query['sql'].endswith('FOR NO KEY UPDATE')]
+                self.assertTrue(locks and prepared_at and locks[0] < prepared_at[-1], (locks, prepared_at))
 
     def test_a_rest_edit_that_sends_no_access_keeps_the_access_a_concurrent_write_gave_the_row(self):
         """

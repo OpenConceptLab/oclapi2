@@ -6,6 +6,7 @@ from django.core.management import call_command, CommandError
 from django.db import DatabaseError
 from django.db.models import F
 from django.test import override_settings, tag
+from django.utils import timezone
 from elasticsearch_dsl import Q
 from mock import patch, Mock
 import numpy
@@ -31,6 +32,13 @@ from core.users.models import UserProfile
 
 LOINC = '/orgs/Regen/sources/LOINC/'
 ICD = '/orgs/WHO/sources/ICD-10/'
+
+
+def in_any_order(value):
+    """Its lists sorted, at every level"""
+    if isinstance(value, dict):
+        return {key: in_any_order(item) for key, item in value.items()}
+    return sorted(map(in_any_order, value), key=repr) if isinstance(value, list) else value
 
 
 class ReleasesFixture:
@@ -284,12 +292,15 @@ class ReleaseMapCodesTest(ReleasesFixture, OCLTestCase):
         self.edit_a_in_v3()
         rows = list(Concept.objects.filter(parent__mnemonic='LOINC'))
         mapped_codes = MappedCodes(rows)
-        fields = {row.id: mapped_codes.get_fields(row) for row in rows}
+        fields = in_any_order({row.id: mapped_codes.get_fields(row) for row in rows})
+        released = Mapping.objects.filter(sources__version='v1').order_by('id').first()
+        Mapping.objects.filter(id=released.id).update(created_at=timezone.now())
 
         with patch('core.concepts.documents.MAPPED_CODES_QUERY_SIZE', 1), self.assertNumQueries(3):  # A's, B's
             mapped_codes = MappedCodes(rows)
 
-        self.assertEqual({row.id: mapped_codes.get_fields(row) for row in rows}, fields)
+        # the queries set no order, and a mapping saved again moves in its table
+        self.assertEqual(in_any_order({row.id: mapped_codes.get_fields(row) for row in rows}), fields)
 
     def test_mapped_codes_list_a_concepts_mappings_by_id(self):
         """
