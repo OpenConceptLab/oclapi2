@@ -46,6 +46,9 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
   apart reads its members, and what selected each, once (Expander.entries), and everything comes from those. All queries
   within FHIR_SEARCH_TIMEOUT_MS together, past which the expansion is too costly (422), and of one snapshot of the
   database: what is saved meanwhile is in all of the answer or in none of it.
+- A request that carries terminology resources (tx-resource, an inline valueSet) is answered by the request-scoped
+  engine (core.fhir.engine.expand), which computes the expansion for the request; a url naming a stored value set that
+  none of them has comes back here. Every other request is answered here, as before.
 """
 import re
 from collections import defaultdict
@@ -58,13 +61,15 @@ from django.db.models.functions import Coalesce, JSONObject
 from django.db.models.lookups import Regex
 
 from core.collections.constants import UNRESOLVED_RESOURCE_VERSION_TYPE, REFERENCE_VALUESET_NOT_EXPANDED, \
-    UNRESOLVED_FILTER_TYPE
+    UNRESOLVED_FILTER_TYPE, VERSION_CHECK_FAILED_TYPE
 from core.collections.models import Collection, Expansion, ConceptMembership
 from core.collections.utils import is_mapping
 from core.common.constants import HEAD
 from core.concepts.models import Concept, ConceptName
 from core.fhir import outcomes
 from core.fhir.constants import EXPANSION_TOO_COSTLY
+from core.fhir.engine import operations as engine
+from core.fhir.engine.context import StoredRepository
 from core.fhir.ops.concepts import code_system, stored_member
 from core.fhir.ops.validate_code import value_set_version
 from core.fhir.search import within_search_timeout
@@ -103,10 +108,15 @@ ONLY_FALSE = {  # boolean R4 $expand inputs supported when false
 SATISFIED = ('excludeNested', 'excludeNotForUI')  # booleans every stored expansion meets
 SELECTORS = ('url', 'valueSetVersion')  # what names the value set at the type level (value_set_version)
 READ = ('filter', 'displayLanguage', 'includeDesignations', 'activeOnly', 'offset', 'count')  # what Inputs reads
+# What a request that carries terminology resources can also give: the request-scoped engine (core.fhir.engine) reads
+# them, for the value sets and code systems the request carries
+ENGINE_READ = (
+    'tx-resource', 'valueSet', 'system-version', 'check-system-version', 'force-system-version',
+    'default-valueset-version', 'includeDefinition', 'property', 'designation')
 # The inputs TerminologyCapabilities lists in expansion.parameter (core.fhir.capabilities): those that name the value
-# set, those that shape the answer and those every stored expansion meets. Not ONLY_FALSE's, which can't do what they
-# ask for, nor NOT_SUPPORTED's.
-PARAMETERS = tuple(sorted((*SELECTORS, *READ, *SATISFIED)))
+# set, those that shape the answer, those every stored expansion meets, and those the engine reads. Not ONLY_FALSE's
+# for a stored expansion, nor NOT_SUPPORTED's, unless the engine reads them.
+PARAMETERS = tuple(sorted({*SELECTORS, *READ, *SATISFIED, *ENGINE_READ}))
 # a reference an expansion couldn't resolve, by its type: (message id, message) without and with a version named. A
 # pinned concept or mapping (reference.resource_version) gets OCL's own ids: HL7's have none for a version of a
 # concept, or for a mapping
@@ -232,7 +242,14 @@ def name_has_word(word):
 
 
 def expand(parameters, resolver, instance_id=None):
-    """Expand the named value set for the resolver's base and caller."""
+    """Expand the named value set for the resolver's base and caller: the engine's expansion for a request that carries
+    terminology resources, unless the value set it names is a stored one."""
+    if not instance_id and engine.takes(parameters, resolver, 'ValueSet', [parameters.get('url')], inline='valueSet'):
+        engine_answer = engine.run_expand(parameters, resolver)
+        if not isinstance(engine_answer, StoredRepository):
+            return engine_answer
+        parameters = engine.for_stored_path(parameters, engine_answer, 'valueSetVersion')
+    engine.refuse_supplements_on_stored(parameters)
     inputs = Inputs(parameters)
     if not instance_id and not parameters.text('url'):
         raise outcomes.InvalidError('url is required: the value set to expand.', expression='url')
@@ -244,7 +261,7 @@ def expand(parameters, resolver, instance_id=None):
 def stored_expansion(value_set, resolver):
     """
     The value set version's default stored expansion, when it is one that can be served; else the 422 why not, as the
-    request's base (the resolver's) shows it to its caller.
+    request's base (the resolver's) shows it to its caller (first_shown).
     """
     name = f'{value_set.canonical_url or value_set.uri}|{value_set.version}'
     expansion = Expansion.objects.filter(uri=value_set.expansion_uri).only(
@@ -260,16 +277,35 @@ def stored_expansion(value_set, resolver):
         raise outcomes.ProcessingError(
             f'The expansion of the value set {name} failed to build, so it may be incomplete: re-evaluate it.')
     if expansion.unresolved_repo_versions:
-        raise unresolved(as_shown(
-            expansion.get_unresolved_repo_versions_for(resolver.user)[0], expansion, value_set, resolver), value_set)
+        entry = first_shown(expansion, value_set, resolver, zip(
+            expansion.get_unresolved_repo_versions_for(resolver.user), expansion.unresolved_repo_versions))
+        if entry is not None:
+            raise unresolved(entry, value_set)
     return expansion
 
 
-def as_shown(entry, expansion, value_set, resolver):
+def first_shown(expansion, value_set, resolver, entries):
+    """
+    The first of the value set version's expansion's unresolved `entries` ((as OCL gives it to the caller, as recorded)
+    for each) as the request's base shows it to the caller (as_shown), past those it leaves no trace of; None when none
+    is left.
+    """
+    shown = (as_shown(entry, recorded, expansion, value_set, resolver) for entry, recorded in entries)
+    return next((entry for entry in shown if entry is not None), None)
+
+
+def as_shown(entry, recorded, expansion, value_set, resolver):  # pylint: disable=too-many-arguments
     """
     An unresolved entry of the value set version's expansion, as OCL gives it to the caller
-    (Expansion.get_unresolved_repo_versions_for), as the request's base shows it, so that its 422 reads the same for
-    what the base hides from the caller as for what doesn't exist:
+    (Expansion.get_unresolved_repo_versions_for) and as the expansion `recorded` it, as the request's base shows it, so
+    that its 422 reads the same for what the base hides from the caller as for what doesn't exist; None for one it
+    leaves no trace of:
+    - a failed version check of a code system version the base doesn't show the caller leaves no trace, whatever
+      route it came by: the reference kept its members, which are hidden too. Its version is the one it used, by the id
+      OCL recorded (not by its URL and label, which another repository's version may share, or a HEAD that has moved
+      may no longer resolve); one recorded without it is shown to no one;
+    - one recorded through value set versions the base doesn't show the caller keeps only its type, as OCL's own
+      reading leaves one for a reader who can't view its route (and keeps the ids OCL records from the entry it gives);
     - a value set that couldn't be applied keeps why only when the base shows the caller each version of it the
       expansion recorded that its URL may name (Expansion.get_recorded_valueset_versions); else it answers as one
       not found;
@@ -279,8 +315,15 @@ def as_shown(entry, expansion, value_set, resolver):
     At /fhir/ only public content is shown, whatever the caller's access to private content elsewhere.
     """
     kind = entry.get('type')
+    if kind == VERSION_CHECK_FAILED_TYPE and not resolver.viewable_rows(Source).filter(
+            id=recorded.get('version_id')).exists():
+        return None
+    route = set(recorded.get('via_versions') or [])
+    if route and resolver.viewable_rows(Collection).filter(id__in=route).count() < len(route):
+        return {'type': kind}
     if kind == 'reference.valueset' and entry.get('reason'):
-        ids = {version.id for version in expansion.get_recorded_valueset_versions(entry)}
+        ids = {version.id for version in expansion.get_recorded_valueset_versions(entry)} if expansion is not None \
+            else set()
         if not ids or resolver.viewable_rows(Collection).filter(id__in=ids).count() < len(ids):
             return {key: value for key, value in entry.items() if key != 'reason'}
     elif kind in (UNRESOLVED_RESOURCE_VERSION_TYPE, UNRESOLVED_FILTER_TYPE):

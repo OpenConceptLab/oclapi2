@@ -13,12 +13,14 @@ from core.collections.models import Collection
 from core.collections.tests.factories import ExpansionFactory, OrganizationCollectionFactory
 from core.collections.tests.tests_evaluation import row_counts
 from core.common.constants import ACCESS_TYPE_NONE, HEAD
-from core.common.tests import OCLTestCase
+from core.common.tests import OCLTestCase, OCLAPITestCase
 from core.common.tests_side_effects import REFUSING_LOCMEM
 from core.concepts.tests.factories import ConceptFactory
 from core.fhir.constants import FHIR_WORKSPACE_TOGGLE
-from core.fhir.engine import ig_fixtures
+from core.fhir.engine import ig_fixtures, operations
 from core.fhir.engine.resources import RequestResources, TxResource
+from core.fhir.outcomes import NotSupportedError
+from core.fhir.parameters import FhirParameters
 from core.fhir.resolve import FhirResolver
 from core.fhir.workspace import loader as workspace_loader
 from core.fhir.workspace.workspace import Workspace, WorkspaceInvalid, WorkspaceOff, WorkspaceUnsupported, \
@@ -131,6 +133,33 @@ class WorkspaceSwitchTest(WorkspaceTestMixin, OCLTestCase):
                 raise AssertionError('never opened')
         Toggle.objects.filter(name=FHIR_WORKSPACE_TOGGLE).delete()
         self.assertFalse(workspace_on())
+
+    def test_the_engine_refuses_carried_content_only_while_off(self):
+        carrying = FhirParameters([('url', f'{TEST}/ValueSet/simple-all'), ('tx-resource', ig_fixtures.simple())])
+        plain = FhirParameters([('url', f'{TEST}/ValueSet/simple-all')])
+        operations.refuse_when_off(carrying)
+        set_toggle(FHIR_WORKSPACE_TOGGLE, False)
+        operations.refuse_when_off(plain)
+        with self.assertRaises(NotSupportedError):
+            operations.refuse_when_off(carrying)
+        with self.assertRaises(NotSupportedError):
+            operations.run(lambda *args: {}, carrying, FhirResolver({}, None))
+
+
+class WorkspaceSwitchAPITest(OCLAPITestCase):
+    def test_expand_with_carried_content_is_not_supported_while_off(self):
+        body = {'resourceType': 'Parameters', 'parameter': [
+            {'name': 'url', 'valueUri': f'{TEST}/ValueSet/simple-all'},
+            {'name': 'tx-resource', 'resource': ig_fixtures.simple()},
+            {'name': 'tx-resource', 'resource': ig_fixtures.simple_all()}]}
+        response = self.client.post('/fhir/ValueSet/$expand', body, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+
+        set_toggle(FHIR_WORKSPACE_TOGGLE, False)
+        response = self.client.post('/fhir/ValueSet/$expand', body, format='json')
+
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.data['issue'][0]['code'], 'not-supported')
 
 
 class WorkspaceDeadlineTest(WorkspaceTestMixin, OCLTestCase):
