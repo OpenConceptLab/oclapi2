@@ -73,7 +73,7 @@ def unbounded_expansion_reads(queries, expansion_id):
     """
     The statements a $expand runs that read concept rows or their names other than those of the expansion named, or
     more than 1,000 of them at once: each must be limited to that expansion (in the statement or in the subquery that
-    chooses its page), or name its rows by id.
+    chooses its page), or name its rows by id (itself or in its subquery).
     """
     unbounded = []
     for query in queries:
@@ -83,7 +83,7 @@ def unbounded_expansion_reads(queries, expansion_id):
         alias = re.search(r'"collection_expansions_concepts" ([A-Z]\d+) ON', sql)
         table = f'(?:"collection_expansions_concepts"|{alias[1]})' if alias else '"collection_expansions_concepts"'
         expansion = re.search(rf'{table}\."expansion_id" = {expansion_id}\b', sql)
-        named = NAMED_ROWS.search(sql) or re.search(r'"concept_id" IN \(\d', sql)
+        named = NAMED_ROWS.search(sql) or re.search(r'("concept_id"|\b[A-Z]\d+\."id") IN \(\d', sql)  # or a subquery's
         if not (expansion or named) or any(int(limit) > 1000 for limit in re.findall(r'LIMIT (\d+)', sql)):
             unbounded.append(sql)
     return unbounded

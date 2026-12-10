@@ -157,16 +157,44 @@ class ExpandCases(OpsCorpusMixin):
         self.assertEqual(expansion['parameter'], [{'name': 'count', 'valueInteger': 0}, *used(*USED)])
 
     def test_count_is_at_most_1000(self):
-        with CaptureQueriesContext(connection) as context:
+        with patch.object(Expander, 'page', autospec=True, side_effect=Expander.page) as page:
             expansion = self.expansion(self.expand(url=FEVERS, count='5000'))
         self.assertEqual(expansion['parameter'][0], {'name': 'count', 'valueInteger': 1000})
         self.assertEqual(len(expansion['contains']), 3)
+        self.assertEqual(len(page.call_args.args[1]), 3)  # the rows' ids, at most 1000 of them
+        with CaptureQueriesContext(connection) as context:  # activeOnly: the page is chosen in its statement
+            expansion = self.expansion(self.expand(url=FEVERS, count='5000', activeOnly='true'))
+        self.assertEqual(len(expansion['contains']), 2)
         pages = [query['sql'] for query in context.captured_queries if re.search(r'\bLIMIT 1000\b', query['sql'])]
         self.assertEqual(len(pages), 1)
         self.assertTrue(pages[0].startswith('SELECT') and 'FROM "concepts"' in pages[0])
         with CaptureQueriesContext(connection) as context:
-            self.expand(url=FEVERS)  # without count: a page of 1000 too, not echoed
+            self.expand(url=FEVERS, activeOnly='true')  # without count: a page of 1000 too, not echoed
         self.assertEqual(len([query for query in context.captured_queries if 'LIMIT 1000' in query['sql']]), 1)
+
+    def test_with_no_filter_or_active_only_the_total_and_page_are_of_the_rows_used_reads(self):
+        """The expansion is walked once (Expander.rows): no statement counts its rows or chooses the page. With
+        activeOnly or a filter, which keep fewer rows, they're read apart, as before"""
+        def answered(**params):
+            with CaptureQueriesContext(connection) as context:
+                expansion = self.expansion(self.expand(url=FEVERS, **params))
+            counted = [query['sql'] for query in context.captured_queries
+                       if query['sql'].startswith('SELECT COUNT(*)') and 'FROM "concepts"' in query['sql']]
+            paged = [query['sql'] for query in context.captured_queries if re.search(r'\bOFFSET\b', query['sql'])]
+            return expansion, counted, paged
+        codes = [row.mnemonic for row in sorted((self.infectious, self.retired, self.batch), key=lambda row: row.id)]
+        for offset, count in product(range(5), range(4)):
+            with self.subTest(offset=offset, count=count):
+                expansion, counted, paged = answered(offset=str(offset), count=str(count))
+                self.assertEqual(expansion['total'], 3)
+                self.assertEqual([member['code'] for member in expansion.get('contains', [])],
+                                 codes[offset:offset + count])
+                self.assertEqual((counted, paged), ([], []))
+        expansion, counted, paged = answered(activeOnly='true', offset='1', count='1')
+        self.assertEqual((expansion['total'], len(counted), len(paged)), (2, 1, 1))
+        self.assertEqual(expansion['contains'], [BATCH])
+        expansion, counted, paged = answered(filter='infect')
+        self.assertEqual((expansion['total'], expansion['contains'], counted), (1, [INFECTIOUS], []))
 
     def test_active_only_leaves_retired_members_out(self):
         expansion = self.expansion(self.expand(url=FEVERS, activeOnly='true'))
@@ -683,7 +711,7 @@ class ExpandCases(OpsCorpusMixin):
         """A statement over a whole expansion can read tens of thousands of rows. A condition the planner can't turn
         into a join (a SubPlan) is checked row by row, and keeps the statement out of parallel workers"""
         with patch('core.fhir.resolve.ROWS_CHECKED', 0), CaptureQueriesContext(connection) as context:
-            self.expansion(self.expand(url=FEVERS, count='0'))
+            self.expansion(self.expand(url=FEVERS, count='0', activeOnly='true'))  # the total in a statement of its own
         rows = ' FROM "concepts" INNER JOIN'
         total, systems_used = (f"SELECT 1{query['sql'][query['sql'].index(rows):]}"
                                for query in context.captured_queries
@@ -1109,12 +1137,12 @@ class ExpandCases(OpsCorpusMixin):
             self.assertNotIn('contains', expansion)
 
     def test_a_fixed_number_of_queries(self):
-        """Resolution, the stored expansion, whether it's a large one (FhirResolver.shown_members), the total,
-        used-codesystem (the rows and their releases: Expander.rows), one page and its names: whatever
-        the size of the expansion, and with count=0 no page."""
+        """Resolution, the stored expansion, whether it's a large one (FhirResolver.shown_members), used-codesystem
+        (the rows and their releases: Expander.rows), the total where activeOnly or a filter keeps fewer rows, one page
+        and its names: whatever the size of the expansion, and with count=0 no page."""
         # the toggle, the repository, its release (+ the registry's two), and the expansion's rows, up to a limit
         resolution = 6 if self.registry else 4
-        with self.assertNumQueries(resolution + 6):
+        with self.assertNumQueries(resolution + 5):
             self.expand(url=FEVERS)
         for number in range(30):
             self.fevers_v1.expansion.concepts.add(ConceptFactory(
@@ -1122,14 +1150,17 @@ class ExpandCases(OpsCorpusMixin):
                 names=[name(f'Extra {number}', preferred=True)]))
         self.fevers_v1.expansion.concepts.add(ConceptFactory(  # a word after an encoded character: same statements
             parent=self.ciel, mnemonic=quote('QX–ZZ9'), sources=[self.ciel_v2], names=[name('Range', preferred=True)]))
-        for params in ({}, {'count': '10', 'offset': '20', 'filter': 'extra', 'activeOnly': 'true'},
-                       {'displayLanguage': 'fr', 'includeDesignations': 'true'}, {'filter': 'zz9 range'}):
-            with self.assertNumQueries(resolution + 6):
+        for params, total in (({}, 0), ({'count': '10', 'offset': '20', 'filter': 'extra', 'activeOnly': 'true'}, 1),
+                              ({'displayLanguage': 'fr', 'includeDesignations': 'true'}, 0),
+                              ({'filter': 'zz9 range'}, 1), ({'activeOnly': 'true'}, 1)):
+            with self.assertNumQueries(resolution + 5 + total):
                 self.assertEqual(self.expand(url=FEVERS, **params).status_code, 200)
-        with self.assertNumQueries(resolution + 4):
+        with self.assertNumQueries(resolution + 3):
             self.expand(url=FEVERS, count='0')
-        with self.assertNumQueries(resolution + 5):  # an empty page: no names to read
+        with self.assertNumQueries(resolution + 3):  # an empty page: no page or names to read
             self.expand(url=FEVERS, offset='100')
+        with self.assertNumQueries(resolution + 5):  # one chosen in its statement: no names to read
+            self.expand(url=FEVERS, offset='100', activeOnly='true')
 
 
 class ExpandWithoutRegistryTest(ExpandCases, OCLTestCase):
