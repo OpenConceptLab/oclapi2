@@ -829,11 +829,15 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         return Collection._with_version_meta_uris(result, version1, version2)
 
     def get_owner_viewable_versions_criteria(self, klass):
-        """A filter of klass's repo versions this collection's owner can view: publicly viewable ones (their HEAD public
-        too) and the owner's own. What OCL records for the collection's expansions names no other's private one"""
-        owner = models.Q(organization_id=self.organization_id) if self.organization_id else models.Q(
-            user_id=self.user_id)
-        return klass.get_viewable_versions_criteria(None) | owner
+        """A filter of klass's repo versions this collection's owner can view, as its builds evaluate references
+        (can_be_viewed_by): publicly viewable ones (their HEAD public too), the owner's own, and a user's orgs'"""
+        if self.organization_id:
+            return klass.get_viewable_versions_criteria(None) | models.Q(organization_id=self.organization_id)
+        return klass.get_viewable_versions_criteria(self.user) or models.Q()
+
+    def owner_can_view(self, repo_version):
+        """get_owner_viewable_versions_criteria for one repo version"""
+        return repo_version.can_be_viewed_by(self.parent)
 
     def get_reference_systems(self, expression):
         """
@@ -5029,6 +5033,14 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     @cached_property
     def recorded_evaluated_source_versions(self):
         return list(self.evaluated_source_versions.all())
+
+    def get_viewable_source_versions(self, relation, user):
+        """A recorded source version list without the versions `user` can't view (has_view_access): it may name the
+        owner's private ones, which its builds view"""
+        from core.sources.models import Source
+        criteria = Source.get_viewable_versions_criteria(user)
+        versions = getattr(self, relation).all()
+        return versions if criteria is None else versions.filter(criteria)
 
     @property
     def recorded_source_versions(self):

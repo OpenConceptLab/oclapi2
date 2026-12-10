@@ -13,7 +13,7 @@ from core.collections.health import (
     UNATTRIBUTED, EMPTY, UNHEALTHY, HEAD_RESOLVED, HEALTHY, RULES_VERSION)
 from core.collections.constants import EXPANSION_HEALTH_RECHECK_WINDOW_SECONDS
 from core.collections.models import Collection, CollectionReference, Expansion
-from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
+from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, HEAD
 from core.common.tasks import seed_children_to_new_version, recheck_expansion_health, compute_expansion_health
 from core.common.tests import OCLTestCase, OCLAPITestCase
@@ -1977,3 +1977,66 @@ class ExpansionHealthVisibilityTest(OCLAPITestCase):
     @staticmethod
     def reason_count(health, code='value_set_without_expansion'):
         return next((reason['count'] for reason in health['reasons'] if reason['code'] == code), 0)
+
+
+class ExpansionHealthOwnerOrgReleaseTest(OCLAPITestCase):
+    """A user-owned collection builds as its owner, who views the private releases of their organizations: health
+    judges a member by those too, and the recorded lists name one only to readers who can view it"""
+    def setUp(self):
+        super().setUp()
+        self.owner, self.outsider = UserProfileFactory(), UserProfileFactory()
+        self.org = OrganizationFactory()
+        source = OrganizationSourceFactory(organization=self.org, public_access=ACCESS_TYPE_NONE)
+        concept = ConceptFactory(parent=source)
+        self.version = concept.get_latest_version()
+        self.version.sources.remove(source)
+        self.release = OrganizationSourceFactory(
+            mnemonic=source.mnemonic, organization=self.org, version='v1', released=True,
+            public_access=ACCESS_TYPE_NONE)
+        self.version.sources.add(self.release)
+        self.collection = UserCollectionFactory(user=self.owner)
+        self.expansion = Expansion.persist(index=False, collection_version=self.collection, mnemonic='autoexpand-HEAD')
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        reference = CollectionReference(
+            expression=f'{source.uri}concepts/{concept.mnemonic}/{self.version.version}/',
+            collection=self.collection, system=source.uri, code=concept.mnemonic,
+            resource_version=self.version.version)
+        reference.save()
+        reference.concepts.add(self.version)
+        self.expansion.concepts.add(self.version)
+        self.expansion.explicit_source_versions.add(self.release)
+
+    def classify(self):
+        self.expansion.refresh_from_db()
+        return {
+            member_id: member_class
+            for member_id, (member_class, _, _) in ExpansionHealth(self.expansion).classify('concepts').items()}
+
+    def get(self, url, user=None):
+        kwargs = {'HTTP_AUTHORIZATION': f'Token {user.get_token()}'} if user else {}
+        response = self.client.get(url, **kwargs)
+        self.assertEqual(response.status_code, 200)
+        return response.data
+
+    def test_a_member_from_a_private_release_of_the_owners_organization_is_a_release(self):
+        self.assertEqual(self.classify(), {self.version.id: INTERIM})
+
+        self.org.members.add(self.owner)
+
+        self.assertEqual(self.classify(), {self.version.id: RELEASE})
+        self.assertEqual(ExpansionHealth(self.expansion).compute()['state'], HEALTHY)
+
+    def test_recorded_source_versions_name_a_private_release_only_to_readers_who_can_view_it(self):
+        self.org.members.add(self.owner)
+        Expansion.objects.filter(id=self.expansion.id).update(
+            health=ExpansionHealth(self.expansion).compute(), health_is_current=True)
+        for reader, can_view in ((self.owner, True), (self.outsider, False), (None, False)):
+            with self.subTest(reader=get(reader, 'username', 'anonymous')):
+                for data in (
+                        self.get(self.expansion.uri, reader),
+                        self.get(self.collection.uri + 'HEAD/expansions/?verbose=true', reader)[0]):
+                    explicit = [version['version_url'] for version in data['explicit_source_versions']]
+                    self.assertEqual(explicit, [self.release.uri] if can_view else [])
+                    self.assertEqual(data['health']['state'], HEALTHY)
+                    self.assertNotIn(self.release.uri, str(data['health']))

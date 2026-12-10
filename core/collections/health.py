@@ -14,7 +14,7 @@ from core.collections.constants import REFERENCE_VALUESET_NOT_EXPANDED, UNRESOLV
 from core.common.constants import HEAD
 from core.common.utils import drop_version, is_canonical_uri, to_parent_uri
 
-RULES_VERSION = 7
+RULES_VERSION = 8
 
 # member classes
 RELEASE = 'release'
@@ -109,9 +109,9 @@ class ExpansionHealth:
         return self.resolve(list(self.include_references))
 
     def get_pinned_versions(self, reference_id):
-        """The active versions of a resource-versioned reference's repository its owner can view: publicly viewable
-        (their HEAD public too) or the owner's own. Its members are judged by which of them hold them, as any member
-        is. One query per repository, whichever version a reference names"""
+        """The active versions of a resource-versioned reference's repository its collection's owner can view, as its
+        builds do. Its members are judged by which of them hold them, as any member is. One query per repository,
+        whichever version a reference names"""
         from core.sources.models import Source
         if reference_id not in self._pinned_versions:
             reference = self.include_references[reference_id]
@@ -241,14 +241,10 @@ class ExpansionHealth:
         return unheld
 
     def get_visible_source_filter(self):
-        """Sources the collection's owner can view: publicly viewable ones (their HEAD public too) and the owner's own.
-        Health is stored, not computed per viewer: a class must not tell a viewer about a release they couldn't see"""
+        """Sources the collection's owner can view, as its builds do. Health names no version, so a reader learns no
+        release's name from it"""
         from core.sources.models import Source
-        version = self.collection_version
-        owner = Q(source__organization_id=version.organization_id) if version.organization_id else Q(
-            source__user_id=version.user_id)
-        public = Exists(Source.objects.filter(Source.get_viewable_versions_criteria(None), id=OuterRef('source_id')))
-        return public | owner
+        return Exists(Source.objects.filter(self.viewable_versions, id=OuterRef('source_id')))
 
     def get_released_or_head_member_ids(self, resource_type, member_ids):
         """Those of member_ids that some visible active release, or HEAD, of their source holds. Looked up by id in
