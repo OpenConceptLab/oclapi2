@@ -4,6 +4,7 @@ from collections import OrderedDict
 
 from pydash import get
 from rest_framework import serializers
+from rest_framework.utils import html
 from rest_framework.fields import CharField, BooleanField, SerializerMethodField, ChoiceField, \
     DateTimeField
 
@@ -296,9 +297,10 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
             supplement=get(data, 'content', get(head, 'content_type')) == CONTENT_TYPE_SUPPLEMENT,
             language=get(data, 'language') or get(head, 'default_locale') or settings.DEFAULT_LOCALE)
         validated_data = super().to_internal_value(data)
-        if 'revisionDate' in data and 'date' not in data:
+        legacy = data.get('revisionDate') if 'date' not in data else None
+        if legacy is not None and not (legacy == '' and html.is_html_input(data)):  # a blank form field is left out
             try:
-                validated_data['revision_date'] = self.fields['date'].run_validation(data['revisionDate'])
+                validated_data['revision_date'] = self.fields['date'].run_validation(legacy)
             except serializers.ValidationError as error:
                 raise serializers.ValidationError({'revisionDate': error.detail}) from error
         return validated_data

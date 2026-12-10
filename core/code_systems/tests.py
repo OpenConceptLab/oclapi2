@@ -1,6 +1,7 @@
 import json
 
 from django.conf import settings
+from django.http import QueryDict
 from django.test import override_settings
 from django.utils import timezone
 from fhir.resources.R4B.codesystem import CodeSystem
@@ -212,6 +213,17 @@ class CodeSystemTest(OCLTestCase):
                     [source.revision_date.isoformat() for source in Source.objects.filter(
                         user=self.user, mnemonic=mnemonic, version__in=['HEAD', str(version)])],
                     ['2020-01-02T03:04:05+00:00'] * 2)
+
+    def test_a_blank_revision_date_in_a_form_is_left_out(self):
+        form = QueryDict(
+            'id=formed&name=formed&version=1&status=active&content=fragment&revisionDate=', mutable=True)
+        serializer = CodeSystemDetailSerializer(data=form)
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertNotIn('revision_date', serializer.validated_data)
+        serializer = CodeSystemDetailSerializer(data=form.dict())  # in JSON it's a date, so refused
+        self.assertFalse(serializer.is_valid())
+        self.assertEqual(list(serializer.errors), ['revisionDate'])
 
     @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
     @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
