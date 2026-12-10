@@ -211,8 +211,10 @@ class VectorSyncRun:
     and 'chunks' says how many are done. Then it ends SUCCESS, or FAILURE if any batch failed, and queues the recheck.
 
     - One run per version at a time: a sync queued while another runs waits for it (start).
-    - A chunk is sent in the same transaction that records the one before it, so a recorded chunk always has its
-      successor sent, and a successor whose transaction was rolled back finds no row of its own, and stops.
+    - A chunk is sent in the same transaction that records the one before it, under the run's row lock, so a recorded
+      chunk always has its successor sent. The successor waits on that lock, then runs only if its row committed.
+    - Once the run hands off, its start delivered again writes nothing to it (HandOffTask), and the chunks write it
+      field by field under its row lock.
     - Only the run's current child, its last, at the index the run is at, syncs and records: a chunk redelivered after
       it recorded, or left from before a rerun, does nothing.
     - A chunk that raises ends the run as failed; one whose worker was lost runs again, at most MAX_CHUNK_ATTEMPTS
@@ -303,10 +305,16 @@ class VectorSyncRun:
         self.task.save(update_fields=['children'])
 
     @staticmethod
-    def chunk_exists(chunk_id):
-        """Whether a chunk's row is there: it's sent before its transaction commits, which may never happen."""
+    def is_committed(run_id, chunk_id):
+        """
+        Whether a chunk's row committed. Whatever sent it holds the run's row lock until its transaction ends, so
+        taking that lock waits for the commit or the rollback, and the row is read after it.
+        """
+        from django.db import transaction
         from core.tasks.models import Task
-        return Task.objects.filter(id=chunk_id).exists()
+        with transaction.atomic():
+            Task.objects.select_for_update().filter(id=run_id).first()
+            return Task.objects.filter(id=chunk_id).exists()
 
     @classmethod
     def run_chunk(cls, run_id, index, before_id, chunk_id):
