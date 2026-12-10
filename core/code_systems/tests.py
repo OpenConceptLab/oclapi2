@@ -175,6 +175,42 @@ class CodeSystemTest(OCLTestCase):
         self.assertEqual(response.data['id'], self.org_source.mnemonic)
         self.assertEqual(response.data['version'], 'v2')
 
+    def test_the_release_date_is_fhir_s_date(self):
+        """A CodeSystem's date is its revision_date, as FHIR's `date`, as ValueSet and ConceptMap give it"""
+        Source.objects.filter(id=self.org_source_v2.id).update(revision_date='2020-01-02T03:04:05Z')
+
+        read = self.client.get(f'/orgs/{self.org.mnemonic}/CodeSystem/{self.org_source.mnemonic}/').data
+        entry = self.client.get(f'/fhir/CodeSystem/?url={SYSTEM}').data['entry'][0]['resource']
+
+        for resource in (read, entry):
+            self.assertEqual(resource['date'], '2020-01-02T03:04:05Z')
+            self.assertNotIn('revisionDate', resource)
+
+    @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
+    @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
+    def test_a_write_takes_the_date_as_date_or_as_revision_date(self):
+        """`revisionDate`, OCL's name before FHIR's `date`, is still read on create and update; `date` wins"""
+        url = f'/users/{self.user.mnemonic}/CodeSystem/'
+        for method, mnemonic, dates in (
+                ('post', 'dated', {'date': '2020-01-02T03:04:05Z'}),
+                ('post', 'revision_dated', {'revisionDate': '2020-01-02T03:04:05Z'}),
+                ('post', 'both', {'date': '2020-01-02T03:04:05Z', 'revisionDate': '1999-01-01T00:00:00Z'}),
+                ('put', self.user_source.mnemonic, {'revisionDate': '2020-01-02T03:04:05Z'})):
+            with self.subTest(method, dates=dates):
+                response = getattr(self.client, method)(
+                    url + (f'{mnemonic}/' if method == 'put' else ''),
+                    {'resourceType': 'CodeSystem', 'id': mnemonic, 'version': '9', 'name': mnemonic,
+                     'status': 'active', 'content': 'fragment', **dates},
+                    HTTP_AUTHORIZATION='Token ' + self.user_token, format='json')
+
+                self.assertEqual(response.status_code, 201 if method == 'post' else 200, response.content)
+                self.assertEqual(response.data['date'], '2020-01-02T03:04:05Z')
+                self.assertNotIn('revisionDate', response.data)
+                self.assertEqual(
+                    [source.revision_date.isoformat() for source in Source.objects.filter(
+                        user=self.user, mnemonic=mnemonic, version__in=['HEAD', '9'])],
+                    ['2020-01-02T03:04:05+00:00'] * 2)
+
     def test_languages_are_bcp_47_tags_in_fhir_only(self):
         """
         OCL's pt_BR is pt-BR in the CodeSystem's language and its designations; OCL's own API still shows the locale as
