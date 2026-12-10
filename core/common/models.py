@@ -658,25 +658,36 @@ class CommonLogoModel(models.Model):
 
         return url
 
+    @property
+    def logo_key(self):
+        """The storage key the logo upload (BaseLogoView) writes to."""
+        return self.uri[1:] + 'logo.png'
+
+    def lock_logo(self):
+        """Locks this object's row till the transaction ends, so logo uploads and deletes run one at a time."""
+        return type(self)._base_manager.select_for_update().values_list('logo_path', flat=True).get(id=self.id)
+
     def upload_base64_logo(self, data, name, updated_by):
-        name = self.uri[1:] + name
-        self.logo_path = get_export_service().upload_base64(data, name, False, True)
-        self.save_only('logo_path', updated_by=updated_by)
+        with transaction.atomic():
+            self.lock_logo()
+            self.logo_path = get_export_service().upload_base64(data, self.uri[1:] + name, False, True)
+            self.save_only('logo_path', updated_by=updated_by)
 
     def remove_logo(self, updated_by):
         """
-        Clears the logo, then deletes its file if it's in this object's own folder, where an upload puts it. If the
-        file can't be deleted it stays in storage: by then the object has no logo.
+        Clears the logo, then deletes its file if it's at the key an upload writes to. If the file can't be deleted
+        it stays in storage: by then the object has no logo.
         """
-        path = self.logo_path
-        self.logo_path = None
-        self.save_only('logo_path', updated_by=updated_by)
-        if not isinstance(path, str) or not path.startswith(self.uri[1:]):
-            return
-        try:
-            get_export_service().remove(path)
-        except Exception:  # pylint: disable=broad-exception-caught
-            logger.warning('Could not delete the removed logo %s', path, exc_info=True)
+        with transaction.atomic():
+            path = self.lock_logo()
+            self.logo_path = None
+            self.save_only('logo_path', updated_by=updated_by)
+            if path != self.logo_key:
+                return
+            try:
+                get_export_service().remove(path)
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.warning('Could not delete the removed logo %s', path, exc_info=True)
 
 
 class BaseResourceModel(BaseModel, CommonLogoModel):
