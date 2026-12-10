@@ -39,7 +39,7 @@ from core.collections.models import CollectionReference, Expansion
 from core.collections.tests.factories import ExpansionFactory, OrganizationCollectionFactory, \
     UserCollectionFactory
 from core.common.cache import RefusingWrites
-from core.common.checksums import VersionCompareMixin, ChecksumDiff
+from core.common.checksums import VersionCompareMixin, ChecksumDiff, COMPARE_RULES
 from core.common.constants import HEAD
 from core.common.es import ESScript
 from core.common.exceptions import BatchIndexingError, DeactivatedAccountLoginRefused
@@ -3171,6 +3171,77 @@ class TaskTest(OCLTestCase):
         changelog = Source.save_changelog_and_comparison(source1.uri, source2.uri)
 
         self.assertIn('R63.6', changelog.changelog['concepts']['new'])
+
+
+class AddedTranslationCompareTest(OCLTestCase):
+    """A concept that only gained names in locales it had no name in is a minor change; other smart changes are major"""
+    EN = ('en', 'Hemoglobin', 'FULLY_SPECIFIED')
+    EN_RENAMED = ('en', 'Haemoglobin', 'FULLY_SPECIFIED')
+    RU = ('ru', 'Гемоглобин', 'FULLY_SPECIFIED')
+    RU_SHORT = ('ru', 'Hb', 'SHORT')
+    CASES = (  # id, its names in version 1, its names and other changes in version 2
+        ('translated', [EN], [EN, RU], {}),
+        ('renamed', [EN], [EN_RENAMED], {}),
+        ('named-in-a-locale-it-had', [EN, RU_SHORT], [EN, RU_SHORT, RU], {}),
+        ('renamed-and-translated', [EN], [EN_RENAMED, RU], {}),
+        ('reclassed-and-translated', [EN], [EN, RU], {'concept_class': 'Finding'}),
+        ('datatype', [EN], [EN], {'datatype': 'Numeric'}),
+    )
+    MINOR = ['translated']
+    MAJOR = ['datatype', 'named-in-a-locale-it-had', 'reclassed-and-translated', 'renamed', 'renamed-and-translated']
+
+    def setUp(self):
+        super().setUp()
+        source = OrganizationSourceFactory()
+        self.version1, self.version2 = [
+            OrganizationSourceFactory(organization=source.organization, mnemonic=source.mnemonic, version=version)
+            for version in ('v1', 'v2')]
+        collection = OrganizationCollectionFactory()
+        self.expansion1, self.expansion2 = [ExpansionFactory(collection_version=collection) for _ in range(2)]
+        for mnemonic, names1, names2, changes in self.CASES:
+            concept1 = ConceptFactory(parent=source, mnemonic=mnemonic)
+            self.add(concept1, names1, self.version1, self.expansion1)
+            self.add(
+                ConceptFactory(
+                    parent=source, mnemonic=mnemonic, version='v2', versioned_object=concept1,
+                    is_latest_version=False, **changes),
+                names2, self.version2, self.expansion2)
+
+    @staticmethod
+    def add(concept, names, *containers):
+        for locale, name, name_type in names:
+            ConceptNameFactory(concept=concept, locale=locale, name=name, type=name_type)
+        concept.set_checksums()
+        for container in containers:
+            container.concepts.add(concept)
+
+    def assert_classified(self, compare, changelog):
+        self.assertEqual(sorted(compare['concepts']['changed_minor']['mnemonic']), self.MINOR)
+        self.assertEqual(sorted(compare['concepts']['changed_major']['mnemonic']), self.MAJOR)
+        self.assertEqual(sorted(changelog['concepts']['changed_minor']), self.MINOR)
+        self.assertEqual(sorted(changelog['concepts']['changed_major']), self.MAJOR)
+
+    def test_source_versions(self):
+        self.assert_classified(
+            Source.compare(self.version1, self.version2, 2), Source.changelog(self.version1, self.version2, 2))
+
+    def test_expansions(self):
+        self.assert_classified(
+            Expansion.compare(self.expansion1, self.expansion2, 2),
+            Expansion.changelog(self.expansion1, self.expansion2, 2))
+
+    def test_a_comparison_saved_by_older_rules_is_made_again(self):
+        from core.repos.models import VersionChangelog
+        saved = Source.save_changelog_and_comparison(self.version1.uri, self.version2.uri)
+        self.assertEqual(saved.extras['rules'], COMPARE_RULES)
+        VersionChangelog.objects.filter(id=saved.id).update(
+            changelog={'stale': True}, comparison={'stale': True}, extras={'kept': 1})
+
+        self.assert_classified(
+            Source.run_diff(self.version1.uri, self.version2.uri, False, 2),
+            Source.run_diff(self.version1.uri, self.version2.uri, True, 2))
+        saved.refresh_from_db()
+        self.assertEqual(saved.extras, {'kept': 1, 'rules': COMPARE_RULES})
 
 
 class URIValidatorTest(OCLTestCase):
