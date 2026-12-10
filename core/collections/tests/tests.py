@@ -3278,6 +3278,92 @@ class TasksTest(OCLTestCase):
         self.assertEqual(list(version.expansion.concepts.all()), [old])
         self.assertEqual(list(version.expansion.evaluated_source_versions.all()), [v1])
 
+    def older_version_and_moved_head(self):
+        """v1 built under HEAD's lock on source v1; HEAD has since gained a reference and moved its lock to v2"""
+        source, old, v1, v2, head, version = self.head_locked_to_v1()
+        seed_children_to_new_version('collection', version.id, False, expansion='lock')  # pylint: disable=no-value-for-parameter
+        version.refresh_from_db()
+        head.add_expressions({'expressions': [ConceptFactory(parent=source).uri]}, head.created_by)
+        head.expansion.evaluated_source_versions.set([v2])
+        fixed = OrganizationCollectionFactory(organization=head.organization, version='v2', mnemonic=head.mnemonic)
+        return source, old, v1, head, version, fixed
+
+    def assert_unchanged(self, collection, references, concepts):
+        collection.refresh_from_db()
+        self.assertEqual(sorted(collection.references.values_list('expression', flat=True)), references)
+        self.assertEqual(sorted(collection.expansion.concepts.values_list('id', flat=True)), concepts)
+
+    @patch('core.common.tasks.export_collection')
+    def test_seed_children_task_lock_copies_an_older_versions_references_and_lock(self, _):
+        source, old, v1, head, version, fixed = self.older_version_and_moved_head()
+        expressions = sorted(version.references.values_list('expression', flat=True))
+        head_expressions = sorted(head.references.values_list('expression', flat=True))
+        head_concepts = sorted(head.expansion.concepts.values_list('id', flat=True))
+        self.assertEqual(len(head_expressions), 2)
+
+        seed_children_to_new_version(  # pylint: disable=no-value-for-parameter
+            'collection', fixed.id, False, expansion='lock', references_from=version.id)
+
+        fixed.refresh_from_db()
+        self.assertEqual(sorted(fixed.references.values_list('expression', flat=True)), expressions)
+        expansion = fixed.expansion
+        self.assertEqual(list(expansion.concepts.all()), [old])
+        self.assertEqual(list(expansion.evaluated_source_versions.all()), [v1])
+        self.assertEqual(expansion.parameters, {'activeOnly': True, 'system-version': f'{source.uri}|v1'})
+        self.assertEqual(expansion.built_with, VERSION_EXPANSION_LOCK)
+        self.assert_unchanged(version, expressions, [old.id])
+        self.assert_unchanged(head, head_expressions, head_concepts)
+        self.assertEqual(list(version.expansion.evaluated_source_versions.all()), [v1])
+
+    @patch('core.common.tasks.export_collection')
+    def test_seed_children_task_defaults_to_the_older_versions_lock(self, _):
+        _, old, v1, _, version, fixed = self.older_version_and_moved_head()
+
+        seed_children_to_new_version('collection', fixed.id, False, references_from=version.id)  # pylint: disable=no-value-for-parameter
+
+        fixed.refresh_from_db()
+        self.assertEqual(fixed.references.count(), 1)
+        self.assertEqual(list(fixed.expansion.concepts.all()), [old])
+        self.assertEqual(list(fixed.expansion.evaluated_source_versions.all()), [v1])
+
+    @patch('core.common.tasks.export_collection')
+    def test_seed_children_task_lock_on_a_retired_release_from_an_older_version(self, _):
+        source, old, v1, _, version, fixed = self.older_version_and_moved_head()
+        Source.objects.filter(id=v1.id).update(retired=True)
+
+        seed_children_to_new_version(  # pylint: disable=no-value-for-parameter
+            'collection', fixed.id, False, expansion='lock', references_from=version.id)
+
+        fixed.refresh_from_db()
+        self.assertEqual(list(fixed.expansion.concepts.all()), [old])
+        self.assertEqual(list(fixed.expansion.evaluated_source_versions.all()), [v1])
+        self.assertEqual(fixed.expansion.parameters['system-version'], f'{source.uri}|v1')
+
+    @patch('core.common.tasks.export_collection')
+    def test_seed_children_task_latest_evaluates_an_older_versions_references_again(self, _):
+        _, old, _, _, version, fixed = self.older_version_and_moved_head()
+        new = old.versioned_object.get_latest_version()
+
+        seed_children_to_new_version(  # pylint: disable=no-value-for-parameter
+            'collection', fixed.id, False, expansion='latest', references_from=version.id)
+
+        fixed.refresh_from_db()
+        self.assertEqual(fixed.references.count(), 1)
+        self.assertEqual(list(fixed.expansion.concepts.all()), [new])
+        self.assertEqual(fixed.expansion.parameters, {'activeOnly': True})
+        self.assert_unchanged(version, sorted(version.references.values_list('expression', flat=True)), [old.id])
+
+    @patch('core.common.tasks.export_collection')
+    def test_seed_children_task_takes_references_only_from_its_own_collections_versions(self, _):
+        _, _, _, head, _, fixed = self.older_version_and_moved_head()
+        other = OrganizationCollectionFactory(version='v1')
+
+        seed_children_to_new_version(  # pylint: disable=no-value-for-parameter
+            'collection', fixed.id, False, expansion='lock', references_from=other.id)
+
+        fixed.refresh_from_db()
+        self.assertEqual(fixed.references.count(), head.references.count())
+
     def test_locked_system_version_parameter_keeps_sources_the_parameters_name(self):
         source, _, v1, _ = CollectionReferenceTest.source_with_replaced_concept_version()
         other = OrganizationSourceFactory()
@@ -4293,7 +4379,8 @@ class TasksTest(OCLTestCase):
         with self.captureOnCommitCallbacks(execute=False) as callbacks:
             Collection.persist_new_version(collection_v1, collection.created_by, sync=True)
 
-        seed_mock.assert_called_once_with('collection', collection_v1.id, True, True, expansion='latest')
+        seed_mock.assert_called_once_with(
+            'collection', collection_v1.id, True, True, expansion='latest', references_from=None)
         self.assertEqual(callbacks, [])
 
     def test_persist_new_version_sync_queues_index_export_and_compare_once_the_version_commits(self):
@@ -4415,7 +4502,7 @@ class TasksTest(OCLTestCase):
             finally:
                 seed_children_to_new_version.pop_request()
 
-        seed_mock.assert_called_once_with(ANY, lock=True)
+        seed_mock.assert_called_once_with(ANY, lock=True, references_from=None)
 
     @patch('core.common.tasks.export_collection')
     def test_seed_children_task_reads_the_choice_from_its_task(self, _):
@@ -4433,6 +4520,31 @@ class TasksTest(OCLTestCase):
         self.assertEqual(list(version.expansion.evaluated_source_versions.all()), [v2])
         task.refresh_from_db()
         self.assertEqual(task.kwargs, {'expansion': 'latest'})
+
+    @patch('core.common.tasks.export_collection')
+    @patch('core.common.models.handle_m2m_changed', Mock())
+    @patch('core.common.models.handle_save', Mock())
+    @patch('core.common.models.seed_children_to_new_version.apply_async')
+    def test_persist_new_version_records_the_version_it_copies_with_the_task(self, *_):
+        _, old, v1, head, version, _ = self.older_version_and_moved_head()
+        collection_v3 = Collection(version='v3', mnemonic=head.mnemonic, organization=head.organization)
+
+        with override_settings(TEST_MODE=False), self.captureOnCommitCallbacks(execute=True):
+            Collection.persist_new_version(collection_v3, head.created_by, references_from=version)
+
+        task = Task.objects.get(name='seed_children_to_new_version', args__1=collection_v3.id)
+        self.assertEqual(task.kwargs, {'expansion': 'lock', 'references_from': version.id})
+
+        seed_children_to_new_version.push_request(id=task.id)
+        try:
+            seed_children_to_new_version.run('collection', collection_v3.id, False)
+        finally:
+            seed_children_to_new_version.pop_request()
+
+        collection_v3.refresh_from_db()
+        self.assertEqual(collection_v3.references.count(), 1)
+        self.assertEqual(list(collection_v3.expansion.concepts.all()), [old])
+        self.assertEqual(list(collection_v3.expansion.evaluated_source_versions.all()), [v1])
 
     @override_settings(TEST_MODE=False)
     def test_persist_new_version_retries_serialization_failures_for_overlapping_versions(self):

@@ -430,8 +430,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         self.update_children_counts()
         return added_references, errors
 
-    def seed_references(self):
-        head = self.head
+    def seed_references(self, references_from=None):
+        """HEAD's references, or those of `references_from`, another version of this collection"""
+        head = references_from or self.head
         if head:
             for reference in head.references.order_by('id'):
                 # copied, not resolved here: a reference HEAD never resolved stays unresolved
@@ -656,21 +657,24 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         expansion = self.expansion if CollectionReference.is_expansion_locked_repo_version_on() else None
         return list(getattr(expansion, relation).filter(is_active=True).order_by('-id')) if expansion else []
 
-    def get_expansion_choice(self, expansion=None):
+    def get_expansion_choice(self, expansion=None, references_from=None):
         """How a new version's expansion is built with the lock toggle on: lock or latest, else None (as before)"""
         if self.is_head or not self.should_auto_expand or not CollectionReference.is_expansion_locked_repo_version_on():
             return None
         if expansion in (VERSION_EXPANSION_LOCK, VERSION_EXPANSION_LATEST):
             return expansion
-        return VERSION_EXPANSION_LOCK if get(self.head, 'expansion') else VERSION_EXPANSION_LATEST
+        return VERSION_EXPANSION_LOCK if get(references_from or self.head, 'expansion') else VERSION_EXPANSION_LATEST
 
-    def seed_from_head_expansion(self, lock=True, index=True):
-        """References from HEAD, evaluated again with HEAD's expansion parameters (and its locks, with lock)"""
+    def seed_from_head_expansion(self, lock=True, index=True, references_from=None):
+        """
+        References from HEAD, evaluated again with HEAD's expansion parameters (and its locks, with lock). With
+        `references_from`, another version of this collection, its references, parameters and locks instead.
+        """
         is_outermost = not transaction.get_connection().in_atomic_block
         attempts = SERIALIZATION_RETRY_ATTEMPTS if is_outermost else 1
         for attempt in range(1, attempts + 1):
             try:
-                expansion = self.seed_from_head_expansion_in_snapshot(is_outermost, lock)
+                expansion = self.seed_from_head_expansion_in_snapshot(is_outermost, lock, references_from)
                 break
             except OperationalError as ex:
                 if attempt == attempts or not self.is_serialization_failure(ex):
@@ -685,7 +689,7 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 list(expansion.mappings.values_list('id', flat=True)))
         return True
 
-    def seed_from_head_expansion_in_snapshot(self, is_outermost, lock=True):
+    def seed_from_head_expansion_in_snapshot(self, is_outermost, lock=True, references_from=None):
         """References, parameters and locks read from HEAD in one transaction, so all come from the same HEAD state"""
         with transaction.atomic():
             if is_outermost:
@@ -696,9 +700,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             expansion = self.expansions.filter(mnemonic=mnemonic).first()
             if expansion:
                 return expansion
-            head = self.head
+            head = references_from or self.head  # the version it copies, which neither this nor its seed changes
             head_expansion = Expansion.objects.filter(uri=head.expansion_uri).first() if head.expansion_uri else None
-            self.seed_references()
+            self.seed_references(references_from)
             parameters = dict(get(head_expansion, 'parameters') or {})
             system_versions = head_expansion.get_locked_system_version_parameter() if lock and head_expansion else None
             if system_versions:

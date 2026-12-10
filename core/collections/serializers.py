@@ -11,7 +11,8 @@ from rest_framework.relations import PrimaryKeyRelatedField
 from rest_framework.serializers import ModelSerializer, Serializer, ValidationError, ListSerializer
 
 from core.client_configs.serializers import ClientConfigSerializer
-from core.collections.constants import VERSION_EXPANSION_CHOICES, VERSION_EXPANSION_NONE
+from core.collections.constants import VERSION_EXPANSION_CHOICES, VERSION_EXPANSION_NONE, REFERENCES_FROM_NOT_FOUND, \
+    REFERENCES_FROM_PROCESSING
 from core.collections.health import ValueSetViewAccess, get_health_for, get_health_urls
 from core.collections.models import Collection, CollectionReference, Expansion, ExpansionParameters
 from core.common.constants import HEAD, DEFAULT_ACCESS_TYPE, NAMESPACE_REGEX, INCLUDE_SUMMARY, \
@@ -331,6 +332,8 @@ class CollectionCreateSerializer(CollectionCreateOrUpdateSerializer):
     autoexpand_head = BooleanField(required=False, default=True)
     autoexpand = BooleanField(required=False, default=True)
     expansion = ChoiceField(choices=VERSION_EXPANSION_CHOICES, required=False, write_only=True)
+    # another version of this collection whose references a new version copies, in place of HEAD's
+    references_from = CharField(required=False, allow_blank=True, allow_null=True, write_only=True)
 
     def validate(self, attrs):
         # create/create_version consume the raw payload (not validated_data), so DRF's boolean
@@ -366,9 +369,23 @@ class CollectionCreateSerializer(CollectionCreateOrUpdateSerializer):
         waits_for = collection.release_waits_for_expansion() if collection.released else None
         if waits_for:
             raise Http409(waits_for)
-        errors = Collection.persist_new_version(collection, user, expansion=expansion)
+        references_from = self.get_references_from(collection, self.validated_data.get('references_from'))
+        errors = Collection.persist_new_version(
+            collection, user, expansion=expansion, references_from=references_from)
         self._errors.update(errors)
         return collection
+
+    @staticmethod
+    def get_references_from(collection, version):
+        """The version a new version copies its references from, None for HEAD's"""
+        if not version or version == HEAD:
+            return None
+        references_from = collection.versions.filter(version=version, is_active=True).first()
+        if not references_from:
+            raise ValidationError({'references_from': [REFERENCES_FROM_NOT_FOUND.format(version)]})
+        if references_from.is_processing:  # its references or expansion may not be all there yet
+            raise Http409(REFERENCES_FROM_PROCESSING.format(version))
+        return references_from
 
 
 class ExpansionSummarySerializer(Serializer):  # pylint: disable=abstract-method
