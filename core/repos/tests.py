@@ -91,6 +91,75 @@ class ReposListViewTest(OCLAPITestCase):
         self.assertEqual(len(response.data), 1)
 
 
+@tag('es')
+class ReposExactMatchSearchTest(OCLAPITestCase):
+    """A search ranks an exact id, then an exact name, then an owner of that name too, above partial matches."""
+    def setUp(self):
+        super().setUp()
+        CollectionDocument._index.delete()  # pylint: disable=protected-access
+        SourceDocument._index.delete()  # pylint: disable=protected-access
+        CollectionDocument.init()
+        SourceDocument.init()
+
+        ciel = OrganizationFactory(mnemonic='CIEL')
+        self.user = user = UserProfileFactory(username='ciel-fan')
+        OrganizationSourceFactory(
+            organization=ciel, mnemonic='CIEL', name='CIEL', canonical_url='https://CIELterminology.org')
+        OrganizationCollectionFactory(
+            organization=OrganizationFactory(mnemonic='medx'), mnemonic='CIEL', name='CIEL',
+            canonical_url='https://medx.org/CIEL')
+        OrganizationSourceFactory(
+            organization=OrganizationFactory(mnemonic='sehatapp'), mnemonic='CIEL', name='CIEL Dictionary')
+        UserSourceFactory(user=user, mnemonic='ciel-dict', name='CIEL')
+        UserCollectionFactory(
+            user=user, mnemonic='CIEL-Test', name='CIEL Test', canonical_url='https://ciel.org/CIEL-Test/CIEL')
+        UserSourceFactory(user=user, mnemonic='ciel-copy', name='CIEL copy')
+        OrganizationCollectionFactory(organization=ciel, mnemonic='starter-set', name='CIEL Starter Set')
+
+        SourceDocument().update(Source.objects.all())
+        CollectionDocument().update(Collection.objects.all())
+
+    def get_ranked(self, url, **params):
+        response = self.client.get(url, params)
+        self.assertEqual(response.status_code, 200)
+        return [f"{repo['owner']}/{repo['short_code']}" for repo in response.data]
+
+    def test_repos_search_ranks_exact_matches_first(self):
+        for query in ['CIEL', 'ciel']:
+            ranked = self.get_ranked('/repos/', q=query)
+
+            self.assertEqual(ranked[:4], ['CIEL/CIEL', 'medx/CIEL', 'sehatapp/CIEL', 'ciel-fan/ciel-dict'])
+            self.assertCountEqual(ranked[4:], ['ciel-fan/CIEL-Test', 'ciel-fan/ciel-copy', 'CIEL/starter-set'])
+
+        self.assertEqual(self.get_ranked('/repos/', q='CIEL Dictionary')[0], 'sehatapp/CIEL')
+        self.assertEqual(
+            self.get_ranked('/repos/', q='CIEL', sortDesc='_score,name')[:4],
+            ['CIEL/CIEL', 'medx/CIEL', 'sehatapp/CIEL', 'ciel-fan/ciel-dict'])
+
+    def test_a_name_with_an_apostrophe(self):
+        SourceDocument().update([
+            UserSourceFactory(user=self.user, mnemonic='womens-health', name="Women's Health"),
+            UserSourceFactory(user=self.user, mnemonic='whr', name='Womens Health Registry'),
+        ])
+
+        self.assertEqual(self.get_ranked('/repos/', q="Women's Health")[0], 'ciel-fan/womens-health')
+
+    def test_sources_and_collections_search_rank_exact_matches_first(self):
+        ranked = self.get_ranked('/sources/', q='CIEL')
+        self.assertEqual(ranked, ['CIEL/CIEL', 'sehatapp/CIEL', 'ciel-fan/ciel-dict', 'ciel-fan/ciel-copy'])
+
+        ranked = self.get_ranked('/collections/', q='CIEL')
+        self.assertEqual(ranked[0], 'medx/CIEL')
+        self.assertCountEqual(ranked[1:], ['ciel-fan/CIEL-Test', 'CIEL/starter-set'])
+
+    def test_another_sort_still_applies(self):
+        ranked = self.get_ranked('/repos/', q='CIEL', sortAsc='id')
+
+        self.assertCountEqual(ranked[:3], ['CIEL/CIEL', 'medx/CIEL', 'sehatapp/CIEL'])
+        self.assertEqual(
+            ranked[3:], ['ciel-fan/ciel-copy', 'ciel-fan/ciel-dict', 'ciel-fan/CIEL-Test', 'CIEL/starter-set'])
+
+
 class RepoExternalExportTest(OCLTestCase):
     def test_uri(self):
         source_v1 = UserSourceFactory(version='v1', mnemonic='source1')
