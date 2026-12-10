@@ -746,7 +746,7 @@ class ExpansionReaderParametersMixin:
     def to_representation(self, instance):
         data = super().to_representation(instance)
         if 'parameters' in data:
-            data['parameters'] = instance.get_parameters_for(self.value_set_access.user)
+            data['parameters'] = instance.get_parameters_for(self.value_set_access)
         return data
 
 

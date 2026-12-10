@@ -1,3 +1,6 @@
+import csv
+import io
+import zipfile
 from datetime import timedelta
 
 from django.db import connection, transaction
@@ -2041,6 +2044,36 @@ class ExpansionHealthOwnerOrgReleaseTest(OCLAPITestCase):
                     self.assertEqual(data['health']['state'], HEALTHY)
                     self.assertNotIn(self.release.uri, str(data['health']))
 
+    def export_parameters(self, url, user):
+        """The parameters column of the CSV export at `url` for `user`"""
+        exports = {}
+
+        def upload(key, file_path=None, **kwargs):  # pylint: disable=unused-argument
+            with open(file_path, 'rb') as file:
+                exports[key] = file.read()
+        service = Mock(upload_file=upload, url_for=lambda key: 'https://exports.test/' + key)
+        with patch('core.common.utils.get_export_service', return_value=service):
+            data = self.get(url + '?csv=true', user)
+        with zipfile.ZipFile(io.BytesIO(exports[data['url'].removeprefix('https://exports.test/')])) as zip_file, \
+                zip_file.open(zip_file.namelist()[0]) as csv_file:
+            return [row['parameters'] for row in csv.DictReader(io.TextIOWrapper(csv_file, 'utf-8-sig'))]
+
+    def assert_parameters_shown(self, expansion, collection_version, entry, owner_sees=True):
+        for reader, can_view in ((self.owner, owner_sees), (self.outsider, False), (None, False)):
+            with self.subTest(reader=get(reader, 'username', 'anonymous')):
+                for data in (
+                        self.get(expansion.uri, reader),
+                        self.get(collection_version.uri + 'expansions/', reader)[0],
+                        self.get(collection_version.uri + 'expansions/?verbose=true', reader)[0]):
+                    if can_view:
+                        self.assertIn(entry, str(data['parameters']))
+                    else:
+                        self.assertNotIn(entry, str(data))
+                        self.assertNotIn(self.release.uri, str(data))
+                csv_parameters = self.export_parameters(collection_version.uri + 'expansions/', reader)
+                self.assertEqual(entry in str(csv_parameters), can_view)
+
+    @patch('core.common.models.delete_s3_objects', Mock())
     @patch('core.common.tasks.export_collection')
     def test_a_locked_seed_names_a_private_release_in_its_parameters_only_to_readers_who_can_view_it(self, _):
         self.org.members.add(self.owner)
@@ -2051,16 +2084,10 @@ class ExpansionHealthOwnerOrgReleaseTest(OCLAPITestCase):
         expansion = collection_v1.expansions.get()
         entry = f'{self.release.versioned_object_url}|{self.release.version}'
         self.assertIn(entry, expansion.parameters['system-version'])
-        for reader, can_view in ((self.owner, True), (self.outsider, False), (None, False)):
-            with self.subTest(reader=get(reader, 'username', 'anonymous')):
-                for data in (
-                        self.get(expansion.uri, reader),
-                        self.get(collection_v1.uri + 'expansions/', reader)[0],
-                        self.get(collection_v1.uri + 'expansions/?verbose=true', reader)[0]):
-                    if can_view:
-                        self.assertIn(entry, str(data['parameters']))
-                    else:
-                        self.assertNotIn(entry, str(data))
-                        self.assertNotIn(self.release.uri, str(data))
+        self.assert_parameters_shown(expansion, collection_v1, entry)
+
+        # gone, it no longer resolves: still named only to whom may know it
+        self.release.delete()
+        self.assert_parameters_shown(expansion, collection_v1, entry)
         expansion.refresh_from_db()
         self.assertIn(entry, expansion.parameters['system-version'])

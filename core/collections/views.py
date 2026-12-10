@@ -1038,6 +1038,21 @@ class CollectionVersionRetrieveUpdateDestroyView(CollectionBaseView, RetrieveAPI
 
 
 class ExpansionsCSVMixin:
+    @staticmethod
+    def get_csv_headers():
+        """The columns values() gives, as the export had them"""
+        return [field.attname for field in Expansion._meta.concrete_fields]  # pylint: disable=protected-access
+
+    def get_csv_rows(self, queryset):
+        """Its rows, with the parameters the reader may see (Expansion.get_parameters_for)"""
+        rows = list(queryset.values())
+        access = ValueSetViewAccess(self.request.user)
+        expansions = Expansion.objects.filter(
+            id__in=[row['id'] for row in rows]).select_related('collection_version').in_bulk()
+        for row in rows:
+            row['parameters'] = expansions[row['id']].get_parameters_for(access)
+        return rows
+
     def get_csv_field_serializers(self):
         access = ValueSetViewAccess(self.request.user)
         return {'health': lambda value: str(get_health_for(value, access)),
