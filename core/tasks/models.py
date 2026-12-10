@@ -520,6 +520,52 @@ def release_dropped_copy(sender=None, request=None, **kwargs):  # pylint: disabl
         sender.release_queued_lock(get(request, 'id'))
 
 
+class HandOffRequest(WorkerRequest):
+    def on_failure(self, exc_info, send_failed_event=True, return_ok=False):
+        """A lost worker's task that had handed off leaves its row to the tasks it handed it to."""
+        if self.task.has_handed_off(self.task_id):
+            Request.on_failure(self, exc_info, send_failed_event=send_failed_event, return_ok=return_ok)
+        else:
+            WorkerRequest.on_failure(self, exc_info, send_failed_event=send_failed_event, return_ok=return_ok)
+
+
+class HandOffTask(AsyncTask):  # pylint: disable=abstract-method
+    """
+    A task that can hand its Task row on to tasks it queued: when it returns HANDED_OFF, the row isn't ended here,
+    and stays STARTED for them to end. A row whose summary holds handoff_summary_key has been handed off: a delivery
+    of the task after that, or its lost worker, writes nothing to it, so the tasks it went to own it alone.
+    """
+    HANDED_OFF = 'handed_off'
+    Request = HandOffRequest
+    handoff_summary_key = None
+
+    def has_handed_off(self, task_id):
+        return bool(self.handoff_summary_key and task_id) and Task.objects.filter(
+            id=task_id, summary__has_key=self.handoff_summary_key).exists()
+
+    def before_start(self, task_id, args, kwargs):
+        with transaction.atomic():  # the row stays locked through the startup write, or the check that skips it
+            Task.objects.select_for_update().filter(id=task_id).first()
+            if self.has_handed_off(task_id):
+                return None
+            return super().before_start(task_id, args, kwargs)
+
+    def on_failure(self, exc, task_id, args, kwargs, einfo):  # pylint: disable=too-many-arguments
+        if not self.has_handed_off(task_id):
+            super().on_failure(exc, task_id, args, kwargs, einfo)
+
+    def on_success(self, retval, task_id, args, kwargs):
+        if retval != self.HANDED_OFF:
+            super().on_success(retval, task_id, args, kwargs)
+
+    def after_return(self, status, retval, task_id, args, kwargs, einfo):  # pylint: disable=too-many-arguments
+        if status == SUCCESS and retval == self.HANDED_OFF:
+            return
+        if status != SUCCESS and self.has_handed_off(task_id):
+            return
+        super().after_return(status, retval, task_id, args, kwargs, einfo)
+
+
 class QueueOnceCustomTask(QueueOnce, AsyncTask):  # pylint: disable=abstract-method
     def apply_async(self, args=None, kwargs=None, **options):
         if refuse('task', self.name):  # before its once lock is taken
