@@ -37,7 +37,7 @@ class TaskBriefSerializer(ModelSerializer):
             if import_task:  # its subtasks still run: once they end, the task has the import's result (import_finisher)
                 if instance.state in states.READY_STATES and instance.state not in states.EXCEPTION_STATES:
                     import_task.set_result(instance)
-                    instance.state = import_task.import_async_result.state
+                    instance.state = import_task.finisher_state
                     if instance.state not in states.READY_STATES:
                         instance.state = states.STARTED
                     if not instance.finished_at:

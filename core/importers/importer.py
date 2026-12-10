@@ -85,6 +85,7 @@ class ImportTaskSummary(BaseModel):
     deleted: int = 0
     existing: int = 0
     failed: int = 0
+    not_found: int = 0
     permission_denied: int = 0
     unchanged: int = 0
     failures: list = []
@@ -92,10 +93,11 @@ class ImportTaskSummary(BaseModel):
     dropped: dict | None = None
 
     COUNTS: ClassVar[tuple] = (
-        'processed', 'created', 'updated', 'deleted', 'existing', 'failed', 'permission_denied', 'unchanged')
+        'processed', 'created', 'updated', 'deleted', 'existing', 'failed', 'not_found', 'permission_denied',
+        'unchanged')
     RESULT_COUNTS: ClassVar[dict] = {
-        CREATED: 'created', UPDATED: 'updated', DELETED: 'deleted', PERMISSION_DENIED: 'permission_denied',
-        UNCHANGED: 'unchanged', EXISTS: 'existing'}
+        CREATED: 'created', UPDATED: 'updated', DELETED: 'deleted', NOT_FOUND: 'not_found',
+        PERMISSION_DENIED: 'permission_denied', UNCHANGED: 'unchanged', EXISTS: 'existing'}
 
     def add(self, results):
         """Counts the results of a subtask"""
@@ -116,17 +118,22 @@ class ImportTaskSummary(BaseModel):
         task_summary = task_summary if isinstance(task_summary, dict) else {}
         for key in self.COUNTS:
             setattr(self, key, getattr(self, key) + (task_summary.get(self.task_summary_key(key)) or 0))
+        self.dropped = task_summary.get('dropped') or self.dropped
 
     @staticmethod
     def task_summary_key(key):
         return 'exists' if key == 'existing' else key
 
     def to_task_summary(self):
-        """The summary a running import keeps on its task, as one without import_type does (notify_progress)"""
+        """
+        The summary a running import keeps on its task, as one without import_type does (notify_progress), with what a
+        seed dropped once its version subtask ended
+        """
         counts = {self.task_summary_key(key): getattr(self, key) for key in self.COUNTS}
         return {
             'total': self.total, 'processed': self.processed,
-            **{key: counts.get(key, 0) for key in BaseImporter.COUNTED_RESULTS}}
+            **{key: counts.get(key, 0) for key in BaseImporter.COUNTED_RESULTS},
+            **({'dropped': self.dropped} if self.dropped else {})}
 
 
 class ResourceKind:
@@ -234,12 +241,21 @@ class ImportTask(BaseModel):
         if import_async_result:
             self.import_task = import_async_result.as_tuple()
 
+    @cached_property
+    def finisher_state(self):
+        """import_finisher's state, read once: the result backend keeps no copy of a state that isn't final"""
+        return self.import_async_result.state if self.import_async_result else None
+
+    @property
+    def has_finisher_ended(self):
+        return self.finisher_state in states.READY_STATES
+
     @computed_field
     @property
     def time_finished(self) -> datetime:
         if self._time_finished:
             return self._time_finished
-        if self.import_async_result and self.import_async_result.ready():  # an import the previous finisher ended
+        if self.has_finisher_ended:  # an import the previous finisher ended
             self._time_finished = get(self.import_async_result.result, 'time_finished')
             return self._time_finished
         return None
@@ -251,7 +267,7 @@ class ImportTask(BaseModel):
     @computed_field
     @cached_property
     def summary(self) -> ImportTaskSummary:  # pylint: disable=too-many-branches
-        if not self._ending and self.import_async_result and self.import_async_result.ready() and \
+        if not self._ending and self.has_finisher_ended and \
                 get(self.import_async_result.result, 'final_summary'):  # the previous finisher's, while it's kept
             return ImportTaskSummary(**self.import_async_result.result['final_summary'])
         summary = self.initial_summary.model_copy(deep=True)
@@ -317,8 +333,8 @@ class ImportTask(BaseModel):
             return
         task.summary = {
             **{key: getattr(self.summary, key) for key in (
-                'total', 'processed', 'created', 'updated', 'deleted', 'failed', 'permission_denied', 'unchanged',
-                'dependencies')},
+                'total', 'processed', 'created', 'updated', 'deleted', 'failed', 'not_found', 'permission_denied',
+                'unchanged', 'dependencies')},
             'exists': self.summary.existing
         }
 
@@ -368,6 +384,7 @@ class ImportTask(BaseModel):
                f"Permission Denied: {summary.permission_denied} | " \
                f"Unchanged: {summary.unchanged} | Dependencies: {summary.dependencies} | " \
                f"Failed: {summary.failed} | " \
+               f"{f'Not Found: {summary.not_found} | ' if summary.not_found else ''}" \
                f"{f'Dropped: {summary.dropped} | ' if summary.dropped else ''}" \
                f"Time: {self.elapsed_seconds}secs | " \
                f"Failures: {failures} "

@@ -5664,14 +5664,12 @@ class ImportTaskTest(OCLTestCase):
 
     def test_time_finished_from_ready_import_async_result(self):
         import_task = ImportTask()
-        import_task.import_async_result = Mock(
-            ready=Mock(return_value=True), result={'time_finished': 'sometime'}
-        )
+        import_task.import_async_result = Mock(state=SUCCESS, result={'time_finished': 'sometime'})
         self.assertEqual(import_task.time_finished, 'sometime')
 
     def test_an_import_the_previous_finisher_ended_keeps_its_summary(self):
         import_task = ImportTask(subtask_ids=['a'])
-        import_task.import_async_result = Mock(ready=Mock(return_value=True), result={
+        import_task.import_async_result = Mock(state=SUCCESS, result={
             'time_finished': 'sometime', 'final_summary': {'total': 2, 'processed': 2, 'created': 2}})
 
         self.assertEqual((import_task.summary.processed, import_task.summary.created), (2, 2))
@@ -5684,7 +5682,7 @@ class ImportTaskTest(OCLTestCase):
         for subtask_ids, state in ((['a'], SUCCESS), (['a', 'b'], FAILURE)):  # all ended, or one never started
             lines = [[['Concept', '', 0, 2]], [['Mapping', '', 0, 1]]][:len(subtask_ids)]
             import_task = ImportTask(subtask_ids=subtask_ids, subtask_lines=lines)
-            import_task.import_async_result = Mock(ready=Mock(return_value=True), result={
+            import_task.import_async_result = Mock(state=SUCCESS, result={
                 'time_finished': 'sometime', 'final_summary': {'total': 2, 'processed': 2, 'created': 2}})
             task = Task.new(username='ocladmin', state=SUCCESS)
 
@@ -5696,7 +5694,7 @@ class ImportTaskTest(OCLTestCase):
 
     def test_time_finished_of_a_lost_finisher(self):
         import_task = ImportTask()
-        import_task.import_async_result = Mock(ready=Mock(return_value=True), result=WorkerLostError('Lost'))
+        import_task.import_async_result = Mock(state=FAILURE, result=WorkerLostError('Lost'))
 
         self.assertIsNone(import_task.time_finished)
         self.assertEqual(import_task.summary.processed, 0)
@@ -5891,7 +5889,7 @@ class ImportTypeTasksTest(OCLTestCase):
         self.assertIsNotNone(data['finished_at'])
         self.assertEqual(data['summary'], {
             'total': 4, 'processed': 4, 'created': 1, 'updated': 0, 'deleted': 0, 'exists': 0, 'failed': 0,
-            'permission_denied': 0, 'unchanged': 3, 'dependencies': ANY})
+            'not_found': 0, 'permission_denied': 0, 'unchanged': 3, 'dependencies': ANY})
         self.assertEqual(data['result']['summary']['dropped'], {'concepts': 1, 'mappings': 0})
         self.assertIn('Processed: 4/4', data['report'])
         self.assertIn("Dropped: {'concepts': 1, 'mappings': 0}", data['report'])
@@ -5909,7 +5907,7 @@ class ImportTypeTasksTest(OCLTestCase):
         self.assertEqual(data['state'], FAILURE)
         self.assertEqual(data['summary'], {
             'total': 8, 'processed': 6, 'created': 4, 'updated': 0, 'deleted': 0, 'exists': 0, 'failed': 2,
-            'permission_denied': 0, 'unchanged': 0, 'dependencies': ANY})
+            'not_found': 0, 'permission_denied': 0, 'unchanged': 0, 'dependencies': ANY})
         self.assertEqual(task.json_result['summary']['failures'], [
             'Concept 3 to 4 may not have been imported, due to: '
             'Worker exited prematurely: signal 9 (SIGKILL) Job: 1.',
@@ -5951,18 +5949,21 @@ class ImportTypeTasksTest(OCLTestCase):
         importer = BulkImportInline('', 'ocladmin', False, input_list=[{'type': 'noop'}])
         importer.self_task_id = old.id
         importer.set_task()
-        importer.total, importer.processed = 5, 2
+        importer.total, importer.processed, importer.not_found = 5, 1, [{'type': 'Concept', 'id': 'X'}]
         importer.notify_progress(force=True)
         old.refresh_from_db()
+        ImportTask.add_progress(task.id, [NOT_FOUND])  # a subtask's delete of a missing resource
+        task.refresh_from_db()
         summary = dict(task.summary)
 
         data = TaskListSerializer(task).data
 
-        self.assertEqual(set(summary), set(old.summary))
+        self.assertEqual(set(summary), {*old.summary, 'dropped'})  # with what the seed dropped
         self.assertEqual((data['state'], data['summary']), (STARTED, summary))
-        self.assertEqual((summary['total'], summary['processed'], summary['created']), (5, 5, 5))
+        self.assertEqual((summary['total'], summary['processed'], summary['created']), (5, 6, 5))
+        self.assertEqual((summary['not_found'], summary['failed']), (dict(old.summary)['not_found'], 0))
 
-    def test_a_seeding_import_keeps_the_finisher_s_summary_once_it_ends(self):
+    def test_a_seeding_import_reports_what_it_dropped_as_it_runs_and_keeps_the_finisher_s_summary(self):
         self.run_import(self.get_lines(['A', 'B', 'C'], 'v1'))
         task = self.run_import(self.get_lines(['A', 'B'], 'v2')[1:], finish=False)
 
@@ -5970,7 +5971,8 @@ class ImportTypeTasksTest(OCLTestCase):
 
         self.assertEqual((running['state'], running['summary']), (STARTED, {
             'total': 4, 'processed': 4, 'created': 1, 'updated': 0, 'deleted': 0, 'invalid': 0, 'failed': 0,
-            'exists': 0, 'not_found': 0, 'permission_denied': 0, 'unchanged': 3}))
+            'exists': 0, 'not_found': 0, 'permission_denied': 0, 'unchanged': 3,
+            'dropped': {'concepts': 1, 'mappings': 0}}))
         self.finisher()
         ImportTask.add_progress(task.id, [CREATED])  # a subtask's message delivered again
         self.results.clear()
@@ -5978,7 +5980,7 @@ class ImportTypeTasksTest(OCLTestCase):
         data = TaskListSerializer(task).data
         self.assertEqual((data['state'], data['summary']), (SUCCESS, {
             'total': 4, 'processed': 4, 'created': 1, 'updated': 0, 'deleted': 0, 'exists': 0, 'failed': 0,
-            'permission_denied': 0, 'unchanged': 3, 'dependencies': ANY}))
+            'not_found': 0, 'permission_denied': 0, 'unchanged': 3, 'dependencies': ANY}))
         self.assertIsNotNone(data['finished_at'])
         self.assertIn("Dropped: {'concepts': 1, 'mappings': 0}", data['message'])
 
