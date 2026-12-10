@@ -102,7 +102,7 @@ class ReposExactMatchSearchTest(OCLAPITestCase):
         SourceDocument.init()
 
         ciel = OrganizationFactory(mnemonic='CIEL')
-        user = UserProfileFactory(username='ciel-fan')
+        self.user = user = UserProfileFactory(username='ciel-fan')
         OrganizationSourceFactory(
             organization=ciel, mnemonic='CIEL', name='CIEL', canonical_url='https://CIELterminology.org')
         OrganizationCollectionFactory(
@@ -132,6 +132,17 @@ class ReposExactMatchSearchTest(OCLAPITestCase):
             self.assertCountEqual(ranked[4:], ['ciel-fan/CIEL-Test', 'ciel-fan/ciel-copy', 'CIEL/starter-set'])
 
         self.assertEqual(self.get_ranked('/repos/', q='CIEL Dictionary')[0], 'sehatapp/CIEL')
+        self.assertEqual(
+            self.get_ranked('/repos/', q='CIEL', sortDesc='_score,name')[:4],
+            ['CIEL/CIEL', 'medx/CIEL', 'sehatapp/CIEL', 'ciel-fan/ciel-dict'])
+
+    def test_a_name_with_an_apostrophe(self):
+        SourceDocument().update([
+            UserSourceFactory(user=self.user, mnemonic='womens-health', name="Women's Health"),
+            UserSourceFactory(user=self.user, mnemonic='whr', name='Womens Health Registry'),
+        ])
+
+        self.assertEqual(self.get_ranked('/repos/', q="Women's Health")[0], 'ciel-fan/womens-health')
 
     def test_sources_and_collections_search_rank_exact_matches_first(self):
         ranked = self.get_ranked('/sources/', q='CIEL')

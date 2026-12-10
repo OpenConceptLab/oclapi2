@@ -400,6 +400,29 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
             match_word_fields_map,
         ), fields
 
+    def get_repo_exact_match_criterion(self):
+        """
+        Points that rank a repository whose id or name is exactly the search string (any case) above every partial
+        match: an exact id first, then an exact name, then an owner of that name too, so "CIEL" puts CIEL/CIEL first
+        (OpenConceptLab/ocl_issues#3111). Sources and collections are scored in separate indexes, so their raw scores
+        can't settle it. The points are far above the raw repository scores seen on production (the largest about
+        4,700), so the tiers don't mix, and the raw score orders the repositories within each one. The search string
+        is compared as typed and without its quotes, so a name with an apostrophe matches too.
+        """
+        values = list(dict.fromkeys([self.get_raw_search_string(), self.get_search_string(lower=False, decode=False)]))
+
+        def exact(field):
+            return Q('bool', should=[
+                Q('term', **{field: {'value': value, 'case_insensitive': True}}) for value in values])
+
+        exact_id, exact_name = exact('_mnemonic'), exact('_name')
+        owner_too = Q('bool', filter=[exact('owner'), Q('bool', should=[exact_id, exact_name])])
+        return Q('bool', should=[
+            Q('constant_score', filter=exact_id, boost=40000),
+            Q('constant_score', filter=exact_name, boost=20000),
+            Q('constant_score', filter=owner_too, boost=10000),
+        ])
+
     def get_declared_property_types(self):
         return get(self, 'parent_resource.property_types') or {}
 
@@ -1456,6 +1479,8 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
 
         if has_search_string:
             criterion, fields = self.get_exact_search_criterion()
+            if self.is_repo_document_model() or self.is_concept_container_document_model():
+                criterion |= self.get_repo_exact_match_criterion()
 
             if not exclude_wildcard:
                 wildcard_search_criterion, wildcard_search_fields = self.get_wildcard_search_criterion()
@@ -1488,14 +1513,12 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         results = self.__apply_scope_filters(results)
 
         sort_attrs = self._get_sort_attribute()
-        sorts_by_score = not sort_attrs or (
-            '_score' in get(sort_attrs, '0', {}) and get(sort_attrs, '0._score.order') == 'desc'
-        )
-        if has_search_string and sorts_by_score and (
-                self.is_repo_document_model() or self.is_concept_container_document_model()
+        if has_search_string and self.is_concept_document() and (
+                not sort_attrs or (
+                    '_score' in get(sort_attrs, '0', {}) and
+                    get(sort_attrs, '0._score.order') == 'desc'
+                )
         ):
-            results = results.extra(rescore=self.get_repo_exact_match_rescore())
-        if has_search_string and self.is_concept_document() and sorts_by_score:
             search_str = self.get_search_string(lower=False)
             results = results.extra(
                 rescore={
@@ -1531,47 +1554,6 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         results = self.scope_map_codes(
             results.source(excludes=['_synonyms_embeddings', '_embeddings']), self.map_codes_release)
         return results.sort(*sort_attrs) if sort else results
-
-    def get_repo_exact_match_rescore(self):
-        """
-        Ranks a repository whose id or name is exactly the search string (any case) above every partial match: an
-        exact id first, then an exact name, then an owner of that name too, so "CIEL" puts CIEL/CIEL first
-        (OpenConceptLab/ocl_issues#3111). Sources and collections are scored in separate indexes, so their raw scores
-        can't settle it. The weight is far above the raw repository scores seen on production (the largest about 4,700),
-        so the tiers don't mix, and the raw score orders the repositories within each one.
-        """
-        search_str = self.get_search_string(lower=False, decode=False)
-
-        def exact(field):
-            return {'term': {field: {'value': search_str, 'case_insensitive': True}}}
-
-        def points(criteria, boost):
-            return {'constant_score': {'filter': criteria, 'boost': boost}}
-
-        owner_and_exact = {
-            'bool': {
-                'filter': [exact('owner')],
-                'should': [exact('_mnemonic'), exact('_name')],
-                'minimum_should_match': 1
-            }
-        }
-        return {
-            'window_size': 400,
-            'query': {
-                'score_mode': 'total',
-                'query_weight': 1.0,
-                'rescore_query_weight': 10000.0,
-                'rescore_query': {
-                    'bool': {
-                        'should': [
-                            points(exact('_mnemonic'), 4.0),
-                            points(exact('_name'), 2.0),
-                            points(owner_and_exact, 1.0),
-                        ]
-                    }
-                }
-            }
-        }
 
     def get_mandatory_words_criteria(self):
         criterion = None
