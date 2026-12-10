@@ -426,6 +426,22 @@ class TestChangelogMarkdownGeneratorConceptsSection(SimpleTestCase):
         md = ChangelogMarkdownGenerator(data).generate()
         self.assertIn('### Retired', md)
 
+    def test_unretired_section(self):
+        """Retired in the older version and active in the newer: counted with the additions, shown on its own"""
+        data = _make_data(
+            concepts={'changed_unretired': {'c3': {'id': 'c3', 'display_name': 'Back in use'}}},
+            mappings={'changed_unretired': {'m1': _make_mapping('m1', 'c9', 'x')}},
+        )
+        md = ChangelogMarkdownGenerator(data).generate()
+        overview_line = [line for line in md.splitlines() if line.startswith('| Concepts |')][0]
+        self.assertTrue(overview_line.endswith('| 1 | 0 | 0 |'), overview_line)
+        self.assertIn('| Unretired concepts | 1 |', md)
+        self.assertIn('  - [Unretired](#concepts-unretired)', md)
+        self.assertIn('*Concepts: 1 unretirement.*', md)
+        self.assertIn('### Unretired', md)
+        self.assertIn('#c3', md)
+        self.assertIn('  - [Updated](#mappings-updated)', md)
+
     def test_empty_concepts_section_omitted(self):
         data = _make_data()
         md = ChangelogMarkdownGenerator(data).generate()
@@ -437,6 +453,122 @@ class TestChangelogMarkdownGeneratorConceptsSection(SimpleTestCase):
         })
         md = ChangelogMarkdownGenerator(data).generate()
         self.assertIn('A\\|B name', md)
+
+
+class TestChangelogMarkdownGeneratorRetirement(SimpleTestCase):
+    @staticmethod
+    def _rows(md, text):
+        return [line for line in md.splitlines() if line.startswith('|') and text in line]
+
+    def test_retired_rows_are_marked_outside_the_retired_section(self):
+        data = _make_data(
+            concepts={
+                'new': {'c1': {'id': 'c1', 'display_name': 'Enters retired', 'retired': True}},
+                'changed_retired': {'c2': {'id': 'c2', 'display_name': 'Retired now', 'retired': True}},
+            },
+            mappings={'new': {'m1': {**_make_mapping('m1', 'c9', 'x'), 'retired': True}}},
+        )
+        md = ChangelogMarkdownGenerator(data).generate()
+        self.assertIn('| Enters retired *(retired)* |', md)
+        self.assertIn('| Retired now |', md)
+        self.assertEqual(len(self._rows(md, '[SAME-AS] CIEL:x *(retired)* |')), 1)
+
+    def test_a_mapping_retired_or_back_in_use_with_the_same_target_is_listed(self):
+        def enriched(mapping, retired=False):
+            return {
+                **mapping, 'external_id': None, 'prev_to_concept': mapping['to_concept'], 'prev_to_source': None,
+                'prev_map_type': mapping['map_type'], **({'retired': True} if retired else {})}
+        data = _make_data(
+            concepts={'changed_minor': {'c1': {
+                'id': 'c1', 'display_name': 'A', 'names': [], 'prev_names': [],
+                'mappings': {'changed_retired': [enriched(_make_mapping('m2', 'c1', 'y'), retired=True)]}}}},
+            mappings={'changed_unretired': {'m1': enriched(_make_mapping('m1', 'c9', 'x'))}},
+        )
+        md = ChangelogMarkdownGenerator(data).generate()
+        self.assertEqual(len(self._rows(md, '| [SAME-AS] CIEL:x *(retired)* | [SAME-AS] CIEL:x |')), 1)
+        self.assertEqual(len(self._rows(md, '| [SAME-AS] CIEL:y | [SAME-AS] CIEL:y *(retired)* |')), 1)
+
+    def test_the_overview_counts_active_concepts(self):
+        data = _make_data(concepts={
+            'new': {'c1': {'id': 'c1', 'retired': True}, 'c2': {'id': 'c2'}},
+            'removed': {'c3': {'id': 'c3', 'retired': True}},
+        })
+        md = ChangelogMarkdownGenerator(data).generate()
+        overview_line = [line for line in md.splitlines() if line.startswith('| Concepts |')][0]
+        self.assertTrue(overview_line.endswith('| 1 | 0 | 0 |'), overview_line)
+
+    def test_a_mapping_known_only_by_its_id_is_listed_by_it(self):
+        data = _make_data(mappings={'removed': {'m7': {'id': 'm7', 'retired': True}}})
+        md = ChangelogMarkdownGenerator(data).generate()
+        self.assertEqual(len(self._rows(md, '|  | m7 *(retired)* |')), 1)
+
+    def test_a_previous_target_source_that_was_null_stays_null(self):
+        mapping = {
+            **_make_mapping('m1', 'c9', 'x', to_source='/orgs/WHO/sources/ICD-10/'),
+            'external_id': None, 'prev_to_concept': 'x', 'prev_to_source': None, 'prev_map_type': 'SAME-AS'}
+        md = ChangelogMarkdownGenerator(_make_data(mappings={'changed_unretired': {'m1': mapping}})).generate()
+        self.assertEqual(len(self._rows(md, '| [SAME-AS] CIEL:x *(retired)* | [SAME-AS] ICD-10:x |')), 1)
+
+    def test_the_overview_counts_active_mappings(self):
+        data = _make_data(mappings={
+            'new': {'m1': {**_make_mapping('m1', 'c9', 'x'), 'retired': True}, 'm2': _make_mapping('m2', 'c9', 'y')},
+            'removed': {'m3': {**_make_mapping('m3', 'c9', 'z'), 'retired': True}},
+        })
+        md = ChangelogMarkdownGenerator(data).generate()
+        overview_line = [line for line in md.splitlines() if line.startswith('| Mappings |')][0]
+        self.assertTrue(overview_line.endswith('| 1 | 0 | 0 |'), overview_line)
+
+    def test_a_changed_mapping_known_only_by_its_id_is_listed_by_it(self):
+        data = _make_data(
+            concepts={'new': {'c1': {'id': 'c1', 'names': []}}},  # enriched
+            mappings={'changed_major': {'m7': {'id': 'm7', 'retired': True}}})
+        md = ChangelogMarkdownGenerator(data).generate()
+        self.assertEqual(len(self._rows(md, '| m7 *(retired)* | m7 *(retired)* |')), 1)
+
+    def test_retired_mappings_alone_make_a_changelog_enriched(self):
+        mapping = {**_make_mapping('m1', 'c9', 'x'), 'external_id': None, 'prev_to_concept': 'w'}
+        md = ChangelogMarkdownGenerator(_make_data(mappings={'changed_unretired': {'m1': mapping}})).generate()
+        self.assertNotIn('without enrichment data', md)
+
+    def test_a_change_is_claimed_only_for_details_the_older_revision_shows(self):
+        data = _make_data(concepts={'changed_major': {'c1': {
+            'id': 'c1', 'display_name': 'A', 'concept_class': 'Finding', 'prev_concept_class': 'Diagnosis',
+            'names': [{'external_id': 'n1', 'name': 'A', 'type': 'FULLY_SPECIFIED', 'locale': 'en'}],
+            'descriptions': [{'description': 'Now', 'type': 'Definition', 'locale': 'en'}],
+        }}})
+        md = ChangelogMarkdownGenerator(data).generate()
+        self.assertEqual(len(self._rows(md, '| Finding | Metadata |')), 1)
+
+    def test_a_changed_concept_whose_older_revision_is_unknown_is_still_listed(self):
+        data = _make_data(concepts={
+            'new': {'c0': {'id': 'c0', 'names': []}},  # enriched
+            'changed_minor': {'c1': {'id': 'c1', 'display_name': 'A'}},
+        })
+        md = ChangelogMarkdownGenerator(data).generate()
+        self.assertIn('### Updated (Minor)', md)
+
+    def test_names_are_compared_only_when_the_older_revisions_are_known(self):
+        data = _make_data(concepts={'changed_unretired': {'c1': {
+            'id': 'c1', 'display_name': 'Back',
+            'names': [{'external_id': 'n1', 'name': 'Hemoglobin', 'type': 'FULLY_SPECIFIED', 'locale': 'en'}],
+            'descriptions': [{'description': 'Now', 'type': 'Definition', 'locale': 'en'}],
+        }}})
+        md = ChangelogMarkdownGenerator(data).generate()
+        self.assertIn('### Unretired', md)
+        self.assertNotIn('## Names', md)
+        self.assertNotIn('## Descriptions', md)
+
+    def test_names_of_a_concept_back_in_use_are_compared_with_its_older_revision(self):
+        data = _make_data(concepts={'changed_unretired': {'c1': {
+            'id': 'c1', 'display_name': 'Back',
+            'names': [{'external_id': 'n1', 'name': 'Hemoglobin', 'type': 'FULLY_SPECIFIED', 'locale': 'en'}],
+            'prev_names': [{'external_id': 'n1', 'name': 'Haemoglobin', 'type': 'FULLY_SPECIFIED', 'locale': 'en'}],
+            'descriptions': [{'description': 'Now', 'type': 'Definition', 'locale': 'en'}],
+            'prev_descriptions': [{'description': 'Then', 'type': 'Definition', 'locale': 'en'}],
+        }}})
+        md = ChangelogMarkdownGenerator(data).generate()
+        self.assertEqual(len(self._rows(md, '| Haemoglobin | Hemoglobin |')), 1)
+        self.assertEqual(len(self._rows(md, '| Then | Now |')), 1)
 
 
 class TestChangelogMarkdownGeneratorNamesSection(SimpleTestCase):
