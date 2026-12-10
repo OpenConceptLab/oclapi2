@@ -226,13 +226,14 @@ class Task(models.Model):
 
     @classmethod
     def on_success(cls, retval, task_id, args, kwargs):
-        task = cls.objects.filter(id=task_id).first()
-        if not task:
-            return
-        task.result = json.dumps(retval, default=str) if retval else None
-        task.state = SUCCESS
-        task.finished_at = timezone.now()
-        task.save_common(args, kwargs)
+        with transaction.atomic():  # an import's subtasks can add to its summary meanwhile (ImportTask.add_progress)
+            task = cls.objects.select_for_update().filter(id=task_id).first()
+            if not task:
+                return
+            task.result = json.dumps(retval, default=str) if retval else None
+            task.state = SUCCESS
+            task.finished_at = timezone.now()
+            task.save_common(args, kwargs)
 
     @property
     def child_tasks(self):

@@ -33,7 +33,7 @@ class TaskBriefSerializer(ModelSerializer):
 
     def to_representation(self, instance):
         if instance.result_all:  # If the task completed, determine if there is an import task
-            import_task = ImportTask.import_task_from_json(instance.result_all)
+            import_task = ImportTask.import_task_of(instance)
             if import_task:  # its subtasks still run: once they end, the task has the import's result (import_finisher)
                 if instance.state in states.READY_STATES and instance.state not in states.EXCEPTION_STATES:
                     import_task.set_result(instance)

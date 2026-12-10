@@ -5,6 +5,7 @@ import shutil
 from datetime import datetime
 from functools import cached_property
 from itertools import chain, zip_longest
+from typing import ClassVar
 
 import tarfile
 import tempfile
@@ -90,6 +91,44 @@ class ImportTaskSummary(BaseModel):
     dependencies: list = []
     dropped: dict | None = None
 
+    COUNTS: ClassVar[tuple] = (
+        'processed', 'created', 'updated', 'deleted', 'existing', 'failed', 'permission_denied', 'unchanged')
+    RESULT_COUNTS: ClassVar[dict] = {
+        CREATED: 'created', UPDATED: 'updated', DELETED: 'deleted', PERMISSION_DENIED: 'permission_denied',
+        UNCHANGED: 'unchanged', EXISTS: 'existing'}
+
+    def add(self, results):
+        """Counts the results of a subtask"""
+        for result in results:
+            if isinstance(result, dict):
+                self.dropped = result.get('dropped', self.dropped)
+                continue
+            self.processed += 1
+            key = self.RESULT_COUNTS.get(result) if isinstance(result, int) else None
+            if key:
+                setattr(self, key, getattr(self, key) + 1)
+            else:
+                self.failed += 1
+                self.failures.append(result)
+
+    def add_counts(self, task_summary):
+        """Adds the counts of a task's summary, as to_task_summary gives them"""
+        task_summary = task_summary if isinstance(task_summary, dict) else {}
+        for key in self.COUNTS:
+            setattr(self, key, getattr(self, key) + (task_summary.get(self.task_summary_key(key)) or 0))
+        self.dropped = task_summary.get('dropped') or self.dropped
+
+    @staticmethod
+    def task_summary_key(key):
+        return 'exists' if key == 'existing' else key
+
+    def to_task_summary(self):
+        """In the shape of a legacy import's task summary"""
+        summary = {self.task_summary_key(key): getattr(self, key) for key in ('total', *self.COUNTS, 'dependencies')}
+        if self.dropped:
+            summary['dropped'] = self.dropped
+        return summary
+
 
 class ResourceKind:
     """
@@ -151,6 +190,7 @@ class ImportTask(BaseModel):
     _ready_subtasks: int = PrivateAttr(default=0)  # counted with the summary, as is whether one of them failed
     _has_failed_subtask: bool = PrivateAttr(default=False)
     _ending: bool = PrivateAttr(default=False)  # finish() counts the subtasks, whatever an earlier finisher returned
+    _progress: dict = PrivateAttr(default=None)  # the summary on its task, which its subtasks add to as they end
 
     @staticmethod
     def import_task_from_async_result(async_result: AsyncResult):
@@ -163,6 +203,14 @@ class ImportTask(BaseModel):
         if get(result_json, 'import_task', None):
             return ImportTask(**result_json)
         return None
+
+    @staticmethod
+    def import_task_of(task):
+        """The import a task runs, with the progress its subtasks recorded on it, else None"""
+        import_task = ImportTask.import_task_from_json(task.result_all)
+        if import_task:
+            import_task._progress = task.summary  # pylint: disable=protected-access
+        return import_task
 
     @property
     def import_async_result(self):
@@ -207,50 +255,46 @@ class ImportTask(BaseModel):
         if not self._ending and self.import_async_result and self.import_async_result.ready() and \
                 get(self.import_async_result.result, 'final_summary'):  # the previous finisher's, while it's kept
             return ImportTaskSummary(**self.import_async_result.result['final_summary'])
-        summary = self.initial_summary.copy()
+        summary = self.initial_summary.model_copy(deep=True)
 
         if not self.import_async_result:
+            return summary
+        if not self._ending:  # counted as each subtask ended, in any order (add_progress)
+            summary.add_counts(self._progress)
             return summary
 
         for task_id, lines in zip_longest(self.subtask_ids, self.subtask_lines, fillvalue=()):
             child = AsyncResult(task_id)
-            if child.ready():
-                self._ready_subtasks += 1
-                results = child.result
-                if isinstance(results, Exception):  # its worker was lost, say, so nothing says what it imported
-                    self._has_failed_subtask = True
-                    count = sum(end - start for _, _, start, end in lines)
-                    summary.processed += count
-                    summary.failed += count
-                    summary.failures.append(
-                        f'{self.name_lines(lines) or "Some lines"} may not have been imported, due to: {results}')
-                    continue
-                if not isinstance(results, list):
-                    results = [child.result]
-
-                for result in results:
-                    if isinstance(result, dict):
-                        summary.dropped = result.get('dropped', summary.dropped)
-                        continue
-                    summary.processed += 1
-                    if result == CREATED:
-                        summary.created += 1
-                    elif result == UPDATED:
-                        summary.updated += 1
-                    elif result == DELETED:
-                        summary.deleted += 1
-                    elif result == PERMISSION_DENIED:
-                        summary.permission_denied += 1
-                    elif result == UNCHANGED:
-                        summary.unchanged += 1
-                    elif result == EXISTS:
-                        summary.existing += 1
-                    else:
-                        summary.failed += 1
-                        summary.failures.append(result)
-            else:
-                break  # inspect further only if the current one is ready
+            if not child.ready():
+                break  # a later group wasn't scheduled: the lines from here on weren't imported
+            self._ready_subtasks += 1
+            results = child.result
+            if isinstance(results, Exception):  # its worker was lost, say, so nothing says what it imported
+                self._has_failed_subtask = True
+                count = sum(end - start for _, _, start, end in lines)
+                summary.processed += count
+                summary.failed += count
+                summary.failures.append(
+                    f'{self.name_lines(lines) or "Some lines"} may not have been imported, due to: {results}')
+                continue
+            summary.add(results if isinstance(results, list) else [results])
         return summary
+
+    @staticmethod
+    def add_progress(import_task_id, results):
+        """
+        Adds a subtask's results to the summary on its import's task as it ends, so a poll reads no subtask's result.
+        The row's lock keeps the counts of subtasks that end together. import_finisher counts them all again.
+        """
+        with transaction.atomic():
+            task = Task.objects.select_for_update().filter(id=import_task_id).first()
+            import_task = ImportTask.import_task_from_json(task.result_all) if task else None
+            if not import_task or task.state == states.REVOKED:
+                return  # ended: its final summary stays
+            summary = import_task.initial_summary
+            summary.add_counts(task.summary)
+            summary.add(results)
+            Task.objects.filter(id=task.id).update(summary=summary.to_task_summary())
 
     @staticmethod
     def name_lines(lines):
@@ -269,12 +313,7 @@ class ImportTask(BaseModel):
         """The import's result so far, as the fields of its task. Nothing is saved."""
         task.result = self.model_dump_json(include={'json', 'report', 'detailed_summary'})
         task.finished_at = self.time_finished
-        task.summary = {
-            **{key: getattr(self.summary, key) for key in (
-                'total', 'processed', 'created', 'updated', 'deleted', 'failed', 'permission_denied', 'unchanged',
-                'dependencies')},
-            'exists': self.summary.existing
-        }
+        task.summary = self.summary.to_task_summary()
 
     def finish(self, task):
         """
@@ -628,11 +667,13 @@ class Importer:
                 subtask_ids.append(subtask_id)
                 args = (group_task['path'], group_task['username'], group_task['owner_type'], group_task['owner'],
                         group_task['resource_type'], group_task['files'], self.index)
+                is_version = self.isolated_version and group_task['resource_type'] == 'Source Version'
                 if self.isolated_version:
-                    is_version = group_task['resource_type'] == 'Source Version'
                     args = (*args, True, is_version, *((previous_subtask_ids, self.task_id) if is_version else ()))
                 # sent only when false, so a worker of an older release isn't sent an argument it doesn't know
                 kwargs = {} if self.update_if_exists else {'update_if_exists': False}
+                if self.task_id and not is_version:  # so it adds its results to the import's summary as it ends
+                    kwargs['import_task_id'] = self.task_id
                 group_tasks.append(bulk_import_subtask.si(*args, **kwargs).set(task_id=subtask_id))
             if len(group_tasks) == 1:  # Prevent celery from converting group to a single task
                 group_tasks.append(bulk_import_subtask_empty.si())
@@ -988,6 +1029,11 @@ class ImporterSubtask:
             results.append({'seen': {
                 **{key: sorted(value) for key, value in self.seen.items()}, 'hierarchy': self.assigned_hierarchy,
                 'superseded': self.indexer.deferred_superseded_ids}})
+        if self.import_task_id:
+            try:
+                ImportTask.add_progress(self.import_task_id, results)
+            except Exception as ex:  # pylint: disable=broad-except
+                logger.exception('Failed to record the progress of import %s due to %s', self.import_task_id, ex)
         return results
 
     def collect_hierarchy_map(self, temp, is_zipped, is_tarred):
