@@ -3489,7 +3489,11 @@ class SourceVersionsChangelogViewTest(OCLAPITestCase):
                             'concept_class': 'Diagnosis',
                             'datatype': 'None',
                             'names': [],
-                            'descriptions': []
+                            'descriptions': [],
+                            'prev_names': [],
+                            'prev_descriptions': [],
+                            'prev_concept_class': 'Diagnosis',
+                            'prev_datatype': 'None',
                         }
                     },
                     'changed_major': {
@@ -3575,7 +3579,10 @@ class SourceVersionsChangelogViewTest(OCLAPITestCase):
                             'to_source': None,
                             'map_type': 'SAME-AS',
                             'retired': True,
-                            'external_id': None
+                            'external_id': None,
+                            'prev_to_concept': mapping3.to_concept.mnemonic,
+                            'prev_to_source': None,
+                            'prev_map_type': 'SAME-AS',
                         }
                     },
                     'changed_major': {

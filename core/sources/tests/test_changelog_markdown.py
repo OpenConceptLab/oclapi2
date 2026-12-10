@@ -455,6 +455,52 @@ class TestChangelogMarkdownGeneratorConceptsSection(SimpleTestCase):
         self.assertIn('A\\|B name', md)
 
 
+class TestChangelogMarkdownGeneratorRetirement(SimpleTestCase):
+    @staticmethod
+    def _rows(md, text):
+        return [line for line in md.splitlines() if line.startswith('|') and text in line]
+
+    def test_retired_rows_are_marked_outside_the_retired_section(self):
+        data = _make_data(
+            concepts={
+                'new': {'c1': {'id': 'c1', 'display_name': 'Enters retired', 'retired': True}},
+                'changed_retired': {'c2': {'id': 'c2', 'display_name': 'Retired now', 'retired': True}},
+            },
+            mappings={'new': {'m1': {**_make_mapping('m1', 'c9', 'x'), 'retired': True}}},
+        )
+        md = ChangelogMarkdownGenerator(data).generate()
+        self.assertIn('| Enters retired *(retired)* |', md)
+        self.assertIn('| Retired now |', md)
+        self.assertEqual(len(self._rows(md, '[SAME-AS] CIEL:x *(retired)* |')), 1)
+
+    def test_a_mapping_retired_or_back_in_use_with_the_same_target_is_listed(self):
+        def enriched(mapping, retired=False):
+            return {
+                **mapping, 'external_id': None, 'prev_to_concept': mapping['to_concept'], 'prev_to_source': None,
+                'prev_map_type': mapping['map_type'], **({'retired': True} if retired else {})}
+        data = _make_data(
+            concepts={'changed_minor': {'c1': {
+                'id': 'c1', 'display_name': 'A', 'names': [], 'prev_names': [],
+                'mappings': {'changed_retired': [enriched(_make_mapping('m2', 'c1', 'y'), retired=True)]}}}},
+            mappings={'changed_unretired': {'m1': enriched(_make_mapping('m1', 'c9', 'x'))}},
+        )
+        md = ChangelogMarkdownGenerator(data).generate()
+        self.assertEqual(len(self._rows(md, '| [SAME-AS] CIEL:x *(retired)* | [SAME-AS] CIEL:x |')), 1)
+        self.assertEqual(len(self._rows(md, '| [SAME-AS] CIEL:y | [SAME-AS] CIEL:y *(retired)* |')), 1)
+
+    def test_names_of_a_concept_back_in_use_are_compared_with_its_older_revision(self):
+        data = _make_data(concepts={'changed_unretired': {'c1': {
+            'id': 'c1', 'display_name': 'Back',
+            'names': [{'external_id': 'n1', 'name': 'Hemoglobin', 'type': 'FULLY_SPECIFIED', 'locale': 'en'}],
+            'prev_names': [{'external_id': 'n1', 'name': 'Haemoglobin', 'type': 'FULLY_SPECIFIED', 'locale': 'en'}],
+            'descriptions': [{'description': 'Now', 'type': 'Definition', 'locale': 'en'}],
+            'prev_descriptions': [{'description': 'Then', 'type': 'Definition', 'locale': 'en'}],
+        }}})
+        md = ChangelogMarkdownGenerator(data).generate()
+        self.assertEqual(len(self._rows(md, '| Haemoglobin | Hemoglobin |')), 1)
+        self.assertEqual(len(self._rows(md, '| Then | Now |')), 1)
+
+
 class TestChangelogMarkdownGeneratorNamesSection(SimpleTestCase):
     def _data_with_names(self):
         return _make_data(concepts={

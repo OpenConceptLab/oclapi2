@@ -3334,6 +3334,36 @@ class RetiredMemberCompareTest(OCLTestCase):
             Expansion.compare(self.expansion1, self.expansion2, 3),
             Expansion.changelog(self.expansion1, self.expansion2, 2))
 
+    def test_a_retired_or_unretired_row_has_its_older_revisions_details(self):
+        changelog = Source.changelog(self.version1, self.version2, 4)
+        for key, mnemonic in (('changed_retired', 'retired'), ('changed_unretired', 'unretired')):
+            with self.subTest(key):
+                self.assertIn('prev_names', changelog['concepts'][key][mnemonic])
+                self.assertEqual(changelog['mappings'][key][mnemonic]['prev_map_type'], 'SAME-AS')
+
+    def test_a_retired_concept_whose_mappings_alone_changed_is_marked_retired(self):
+        concept = self.version1.concepts.get(mnemonic='stays-retired')
+        mapping = MappingFactory(parent=concept.parent, from_concept=concept, mnemonic='from-retired')
+        changed = MappingFactory(
+            parent=concept.parent, from_concept=concept, to_concept=mapping.to_concept, mnemonic='from-retired',
+            map_type='NARROWER-THAN', version='v2', versioned_object=mapping, is_latest_version=False)
+        for revision, version in ((mapping, self.version1), (changed, self.version2)):
+            revision.set_checksums()
+            version.mappings.add(revision)
+
+        row = Source.changelog(self.version1, self.version2, 2)['concepts']['changed_mappings_only']['stays-retired']
+
+        self.assertTrue(row['retired'])
+        self.assertEqual([m['id'] for m in row['mappings']['changed_major']], ['from-retired'])
+
+    def test_a_removed_mapping_deleted_since_its_versions_map_was_saved_is_listed_by_id(self):
+        Source.changelog(self.version1, self.version2, 2)  # saves both versions' checksum maps
+        Mapping.objects.filter(mnemonic='retired-then-dropped').delete()
+
+        changelog = Source.changelog(self.version1, self.version2, 2)
+
+        self.assertEqual(changelog['mappings']['removed']['retired-then-dropped'], {'id': 'retired-then-dropped'})
+
 
 class URIValidatorTest(OCLTestCase):
     validator = URIValidator()

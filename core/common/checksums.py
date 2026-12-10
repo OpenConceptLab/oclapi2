@@ -1,5 +1,6 @@
 import logging
 import time
+from collections import ChainMap
 
 from django.apps import apps
 from django.conf import settings
@@ -224,8 +225,8 @@ class ChecksumDiff:
         self._resources2_map_retired = get(resources2_map, 'retired')
         self._resources1_set = None
         self._resources2_set = None
-        self._members1 = None
-        self._members2 = None
+        self._retired1_set = None
+        self._retired2_set = None
         self._retired = None
         self._unretired = None
 
@@ -328,50 +329,65 @@ class ChecksumDiff:
         return self._resources2_set
 
     @property
+    def retired1_set(self):
+        """Members retired in the older version. One that is also active there is active."""
+        if self._retired1_set is None:
+            self._retired1_set = {key for key in self.resources1_map_retired if key not in self.resources1_set}
+        return self._retired1_set
+
+    @property
+    def retired2_set(self):
+        """Members retired in the newer version. One that is also active there is active."""
+        if self._retired2_set is None:
+            self._retired2_set = {key for key in self.resources2_map_retired if key not in self.resources2_set}
+        return self._retired2_set
+
+    @property
     def members1(self):
-        """Every member of the older version, active or retired. One that is both is active."""
-        if self._members1 is None:
-            self._members1 = {**self.resources1_map_retired, **self.resources1_map}
-        return self._members1
+        """Every member of the older version, active or retired, read without copying the maps"""
+        return ChainMap(self.resources1_map, self.resources1_map_retired)
 
     @property
     def members2(self):
-        """Every member of the newer version, active or retired. One that is both is active."""
-        if self._members2 is None:
-            self._members2 = {**self.resources2_map_retired, **self.resources2_map}
-        return self._members2
+        """Every member of the newer version, active or retired, read without copying the maps"""
+        return ChainMap(self.resources2_map, self.resources2_map_retired)
 
     @property
     def new(self):
         """Members of the newer version only, retired or not"""
-        return {key: self.members2[key] for key in self.members2.keys() - self.members1.keys()}
+        members2 = self.members2
+        return {
+            key: members2[key] for keys in (self.resources2_set, self.retired2_set)
+            for key in keys - self.resources1_set - self.retired1_set}
 
     @property
     def deleted(self):
         """Members of the older version only, retired or not"""
-        return {key: self.members1[key] for key in self.members1.keys() - self.members2.keys()}
+        members1 = self.members1
+        return {
+            key: members1[key] for keys in (self.resources1_set, self.retired1_set)
+            for key in keys - self.resources2_set - self.retired2_set}
 
     @property
     def retired(self):
         """Active in the older version, retired in the newer"""
         if self._retired is None:
-            self._retired = {
-                key: self.members2[key] for key in self.resources1_set & (self.members2.keys() - self.resources2_set)}
+            self._retired = {key: self.resources2_map_retired[key] for key in self.retired2_set & self.resources1_set}
         return self._retired
 
     @property
     def unretired(self):
         """Retired in the older version, active in the newer"""
         if self._unretired is None:
-            self._unretired = {
-                key: self.members2[key] for key in (self.members1.keys() - self.resources1_set) & self.resources2_set}
+            self._unretired = {key: self.resources2_map[key] for key in self.retired1_set & self.resources2_set}
         return self._unretired
 
     @property
     def common(self):
         """Active in both versions, or retired in both: changed or the same"""
-        retired_in_both = (self.members1.keys() - self.resources1_set) & (self.members2.keys() - self.resources2_set)
-        return {key: self.members2[key] for key in (self.resources1_set & self.resources2_set) | retired_in_both}
+        common = {key: self.resources2_map[key] for key in self.resources1_set & self.resources2_set}
+        common.update((key, self.resources2_map_retired[key]) for key in self.retired1_set & self.retired2_set)
+        return common
 
     @property
     def is_verbose(self):
@@ -397,9 +413,10 @@ class ChecksumDiff:
         return self.is_very_very_verbose
 
     def populate_diff_from_common(self):
+        members1 = self.members1
         for key, info in self.common.items():
-            checksums1 = self.members1[key]['checksums']
-            checksums2 = self.members2[key]['checksums']
+            checksums1 = members1[key]['checksums']
+            checksums2 = info['checksums']
             if checksums1['smart'] != checksums2['smart']:
                 self.changed_smart[key] = info
             elif checksums1['standard'] != checksums2['standard']:
@@ -517,6 +534,7 @@ class ChecksumDiff:
 class ChecksumChangelog:
     CONCEPTS_BATCH_SIZE = 1000
     DIFF_KEYS = ('new', 'removed', 'changed_retired', 'changed_unretired', 'changed_major', 'changed_minor')
+    CHANGED_KEYS = ('changed_retired', 'changed_unretired', 'changed_major', 'changed_minor')  # with prev_* details
     MAPPING_SUMMARY_FIELDS = (
         'id', 'mnemonic', 'map_type', 'external_id', 'from_concept_code', 'to_concept_code', 'from_source_url',
         'to_source_url', 'from_source', 'from_concept__mnemonic', 'from_concept__versioned_object_id',
@@ -579,7 +597,7 @@ class ChecksumChangelog:
                 db_id = diff_obj.get_db_id_for(key, mnemonic)
                 if db_id:
                     ids.add(db_id)
-                if key in ('changed_major', 'changed_minor'):
+                if key in self.CHANGED_KEYS:
                     v1_id = get_map_id(diff_obj.members1, mnemonic)
                     if v1_id and v1_id != db_id:
                         ids.add(v1_id)
@@ -606,7 +624,7 @@ class ChecksumChangelog:
             db_id = self.mappings_diff.get_db_id_for(key, mnemonic)
             if db_id:
                 ids.add(db_id)
-            if enriched and key in ('changed_major', 'changed_minor'):
+            if enriched and key in self.CHANGED_KEYS:
                 v1_id = get_map_id(self.mappings_diff.members1, mnemonic)
                 if v1_id and v1_id != db_id:
                     ids.add(v1_id)
@@ -763,7 +781,7 @@ class ChecksumChangelog:
                             summary['datatype'] = getattr(concept, 'datatype', None)
                             summary['names'] = self._names_list(concept)
                             summary['descriptions'] = self._descriptions_list(concept)
-                            if key in ('changed_major', 'changed_minor'):
+                            if key in self.CHANGED_KEYS:
                                 v1_id = get_map_id(self.concepts_diff.members1, concept_id)
                                 if v1_id and v1_id != concept_db_id:
                                     v1_concept = concepts_cache.get(v1_id)
@@ -784,7 +802,7 @@ class ChecksumChangelog:
                                 v1_mapping = None
                                 if (
                                     include_changelog_enrichment and
-                                    mapping_diff_key in ('changed_major', 'changed_minor')
+                                    mapping_diff_key in self.CHANGED_KEYS
                                 ):
                                     v1_mapping = self._v1_mapping_for(mnemonic, mapping.id, mappings_cache)
                                 mappings_diff_summary[mapping_diff_key].append(
@@ -820,8 +838,11 @@ class ChecksumChangelog:
                         traversed_mappings.add(mapping_id)
                         mapping_db_id = self.mappings_diff.get_db_id_for(key, mapping_id)
                         mapping = mappings_cache.get(mapping_db_id)
+                        if mapping is None:  # deleted since its version's checksum map was saved
+                            section_summary[mapping_id] = self.mappings_diff.get_member_summary(mapping_id)
+                            continue
                         v1_mapping = None
-                        if include_changelog_enrichment and key in ('changed_major', 'changed_minor'):
+                        if include_changelog_enrichment and key in self.CHANGED_KEYS:
                             v1_mapping = self._v1_mapping_for(mapping_id, mapping_db_id, mappings_cache)
                         mapping_summary = self.get_mapping_summary(mapping, mapping_id, v1_mapping=v1_mapping)
                         from_concept_label = self._get_from_concept_label(mapping)
@@ -833,6 +854,8 @@ class ChecksumChangelog:
                                     'display_name': display_names.get(mapping.from_concept_id),
                                     'mappings': {}
                                 }
+                                if from_concept_label not in self.concepts_diff.resources2_map:
+                                    changed_only[from_concept_label]['retired'] = True
                             changed_only[from_concept_label]['mappings'].setdefault(key, []).append(mapping_summary)
                         else:
                             section_summary[mapping_id] = mapping_summary
