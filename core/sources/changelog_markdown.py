@@ -189,7 +189,7 @@ class ChangelogMarkdownGenerator:
         v2_mappings = self._v2_meta.get('mappings', 0)
 
         # The overview counts active concepts, as its version columns do: "Added" are active additions and
-        # un-retirements; "Removed", removals of active concepts and retirements.
+        # unretirements; "Removed", removals of active concepts and retirements.
         concepts = self.concepts
         concepts_added = self._count_active(concepts.get('new')) + len(concepts.get('changed_unretired') or {})
         concepts_removed = self._count_active(concepts.get('removed')) + len(concepts.get('changed_retired') or {})
@@ -257,7 +257,7 @@ class ChangelogMarkdownGenerator:
                 'kept for reference but no longer recommended for use. |'
             ),
             (
-                f'| Un-retired concepts | {concepts_unretired:,} | Concepts retired in the older version '
+                f'| Unretired concepts | {concepts_unretired:,} | Concepts retired in the older version '
                 'and in use again in this one. |'
             ),
             (
@@ -310,7 +310,7 @@ class ChangelogMarkdownGenerator:
         if self.concepts.get('changed_retired'):
             subs.append(('Retired', 'concepts-retired'))
         if self.concepts.get('changed_unretired'):
-            subs.append(('Un-retired', 'concepts-unretired'))
+            subs.append(('Unretired', 'concepts-unretired'))
         if self._visible_changed(self.concepts.get('changed_major') or {}):
             subs.append(('Updated (Major)', 'concepts-updated-major'))
         if self._visible_changed(self.concepts.get('changed_minor') or {}):
@@ -403,7 +403,7 @@ class ChangelogMarkdownGenerator:
             parts += ['', self._anchor('concepts-retired'), '### Retired', '']
             parts += self._concept_table(retired, version_uri=v2_uri, mark_retired=False)
         if unretired:
-            parts += ['', self._anchor('concepts-unretired'), '### Un-retired', '']
+            parts += ['', self._anchor('concepts-unretired'), '### Unretired', '']
             parts += self._concept_table(unretired, version_uri=v2_uri)
         if visible_major:
             parts += ['', self._anchor('concepts-updated-major'), '### Updated (Major)', '']
@@ -1146,7 +1146,7 @@ class ChangelogMarkdownGenerator:
         if retired:
             parts.append(f'{retired:,} retirement{"s" if retired != 1 else ""}')
         if unretired:
-            parts.append(f'{unretired:,} un-retirement{"s" if unretired != 1 else ""}')
+            parts.append(f'{unretired:,} unretirement{"s" if unretired != 1 else ""}')
         summary = ', '.join(parts) if parts else 'No changes'
         if extra:
             summary += f'. {extra}.'

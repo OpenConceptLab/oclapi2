@@ -435,10 +435,10 @@ class TestChangelogMarkdownGeneratorConceptsSection(SimpleTestCase):
         md = ChangelogMarkdownGenerator(data).generate()
         overview_line = [line for line in md.splitlines() if line.startswith('| Concepts |')][0]
         self.assertTrue(overview_line.endswith('| 1 | 0 | 0 |'), overview_line)
-        self.assertIn('| Un-retired concepts | 1 |', md)
-        self.assertIn('  - [Un-retired](#concepts-unretired)', md)
-        self.assertIn('*Concepts: 1 un-retirement.*', md)
-        self.assertIn('### Un-retired', md)
+        self.assertIn('| Unretired concepts | 1 |', md)
+        self.assertIn('  - [Unretired](#concepts-unretired)', md)
+        self.assertIn('*Concepts: 1 unretirement.*', md)
+        self.assertIn('### Unretired', md)
         self.assertIn('#c3', md)
         self.assertIn('  - [Updated](#mappings-updated)', md)
 
@@ -554,7 +554,7 @@ class TestChangelogMarkdownGeneratorRetirement(SimpleTestCase):
             'descriptions': [{'description': 'Now', 'type': 'Definition', 'locale': 'en'}],
         }}})
         md = ChangelogMarkdownGenerator(data).generate()
-        self.assertIn('### Un-retired', md)
+        self.assertIn('### Unretired', md)
         self.assertNotIn('## Names', md)
         self.assertNotIn('## Descriptions', md)
 
