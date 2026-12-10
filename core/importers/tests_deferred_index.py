@@ -4,14 +4,17 @@ import uuid
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone as dt_timezone
 
+import fakeredis
+from celery.signals import task_revoked
 from django.core.cache import cache
 from django.db.models import F
 from django.utils import timezone
 from django.test import override_settings, tag
 from elasticsearch.helpers import streaming_bulk, BulkIndexError
-from mock import patch, ANY
+from mock import patch, ANY, Mock, PropertyMock
 
 from core.celery import app
+from core.common.backends import QueueOnceRedisBackend
 from core.common.es import ESScript
 from core.common.exceptions import BatchIndexingError
 from core.common.tasks import run_deferred_import_indexing, batch_index_resources, get_batch_index_relations, \
@@ -686,9 +689,33 @@ class DeferredImportIndexRunTest(OCLTestCase):
             (timedelta(seconds=DEFERRED_INDEX_BEAT_SECONDS), DEFERRED_INDEX_BEAT_SECONDS - 60))
         queue = app.amqp.router.route({}, run_deferred_import_indexing.name)['queue']
         self.assertEqual(getattr(queue, 'name', queue), 'indexing')
-        with patch.object(DeferredImportIndex, 'run', return_value=3) as run_mock:
+        with patch.object(DeferredImportIndex, 'run', return_value=3) as run_mock, \
+                patch.object(
+                    QueueOnceRedisBackend, 'redis', new_callable=PropertyMock, return_value=fakeredis.FakeRedis()):
             self.assertEqual(run_deferred_import_indexing(), 3)
         run_mock.assert_called_once_with()
+
+    def test_beat_queues_no_copy_while_one_waits(self):
+        with patch.object(QueueOnceRedisBackend, 'redis', new_callable=PropertyMock,
+                          return_value=fakeredis.FakeRedis(server=fakeredis.FakeServer())), \
+                patch.object(app, 'send_task') as send_task_mock, \
+                patch.object(DeferredImportIndex, 'run', return_value=0):
+            run_deferred_import_indexing.apply_async(queue='indexing')
+            run_deferred_import_indexing.apply_async(queue='indexing')  # beat's next, while the first waits
+            self.assertEqual(send_task_mock.call_count, 1)
+
+            run_deferred_import_indexing()  # starting, it lets the next one in: a run may queue its own resume
+            run_deferred_import_indexing.apply_async(queue='indexing')
+            self.assertEqual(send_task_mock.call_count, 2)
+
+            task_revoked.send(  # that one expired in the queue without running
+                run_deferred_import_indexing, request=Mock(args=[], kwargs={}), terminated=False, expired=True)
+            run_deferred_import_indexing.apply_async(queue='indexing')
+            self.assertEqual(send_task_mock.call_count, 3)
+
+            task_revoked.send(run_deferred_import_indexing, request=Mock(args=[], kwargs={}), terminated=True)
+            run_deferred_import_indexing.apply_async(queue='indexing')
+            self.assertEqual(send_task_mock.call_count, 3)
 
 
 @patch('core.importers.models.index_concepts_mapped_codes')
