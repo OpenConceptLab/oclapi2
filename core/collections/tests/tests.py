@@ -4302,6 +4302,27 @@ class TasksTest(OCLTestCase):
         abandoned.refresh_from_db()
         self.assertEqual(abandoned.mnemonic, 'autoexpand-v1')
 
+        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+
+        collection_v1.refresh_from_db()
+        self.assertEqual(collection_v1.expansion_uri, replacement.uri)
+        self.assertEqual(collection_v1.expansions.count(), 2)
+        self.assertEqual(collection_v1.references.count(), 1)
+
+    def test_seed_from_head_expansion_reuses_its_locked_expansion_on_retry(self):
+        _, _, collection_v1 = self.head_with_head_concept_member()
+        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+        collection_v1.refresh_from_db()
+        seeded = collection_v1.expansion
+        self.assertIn('system-version', seeded.parameters)
+
+        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+
+        collection_v1.refresh_from_db()
+        self.assertEqual(collection_v1.expansion_uri, seeded.uri)
+        self.assertEqual(list(collection_v1.expansions.all()), [seeded])
+        self.assertEqual(collection_v1.references.count(), 1)
+
     def test_seed_from_head_expansion_replacement_keeps_references_already_seeded(self):
         _, concept, collection_v1 = self.head_with_head_concept_member()
         collection_v1.seed_references()

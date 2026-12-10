@@ -685,6 +685,11 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 list(expansion.mappings.values_list('id', flat=True)))
         return True
 
+    def has_default_in_place_of(self, expansion):
+        """Its default is another expansion, not abandoned: what an earlier seed made in place of an abandoned one"""
+        default = self.expansion
+        return bool(default) and default.id != expansion.id and not default.is_build_abandoned
+
     def seed_from_head_expansion_in_snapshot(self, is_outermost, lock=True):
         """References, parameters and locks read from HEAD in one transaction, so all come from the same HEAD state"""
         with transaction.atomic():
@@ -694,8 +699,10 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             self.lock_for_new_expansion()  # a seed running at the same time finds this one's expansion
             mnemonic = Expansion.get_auto_expand_mnemonic(self.version)
             existing = self.expansions.filter(mnemonic=mnemonic).first()
-            if existing and existing.is_reusable_as_automatic:
+            if existing and not existing.is_build_abandoned:
                 return existing
+            if existing and self.has_default_in_place_of(existing):
+                return self.expansion
             head = self.head
             head_expansion = Expansion.objects.filter(uri=head.expansion_uri).first() if head.expansion_uri else None
             if not existing or not self.references.exists():  # what made the existing one may have seeded them
@@ -4934,7 +4941,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         (record_build_queued), else it may never have been"""
         parameters = ExpansionParameters.normalize_keys(self.parameters or {})
         return self.is_active and (not parameters or parameters == default_expansion_parameters()) and (
-            not self.is_processing or bool(self.build_queued_at))
+            not self.is_build_abandoned)
+
+    @property
+    def is_build_abandoned(self):
+        """Still processing with no build recorded as queued (record_build_queued): its build may never have been"""
+        return self.is_processing and not self.build_queued_at
 
     def record_build_queued(self):
         """Its build is queued: read by is_reusable_as_automatic. Not once it's ended, so a fast build leaves none"""
