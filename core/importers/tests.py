@@ -26,6 +26,7 @@ from django.http import QueryDict
 from django.test import override_settings, tag
 from django.test.utils import CaptureQueriesContext
 from elasticsearch.helpers import streaming_bulk
+from kombu.transport.redis import Channel as RedisChannel
 import ijson
 from ijson import JSONError
 from mock import patch, Mock, ANY, PropertyMock, call
@@ -35,7 +36,8 @@ from rest_framework.exceptions import ValidationError
 from core.celery import app
 from core.collections.models import Collection
 from core.collections.tests.factories import OrganizationCollectionFactory
-from core.common.constants import OPENMRS_VALIDATION_SCHEMA, DEPRECATED_API_HEADER, ACCESS_TYPE_NONE
+from core.common.constants import OPENMRS_VALIDATION_SCHEMA, DEPRECATED_API_HEADER, ACCESS_TYPE_NONE, \
+    BULK_INDEXING_PRIORITY
 from core.common.tasks import post_import_update_resource_counts, bulk_import_parts_inline, bulk_import_inline, \
     bulk_import, batch_index_resources, bulk_import_parallel_inline, bulk_import_new, index_concepts_mapped_codes, \
     index_dropped_source_children, try_job_lock, POST_IMPORT_COUNTS_LOCK, POST_IMPORT_COUNTS_REQUEUE_SECONDS, \
@@ -337,13 +339,15 @@ class BulkImportInlineTest(OCLTestCase):
         self.assertEqual(concept.versions.count(), 1)
         self.assertTrue(Concept.objects.filter(mnemonic='Food', is_latest_version=True).exists())
         batch_index_resources_mock.apply_async.assert_called_with(
-            ('concept', {'id__in': ANY}, True, False), queue='indexing', permanent=False)
+            ('concept', {'id__in': ANY}, True, False), queue='indexing', permanent=False,
+            priority=BULK_INDEXING_PRIORITY)
         self.assertEqual(
             Concept.objects.filter(mnemonic='Food', id=F('versioned_object_id')).first().versions.count(), 1
         )
         self.assertTrue(Concept.objects.filter(mnemonic='Food', is_latest_version=True).exists())
         batch_index_resources_mock.apply_async.assert_called_with(
-            ('concept', {'id__in': ANY}, True, False), queue='indexing', permanent=False)
+            ('concept', {'id__in': ANY}, True, False), queue='indexing', permanent=False,
+            priority=BULK_INDEXING_PRIORITY)
         self.assertEqual(
             sorted(batch_index_resources_mock.apply_async.mock_calls[0][1][0][1]['id__in']),
             sorted([concept.id, concept.get_latest_version().id])
@@ -370,7 +374,8 @@ class BulkImportInlineTest(OCLTestCase):
         self.assertEqual(concept.versions.count(), 2)
         self.assertTrue(Concept.objects.filter(mnemonic='Food', is_latest_version=True, datatype='Rule').exists())
         batch_index_resources_mock.apply_async.assert_called_with(
-            ('concept', {'id__in': ANY}, True, False), queue='indexing', permanent=False)
+            ('concept', {'id__in': ANY}, True, False), queue='indexing', permanent=False,
+            priority=BULK_INDEXING_PRIORITY)
         self.assertEqual(
             sorted(batch_index_resources_mock.apply_async.mock_calls[1][1][0][1]['id__in']),
             sorted([concept.id, concept.get_latest_version().prev_version.id, concept.get_latest_version().id])
@@ -403,7 +408,8 @@ class BulkImportInlineTest(OCLTestCase):
         self.assertTrue(latest.names.filter(name='Food', locale_preferred=True).exists())
         self.assertTrue(latest.descriptions.filter(name='Food description', locale_preferred=True).exists())
         batch_index_resources_mock.apply_async.assert_called_with(
-            ('concept', {'id__in': ANY}, True, False), queue='indexing', permanent=False)
+            ('concept', {'id__in': ANY}, True, False), queue='indexing', permanent=False,
+            priority=BULK_INDEXING_PRIORITY)
         self.assertEqual(
             sorted(batch_index_resources_mock.apply_async.mock_calls[2][1][0][1]['id__in']),
             sorted([concept.id, concept.get_latest_version().prev_version.id, concept.get_latest_version().id])
@@ -432,7 +438,8 @@ class BulkImportInlineTest(OCLTestCase):
         self.assertTrue(concept.names.filter(name='NotFood', locale_preferred=True).exists())
         self.assertTrue(concept.descriptions.filter(name='NotFood description', locale_preferred=True).exists())
         batch_index_resources_mock.apply_async.assert_called_with(
-            ('concept', {'id__in': ANY}, True, False), queue='indexing', permanent=False)
+            ('concept', {'id__in': ANY}, True, False), queue='indexing', permanent=False,
+            priority=BULK_INDEXING_PRIORITY)
         self.assertEqual(
             sorted(batch_index_resources_mock.apply_async.mock_calls[3][1][0][1]['id__in']),
             sorted([concept.id, concept.get_latest_version().id])
@@ -714,7 +721,8 @@ class BulkImportInlineTest(OCLTestCase):
         self.assertEqual(concept.get_latest_version().extras, {'foo': 'bar'})
         self.assertTrue(Concept.objects.filter(mnemonic='Food', is_latest_version=True).exists())
         batch_index_resources_mock.apply_async.assert_called_once_with(
-            ('concept', {'id__in': ANY}, True, False), queue='indexing', permanent=False)
+            ('concept', {'id__in': ANY}, True, False), queue='indexing', permanent=False,
+            priority=BULK_INDEXING_PRIORITY)
         self.assertEqual(
             Concept.objects.filter(mnemonic='Food', id=F('versioned_object_id')).first().versions.count(), 1
         )
@@ -1060,7 +1068,8 @@ class BulkImportInlineTest(OCLTestCase):
         self.assertEqual(mapping.versions.count(), 1)
         self.assertTrue(Mapping.objects.filter(map_type='Has Child', is_latest_version=True).exists())
         batch_index_resources_mock.apply_async.assert_any_call(
-            ('mapping', {'id__in': ANY}, True, False), queue='indexing', permanent=False)
+            ('mapping', {'id__in': ANY}, True, False), queue='indexing', permanent=False,
+            priority=BULK_INDEXING_PRIORITY)
         self.assertEqual(queued_index_resources(batch_index_resources_mock), ['mapping'])
         self.assertEqual(
             Mapping.objects.filter(map_type='Has Child', id=F('versioned_object_id')).first().versions.count(), 1
@@ -1964,7 +1973,8 @@ class BulkImportInlineTest(OCLTestCase):
         self.assertEqual(importer.failed, [])
         self.assertTrue(importer.elapsed_seconds > 0)
         batch_index_resources_mock.apply_async.assert_any_call(
-            ('mapping', {'id__in': ANY}, True, False), queue='indexing', permanent=False)
+            ('mapping', {'id__in': ANY}, True, False), queue='indexing', permanent=False,
+            priority=BULK_INDEXING_PRIORITY)
         self.assertEqual(queued_index_resources(batch_index_resources_mock), ['mapping'])
 
     @patch('core.importers.models.batch_index_resources')
@@ -2624,7 +2634,7 @@ class BulkImportInlineTest(OCLTestCase):
         self.assertEqual(queued_index_resources(batch_index_resources_mock), ['mapping'])
         index_concepts_mapped_codes_mock.apply_async.assert_called_once_with(
             (sorted([from_concept.versioned_object_id, from_concept.get_latest_version().id]),),
-            queue='indexing', permanent=False
+            queue='indexing', permanent=False, priority=BULK_INDEXING_PRIORITY
         )
         self.assertNotIn(to_concept.versioned_object_id, self.queued_mapped_code_ids(index_concepts_mapped_codes_mock))
 
@@ -3610,7 +3620,8 @@ class ResourceImporterModelsTest(OCLTestCase):
 
         self.assertEqual(len(importer.created), 1)
         batch_index_resources_mock.apply_async.assert_any_call(
-            ('mapping', {'id__in': ANY}, True, False), queue='indexing', permanent=False)
+            ('mapping', {'id__in': ANY}, True, False), queue='indexing', permanent=False,
+            priority=BULK_INDEXING_PRIORITY)
 
     def test_organization_importer_process_creates_successfully(self):
         admin = UserProfile.objects.get(username='ocladmin')
@@ -6772,7 +6783,8 @@ class ImporterSubtaskTest(OCLTestCase):
         self.assertEqual(self.run_concept_subtask(source, ['C1', 'C2']), [CREATED, CREATED])
 
         batch_index_resources_mock.apply_async.assert_called_once_with(
-            ('concept', {'id__in': ANY}, True, False), queue='indexing', permanent=False)
+            ('concept', {'id__in': ANY}, True, False), queue='indexing', permanent=False,
+            priority=BULK_INDEXING_PRIORITY)
         self.assertEqual(
             sorted(batch_index_resources_mock.apply_async.call_args[0][0][1]['id__in']),
             sorted(Concept.objects.filter(parent=source).values_list('id', flat=True))
@@ -8614,6 +8626,29 @@ class IsolatedVersionImportTest(OCLTestCase):
         self.assertEqual(self.members('v2'), {'B'})
         self.assertEqual(self.head_concepts(), {'B'})
 
+    def test_release_flags_are_taken_before_the_imports_bulk_indexing(self):
+        self.run_import([self.concept('A'), self.concept('B'), self.version('v1')])
+        concepts, mappings = Mock(__name__='index_source_concepts'), Mock(__name__='index_source_mappings')
+        with patch('core.sources.models.index_source_concepts', concepts), \
+                patch('core.sources.models.index_source_mappings', mappings), \
+                patch('core.importers.models.batch_index_resources') as bulk:
+            self.run_import([self.concept('B'), self.concept('C'), self.version('v2')])
+
+        def polled_rank(options):
+            """Where a worker's BRPOP finds this message on its queue, as kombu's Redis transport orders them."""
+            steps = RedisChannel.priority_steps
+            return steps.index(RedisChannel.priority(Mock(priority_steps=steps), options.get('priority') or 0))
+
+        v1, v2 = (Source.objects.get(mnemonic='LOINC', version=version) for version in ('v1', 'v2'))
+        flags = [*concepts.apply_async.call_args_list, *mappings.apply_async.call_args_list]
+        self.assertEqual(sorted((call[0][0][0], call[0][0][1]['is_in_latest_source_version']) for call in flags), [
+            (v1.id, False), (v1.id, False), (v2.id, True), (v2.id, True)])
+        self.assertTrue(bulk.apply_async.called)
+        flag_ranks = {(call[1]['queue'], polled_rank(call[1])) for call in flags}
+        bulk_ranks = {(call[1]['queue'], polled_rank(call[1])) for call in bulk.apply_async.call_args_list}
+        self.assertEqual(flag_ranks, {('indexing', 0)})
+        self.assertEqual(bulk_ranks, {('indexing', len(RedisChannel.priority_steps) - 1)})
+
     @patch('core.sources.models.index_dropped_source_children.apply_async')
     def test_dropped_codes_are_repaired_by_a_queued_task(self, apply_async_mock):
         self.run_import([self.concept('A'), self.concept('B'), self.version('v1')])
@@ -8627,7 +8662,8 @@ class IsolatedVersionImportTest(OCLTestCase):
         task = Task.objects.get(name=index_dropped_source_children.name)
         args = [head.id, [dropped.id, dropped.get_latest_version().id], [], True]
         self.assertEqual(task.args, args)
-        apply_async_mock.assert_called_once_with(args, task_id=task.id, queue='indexing', persist_args=True)
+        apply_async_mock.assert_called_once_with(
+            args, task_id=task.id, queue='indexing', persist_args=True, priority=BULK_INDEXING_PRIORITY)
 
     @patch('core.sources.models.DROPPED_CHILDREN_CHUNK_SIZE', 2)
     @patch('core.sources.models.index_dropped_source_children.apply_async')

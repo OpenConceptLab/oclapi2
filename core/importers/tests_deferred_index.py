@@ -17,7 +17,7 @@ from core.common.exceptions import BatchIndexingError
 from core.common.tasks import run_deferred_import_indexing, batch_index_resources, get_batch_index_relations, \
     index_concepts_mapped_codes
 from core.common.tests import OCLAPITestCase, OCLTestCase
-from core.common.constants import ACCESS_TYPE_NONE
+from core.common.constants import ACCESS_TYPE_NONE, BULK_INDEXING_PRIORITY
 from core.concepts.documents import ConceptDocument, MappedCodes, RELEASE_MAP_CODES
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
@@ -124,7 +124,8 @@ class DeferredImportIndexRecordTest(OCLTestCase):
 
         self.assertEqual(batch_index_mock.apply_async.call_count, 2)
         batch_index_mock.apply_async.assert_called_with(
-            ('concept', {'id__in': ANY}, True, False), queue='indexing', permanent=False)
+            ('concept', {'id__in': ANY}, True, False), queue='indexing', permanent=False,
+            priority=BULK_INDEXING_PRIORITY)
         self.assertFalse(DeferredImportIndex.objects.exists())
 
     def test_mapping_import_records_the_mapped_codes_of_the_concepts_it_maps_from(self, batch_index_mock, _):
