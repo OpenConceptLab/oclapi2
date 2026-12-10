@@ -15,6 +15,7 @@ from core.collections.health import (
     ExpansionHealth, get_health_for, RELEASE, UNRELEASED, HEAD_MEMBER, INTERIM, MISMATCH, AMBIGUOUS,
     UNATTRIBUTED, EMPTY, UNHEALTHY, HEAD_RESOLVED, HEALTHY, RULES_VERSION)
 from core.collections.constants import EXPANSION_HEALTH_RECHECK_WINDOW_SECONDS
+from core.collections.evaluation import ExpansionEvaluation
 from core.collections.models import Collection, CollectionReference, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, HEAD
@@ -2058,20 +2059,24 @@ class ExpansionHealthOwnerOrgReleaseTest(OCLAPITestCase):
                 zip_file.open(zip_file.namelist()[0]) as csv_file:
             return [row['parameters'] for row in csv.DictReader(io.TextIOWrapper(csv_file, 'utf-8-sig'))]
 
-    def assert_parameters_shown(self, expansion, collection_version, entry, owner_sees=True):
-        for reader, can_view in ((self.owner, owner_sees), (self.outsider, False), (None, False)):
+    def assert_parameters_shown(self, expansion, collection_version, private, public=()):
+        """The owner gets every entry, the others only the public ones, in JSON and CSV alike"""
+        for reader, is_owner in ((self.owner, True), (self.outsider, False), (None, False)):
             with self.subTest(reader=get(reader, 'username', 'anonymous')):
-                for data in (
-                        self.get(expansion.uri, reader),
-                        self.get(collection_version.uri + 'expansions/', reader)[0],
-                        self.get(collection_version.uri + 'expansions/?verbose=true', reader)[0]):
-                    if can_view:
-                        self.assertIn(entry, str(data['parameters']))
-                    else:
-                        self.assertNotIn(entry, str(data))
-                        self.assertNotIn(self.release.uri, str(data))
-                csv_parameters = self.export_parameters(collection_version.uri + 'expansions/', reader)
-                self.assertEqual(entry in str(csv_parameters), can_view)
+                responses = [
+                    self.get(expansion.uri, reader),
+                    self.get(collection_version.uri + 'expansions/', reader)[0],
+                    self.get(collection_version.uri + 'expansions/?verbose=true', reader)[0]]
+                csv_parameters = str(self.export_parameters(collection_version.uri + 'expansions/', reader))
+                for data in [*(str(data['parameters']) for data in responses), csv_parameters]:
+                    for entry in public:
+                        self.assertIn(entry, data)
+                    for entry in private:
+                        self.assertEqual(entry in data, is_owner, entry)
+                if not is_owner:
+                    for data in responses:
+                        for entry in private:
+                            self.assertNotIn(entry, str(data))
 
     @patch('core.common.models.delete_s3_objects', Mock())
     @patch('core.common.tasks.export_collection')
@@ -2084,10 +2089,43 @@ class ExpansionHealthOwnerOrgReleaseTest(OCLAPITestCase):
         expansion = collection_v1.expansions.get()
         entry = f'{self.release.versioned_object_url}|{self.release.version}'
         self.assertIn(entry, expansion.parameters['system-version'])
-        self.assert_parameters_shown(expansion, collection_v1, entry)
+        self.assert_parameters_shown(expansion, collection_v1, [entry, self.release.uri])
 
         # gone, it no longer resolves: still named only to whom may know it
         self.release.delete()
-        self.assert_parameters_shown(expansion, collection_v1, entry)
+        self.assert_parameters_shown(expansion, collection_v1, [entry, self.release.uri])
         expansion.refresh_from_db()
         self.assertIn(entry, expansion.parameters['system-version'])
+
+    @patch('core.common.models.delete_s3_objects', Mock())
+    def test_every_form_of_a_private_version_in_any_parameter_is_named_only_to_readers_who_may_know_it(self):
+        self.org.members.add(self.owner)
+        source_uri = self.release.versioned_object_url
+        canonical = 'https://private.example.org/cs'
+        Source.objects.filter(organization=self.org, mnemonic=self.release.mnemonic).update(canonical_url=canonical)
+        value_set = OrganizationCollectionFactory(organization=self.org, public_access=ACCESS_TYPE_NONE)
+        value_set_release = OrganizationCollectionFactory(
+            mnemonic=value_set.mnemonic, organization=self.org, version='v1', released=True,
+            public_access=ACCESS_TYPE_NONE)
+        self.expansion.evaluated_source_versions.add(self.release)
+        self.expansion.evaluated_collection_versions.add(value_set_release)
+        with patch.object(ExpansionEvaluation, 'fhir_rules', True):
+            pinned = self.expansion.pin_wildcard_parameters({
+                'force-system-version': f'{source_uri}|*', 'default-valueset-version': f'{value_set.uri}|*'})
+        self.assertEqual(pinned, {
+            'force-system-version': f'{source_uri}|v1', 'default-valueset-version': f'{value_set.uri}|v1'})
+        public = OrganizationSourceFactory()
+        Expansion.objects.filter(id=self.expansion.id).update(parameters={
+            **pinned, 'system-version': f'{self.release.uri},{canonical}|v1,{public.uri}',
+            'check-system-version': f'{source_uri}|v1', 'exclude-system': value_set_release.uri})
+        self.expansion.refresh_from_db()
+        private = [
+            f'{source_uri}|v1', f'{value_set.uri}|v1', self.release.uri, f'{canonical}|v1', value_set_release.uri]
+
+        self.assert_parameters_shown(self.expansion, self.collection, private, [public.uri])
+
+        # gone, its entries no longer resolve: still named only to whom may know it
+        self.release.delete()
+        self.expansion.refresh_from_db()
+        self.assertTrue(self.expansion.deleted_locked_repo_versions)
+        self.assert_parameters_shown(self.expansion, self.collection, private, [public.uri])

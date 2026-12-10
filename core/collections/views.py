@@ -1044,14 +1044,13 @@ class ExpansionsCSVMixin:
         return [field.attname for field in Expansion._meta.concrete_fields]  # pylint: disable=protected-access
 
     def get_csv_rows(self, queryset):
-        """Its rows, with the parameters the reader may see (Expansion.get_parameters_for)"""
-        rows = list(queryset.values())
+        """A row of its columns per expansion, read once, with the parameters the reader may see"""
         access = ValueSetViewAccess(self.request.user)
-        expansions = Expansion.objects.filter(
-            id__in=[row['id'] for row in rows]).select_related('collection_version').in_bulk()
-        for row in rows:
-            row['parameters'] = expansions[row['id']].get_parameters_for(access)
-        return rows
+        headers = self.get_csv_headers()
+        return [{
+            **{header: getattr(expansion, header) for header in headers},
+            'parameters': expansion.get_parameters_for(access)
+        } for expansion in queryset.select_related('collection_version')]
 
     def get_csv_field_serializers(self):
         access = ValueSetViewAccess(self.request.user)

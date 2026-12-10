@@ -5035,46 +5035,76 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         return list(self.evaluated_source_versions.all())
 
     def get_parameters_for(self, access):
-        """Its parameters as a reader (ValueSetViewAccess) may see them. The stored ones, which its builds read, are
-        unchanged"""
+        """Its parameters as a reader (ValueSetViewAccess) may see them: an entry of a parameter that names repo
+        versions is kept only if it's verified as theirs to see. The stored ones are unchanged"""
         parameters = self.parameters
-        keys = [key for key in parameters or {} if isinstance(key, str) and isinstance(parameters[key], str) and
-                key.replace(' ', '') == ExpansionParameters.INCLUDE_SYSTEM] if isinstance(parameters, dict) else []
-        if access.is_staff or not keys:
+        if access.is_staff or not isinstance(parameters, dict):
             return parameters
+        is_insider = access.is_insider(self.collection_version)
+        namespace = self.get_system_version_namespace(self.collection_version.parent_url)
+        evaluation = ExpansionEvaluation()
         shown = dict(parameters)
-        for key in keys:
-            entries = self.resolve_system_version_entries(
-                parameters[key], self.get_system_version_namespace(self.collection_version.parent_url))
-            kept = self.get_system_version_entries_for(entries, access)
+        for key, value in parameters.items():
+            klasses = self.get_parameter_repo_classes(key)
+            if not klasses:
+                continue
+            if not isinstance(value, str):
+                if not is_insider:
+                    shown.pop(key)
+                continue
+            entries = ExpansionParameters.entries_of(value)
+            kept = [entry for entry in entries if self.is_parameter_entry_visible(
+                entry, klasses, access, namespace, evaluation)]
             if len(kept) < len(entries):
                 shown[key] = ','.join(kept)
                 if not kept:
                     shown.pop(key)
         return shown
 
-    def get_system_version_entries_for(self, entries, access):
-        """The (entry, version it resolves to) a reader may see: a live version if they can view it, a deleted locked
-        one if they may know it. One that names a version OCL can't find any more shows only to the owner's insiders"""
+    @staticmethod
+    def get_parameter_repo_classes(key):
+        """The repository classes a parameter's entries name: none for one that names no repo versions"""
         from core.sources.models import Source
-        resolved = {entry: version.id for entry, version in entries if version.id}
-        viewable = set(Source.objects.filter(
-            Source.get_viewable_versions_criteria(access.user), id__in=resolved.values()).values_list('id', flat=True))
-        deleted = {(record.get('repo_url'), record.get('version')): record
-                   for record in self.deleted_locked_repo_versions or []}
-        kept = []
-        for entry, _ in entries:
+        name = key.replace(' ', '') if isinstance(key, str) else key
+        if name in (SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION):
+            return (Source,)
+        if name == DEFAULT_VALUESET_VERSION:
+            return (Collection,)
+        if name == ExpansionParameters.EXCLUDE_SYSTEM:
+            return Source, Collection
+        return ()
+
+    def is_parameter_entry_visible(self, entry, klasses, access, namespace, evaluation):  # pylint: disable=too-many-arguments
+        """Whether a reader may see a parameter entry, in any form (url|version, a version in an OCL path, a canonical
+        URL): a live version if they can view it, a deleted locked one if they may know it. Anything else only shows
+        to the collection's owner and its organization's members"""
+        for klass in klasses:
             url, version = ExpansionEvaluation.split_version(entry)
-            record = deleted.get((url if url.endswith('/') else url + '/', version))
-            if entry in resolved:
-                visible = resolved[entry] in viewable
-            elif record:
-                visible = may_know_deleted_version(record.get('url'), record.get('public'), access)
-            else:
-                visible = not version or access.is_insider(self.collection_version)
-            if visible:
-                kept.append(entry)
-        return kept
+            found, _ = evaluation.resolve(klass, url, namespace, version)
+            if found.id:
+                criteria = klass.get_viewable_versions_criteria(access.user)
+                return criteria is None or klass.objects.filter(criteria, id=found.id).exists()
+            record = self.get_deleted_lock_record(klass, url, version, namespace, evaluation)
+            if record:
+                return may_know_deleted_version(record.get('url'), record.get('public'), access)
+        return access.is_insider(self.collection_version)
+
+    def get_deleted_lock_record(self, klass, url, version, namespace, evaluation):  # pylint: disable=too-many-arguments
+        """The record of the deleted locked version an entry names (deleted_locked_repo_versions), its repository read
+        from a canonical URL or an OCL path, with the version given apart or in the path. None if it names none"""
+        repo_url = None
+        if is_canonical_uri(url):
+            repository, _ = evaluation.resolve(klass, url, namespace)
+            repo_url = drop_version(repository.uri) if repository.id else None
+        else:
+            path = url if url.endswith('/') else url + '/'
+            if version is None and is_versioned_uri(path):
+                version = path.split('/')[-2]
+            repo_url = drop_version(path)
+        version = decode_string(version) if version else version
+        return next((
+            record for record in self.deleted_locked_repo_versions or []
+            if repo_url and record.get('repo_url') == repo_url and record.get('version') == version), None)
 
     def get_viewable_source_versions(self, relation, user):
         """A recorded source version list without the versions `user` can't view (has_view_access): it may name the
