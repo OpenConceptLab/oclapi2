@@ -3181,13 +3181,14 @@ class AddedTranslationCompareTest(OCLTestCase):
     RU_SHORT = ('ru', 'Hb', 'SHORT')
     CASES = (  # id, its names in version 1, its names and other changes in version 2
         ('translated', [EN], [EN, RU], {}),
+        ('translated-and-extras', [EN], [EN, RU], {'extras': {'reviewed': True}}),  # each change alone is minor
         ('renamed', [EN], [EN_RENAMED], {}),
         ('named-in-a-locale-it-had', [EN, RU_SHORT], [EN, RU_SHORT, RU], {}),
         ('renamed-and-translated', [EN], [EN_RENAMED, RU], {}),
         ('reclassed-and-translated', [EN], [EN, RU], {'concept_class': 'Finding'}),
         ('datatype', [EN], [EN], {'datatype': 'Numeric'}),
     )
-    MINOR = ['translated']
+    MINOR = ['translated', 'translated-and-extras']
     MAJOR = ['datatype', 'named-in-a-locale-it-had', 'reclassed-and-translated', 'renamed', 'renamed-and-translated']
 
     def setUp(self):
