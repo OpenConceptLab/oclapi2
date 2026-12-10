@@ -42,7 +42,7 @@ from core.importers.constants import IMPORT_TYPE_DELETE_LINE, IMPORT_TYPE_LINE_T
 from core.importers.models import SourceImporter, SourceVersionImporter, ConceptImporter, OrganizationImporter, \
     CollectionImporter, CollectionVersionImporter, MappingImporter, ReferenceImporter, ImportIndexer, CREATED, \
     UPDATED, FAILED, DELETED, NOT_FOUND, PERMISSION_DENIED, UNCHANGED, EXISTS, should_index_import, \
-    IsolatedVersionCommit, BaseResourceImporter
+    IsolatedVersionCommit, BaseResourceImporter, BaseImporter
 from core.orgs.models import Organization
 from core.sources.models import Source
 from core.users.models import UserProfile
@@ -116,18 +116,17 @@ class ImportTaskSummary(BaseModel):
         task_summary = task_summary if isinstance(task_summary, dict) else {}
         for key in self.COUNTS:
             setattr(self, key, getattr(self, key) + (task_summary.get(self.task_summary_key(key)) or 0))
-        self.dropped = task_summary.get('dropped') or self.dropped
 
     @staticmethod
     def task_summary_key(key):
         return 'exists' if key == 'existing' else key
 
     def to_task_summary(self):
-        """In the shape of a legacy import's task summary"""
-        summary = {self.task_summary_key(key): getattr(self, key) for key in ('total', *self.COUNTS, 'dependencies')}
-        if self.dropped:
-            summary['dropped'] = self.dropped
-        return summary
+        """The summary a running import keeps on its task, as one without import_type does (notify_progress)"""
+        counts = {self.task_summary_key(key): getattr(self, key) for key in self.COUNTS}
+        return {
+            'total': self.total, 'processed': self.processed,
+            **{key: counts.get(key, 0) for key in BaseImporter.COUNTED_RESULTS}}
 
 
 class ResourceKind:
@@ -313,7 +312,15 @@ class ImportTask(BaseModel):
         """The import's result so far, as the fields of its task. Nothing is saved."""
         task.result = self.model_dump_json(include={'json', 'report', 'detailed_summary'})
         task.finished_at = self.time_finished
-        task.summary = self.summary.to_task_summary()
+        if not self._ending:
+            task.summary = self.summary.to_task_summary()
+            return
+        task.summary = {
+            **{key: getattr(self.summary, key) for key in (
+                'total', 'processed', 'created', 'updated', 'deleted', 'failed', 'permission_denied', 'unchanged',
+                'dependencies')},
+            'exists': self.summary.existing
+        }
 
     def finish(self, task):
         """

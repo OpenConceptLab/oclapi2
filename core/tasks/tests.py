@@ -948,9 +948,9 @@ class TaskSerializerTest(OCLTestCase):
             data = TaskDetailSerializer(task, context={'request': request}).data
 
         self.assertEqual(data['state'], STARTED)  # reassigned from the import task's PENDING state
-        self.assertEqual(data['summary'], {
-            'total': 9, 'processed': 9, 'created': 3, 'updated': 2, 'deleted': 1, 'exists': 0, 'failed': 1,
-            'permission_denied': 1, 'unchanged': 1, 'dependencies': ['a']})
+        self.assertEqual(data['summary'], {  # as an import without import_type keeps it while it runs
+            'total': 9, 'processed': 9, 'created': 3, 'updated': 2, 'deleted': 1, 'invalid': 0, 'failed': 1,
+            'exists': 0, 'not_found': 0, 'permission_denied': 1, 'unchanged': 1})
 
     def test_get_result_json_type(self):
         user = UserProfile.objects.filter(is_superuser=True).first()

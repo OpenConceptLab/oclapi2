@@ -5825,8 +5825,9 @@ class ImportTypeTasksTest(OCLTestCase):
         those after a slow one, which still runs (run_rest).
         """
         task = Task.new(username='ocladmin', queue='bulk_import_root', name='core.common.tasks.bulk_import_new')
-        with tempfile.NamedTemporaryFile('w', suffix='.json') as file, \
+        with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as file, \
                 self.captureOnCommitCallbacks(execute=True):
+            self.addCleanup(os.remove, file.name)  # read again by a slow subtask (run_rest)
             file.write('\n'.join(json.dumps(line) for line in lines))
             file.flush()
             args = (file.name, 'ocladmin', 'Organization', 'Regen', 'default', False, isolated_version)
@@ -5890,7 +5891,7 @@ class ImportTypeTasksTest(OCLTestCase):
         self.assertIsNotNone(data['finished_at'])
         self.assertEqual(data['summary'], {
             'total': 4, 'processed': 4, 'created': 1, 'updated': 0, 'deleted': 0, 'exists': 0, 'failed': 0,
-            'permission_denied': 0, 'unchanged': 3, 'dependencies': ANY, 'dropped': {'concepts': 1, 'mappings': 0}})
+            'permission_denied': 0, 'unchanged': 3, 'dependencies': ANY})
         self.assertEqual(data['result']['summary']['dropped'], {'concepts': 1, 'mappings': 0})
         self.assertIn('Processed: 4/4', data['report'])
         self.assertIn("Dropped: {'concepts': 1, 'mappings': 0}", data['report'])
@@ -5933,8 +5934,8 @@ class ImportTypeTasksTest(OCLTestCase):
 
         self.assertEqual(data['state'], STARTED)
         self.assertEqual(data['summary'], {  # the source, and the concepts but those of the slow subtask, C and D
-            'total': 8, 'processed': 4, 'created': 4, 'updated': 0, 'deleted': 0, 'exists': 0, 'failed': 0,
-            'permission_denied': 0, 'unchanged': 0, 'dependencies': ANY})
+            'total': 8, 'processed': 4, 'created': 4, 'updated': 0, 'deleted': 0, 'invalid': 0, 'failed': 0,
+            'exists': 0, 'not_found': 0, 'permission_denied': 0, 'unchanged': 0})
         self.assertIn('Processed: 4/8', data['message'])
         self.assertIsNone(data['finished_at'])
         self.assertEqual(set(self.read_ids) & set(subtask_ids), set())
@@ -5944,23 +5945,42 @@ class ImportTypeTasksTest(OCLTestCase):
         self.assertEqual(task.state, SUCCESS)
         self.assertEqual((task.json_result['summary']['processed'], task.json_result['summary']['created']), (8, 8))
 
-    def test_a_seeding_import_reports_what_it_dropped_as_it_runs_and_keeps_its_final_summary(self):
+    def test_a_running_import_s_summary_is_that_of_an_import_without_import_type(self):
+        task = self.run_import(self.get_lines(['A', 'B'], 'v1'), finish=False)
+        old = Task.new(username='ocladmin', name='core.common.tasks.bulk_import_parallel_inline')
+        importer = BulkImportInline('', 'ocladmin', False, input_list=[{'type': 'noop'}])
+        importer.self_task_id = old.id
+        importer.set_task()
+        importer.total, importer.processed = 5, 2
+        importer.notify_progress(force=True)
+        old.refresh_from_db()
+        summary = dict(task.summary)
+
+        data = TaskListSerializer(task).data
+
+        self.assertEqual(set(summary), set(old.summary))
+        self.assertEqual((data['state'], data['summary']), (STARTED, summary))
+        self.assertEqual((summary['total'], summary['processed'], summary['created']), (5, 5, 5))
+
+    def test_a_seeding_import_keeps_the_finisher_s_summary_once_it_ends(self):
         self.run_import(self.get_lines(['A', 'B', 'C'], 'v1'))
         task = self.run_import(self.get_lines(['A', 'B'], 'v2')[1:], finish=False)
-        summary = {
-            'total': 4, 'processed': 4, 'created': 1, 'updated': 0, 'deleted': 0, 'exists': 0, 'failed': 0,
-            'permission_denied': 0, 'unchanged': 3, 'dependencies': ANY, 'dropped': {'concepts': 1, 'mappings': 0}}
 
         running = TaskListSerializer(task).data
 
-        self.assertEqual((running['state'], running['summary']), (STARTED, summary))
+        self.assertEqual((running['state'], running['summary']), (STARTED, {
+            'total': 4, 'processed': 4, 'created': 1, 'updated': 0, 'deleted': 0, 'invalid': 0, 'failed': 0,
+            'exists': 0, 'not_found': 0, 'permission_denied': 0, 'unchanged': 3}))
         self.finisher()
         ImportTask.add_progress(task.id, [CREATED])  # a subtask's message delivered again
         self.results.clear()
         task.refresh_from_db()
         data = TaskListSerializer(task).data
-        self.assertEqual((data['state'], data['summary']), (SUCCESS, summary))
+        self.assertEqual((data['state'], data['summary']), (SUCCESS, {
+            'total': 4, 'processed': 4, 'created': 1, 'updated': 0, 'deleted': 0, 'exists': 0, 'failed': 0,
+            'permission_denied': 0, 'unchanged': 3, 'dependencies': ANY}))
         self.assertIsNotNone(data['finished_at'])
+        self.assertIn("Dropped: {'concepts': 1, 'mappings': 0}", data['message'])
 
     @patch('core.tasks.models.QueueOnce.once_backend', new_callable=PropertyMock)
     def test_an_import_whose_own_task_loses_its_worker_fails(self, once_backend_mock):
