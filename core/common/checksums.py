@@ -213,7 +213,7 @@ class ChecksumDiff:
         self.resource = resource  # 'concepts' or 'mappings'
         self.labels = labels  # of members from several sources, see label_members; None when they're from one
         self.shared_members = shared_members or {}
-        self.source_ids = source_ids  # the sources of members labelled by id alone: their versions' repos
+        self.source_ids = source_ids  # (older, newer) versions' repos, when members are labelled by id alone
         self.same_standard = {}
         self.same_smart = {}
         self.changed_smart = {}
@@ -505,10 +505,12 @@ class ChecksumDiff:
     def print(self):
         print(self.pretty_print_dict(self.result))
 
-    def get_label(self, source_id, mnemonic):
-        """What a member is called in this diff. None when it isn't a member."""
+    def get_label(self, source_id, mnemonic, diff_key=None):
+        """What a member is called in this diff. None when it isn't a member of the version a diff key's rows are
+        from: the older one for removed"""
         if self.labels is None:
-            return mnemonic if not self.source_ids or source_id is None or source_id in self.source_ids else None
+            repo_id = self.source_ids[0 if diff_key == 'removed' else 1] if self.source_ids else None
+            return mnemonic if None in (repo_id, source_id) or source_id == repo_id else None
         return self.labels.get(get_source_key(source_id, mnemonic))
 
     def get_member_summary(self, label):
@@ -562,13 +564,13 @@ class ChecksumChangelog:
             if isinstance(entry, dict)
         )
 
-    def _get_from_concept_label(self, mapping):
-        """The label that the mapping's from concept has in the concepts' diff."""
+    def _get_from_concept_label(self, mapping, diff_key):
+        """The label that the mapping's from concept has in the concepts' diff, for a row of this diff key."""
         code = get(mapping, 'from_concept_code') or get(mapping, 'from_concept.mnemonic')
         if not code:
             return None
         source_id = get(mapping, 'from_concept.parent_id') or get(mapping, 'from_source_id')
-        return self.concepts_diff.get_label(source_id, code)
+        return self.concepts_diff.get_label(source_id, code, diff_key)
 
     def get_mapping_summary(self, mapping, mapping_id, v1_mapping=None):
         summary = {
@@ -659,10 +661,10 @@ class ChecksumChangelog:
             display_names[concept.id] = display_name.replace('"', "'") if display_name else display_name
         return display_names
 
-    def _get_new_changed_only_concept_ids(self, mappings_cache, same_concept_ids, changed_only):
+    def _get_new_changed_only_concept_ids(self, mappings_cache, same_concept_ids, changed_only, diff_key):
         concept_ids = set()
         for mapping in mappings_cache.values():
-            label = self._get_from_concept_label(mapping)
+            label = self._get_from_concept_label(mapping, diff_key)
             if mapping.from_concept_id and label in same_concept_ids and label not in changed_only:
                 concept_ids.add(mapping.from_concept_id)
         return concept_ids
@@ -834,7 +836,7 @@ class ChecksumChangelog:
                     mappings_cache = self._get_mappings_cache(
                         self._get_mapping_db_ids(key, batch, include_changelog_enrichment))
                     display_names = self._get_display_names(self._get_new_changed_only_concept_ids(
-                        mappings_cache, same_concept_ids, concepts_result.get('changed_mappings_only', {})))
+                        mappings_cache, same_concept_ids, concepts_result.get('changed_mappings_only', {}), key))
                     for mapping_id in batch:
                         if mapping_id in traversed_mappings:
                             continue
@@ -848,7 +850,7 @@ class ChecksumChangelog:
                         if include_changelog_enrichment and key in self.CHANGED_KEYS:
                             v1_mapping = self._v1_mapping_for(mapping_id, mapping_db_id, mappings_cache)
                         mapping_summary = self.get_mapping_summary(mapping, mapping_id, v1_mapping=v1_mapping)
-                        from_concept_label = self._get_from_concept_label(mapping)
+                        from_concept_label = self._get_from_concept_label(mapping, key)
                         if from_concept_label and from_concept_label in same_concept_ids:
                             changed_only = concepts_result.setdefault('changed_mappings_only', {})
                             if from_concept_label not in changed_only:
@@ -904,7 +906,7 @@ class VersionCompareMixin:
         if cls.COMPARES_BY_SOURCE:
             maps, labels, shared_members = label_members(resource, *maps)
         else:  # a repo version's members are its repo's
-            source_ids = {get(version, 'head.id') for version in (version1, version2)} - {None}
+            source_ids = tuple(get(version, 'head.id') for version in (version1, version2))
         diff = ChecksumDiff(
             resources1_map=maps[0], resources2_map=maps[1], verbosity=verbosity,
             labels=labels, shared_members=shared_members, resource=resource, source_ids=source_ids)

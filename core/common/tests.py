@@ -3371,15 +3371,16 @@ class RetiredMemberCompareTest(OCLTestCase):
 
         self.assertTrue(row['retired'])
 
-    def test_versions_of_two_sources_take_members_of_either(self):
+    def test_versions_of_two_sources_take_members_of_the_version_a_row_is_from(self):
         mirror = OrganizationSourceFactory()
         mirror_version = OrganizationSourceFactory(
             organization=mirror.organization, mnemonic=mirror.mnemonic, version='v2')
         diff = Source.get_diff(self.version1, mirror_version, 'concepts', 2)
+        source_id = self.version1.head.id
 
-        self.assertEqual(diff.get_label(self.version1.head.id, 'kept'), 'kept')
-        self.assertEqual(diff.get_label(mirror.id, 'kept'), 'kept')
-        self.assertIsNone(diff.get_label(OrganizationSourceFactory().id, 'kept'))
+        self.assertEqual(
+            [diff.get_label(_id, 'kept', key) for _id in (source_id, mirror.id) for key in ('removed', 'new')],
+            ['kept', None, None, 'kept'])
 
     def test_a_mapping_from_another_sources_concept_with_a_members_id_is_not_put_under_that_member(self):
         concept = self.version1.concepts.get(mnemonic='stays-retired')
