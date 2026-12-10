@@ -3382,6 +3382,29 @@ class RetiredMemberCompareTest(OCLTestCase):
             [diff.get_label(_id, 'kept', key) for _id in (source_id, mirror.id) for key in ('removed', 'new')],
             ['kept', None, None, 'kept'])
 
+    def test_across_two_sources_a_mapping_goes_under_a_concept_of_the_version_it_is_from(self):
+        mirror = OrganizationSourceFactory()
+        mirror_version = OrganizationSourceFactory(
+            organization=mirror.organization, mnemonic=mirror.mnemonic, version='v2')
+        concept = self.version1.concepts.get(mnemonic='kept')
+        twin = ConceptFactory(parent=mirror, mnemonic='kept')  # the same concept in the mirror
+        for _concept in (concept, twin):
+            ConceptNameFactory(concept=_concept, locale='en', name='Kept', type='FULLY_SPECIFIED')
+            _concept.set_checksums()
+        mirror_version.concepts.add(twin)
+        removed = MappingFactory(parent=concept.parent, from_concept=concept, mnemonic='from-kept')
+        added = MappingFactory(parent=mirror, from_concept=concept, mnemonic='from-the-other-kept')
+        for mapping, version in ((removed, self.version1), (added, mirror_version)):
+            mapping.set_checksums()
+            version.mappings.add(mapping)
+
+        changelog = Source.changelog(self.version1, mirror_version, 2)
+
+        row = changelog['concepts']['changed_mappings_only']['kept']
+        self.assertEqual((row['display_name'], list(row['mappings'])), ('Kept', ['removed']))
+        self.assertEqual([m['id'] for m in row['mappings']['removed']], ['from-kept'])
+        self.assertEqual(list(changelog['mappings']['new']), ['from-the-other-kept'])
+
     def test_a_mapping_from_another_sources_concept_with_a_members_id_is_not_put_under_that_member(self):
         concept = self.version1.concepts.get(mnemonic='stays-retired')
         other = ConceptFactory(mnemonic='stays-retired')  # in another source
