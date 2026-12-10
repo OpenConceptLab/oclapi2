@@ -727,6 +727,7 @@ VECTOR_SYNC_RECHECK_SECONDS = int(os.environ.get('VECTOR_SYNC_RECHECK_SECONDS', 
 # a vector sync runs in chunks of this many concept rows, each its own indexing task of a few minutes at most
 VECTOR_SYNC_CHUNK_SIZE = int(os.environ.get('VECTOR_SYNC_CHUNK_SIZE', 2000))
 VECTOR_SYNC_WAIT_SECONDS = int(os.environ.get('VECTOR_SYNC_WAIT_SECONDS', 60))  # while another sync of the version runs
+VECTOR_SYNC_CHUNK_ROW_WAIT_SECONDS = 5  # a chunk is sent just before the row it runs under commits
 # No language model in this environment: it's never loaded, and embeddings are None (get_embeddings, encode_texts).
 # Not so with NO_LM, which only skips loading it at startup: a process that needs it still loads it (get_lm_model).
 LM_DISABLED = ENV in ['ci', 'demo']

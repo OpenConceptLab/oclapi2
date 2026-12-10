@@ -876,7 +876,7 @@ def index_source_concepts(  # pylint: disable=too-many-arguments,too-many-locals
         source.warm_breakdown('concepts')
 
 
-@app.task(bind=True, ignore_result=True, base=HandOffTask)
+@app.task(bind=True, ignore_result=True, base=HandOffTask, max_retries=None)
 def sync_source_concept_vectors(self, source_id, recheck=True):
     """
     Gives a repo version's concept docs the vectors they need and nothing else (sync_concept_vectors). Unless this
@@ -887,7 +887,8 @@ def sync_source_concept_vectors(self, source_id, recheck=True):
 
     Queued with its Task row, it runs in chunks (VectorSyncRun), each its own task and this one's child, and the row
     stays STARTED until the last one ends. While another sync of the version runs, it waits VECTOR_SYNC_WAIT_SECONDS
-    and tries again. Called inline, without a row, it syncs the whole version at once.
+    and tries again, for as long as that one runs, keeping its arguments. Called inline, without a row, it syncs the
+    whole version at once.
     """
     from core.concepts.embeddings import VectorSyncRun
     from core.sources.models import Source
@@ -897,7 +898,7 @@ def sync_source_concept_vectors(self, source_id, recheck=True):
     run = VectorSyncRun.of(self.request.id)
     if run:
         if not run.start():
-            raise self.retry(countdown=settings.VECTOR_SYNC_WAIT_SECONDS, max_retries=None)
+            raise self.retry(countdown=settings.VECTOR_SYNC_WAIT_SECONDS, persist_args=True)
         return HandOffTask.HANDED_OFF
     try:
         batch_index_with_summary(sync_concept_vectors, source)
@@ -907,13 +908,18 @@ def sync_source_concept_vectors(self, source_id, recheck=True):
     return None
 
 
-@app.task(bind=True, ignore_result=True, acks_late=True, reject_on_worker_lost=True)
+@app.task(bind=True, ignore_result=True, acks_late=True, reject_on_worker_lost=True, max_retries=5)
 def sync_source_concept_vectors_chunk(self, run_id, index, before_id=None):
     """
-    One chunk of a vector sync (VectorSyncRun): syncs the run's next rows, below before_id, and queues the chunk
-    after it, or ends the run. A lost worker's chunk is queued again, and resumes the run.
+    One chunk of a vector sync (VectorSyncRun): syncs the run's next rows, below before_id, and sends the chunk
+    after it, or ends the run. A lost worker's chunk is queued again, and resumes the run. Sent before the transaction
+    that records it commits, it waits a few seconds for its row; a row that never comes means that was rolled back.
     """
     from core.concepts.embeddings import VectorSyncRun
+    if not VectorSyncRun.chunk_exists(self.request.id):
+        if self.request.retries < self.max_retries:
+            raise self.retry(countdown=settings.VECTOR_SYNC_CHUNK_ROW_WAIT_SECONDS)
+        return
     VectorSyncRun.run_chunk(run_id, index, before_id, self.request.id)
 
 
