@@ -578,9 +578,12 @@ class Expander:
         elif self.inputs.filter:
             ids = list(matching.order_by('id').values_list('id', flat=True))
             total = len(ids)
-        else:
+        elif self.inputs.active_only:
             total = matching.count()
             ids = matching.order_by('id').values('id')
+        else:  # every row used() reads matches
+            ids = sorted(row[0] for row in self.rows)
+            total = len(ids)
         used = self.used()
         if not self.inputs.count:
             contains = []
