@@ -253,6 +253,7 @@ class ExpandCases(OpsCorpusMixin):
         found = set()
         for explicit, evaluated in (((), ()), ((self.ciel_v1,), ()), ((), (self.ciel_v1,)),
                                     ((self.ciel_v1,), (self.ciel_v2,)), ((self.ciel_v2,), (self.ciel_v1,)),
+                                    ((self.ciel_v1, self.ciel_v2), ()), ((), (self.ciel_v1, self.ciel_v2)),
                                     ((self.newest_private_v2, self.ciel_v1), (self.ciel_v1, self.hiv_v1))):
             expansion.explicit_source_versions.set(explicit)
             expansion.evaluated_source_versions.set(evaluated)
