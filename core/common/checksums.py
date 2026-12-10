@@ -205,7 +205,7 @@ def label_members(resource, *maps):
 class ChecksumDiff:
     def __init__(  # pylint: disable=too-many-arguments
             self, resources1=None, resources2=None, resources1_map=None, resources2_map=None,
-            identity='mnemonic', verbosity=0, labels=None, shared_members=None, resource=None, source_id=None):
+            identity='mnemonic', verbosity=0, labels=None, shared_members=None, resource=None, source_ids=None):
         self.resources1 = resources1  # older version resources (queryset; unused if resources1_map given)
         self.resources2 = resources2  # newer version resources (queryset; unused if resources2_map given)
         self.identity = identity
@@ -213,7 +213,7 @@ class ChecksumDiff:
         self.resource = resource  # 'concepts' or 'mappings'
         self.labels = labels  # of members from several sources, see label_members; None when they're from one
         self.shared_members = shared_members or {}
-        self.source_id = source_id  # of the members, when they're from one source and labelled by id alone
+        self.source_ids = source_ids  # the sources of members labelled by id alone: their versions' repos
         self.same_standard = {}
         self.same_smart = {}
         self.changed_smart = {}
@@ -508,7 +508,7 @@ class ChecksumDiff:
     def get_label(self, source_id, mnemonic):
         """What a member is called in this diff. None when it isn't a member."""
         if self.labels is None:
-            return mnemonic if None in (self.source_id, source_id) or source_id == self.source_id else None
+            return mnemonic if not self.source_ids or source_id is None or source_id in self.source_ids else None
         return self.labels.get(get_source_key(source_id, mnemonic))
 
     def get_member_summary(self, label):
@@ -900,14 +900,14 @@ class VersionCompareMixin:
     @classmethod
     def get_diff(cls, version1, version2, resource, verbosity):
         maps = [cls.get_checksum_map(version, resource) for version in (version1, version2)]
-        labels, shared_members, source_id = None, None, None
+        labels, shared_members, source_ids = None, None, None
         if cls.COMPARES_BY_SOURCE:
             maps, labels, shared_members = label_members(resource, *maps)
         else:  # a repo version's members are its repo's
-            source_id = get(version2, 'head.id')
+            source_ids = {get(version, 'head.id') for version in (version1, version2)} - {None}
         diff = ChecksumDiff(
             resources1_map=maps[0], resources2_map=maps[1], verbosity=verbosity,
-            labels=labels, shared_members=shared_members, resource=resource, source_id=source_id)
+            labels=labels, shared_members=shared_members, resource=resource, source_ids=source_ids)
         diff.process()
         return diff
 
