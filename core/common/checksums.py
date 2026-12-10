@@ -28,6 +28,9 @@ SAME_RESOURCE_IDS_VERBOSITY = 3
 # Include expanded changelog fields such as names, descriptions, and previous values.
 CHANGELOG_ENRICHMENT_VERBOSITY = 4
 
+# Saved comparisons made by older rules are made again. 2: an added translation is a minor change.
+COMPARE_RULES = 2
+
 
 class ChecksumModel(models.Model):
     class Meta:
@@ -140,6 +143,26 @@ def get_source_key(source_id, mnemonic):
     return f'{source_id}/{mnemonic}'
 
 
+def get_concept_smart_checksum(concept, names):
+    """A concept's smart checksum, as if these were its names."""
+    data = {'concept_class': concept.concept_class, 'datatype': concept.datatype, 'retired': concept.retired}
+    return ChecksumBase('concept', {**data, 'names': names}, 'smart').generate()
+
+
+def is_added_translation(concept1, concept2):
+    """
+    Whether names in locales that concept1 had no name in are the only change from concept1 to concept2 that the smart
+    checksum covers: without them, concept2's smart checksum is concept1's.
+    """
+    if not concept1 or not concept2:
+        return False
+    locales = {name.locale for name in concept1.names.all()}
+    names = [name for name in concept2.names.all() if name.locale in locales]
+    if len(names) == len(concept2.names.all()):
+        return False
+    return get_concept_smart_checksum(concept1, concept1.names.all()) == get_concept_smart_checksum(concept2, names)
+
+
 def label_members(resource, *maps):
     """
     Relabels maps built by source: a member is labelled by its id, or by its address when the maps
@@ -180,11 +203,12 @@ def label_members(resource, *maps):
 class ChecksumDiff:
     def __init__(  # pylint: disable=too-many-arguments
             self, resources1=None, resources2=None, resources1_map=None, resources2_map=None,
-            identity='mnemonic', verbosity=0, labels=None, shared_members=None):
+            identity='mnemonic', verbosity=0, labels=None, shared_members=None, resource=None):
         self.resources1 = resources1  # older version resources (queryset; unused if resources1_map given)
         self.resources2 = resources2  # newer version resources (queryset; unused if resources2_map given)
         self.identity = identity
         self.verbosity = verbosity
+        self.resource = resource  # 'concepts' or 'mappings'
         self.labels = labels  # of members from several sources, see label_members; None when they're from one
         self.shared_members = shared_members or {}
         self.same_standard = {}
@@ -375,6 +399,22 @@ class ChecksumDiff:
                 self.same_smart[key] = info
             elif self.include_same_stats and checksums1['standard'] == checksums2['standard']:
                 self.same_standard[key] = info
+        if self.resource == 'concepts':
+            self.move_added_translations_to_minor()
+
+    def move_added_translations_to_minor(self):
+        """
+        A concept that only gained names in locales it had no name in (a translation) is a minor change, though its
+        smart checksum, which covers its fully specified names in every locale, changed.
+        """
+        from core.concepts.models import Concept
+        for batch in chunks(list(self.changed_smart), 1000):
+            ids = {key: (get_map_id(self.resources1_map, key), self.changed_smart[key]['id']) for key in batch}
+            concepts = Concept.objects.only('id', 'concept_class', 'datatype', 'retired').prefetch_related(
+                'names').in_bulk({_id for pair in ids.values() for _id in pair})
+            for key, (id1, id2) in ids.items():
+                if is_added_translation(concepts.get(id1), concepts.get(id2)):
+                    self.changed_standard[key] = self.changed_smart.pop(key)
 
     def get_struct(self, values, is_same=False):
         """
@@ -827,7 +867,7 @@ class VersionCompareMixin:
             maps, labels, shared_members = label_members(resource, *maps)
         diff = ChecksumDiff(
             resources1_map=maps[0], resources2_map=maps[1], verbosity=verbosity,
-            labels=labels, shared_members=shared_members)
+            labels=labels, shared_members=shared_members, resource=resource)
         diff.process()
         return diff
 
@@ -835,10 +875,12 @@ class VersionCompareMixin:
     def find_or_build_changelog(cls, version1, version2):
         from core.repos.models import VersionChangelog
         changelog = VersionChangelog.find_or_build(version1, version2)
-        if cls.COMPARES_BY_SOURCE and not get(changelog.extras, 'by_source'):
-            # what was saved compared by id alone
+        extras = changelog.extras or {}
+        if (cls.COMPARES_BY_SOURCE and not extras.get('by_source')) or extras.get('rules') != COMPARE_RULES:
+            # what was saved compared by id alone, or by older rules
             changelog.changelog, changelog.comparison = {}, {}
-            changelog.extras = {**(changelog.extras or {}), 'by_source': True}
+            changelog.extras = {
+                **extras, 'rules': COMPARE_RULES, **({'by_source': True} if cls.COMPARES_BY_SOURCE else {})}
         return changelog
 
     @classmethod
