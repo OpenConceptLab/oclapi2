@@ -684,14 +684,14 @@ class ExpandCases(OpsCorpusMixin):
         with patch('core.fhir.resolve.ROWS_CHECKED', 0), CaptureQueriesContext(connection) as context:
             self.expansion(self.expand(url=FEVERS, count='0'))
         rows = ' FROM "concepts" INNER JOIN'
-        links = ' FROM "concepts_sources" INNER JOIN'  # the rows' releases (Expander.direct_releases)
-        whole = [query['sql'][query['sql'].index(start):] for start in (rows, links)
-                 for query in context.captured_queries
-                 if start in query['sql'] and 'collection_expansions_concepts' in query['sql']]
-        self.assertEqual(len(whole), 3)  # the total, and the rows and their releases for the systems used
+        total, systems_used = (f"SELECT 1{query['sql'][query['sql'].index(rows):]}"
+                               for query in context.captured_queries
+                               if rows in query['sql'] and 'collection_expansions_concepts' in query['sql'])
+        releases, = (query['sql'] for query in context.captured_queries  # Expander.direct_releases
+                     if ' FROM "concepts_sources" INNER JOIN' in query['sql'])
         with connection.cursor() as cursor:
-            for found in whole:
-                cursor.execute(f'EXPLAIN SELECT 1{found}')
+            for found in (total, systems_used, releases):
+                cursor.execute(f'EXPLAIN {found}')
                 self.assertNotIn('SubPlan', '\n'.join(line for line, in cursor.fetchall()), found)
 
     def test_all_members_are_read_when_their_tables_are_recorded_as_empty(self):
@@ -1102,18 +1102,18 @@ class ExpandCases(OpsCorpusMixin):
         resolution = 6 if self.registry else 4  # with whether the expansion is a large one (shown_members)
         for text, count, offset, total in (('infect', '0', '0', 1), ('infect', '2', '1', 1),
                                             ('missing', '1000', '0', 0)):
-            with self.assertNumQueries(resolution + 5):
+            with self.assertNumQueries(resolution + 4):
                 expansion = self.expansion(self.expand(url=FEVERS, filter=text, count=count, offset=offset))
             self.assertEqual((expansion['total'], expansion['offset']), (total, int(offset)))
             self.assertNotIn('contains', expansion)
 
     def test_a_fixed_number_of_queries(self):
         """Resolution, the stored expansion, whether it's a large one (FhirResolver.shown_members), the total,
-        used-codesystem (the rows, the pins and the rows' releases: Expander.rows), one page and its names: whatever
+        used-codesystem (the rows and their releases: Expander.rows), one page and its names: whatever
         the size of the expansion, and with count=0 no page."""
         # the toggle, the repository, its release (+ the registry's two), and the expansion's rows, up to a limit
         resolution = 6 if self.registry else 4
-        with self.assertNumQueries(resolution + 7):
+        with self.assertNumQueries(resolution + 6):
             self.expand(url=FEVERS)
         for number in range(30):
             self.fevers_v1.expansion.concepts.add(ConceptFactory(
@@ -1123,11 +1123,11 @@ class ExpandCases(OpsCorpusMixin):
             parent=self.ciel, mnemonic=quote('QX–ZZ9'), sources=[self.ciel_v2], names=[name('Range', preferred=True)]))
         for params in ({}, {'count': '10', 'offset': '20', 'filter': 'extra', 'activeOnly': 'true'},
                        {'displayLanguage': 'fr', 'includeDesignations': 'true'}, {'filter': 'zz9 range'}):
-            with self.assertNumQueries(resolution + 7):
+            with self.assertNumQueries(resolution + 6):
                 self.assertEqual(self.expand(url=FEVERS, **params).status_code, 200)
-        with self.assertNumQueries(resolution + 5):
+        with self.assertNumQueries(resolution + 4):
             self.expand(url=FEVERS, count='0')
-        with self.assertNumQueries(resolution + 6):  # an empty page: no names to read
+        with self.assertNumQueries(resolution + 5):  # an empty page: no names to read
             self.expand(url=FEVERS, offset='100')
 
 
