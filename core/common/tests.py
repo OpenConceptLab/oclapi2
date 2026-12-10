@@ -3362,7 +3362,8 @@ class RetiredMemberCompareTest(OCLTestCase):
 
         changelog = Source.changelog(self.version1, self.version2, 2)
 
-        self.assertEqual(changelog['mappings']['removed']['retired-then-dropped'], {'id': 'retired-then-dropped'})
+        self.assertEqual(
+            changelog['mappings']['removed']['retired-then-dropped'], {'id': 'retired-then-dropped', 'retired': True})
 
 
 class URIValidatorTest(OCLTestCase):

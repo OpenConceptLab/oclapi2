@@ -488,6 +488,38 @@ class TestChangelogMarkdownGeneratorRetirement(SimpleTestCase):
         self.assertEqual(len(self._rows(md, '| [SAME-AS] CIEL:x *(retired)* | [SAME-AS] CIEL:x |')), 1)
         self.assertEqual(len(self._rows(md, '| [SAME-AS] CIEL:y | [SAME-AS] CIEL:y *(retired)* |')), 1)
 
+    def test_the_overview_counts_active_concepts(self):
+        data = _make_data(concepts={
+            'new': {'c1': {'id': 'c1', 'retired': True}, 'c2': {'id': 'c2'}},
+            'removed': {'c3': {'id': 'c3', 'retired': True}},
+        })
+        md = ChangelogMarkdownGenerator(data).generate()
+        overview_line = [line for line in md.splitlines() if line.startswith('| Concepts |')][0]
+        self.assertTrue(overview_line.endswith('| 1 | 0 | 0 |'), overview_line)
+
+    def test_a_mapping_known_only_by_its_id_is_listed_by_it(self):
+        data = _make_data(mappings={'removed': {'m7': {'id': 'm7', 'retired': True}}})
+        md = ChangelogMarkdownGenerator(data).generate()
+        self.assertEqual(len(self._rows(md, '|  | m7 *(retired)* |')), 1)
+
+    def test_a_previous_target_source_that_was_null_stays_null(self):
+        mapping = {
+            **_make_mapping('m1', 'c9', 'x', to_source='/orgs/WHO/sources/ICD-10/'),
+            'external_id': None, 'prev_to_concept': 'x', 'prev_to_source': None, 'prev_map_type': 'SAME-AS'}
+        md = ChangelogMarkdownGenerator(_make_data(mappings={'changed_unretired': {'m1': mapping}})).generate()
+        self.assertEqual(len(self._rows(md, '| [SAME-AS] CIEL:x *(retired)* | [SAME-AS] ICD-10:x |')), 1)
+
+    def test_names_are_compared_only_when_the_older_revisions_are_known(self):
+        data = _make_data(concepts={'changed_unretired': {'c1': {
+            'id': 'c1', 'display_name': 'Back',
+            'names': [{'external_id': 'n1', 'name': 'Hemoglobin', 'type': 'FULLY_SPECIFIED', 'locale': 'en'}],
+            'descriptions': [{'description': 'Now', 'type': 'Definition', 'locale': 'en'}],
+        }}})
+        md = ChangelogMarkdownGenerator(data).generate()
+        self.assertIn('### Un-retired', md)
+        self.assertNotIn('## Names', md)
+        self.assertNotIn('## Descriptions', md)
+
     def test_names_of_a_concept_back_in_use_are_compared_with_its_older_revision(self):
         data = _make_data(concepts={'changed_unretired': {'c1': {
             'id': 'c1', 'display_name': 'Back',

@@ -187,12 +187,10 @@ class ChangelogMarkdownGenerator:
         v1_mappings = self._v1_meta.get('mappings', 0)
         v2_mappings = self._v2_meta.get('mappings', 0)
 
-        # "Added" in the overview encompasses additions and un-retirements; "Removed", removals and retirements.
-        concepts_added = len(self.concepts.get('new') or {}) + len(self.concepts.get('changed_unretired') or {})
-        concepts_removed = (
-            len(self.concepts.get('removed') or {}) +
-            len(self.concepts.get('changed_retired') or {})
-        )
+        # The overview counts active concepts, as its version columns do: "Added" are active additions and
+        # un-retirements; "Removed", removals of active concepts and retirements.
+        concepts_added = self._count_active('new') + len(self.concepts.get('changed_unretired') or {})
+        concepts_removed = self._count_active('removed') + len(self.concepts.get('changed_retired') or {})
         concepts_changed = (
             len(self.concepts.get('changed_major') or {}) +
             len(self.concepts.get('changed_minor') or {}) +
@@ -221,6 +219,9 @@ class ChangelogMarkdownGenerator:
             '---',
         ]
         return '\n'.join(lines)
+
+    def _count_active(self, key):
+        return sum(1 for info in (self.concepts.get(key) or {}).values() if not info.get('retired'))
 
     def _summary_table(self):
         concepts_new           = len(self.concepts.get('new') or {})
@@ -627,6 +628,8 @@ class ChangelogMarkdownGenerator:
         # Compare prev vs current names for changed concepts
         for key in self.CHANGED_KEYS:
             for concept_id, info in (self.concepts.get(key) or {}).items():
+                if 'prev_names' not in info:  # its older revision's names aren't known
+                    continue
                 prev_names = [n for n in (info.get('prev_names') or []) if matches_locale(n)]
                 curr_names = [n for n in (info.get('names') or []) if matches_locale(n)]
 
@@ -766,6 +769,8 @@ class ChangelogMarkdownGenerator:
 
         for key in self.CHANGED_KEYS:
             for concept_id, info in (self.concepts.get(key) or {}).items():
+                if 'prev_descriptions' not in info:  # its older revision's descriptions aren't known
+                    continue
                 prev_descs = info.get('prev_descriptions') or []
                 curr_descs = info.get('descriptions') or []
                 prev_map = {(d.get('type'), d.get('locale')): d.get('description', '') for d in prev_descs}
@@ -981,11 +986,10 @@ class ChangelogMarkdownGenerator:
             prev_source = m.get('prev_to_source')
             prev_map_type = m.get('prev_map_type')
             has_prev = prev_to is not None or prev_source is not None or prev_map_type is not None
-            previous = self._inline_mapping(
-                m.get('to_concept') if prev_to is None else prev_to,
-                m.get('to_source') if prev_source is None else prev_source,
-                m.get('map_type') if prev_map_type is None else prev_map_type,
-            )
+            # a prev_* field that is there is the older value, even when it's null
+            previous = self._inline_mapping(*(
+                m[f'prev_{field}'] if f'prev_{field}' in m else m.get(field)
+                for field in ('to_concept', 'to_source', 'map_type')))
             # a mapping's retirement or return shows though its target is the same
             if m.get('change') == 'changed_unretired' or (m.get('retired') and m.get('change') != 'changed_retired'):
                 previous += self.RETIRED_MARK
@@ -1084,11 +1088,10 @@ class ChangelogMarkdownGenerator:
         ]
         make_link = self._from_link_builder(version_uri)
         for m in mappings_dict.values():
+            mapping = self._inline_mapping(m.get('to_concept'), m.get('to_source'), m.get('map_type')) if (
+                m.get('to_concept') or m.get('map_type')) else self._escape(m.get('id'))  # only its id is known
             mark = self.RETIRED_MARK if m.get('retired') else ''
-            rows.append(
-                f'| {make_link(m.get("from_concept"))} '
-                f'| {self._inline_mapping(m.get("to_concept"), m.get("to_source"), m.get("map_type"))}{mark} |'
-            )
+            rows.append(f'| {make_link(m.get("from_concept"))} | {mapping}{mark} |')
         return rows
 
     def _mappings_updated_table(self, changed_rows, version_uri=None):

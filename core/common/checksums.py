@@ -518,6 +518,10 @@ class ChecksumDiff:
         """A member's id, and its source when the id alone doesn't tell it apart."""
         return self.shared_members.get(label) or {'id': label}
 
+    def get_active_map(self, diff_key):
+        """The active members of the version a diff key's rows are shown from: the older one for removed"""
+        return self.resources1_map if diff_key == 'removed' else self.resources2_map
+
     def get_db_id_for(self, diff_key, identity):
         """Return the concrete resource DB id represented by a changelog diff key."""
         if diff_key == 'removed':
@@ -839,7 +843,10 @@ class ChecksumChangelog:
                         mapping_db_id = self.mappings_diff.get_db_id_for(key, mapping_id)
                         mapping = mappings_cache.get(mapping_db_id)
                         if mapping is None:  # deleted since its version's checksum map was saved
-                            section_summary[mapping_id] = self.mappings_diff.get_member_summary(mapping_id)
+                            summary = {**self.mappings_diff.get_member_summary(mapping_id)}
+                            if mapping_id not in self.mappings_diff.get_active_map(key):
+                                summary['retired'] = True
+                            section_summary[mapping_id] = summary
                             continue
                         v1_mapping = None
                         if include_changelog_enrichment and key in self.CHANGED_KEYS:
