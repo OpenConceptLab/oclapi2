@@ -2040,3 +2040,27 @@ class ExpansionHealthOwnerOrgReleaseTest(OCLAPITestCase):
                     self.assertEqual(explicit, [self.release.uri] if can_view else [])
                     self.assertEqual(data['health']['state'], HEALTHY)
                     self.assertNotIn(self.release.uri, str(data['health']))
+
+    @patch('core.common.tasks.export_collection')
+    def test_a_locked_seed_names_a_private_release_in_its_parameters_only_to_readers_who_can_view_it(self, _):
+        self.org.members.add(self.owner)
+        self.expansion.evaluated_source_versions.add(self.release)
+        collection_v1 = UserCollectionFactory(
+            user=self.owner, mnemonic=self.collection.mnemonic, version='v1', released=True)
+        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+        expansion = collection_v1.expansions.get()
+        entry = f'{self.release.versioned_object_url}|{self.release.version}'
+        self.assertIn(entry, expansion.parameters['system-version'])
+        for reader, can_view in ((self.owner, True), (self.outsider, False), (None, False)):
+            with self.subTest(reader=get(reader, 'username', 'anonymous')):
+                for data in (
+                        self.get(expansion.uri, reader),
+                        self.get(collection_v1.uri + 'expansions/', reader)[0],
+                        self.get(collection_v1.uri + 'expansions/?verbose=true', reader)[0]):
+                    if can_view:
+                        self.assertIn(entry, str(data['parameters']))
+                    else:
+                        self.assertNotIn(entry, str(data))
+                        self.assertNotIn(self.release.uri, str(data))
+        expansion.refresh_from_db()
+        self.assertIn(entry, expansion.parameters['system-version'])

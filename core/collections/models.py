@@ -5034,6 +5034,29 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     def recorded_evaluated_source_versions(self):
         return list(self.evaluated_source_versions.all())
 
+    def get_parameters_for(self, user):
+        """Its parameters as `user` may see them: a system-version entry resolving to a source version they can't view
+        (has_view_access) is left out. The stored ones, which its builds read, are unchanged"""
+        from core.sources.models import Source
+        parameters = self.parameters
+        criteria = Source.get_viewable_versions_criteria(user)
+        keys = [key for key in parameters or {} if isinstance(key, str) and isinstance(parameters[key], str) and
+                key.replace(' ', '') == ExpansionParameters.INCLUDE_SYSTEM] if isinstance(parameters, dict) else []
+        if criteria is None or not keys:
+            return parameters
+        shown = dict(parameters)
+        namespace = self.get_system_version_namespace(self.collection_version.parent_url)
+        for key in keys:
+            entries = self.resolve_system_version_entries(parameters[key], namespace)
+            resolved = {entry: version.id for entry, version in entries if version.id}
+            viewable = set(Source.objects.filter(criteria, id__in=resolved.values()).values_list('id', flat=True))
+            kept = [entry for entry, _ in entries if entry not in resolved or resolved[entry] in viewable]
+            if len(kept) < len(entries):
+                shown[key] = ','.join(kept)
+                if not kept:
+                    shown.pop(key)
+        return shown
+
     def get_viewable_source_versions(self, relation, user):
         """A recorded source version list without the versions `user` can't view (has_view_access): it may name the
         owner's private ones, which its builds view"""

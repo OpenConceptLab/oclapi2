@@ -741,7 +741,17 @@ class ExpansionParametersValidationMixin:
         return value
 
 
-class ExpansionSerializer(ExpansionParametersValidationMixin, ValueSetAccessMixin, ModelSerializer):
+class ExpansionReaderParametersMixin:
+    """parameters as the reader may see them (Expansion.get_parameters_for); what's sent in is read as given"""
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if 'parameters' in data:
+            data['parameters'] = instance.get_parameters_for(self.value_set_access.user)
+        return data
+
+
+class ExpansionSerializer(
+        ExpansionReaderParametersMixin, ExpansionParametersValidationMixin, ValueSetAccessMixin, ModelSerializer):
     summary = SerializerMethodField()
     url = CharField(source='uri', read_only=True)
     parameters = JSONField()
@@ -781,7 +791,8 @@ class ExpansionSerializer(ExpansionParametersValidationMixin, ValueSetAccessMixi
         return summary
 
 
-class ExpansionDetailSerializer(ExpansionParametersValidationMixin, ValueSetAccessMixin, ModelSerializer):
+class ExpansionDetailSerializer(
+        ExpansionReaderParametersMixin, ExpansionParametersValidationMixin, ValueSetAccessMixin, ModelSerializer):
     COLLECTION_VERSION_RELATIONS = ('explicit_collection_versions', 'evaluated_collection_versions')
     summary = SerializerMethodField()
     url = CharField(source='uri', read_only=True)
