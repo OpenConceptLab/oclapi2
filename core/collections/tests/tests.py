@@ -4309,6 +4309,23 @@ class TasksTest(OCLTestCase):
         self.assertEqual(collection_v1.expansions.count(), 2)
         self.assertEqual(collection_v1.references.count(), 1)
 
+    def test_seed_from_head_expansion_reads_the_default_another_seed_made_meanwhile(self):
+        _, _, collection_v1 = self.head_with_head_concept_member()
+        abandoned = ExpansionFactory(
+            collection_version=collection_v1, mnemonic='autoexpand-v1', is_processing=True, build_queued_at=None)
+        collection_v1.expansion_uri = abandoned.uri
+        collection_v1.save()
+        other_worker_v1 = Collection.objects.get(id=collection_v1.id)
+
+        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+        collection_v1.refresh_from_db()
+        replacement = collection_v1.expansion
+        self.assertTrue(other_worker_v1.seed_from_head_expansion(index=False))
+
+        collection_v1.refresh_from_db()
+        self.assertEqual(collection_v1.expansion_uri, replacement.uri)
+        self.assertEqual(collection_v1.expansions.count(), 2)
+
     def test_seed_from_head_expansion_reuses_its_locked_expansion_on_retry(self):
         _, _, collection_v1 = self.head_with_head_concept_member()
         self.assertTrue(collection_v1.seed_from_head_expansion(index=False))

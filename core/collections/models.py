@@ -697,6 +697,7 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 with transaction.get_connection().cursor() as cursor:
                     cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
             self.lock_for_new_expansion()  # a seed running at the same time finds this one's expansion
+            self.refresh_from_db(fields=['expansion_uri'])  # under the lock: a default another seed set meanwhile
             mnemonic = Expansion.get_auto_expand_mnemonic(self.version)
             existing = self.expansions.filter(mnemonic=mnemonic).first()
             if existing and not existing.is_build_abandoned:
