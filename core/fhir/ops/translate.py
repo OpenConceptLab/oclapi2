@@ -18,10 +18,11 @@ types as R5-shaped relationships. core.fhir.adapters.r4 writes the answer as an 
   that repository if the caller is shown it, whether it has a canonical URL or not; the answer names it as above. A
   ValueSet or collections path names a value set, not a source.
 - Map types (design D27): case, spaces, hyphens, underscores and surrounding whitespace don't matter, so SAME-AS,
-  SAME AS and Same As are one. The relationships are core.concept_maps.constants'; result is true when some match isn't
-  not-related-to. A match's relationship reads from the code named to the match, so in reverse, where the code named
-  is the mapping's target, narrower and broader swap. Each match and ConceptMap target also carries the map type as
-  the mapping stores it, in reverse too: it describes the mapping. With no match, the answer says why (message).
+  SAME AS and Same As are one. A map type's relationship is the one OCL/MapTypes gives it, else core.concept_maps.
+  constants' (relationship); result is true when some match isn't not-related-to. A match's relationship reads from
+  the code named to the match, so in reverse, where the code named is the mapping's target, narrower and broader
+  swap. Each match and ConceptMap target also carries the map type as the mapping stores it, in reverse too: it
+  describes the mapping. With no match, the answer says why (message).
 - The code's scope, `source` (the value set the code was chosen from; in reverse, which reverses the meaning of
   source and target, `target`), is a precondition: a code outside it has no translation, and one that resolves to no
   value set (or code system) the caller is shown is not found. The other scope narrows nothing: OCL's ConceptMaps
@@ -36,7 +37,6 @@ types as R5-shaped relationships. core.fhir.adapters.r4 writes the answer as an 
   (core.fhir.engine.translate), which translates with the ConceptMaps it carries; it hands back to this path a url
   naming a ConceptMap OCL stores, and a code with no map in the request whose code system OCL stores.
 """
-import re
 from collections import namedtuple
 from functools import cached_property, reduce
 from operator import or_
@@ -48,6 +48,7 @@ from django.db.models import Case, Exists, F, OuterRef, Q, When
 from core.collections.models import Expansion
 from core.concepts.models import Concept
 from core.common.fhir_helpers import repository_prefixes
+from core.common.utils import map_type_key
 from core.common.serializers import IdentifierSerializer
 from core.concept_maps.constants import (
     MAP_TYPE_RELATIONSHIPS, NOT_RELATED_TO, RELATED_TO, RESOURCE_TYPE, REVERSED_RELATIONSHIPS)
@@ -68,17 +69,15 @@ IMPLICIT_VALUE_SET = '?fhir_vs'  # {code system}?fhir_vs: every code of the code
 Request = namedtuple('Request', 'coding url concept_map_version scope scope_name targetsystem reverse')
 
 
-def map_type_key(map_type):
-    """A map type as MAP_TYPE_RELATIONSHIPS spells it: upper case, a run of spaces, hyphens and underscores a hyphen."""
-    return re.sub(r'[\s_-]+', '-', (map_type or '').strip().upper()).strip('-')
-
-
-def relationship(map_type, reverse=False):
+def relationship(map_type, reverse=False, map_types=True):
     """
-    The relationship an OCL map type is (design D27): MAP_TYPE_RELATIONSHIPS', else related-to. reverse reads it from
-    the mapping's target to its source, as a reverse translation answers it, relative to the code named (its target).
+    The relationship an OCL map type is (design D27): the one OCL/MapTypes gives it (Mapping.map_type_relationships),
+    else MAP_TYPE_RELATIONSHIPS', else related-to. reverse reads it from the mapping's target to its source, as a
+    reverse translation answers it, relative to the code named (its target). map_types=False reads the table alone,
+    for a FHIR code written (an R4 equivalence), whose meaning no map type in OCL/MapTypes may change.
     """
-    found = MAP_TYPE_RELATIONSHIPS.get(map_type_key(map_type), RELATED_TO)
+    key = map_type_key(map_type)
+    found = (map_types and Mapping.map_type_relationships().get(key)) or MAP_TYPE_RELATIONSHIPS.get(key, RELATED_TO)
     return REVERSED_RELATIONSHIPS.get(found, found) if reverse else found
 
 

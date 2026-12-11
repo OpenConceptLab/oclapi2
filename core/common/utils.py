@@ -1060,6 +1060,12 @@ def split_list_by_condition(items, predicate):
     return include, exclude
 
 
+def map_type_key(map_type):
+    """An OCL map type as relationships are read by: upper case, a run of spaces, hyphens and underscores a hyphen, so
+    SAME-AS, SAME AS and Same As are one (design D27)."""
+    return re.sub(r'[\s_-]+', '-', (map_type or '').strip().upper()).strip('-')
+
+
 def is_canonical_uri(string):
     return ':' in string
 

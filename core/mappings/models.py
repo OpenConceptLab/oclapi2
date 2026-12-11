@@ -1,3 +1,4 @@
+import time
 import uuid
 
 from django.conf import settings
@@ -12,7 +13,9 @@ from core.common.mixins import SourceChildMixin
 from core.common.models import VersionedModel
 from core.common.tasks import batch_index_resources
 from core.common.utils import separate_version, to_parent_uri, generate_temp_version, \
-    encode_string, is_url_encoded_string, decode_string
+    encode_string, is_url_encoded_string, decode_string, map_type_key
+from core.concept_maps.constants import MAP_TYPES_URI, MAP_TYPE_RELATIONSHIPS_TIMEOUT, RELATIONSHIP_SYSTEM, \
+    RELATIONSHIPS
 from core.mappings.constants import MAPPING_TYPE, MAPPING_IS_ALREADY_RETIRED, MAPPING_WAS_RETIRED, \
     MAPPING_IS_ALREADY_NOT_RETIRED, MAPPING_WAS_UNRETIRED, ALREADY_EXISTS
 from core.mappings.mixins import MappingValidationMixin
@@ -25,6 +28,8 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
         'to_source__organization', 'to_source__user', 'created_by', 'updated_by', 'from_concept__names',
         'to_concept__names'
     )
+    # this process's map_type_relationships: (when they expire, by time.monotonic(), the relationships), or None
+    _map_type_relationships = None
 
     class Meta:
         db_table = 'mappings'
@@ -631,6 +636,37 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
             mapping.errors.update({'__all__': ex.args})
 
         return mapping
+
+    @classmethod
+    def map_type_relationships(cls):
+        """
+        The FHIR relationship OCL/MapTypes gives each map type, keyed by map_type_key: the live SAME-AS mappings of its
+        HEAD from a map type's concept there (a code, when no concept is linked) to a code of R5's
+        concept-map-relationship (by its canonical URL, whether OCL holds that code system or not). The first made wins
+        when one has several. Read once per MAP_TYPE_RELATIONSHIPS_TIMEOUT in each process, so a change to them shows
+        within that time.
+        """
+        expires, relationships = cls._map_type_relationships or (0, None)
+        if expires > time.monotonic():
+            return relationships
+        rows = cls.objects.filter(
+            Q(to_source_url=RELATIONSHIP_SYSTEM) | Q(to_source__canonical_url=RELATIONSHIP_SYSTEM),
+            Q(from_concept__isnull=True) | Q(
+                from_concept__parent__uri=MAP_TYPES_URI, from_concept__versioned_object__is_active=True),
+            parent__uri=MAP_TYPES_URI, from_source_url=MAP_TYPES_URI, id=F('versioned_object_id'), is_active=True,
+            retired=False, to_concept_code__in=RELATIONSHIPS,
+        ).order_by('-id').values_list('map_type', 'from_concept_code', 'to_concept_code')
+        relationships = {
+            map_type_key(decode_string(code)): found for map_type, code, found in rows
+            if map_type_key(map_type) == 'SAME-AS'}
+        cls.reset_map_type_relationships(relationships)
+        return relationships
+
+    @classmethod
+    def reset_map_type_relationships(cls, relationships=None):
+        """Has this process read map_type_relationships again when next asked, or take `relationships` as read now."""
+        cls._map_type_relationships = None if relationships is None else (
+            time.monotonic() + MAP_TYPE_RELATIONSHIPS_TIMEOUT, relationships)
 
     def update_versioned_object(self):
         mapping = self.versioned_object
