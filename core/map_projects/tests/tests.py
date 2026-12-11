@@ -832,6 +832,25 @@ class AutomatchRunListViewTest(MapProjectAbstractViewTest):
             HTTP_AUTHORIZATION='Token ' + self.user.get_token())
         self.assertEqual(response.status_code, 201)
 
+    def test_post_rerun_of_rerun_bounded_by_chain(self):
+        root = AutomatchRunFactory(map_project=self.project, intended_rows=10, completion_status='partial')
+        rerun = AutomatchRunFactory(
+            map_project=self.project, intended_rows=5, parent_run=root, completion_status='partial')
+        # an oversized re-run left from before the check is still bounded by its root run
+        legacy_rerun = AutomatchRunFactory(
+            map_project=self.project, intended_rows=50, parent_run=root, completion_status='partial')
+        self.assertEqual(rerun.max_rerun_rows, 5)
+        self.assertEqual(legacy_rerun.max_rerun_rows, 10)
+
+        for parent, rows, expected_status in [
+                (rerun, 6, 400), (legacy_rerun, 11, 400), (rerun, 5, 201), (legacy_rerun, 10, 201)]:
+            response = self.client.post(
+                self.url,
+                data={'intended_rows': rows, 'trigger_source': 'ui-rerun-row', 'parent_run': parent.id},
+                format='json',
+                HTTP_AUTHORIZATION='Token ' + self.user.get_token())
+            self.assertEqual(response.status_code, expected_status, (parent.intended_rows, rows))
+
     def test_post_rerun_cross_project_parent_400(self):
         other_project = MapProjectFactory(organization=self.org, name="Other")
         foreign_parent = AutomatchRunFactory(map_project=other_project)
