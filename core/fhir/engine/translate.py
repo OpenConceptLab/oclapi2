@@ -258,7 +258,7 @@ class Translation:
     def __init__(self, context, request):
         self.context, self.request = context, request
         self.matches, self.errors, self.used_maps, self.seen, self.matchers = [], [], [], set(), {}
-        self.matched = {}  # each match add() made, by its key: the map types of the targets it stands for
+        self.matched = {}  # each match add() made, by its key, with the map it came from
 
     def applies(self, view, concept):
         """Whether the concept is within the map's scope (the side it is read from): out only when it surely isn't."""
@@ -377,8 +377,10 @@ class Translation:
                                  concept_map=origin.canonical, code=target.code)
         key = (source.system, source.version, source.code, system, group.target_version, target.code,
                target.relationship)
-        if key in self.matched:  # the same target again: its map type is the match's too
-            self.with_map_type(self.matched[key], target.map_type)
+        if key in self.matched:  # the same target again: from the same map, its map type is the match's too
+            origin_map, match = self.matched[key]
+            if origin_map == origin.canonical:
+                self.with_map_type(match, target.map_type)
             return
         parts = [
             {'name': 'relationship', 'valueCode': target.relationship} if target.relationship else None,
@@ -390,7 +392,8 @@ class Translation:
             {'name': 'targetComment', 'valueString': target.comment} if target.comment else None,
         ]
         parts.append(self.check_target(system, group.target_version, target.code))
-        self.matched[key] = match = {'name': 'match', 'part': [part for part in parts if part]}
+        match = {'name': 'match', 'part': [part for part in parts if part]}
+        self.matched[key] = (origin.canonical, match)
         self.with_map_type(match, target.map_type)
         self.matches.append(match)
 

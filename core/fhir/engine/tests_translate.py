@@ -205,6 +205,15 @@ class MapFormsTest(OCLTestCase):
             [match] = named(run(inputs, resources), 'match')
             self.assertEqual([extension['valueString'] for extension in match['extension']], ['MAPS TO', 'Q-AND-A'],
                              inputs)
+        # another map with the same target: its map type isn't this match's, which names only the first map
+        other = copy.deepcopy(carried)
+        other['url'] = 'http://hl7.org/fhir/test/ConceptMap/other'
+        for item in next(element for element in other['group'][0]['element'] if element['code'] == 'code-1')['target']:
+            item['extension'] = [{'url': MAP_TYPE_EXTENSION, 'valueString': 'REPLACED BY'}]
+        [match] = named(run([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)], resources + [other]),
+                        'match')
+        self.assertEqual(parts(match)['originMap'], FULL)
+        self.assertEqual([extension['valueString'] for extension in match['extension']], ['MAPS TO', 'Q-AND-A'])
         target['extension'] = True  # not a list: no map type, and no error
         [match] = named(run([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)], resources), 'match')
         self.assertEqual([extension['valueString'] for extension in match['extension']], ['Q-AND-A'])

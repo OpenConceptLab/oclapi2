@@ -45,7 +45,7 @@ class ConceptMapGroupField(serializers.Field):
         if not carried:
             return RELATIONSHIP_MAP_TYPES.get(relationship(equivalence), equivalence)
         map_type = carried[0].get('valueString', carried[0].get('valueCode'))
-        if len(carried) > 1 or not isinstance(map_type, str) or not map_type.strip():
+        if len(carried) > 1 or not isinstance(map_type, str) or not map_type.strip() or '\x00' in map_type:
             raise serializers.ValidationError(
                 f"A target's '{MAP_TYPE_EXTENSION}' extension must be one, with the map type as valueString.")
         if equivalence and relationship(map_type) != relationship(equivalence):

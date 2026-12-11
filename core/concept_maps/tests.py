@@ -848,7 +848,8 @@ class ConceptMapTest(OCLTestCase):
                 {'extension': [map_type(' ')], 'code': 'concept_1', 'equivalence': 'relatedto'},
                 {'extension': [map_type('MAPS TO'), map_type('Q-AND-A')], 'code': 'concept_1',
                  'equivalence': 'relatedto'},
-                {'extension': True, 'code': 'concept_1', 'equivalence': 'relatedto'})):
+                {'extension': True, 'code': 'concept_1', 'equivalence': 'relatedto'},
+                {'extension': [map_type('MAPS\x00TO')], 'code': 'concept_1', 'equivalence': 'relatedto'})):
             response = self.post_map_types(f'refused-{index}', [target])
             self.assertEqual(response.status_code, 400, (target, response.data))
             self.assertFalse(Source.objects.filter(mnemonic=f'refused-{index}').exists(), target)
