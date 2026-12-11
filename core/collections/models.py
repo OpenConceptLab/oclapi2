@@ -35,7 +35,7 @@ from core.collections.constants import (
     REFERENCE_SEARCH_OPTIONS_TOGGLE, SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION,
     DEFAULT_VALUESET_VERSION, PARAMETERS, VERSIONS_MATCH, MEMBERSHIP_BATCH_SIZE, PROPAGATED_TYPES,
     RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD, EXPANSION_MNEMONIC_TAKEN,
-    EXPANSION_MNEMONIC_RESERVED, EXPANSION_BUILD_QUEUED_IN_TRANSACTION_TOGGLE)
+    EXPANSION_MNEMONIC_RESERVED, EXPANSION_BUILD_QUEUED_IN_TRANSACTION_TOGGLE, REFERENCES_FROM_GONE)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
 from core.collections import filters as database_filters
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
@@ -430,15 +430,32 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         self.update_children_counts()
         return added_references, errors
 
-    def seed_references(self):
-        head = self.head
-        if head:
-            for reference in head.references.order_by('id'):
-                # copied, not resolved here: a reference HEAD never resolved stays unresolved
-                new_reference = reference.clone(last_resolved_at=reference.last_resolved_at, collection=self)
-                new_reference.save()
-                new_reference.concepts.set(reference.concepts.all())
-                new_reference.mappings.set(reference.mappings.all())
+    def seed_references(self, references_from=None):
+        """HEAD's references, or those of version `references_from` (an id) of this collection, which must exist"""
+        with transaction.atomic():
+            head = self.lock_references_from(references_from) if references_from else self.head
+            if head:
+                for reference in head.references.order_by('id'):
+                    # copied, not resolved here: a reference HEAD never resolved stays unresolved
+                    new_reference = reference.clone(last_resolved_at=reference.last_resolved_at, collection=self)
+                    new_reference.save()
+                    new_reference.concepts.set(reference.concepts.all())
+                    new_reference.mappings.set(reference.mappings.all())
+
+    def lock_references_from(self, version_id):
+        """
+        The version of this collection a new version copies, held FOR KEY SHARE until the transaction ends: no delete
+        while it's read, and no wait on an update of its other columns (is_latest_version) or another copy of it
+        """
+        ids = self.sibling_versions.filter(id=version_id).values_list('id', flat=True)
+        sql, params = ids.order_by().query.sql_with_params()
+        with connection.cursor() as cursor:
+            cursor.execute(f'{sql} FOR KEY SHARE', params)
+            is_held = cursor.fetchone() is not None
+        version = self.sibling_versions.filter(id=version_id).first() if is_held else None
+        if not version:
+            raise Collection.DoesNotExist(REFERENCES_FROM_GONE.format(version_id))
+        return version
 
     @staticmethod
     def is_validation_necessary():
@@ -656,21 +673,25 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         expansion = self.expansion if CollectionReference.is_expansion_locked_repo_version_on() else None
         return list(getattr(expansion, relation).filter(is_active=True).order_by('-id')) if expansion else []
 
-    def get_expansion_choice(self, expansion=None):
+    def get_expansion_choice(self, expansion=None, references_from=None):
         """How a new version's expansion is built with the lock toggle on: lock or latest, else None (as before)"""
         if self.is_head or not self.should_auto_expand or not CollectionReference.is_expansion_locked_repo_version_on():
             return None
         if expansion in (VERSION_EXPANSION_LOCK, VERSION_EXPANSION_LATEST):
             return expansion
-        return VERSION_EXPANSION_LOCK if get(self.head, 'expansion') else VERSION_EXPANSION_LATEST
+        return VERSION_EXPANSION_LOCK if get(references_from or self.head, 'expansion') else VERSION_EXPANSION_LATEST
 
-    def seed_from_head_expansion(self, lock=True, index=True):
-        """References from HEAD, evaluated again with HEAD's expansion parameters (and its locks, with lock)"""
+    def seed_from_head_expansion(self, lock=True, index=True, references_from=None):
+        """
+        References from HEAD, evaluated again with HEAD's expansion parameters (and its locks, with lock). With
+        `references_from`, the id of another version of this collection, its references instead, and with lock its
+        parameters and locks. That version is read in the same transaction, and a version gone by then fails it.
+        """
         is_outermost = not transaction.get_connection().in_atomic_block
         attempts = SERIALIZATION_RETRY_ATTEMPTS if is_outermost else 1
         for attempt in range(1, attempts + 1):
             try:
-                expansion = self.seed_from_head_expansion_in_snapshot(is_outermost, lock)
+                expansion = self.seed_from_head_expansion_in_snapshot(is_outermost, lock, references_from)
                 break
             except OperationalError as ex:
                 if attempt == attempts or not self.is_serialization_failure(ex):
@@ -690,12 +711,15 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         default = self.expansion
         return bool(default) and default.id != expansion.id and not default.is_build_abandoned
 
-    def seed_from_head_expansion_in_snapshot(self, is_outermost, lock=True):
+    def seed_from_head_expansion_in_snapshot(self, is_outermost, lock=True, references_from=None):  # pylint: disable=too-many-locals
         """References, parameters and locks read from HEAD in one transaction, so all come from the same HEAD state"""
         with transaction.atomic():
             if is_outermost:
                 with transaction.get_connection().cursor() as cursor:
                     cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+            # the version it copies, which neither this nor its seed changes, held before this one's row, as a version
+            # created meanwhile updates them in its own order
+            head = self.lock_references_from(references_from) if references_from else None
             self.lock_for_new_expansion()  # a seed running at the same time finds this one's expansion
             self.refresh_from_db(fields=['expansion_uri'])  # under the lock: a default another seed set meanwhile
             mnemonic = Expansion.get_auto_expand_mnemonic(self.version)
@@ -704,11 +728,13 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 return existing
             if existing and self.has_default_in_place_of(existing):
                 return self.expansion
-            head = self.head
+            head = head or self.head
             head_expansion = Expansion.objects.filter(uri=head.expansion_uri).first() if head.expansion_uri else None
             if not existing or not self.references.exists():  # what made the existing one may have seeded them
-                self.seed_references()
-            parameters = dict(get(head_expansion, 'parameters') or {})
+                self.seed_references(references_from)
+            # an older version's parameters hold its lock's pins (system-version), so latest takes HEAD's
+            parameters = dict(get(
+                head_expansion if lock or not references_from else get(self.head, 'expansion'), 'parameters') or {})
             system_versions = head_expansion.get_locked_system_version_parameter() if lock and head_expansion else None
             if system_versions:
                 parameters[ExpansionParameters.INCLUDE_SYSTEM] = system_versions
