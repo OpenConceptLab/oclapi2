@@ -1,5 +1,6 @@
 ALREADY_QUEUED = 'The same import has been already queued'
-IMPORT_TARGET_BUSY = 'Another import into {} is still running (task {}). Import again once it has finished.'
+IMPORT_TARGET_BUSY = 'Another import into {} is still running (task {}). Import again once it has finished. ' \
+    'An import that has stopped responding can be cancelled by the user who started it or by an administrator.'
 INVALID_UPDATE_IF_EXISTS = "update_if_exists must be either 'true' or 'false'"
 INVALID_INDEX = "index must be either 'true' or 'false'"
 NO_CONTENT_TO_IMPORT = 'No content to import'
