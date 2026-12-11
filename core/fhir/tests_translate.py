@@ -1212,9 +1212,10 @@ class MapTypeRelationshipsTest(OCLTestCase):
         fixture = os.path.join(LOOKUP_FIXTURES, 'maptype_relationships.json')
         self.relationship_mapping('SAME-AS', 'equivalent', map_type='RELATED-TO')
         self.relationship_mapping('SAME-AS', 'equivalent', from_source=self.ciel_source)
+        self.relationship_mapping('BROADER-THAN', 'source-is-broader-than-target', map_type='Same As', retired=True)
         created = ImportLookupValues.create_mappings(self.map_types_source, fixture, self.admin)
         self.assertEqual(sorted(mapping.from_concept_code for mapping in created),
-                         ['BROADER-THAN', 'NARROWER-THAN', 'NOT-SAME-AS', 'SAME-AS'])
+                         ['NARROWER-THAN', 'NOT-SAME-AS', 'SAME-AS'])  # BROADER-THAN's, spelt Same As, was retired
         self.assertTrue(all(mapping.to_source_url == RELATIONSHIP_SYSTEM for mapping in created))
         Mapping.objects.filter(id=created[0].id).update(retired=True)
         Mapping.objects.filter(id=created[1].id).update(is_active=False)
@@ -1249,6 +1250,9 @@ class MapTypeRelationshipsTest(OCLTestCase):
         self.relationship_mapping('REPLACED-BY', 'equivalent', from_source=self.ciel_source)
         self.relationship_mapping(  # stored as from MapTypes, linked to another source's concept
             'Q-AND-A', 'equivalent', from_concept=ConceptFactory(parent=self.ciel_source, mnemonic='Q-AND-A'))
+        self.relationship_mapping(  # from a concept dropped from MapTypes' HEAD
+            'IS-A', 'equivalent',
+            from_concept=ConceptFactory(parent=self.map_types_source, mnemonic='IS-A', is_active=False))
         self.relationship_mapping('IS-A', 'equivalent', to_source_url='http://hl7.org/fhir/concept-map-equivalence')
         self.relationship_mapping('WAS-A', 'equal')
         self.relationship_mapping('MOVED-TO', 'source-is-broader-than-target', to_source=hl7, to_source_url=hl7.uri)

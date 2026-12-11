@@ -651,7 +651,7 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
             return relationships
         rows = cls.objects.filter(
             Q(to_source_url=RELATIONSHIP_SYSTEM) | Q(to_source__canonical_url=RELATIONSHIP_SYSTEM),
-            Q(from_concept__isnull=True) | Q(from_concept__parent__uri=MAP_TYPES_URI),
+            Q(from_concept__isnull=True) | Q(from_concept__parent__uri=MAP_TYPES_URI, from_concept__is_active=True),
             parent__uri=MAP_TYPES_URI, from_source_url=MAP_TYPES_URI, id=F('versioned_object_id'), is_active=True,
             retired=False, to_concept_code__in=RELATIONSHIPS,
         ).order_by('-id').values_list('map_type', 'from_concept_code', 'to_concept_code')

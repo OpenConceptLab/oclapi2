@@ -6,6 +6,7 @@ from django.core.management import BaseCommand
 from django.db.models import Q
 
 from core.common.constants import HEAD
+from core.common.utils import map_type_key
 from core.concepts.models import Concept
 from core.mappings.models import Mapping
 from core.orgs.models import Organization
@@ -132,11 +133,11 @@ class Command(BaseCommand):
             for line in lines:
                 data = json.loads(line)
                 from_code = data['from_concept_code']
-                if Mapping.objects.filter(
-                        parent=source, from_source_url=source.uri, from_concept_code=from_code,
-                        map_type=data['map_type'], to_concept_code=data['to_concept_code']
-                ).filter(Q(to_source_url=data['to_source_url']) | Q(to_source__canonical_url=data['to_source_url'])
-                         ).exists():
+                had = Mapping.objects.filter(
+                    Q(to_source_url=data['to_source_url']) | Q(to_source__canonical_url=data['to_source_url']),
+                    parent=source, from_source_url=source.uri, from_concept_code=from_code,
+                    to_concept_code=data['to_concept_code']).values_list('map_type', flat=True)
+                if any(map_type_key(map_type) == map_type_key(data['map_type']) for map_type in had):
                     continue
                 mapping = Mapping.persist_new(
                     {**data, 'parent': source, 'from_concept_url': f'{source.uri}concepts/{from_code}/'}, user)
