@@ -103,6 +103,12 @@ class ConceptMapDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
     def get_resource_type(_):
         return RESOURCE_TYPE
 
+    def to_internal_value(self, data):
+        """R4's ConceptMap has one identifier (FHIR XML gives it as one), which OCL keeps as its list of identifiers."""
+        if isinstance(data, dict) and isinstance(data.get('identifier'), dict):
+            data = {**data, 'identifier': [data['identifier']]}
+        return super().to_internal_value(data)
+
     @staticmethod
     def get_meta(obj):
         return {'lastUpdated': DateTimeField().to_representation(obj.updated_at)}

@@ -227,17 +227,13 @@ def equivalence(relationship_code):
     return EQUIVALENCES[relationship_code]
 
 
-def map_type_extensions(map_type):
+def with_map_types(map_types, element):
     """
-    An element's extensions carrying an OCL map type exactly as stored, beside the equivalence it reads as: OCL's
-    map-type extension, or none for a mapping with no map type (FHIR has no empty string).
+    The element with OCL's map-type extension for each of its OCL map types, exactly as stored, beside the equivalence
+    they read as; first, as FHIR JSON lists an element's extensions. None for a mapping with no map type (FHIR has no
+    empty string).
     """
-    return [{'url': MAP_TYPE_EXTENSION, 'valueString': map_type}] if map_type and map_type.strip() else []
-
-
-def with_map_type(map_type, element):
-    """The element with its OCL map type's extension first, as FHIR JSON lists an element's extensions."""
-    extensions = map_type_extensions(map_type)
+    extensions = [{'url': MAP_TYPE_EXTENSION, 'valueString': value} for value in map_types if value and value.strip()]
     return {'extension': extensions, **element} if extensions else element
 
 
@@ -247,7 +243,7 @@ def concept_map_groups(groups):
     target's map type in OCL's map-type extension.
     """
     return [{**group, 'element': [{**element, 'target': [
-        with_map_type(target['map_type'], {'code': target['code'], 'equivalence': equivalence(target['relationship'])})
+        with_map_types(target['map_types'], {'code': target['code'], 'equivalence': equivalence(target['relationship'])})
         for target in element['target']]} for element in group['element']]} for group in groups]
 
 
@@ -260,7 +256,7 @@ def translate_parameters(answer):
     if answer.get('message'):
         items.append({'name': 'message', 'valueString': answer['message']})
     for match in answer['matches']:
-        items.append(with_map_type(match['map_type'], {'name': 'match', 'part': [
+        items.append(with_map_types(match['map_types'], {'name': 'match', 'part': [
             {'name': 'equivalence', 'valueCode': equivalence(match['relationship'])},
             {'name': 'concept', 'valueCoding': match['concept']},
             {'name': 'source', 'valueUri': match['source']},

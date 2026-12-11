@@ -187,7 +187,7 @@ def concept_map_groups(concept_map, resolver):
             group['element'].append(elements[(key, code)])
         elements[(key, code)]['target'].append({
             'code': fhir_code(row[TO.concept_code]), 'relationship': relationship(row['map_type']),
-            'map_type': row['map_type']})
+            'map_types': [row['map_type']]})
     return list(groups.values()), len(rows) > limit
 
 
@@ -248,7 +248,7 @@ class Translation:
     def answer(self):
         """
         {'result', 'message', 'matches'}, each match {'relationship', 'concept': {system, code}, 'source',
-        'map_type'}. In this
+        'map_types'}. In this
         order: the ConceptMap url names, then the code's scope, then the ConceptMap of the code's system.
         """
         request, coding = self.request, self.request.coding
@@ -368,8 +368,9 @@ class Translation:
         """
         (the matches, whether there were more than FHIR_TRANSLATE_MATCH_LIMIT), in mapping order, each match once: the
         sources the systems name, the mappings' ids, then the first limit + 1 of those mappings. A match carries the
-        map type as the mapping stores it (in reverse too, where only its relationship is read the other way); two
-        mappings to one code with map types that differ (other than in spelling, map_type_key) are two matches.
+        map types of its mappings as they store them (in reverse too, where only its relationship is read the other
+        way), each once whatever its spelling (map_type_key): mappings to one code by one relationship are one match,
+        as without them.
         """
         limit = settings.FHIR_TRANSLATE_MATCH_LIMIT
         near, far = (TO, FROM) if self.request.reverse else (FROM, TO)
@@ -380,9 +381,11 @@ class Translation:
         for row in rows:
             code = fhir_code(row[far.concept_code])
             match = (far.system(row), code, relationship(row['map_type'], self.request.reverse))
-            matches.setdefault((*match, map_type_key(row['map_type'])), {
+            found = matches.setdefault(match, {
                 'relationship': match[2], 'concept': {'system': match[0], 'code': match[1]}, 'source': named,
-                'map_type': row['map_type']})
+                'map_types': []})
+            if map_type_key(row['map_type']) not in map(map_type_key, found['map_types']):
+                found['map_types'].append(row['map_type'])
         return list(matches.values())[:limit], len(ids) > limit
 
 

@@ -735,8 +735,7 @@ class ConceptMapTest(OCLTestCase):
                   'element': [{'code': 'concept_B_1', 'target': targets}]}]
         resource = {**self.newConceptMap(None, identifier, '1.0', group), 'status': 'active',
                     'resourceType': 'ConceptMap'}
-        if content_type:  # R4's ConceptMap has one identifier, so FHIR XML can't carry OCL's list of them
-            resource.pop('identifier')
+        if content_type:  # R4's ConceptMap has one identifier: FHIR XML carries the first of OCL's list
             resource = to_xml(resource)
         return self.client.post(
             f'/users/{self.user.mnemonic}/ConceptMap/', resource, format=None if content_type else 'json',
@@ -827,6 +826,16 @@ class ConceptMapTest(OCLTestCase):
             self.assertIn(extension, content, path)
             self.assertIn('<equivalence value="relatedto"/>' if not params else '<valueCode value="relatedto"/>',
                           content, path)
+
+        # the XML read, written back as a new version: its one identifier and its map type kept
+        content = self.client.get(f'/users/{self.user.mnemonic}/ConceptMap/in-xml/', {'_format': 'xml'},
+                                  **auth).content.decode().replace('<version value="1.0"/>', '<version value="2.0"/>')
+        self.assertIn('<identifier>', content)
+        response = self.client.put(f'/users/{self.user.mnemonic}/ConceptMap/in-xml/', content,
+                                   content_type='application/fhir+xml', **auth)
+        self.assertEqual(response.status_code, 200, response.content)
+        version = Source.objects.get(mnemonic='in-xml', version='2.0', user=self.user)
+        self.assertEqual(list(version.get_mappings_queryset().values_list('map_type', flat=True)), ['MAPS TO'])
 
     @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
     @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
