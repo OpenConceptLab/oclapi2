@@ -129,9 +129,7 @@ class OrganizationLogoView(OrganizationBaseView, BaseLogoView):
 
     def delete(self, request, *args, **kwargs):  # pylint: disable=unused-argument
         """Removes the logo only; the org itself stays."""
-        org = self.get_object()
-        org.logo_path = None
-        org.save_only('logo_path', updated_by=request.user)
+        self.get_object().remove_logo(request.user)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 

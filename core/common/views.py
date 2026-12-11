@@ -400,6 +400,27 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
             match_word_fields_map,
         ), fields
 
+    def get_repo_exact_match_criterion(self):
+        """
+        Points that rank a repository whose id or name is exactly the search string (any case, as typed or without its
+        quotes) above every partial match: an exact id first, then an exact name, then an owner of that name too, so
+        "CIEL" puts CIEL/CIEL first (OpenConceptLab/ocl_issues#3111). They're far above the raw scores (about 4,700 at
+        most on production), which can't settle it because sources and collections are scored in separate indexes.
+        """
+        values = [self.get_raw_search_string(), self.get_search_string(lower=False, decode=False)]
+
+        def exact(field):
+            return Q('bool', should=[
+                Q('term', **{field: {'value': value, 'case_insensitive': True}}) for value in values])
+
+        exact_id, exact_name = exact('_mnemonic'), exact('_name')
+        owner_too = Q('bool', filter=[exact('owner'), Q('bool', should=[exact_id, exact_name])])
+        return Q('bool', should=[
+            Q('constant_score', filter=exact_id, boost=400000),
+            Q('constant_score', filter=exact_name, boost=200000),
+            Q('constant_score', filter=owner_too, boost=100000),
+        ])
+
     def get_declared_property_types(self):
         return get(self, 'parent_resource.property_types') or {}
 
@@ -1089,7 +1110,8 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         if user.is_authenticated:
             if self.is_org_document():
                 criteria |= (Q('term', public_can_view=False) & Q('term', user=user.username))
-            if self.is_concept_container_document_model() or self.is_source_child_document_model():
+            if (self.is_concept_container_document_model() or self.is_repo_document_model() or
+                    self.is_source_child_document_model()):
                 member_criteria = self.get_member_owner_criteria()
                 if member_criteria is not None:
                     criteria |= member_criteria
@@ -1455,6 +1477,8 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
 
         if has_search_string:
             criterion, fields = self.get_exact_search_criterion()
+            if self.is_repo_document_model() or self.is_concept_container_document_model():
+                criterion |= self.get_repo_exact_match_criterion()
 
             if not exclude_wildcard:
                 wildcard_search_criterion, wildcard_search_fields = self.get_wildcard_search_criterion()
