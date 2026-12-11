@@ -359,6 +359,7 @@ class ImportTask(BaseModel):
         self.set_result(task)
         task.state = states.FAILURE if self._has_failed_subtask or self._ready_subtasks < len(self.subtask_ids) \
             else states.SUCCESS
+        task.import_targets = None  # the import has ended, so another may write to its sources
         with transaction.atomic():
             if type(task).objects.select_for_update().filter(id=task.id).exclude(state=states.REVOKED).exists():
                 task.save()
@@ -520,29 +521,38 @@ class Importer:
         except WriteRefused as ex:
             return self.get_refused_result(ex, resources, time_started, dependencies)
         self.claim_import_targets()
-        self.index = should_index_import(self.index, sum(sum(files.values()) for files in resources.values()))
-        tasks = self.prepare_tasks(resource_types, dependencies, resources)
-        if tasks:
-            # Return the task id of the chain to track the end of execution.
-            # We do not wait for the end of execution of tasks here to free up worker and memory.
-            # It is also to be able to pick up running tasks in the event of restart and not having to handle restarting
-            # the main task.
-            result = ImportTask(time_started=time_started, subtask_lines=self.get_subtask_lines(tasks),
-                                dependencies=dependencies)
-
-            for _, files in resources.items():
-                for _, count in files.items():
-                    result.initial_summary.total += count
-
-            result.initial_summary.dependencies = dependencies
-            # In the future we will let the user approve the import before scheduling tasks.
-            self.schedule_tasks(tasks, result)
-            return result.model_dump(exclude={'summary'})
+        try:
+            self.index = should_index_import(self.index, sum(sum(files.values()) for files in resources.values()))
+            tasks = self.prepare_tasks(resource_types, dependencies, resources)
+            if tasks:  # its claim then ends with the import (ImportTask.finish)
+                return self.queue_import(tasks, resources, time_started, dependencies)
+        except BaseException:
+            Task.release_import_targets(self.task_id)
+            raise
+        Task.release_import_targets(self.task_id)  # nothing to import
 
         import_task = ImportTask(time_started=time_started, dependencies=dependencies)
         import_task.initial_summary.dependencies = dependencies
         import_task.time_finished = timezone.now()
         return import_task.model_dump()
+
+    def queue_import(self, tasks, resources, time_started, dependencies):
+        """Queues the import's subtasks, and returns its plan."""
+        # Return the task id of the chain to track the end of execution.
+        # We do not wait for the end of execution of tasks here to free up worker and memory.
+        # It is also to be able to pick up running tasks in the event of restart and not having to handle restarting
+        # the main task.
+        result = ImportTask(time_started=time_started, subtask_lines=self.get_subtask_lines(tasks),
+                            dependencies=dependencies)
+
+        for _, files in resources.items():
+            for _, count in files.items():
+                result.initial_summary.total += count
+
+        result.initial_summary.dependencies = dependencies
+        # In the future we will let the user approve the import before scheduling tasks.
+        self.schedule_tasks(tasks, result)
+        return result.model_dump(exclude={'summary'})
 
     def prepare_resources(self, path, resource_types, dependencies, visited_dependencies, resources):
         # pylint: disable=too-many-locals,too-many-branches

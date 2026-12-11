@@ -48,8 +48,10 @@ class Task(models.Model):
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
     children = ArrayField(models.TextField(), null=True, blank=True, default=list)
-    import_targets = ArrayField(models.TextField(), blank=True, default=list)  # the sources an import writes to
+    import_targets = ArrayField(models.TextField(), null=True, blank=True, default=list)  # the sources it writes to
     UNFINISHED_STATES = (PENDING, STARTED, RETRY)
+    # its import goes on in subtasks after its own task ends, until ImportTask.finish
+    IMPORT_IN_SUBTASKS_TASK_NAME = 'core.common.tasks.bulk_import_new'
     READD_REFERENCES_TASK_NAME = 'core.common.tasks.readd_references_to_expansion_on_references_removal'
     RERUN_RESTORED_FIELDS = (
         'state', 'result', 'summary', 'error_message', 'traceback', 'retry', 'started_at', 'finished_at', 'children')
@@ -143,6 +145,8 @@ class Task(models.Model):
                 task.result = json.dumps({**result, 'detailed_summary': message, 'report': message}, default=str)
                 task.state = FAILURE
                 task.finished_at = timezone.now()
+                if not result.get('import_task'):  # no subtasks were queued, so its import has ended
+                    task.import_targets = None
                 task.record_exception(exception)
 
     def save_common(self, args, kwargs, einfo=None):  # pylint: disable=unused-argument
@@ -194,7 +198,8 @@ class Task(models.Model):
     def claim_import_targets(cls, task_id, uris):
         """
         Records the sources (uris) the import `task_id` writes to, unless an unfinished import already has one of them:
-        that import's task is returned, and nothing is recorded. A claim ends with its import's task.
+        that import's task is returned, and nothing is recorded. A claim ends with its import's task, or for an import
+        in subtasks, when the import ends (release_import_targets). A cancelled import's claim ends at once.
         """
         uris = sorted(set(uris or []))
         if not task_id or not uris:
@@ -203,11 +208,20 @@ class Task(models.Model):
             with transaction.get_connection().cursor() as cursor:  # claims are made one at a time
                 cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended('import_targets', 0))")
             other = cls.objects.filter(
-                state__in=cls.UNFINISHED_STATES, import_targets__overlap=uris).exclude(id=task_id).first()
+                models.Q(state__in=cls.UNFINISHED_STATES) | (
+                    models.Q(name=cls.IMPORT_IN_SUBTASKS_TASK_NAME) & ~models.Q(state=REVOKED)),
+                import_targets__overlap=uris
+            ).exclude(id=task_id).first()
             if other:
                 return other
             cls.objects.filter(id=task_id).update(import_targets=uris)
         return None
+
+    @classmethod
+    def release_import_targets(cls, task_id):
+        """Ends the claim of the import `task_id` on its sources (claim_import_targets)."""
+        if task_id:
+            cls.objects.filter(id=task_id).exclude(import_targets=None).update(import_targets=None)
 
     @classmethod
     def mark_started(cls, task_id):

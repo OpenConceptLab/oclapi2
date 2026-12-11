@@ -5936,6 +5936,36 @@ class ImportTypeTasksTest(OCLTestCase):
             *[IsolatedVersionImportTest.concept(mnemonic) for mnemonic in mnemonics],
             IsolatedVersionImportTest.mapping('M1', mnemonics[0], mnemonics[1])]
 
+    def test_a_seed_holds_its_source_until_its_import_ends(self):
+        source_uri = '/orgs/Regen/sources/LOINC/'
+        other = Task.new(username='ocladmin', queue='bulk_import_0')
+        task = self.run_import(self.get_lines(['A', 'B'], 'v1'), finish=False)
+
+        self.assertEqual(task.state, SUCCESS)  # its own task ended once it queued its subtasks
+        self.assertEqual(task.import_targets, [source_uri])
+        self.assertEqual(Task.claim_import_targets(other.id, [source_uri]), task)
+
+        self.finisher()
+        task.refresh_from_db()
+
+        self.assertIsNone(task.import_targets)
+        self.assertIsNone(Task.claim_import_targets(other.id, [source_uri]))
+        other.refresh_from_db()
+        self.assertEqual(other.import_targets, [source_uri])
+
+    def test_a_seed_lost_before_it_queued_its_subtasks_frees_its_source(self):
+        task = Task.new(username='ocladmin', queue='bulk_import_root', name=Task.IMPORT_IN_SUBTASKS_TASK_NAME)
+        Task.objects.filter(id=task.id).update(state=STARTED, import_targets=['/orgs/Regen/sources/LOINC/'])
+        other = Task.new(username='ocladmin', queue='bulk_import_0')
+        self.assertEqual(Task.claim_import_targets(other.id, ['/orgs/Regen/sources/LOINC/']), task)
+
+        Task.fail_lost_import(task.id, WorkerLostError('lost'))
+
+        task.refresh_from_db()
+        self.assertEqual(task.state, FAILURE)
+        self.assertIsNone(task.import_targets)
+        self.assertIsNone(Task.claim_import_targets(other.id, ['/orgs/Regen/sources/LOINC/']))
+
     def test_the_result_is_kept_with_the_import_s_task(self):
         first_task = self.run_import(self.get_lines(['A', 'B', 'C'], 'v1'))
         task = self.run_import(self.get_lines(['A', 'B'], 'v2')[1:])
