@@ -5,7 +5,7 @@ from django.conf import settings
 from django.contrib.postgres.indexes import HashIndex
 from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
-from django.db import models, IntegrityError
+from django.db import models, IntegrityError, transaction
 from django.db.models import F, Q, Exists, OuterRef, Subquery
 from django.db.models.functions import MD5, Upper
 from pydash import get, compact, has
@@ -1289,8 +1289,9 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
             task = process_hierarchy_for_new_parent_concept_version
             if get(settings, 'TEST_MODE', False):
                 task(prev_latest.id, self.id)
-            else:
-                task.apply_async((prev_latest.id, self.id), queue='concurrent', permanent=False)
+            else:  # once this version is committed, so the task finds it
+                args = (prev_latest.id, self.id)
+                transaction.on_commit(lambda: task.apply_async(args, queue='concurrent', permanent=False))
 
     def _process_latest_version_hierarchy(self, prev_latest, parent_concept_uris=None, create_parent_version=True):
         if get(self, '_isolated'):  # a seeding import links the hierarchy when it commits the version
@@ -1299,8 +1300,8 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         args = (self.id, get(prev_latest, 'id'), parent_concept_uris, create_parent_version)
         if get(settings, 'TEST_MODE', False):
             task(*args)
-        else:
-            task.apply_async(args, queue='concurrent', permanent=False)
+        else:  # once this version is committed, so the task finds it
+            transaction.on_commit(lambda: task.apply_async(args, queue='concurrent', permanent=False))
 
     @staticmethod
     def validate_locales_limit(names, descriptions):
@@ -1566,18 +1567,20 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         ids = cls.objects.filter(
             uri__in={drop_version(uri) for uri in uris or []}, id=F('versioned_object_id'), is_active=True
         ).order_by('uri', 'id').distinct('uri').values('id')
-        return cls.objects.filter(id__in=ids)
+        return cls.objects.filter(id__in=ids).order_by('id')  # one lock order for tasks that share parents
 
     @classmethod
     def get_versioned_objects_by_uri(cls, uris):
         """
-        uri -> (versioned object id, source id). A URL more than one versioned object has resolves to the lowest id,
-        the row the importers' `.first()` lookups write to, so an import's hierarchy links the concepts it wrote.
+        uri -> (versioned object id, source id). A URL more than one versioned object has resolves to the lowest id of
+        the active ones, if any, the row the importers' `.first()` lookups write to, so an import's hierarchy links the
+        concepts it wrote.
         """
         resolved = {}
         for batch in chunks(sorted(uris), 5000):
             for uri, concept_id, source_id in cls.objects.filter(
-                    uri__in=batch, id=F('versioned_object_id')).order_by('id').values_list('uri', 'id', 'parent_id'):
+                    uri__in=batch, id=F('versioned_object_id')
+            ).order_by('-is_active', 'id').values_list('uri', 'id', 'parent_id'):
                 resolved.setdefault(uri, (concept_id, source_id))
         return resolved
 

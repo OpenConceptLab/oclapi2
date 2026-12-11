@@ -3567,7 +3567,9 @@ class ConceptTest(OCLTestCase):
         concept = ConceptFactory(parent=source)
         prev_latest = concept.get_latest_version()
 
-        concept._process_prev_latest_version_hierarchy(prev_latest)  # pylint: disable=protected-access
+        with self.captureOnCommitCallbacks(execute=True):
+            concept._process_prev_latest_version_hierarchy(prev_latest)  # pylint: disable=protected-access
+            process_hierarchy_mock.apply_async.assert_not_called()  # not before the new version is committed
 
         process_hierarchy_mock.apply_async.assert_called_once_with(
             (prev_latest.id, concept.id), queue='concurrent', permanent=False)
@@ -3578,7 +3580,9 @@ class ConceptTest(OCLTestCase):
         source = OrganizationSourceFactory(version=HEAD)
         concept = ConceptFactory(parent=source)
 
-        concept._process_latest_version_hierarchy(None)  # pylint: disable=protected-access
+        with self.captureOnCommitCallbacks(execute=True):
+            concept._process_latest_version_hierarchy(None)  # pylint: disable=protected-access
+            process_hierarchy_mock.apply_async.assert_not_called()  # not before the new version is committed
 
         process_hierarchy_mock.apply_async.assert_called_once_with(
             (concept.id, None, None, True), queue='concurrent', permanent=False)
