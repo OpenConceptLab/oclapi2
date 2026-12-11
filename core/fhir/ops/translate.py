@@ -20,7 +20,8 @@ types as R5-shaped relationships. core.fhir.adapters.r4 writes the answer as an 
 - Map types (design D27): case, spaces, hyphens, underscores and surrounding whitespace don't matter, so SAME-AS,
   SAME AS and Same As are one. The relationships are core.concept_maps.constants'; result is true when some match isn't
   not-related-to. A match's relationship reads from the code named to the match, so in reverse, where the code named
-  is the mapping's target, narrower and broader swap. With no match, the answer says why (message).
+  is the mapping's target, narrower and broader swap. Each match and ConceptMap target also carries the map type as
+  the mapping stores it, in reverse too: it describes the mapping. With no match, the answer says why (message).
 - The code's scope, `source` (the value set the code was chosen from; in reverse, which reverses the meaning of
   source and target, `target`), is a precondition: a code outside it has no translation, and one that resolves to no
   value set (or code system) the caller is shown is not found. The other scope narrows nothing: OCL's ConceptMaps
@@ -171,7 +172,7 @@ def concept_map_groups(concept_map, resolver):
     """
     (groups, whether there were more): a ConceptMap version's live mappings, at most FHIR_CONCEPT_MAP_MAPPING_LIMIT,
     grouped by the systems their sides are shown as (MappingSide.system), with one element per code and each target's
-    relationship. Whether a source is shown is a subquery of the one statement.
+    relationship and map type as stored. Whether a source is shown is a subquery of the one statement.
     """
     limit = settings.FHIR_CONCEPT_MAP_MAPPING_LIMIT
     mappings = TO.with_shown(FROM.with_shown(concept_map.get_active_mappings(), resolver), resolver)
@@ -184,8 +185,9 @@ def concept_map_groups(concept_map, resolver):
         if (key, code) not in elements:
             elements[(key, code)] = {'code': code, 'target': []}
             group['element'].append(elements[(key, code)])
-        elements[(key, code)]['target'].append(
-            {'code': fhir_code(row[TO.concept_code]), 'relationship': relationship(row['map_type'])})
+        elements[(key, code)]['target'].append({
+            'code': fhir_code(row[TO.concept_code]), 'relationship': relationship(row['map_type']),
+            'map_type': row['map_type']})
     return list(groups.values()), len(rows) > limit
 
 
@@ -245,7 +247,8 @@ class Translation:
 
     def answer(self):
         """
-        {'result', 'message', 'matches'}, each match {'relationship', 'concept': {system, code}, 'source'}. In this
+        {'result', 'message', 'matches'}, each match {'relationship', 'concept': {system, code}, 'source',
+        'map_type'}. In this
         order: the ConceptMap url names, then the code's scope, then the ConceptMap of the code's system.
         """
         request, coding = self.request, self.request.coding
@@ -364,7 +367,9 @@ class Translation:
     def matches(self, concept_map, named):
         """
         (the matches, whether there were more than FHIR_TRANSLATE_MATCH_LIMIT), in mapping order, each match once: the
-        sources the systems name, the mappings' ids, then the first limit + 1 of those mappings.
+        sources the systems name, the mappings' ids, then the first limit + 1 of those mappings. A match carries the
+        map type as the mapping stores it (in reverse too, where only its relationship is read the other way); two
+        mappings to one code with map types that differ (other than in spelling, map_type_key) are two matches.
         """
         limit = settings.FHIR_TRANSLATE_MATCH_LIMIT
         near, far = (TO, FROM) if self.request.reverse else (FROM, TO)
@@ -375,8 +380,9 @@ class Translation:
         for row in rows:
             code = fhir_code(row[far.concept_code])
             match = (far.system(row), code, relationship(row['map_type'], self.request.reverse))
-            matches.setdefault(match, {
-                'relationship': match[2], 'concept': {'system': match[0], 'code': match[1]}, 'source': named})
+            matches.setdefault((*match, map_type_key(row['map_type'])), {
+                'relationship': match[2], 'concept': {'system': match[0], 'code': match[1]}, 'source': named,
+                'map_type': row['map_type']})
         return list(matches.values())[:limit], len(ids) > limit
 
 

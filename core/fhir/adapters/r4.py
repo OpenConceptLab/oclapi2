@@ -8,14 +8,15 @@ The FHIR R4 wire form of the version-neutral (R5-shaped) answers core.fhir.ops b
 - $validate-code: result first, then message, display, code, system, version, inactive, the unknown system, and the
   issues as an OperationOutcome.
 - $translate: result, message, and each match's equivalence (a ConceptMap relationship as R4's equivalence), concept
-  and source.
+  and source, the match carrying its OCL map type in OCL's map-type extension (MAP_TYPE_EXTENSION), as a ConceptMap
+  read's group targets do.
 - $lookup and $translate answered by the engine (core.fhir.engine) are its output parameters, $translate's written as
   R4 by core.fhir.engine.translate.as_r4.
 - $expand: the stored expansion of a value set version (expansion_value_set), or the engine's expansion of a value set
   the request carries (engine_value_set), its R5 elements as the IG's cross-version extensions (core.fhir.engine.r4).
 """
 from core.concept_maps.constants import (
-    EQUIVALENT, NOT_RELATED_TO, RELATED_TO, SOURCE_IS_BROADER, SOURCE_IS_NARROWER)
+    EQUIVALENT, MAP_TYPE_EXTENSION, NOT_RELATED_TO, RELATED_TO, SOURCE_IS_BROADER, SOURCE_IS_NARROWER)
 from core.fhir.constants import FHIR_RELEASE
 from core.fhir.engine.r4 import value_set_r4
 from core.fhir.engine.translate import as_r4
@@ -226,27 +227,44 @@ def equivalence(relationship_code):
     return EQUIVALENCES[relationship_code]
 
 
+def map_type_extensions(map_type):
+    """
+    An element's extensions carrying an OCL map type exactly as stored, beside the equivalence it reads as: OCL's
+    map-type extension, or none for a mapping with no map type (FHIR has no empty string).
+    """
+    return [{'url': MAP_TYPE_EXTENSION, 'valueString': map_type}] if map_type and map_type.strip() else []
+
+
+def with_map_type(map_type, element):
+    """The element with its OCL map type's extension first, as FHIR JSON lists an element's extensions."""
+    extensions = map_type_extensions(map_type)
+    return {'extension': extensions, **element} if extensions else element
+
+
 def concept_map_groups(groups):
-    """ConceptMap groups (core.fhir.ops.translate.concept_map_groups) in R4, each relationship as an equivalence."""
+    """
+    ConceptMap groups (core.fhir.ops.translate.concept_map_groups) in R4, each relationship as an equivalence and each
+    target's map type in OCL's map-type extension.
+    """
     return [{**group, 'element': [{**element, 'target': [
-        {'code': target['code'], 'equivalence': equivalence(target['relationship'])} for target in element['target']]}
-        for element in group['element']]} for group in groups]
+        with_map_type(target['map_type'], {'code': target['code'], 'equivalence': equivalence(target['relationship'])})
+        for target in element['target']]} for element in group['element']]} for group in groups]
 
 
 def translate_parameters(answer):
-    """$translate's answer (core.fhir.ops.translate) as R4 Parameters: result, message, and each match's parts; the
-    engine's in R4 (as_r4)."""
+    """$translate's answer (core.fhir.ops.translate) as R4 Parameters: result, message, and each match's parts, with
+    its map type's extension; the engine's in R4 (as_r4)."""
     if 'parameters' in answer:
         return parameters(as_r4(answer['parameters']))
     items = [{'name': 'result', 'valueBoolean': answer['result']}]
     if answer.get('message'):
         items.append({'name': 'message', 'valueString': answer['message']})
     for match in answer['matches']:
-        items.append({'name': 'match', 'part': [
+        items.append(with_map_type(match['map_type'], {'name': 'match', 'part': [
             {'name': 'equivalence', 'valueCode': equivalence(match['relationship'])},
             {'name': 'concept', 'valueCoding': match['concept']},
             {'name': 'source', 'valueUri': match['source']},
-        ]})
+        ]}))
     return {'resourceType': 'Parameters', 'parameter': items}
 
 
