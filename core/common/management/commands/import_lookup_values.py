@@ -123,11 +123,7 @@ class Command(BaseCommand):
 
     @staticmethod
     def create_mappings(source, file, user):
-        """
-        The file's mappings from the source's concepts, each one a line, made in the source's HEAD unless it has had one
-        from that concept to that code of that system, in any state (retired, dropped from HEAD), so one removed on
-        purpose stays removed. One that can't be made is logged, and the rest go on, as startup does.
-        """
+        """The file's mappings from the source's concepts, one a line, each made unless the source has ever had it."""
         created = []
         with open(file, 'r') as lines:
             for line in lines:

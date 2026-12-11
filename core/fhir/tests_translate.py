@@ -1156,11 +1156,6 @@ class MapTypeRelationshipsTest(OCLTestCase):
         self.map_types_source = Source.objects.filter(uri=MAP_TYPES_URI).first() or source(
             Organization.objects.get(mnemonic='OCL'), 'MapTypes')
 
-    @staticmethod
-    def fixture_map_types():
-        with open(os.path.join(LOOKUP_FIXTURES, 'maptypes_fixed.json'), 'r') as lines:
-            return [json.loads(line)['id'] for line in lines]
-
     def relationship_mapping(self, from_code, code, **kwargs):
         """A mapping in OCL/MapTypes from a map type's concept to a relationship code."""
         kwargs.setdefault('to_source_url', RELATIONSHIP_SYSTEM)
@@ -1185,7 +1180,8 @@ class MapTypeRelationshipsTest(OCLTestCase):
         return dict(zip(map_types, translated))
 
     def test_every_map_type_answers_the_same_with_or_without_the_fixture_mappings(self):
-        map_types = self.fixture_map_types()
+        with open(os.path.join(LOOKUP_FIXTURES, 'maptypes_fixed.json'), 'r') as lines:
+            map_types = [json.loads(line)['id'] for line in lines]
         self.assertIn('NOT-SAME-AS', map_types)
         for index, map_type in enumerate(map_types):
             self.mapping(map_type, f'M{index}', f'map-type-{index}')
