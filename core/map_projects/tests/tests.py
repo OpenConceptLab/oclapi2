@@ -812,6 +812,26 @@ class AutomatchRunListViewTest(MapProjectAbstractViewTest):
         self.assertEqual(parent.completion_status, 'partial')
         self.assertEqual(parent.retry_runs.count(), 1)
 
+    def test_post_rerun_larger_than_parent_400(self):
+        parent = AutomatchRunFactory(
+            map_project=self.project, intended_rows=10, completed_rows=5,
+            failed_rows=5, completion_status='partial')
+        response = self.client.post(
+            self.url,
+            data={'intended_rows': 11, 'trigger_source': 'ui-rerun-row', 'parent_run': parent.id},
+            format='json',
+            HTTP_AUTHORIZATION='Token ' + self.user.get_token())
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('intended_rows', response.data)
+        self.assertEqual(parent.retry_runs.count(), 0)
+
+        response = self.client.post(
+            self.url,
+            data={'intended_rows': 10, 'trigger_source': 'ui-rerun-row', 'parent_run': parent.id},
+            format='json',
+            HTTP_AUTHORIZATION='Token ' + self.user.get_token())
+        self.assertEqual(response.status_code, 201)
+
     def test_post_rerun_cross_project_parent_400(self):
         other_project = MapProjectFactory(organization=self.org, name="Other")
         foreign_parent = AutomatchRunFactory(map_project=other_project)
