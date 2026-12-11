@@ -641,8 +641,8 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
     def map_type_relationships(cls):
         """
         The FHIR relationship OCL/MapTypes gives each map type, keyed by map_type_key: the live SAME-AS mappings of its
-        HEAD from a map type's concept to a code of R5's concept-map-relationship (by its canonical URL, whether OCL
-        holds that code system or not). The first made wins when one has several. Read once per
+        HEAD from a map type's concept there to a code of R5's concept-map-relationship (by its canonical URL, whether
+        OCL holds that code system or not). The first made wins when one has several. Read once per
         MAP_TYPE_RELATIONSHIPS_TIMEOUT in each process, so a change to them shows within that time.
         """
         expires, relationships = cls._map_type_relationships or (0, None)
@@ -650,19 +650,20 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
             return relationships
         rows = cls.objects.filter(
             Q(to_source_url=RELATIONSHIP_SYSTEM) | Q(to_source__canonical_url=RELATIONSHIP_SYSTEM),
-            parent__uri=MAP_TYPES_URI, id=F('versioned_object_id'), is_active=True, retired=False,
-            to_concept_code__in=RELATIONSHIPS,
+            parent__uri=MAP_TYPES_URI, from_source_url=MAP_TYPES_URI, id=F('versioned_object_id'), is_active=True,
+            retired=False, to_concept_code__in=RELATIONSHIPS,
         ).order_by('-id').values_list('map_type', 'from_concept_code', 'to_concept_code')
         relationships = {
             map_type_key(decode_string(code)): found for map_type, code, found in rows
             if map_type_key(map_type) == 'SAME-AS'}
-        cls._map_type_relationships = (time.monotonic() + MAP_TYPE_RELATIONSHIPS_TIMEOUT, relationships)
+        cls.reset_map_type_relationships(relationships)
         return relationships
 
     @classmethod
-    def forget_map_type_relationships(cls):
-        """Has this process read map_type_relationships again when next asked."""
-        cls._map_type_relationships = None
+    def reset_map_type_relationships(cls, relationships=None):
+        """Has this process read map_type_relationships again when next asked, or take `relationships` as read now."""
+        cls._map_type_relationships = None if relationships is None else (
+            time.monotonic() + MAP_TYPE_RELATIONSHIPS_TIMEOUT, relationships)
 
     def update_versioned_object(self):
         mapping = self.versioned_object

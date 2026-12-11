@@ -130,7 +130,7 @@ class Command(BaseCommand):
                 from_code = data['from_concept_code']
                 if Mapping.objects.filter(
                         parent=source, id=F('versioned_object_id'), is_active=True, from_concept_code=from_code,
-                        to_concept_code=data['to_concept_code']
+                        map_type=data['map_type'], to_concept_code=data['to_concept_code']
                 ).filter(Q(to_source_url=data['to_source_url']) | Q(to_source__canonical_url=data['to_source_url'])
                          ).exists():
                     continue
