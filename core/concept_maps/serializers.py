@@ -32,7 +32,7 @@ class ConceptMapGroupField(serializers.Field):
     @staticmethod
     def written_map_type(target):
         """
-        The map type a written target stores: the one OCL's map-type extension carries (valueString, or valueCode),
+        The map type a written target stores: the one OCL's map-type extension carries (valueString),
         exactly as written; else its equivalence as the map type it is (RELATIONSHIP_MAP_TYPES), or as written when it
         has none (relatedto). An extension that carries no map type, or one that reads as another relationship than
         the target's equivalence, is refused, so the equivalence a client reads back is the one it wrote.
@@ -44,7 +44,7 @@ class ConceptMapGroupField(serializers.Field):
         carried = [item for item in extensions if isinstance(item, dict) and item.get('url') == MAP_TYPE_EXTENSION]
         if not carried:
             return RELATIONSHIP_MAP_TYPES.get(relationship(equivalence), equivalence)
-        map_type = carried[0].get('valueString', carried[0].get('valueCode'))
+        map_type = carried[0].get('valueString')
         if len(carried) > 1 or not isinstance(map_type, str) or not map_type.strip() or '\x00' in map_type:
             raise serializers.ValidationError(
                 f"A target's '{MAP_TYPE_EXTENSION}' extension must be one, with the map type as valueString.")

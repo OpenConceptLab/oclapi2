@@ -770,8 +770,7 @@ class ConceptMapTest(OCLTestCase):
         """
         written = [
             {'extension': [map_type('MAPS TO')], 'code': 'concept_1', 'equivalence': 'relatedto'},
-            {'extension': [{'url': MAP_TYPE_EXTENSION, 'valueCode': 'Narrower Than'}], 'code': 'concept_2',
-             'equivalence': 'wider'},
+            {'extension': [map_type('Narrower Than')], 'code': 'concept_2', 'equivalence': 'wider'},
             {'extension': [map_type('REPLACED BY')], 'code': 'concept_3', 'equivalence': 'inexact'},
             {'code': 'concept_4', 'equivalence': 'narrower'},  # none: the equivalence's map type, as before
             {'extension': [map_type('Q-AND-A')], 'code': 'concept_5'},  # no equivalence: the map type alone
@@ -845,6 +844,8 @@ class ConceptMapTest(OCLTestCase):
                 {'extension': [map_type('MAPS TO')], 'code': 'concept_1', 'equivalence': 'equivalent'},
                 {'extension': [map_type('SAME-AS')], 'code': 'concept_1', 'equivalence': 'wider'},
                 {'extension': [{'url': MAP_TYPE_EXTENSION}], 'code': 'concept_1', 'equivalence': 'relatedto'},
+                {'extension': [{'url': MAP_TYPE_EXTENSION, 'valueCode': 'MAPS-TO'}], 'code': 'concept_1',
+                 'equivalence': 'relatedto'},
                 {'extension': [map_type(' ')], 'code': 'concept_1', 'equivalence': 'relatedto'},
                 {'extension': [map_type('MAPS TO'), map_type('Q-AND-A')], 'code': 'concept_1',
                  'equivalence': 'relatedto'},
