@@ -1167,9 +1167,10 @@ class MapTypeRelationshipsTest(OCLTestCase):
         kwargs.setdefault('parent', self.map_types_source)
         kwargs.setdefault('map_type', 'SAME-AS')
         kwargs.setdefault('to_source', None)
+        kwargs.setdefault('from_concept', None)
         from_source = kwargs.pop('from_source', kwargs['parent'])
         return MappingFactory(
-            from_concept=None, to_concept=None, from_source=from_source, from_source_url=from_source.uri,
+            to_concept=None, from_source=from_source, from_source_url=from_source.uri,
             from_concept_code=from_code, to_concept_code=code, sources=[], **kwargs)
 
     def answers(self, map_types):
@@ -1204,16 +1205,19 @@ class MapTypeRelationshipsTest(OCLTestCase):
 
     def test_the_lookup_fixture_mappings_are_made_once(self):
         """
-        import_lookup_values makes a fixture mapping only where none is, and not again one removed on purpose; one of
-        another map type to the same code is no reason to skip it.
+        import_lookup_values makes a fixture mapping only where none has been, and not again one removed on purpose
+        (retired, or dropped from HEAD); one of another map type, or from another source's code, is no reason to skip
+        it.
         """
         fixture = os.path.join(LOOKUP_FIXTURES, 'maptype_relationships.json')
         self.relationship_mapping('SAME-AS', 'equivalent', map_type='RELATED-TO')
+        self.relationship_mapping('SAME-AS', 'equivalent', from_source=self.ciel_source)
         created = ImportLookupValues.create_mappings(self.map_types_source, fixture, self.admin)
         self.assertEqual(sorted(mapping.from_concept_code for mapping in created),
                          ['BROADER-THAN', 'NARROWER-THAN', 'NOT-SAME-AS', 'SAME-AS'])
         self.assertTrue(all(mapping.to_source_url == RELATIONSHIP_SYSTEM for mapping in created))
         Mapping.objects.filter(id=created[0].id).update(retired=True)
+        Mapping.objects.filter(id=created[1].id).update(is_active=False)
         self.assertEqual(ImportLookupValues.create_mappings(self.map_types_source, fixture, self.admin), [])
 
     def test_the_relationship_on_map_types_wins_over_the_table(self):
@@ -1243,6 +1247,8 @@ class MapTypeRelationshipsTest(OCLTestCase):
         self.relationship_mapping('CONCEPT-SET', 'equivalent', map_type='NARROWER-THAN')
         self.relationship_mapping('MAPS-TO', 'equivalent', parent=self.ciel_source)
         self.relationship_mapping('REPLACED-BY', 'equivalent', from_source=self.ciel_source)
+        self.relationship_mapping(  # stored as from MapTypes, linked to another source's concept
+            'Q-AND-A', 'equivalent', from_concept=ConceptFactory(parent=self.ciel_source, mnemonic='Q-AND-A'))
         self.relationship_mapping('IS-A', 'equivalent', to_source_url='http://hl7.org/fhir/concept-map-equivalence')
         self.relationship_mapping('WAS-A', 'equal')
         self.relationship_mapping('MOVED-TO', 'source-is-broader-than-target', to_source=hl7, to_source_url=hl7.uri)

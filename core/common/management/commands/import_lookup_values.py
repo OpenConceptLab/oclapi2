@@ -1,8 +1,9 @@
 import json
+import logging
 import os
 
-from django.core.management import BaseCommand, CommandError
-from django.db.models import F, Q
+from django.core.management import BaseCommand
+from django.db.models import Q
 
 from core.common.constants import HEAD
 from core.concepts.models import Concept
@@ -10,6 +11,8 @@ from core.mappings.models import Mapping
 from core.orgs.models import Organization
 from core.sources.models import Source
 from core.users.models import UserProfile
+
+logger = logging.getLogger('oclapi')
 
 
 class Command(BaseCommand):
@@ -120,8 +123,9 @@ class Command(BaseCommand):
     @staticmethod
     def create_mappings(source, file, user):
         """
-        The file's mappings from the source's concepts, each one a line, made in the source's HEAD unless it has one
-        from that concept to that code of that system already, retired or not, so one removed on purpose stays removed.
+        The file's mappings from the source's concepts, each one a line, made in the source's HEAD unless it has had one
+        from that concept to that code of that system, in any state (retired, dropped from HEAD), so one removed on
+        purpose stays removed. One that can't be made is logged, and the rest go on, as startup does.
         """
         created = []
         with open(file, 'r') as lines:
@@ -129,7 +133,7 @@ class Command(BaseCommand):
                 data = json.loads(line)
                 from_code = data['from_concept_code']
                 if Mapping.objects.filter(
-                        parent=source, id=F('versioned_object_id'), is_active=True, from_concept_code=from_code,
+                        parent=source, from_source_url=source.uri, from_concept_code=from_code,
                         map_type=data['map_type'], to_concept_code=data['to_concept_code']
                 ).filter(Q(to_source_url=data['to_source_url']) | Q(to_source__canonical_url=data['to_source_url'])
                          ).exists():
@@ -137,7 +141,8 @@ class Command(BaseCommand):
                 mapping = Mapping.persist_new(
                     {**data, 'parent': source, 'from_concept_url': f'{source.uri}concepts/{from_code}/'}, user)
                 if mapping.errors:
-                    raise CommandError(f'{source.uri} {from_code}: {mapping.errors}')
+                    logger.warning('Lookup mapping %s %s not made: %s', source.uri, from_code, mapping.errors)
+                    continue
                 created.append(mapping)
         return created
 

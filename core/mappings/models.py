@@ -641,15 +641,17 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
     def map_type_relationships(cls):
         """
         The FHIR relationship OCL/MapTypes gives each map type, keyed by map_type_key: the live SAME-AS mappings of its
-        HEAD from a map type's concept there to a code of R5's concept-map-relationship (by its canonical URL, whether
-        OCL holds that code system or not). The first made wins when one has several. Read once per
-        MAP_TYPE_RELATIONSHIPS_TIMEOUT in each process, so a change to them shows within that time.
+        HEAD from a map type's concept there (a code, when no concept is linked) to a code of R5's
+        concept-map-relationship (by its canonical URL, whether OCL holds that code system or not). The first made wins
+        when one has several. Read once per MAP_TYPE_RELATIONSHIPS_TIMEOUT in each process, so a change to them shows
+        within that time.
         """
         expires, relationships = cls._map_type_relationships or (0, None)
         if expires > time.monotonic():
             return relationships
         rows = cls.objects.filter(
             Q(to_source_url=RELATIONSHIP_SYSTEM) | Q(to_source__canonical_url=RELATIONSHIP_SYSTEM),
+            Q(from_concept__isnull=True) | Q(from_concept__parent__uri=MAP_TYPES_URI),
             parent__uri=MAP_TYPES_URI, from_source_url=MAP_TYPES_URI, id=F('versioned_object_id'), is_active=True,
             retired=False, to_concept_code__in=RELATIONSHIPS,
         ).order_by('-id').values_list('map_type', 'from_concept_code', 'to_concept_code')
