@@ -3332,6 +3332,26 @@ class ResourceImporterModelsTest(OCLTestCase):
         self.assertEqual(concept.versions.count(), 2)
         self.assertEqual(twin.versions.count(), 1)
 
+    def test_concept_importer_writes_the_active_concept_its_hierarchy_resolves_to(self):
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='ConceptDroppedTwinOrg'))
+        dropped = ConceptFactory(parent=source, mnemonic='twin')
+        kept = ConceptFactory(parent=source, mnemonic='twin', version='twin')
+        Concept.objects.filter(id=kept.id).update(uri=dropped.uri)
+        Concept.objects.filter(id=dropped.id).update(is_active=False)
+        line = {
+            'id': 'twin', 'concept_class': 'Misc', 'datatype': 'None', 'owner_type': 'Organization',
+            'owner': source.organization.mnemonic, 'source': source.mnemonic,
+            'names': [{'name': 'twin', 'locale': 'en', 'locale_preferred': True, 'name_type': 'Fully Specified'}],
+        }
+
+        self.assertEqual(
+            ConceptImporter(dict(line), UserProfile.objects.get(username='ocladmin'), True).run(), UPDATED)
+
+        self.assertEqual(kept.versions.count(), 2)
+        self.assertEqual(dropped.versions.count(), 1)
+        self.assertEqual(Concept.get_versioned_objects_by_uri([dropped.uri]), {dropped.uri: (kept.id, source.id)})
+        self.assertEqual(list(Concept.get_hierarchy_concepts([dropped.uri])), [kept])
+
     def test_concept_importer_writes_the_lowest_id_concept(self):
         source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='ConceptOrderOrg'))
         concept = ConceptFactory(parent=source, mnemonic='c1')
@@ -3339,7 +3359,7 @@ class ResourceImporterModelsTest(OCLTestCase):
             {'id': 'c1', 'owner_type': 'Organization', 'owner': source.organization.mnemonic,
              'source': source.mnemonic}, UserProfile.objects.get(username='ocladmin'), True)
 
-        self.assertEqual(importer.get_queryset().query.order_by, ('id', ))
+        self.assertEqual(importer.get_queryset().query.order_by, ('-is_active', 'id'))
         self.assertEqual(list(importer.get_queryset()), [concept])
 
     def test_mapping_importer_clean_invalid_returns_false(self):

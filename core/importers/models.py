@@ -996,13 +996,13 @@ class ConceptImporter(BaseResourceImporter):
             mnemonic = encode_string(mnemonic, safe='')
         self.queryset = Concept.objects.filter(
             parent__uri=parent_uri, mnemonic=mnemonic, id=F('versioned_object_id')
-        ).order_by('id')
+        ).order_by('-is_active', 'id')  # the concept the hierarchy step resolves the id to
         return self.queryset
 
     def get_twins_error(self):
         """
         The line's failure when more than one live concept in its source has its id: it can't tell which to write. A
-        retired or dropped duplicate leaves it to the lowest id, the concept the hierarchy step resolves the id to.
+        retired or dropped duplicate leaves it to the lowest id of the active ones, as the hierarchy step resolves it.
         """
         if self.get_queryset().filter(retired=False, is_active=True).count() > 1:
             return {'__all__': [CONCEPT_IMPORT_ID_MATCHES_MANY.format(self.get('mnemonic', self.get('id')))]}
