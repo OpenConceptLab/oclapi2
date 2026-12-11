@@ -443,8 +443,16 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                     new_reference.mappings.set(reference.mappings.all())
 
     def lock_references_from(self, version_id):
-        """The version of this collection a new version copies, locked so it isn't deleted while it's read"""
-        version = self.sibling_versions.select_for_update().filter(id=version_id).first()
+        """
+        The version of this collection a new version copies, held FOR KEY SHARE until the transaction ends: no delete
+        while it's read, and no wait on an update of its other columns (is_latest_version) or another copy of it
+        """
+        ids = self.sibling_versions.filter(id=version_id).values_list('id', flat=True)
+        sql, params = ids.order_by().query.sql_with_params()
+        with connection.cursor() as cursor:
+            cursor.execute(f'{sql} FOR KEY SHARE', params)
+            is_held = cursor.fetchone() is not None
+        version = self.sibling_versions.filter(id=version_id).first() if is_held else None
         if not version:
             raise Collection.DoesNotExist(REFERENCES_FROM_GONE.format(version_id))
         return version
@@ -704,13 +712,15 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             if is_outermost:
                 with transaction.get_connection().cursor() as cursor:
                     cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+            # the version it copies, which neither this nor its seed changes, held before this one's row, as a version
+            # created meanwhile updates them in its own order
+            head = self.lock_references_from(references_from) if references_from else None
             self.lock_for_new_expansion()  # a seed running at the same time finds this one's expansion
             mnemonic = Expansion.get_auto_expand_mnemonic(self.version)
             expansion = self.expansions.filter(mnemonic=mnemonic).first()
             if expansion:
                 return expansion
-            # the version it copies, which neither this nor its seed changes
-            head = self.lock_references_from(references_from) if references_from else self.head
+            head = head or self.head
             head_expansion = Expansion.objects.filter(uri=head.expansion_uri).first() if head.expansion_uri else None
             self.seed_references(references_from)
             # an older version's parameters hold its lock's pins (system-version), so latest takes HEAD's

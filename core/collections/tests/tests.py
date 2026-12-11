@@ -3405,8 +3405,21 @@ class TasksTest(OCLTestCase):
 
         self.assertEqual(fixed.references.count(), 1)
         self.assertTrue(any(
-            query['sql'].endswith('FOR UPDATE') and 'FROM "collections"' in query['sql']
+            query['sql'].endswith('FOR KEY SHARE') and 'FROM "collections"' in query['sql']
             for query in queries.captured_queries))
+
+    @patch('core.common.tasks.export_collection')
+    def test_seed_from_head_expansion_holds_the_version_it_copies_before_its_own_row(self, _):
+        _, _, _, _, version, fixed = self.older_version_and_moved_head()
+
+        with CaptureQueriesContext(connection) as queries:
+            fixed.seed_from_head_expansion(index=False, references_from=version.id)
+
+        statements = [query['sql'] for query in queries.captured_queries]
+        held = next(index for index, sql in enumerate(statements) if sql.endswith('FOR KEY SHARE'))
+        own_row = next(index for index, sql in enumerate(statements) if sql.startswith('UPDATE "collections"'))
+        self.assertLess(held, own_row)
+        self.assertFalse([sql for sql in statements if sql.endswith('FOR UPDATE') and 'FROM "collections"' in sql])
 
     def test_locked_system_version_parameter_keeps_sources_the_parameters_name(self):
         source, _, v1, _ = CollectionReferenceTest.source_with_replaced_concept_version()
