@@ -48,6 +48,8 @@ class Task(models.Model):
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
     children = ArrayField(models.TextField(), null=True, blank=True, default=list)
+    import_targets = ArrayField(models.TextField(), blank=True, default=list)  # the sources an import writes to
+    UNFINISHED_STATES = (PENDING, STARTED, RETRY)
     READD_REFERENCES_TASK_NAME = 'core.common.tasks.readd_references_to_expansion_on_references_removal'
     RERUN_RESTORED_FIELDS = (
         'state', 'result', 'summary', 'error_message', 'traceback', 'retry', 'started_at', 'finished_at', 'children')
@@ -187,6 +189,25 @@ class Task(models.Model):
         task.started_at = timezone.now()
         task.save()
         return task
+
+    @classmethod
+    def claim_import_targets(cls, task_id, uris):
+        """
+        Records the sources (uris) the import `task_id` writes to, unless an unfinished import already has one of them:
+        that import's task is returned, and nothing is recorded. A claim ends with its import's task.
+        """
+        uris = sorted(set(uris or []))
+        if not task_id or not uris:
+            return None
+        with transaction.atomic():
+            with transaction.get_connection().cursor() as cursor:  # claims are made one at a time
+                cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended('import_targets', 0))")
+            other = cls.objects.filter(
+                state__in=cls.UNFINISHED_STATES, import_targets__overlap=uris).exclude(id=task_id).first()
+            if other:
+                return other
+            cls.objects.filter(id=task_id).update(import_targets=uris)
+        return None
 
     @classmethod
     def mark_started(cls, task_id):

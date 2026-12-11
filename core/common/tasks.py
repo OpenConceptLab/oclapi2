@@ -316,6 +316,9 @@ def bulk_import_parallel_inline(  # pylint: disable=too-many-arguments
         return {'error': f"Invalid JSON ({ex.msg})"}
     except ValidationError as ex:
         return {'error': f"Invalid Input ({'; '.join(ex.messages)})"}
+    refusal = importer.claim_import_targets()
+    if refusal:
+        return {'error': refusal}
     return importer.run()
 
 
@@ -323,9 +326,13 @@ def bulk_import_parallel_inline(  # pylint: disable=too-many-arguments
 def bulk_import_inline(  # pylint: disable=too-many-arguments
         self, to_import, username, update_if_exists, index=None, isolated_version=False):
     from core.importers.models import BulkImportInline
-    return BulkImportInline(
+    importer = BulkImportInline(
         content=to_import, username=username, update_if_exists=update_if_exists, index=index,
-        isolated_version=isolated_version, self_task_id=self.request.id).run()
+        isolated_version=isolated_version, self_task_id=self.request.id)
+    refusal = importer.claim_import_targets()
+    if refusal:
+        return {'error': refusal}
+    return importer.run()
 
 
 # pylint: disable=too-many-arguments

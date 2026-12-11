@@ -38,7 +38,8 @@ from core.sources.constants import ISOLATED_VERSION_NEEDS_ONE_SOURCE_VERSION
 from core.common.tasks import import_finisher
 from core.code_systems.converter import CodeSystemConverter
 from core.common.utils import get_export_service
-from core.importers.constants import IMPORT_TYPE_DELETE_LINE, IMPORT_TYPE_LINE_TYPE, IMPORT_TYPE_OCL_LINES
+from core.importers.constants import IMPORT_TYPE_DELETE_LINE, IMPORT_TYPE_LINE_TYPE, IMPORT_TYPE_OCL_LINES, \
+    IMPORT_TARGET_BUSY
 from core.importers.models import SourceImporter, SourceVersionImporter, ConceptImporter, OrganizationImporter, \
     CollectionImporter, CollectionVersionImporter, MappingImporter, ReferenceImporter, ImportIndexer, CREATED, \
     UPDATED, FAILED, DELETED, NOT_FOUND, PERMISSION_DENIED, UNCHANGED, EXISTS, should_index_import, \
@@ -147,9 +148,12 @@ class ResourceKind:
         resource_type = resource.get('resourceType')
         return resource_type if resource_type and isinstance(resource_type, str) else resource.get('type')
 
+    KEY_FIELDS = {'id', 'map_type', 'from_concept_url', 'from_concept_code', 'to_concept_url', 'to_concept_code'}
+
     def __init__(self):
         self.fhir_type = self.type = None
         self.depth = 0
+        self.fields = {}  # the resource's own KEY_FIELDS, for its line key
 
     def starts(self, event):
         """Whether an event, not read yet, starts a resource"""
@@ -162,6 +166,9 @@ class ResourceKind:
             return not self.depth and event == 'end_map'
         if self.starts(event):
             self.fhir_type = self.type = None
+            self.fields = {}
+        elif self.depth == 1 and prefix in self.KEY_FIELDS and event in {'string', 'number'}:
+            self.fields[prefix] = value
         elif self.depth == 1 and prefix in {'resourceType', 'type'} and event != 'map_key':
             value = value if event == 'string' else None  # the last value of a key repeated, as a dict keeps it
             if prefix == 'type':
@@ -402,6 +409,7 @@ class Importer:
     update_if_exists: bool = True
     MIN_BATCH_SIZE: int = 50
     IMPORT_CACHE: str = "import_cache/"
+    LINE_KEY_IMPORTERS: ClassVar[dict] = {'Concept': ConceptImporter, 'Mapping': MappingImporter}
 
     # pylint: disable=too-many-arguments
     def __init__(  # pylint: disable=too-many-arguments
@@ -418,6 +426,7 @@ class Importer:
         self.isolated_version = isolated_version
         self.update_if_exists = update_if_exists
         self.version_lines = []
+        self.line_keys = {}  # resource type -> file -> each line's key (get_line_key), for a seed's lines
         self.content_targets = set()
         self.content_lines = []  # what preflight needs of each Concept and Mapping line in a seeding import
 
@@ -448,6 +457,14 @@ class Importer:
             f"{self.owner_type}/{self.owner} by {self.username} due to: {json.dumps(refusal.detail, default=str)}"]
         import_task.time_finished = timezone.now()
         return import_task.model_dump()
+
+    def claim_import_targets(self):
+        """A seed claims its source for this import (Task.claim_import_targets), or the import stops."""
+        uris = sorted(Source.get_import_target_uri(target) for target in self.content_targets)
+        other = Task.claim_import_targets(self.task_id, uris)
+        if other:
+            raise ValidationError(
+                IMPORT_TARGET_BUSY.format(', '.join(sorted(set(uris) & set(other.import_targets))), other.id))
 
     @staticmethod
     def get_isolated_version_resource_types(resource_types):
@@ -502,6 +519,7 @@ class Importer:
             resource_types = self.validate_versioning(resources, resource_types)
         except WriteRefused as ex:
             return self.get_refused_result(ex, resources, time_started, dependencies)
+        self.claim_import_targets()
         self.index = should_index_import(self.index, sum(sum(files.values()) for files in resources.values()))
         tasks = self.prepare_tasks(resource_types, dependencies, resources)
         if tasks:
@@ -621,9 +639,10 @@ class Importer:
                 # Import resource types in order.
                 files = []
                 groups = []
+                ranges = [[]]  # each subtask's lines, by the file's key in resources
                 batch_size = task_batch_size
-                for filepath, count in resources.get(resource_type).items():
-                    if not filepath.startswith(package):
+                for path_key, count in resources.get(resource_type).items():
+                    if not path_key.startswith(package):
                         continue
 
                     start_index = 0
@@ -634,9 +653,10 @@ class Importer:
                         else:
                             # If a file contains more than batch resources then split in multiple tasks in batches.
                             end_index = start_index + batch_size
-                        filepath = filepath.removeprefix(package)
+                        filepath = path_key.removeprefix(package)
                         filepath = filepath.removeprefix('/')
                         files.append({"filepath": filepath, "start_index": start_index, "end_index": end_index})
+                        ranges[-1].append((path_key, start_index, end_index))
 
                         batch_size -= end_index - start_index
                         start_index = end_index
@@ -645,6 +665,7 @@ class Importer:
                             groups.append({"path": package, "username": self.username, "owner_type": self.owner_type,
                                            "owner": self.owner, "resource_type": resource_type, "files": files})
                             files = []
+                            ranges.append([])
                             batch_size = task_batch_size
 
                 if files:
@@ -653,7 +674,7 @@ class Importer:
                                    "owner": self.owner, "resource_type": resource_type, "files": files})
 
                 if groups:
-                    tasks.append(groups)
+                    tasks.append(self.merge_tasks_sharing_lines(resource_type, groups, ranges))
         return tasks
 
     @staticmethod
@@ -751,10 +772,54 @@ class Importer:
                     if kind.value in resource_types:
                         path_key = path + '/' + file_path if file_path else path
                         resources[kind.value][path_key] = resources[kind.value].get(path_key, 0) + 1
+                        self.add_line_key(kind, path_key)
                     if is_package_file:
                         break
         except JSONError as json_error:
             raise JSONError(f'Failed to process {path}/{file_path}') from json_error
+
+    def add_line_key(self, kind, path_key):
+        """Keeps what a seed's Concept or Mapping line writes, so prepare_tasks runs lines of one resource together."""
+        importer = self.LINE_KEY_IMPORTERS.get(kind.value)
+        if self.isolated_version and importer:
+            self.line_keys.setdefault(kind.value, {}).setdefault(path_key, []).append(
+                importer.get_line_key(kind.fields))
+
+    def merge_tasks_sharing_lines(self, resource_type, groups, ranges):
+        """
+        The subtasks of a resource type, those that hold lines writing the same resource made one, so two never write it
+        at once. ranges: each subtask's (file, start, end) lines. Lines keep their order.
+        """
+        keys = self.line_keys.get(resource_type)
+        if not keys:
+            return groups
+        roots = list(range(len(groups)))
+
+        def find(index):
+            while roots[index] != index:
+                roots[index] = roots[roots[index]]
+                index = roots[index]
+            return index
+
+        owners = {}
+        for index, group_ranges in enumerate(ranges):
+            for path_key, start, end in group_ranges:
+                for key in keys.get(path_key, [])[start:end]:
+                    if not key:
+                        continue
+                    if key not in owners:
+                        owners[key] = index
+                        continue
+                    first, second = sorted((find(owners[key]), find(index)))
+                    roots[second] = first
+        merged = {}
+        for index, subtask in enumerate(groups):
+            root = find(index)
+            if root in merged:
+                merged[root]['files'].extend(subtask['files'])
+            else:
+                merged[root] = subtask
+        return list(merged.values())
 
     def check_line(self, kind):
         """Refuses an OCL line, unless the import seeds a version and its type is written as the importers read it."""
