@@ -7,6 +7,7 @@ written as R4 equivalence; systems by canonical URL; source, targetsystem and re
 answers as an unknown one; a fixed number of queries. OpenConceptLab/ocl_online#451.
 """
 import json
+import os
 import re
 from itertools import product
 
@@ -19,15 +20,18 @@ from rest_framework.test import APIClient
 from core.collections.models import Collection, ConceptMembership, Expansion
 from core.collections.tests.factories import ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE
+from core.common.management.commands.import_lookup_values import Command as ImportLookupValues
 from core.common.tests import OCLTestCase, OCLAPITransactionTestCase
-from core.concept_maps.constants import MAP_TYPE_EXTENSION
+from core.concept_maps.constants import MAP_TYPE_EXTENSION, MAP_TYPES_URI, RELATIONSHIP_SYSTEM
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
 from core.fhir.outcomes import TX_ISSUE_TYPE_SYSTEM
 from core.fhir.tests_search import source, collection, indexing
 from core.mappings.models import Mapping
 from core.mappings.tests.factories import MappingFactory
+from core.orgs.models import Organization
 from core.orgs.tests.factories import OrganizationFactory
+from core.sources.models import Source
 from core.url_registry.factories import GlobalURLRegistryFactory
 from core.url_registry.tests_resolution import set_registry_toggle
 from core.users.models import UserProfile
@@ -979,8 +983,10 @@ class TranslateCostTest(TranslateCorpusMixin, OCLTestCase):
         """
         Resolution (the registry toggle, the repository, its newest release), the sources the systems name, the ids of
         the release's mappings of the code, then those mappings, with whether the caller is shown their sources. url
-        resolves the ConceptMap the same way.
+        resolves the ConceptMap the same way. The map types' relationships are read once per process
+        (MapTypeRelationshipsTest), here before the first call.
         """
+        Mapping.map_type_relationships()
         for count in (1, 20):
             for index in range(count):
                 self.mapping('SAME-AS', self.icd, f'N{count}-{index}', [self.ciel_v2], from_code=f'n{count}')
@@ -1106,6 +1112,150 @@ class ConceptMapGroupTest(TranslateCorpusMixin, OCLTestCase):
         self.assertEqual(APIClient().get('/fhir/ConceptMap/', search).data['total'], 0)
         groups = APIClient().get(f'/fhir/ConceptMap/{self.ciel_v2.id}').data['group']
         self.assertNotIn('http://loinc.org', [group['target'] for group in groups])
+
+
+LOOKUP_FIXTURES = os.path.join(os.path.dirname(__file__), '..', 'lookup_fixtures')
+# Each map type's R4 equivalence today, by the table (core.concept_maps.constants): any other is relatedto
+TABLE_EQUIVALENCES = {'SAME-AS': 'equivalent', 'NARROWER-THAN': 'wider', 'BROADER-THAN': 'narrower',
+                      'NOT-SAME-AS': 'disjoint'}
+
+
+class MapTypeRelationshipsTest(OCLTestCase):
+    """
+    A map type's relationship is the one OCL/MapTypes gives it, by a SAME-AS mapping from its concept to a code of
+    R5's concept-map-relationship, else the table's, else related-to: with no such mappings, and with the lookup
+    fixture's, every map type of the fixture answers as before. Needs no search index. OpenConceptLab/ocl_issues#2963.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        set_registry_toggle(False)
+        cls.admin = UserProfile.objects.get(username='ocladmin')
+        cls.ciel_source = source(OrganizationFactory(mnemonic='CIEL'), 'CIEL', canonical_url=CIEL)
+        cls.ciel_v2 = source(cls.ciel_source.organization, 'CIEL', 'v2', released=True, canonical_url=CIEL)
+        cls.icd = source(OrganizationFactory(mnemonic='WHO'), 'ICD-10-WHO', canonical_url=ICD10)
+
+    @classmethod
+    def mapping(cls, map_type, to_code, from_code):
+        """A mapping of CIEL's, in its release v2, from one of its codes to an ICD-10 code."""
+        return MappingFactory(
+            parent=cls.ciel_source, map_type=map_type, from_concept=None, to_concept=None, from_source=cls.ciel_source,
+            from_source_url=cls.ciel_source.uri, from_concept_code=from_code, to_source=cls.icd,
+            to_source_url=cls.icd.uri, to_concept_code=to_code, sources=[cls.ciel_v2])
+
+    def translate(self, **params):
+        """$translate's matches, each as system|code|equivalence."""
+        response = APIClient().get('/fhir/ConceptMap/$translate', params)
+        self.assertEqual(response.status_code, 200, response.data)
+        return TranslateCorpusMixin.matches(response.data)
+
+    def setUp(self):
+        super().setUp()
+        Mapping.forget_map_type_relationships()
+        self.addCleanup(Mapping.forget_map_type_relationships)
+        self.map_types_source = Source.objects.filter(uri=MAP_TYPES_URI).first() or source(
+            Organization.objects.get(mnemonic='OCL'), 'MapTypes')
+
+    @staticmethod
+    def fixture_map_types():
+        with open(os.path.join(LOOKUP_FIXTURES, 'maptypes_fixed.json'), 'r') as lines:
+            return [json.loads(line)['id'] for line in lines]
+
+    def relationship_mapping(self, from_code, code, **kwargs):
+        """A mapping in OCL/MapTypes from a map type's concept to a relationship code."""
+        kwargs.setdefault('to_source_url', RELATIONSHIP_SYSTEM)
+        kwargs.setdefault('parent', self.map_types_source)
+        kwargs.setdefault('map_type', 'SAME-AS')
+        kwargs.setdefault('to_source', None)
+        return MappingFactory(
+            from_concept=None, to_concept=None, from_source=kwargs['parent'], from_source_url=kwargs['parent'].uri,
+            from_concept_code=from_code, to_concept_code=code, sources=[], **kwargs)
+
+    def answers(self, map_types):
+        """Each map type's equivalence, read from a forward $translate of a CIEL code mapped by it, and from the
+        ConceptMap read."""
+        translated = [self.translate(system=CIEL, code=f'map-type-{index}')[0].rsplit('|', 1)[1]
+                      for index in range(len(map_types))]
+        group = next(group for group in APIClient().get(f'/fhir/ConceptMap/{self.ciel_v2.id}').data['group']
+                     if group['target'] == ICD10)
+        read = {element['code']: element['target'][0]['equivalence'] for element in group['element']}
+        self.assertEqual([read[f'map-type-{index}'] for index in range(len(map_types))], translated)
+        return dict(zip(map_types, translated))
+
+    def test_every_map_type_answers_the_same_with_or_without_the_fixture_mappings(self):
+        map_types = self.fixture_map_types()
+        self.assertIn('NOT-SAME-AS', map_types)
+        for index, map_type in enumerate(map_types):
+            self.mapping(map_type, f'M{index}', f'map-type-{index}')
+        expected = {map_type: TABLE_EQUIVALENCES.get(map_type, 'relatedto') for map_type in map_types}
+
+        self.assertEqual(Mapping.map_type_relationships(), {})
+        self.assertEqual(self.answers(map_types), expected)
+
+        created = ImportLookupValues.create_mappings(
+            self.map_types_source, os.path.join(LOOKUP_FIXTURES, 'maptype_relationships.json'), self.admin)
+        self.assertEqual(len(created), 4)
+        Mapping.forget_map_type_relationships()
+        self.assertEqual(Mapping.map_type_relationships(), {
+            'SAME-AS': 'equivalent', 'NARROWER-THAN': 'source-is-narrower-than-target',
+            'BROADER-THAN': 'source-is-broader-than-target', 'NOT-SAME-AS': 'not-related-to'})
+        self.assertEqual(self.answers(map_types), expected)
+
+    def test_the_lookup_fixture_mappings_are_made_once(self):
+        """import_lookup_values makes a fixture mapping only where none is, and not again one removed on purpose."""
+        fixture = os.path.join(LOOKUP_FIXTURES, 'maptype_relationships.json')
+        created = ImportLookupValues.create_mappings(self.map_types_source, fixture, self.admin)
+        self.assertEqual(sorted(mapping.from_concept_code for mapping in created),
+                         ['BROADER-THAN', 'NARROWER-THAN', 'NOT-SAME-AS', 'SAME-AS'])
+        self.assertTrue(all(mapping.to_source_url == RELATIONSHIP_SYSTEM for mapping in created))
+        Mapping.objects.filter(id=created[0].id).update(retired=True)
+        self.assertEqual(ImportLookupValues.create_mappings(self.map_types_source, fixture, self.admin), [])
+
+    def test_the_relationship_on_map_types_wins_over_the_table(self):
+        """
+        A map type's relationship in OCL/MapTypes is read before the table, whatever the map type's spelling, in
+        $translate (forward and reverse, where narrower and broader swap) and in a ConceptMap read.
+        """
+        map_types = ['MAPS TO', 'replaced_by', 'Same As', 'IS-A']
+        for index, map_type in enumerate(map_types):
+            self.mapping(map_type, f'M{index}', f'map-type-{index}')
+        self.relationship_mapping('MAPS-TO', 'equivalent')
+        self.relationship_mapping('REPLACED-BY', 'source-is-narrower-than-target')
+        self.relationship_mapping('SAME-AS', 'related-to')
+        self.assertEqual(self.answers(map_types), {
+            'MAPS TO': 'equivalent', 'replaced_by': 'wider', 'Same As': 'relatedto', 'IS-A': 'relatedto'})
+        self.assertEqual(self.translate(system=ICD10, code='M1', reverse='true', targetsystem=CIEL),
+                         [f'{CIEL}|map-type-1|narrower'])
+
+    def test_only_live_same_as_mappings_of_map_types_head_to_a_relationship_count(self):
+        """
+        Not a retired mapping, one of another map type, one in another source, one to another system or to a code
+        that isn't a relationship. One to the relationship code system OCL holds counts, by its canonical URL.
+        """
+        hl7 = source(OrganizationFactory(mnemonic='HL7'), 'concept-map-relationship', canonical_url=RELATIONSHIP_SYSTEM)
+        self.relationship_mapping('Q-AND-A', 'equivalent', retired=True)
+        self.relationship_mapping('CONCEPT-SET', 'equivalent', map_type='NARROWER-THAN')
+        self.relationship_mapping('MAPS-TO', 'equivalent', parent=self.ciel_source)
+        self.relationship_mapping('IS-A', 'equivalent', to_source_url='http://hl7.org/fhir/concept-map-equivalence')
+        self.relationship_mapping('WAS-A', 'equal')
+        self.relationship_mapping('MOVED-TO', 'source-is-broader-than-target', to_source=hl7, to_source_url=hl7.uri)
+        self.relationship_mapping('MOVED-FROM', 'not-related-to', to_source=hl7, to_source_url=hl7.uri)
+        self.relationship_mapping('MOVED-FROM', 'equivalent', to_source=hl7, to_source_url=hl7.uri)  # the first wins
+        self.assertEqual(Mapping.map_type_relationships(), {
+            'MOVED-TO': 'source-is-broader-than-target', 'MOVED-FROM': 'not-related-to'})
+
+    def test_a_process_reads_the_relationships_again_after_its_timeout(self):
+        """Read once, then from memory until MAP_TYPE_RELATIONSHIPS_TIMEOUT has passed."""
+        self.mapping('MAPS TO', 'M0', 'map-type-0')
+        self.assertEqual(self.answers(['MAPS TO']), {'MAPS TO': 'relatedto'})
+        self.relationship_mapping('MAPS-TO', 'equivalent')
+        with self.assertNumQueries(0):
+            self.assertEqual(Mapping.map_type_relationships(), {})
+        with patch('core.mappings.models.time.monotonic', return_value=float('inf')):
+            self.assertEqual(Mapping.map_type_relationships(), {'MAPS-TO': 'equivalent'})
+        Mapping.forget_map_type_relationships()
+        self.assertEqual(self.answers(['MAPS TO']), {'MAPS TO': 'equivalent'})
 
 
 class TranslateTimeoutTest(OCLAPITransactionTestCase):

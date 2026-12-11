@@ -1,0 +1,4 @@
+{"from_concept_code": "SAME-AS", "map_type": "SAME-AS", "to_source_url": "http://hl7.org/fhir/concept-map-relationship", "to_concept_code": "equivalent"}
+{"from_concept_code": "NARROWER-THAN", "map_type": "SAME-AS", "to_source_url": "http://hl7.org/fhir/concept-map-relationship", "to_concept_code": "source-is-narrower-than-target"}
+{"from_concept_code": "BROADER-THAN", "map_type": "SAME-AS", "to_source_url": "http://hl7.org/fhir/concept-map-relationship", "to_concept_code": "source-is-broader-than-target"}
+{"from_concept_code": "NOT-SAME-AS", "map_type": "SAME-AS", "to_source_url": "http://hl7.org/fhir/concept-map-relationship", "to_concept_code": "not-related-to"}

@@ -1,10 +1,12 @@
 import json
 import os
 
-from django.core.management import BaseCommand
+from django.core.management import BaseCommand, CommandError
+from django.db.models import F, Q
 
 from core.common.constants import HEAD
 from core.concepts.models import Concept
+from core.mappings.models import Mapping
 from core.orgs.models import Organization
 from core.sources.models import Source
 from core.users.models import UserProfile
@@ -56,6 +58,9 @@ class Command(BaseCommand):
         for conf in importer_confs:
             source = conf['source']
             self.create_concepts(source, conf['file'], ocladmin)
+        self.create_mappings(
+            sources['MapTypes'], os.path.join(current_path, "../../../lookup_fixtures/maptype_relationships.json"),
+            ocladmin)
 
         self.create_concepts(
             iso_source, os.path.join(current_path, "../../../lookup_fixtures/iso_639_1_locales.json"), ocladmin
@@ -111,6 +116,30 @@ class Command(BaseCommand):
             Source.persist_new(source, user, **kwargs)
 
         return source
+
+    @staticmethod
+    def create_mappings(source, file, user):
+        """
+        The file's mappings from the source's concepts, each one a line, made in the source's HEAD unless it has one
+        from that concept to that code of that system already, retired or not, so one removed on purpose stays removed.
+        """
+        created = []
+        with open(file, 'r') as lines:
+            for line in lines:
+                data = json.loads(line)
+                from_code = data['from_concept_code']
+                if Mapping.objects.filter(
+                        parent=source, id=F('versioned_object_id'), is_active=True, from_concept_code=from_code,
+                        to_concept_code=data['to_concept_code']
+                ).filter(Q(to_source_url=data['to_source_url']) | Q(to_source__canonical_url=data['to_source_url'])
+                         ).exists():
+                    continue
+                mapping = Mapping.persist_new(
+                    {**data, 'parent': source, 'from_concept_url': f'{source.uri}concepts/{from_code}/'}, user)
+                if mapping.errors:
+                    raise CommandError(f'{source.uri} {from_code}: {mapping.errors}')
+                created.append(mapping)
+        return created
 
     @staticmethod
     def create_concepts(source, file, user):
