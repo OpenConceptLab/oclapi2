@@ -13,6 +13,6 @@ class Migration(migrations.Migration):
             model_name='task',
             name='import_targets',
             field=django.contrib.postgres.fields.ArrayField(
-                base_field=models.TextField(), blank=True, default=list, size=None),
+                base_field=models.TextField(), blank=True, default=list, null=True, size=None),
         ),
     ]
