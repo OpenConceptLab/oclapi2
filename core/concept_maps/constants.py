@@ -1,5 +1,10 @@
 RESOURCE_TYPE = 'ConceptMap'
 
+# OCL's extension carrying a mapping's map type exactly as OCL stores it (valueString), beside the equivalence that
+# reads it: on a ConceptMap's group.element.target and on a $translate match (OpenConceptLab/ocl_issues#2960). A
+# ConceptMap written with it stores that map type, so one read and written back keeps every map type, custom ones too.
+MAP_TYPE_EXTENSION = 'https://openconceptlab.org/fhir/StructureDefinition/map-type'
+
 # ConceptMap relationships as FHIR R5 names them (http://hl7.org/fhir/concept-map-relationship): the version-neutral
 # form, which an adapter writes as its version's codes (core.fhir.adapters.r4: R4's equivalence)
 EQUIVALENT = 'equivalent'

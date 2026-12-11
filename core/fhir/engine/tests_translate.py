@@ -6,6 +6,7 @@ written from its CC0 test resources.
 import copy
 
 from core.common.tests import OCLTestCase
+from core.concept_maps.constants import MAP_TYPE_EXTENSION
 from core.fhir import outcomes
 from core.fhir.engine import translate
 from core.fhir.engine.ig_fixtures import (
@@ -178,6 +179,44 @@ class MapFormsTest(OCLTestCase):
         found = parts(named(run([('system', SOURCE), ('code', 'code-4'), ('targetsystem', TARGET)], resources),
                             'match')[0])
         self.assertTrue(found['noMap'])
+
+    def test_a_carried_map_type_rides_on_its_match_both_ways(self):
+        """
+        A target carrying OCL's map-type extension (as OCL's ConceptMap reads write it) gives its match that map type,
+        forward and in reverse, beside the relationship and in R4 (OpenConceptLab/ocl_issues#2960).
+        """
+        carried = copy.deepcopy(concept_map_full())
+        target = next(target for element in carried['group'][0]['element'] if element['code'] == 'code-1'
+                      for target in element.get('target', []))
+        target['extension'] = [{'url': MAP_TYPE_EXTENSION, 'valueString': 'MAPS TO'}]
+        resources = [translate_source(), translate_target(), carried, translate_source_vs(), translate_target_vs()]
+        for inputs in ([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)],
+                       [('system', TARGET), ('code', target['code']), ('reverse', True), ('targetsystem', SOURCE)]):
+            [match] = named(run(inputs, resources), 'match')
+            self.assertEqual(match['extension'], [{'url': MAP_TYPE_EXTENSION, 'valueString': 'MAPS TO'}], inputs)
+            self.assertEqual(translate.as_r4([match])[0]['extension'], match['extension'], inputs)
+        [match] = named(run([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)]), 'match')
+        self.assertNotIn('extension', match)  # a target without it: none
+        # the same target again with another map type: one match, with both
+        element = next(element for element in carried['group'][0]['element'] if element['code'] == 'code-1')
+        element['target'].append({**target, 'extension': [{'url': MAP_TYPE_EXTENSION, 'valueString': 'Q-AND-A'}]})
+        for inputs in ([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)],
+                       [('system', TARGET), ('code', target['code']), ('reverse', True), ('targetsystem', SOURCE)]):
+            [match] = named(run(inputs, resources), 'match')
+            self.assertEqual([extension['valueString'] for extension in match['extension']], ['MAPS TO', 'Q-AND-A'],
+                             inputs)
+        # another map with the same target: its map type isn't this match's, which names only the first map
+        other = copy.deepcopy(carried)
+        other['url'] = 'http://hl7.org/fhir/test/ConceptMap/other'
+        for item in next(element for element in other['group'][0]['element'] if element['code'] == 'code-1')['target']:
+            item['extension'] = [{'url': MAP_TYPE_EXTENSION, 'valueString': 'REPLACED BY'}]
+        [match] = named(run([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)], resources + [other]),
+                        'match')
+        self.assertEqual(parts(match)['originMap'], FULL)
+        self.assertEqual([extension['valueString'] for extension in match['extension']], ['MAPS TO', 'Q-AND-A'])
+        target['extension'] = True  # not a list: no map type, and no error
+        [match] = named(run([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)], resources), 'match')
+        self.assertEqual([extension['valueString'] for extension in match['extension']], ['Q-AND-A'])
 
     def test_a_map_naming_a_value_set_in_place_of_a_code_is_refused(self):
         with_value_set = copy.deepcopy(concept_map_full())

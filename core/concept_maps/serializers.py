@@ -6,7 +6,7 @@ from rest_framework.fields import CharField, SerializerMethodField, \
     DateTimeField
 
 from core.common.fhir_helpers import delete_empty_fields
-from core.concept_maps.constants import RESOURCE_TYPE, RELATIONSHIP_MAP_TYPES
+from core.concept_maps.constants import MAP_TYPE_EXTENSION, RESOURCE_TYPE, RELATIONSHIP_MAP_TYPES
 from core.common.constants import HEAD
 from core.common.serializers import StatusField, IdentifierSerializer, LanguageTagField
 from core.fhir.adapters import r4
@@ -24,16 +24,41 @@ logger = logging.getLogger('oclapi')
 class ConceptMapGroupField(serializers.Field):
     """
     A ConceptMap's groups, one per source and target system, each mapping an element target, with core.fhir.ops.
-    translate's systems (for the caller, at the read's base) and relationships, in R4 (equivalence). Writes store an
+    translate's systems (for the caller, at the read's base) and relationships, in R4 (equivalence), each target's map
+    type as stored in OCL's map-type extension. Writes store the map type a target's extension carries, else the
     equivalence as the map type it is.
     """
+
+    @staticmethod
+    def written_map_type(target):
+        """
+        The map type a written target stores: the one OCL's map-type extension carries (valueString),
+        exactly as written; else its equivalence as the map type it is (RELATIONSHIP_MAP_TYPES), or as written when it
+        has none (relatedto). An extension that carries no map type, or one that reads as another relationship than
+        the target's equivalence, is refused, so the equivalence a client reads back is the one it wrote.
+        """
+        equivalence = target.get('equivalence')
+        extensions = target.get('extension') or []
+        if not isinstance(extensions, list):
+            raise serializers.ValidationError(f"The target '{target.get('code')}' has an extension that isn't a list.")
+        carried = [item for item in extensions if isinstance(item, dict) and item.get('url') == MAP_TYPE_EXTENSION]
+        if not carried:
+            return RELATIONSHIP_MAP_TYPES.get(relationship(equivalence), equivalence)
+        map_type = carried[0].get('valueString')
+        if len(carried) > 1 or not isinstance(map_type, str) or not map_type.strip() or '\x00' in map_type:
+            raise serializers.ValidationError(
+                f"A target's '{MAP_TYPE_EXTENSION}' extension must be one, with the map type as valueString.")
+        if equivalence and relationship(map_type) != relationship(equivalence):
+            raise serializers.ValidationError(
+                f"The map type '{map_type}' of the target '{target.get('code')}' isn't its equivalence "
+                f"'{equivalence}'.")
+        return map_type
 
     def to_internal_value(self, data):
         mappings = []
         for group in data:
             for element in group.get('element', []):
                 for target in element.get('target', []):
-                    equivalence = target.get('equivalence')
                     mapping = {
                         'from_source_url': IdentifierSerializer.convert_fhir_url_to_ocl_uri(group.get('source'),
                                                                                             'sources'),
@@ -41,7 +66,7 @@ class ConceptMapGroupField(serializers.Field):
                                                                                           'sources'),
                         'from_concept_code': element.get('code'),
                         'to_concept_code': target.get('code'),
-                        'map_type': RELATIONSHIP_MAP_TYPES.get(relationship(equivalence), equivalence)
+                        'map_type': self.written_map_type(target)
                     }
                     mappings.append(mapping)
 
@@ -79,6 +104,12 @@ class ConceptMapDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
     @staticmethod
     def get_resource_type(_):
         return RESOURCE_TYPE
+
+    def to_internal_value(self, data):
+        """R4's ConceptMap has one identifier (FHIR XML gives it as one), which OCL keeps as its list of identifiers."""
+        if isinstance(data, dict) and isinstance(data.get('identifier'), dict):
+            data = {**data, 'identifier': [data['identifier']]}
+        return super().to_internal_value(data)
 
     @staticmethod
     def get_meta(obj):
