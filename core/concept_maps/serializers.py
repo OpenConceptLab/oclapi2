@@ -39,6 +39,8 @@ class ConceptMapGroupField(serializers.Field):
         """
         equivalence = target.get('equivalence')
         extensions = target.get('extension') or []
+        if not isinstance(extensions, list):
+            raise serializers.ValidationError(f"The target '{target.get('code')}' has an extension that isn't a list.")
         carried = [item for item in extensions if isinstance(item, dict) and item.get('url') == MAP_TYPE_EXTENSION]
         if not carried:
             return RELATIONSHIP_MAP_TYPES.get(relationship(equivalence), equivalence)

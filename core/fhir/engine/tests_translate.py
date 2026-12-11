@@ -197,6 +197,17 @@ class MapFormsTest(OCLTestCase):
             self.assertEqual(translate.as_r4([match])[0]['extension'], match['extension'], inputs)
         [match] = named(run([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)]), 'match')
         self.assertNotIn('extension', match)  # a target without it: none
+        # the same target again with another map type: one match, with both
+        element = next(element for element in carried['group'][0]['element'] if element['code'] == 'code-1')
+        element['target'].append({**target, 'extension': [{'url': MAP_TYPE_EXTENSION, 'valueString': 'Q-AND-A'}]})
+        for inputs in ([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)],
+                       [('system', TARGET), ('code', target['code']), ('reverse', True), ('targetsystem', SOURCE)]):
+            [match] = named(run(inputs, resources), 'match')
+            self.assertEqual([extension['valueString'] for extension in match['extension']], ['MAPS TO', 'Q-AND-A'],
+                             inputs)
+        target['extension'] = True  # not a list: no map type, and no error
+        [match] = named(run([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)], resources), 'match')
+        self.assertEqual([extension['valueString'] for extension in match['extension']], ['Q-AND-A'])
 
     def test_a_map_naming_a_value_set_in_place_of_a_code_is_refused(self):
         with_value_set = copy.deepcopy(concept_map_full())

@@ -242,8 +242,8 @@ def concept_map_groups(groups):
     ConceptMap groups (core.fhir.ops.translate.concept_map_groups) in R4, each relationship as an equivalence and each
     target's map type in OCL's map-type extension.
     """
-    return [{**group, 'element': [{**element, 'target': [
-        with_map_types(target['map_types'], {'code': target['code'], 'equivalence': equivalence(target['relationship'])})
+    return [{**group, 'element': [{**element, 'target': [with_map_types(
+        target['map_types'], {'code': target['code'], 'equivalence': equivalence(target['relationship'])})
         for target in element['target']]} for element in group['element']]} for group in groups]
 
 

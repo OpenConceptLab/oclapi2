@@ -88,8 +88,11 @@ def canonical_parts(value):
 
 
 def extension_value(element, url):
-    """The value of an element's first extension with this url, or None."""
-    return next((value for ext in element.get('extension') or [] if isinstance(ext, dict) and ext.get('url') == url
+    """The value of an element's first extension with this url, or None (none for an extension that isn't a list)."""
+    extensions = element.get('extension')
+    if not isinstance(extensions, list):
+        return None
+    return next((value for ext in extensions if isinstance(ext, dict) and ext.get('url') == url
                  for key, value in ext.items() if key.startswith('value')), None)
 
 
@@ -255,6 +258,7 @@ class Translation:
     def __init__(self, context, request):
         self.context, self.request = context, request
         self.matches, self.errors, self.used_maps, self.seen, self.matchers = [], [], [], set(), {}
+        self.matched = {}  # each match add() made, by its key: the map types of the targets it stands for
 
     def applies(self, view, concept):
         """Whether the concept is within the map's scope (the side it is read from): out only when it surely isn't."""
@@ -373,9 +377,9 @@ class Translation:
                                  concept_map=origin.canonical, code=target.code)
         key = (source.system, source.version, source.code, system, group.target_version, target.code,
                target.relationship)
-        if key in self.seen:
+        if key in self.matched:  # the same target again: its map type is the match's too
+            self.with_map_type(self.matched[key], target.map_type)
             return
-        self.seen.add(key)
         parts = [
             {'name': 'relationship', 'valueCode': target.relationship} if target.relationship else None,
             {'name': 'concept', 'valueCoding': as_coding(system, target.code, target.display, group.target_version)},
@@ -386,10 +390,16 @@ class Translation:
             {'name': 'targetComment', 'valueString': target.comment} if target.comment else None,
         ]
         parts.append(self.check_target(system, group.target_version, target.code))
-        extension = [{'url': MAP_TYPE_EXTENSION, 'valueString': target.map_type}] if isinstance(
-            target.map_type, str) and target.map_type.strip() else []
-        self.matches.append({'name': 'match', **({'extension': extension} if extension else {}),
-                             'part': [part for part in parts if part]})
+        self.matched[key] = match = {'name': 'match', 'part': [part for part in parts if part]}
+        self.with_map_type(match, target.map_type)
+        self.matches.append(match)
+
+    @staticmethod
+    def with_map_type(match, map_type):
+        """The match carries the target's OCL map type in OCL's map-type extension, once, as a stored match does."""
+        extension = {'url': MAP_TYPE_EXTENSION, 'valueString': map_type}
+        if isinstance(map_type, str) and map_type.strip() and extension not in match.get('extension', []):
+            match.setdefault('extension', []).append(extension)
 
     def check_target(self, system, version, code):
         """A note part when the target's code system is unknown; an error parameter when it doesn't define the code."""

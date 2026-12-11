@@ -814,7 +814,7 @@ class ConceptMapTest(OCLTestCase):
             content_type='application/fhir+xml')
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(self.stored_map_types('in-xml'), ['MAPS TO'])
-        extension = (f'<extension url="{MAP_TYPE_EXTENSION}"><valueString value="MAPS TO"/></extension>')
+        extension = f'<extension url="{MAP_TYPE_EXTENSION}"><valueString value="MAPS TO"/></extension>'
         auth = {'HTTP_AUTHORIZATION': 'Token ' + self.user_token}
         for path, params in (
                 (f'/users/{self.user.mnemonic}/ConceptMap/in-xml/', {}),
@@ -847,7 +847,8 @@ class ConceptMapTest(OCLTestCase):
                 {'extension': [{'url': MAP_TYPE_EXTENSION}], 'code': 'concept_1', 'equivalence': 'relatedto'},
                 {'extension': [map_type(' ')], 'code': 'concept_1', 'equivalence': 'relatedto'},
                 {'extension': [map_type('MAPS TO'), map_type('Q-AND-A')], 'code': 'concept_1',
-                 'equivalence': 'relatedto'})):
+                 'equivalence': 'relatedto'},
+                {'extension': True, 'code': 'concept_1', 'equivalence': 'relatedto'})):
             response = self.post_map_types(f'refused-{index}', [target])
             self.assertEqual(response.status_code, 400, (target, response.data))
             self.assertFalse(Source.objects.filter(mnemonic=f'refused-{index}').exists(), target)

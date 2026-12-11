@@ -480,15 +480,16 @@ class TranslateMappingsTest(TranslateCorpusMixin, OCLTestCase):
     def test_a_match_carries_the_map_types_of_its_mappings(self):
         """
         Mappings to one code by one relationship are one match, as without map types; it carries each of their map
-        types once, whatever its spelling (OpenConceptLab/ocl_issues#2960).
+        types once, exactly as stored (OpenConceptLab/ocl_issues#2960).
         """
-        for map_type in ('MAPS TO', 'Q-AND-A', 'Maps To', 'SAME-AS'):
+        for map_type in ('MAPS TO', 'Q-AND-A', 'Maps To', 'MAPS TO', 'SAME-AS'):
             self.mapping(map_type, self.icd, 'K1', [self.ciel_v2], from_code='6001')
         parameters = self.answer(self.get(system=CIEL, code='6001'))
         self.assertEqual(self.matches(parameters), [f'{ICD10}|K1|equivalent', f'{ICD10}|K1|relatedto'])
         related = next(item for item in parameters['parameter'] if item['name'] == 'match'
                        and item['part'][0]['valueCode'] == 'relatedto')
-        self.assertEqual([extension['valueString'] for extension in related['extension']], ['MAPS TO', 'Q-AND-A'])
+        self.assertEqual([extension['valueString'] for extension in related['extension']],
+                         ['MAPS TO', 'Q-AND-A', 'Maps To'])
 
 
 class TranslateMappingsWithRegistryTest(TranslateMappingsTest):

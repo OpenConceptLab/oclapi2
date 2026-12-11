@@ -368,9 +368,8 @@ class Translation:
         """
         (the matches, whether there were more than FHIR_TRANSLATE_MATCH_LIMIT), in mapping order, each match once: the
         sources the systems name, the mappings' ids, then the first limit + 1 of those mappings. A match carries the
-        map types of its mappings as they store them (in reverse too, where only its relationship is read the other
-        way), each once whatever its spelling (map_type_key): mappings to one code by one relationship are one match,
-        as without them.
+        map types of its mappings, each once, exactly as they store them (in reverse too, where only its relationship
+        is read the other way): mappings to one code by one relationship are one match, as without them.
         """
         limit = settings.FHIR_TRANSLATE_MATCH_LIMIT
         near, far = (TO, FROM) if self.request.reverse else (FROM, TO)
@@ -384,7 +383,7 @@ class Translation:
             found = matches.setdefault(match, {
                 'relationship': match[2], 'concept': {'system': match[0], 'code': match[1]}, 'source': named,
                 'map_types': []})
-            if map_type_key(row['map_type']) not in map(map_type_key, found['map_types']):
+            if row['map_type'] not in found['map_types']:
                 found['map_types'].append(row['map_type'])
         return list(matches.values())[:limit], len(ids) > limit
 
