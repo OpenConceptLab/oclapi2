@@ -49,7 +49,8 @@ from core.common.utils import decode_string, startswith_temp_version, get_bulk_i
 from core.concepts.documents import ConceptDocument, MappedCodes
 from core.concepts.models import Concept, HierarchicalConcepts
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
-from core.importers.constants import IMPORT_STOPPED_WHILE_PREPARED, IMPORT_TYPE_LINE_TYPE, IMPORT_TYPE_DELETE_LINE, \
+from core.importers.constants import CONCEPT_IMPORT_ID_MATCHES_MANY, \
+    IMPORT_STOPPED_WHILE_PREPARED, IMPORT_TYPE_LINE_TYPE, IMPORT_TYPE_DELETE_LINE, \
     IMPORT_TYPE_OCL_LINES
 from core.importers.importer import ImporterSubtask, ImportTask, ImportTaskSummary, Importer, ResourceImporter, \
     ResourceKind
@@ -3306,6 +3307,40 @@ class ResourceImporterModelsTest(OCLTestCase):
         )
         result = importer.run()
         self.assertEqual(result, CREATED)
+
+    def test_concept_importer_fails_a_line_whose_id_more_than_one_concept_has(self):
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='ConceptTwinsOrg'))
+        concept = ConceptFactory(parent=source, mnemonic='twin')
+        twin = ConceptFactory(parent=source, mnemonic='twin', version='twin')
+        admin = UserProfile.objects.get(username='ocladmin')
+        line = {
+            'id': 'twin', 'concept_class': 'Misc', 'datatype': 'None', 'owner_type': 'Organization',
+            'owner': source.organization.mnemonic, 'source': source.mnemonic,
+            'names': [{'name': 'twin', 'locale': 'en', 'locale_preferred': True, 'name_type': 'Fully Specified'}],
+        }
+        error = {'__all__': [CONCEPT_IMPORT_ID_MATCHES_MANY.format('twin')]}
+
+        self.assertEqual(ConceptImporter(dict(line), admin, True).run(), error)
+        self.assertEqual(ConceptImporter(dict(line), admin, True).delete(), error)
+
+        self.assertEqual(concept.versions.count(), 1)
+        self.assertEqual(twin.versions.count(), 1)
+        self.assertFalse(concept.get_latest_version().retired)
+
+        Concept.objects.filter(id=twin.id).update(retired=True)  # a retired duplicate leaves no doubt
+        self.assertEqual(ConceptImporter(dict(line), admin, True).run(), UPDATED)
+        self.assertEqual(concept.versions.count(), 2)
+        self.assertEqual(twin.versions.count(), 1)
+
+    def test_concept_importer_writes_the_lowest_id_concept(self):
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='ConceptOrderOrg'))
+        concept = ConceptFactory(parent=source, mnemonic='c1')
+        importer = ConceptImporter(
+            {'id': 'c1', 'owner_type': 'Organization', 'owner': source.organization.mnemonic,
+             'source': source.mnemonic}, UserProfile.objects.get(username='ocladmin'), True)
+
+        self.assertEqual(importer.get_queryset().query.order_by, ('id', ))
+        self.assertEqual(list(importer.get_queryset()), [concept])
 
     def test_mapping_importer_clean_invalid_returns_false(self):
         importer = MappingImporter({}, UserProfileFactory(), False)

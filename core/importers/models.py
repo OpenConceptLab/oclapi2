@@ -33,7 +33,8 @@ from core.common.utils import drop_version, is_url_encoded_string, encode_string
 from core.concepts.models import Concept
 from core.importers.constants import DEFERRED_INDEX_LOCK_KEY, DEFERRED_INDEX_LOCK_SECONDS, \
     DEFERRED_INDEX_MAX_ATTEMPTS, DEFERRED_INDEX_RETRY_SECONDS, DEFERRED_INDEX_FLAGS_SECONDS, \
-    DEFERRED_INDEX_REJECTED_RETRY_SECONDS, DEFERRED_INDEX_RUN_SECONDS, DEFERRED_INDEX_BEAT_SECONDS
+    DEFERRED_INDEX_REJECTED_RETRY_SECONDS, DEFERRED_INDEX_RUN_SECONDS, DEFERRED_INDEX_BEAT_SECONDS, \
+    CONCEPT_IMPORT_ID_MATCHES_MANY
 from core.mappings.models import Mapping
 from core.orgs.models import Organization
 from core.sources.constants import ISOLATED_METADATA_FIELDS, ISOLATED_VERSION_CONTENT_FAILED, \
@@ -995,8 +996,17 @@ class ConceptImporter(BaseResourceImporter):
             mnemonic = encode_string(mnemonic, safe='')
         self.queryset = Concept.objects.filter(
             parent__uri=parent_uri, mnemonic=mnemonic, id=F('versioned_object_id')
-        )
+        ).order_by('id')
         return self.queryset
+
+    def get_twins_error(self):
+        """
+        The line's failure when more than one live concept in its source has its id: it can't tell which to write. A
+        retired or dropped duplicate leaves it to the lowest id, the concept the hierarchy step resolves the id to.
+        """
+        if self.get_queryset().filter(retired=False, is_active=True).count() > 1:
+            return {'__all__': [CONCEPT_IMPORT_ID_MATCHES_MANY.format(self.get('mnemonic', self.get('id')))]}
+        return None
 
     def parse(self):
         source = self.get_cached_parent_source()
@@ -1031,6 +1041,9 @@ class ConceptImporter(BaseResourceImporter):
             if refusal is not None:
                 return refusal
             if self.version:
+                twins_error = self.get_twins_error()
+                if twins_error:
+                    return twins_error
                 self.instance = self.get_queryset().first().clone()
                 self.instance._counted = None  # pylint: disable=protected-access
                 self.instance._index = False  # pylint: disable=protected-access
@@ -1070,7 +1083,7 @@ class ConceptImporter(BaseResourceImporter):
                     refusal = self.get_write_refusal(parent)
                     if refusal is not None:
                         return refusal
-                    return self.retire_resource(self.get_queryset().first())
+                    return self.get_twins_error() or self.retire_resource(self.get_queryset().first())
                 return PERMISSION_DENIED
             except Exception as ex:
                 return {'errors': ex.args}
