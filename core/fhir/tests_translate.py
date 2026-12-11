@@ -1249,13 +1249,17 @@ class MapTypeRelationshipsTest(OCLTestCase):
         self.relationship_mapping(  # from a concept dropped from MapTypes' HEAD
             'IS-A', 'equivalent',
             from_concept=ConceptFactory(parent=self.map_types_source, mnemonic='IS-A', is_active=False))
+        maps_to = ConceptFactory(parent=self.map_types_source, mnemonic='MAPS-TO')
+        version = ConceptFactory(
+            parent=self.map_types_source, mnemonic='MAPS-TO', version='1', versioned_object=maps_to, is_active=False)
+        self.relationship_mapping('MAPS-TO', 'related-to', from_concept=version)  # its concept is live in HEAD
         self.relationship_mapping('IS-A', 'equivalent', to_source_url='http://hl7.org/fhir/concept-map-equivalence')
         self.relationship_mapping('WAS-A', 'equal')
         self.relationship_mapping('MOVED-TO', 'source-is-broader-than-target', to_source=hl7, to_source_url=hl7.uri)
         self.relationship_mapping('MOVED-FROM', 'not-related-to', to_source=hl7, to_source_url=hl7.uri)
         self.relationship_mapping('MOVED-FROM', 'equivalent', to_source=hl7, to_source_url=hl7.uri)  # the first wins
         self.assertEqual(Mapping.map_type_relationships(), {
-            'MOVED-TO': 'source-is-broader-than-target', 'MOVED-FROM': 'not-related-to'})
+            'MOVED-TO': 'source-is-broader-than-target', 'MOVED-FROM': 'not-related-to', 'MAPS-TO': 'related-to'})
 
     def test_a_concept_map_write_reads_its_equivalences_by_the_table_alone(self):
         """A map type in OCL/MapTypes spelt as an R4 equivalence doesn't change what that equivalence is stored as."""
