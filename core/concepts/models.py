@@ -750,6 +750,8 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                 if not self.can_write_hierarchy_of(parent, policy):
                     continue
                 current_latest_version = parent.get_latest_version()
+                if self.is_child_of(current_latest_version):  # a retried task already versioned it
+                    continue
                 parent_clone = parent.clone()
                 Concept.create_new_version_for(
                     parent_clone,
@@ -772,15 +774,27 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
             self.parent_concepts.set([parent.get_latest_version() for parent in parent_concepts])
             self._parent_concepts = None
 
+    def is_child_of(self, parent_version):
+        """Whether this row is linked to `parent_version` as its child."""
+        return bool(parent_version) and HierarchicalConcepts.objects.filter(
+            child_id=self.id, parent_id=parent_version.id).exists()
+
+    def has_left(self, parent_version):
+        """Whether `parent_version` was saved after this row, without this concept among its children."""
+        return bool(parent_version) and parent_version.id > self.id and \
+            drop_version(self.uri) not in parent_version.child_concept_urls
+
     def create_new_versions_for_removed_parents(self, uris):
         if uris:
-            concepts = Concept.objects.filter(uri__in=uris).select_related('parent')
+            concepts = Concept.get_hierarchy_concepts(uris).select_related('parent')
             child_versioned_object_uri = drop_version(self.uri)
             policy = get_capability_policy()
             for concept in concepts:
                 if not self.can_write_hierarchy_of(concept, policy):
                     continue
                 current_latest_version = concept.get_latest_version()
+                if self.has_left(current_latest_version):  # a retried task already versioned it
+                    continue
                 Concept.create_new_version_for(
                     concept.clone(),
                     {
@@ -1542,6 +1556,17 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
     @classmethod
     def reconcile_import_hierarchy(cls, hierarchy_map, user, replace_head=False):
         ImportHierarchy.from_uri_map(hierarchy_map, user, seed=replace_head).apply(replace_head)
+
+    @classmethod
+    def get_hierarchy_concepts(cls, uris):
+        """
+        The concepts these URLs name, to link or version as parents: active, one per URL, the lowest id where a race
+        left more than one. A version's URL names its concept.
+        """
+        ids = cls.objects.filter(
+            uri__in={drop_version(uri) for uri in uris or []}, id=F('versioned_object_id'), is_active=True
+        ).order_by('uri', 'id').distinct('uri').values('id')
+        return cls.objects.filter(id__in=ids)
 
     @classmethod
     def get_versioned_objects_by_uri(cls, uris):

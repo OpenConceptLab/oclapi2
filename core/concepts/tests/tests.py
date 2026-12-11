@@ -22,6 +22,7 @@ from core.collections.tests.factories import OrganizationCollectionFactory, Expa
 from core.common.constants import OPENMRS_VALIDATION_SCHEMA, HEAD, ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, LATEST
 from core.common.search import Reranker
 from core.common.mixins import SourceChildMixin
+from core.common.tasks import process_hierarchy_for_new_concept, process_hierarchy_for_concept_version
 from core.common.tests import OCLTestCase, OCLAPITestCase, OCLAPITransactionTestCase, PREVIEW_GROUP_NAME
 from core.concepts.constants import (
     MAX_LOCALES_LIMIT,
@@ -3627,6 +3628,94 @@ class ConceptConcurrentNewVersionTest(OCLAPITransactionTestCase):
             list(concept.versions.filter(is_latest_version=True).values_list('id', flat=True)),
             [concept.versions.order_by('-id').first().id]
         )
+
+
+class ConceptHierarchyRetryTest(OCLTestCase):
+    """A hierarchy task run again, as a retry or a redelivery does, makes no more parent versions."""
+
+    def setUp(self):
+        super().setUp()
+        self.source = OrganizationSourceFactory(version=HEAD)
+
+    def persist(self, mnemonic, parent_concept_urls=None):
+        return Concept.persist_new({
+            **factory.build(dict, FACTORY_CLASS=ConceptFactory), 'mnemonic': mnemonic, 'parent': self.source,
+            'names': [ConceptNameFactory.build(locale='en', name=mnemonic, locale_preferred=True)],
+            'parent_concept_urls': parent_concept_urls or []
+        })
+
+    def test_process_hierarchy_for_new_concept_run_again_makes_no_parent_version(self):
+        parent = self.persist('parent')
+        child = self.persist('child', [parent.uri])
+        self.assertEqual(parent.versions.count(), 2)
+
+        process_hierarchy_for_new_concept(child.id, child.get_latest_version().id, [parent.uri], True)
+
+        self.assertEqual(parent.versions.count(), 2)
+        self.assertEqual(list(parent.get_latest_version().child_concept_urls), [child.uri])
+        self.assertEqual(list(child.get_latest_version().parent_concept_urls), [parent.uri])
+
+    def test_process_hierarchy_for_new_concept_failed_attempt_leaves_nothing_for_its_retry(self):
+        parent = self.persist('parent')
+        child = Concept.persist_new({
+            **factory.build(dict, FACTORY_CLASS=ConceptFactory), 'mnemonic': 'child', 'parent': self.source,
+            'names': [ConceptNameFactory.build(locale='en', name='child', locale_preferred=True)],
+            'parent_concept_urls': [parent.uri], '_skip_hierarchy_tasks': True
+        })
+        set_parent_concepts_from_uris = Concept.set_parent_concepts_from_uris
+
+        def fail_on_initial_version(concept, create_parent_version=True):
+            if not create_parent_version:
+                raise ValueError('worker lost')
+            return set_parent_concepts_from_uris(concept, create_parent_version)
+
+        with patch.object(Concept, 'set_parent_concepts_from_uris', autospec=True,
+                          side_effect=fail_on_initial_version):
+            with self.assertRaises(ValueError):
+                process_hierarchy_for_new_concept(child.id, child.get_latest_version().id, [parent.uri], True)
+        self.assertEqual(parent.versions.count(), 1)
+
+        process_hierarchy_for_new_concept(child.id, child.get_latest_version().id, [parent.uri], True)
+
+        self.assertEqual(parent.versions.count(), 2)
+        self.assertEqual(list(child.get_latest_version().parent_concept_urls), [parent.uri])
+
+    def test_process_hierarchy_for_concept_version_run_again_makes_no_parent_version(self):
+        old_parent = self.persist('old-parent')
+        new_parent = self.persist('new-parent')
+        child = self.persist('child', [old_parent.uri])
+        prev_version = child.get_latest_version()
+        new_version = prev_version.clone()
+        self.assertEqual(Concept.create_new_version_for(
+            new_version, {
+                'names': [name.to_dict() for name in prev_version.names.all()], 'parent_concept_urls': [new_parent.uri]
+            }, child.created_by), {})
+        old_parent_versions, new_parent_versions = old_parent.versions.count(), new_parent.versions.count()
+        self.assertEqual(list(old_parent.get_latest_version().child_concept_urls), [])
+
+        process_hierarchy_for_concept_version(new_version.id, prev_version.id, [new_parent.uri], True)
+
+        self.assertEqual(old_parent.versions.count(), old_parent_versions)
+        self.assertEqual(new_parent.versions.count(), new_parent_versions)
+        self.assertEqual(list(new_parent.get_latest_version().child_concept_urls), [child.uri])
+
+    def test_hierarchy_versions_one_active_concept_per_url(self):
+        parent = self.persist('parent')
+        twin = ConceptFactory(parent=self.source, mnemonic='parent', version='twin')
+        twin.uri = parent.uri
+        twin.save()
+        removed = ConceptFactory(parent=self.source, mnemonic='removed', is_active=False)
+
+        self.assertEqual(list(Concept.get_hierarchy_concepts(
+            [parent.uri, parent.get_latest_version().uri, removed.uri])), [parent])
+
+        child = self.persist('child', [parent.uri])
+
+        self.assertEqual(parent.versions.count(), 2)
+        self.assertEqual(twin.versions.count(), 1)
+        self.assertEqual(
+            list(child.get_latest_version().parent_concepts.values_list('id', flat=True)),
+            [parent.get_latest_version().id])
 
 
 class NewResourceSourceAccessTest(OCLAPITransactionTestCase):
