@@ -11,7 +11,7 @@ from rest_framework.response import Response
 from core.capabilities.constants import CAPABILITY_EXCEEDED_ERROR_CODE, CAPABILITY_NOT_ENTITLED_ERROR_CODE, \
     MAPPER_PROJECTS_CAPABILITY_ID, MAPPER_ROWS_PER_PROJECT_CAPABILITY, MAPPER_ROWS_PER_PROJECT_CAPABILITY_ID
 from core.capabilities.policy import get_capability_policy
-from core.common.swagger_parameters import q_param
+from core.common.swagger_parameters import q_param, verbose_param
 from core.common.mixins import ListWithHeadersMixin, ConceptDictionaryCreateMixin
 from core.common.permissions import CanEditConceptDictionary, CanCreateOrgMapProjects, \
     CanUseCustomMapperAlgorithms, HasMapProjectParentOwnership, HasMapProjectCapacity, check_map_project_capacity
@@ -242,7 +242,8 @@ class AutomatchRunListView(AutomatchRunBaseView, ListWithHeadersMixin):
     def get_serializer_class(self):
         if self.request.method == 'POST':
             return AutomatchRunCreateSerializer
-        return AutomatchRunListSerializer
+        # verbose adds each run's config snapshot, e.g. so a client can find the run a re-run repeats
+        return AutomatchRunDetailSerializer if self.is_verbose() else AutomatchRunListSerializer
 
     def get_map_project(self):
         """Resolve and authorize the parent MapProject from the URL.
@@ -270,6 +271,7 @@ class AutomatchRunListView(AutomatchRunBaseView, ListWithHeadersMixin):
     def get_queryset(self):
         return self.get_map_project().auto_match_runs.select_related('started_by').all()
 
+    @swagger_auto_schema(manual_parameters=[verbose_param])
     def get(self, request, *args, **kwargs):
         return self.list(request, *args, **kwargs)
 
