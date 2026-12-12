@@ -502,6 +502,20 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         return 'user' if owner_type == 'user' else 'org', line.get('owner'), line.get('source')
 
     @staticmethod
+    def get_import_target_uri(target):
+        """The URL of an import target (get_import_target), as the importers look its source up."""
+        owner_kind, owner, source = target
+        return f'/{"users" if owner_kind == "user" else "orgs"}/{owner}/sources/{source}/'
+
+    @staticmethod
+    def get_import_target_uris(lines):
+        """The sources an import's concept, mapping and version lines write to, or copy to a version."""
+        return {
+            Source.get_import_target_uri(Source.get_import_target(line)) for line in lines
+            if isinstance(line, dict) and str(line.get('type', '')).lower() in ('concept', 'mapping', 'source version')
+        }
+
+    @staticmethod
     def validate_import_targets(version_line, targets):
         """A seeding import's content must all be in the version's source, or the commit would empty that HEAD."""
         if any(target != Source.get_import_target(version_line) for target in targets):
