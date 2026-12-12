@@ -885,6 +885,12 @@ class ValueSetViewAccess:
             self._by_id[version.id] = self.is_staff or self.is_publicly_viewable(version) or self.is_insider(version)
         return self._by_id[version.id]
 
+    def can_view_repo_version(self, version):
+        """can_view for a source version too: that one reads collections only, by ids sources share"""
+        from core.collections.models import Collection
+        return self.is_staff or (
+            self.can_view(version) if isinstance(version, Collection) else self.can_view_url(version.uri))
+
     def is_insider(self, version):
         """Whether they own the version's repository, or belong to the organization that does"""
         if not getattr(self.user, 'is_authenticated', False):

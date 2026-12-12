@@ -5097,16 +5097,19 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """Whether a reader may see a parameter entry, in any form (url|version, a version in an OCL path, a canonical
         URL): a live version if they can view it, a deleted locked one if they may know it. Anything else only shows
         to the collection's owner and its organization's members"""
-        for klass in klasses:
-            url, version = ExpansionEvaluation.split_version(entry)
-            found, _ = evaluation.resolve(klass, url, namespace, version)
-            if found.id:  # a source's resolver can answer a collection URL too
-                found_class = type(found)
-                criteria = found_class.get_viewable_versions_criteria(access.user)
-                return criteria is None or found_class.objects.filter(criteria, id=found.id).exists()
-            record = self.get_deleted_lock_record(klass, url, version, namespace, evaluation)
-            if record:
-                return may_know_deleted_version(record.get('url'), record.get('public'), access)
+        try:
+            for klass in klasses:
+                url, version = ExpansionEvaluation.split_version(entry)
+                found, _ = evaluation.resolve(klass, url, namespace, version)
+                if found.id:  # a source's resolver can answer a collection URL too
+                    found_class = type(found)
+                    criteria = found_class.get_viewable_versions_criteria(access.user)
+                    return criteria is None or found_class.objects.filter(criteria, id=found.id).exists()
+                record = self.get_deleted_lock_record(klass, url, version, namespace, evaluation)
+                if record:
+                    return may_know_deleted_version(record.get('url'), record.get('public'), access)
+        except ValueError:
+            pass  # malformed, so the resolver refuses to read it (two |, or a NUL in its version): not verified
         return access.is_insider(self.collection_version)
 
     def get_deleted_lock_record(self, klass, url, version, namespace, evaluation):  # pylint: disable=too-many-arguments
@@ -5302,7 +5305,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def get_resolved_repo_version_diff_with_latest_updates(self, access=None):
         """Each recorded repo version a rebuild would move, with what its repository resolves to now. With a reader's
-        ValueSetViewAccess, a value set's only when they can view both versions"""
+        ValueSetViewAccess, only when they can view both versions"""
         diff = {}
         evaluation = ExpansionEvaluation()  # what a rebuild given no evaluation follows
         kept_ids = self.get_repo_version_ids_a_rebuild_keeps(evaluation)
@@ -5315,7 +5318,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 resolved, _ = evaluation.resolve(ConceptContainerModel, repo_url)
                 # a repository that no longer resolves is answered as an unsaved one, with no URL
                 if resolved and resolved.id and resolved.url != version.url:
-                    if access and 'collection' in rel and not (access.can_view(version) and access.can_view(resolved)):
+                    if access and not (access.can_view_repo_version(version) and
+                                       access.can_view_repo_version(resolved)):
                         continue
                     diff[version.url] = resolved.url
 

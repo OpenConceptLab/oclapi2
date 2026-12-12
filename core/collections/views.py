@@ -1049,13 +1049,15 @@ class ExpansionsCSVMixin:
         return list(self.get_csv_columns().values())
 
     def get_csv_rows(self, queryset):
-        """A row of its columns per expansion, read once, with the parameters the reader may see"""
+        """A row of its columns per expansion, read once, with the parameters and unresolved versions the reader may
+        see, as the JSON has them"""
         access = ValueSetViewAccess(self.request.user)
         columns = self.get_csv_columns()
         rows = []
         for expansion in queryset.select_related('collection_version'):
             row = {column: getattr(expansion, attname) for attname, column in columns.items()}
             row[columns['parameters']] = expansion.get_parameters_for(access)
+            row[columns['unresolved_repo_versions']] = expansion.get_unresolved_repo_versions_for(access.user)
             rows.append(row)
         return rows
 
