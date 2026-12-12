@@ -86,23 +86,17 @@ class ExpansionVersionLists:
         return self._heads[key]
 
     def get_visible_filter(self, klass):
-        """klass's repo versions the collection's owner can view: publicly viewable ones (their HEAD public too) and
-        the owner's own. The lists are shown to anyone who can view the expansion, so none may name another's
-        private one"""
+        """klass's repo versions the collection's owner can view, as its builds do. A reader is shown only the ones
+        they can view themselves"""
         if klass not in self._visible_filters:
             self._visible_filters[klass] = self.expansion.collection_version.get_owner_viewable_versions_criteria(klass)
         return self._visible_filters[klass]
 
     def is_visible(self, repo_version):
-        """The same rule for one version, once per version, as is_publicly_viewable reads its HEAD"""
+        """The same rule for one version, read once per version"""
         key = (type(repo_version).__name__, repo_version.id)
         if key not in self._visible:
-            version = self.expansion.collection_version
-            if version.organization_id:
-                owned = repo_version.organization_id == version.organization_id
-            else:
-                owned = repo_version.user_id == version.user_id
-            self._visible[key] = owned or repo_version.is_publicly_viewable
+            self._visible[key] = self.expansion.collection_version.owner_can_view(repo_version)
         return self._visible[key]
 
     def closest_then_head(self, source_version):

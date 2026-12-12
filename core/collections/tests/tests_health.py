@@ -1,3 +1,7 @@
+import csv
+import io
+import zipfile
+from ast import literal_eval
 from datetime import timedelta
 
 from django.db import connection, transaction
@@ -10,10 +14,11 @@ from pydash import get
 
 from core.collections.health import (
     ExpansionHealth, get_health_for, RELEASE, UNRELEASED, HEAD_MEMBER, INTERIM, MISMATCH, AMBIGUOUS,
-    UNATTRIBUTED, EMPTY, UNHEALTHY, HEAD_RESOLVED, HEALTHY, RULES_VERSION)
+    UNATTRIBUTED, EMPTY, UNHEALTHY, HEAD_RESOLVED, HEALTHY, RULES_VERSION, ValueSetViewAccess)
 from core.collections.constants import EXPANSION_HEALTH_RECHECK_WINDOW_SECONDS
+from core.collections.evaluation import ExpansionEvaluation
 from core.collections.models import Collection, CollectionReference, Expansion
-from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
+from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, HEAD
 from core.common.tasks import seed_children_to_new_version, recheck_expansion_health, compute_expansion_health
 from core.common.tests import OCLTestCase, OCLAPITestCase
@@ -90,7 +95,7 @@ class ExpansionHealthTest(OCLTestCase):
         self.assertEqual(health['reasons'], [])
         self.assertEqual(health['members']['concepts'][RELEASE], 1)
         # a literal, so a change of rules has to bump it knowingly
-        self.assertEqual(health['rules_version'], 7)
+        self.assertEqual(health['rules_version'], 8)
 
     def test_member_of_head_makes_the_expansion_head_resolved(self):
         concept = ConceptFactory(parent=self.source)
@@ -1974,6 +1979,210 @@ class ExpansionHealthVisibilityTest(OCLAPITestCase):
                 self.assertEqual(diff.get(public_v1.url), public_v2.url)
                 self.assertEqual(diff.get(private_v1.url), private_v2.url if can_view else None)
 
+    def test_resolved_repo_updates_list_a_source_s_versions_only_to_a_reader_who_can_view_them(self):
+        def released(organization, *accesses):
+            head = OrganizationSourceFactory(organization=organization, public_access=accesses[0])
+            return [
+                OrganizationSourceFactory(
+                    mnemonic=head.mnemonic, organization=organization, version=f'v{number}', released=True,
+                    public_access=access) for number, access in enumerate(accesses, 1)]
+        private_v1, private_v2 = released(self.private_org, ACCESS_TYPE_NONE, ACCESS_TYPE_NONE)
+        public_v1, public_v2 = released(self.private_org, ACCESS_TYPE_VIEW, ACCESS_TYPE_VIEW)
+        shown_v1, hidden_v2 = released(self.private_org, ACCESS_TYPE_VIEW, ACCESS_TYPE_NONE)
+        self.expansion.explicit_source_versions.add(private_v1)
+        self.expansion.evaluated_source_versions.add(public_v1, shown_v1)
+
+        for reader, can_view in (*self.readers(), (UserProfile.objects.get(username='ocladmin'), True)):
+            with self.subTest(reader=get(reader, 'username', 'anonymous')):
+                diff = self.get(self.expansion.uri + 'resolved-repo-updates/', reader)
+                self.assertEqual(diff.get(public_v1.url), public_v2.url)
+                self.assertEqual(diff.get(private_v1.url), private_v2.url if can_view else None)
+                self.assertEqual(diff.get(shown_v1.url), hidden_v2.url if can_view else None)
+
     @staticmethod
     def reason_count(health, code='value_set_without_expansion'):
         return next((reason['count'] for reason in health['reasons'] if reason['code'] == code), 0)
+
+
+class ExpansionHealthOwnerOrgReleaseTest(OCLAPITestCase):
+    """A user-owned collection builds as its owner, who views the private releases of their organizations: health
+    judges a member by those too, and the recorded lists name one only to readers who can view it"""
+    def setUp(self):
+        super().setUp()
+        self.owner, self.outsider = UserProfileFactory(), UserProfileFactory()
+        self.org = OrganizationFactory()
+        source = OrganizationSourceFactory(organization=self.org, public_access=ACCESS_TYPE_NONE)
+        concept = ConceptFactory(parent=source)
+        self.version = concept.get_latest_version()
+        self.version.sources.remove(source)
+        self.release = OrganizationSourceFactory(
+            mnemonic=source.mnemonic, organization=self.org, version='v1', released=True,
+            public_access=ACCESS_TYPE_NONE)
+        self.version.sources.add(self.release)
+        self.collection = UserCollectionFactory(user=self.owner)
+        self.expansion = Expansion.persist(index=False, collection_version=self.collection, mnemonic='autoexpand-HEAD')
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+        reference = CollectionReference(
+            expression=f'{source.uri}concepts/{concept.mnemonic}/{self.version.version}/',
+            collection=self.collection, system=source.uri, code=concept.mnemonic,
+            resource_version=self.version.version)
+        reference.save()
+        reference.concepts.add(self.version)
+        self.expansion.concepts.add(self.version)
+        self.expansion.explicit_source_versions.add(self.release)
+
+    def classify(self):
+        self.expansion.refresh_from_db()
+        return {
+            member_id: member_class
+            for member_id, (member_class, _, _) in ExpansionHealth(self.expansion).classify('concepts').items()}
+
+    def get(self, url, user=None):
+        kwargs = {'HTTP_AUTHORIZATION': f'Token {user.get_token()}'} if user else {}
+        response = self.client.get(url, **kwargs)
+        self.assertEqual(response.status_code, 200)
+        return response.data
+
+    def test_a_member_from_a_private_release_of_the_owners_organization_is_a_release(self):
+        self.assertEqual(self.classify(), {self.version.id: INTERIM})
+
+        self.org.members.add(self.owner)
+
+        self.assertEqual(self.classify(), {self.version.id: RELEASE})
+        self.assertEqual(ExpansionHealth(self.expansion).compute()['state'], HEALTHY)
+
+    def test_recorded_source_versions_name_a_private_release_only_to_readers_who_can_view_it(self):
+        self.org.members.add(self.owner)
+        Expansion.objects.filter(id=self.expansion.id).update(
+            health=ExpansionHealth(self.expansion).compute(), health_is_current=True)
+        for reader, can_view in ((self.owner, True), (self.outsider, False), (None, False)):
+            with self.subTest(reader=get(reader, 'username', 'anonymous')):
+                for data in (
+                        self.get(self.expansion.uri, reader),
+                        self.get(self.collection.uri + 'HEAD/expansions/?verbose=true', reader)[0]):
+                    explicit = [version['version_url'] for version in data['explicit_source_versions']]
+                    self.assertEqual(explicit, [self.release.uri] if can_view else [])
+                    self.assertEqual(data['health']['state'], HEALTHY)
+                    self.assertNotIn(self.release.uri, str(data['health']))
+
+    def export_column(self, url, user, column='parameters'):
+        """A column of the CSV export at `url` for `user`"""
+        exports = {}
+
+        def upload(key, file_path=None, **kwargs):  # pylint: disable=unused-argument
+            with open(file_path, 'rb') as file:
+                exports[key] = file.read()
+        service = Mock(upload_file=upload, url_for=lambda key: 'https://exports.test/' + key)
+        with patch('core.common.utils.get_export_service', return_value=service):
+            data = self.get(url + '?csv=true', user)
+        with zipfile.ZipFile(io.BytesIO(exports[data['url'].removeprefix('https://exports.test/')])) as zip_file, \
+                zip_file.open(zip_file.namelist()[0]) as csv_file:
+            return [row[column] for row in csv.DictReader(io.TextIOWrapper(csv_file, 'utf-8-sig'))]
+
+    def assert_parameters_shown(  # pylint: disable=too-many-arguments
+            self, expansion, collection_version, private, public=(), unnamed=()):
+        """The owner gets every entry, the others only the public ones, in JSON and CSV alike. Unnamed: what no one
+        else may find anywhere in a response"""
+        for reader, is_owner in ((self.owner, True), (self.outsider, False), (None, False)):
+            with self.subTest(reader=get(reader, 'username', 'anonymous')):
+                responses = [
+                    self.get(expansion.uri, reader),
+                    self.get(collection_version.uri + 'expansions/', reader)[0],
+                    self.get(collection_version.uri + 'expansions/?verbose=true', reader)[0]]
+                csv_parameters = str(self.export_column(collection_version.uri + 'expansions/', reader))
+                for data in [*(str(data['parameters']) for data in responses), csv_parameters]:
+                    for entry in public:
+                        self.assertIn(entry, data)
+                    for entry in private:
+                        self.assertEqual(entry in data, is_owner, entry)
+                if not is_owner:
+                    for data in responses:
+                        for entry in [*private, *unnamed]:
+                            self.assertNotIn(entry, str(data))
+
+    @patch('core.common.models.delete_s3_objects', Mock())
+    @patch('core.common.tasks.export_collection')
+    def test_a_locked_seed_names_a_private_release_in_its_parameters_only_to_readers_who_can_view_it(self, _):
+        self.org.members.add(self.owner)
+        self.expansion.evaluated_source_versions.add(self.release)
+        collection_v1 = UserCollectionFactory(
+            user=self.owner, mnemonic=self.collection.mnemonic, version='v1', released=True)
+        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+        expansion = collection_v1.expansions.get()
+        entry = f'{self.release.versioned_object_url}|{self.release.version}'
+        self.assertIn(entry, expansion.parameters['system-version'])
+        self.assert_parameters_shown(expansion, collection_v1, [entry], unnamed=[self.release.uri])
+
+        # gone, it no longer resolves: still named only to whom may know it
+        self.release.delete()
+        self.assert_parameters_shown(expansion, collection_v1, [entry], unnamed=[self.release.uri])
+        expansion.refresh_from_db()
+        self.assertIn(entry, expansion.parameters['system-version'])
+
+    @patch('core.common.models.delete_s3_objects', Mock())
+    def test_every_form_of_a_private_version_in_any_parameter_is_named_only_to_readers_who_may_know_it(self):
+        self.org.members.add(self.owner)
+        source_uri = self.release.versioned_object_url
+        canonical = 'https://private.example.org/cs'
+        Source.objects.filter(organization=self.org, mnemonic=self.release.mnemonic).update(canonical_url=canonical)
+        value_set = OrganizationCollectionFactory(organization=self.org, public_access=ACCESS_TYPE_NONE)
+        value_set_release = OrganizationCollectionFactory(
+            mnemonic=value_set.mnemonic, organization=self.org, version='v1', released=True,
+            public_access=ACCESS_TYPE_NONE)
+        self.expansion.evaluated_source_versions.add(self.release)
+        self.expansion.evaluated_collection_versions.add(value_set_release)
+        with patch.object(ExpansionEvaluation, 'fhir_rules', True):
+            pinned = self.expansion.pin_wildcard_parameters({
+                'force-system-version': f'{source_uri}|*', 'default-valueset-version': f'{value_set.uri}|*'})
+        self.assertEqual(pinned, {
+            'force-system-version': f'{source_uri}|v1', 'default-valueset-version': f'{value_set.uri}|v1'})
+        public = OrganizationSourceFactory()
+        Expansion.objects.filter(id=self.expansion.id).update(parameters={
+            **pinned, 'system-version': f'{self.release.uri},{canonical}|v1,{public.uri}',
+            'check-system-version': f'{source_uri}|v1', 'exclude-system': value_set_release.uri})
+        self.expansion.refresh_from_db()
+        private = [
+            f'{source_uri}|v1', f'{value_set.uri}|v1', self.release.uri, f'{canonical}|v1', value_set_release.uri]
+
+        self.assert_parameters_shown(self.expansion, self.collection, private, [public.uri])
+
+        # gone, its entries no longer resolve: still named only to whom may know it
+        self.release.delete()
+        self.expansion.refresh_from_db()
+        self.assertTrue(self.expansion.deleted_locked_repo_versions)
+        self.assert_parameters_shown(self.expansion, self.collection, private, [public.uri])
+
+    def test_a_malformed_parameter_entry_is_shown_only_to_the_collection_owner(self):
+        source_uri = self.release.versioned_object_url
+        public = OrganizationSourceFactory(canonical_url='https://public.example.org/cs')
+        malformed = [
+            f'{source_uri}|v1|v2', f'{public.uri}|v1|v2', f'{public.canonical_url}|v1|v2', f'{public.uri}|%00',
+            f'{public.canonical_url}|%00', f'{public.uri}|', '|v1', '||', '%00', 'nowhere', 'a:b|c:d']
+        for key in ('system-version', 'default-valueset-version', 'exclude-system'):
+            for entry in malformed:
+                with self.subTest(key=key, entry=entry):
+                    Expansion.objects.filter(id=self.expansion.id).update(parameters={key: f'{entry},{public.uri}'})
+                    self.expansion.refresh_from_db()
+                    self.assertEqual(self.expansion.get_parameters_for(ValueSetViewAccess(self.owner)), {
+                        key: f'{entry},{public.uri}'})
+                    shown = self.expansion.get_parameters_for(ValueSetViewAccess(self.outsider))
+                    self.assertIn(public.uri, shown[key].split(','))
+
+        entries = [f'{source_uri}|v1|v2', f'{public.uri}|%00']
+        Expansion.objects.filter(id=self.expansion.id).update(
+            parameters={'system-version': ','.join([*entries, public.uri])})
+        self.assert_parameters_shown(self.expansion, self.collection, entries, [public.uri])
+
+    def test_the_csv_names_unresolved_versions_as_the_json_does(self):
+        self.org.members.add(self.owner)
+        value_set = OrganizationCollectionFactory(organization=self.org, public_access=ACCESS_TYPE_NONE)
+        Expansion.objects.filter(id=self.expansion.id).update(unresolved_repo_versions=[{
+            'type': 'reference.system', 'url': self.release.uri, 'via': 'https://example.org/vs',
+            'via_versions': [value_set.id]}])
+        url = self.collection.uri + 'expansions/'
+        for reader, can_view in ((self.owner, True), (self.outsider, False), (None, False)):
+            with self.subTest(reader=get(reader, 'username', 'anonymous')):
+                entries = literal_eval(self.export_column(url, reader, 'unresolved repo versions')[0])
+                self.assertEqual(entries, self.get(self.expansion.uri, reader)['unresolved_repo_versions'])
+                self.assertEqual(entries[0].get('url'), self.release.uri if can_view else None)
