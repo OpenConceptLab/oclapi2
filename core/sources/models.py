@@ -812,9 +812,13 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
 
     @staticmethod
     def get_latest_ids(queryset):
-        """The latest row of each versioned object: the newest, where a race left more than one flagged latest."""
-        return list(queryset.filter(is_latest_version=True).order_by('versioned_object_id', '-id').distinct(
-            'versioned_object_id').values_list('id', flat=True))
+        """
+        The latest row of each versioned object: the newest, where a race left more than one flagged latest, as
+        get_latest_version picks it.
+        """
+        return list(queryset.filter(is_latest_version=True).order_by(
+            'versioned_object_id', '-created_at', '-id'
+        ).distinct('versioned_object_id').values_list('id', flat=True))
 
     def seed_concepts(self, index=True):
         head = self.head

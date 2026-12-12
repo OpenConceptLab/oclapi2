@@ -3332,6 +3332,37 @@ class ResourceImporterModelsTest(OCLTestCase):
         self.assertEqual(concept.versions.count(), 2)
         self.assertEqual(twin.versions.count(), 1)
 
+    def test_concept_importer_keeps_a_concepts_own_parents_when_a_retired_twin_has_others(self):
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='ConceptTwinParentsOrg'))
+        parent, twins_parent = (ConceptFactory(parent=source, mnemonic=mnemonic) for mnemonic in ('P1', 'P2'))
+        concept = ConceptFactory(parent=source, mnemonic='twin')
+        twin = ConceptFactory(parent=source, mnemonic='twin', version='twin', retired=True)
+        line = {
+            'id': 'twin', 'concept_class': 'Misc', 'datatype': 'None', 'owner_type': 'Organization',
+            'owner': source.organization.mnemonic, 'source': source.mnemonic,
+            'names': [{'name': 'twin', 'locale': 'en', 'locale_preferred': True, 'name_type': 'Fully Specified'}],
+        }
+        admin = UserProfile.objects.get(username='ocladmin')
+        self.assertEqual(ConceptImporter({**line, 'parent_concept_urls': [parent.uri]}, admin, True).run(), UPDATED)
+        twin.get_latest_version().parent_concepts.add(twins_parent.get_latest_version())
+        self.assertLess(twin.get_latest_version().id, concept.get_latest_version().id)
+
+        self.assertEqual(ConceptImporter({**line, 'datatype': 'Text'}, admin, True).run(), UPDATED)
+
+        self.assertEqual(concept.get_latest_version().datatype, 'Text')
+        self.assertEqual(concept.get_latest_version().parent_concept_urls, [parent.uri])
+
+    def test_concept_importer_reads_the_concepts_with_a_lines_id_once(self):
+        concept = ConceptFactory()
+        importer = ConceptImporter(
+            {'id': concept.mnemonic, 'owner_type': 'Organization', 'owner': concept.parent.organization.mnemonic,
+             'source': concept.parent.mnemonic}, UserProfile.objects.get(username='ocladmin'), True)
+        self.assertTrue(importer.exists())
+
+        with self.assertNumQueries(1):
+            self.assertIsNone(importer.get_twins_error())
+            self.assertEqual(importer.get_queryset().first(), concept)
+
     def test_concept_importer_writes_the_active_concept_its_hierarchy_resolves_to(self):
         source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='ConceptDroppedTwinOrg'))
         dropped = ConceptFactory(parent=source, mnemonic='twin')

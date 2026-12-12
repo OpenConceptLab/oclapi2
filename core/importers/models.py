@@ -1004,7 +1004,8 @@ class ConceptImporter(BaseResourceImporter):
         The line's failure when more than one live concept in its source has its id: it can't tell which to write. A
         retired or dropped duplicate leaves it to the lowest id of the active ones, as the hierarchy step resolves it.
         """
-        if self.get_queryset().filter(retired=False, is_active=True).count() > 1:
+        # iterated, not counted: the rows are already read, as get_queryset keeps them
+        if sum(concept.is_active and not concept.retired for concept in self.get_queryset()) > 1:
             return {'__all__': [CONCEPT_IMPORT_ID_MATCHES_MANY.format(self.get('mnemonic', self.get('id')))]}
         return None
 

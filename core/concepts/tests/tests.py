@@ -3540,14 +3540,17 @@ class ConceptTest(OCLTestCase):
             _update_concepts_count_mock):
         source = OrganizationSourceFactory(version=HEAD)
         parent_concept = ConceptFactory(parent=source)
-        with patch('core.concepts.models.settings.TEST_MODE', False):
-            Concept.persist_new({
+        with patch('core.concepts.models.settings.TEST_MODE', False), self.captureOnCommitCallbacks(execute=True):
+            concept = Concept.persist_new({
                 **factory.build(dict, FACTORY_CLASS=ConceptFactory), 'mnemonic': 'queued-c2', 'parent': source,
                 'names': [ConceptNameFactory.build(locale='en', name='English', locale_preferred=True)],
                 'parent_concept_urls': [parent_concept.uri],
             })
+            process_hierarchy_mock.apply_async.assert_not_called()  # not before the new concept is committed
 
-        process_hierarchy_mock.apply_async.assert_called_once()
+        process_hierarchy_mock.apply_async.assert_called_once_with(
+            (concept.id, concept.get_latest_version().id, [parent_concept.uri], True),
+            queue='concurrent', permanent=False)
 
     def test_persist_new_rolls_back_on_integrity_error(self):
         source = OrganizationSourceFactory(version=HEAD)
@@ -3634,6 +3637,64 @@ class ConceptConcurrentNewVersionTest(OCLAPITransactionTestCase):
         )
 
 
+class ConceptHierarchyConcurrentTest(OCLAPITransactionTestCase):
+    """Runs the hierarchy tasks of two concepts at once, on separate connections."""
+
+    def test_two_concepts_that_swap_parents_do_not_deadlock(self):  # pylint: disable=too-many-locals
+        source = OrganizationSourceFactory(version=HEAD)
+
+        def persist(mnemonic, parent_concept_urls=None):
+            return Concept.persist_new({
+                **factory.build(dict, FACTORY_CLASS=ConceptFactory), 'mnemonic': mnemonic, 'parent': source,
+                'names': [ConceptNameFactory.build(locale='en', name=mnemonic, locale_preferred=True)],
+                'parent_concept_urls': parent_concept_urls or []
+            })
+
+        parents = [persist('parent1'), persist('parent2')]
+        children = [persist('child1', [parents[0].uri]), persist('child2', [parents[1].uri])]
+        tasks = []
+        with patch.object(Concept, '_process_latest_version_hierarchy'):
+            for child, new_parent in zip(children, reversed(parents)):
+                prev_version = child.get_latest_version()
+                new_version = prev_version.clone()
+                self.assertEqual(Concept.create_new_version_for(new_version, {
+                    'names': [name.to_dict() for name in prev_version.names.all()],
+                    'parent_concept_urls': [new_parent.uri]
+                }, child.created_by), {})
+                tasks.append((new_version.id, prev_version.id, [new_parent.uri], True))
+        create_new_versions_for_removed_parents = Concept.create_new_versions_for_removed_parents
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def version_removed_parents(concept, uris):
+            try:
+                barrier.wait(timeout=2)  # each holds the parent it added, if the other got this far
+            except threading.BrokenBarrierError:
+                pass
+            create_new_versions_for_removed_parents(concept, uris)
+
+        def run(args):
+            try:
+                process_hierarchy_for_concept_version(*args)
+            except Exception as ex:  # pylint: disable=broad-except
+                errors.append(ex)
+            finally:
+                connection.close()
+
+        with patch.object(Concept, 'create_new_versions_for_removed_parents', version_removed_parents):
+            threads = [threading.Thread(target=run, args=(args,), daemon=True) for args in tasks]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+            self.assertFalse(any(thread.is_alive() for thread in threads))
+
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            [list(parent.get_latest_version().child_concept_urls) for parent in parents],
+            [[children[1].uri], [children[0].uri]])
+
+
 class ConceptHierarchyRetryTest(OCLTestCase):
     """A hierarchy task run again, as a retry or a redelivery does, makes no more parent versions."""
 
@@ -3702,6 +3763,42 @@ class ConceptHierarchyRetryTest(OCLTestCase):
         self.assertEqual(old_parent.versions.count(), old_parent_versions)
         self.assertEqual(new_parent.versions.count(), new_parent_versions)
         self.assertEqual(list(new_parent.get_latest_version().child_concept_urls), [child.uri])
+
+    def test_a_parents_children_are_linked_to_its_new_version_together(self):
+        parents = [self.persist('parent1'), self.persist('parent2')]
+        for count, parent in zip((1, 4), parents):
+            for index in range(count):
+                self.persist(f'{parent.mnemonic}-child{index}', [parent.uri])
+        queries = []
+        for parent in parents:
+            children = parent.get_latest_version().child_concept_urls
+            new_version = parent.get_latest_version().clone()
+            new_version.save()
+            with CaptureQueriesContext(connection) as context:
+                new_version.add_children(children)
+            queries.append(len(context))
+            self.assertEqual(
+                set(new_version.child_concepts.values_list('id', flat=True)),
+                {Concept.objects.get(uri=uri).get_latest_version().id for uri in children})
+
+        self.assertEqual(len(children), 4)
+        self.assertEqual(queries[0], queries[1])
+
+    def test_parent_versions_keep_their_other_children(self):
+        old_parent, new_parent = self.persist('old-parent'), self.persist('new-parent')
+        child = self.persist('child', [old_parent.uri])
+        kept = [self.persist('old-sibling', [old_parent.uri]), self.persist('new-sibling', [new_parent.uri])]
+        new_version = child.get_latest_version().clone()
+
+        self.assertEqual(Concept.create_new_version_for(new_version, {
+            'names': [name.to_dict() for name in child.names.all()], 'parent_concept_urls': [new_parent.uri]
+        }, child.created_by), {})
+
+        self.assertEqual(old_parent.get_latest_version().child_concept_urls, [kept[0].uri])
+        self.assertEqual(
+            set(new_parent.get_latest_version().child_concept_urls), {kept[1].uri, child.uri})
+        for sibling, parent in zip(kept, (old_parent, new_parent)):
+            self.assertIn(parent.get_latest_version(), sibling.get_latest_version().parent_concepts.all())
 
     def test_hierarchy_versions_one_active_concept_per_url(self):
         parent = self.persist('parent')

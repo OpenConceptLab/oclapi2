@@ -2368,6 +2368,12 @@ class SourceTest(OCLTestCase):
 
         self.assertEqual(list(v1.concepts.values_list('id', flat=True)), [extra.id])
 
+        Concept.objects.filter(id=extra.id).update(created_at=latest.created_at - timedelta(minutes=1))
+        v1.seed_concepts(index=False)
+
+        self.assertEqual(concept.get_latest_version(), latest)
+        self.assertEqual(list(v1.concepts.values_list('id', flat=True)), [latest.id])
+
     @patch('core.common.models.BaseModel.batch_index')
     def test_seed_concepts_indexes_when_index_true(self, batch_index_mock):
         head = OrganizationSourceFactory(version=HEAD)
