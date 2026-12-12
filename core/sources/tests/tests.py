@@ -2351,6 +2351,29 @@ class SourceTest(OCLTestCase):
         with self.assertRaises(ValidationError):
             source.clean_filters()
 
+    def test_seed_concepts_takes_one_latest_row_per_concept(self):
+        head = OrganizationSourceFactory(version=HEAD)
+        concept = ConceptFactory(parent=head)
+        latest = concept.get_latest_version()
+        extra = latest.clone()
+        extra.is_latest_version = True
+        extra.save()
+        extra.version = str(extra.id)
+        extra.save()
+        extra.sources.add(head)
+        self.assertEqual(head.concepts.filter(versioned_object=concept, is_latest_version=True).count(), 2)
+        v1 = OrganizationSourceFactory(organization=head.organization, mnemonic=head.mnemonic, version='v1')
+
+        v1.seed_concepts(index=False)
+
+        self.assertEqual(list(v1.concepts.values_list('id', flat=True)), [extra.id])
+
+        Concept.objects.filter(id=extra.id).update(created_at=latest.created_at - timedelta(minutes=1))
+        v1.seed_concepts(index=False)
+
+        self.assertEqual(concept.get_latest_version(), latest)
+        self.assertEqual(list(v1.concepts.values_list('id', flat=True)), [latest.id])
+
     @patch('core.common.models.BaseModel.batch_index')
     def test_seed_concepts_indexes_when_index_true(self, batch_index_mock):
         head = OrganizationSourceFactory(version=HEAD)

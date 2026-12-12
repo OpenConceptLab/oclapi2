@@ -641,13 +641,15 @@ def process_hierarchy_for_new_concept(concept_id, initial_version_id, parent_con
     if initial_version_id:
         initial_version = Concept.objects.filter(id=initial_version_id).first()
 
-    parent_concepts = Concept.objects.filter(uri__in=parent_concept_uris)
-    concept._parent_concepts = parent_concepts  # pylint: disable=protected-access
-    concept.set_parent_concepts_from_uris(create_parent_version=create_parent_version)
+    # all or nothing, so a retry starts from what the failed attempt found
+    with transaction.atomic():
+        parent_concepts = Concept.get_hierarchy_concepts(parent_concept_uris)
+        concept._parent_concepts = parent_concepts  # pylint: disable=protected-access
+        concept.set_parent_concepts_from_uris(create_parent_version=create_parent_version)
 
-    if initial_version:
-        initial_version._parent_concepts = parent_concepts  # pylint: disable=protected-access
-        initial_version.set_parent_concepts_from_uris(create_parent_version=False)
+        if initial_version:
+            initial_version._parent_concepts = parent_concepts  # pylint: disable=protected-access
+            initial_version.set_parent_concepts_from_uris(create_parent_version=False)
 
 
 @app.task(
@@ -671,17 +673,22 @@ def process_hierarchy_for_concept_version(
         prev_version = Concept.objects.filter(id=prev_version_id).first()
         old_parents = prev_version.parent_concept_urls
 
-    parent_concepts = Concept.objects.filter(
-        uri__in=parent_concept_uris) if parent_concept_uris else Concept.objects.none()
-    latest_version._parent_concepts = parent_concepts  # pylint: disable=protected-access
-    latest_version.set_parent_concepts_from_uris(create_parent_version)
-    latest_version.versioned_object.parent_concepts.set(latest_version.parent_concepts.all())
+    # all or nothing, so a retry starts from what the failed attempt found
+    with transaction.atomic():
+        # every parent it may version, at once: two tasks that swap parents would else wait for each other
+        Concept.lock_hierarchy_concepts([
+            *(parent_concept_uris or [] if create_parent_version else []),
+            *(uri for uri in old_parents or [] if uri not in (parent_concept_uris or []))])
+        parent_concepts = Concept.get_hierarchy_concepts(parent_concept_uris)
+        latest_version._parent_concepts = parent_concepts  # pylint: disable=protected-access
+        latest_version.set_parent_concepts_from_uris(create_parent_version)
+        latest_version.versioned_object.parent_concepts.set(latest_version.parent_concepts.all())
 
-    if prev_version:
-        removed_parent_urls = [
-            url for url in old_parents if url not in list(latest_version.parent_concept_urls)
-        ]
-        latest_version.create_new_versions_for_removed_parents(removed_parent_urls)
+        if prev_version:
+            removed_parent_urls = [
+                url for url in old_parents if url not in list(latest_version.parent_concept_urls)
+            ]
+            latest_version.create_new_versions_for_removed_parents(removed_parent_urls)
 
 
 @app.task(

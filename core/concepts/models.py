@@ -5,7 +5,7 @@ from django.conf import settings
 from django.contrib.postgres.indexes import HashIndex
 from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
-from django.db import models, IntegrityError
+from django.db import models, IntegrityError, transaction
 from django.db.models import F, Q, Exists, OuterRef, Subquery
 from django.db.models.functions import MD5, Upper
 from pydash import get, compact, has
@@ -639,9 +639,8 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         mappings_payload = data.pop('mappings_payload', None)
         if not all(isinstance(mapping, dict) for mapping in mappings_payload or []):
             return {'mappings': ['Each mapping must be an object.']}
-        prev_latest = Concept.objects.filter(
-            mnemonic=instance.mnemonic, parent_id=instance.parent_id, is_latest_version=True
-        ).first()
+        prev_latest = Concept.objects.filter(  # by its versioned object: a twin has its mnemonic too
+            versioned_object_id=instance.versioned_object_id, is_latest_version=True).order_by('-id').first()
         instance.id = None  # Clear id so it is persisted as a new object
         instance.version = data.get('version', None)
         instance.concept_class = data.get('concept_class', instance.concept_class)
@@ -750,6 +749,8 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                 if not self.can_write_hierarchy_of(parent, policy):
                     continue
                 current_latest_version = parent.get_latest_version()
+                if self.is_child_of(current_latest_version):  # a retried task already versioned it
+                    continue
                 parent_clone = parent.clone()
                 Concept.create_new_version_for(
                     parent_clone,
@@ -762,25 +763,40 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                     create_parent_version=False,
                     _hierarchy_processing=True
                 )
-                new_latest_version = parent.get_latest_version()
-                for uri in current_latest_version.child_concept_urls:
-                    Concept.objects.filter(
-                        uri=uri
-                    ).first().get_latest_version().parent_concepts.add(new_latest_version)
+                parent.get_latest_version().add_children(current_latest_version.child_concept_urls)
 
         if parent_concepts:
             self.parent_concepts.set([parent.get_latest_version() for parent in parent_concepts])
             self._parent_concepts = None
 
+    def add_children(self, uris):
+        """Links the latest version of each of these concepts to this row, as its children."""
+        concept_ids = [concept_id for concept_id, _ in Concept.get_versioned_objects_by_uri(uris).values()]
+        ImportHierarchy.add_links({
+            (child_id, self.id)
+            for child_id in Concept.get_latest_version_ids_by_versioned_object_id(concept_ids).values()})
+
+    def is_child_of(self, parent_version):
+        """Whether this row is linked to `parent_version` as its child."""
+        return bool(parent_version) and HierarchicalConcepts.objects.filter(
+            child_id=self.id, parent_id=parent_version.id).exists()
+
+    def has_left(self, parent_version):
+        """Whether `parent_version` was saved after this row, without this concept among its children."""
+        return bool(parent_version) and parent_version.id > self.id and \
+            drop_version(self.uri) not in parent_version.child_concept_urls
+
     def create_new_versions_for_removed_parents(self, uris):
         if uris:
-            concepts = Concept.objects.filter(uri__in=uris).select_related('parent')
+            concepts = Concept.get_hierarchy_concepts(uris).select_related('parent')
             child_versioned_object_uri = drop_version(self.uri)
             policy = get_capability_policy()
             for concept in concepts:
                 if not self.can_write_hierarchy_of(concept, policy):
                     continue
                 current_latest_version = concept.get_latest_version()
+                if self.has_left(current_latest_version):  # a retried task already versioned it
+                    continue
                 Concept.create_new_version_for(
                     concept.clone(),
                     {
@@ -793,11 +809,8 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                     add_prev_version_children=False,
                     _hierarchy_processing=True
                 )
-                new_latest_version = concept.get_latest_version()
-                for uri in current_latest_version.child_concept_urls:
-                    if uri != child_versioned_object_uri:
-                        child = Concept.objects.filter(uri=uri).first().get_latest_version()
-                        child.parent_concepts.add(new_latest_version)
+                concept.get_latest_version().add_children(
+                    set(current_latest_version.child_concept_urls) - {child_versioned_object_uri})
 
     def create_mappings(self, mappings):
         from core.mappings.serializers import MappingDetailSerializer
@@ -1209,10 +1222,9 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                     process_hierarchy_for_new_concept(
                         concept.id, get(initial_version, 'id'), parent_concept_uris, create_parent_version)
                 else:
-                    process_hierarchy_for_new_concept.apply_async(
-                        (concept.id, get(initial_version, 'id'), parent_concept_uris, create_parent_version),
-                        queue='concurrent', permanent=False
-                    )
+                    args = (concept.id, get(initial_version, 'id'), parent_concept_uris, create_parent_version)
+                    transaction.on_commit(lambda: process_hierarchy_for_new_concept.apply_async(
+                        args, queue='concurrent', permanent=False))
             if create_initial_version and concept._counted is True:
                 parent.update_concepts_count()
             concept.set_checksums(sync=sync_checksum)
@@ -1275,8 +1287,9 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
             task = process_hierarchy_for_new_parent_concept_version
             if get(settings, 'TEST_MODE', False):
                 task(prev_latest.id, self.id)
-            else:
-                task.apply_async((prev_latest.id, self.id), queue='concurrent', permanent=False)
+            else:  # once this version is committed, so the task finds it
+                args = (prev_latest.id, self.id)
+                transaction.on_commit(lambda: task.apply_async(args, queue='concurrent', permanent=False))
 
     def _process_latest_version_hierarchy(self, prev_latest, parent_concept_uris=None, create_parent_version=True):
         if get(self, '_isolated'):  # a seeding import links the hierarchy when it commits the version
@@ -1285,8 +1298,8 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         args = (self.id, get(prev_latest, 'id'), parent_concept_uris, create_parent_version)
         if get(settings, 'TEST_MODE', False):
             task(*args)
-        else:
-            task.apply_async(args, queue='concurrent', permanent=False)
+        else:  # once this version is committed, so the task finds it
+            transaction.on_commit(lambda: task.apply_async(args, queue='concurrent', permanent=False))
 
     @staticmethod
     def validate_locales_limit(names, descriptions):
@@ -1544,15 +1557,33 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         ImportHierarchy.from_uri_map(hierarchy_map, user, seed=replace_head).apply(replace_head)
 
     @classmethod
+    def get_hierarchy_concepts(cls, uris):
+        """
+        The concepts these URLs name, to link or version as parents: active, one per URL, the lowest id where a race
+        left more than one. A version's URL names its concept.
+        """
+        ids = cls.objects.filter(
+            uri__in={drop_version(uri) for uri in uris or []}, id=F('versioned_object_id'), is_active=True
+        ).order_by('uri', 'id').distinct('uri').values('id')
+        return cls.objects.filter(id__in=ids).order_by('id')  # one lock order for tasks that share parents
+
+    @classmethod
+    def lock_hierarchy_concepts(cls, uris):
+        """Holds the rows of the concepts these URLs name until the transaction ends, taken in one order."""
+        list(cls.get_hierarchy_concepts(uris).select_for_update().values_list('id', flat=True))
+
+    @classmethod
     def get_versioned_objects_by_uri(cls, uris):
         """
-        uri -> (versioned object id, source id). A URL more than one versioned object has resolves to the lowest id,
-        the row the importers' `.first()` lookups write to, so an import's hierarchy links the concepts it wrote.
+        uri -> (versioned object id, source id). A URL more than one versioned object has resolves to the lowest id of
+        the active ones, if any, the row the importers' `.first()` lookups write to, so an import's hierarchy links the
+        concepts it wrote.
         """
         resolved = {}
         for batch in chunks(sorted(uris), 5000):
             for uri, concept_id, source_id in cls.objects.filter(
-                    uri__in=batch, id=F('versioned_object_id')).order_by('id').values_list('uri', 'id', 'parent_id'):
+                    uri__in=batch, id=F('versioned_object_id')
+            ).order_by('-is_active', 'id').values_list('uri', 'id', 'parent_id'):
                 resolved.setdefault(uri, (concept_id, source_id))
         return resolved
 
