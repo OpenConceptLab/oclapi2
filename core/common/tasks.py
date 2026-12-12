@@ -30,10 +30,11 @@ from core.common.exceptions import BatchIndexingError
 from core.common.utils import write_export_file, web_url, get_resource_class_from_resource_name, get_export_service, \
     get_date_range_label
 from core.concepts.embeddings import sync_concept_vectors
+from core.importers.constants import DEFERRED_INDEX_QUEUED_SECONDS
 from core.reports.models import ResourceUsageReport
 from core.sources.constants import SEED_MEMBERS_WRITTEN
 from core.side_effects import refuse
-from core.tasks.models import QueueOnceCustomTask, Task
+from core.tasks.models import QueueOnceCustomTask, OneQueuedCopyTask, Task, HandOffTask
 
 logger = get_task_logger(__name__)
 
@@ -761,11 +762,12 @@ def index_concepts_mapped_codes(concept_ids):
     Concept.index_mapped_codes(Concept.objects.filter(id__in=concept_ids))
 
 
-@app.task(ignore_result=True)
+@app.task(ignore_result=True, base=OneQueuedCopyTask, queued_lock_seconds=DEFERRED_INDEX_QUEUED_SECONDS)
 def run_deferred_import_indexing():
     """
     Indexes what large imports left for IMPORT_INDEX_WINDOW, while it's open (DeferredImportIndex.run). Beat sends it
-    every few minutes, routed to the indexing queue.
+    every few minutes, routed to the indexing queue. While one copy waits to run, the next ones aren't queued; one
+    that starts while another runs returns at once (DeferredImportIndex.run's lock).
     """
     from core.importers.models import DeferredImportIndex
     return DeferredImportIndex.run()
@@ -874,28 +876,50 @@ def index_source_concepts(  # pylint: disable=too-many-arguments,too-many-locals
         source.warm_breakdown('concepts')
 
 
-@app.task(bind=True, ignore_result=True)
+@app.task(bind=True, ignore_result=True, base=HandOffTask, max_retries=None, handoff_summary_key='chunks')
 def sync_source_concept_vectors(self, source_id, recheck=True):
     """
     Gives a repo version's concept docs the vectors they need and nothing else (sync_concept_vectors). Unless this
-    is the recheck, then queues one more sync VECTOR_SYNC_RECHECK_SECONDS later, even when this one failed: a doc
+    is the recheck, one more sync is queued VECTOR_SYNC_RECHECK_SECONDS after it ends, even when it failed: a doc
     written from the flags as they were just before the change that queued this sync can land after this sync has
     checked it, and the recheck sees it (OpenConceptLab/ocl_online#247). The recheck is this task's child, so
     revoking or rerunning this task revokes it too. Not a chained task, which wouldn't run after a failure.
+
+    Queued with its Task row, it runs in chunks (VectorSyncRun), each its own task and this one's child, and the row
+    stays STARTED until the last one ends. While another sync of the version runs, it waits VECTOR_SYNC_WAIT_SECONDS
+    and tries again, for as long as that one runs, keeping its arguments. Called inline, without a row, it syncs the
+    whole version at once. A worker's run without a row, whose Task was rolled back or expired, does nothing.
     """
+    from core.concepts.embeddings import VectorSyncRun
     from core.sources.models import Source
     source = Source.objects.filter(id=source_id).first()
-    if source:
-        try:
-            batch_index_with_summary(sync_concept_vectors, source)
-        finally:
-            if recheck:
-                recheck_task = source.sync_concept_vectors_async(
-                    recheck=False, countdown=settings.VECTOR_SYNC_RECHECK_SECONDS)
-                task = Task.objects.filter(id=self.request.id).first() if recheck_task else None
-                if task:
-                    task.children = [*(task.children or []), recheck_task.id]
-                    task.save(update_fields=['children'])
+    if not source:
+        return None
+    run = VectorSyncRun.of(self.request.id)
+    if run:
+        if not run.start():
+            raise self.retry(countdown=settings.VECTOR_SYNC_WAIT_SECONDS, persist_args=True)
+        return HandOffTask.HANDED_OFF
+    if not self.request.called_directly:
+        return None
+    try:
+        batch_index_with_summary(sync_concept_vectors, source)
+    finally:
+        if recheck:
+            source.sync_concept_vectors_async(recheck=False, countdown=settings.VECTOR_SYNC_RECHECK_SECONDS)
+    return None
+
+
+@app.task(bind=True, ignore_result=True, acks_late=True, reject_on_worker_lost=True)
+def sync_source_concept_vectors_chunk(self, run_id, index, before_id=None):
+    """
+    One chunk of a vector sync (VectorSyncRun): syncs the run's next rows, below before_id, and sends the chunk
+    after it, or ends the run. A lost worker's chunk is queued again, and resumes the run. It's sent before the
+    transaction that records it ends, so it first waits for that to end (is_committed), and runs only if it committed.
+    """
+    from core.concepts.embeddings import VectorSyncRun
+    if VectorSyncRun.is_committed(run_id, self.request.id):
+        VectorSyncRun.run_chunk(run_id, index, before_id, self.request.id)
 
 
 def index_concepts(source, queryset, partial_doc, single_batch, parallel, prefetch, select_related):  # pylint: disable=too-many-arguments
@@ -1430,9 +1454,11 @@ def rerun_indexing_job():
         Task.queue_criteria(INDEXING_QUEUE),
         state=STARTED,
         started_at__lt=timezone.now() - timezone.timedelta(minutes=INDEXING_JOB_GRACE_PERIOD_MINUTES)
-    ).exclude(id__in=live_task_ids).order_by('started_at')[:INDEXING_JOB_BATCH_SIZE]
+    ).exclude(id__in=live_task_ids).order_by('started_at')
+    #  A job that handed on to children it queued (HandOffTask) waits for them; each is judged on its own
+    stranded = [task for task in stranded.iterator() if not task.children_still_playing().exists()]
 
-    for task in stranded:
+    for task in stranded[:INDEXING_JOB_BATCH_SIZE]:
         try:
             logger.info('rerun_indexing_job: re-queueing %s (%s) started at %s', task.id, task.name, task.started_at)
             task.rerun(force=True)

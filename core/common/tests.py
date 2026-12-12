@@ -39,7 +39,7 @@ from core.collections.models import CollectionReference, Expansion
 from core.collections.tests.factories import ExpansionFactory, OrganizationCollectionFactory, \
     UserCollectionFactory
 from core.common.cache import RefusingWrites
-from core.common.checksums import VersionCompareMixin, ChecksumDiff
+from core.common.checksums import VersionCompareMixin, ChecksumDiff, COMPARE_RULES
 from core.common.constants import HEAD
 from core.common.es import ESScript
 from core.common.exceptions import BatchIndexingError, DeactivatedAccountLoginRefused
@@ -3171,6 +3171,255 @@ class TaskTest(OCLTestCase):
         changelog = Source.save_changelog_and_comparison(source1.uri, source2.uri)
 
         self.assertIn('R63.6', changelog.changelog['concepts']['new'])
+
+
+class AddedTranslationCompareTest(OCLTestCase):
+    """A concept that only gained names in locales it had no name in is a minor change; other smart changes are major"""
+    EN = ('en', 'Hemoglobin', 'FULLY_SPECIFIED')
+    EN_RENAMED = ('en', 'Haemoglobin', 'FULLY_SPECIFIED')
+    RU = ('ru', 'Гемоглобин', 'FULLY_SPECIFIED')
+    RU_SHORT = ('ru', 'Hb', 'SHORT')
+    CASES = (  # id, its names in version 1, its names and other changes in version 2
+        ('translated', [EN], [EN, RU], {}),
+        ('translated-and-extras', [EN], [EN, RU], {'extras': {'reviewed': True}}),  # each change alone is minor
+        ('renamed', [EN], [EN_RENAMED], {}),
+        ('named-in-a-locale-it-had', [EN, RU_SHORT], [EN, RU_SHORT, RU], {}),
+        ('renamed-and-translated', [EN], [EN_RENAMED, RU], {}),
+        ('reclassed-and-translated', [EN], [EN, RU], {'concept_class': 'Finding'}),
+        ('datatype', [EN], [EN], {'datatype': 'Numeric'}),
+    )
+    MINOR = ['translated', 'translated-and-extras']
+    MAJOR = ['datatype', 'named-in-a-locale-it-had', 'reclassed-and-translated', 'renamed', 'renamed-and-translated']
+
+    def setUp(self):
+        super().setUp()
+        source = OrganizationSourceFactory()
+        self.version1, self.version2 = [
+            OrganizationSourceFactory(organization=source.organization, mnemonic=source.mnemonic, version=version)
+            for version in ('v1', 'v2')]
+        collection = OrganizationCollectionFactory()
+        self.expansion1, self.expansion2 = [ExpansionFactory(collection_version=collection) for _ in range(2)]
+        for mnemonic, names1, names2, changes in self.CASES:
+            concept1 = ConceptFactory(parent=source, mnemonic=mnemonic)
+            self.add(concept1, names1, self.version1, self.expansion1)
+            self.add(
+                ConceptFactory(
+                    parent=source, mnemonic=mnemonic, version='v2', versioned_object=concept1,
+                    is_latest_version=False, **changes),
+                names2, self.version2, self.expansion2)
+
+    @staticmethod
+    def add(concept, names, *containers):
+        for locale, name, name_type in names:
+            ConceptNameFactory(concept=concept, locale=locale, name=name, type=name_type)
+        concept.set_checksums()
+        for container in containers:
+            container.concepts.add(concept)
+
+    def assert_classified(self, compare, changelog):
+        self.assertEqual(sorted(compare['concepts']['changed_minor']['mnemonic']), self.MINOR)
+        self.assertEqual(sorted(compare['concepts']['changed_major']['mnemonic']), self.MAJOR)
+        self.assertEqual(sorted(changelog['concepts']['changed_minor']), self.MINOR)
+        self.assertEqual(sorted(changelog['concepts']['changed_major']), self.MAJOR)
+
+    def test_expansions(self):
+        self.assert_classified(
+            Expansion.compare(self.expansion1, self.expansion2, 2),
+            Expansion.changelog(self.expansion1, self.expansion2, 2))
+
+    def test_a_comparison_saved_by_older_rules_is_made_again(self):
+        from core.repos.models import VersionChangelog
+        saved = Source.save_changelog_and_comparison(self.version1.uri, self.version2.uri)
+        self.assertEqual(saved.extras['rules'], COMPARE_RULES)
+        VersionChangelog.objects.filter(id=saved.id).update(
+            changelog={'stale': True}, comparison={'stale': True}, extras={'kept': 1})
+
+        self.assert_classified(
+            Source.run_diff(self.version1.uri, self.version2.uri, False, 2),
+            Source.run_diff(self.version1.uri, self.version2.uri, True, 2))
+        saved.refresh_from_db()
+        self.assertEqual(saved.extras, {'kept': 1, 'rules': COMPARE_RULES})
+
+
+class RetiredMemberCompareTest(OCLTestCase):
+    """A member is matched with its other side, active or retired there, and lands in exactly one category"""
+    CASES = (  # id, what it is in version 1 and in version 2 (None: not a member), whether its definition changed
+        ('kept', 'active', 'active', False),
+        ('added', None, 'active', False),
+        ('dropped', 'active', None, False),
+        ('retired', 'active', 'retired', False),
+        ('unretired', 'retired', 'active', False),
+        ('enters-retired', None, 'retired', False),
+        ('retired-then-dropped', 'retired', None, False),
+        ('stays-retired', 'retired', 'retired', False),
+        ('changed-while-retired', 'retired', 'retired', True),
+    )
+    CHANGES = {'concepts': {'concept_class': 'Finding'}, 'mappings': {'map_type': 'NARROWER-THAN'}}
+    CATEGORIES = {
+        'new': ['added', 'enters-retired'],
+        'removed': ['dropped', 'retired-then-dropped'],
+        'changed_retired': ['retired'],
+        'changed_unretired': ['unretired'],
+        'changed_major': ['changed-while-retired'],
+        'changed_minor': [],
+    }
+    SAME = ['kept', 'stays-retired']
+    MARKED_RETIRED = {  # a changelog row says retired when the revision it shows is retired
+        'new': ['enters-retired'],
+        'removed': ['retired-then-dropped'],
+        'changed_retired': ['retired'],
+        'changed_unretired': [],
+        'changed_major': ['changed-while-retired'],
+        'changed_minor': [],
+    }
+
+    def setUp(self):
+        super().setUp()
+        source = OrganizationSourceFactory()
+        self.version1, self.version2 = [
+            OrganizationSourceFactory(organization=source.organization, mnemonic=source.mnemonic, version=version)
+            for version in ('v1', 'v2')]
+        collection = OrganizationCollectionFactory()
+        self.expansion1, self.expansion2 = [ExpansionFactory(collection_version=collection) for _ in range(2)]
+        for resource, make in (('concepts', ConceptFactory), ('mappings', MappingFactory)):
+            for mnemonic, state1, state2, changed in self.CASES:
+                revision1 = state1 and make(parent=source, mnemonic=mnemonic, retired=state1 == 'retired')
+                revision2 = revision1 if state2 == state1 and not changed else state2 and make(
+                    parent=source, mnemonic=mnemonic, retired=state2 == 'retired',
+                    **(self.CHANGES[resource] if changed else {}), **self.next_revision_of(revision1))
+                for revision, containers in (
+                        (revision1, (self.version1, self.expansion1)), (revision2, (self.version2, self.expansion2))):
+                    if revision:
+                        revision.set_checksums()
+                        for container in containers:
+                            getattr(container, resource).add(revision)
+
+    @staticmethod
+    def next_revision_of(revision):
+        if not revision:
+            return {}
+        kwargs = {'version': 'v2', 'versioned_object': revision, 'is_latest_version': False}
+        if isinstance(revision, Mapping):
+            kwargs.update(from_concept=revision.from_concept, to_concept=revision.to_concept)
+        return kwargs
+
+    @staticmethod
+    def ids(value):
+        return sorted(value['mnemonic']) if isinstance(value, dict) else []
+
+    def assert_classified(self, compare, changelog):
+        for resource in ('concepts', 'mappings'):
+            with self.subTest(resource=resource):
+                result = compare[resource]
+                self.assertEqual({key: self.ids(result.get(key)) for key in self.CATEGORIES}, self.CATEGORIES)
+                self.assertEqual(sorted(self.ids(result['same_major']) + self.ids(result['same_minor'])), self.SAME)
+                self.assertEqual((result['changed_total'], result['same_total']), (3, 2))
+
+                rows = changelog[resource]
+                self.assertEqual({key: sorted(rows.get(key, {})) for key in self.CATEGORIES}, self.CATEGORIES)
+                self.assertEqual(
+                    {key: sorted(_id for _id, row in rows.get(key, {}).items() if row.get('retired'))
+                     for key in self.CATEGORIES},
+                    self.MARKED_RETIRED)
+                self.assertEqual(
+                    changelog['meta']['diff'][resource],
+                    {**{key: len(ids) for key, ids in self.CATEGORIES.items()}, 'changed_total': 3})
+
+    def test_repo_versions(self):
+        self.assert_classified(
+            Source.compare(self.version1, self.version2, 3), Source.changelog(self.version1, self.version2, 2))
+
+    def test_expansions(self):
+        self.assert_classified(
+            Expansion.compare(self.expansion1, self.expansion2, 3),
+            Expansion.changelog(self.expansion1, self.expansion2, 2))
+
+    def test_an_unretired_row_has_its_older_revisions_details(self):
+        changelog = Source.changelog(self.version1, self.version2, 4)
+        self.assertIn('prev_names', changelog['concepts']['changed_unretired']['unretired'])
+        self.assertEqual(changelog['mappings']['changed_unretired']['unretired']['prev_map_type'], 'SAME-AS')
+
+    def test_a_retired_concept_whose_mappings_alone_changed_is_marked_retired(self):
+        concept = self.version1.concepts.get(mnemonic='stays-retired')
+        mapping = MappingFactory(parent=concept.parent, from_concept=concept, mnemonic='from-retired')
+        changed = MappingFactory(
+            parent=concept.parent, from_concept=concept, to_concept=mapping.to_concept, mnemonic='from-retired',
+            map_type='NARROWER-THAN', version='v2', versioned_object=mapping, is_latest_version=False)
+        for revision, version in ((mapping, self.version1), (changed, self.version2)):
+            revision.set_checksums()
+            version.mappings.add(revision)
+
+        row = Source.changelog(self.version1, self.version2, 2)['concepts']['changed_mappings_only']['stays-retired']
+
+        self.assertTrue(row['retired'])
+        self.assertEqual([m['id'] for m in row['mappings']['changed_major']], ['from-retired'])
+
+    def test_a_removed_mapping_deleted_since_its_versions_map_was_saved_is_listed_by_id(self):
+        Source.changelog(self.version1, self.version2, 2)  # saves both versions' checksum maps
+        Mapping.objects.filter(mnemonic='retired-then-dropped').delete()
+
+        changelog = Source.changelog(self.version1, self.version2, 2)
+
+        self.assertEqual(
+            changelog['mappings']['removed']['retired-then-dropped'], {'id': 'retired-then-dropped', 'retired': True})
+
+    def test_a_removed_concept_deleted_since_its_versions_map_was_saved_still_says_retired(self):
+        Source.changelog(self.version1, self.version2, 2)  # saves both versions' checksum maps
+        Concept.objects.filter(mnemonic='retired-then-dropped').delete()
+
+        row = Source.changelog(self.version1, self.version2, 2)['concepts']['removed']['retired-then-dropped']
+
+        self.assertTrue(row['retired'])
+
+    def test_versions_of_two_sources_take_members_of_the_version_a_row_is_from(self):
+        mirror = OrganizationSourceFactory()
+        mirror_version = OrganizationSourceFactory(
+            organization=mirror.organization, mnemonic=mirror.mnemonic, version='v2')
+        diff = Source.get_diff(self.version1, mirror_version, 'concepts', 2)
+        source_id = self.version1.head.id
+
+        self.assertEqual(
+            [diff.get_label(_id, 'kept', key) for _id in (source_id, mirror.id) for key in ('removed', 'new')],
+            ['kept', None, None, 'kept'])
+
+    def test_across_two_sources_a_mapping_goes_under_a_concept_of_the_version_it_is_from(self):
+        mirror = OrganizationSourceFactory()
+        mirror_version = OrganizationSourceFactory(
+            organization=mirror.organization, mnemonic=mirror.mnemonic, version='v2')
+        concept = self.version1.concepts.get(mnemonic='kept')
+        twin = ConceptFactory(parent=mirror, mnemonic='kept')  # the same concept in the mirror
+        for _concept in (concept, twin):
+            ConceptNameFactory(concept=_concept, locale='en', name='Kept', type='FULLY_SPECIFIED')
+            _concept.set_checksums()
+        mirror_version.concepts.add(twin)
+        removed = MappingFactory(parent=concept.parent, from_concept=concept, mnemonic='from-kept')
+        added = MappingFactory(parent=mirror, from_concept=concept, mnemonic='from-the-other-kept')
+        for mapping, version in ((removed, self.version1), (added, mirror_version)):
+            mapping.set_checksums()
+            version.mappings.add(mapping)
+
+        changelog = Source.changelog(self.version1, mirror_version, 2)
+
+        row = changelog['concepts']['changed_mappings_only']['kept']
+        self.assertEqual((row['display_name'], list(row['mappings'])), ('Kept', ['removed']))
+        self.assertEqual([m['id'] for m in row['mappings']['removed']], ['from-kept'])
+        self.assertEqual(list(changelog['mappings']['new']), ['from-the-other-kept'])
+
+    def test_a_mapping_from_another_sources_concept_with_a_members_id_is_not_put_under_that_member(self):
+        concept = self.version1.concepts.get(mnemonic='stays-retired')
+        other = ConceptFactory(mnemonic='stays-retired')  # in another source
+        mapping = MappingFactory(parent=concept.parent, from_concept=other, mnemonic='from-other')
+        changed = MappingFactory(
+            parent=concept.parent, from_concept=other, to_concept=mapping.to_concept, mnemonic='from-other',
+            map_type='NARROWER-THAN', version='v2', versioned_object=mapping, is_latest_version=False)
+        for revision, version in ((mapping, self.version1), (changed, self.version2)):
+            revision.set_checksums()
+            version.mappings.add(revision)
+
+        changelog = Source.changelog(self.version1, self.version2, 2)
+
+        self.assertNotIn('changed_mappings_only', changelog['concepts'])
+        self.assertIn('from-other', changelog['mappings']['changed_major'])
 
 
 class URIValidatorTest(OCLTestCase):

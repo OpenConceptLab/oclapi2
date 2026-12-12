@@ -23,7 +23,7 @@ from core.capabilities.writes import BatchWriteRefusals, get_own_write_action, g
 from core.celery import app
 from core.collections.models import Collection
 from core.common import ERRBIT_LOGGER
-from core.common.constants import HEAD, ALL, INDEX_BATCH_SIZE
+from core.common.constants import HEAD, ALL, INDEX_BATCH_SIZE, BULK_INDEXING_PRIORITY
 from core.common.exceptions import Http400
 from core.common.models import BatchIndexRun
 from core.common.tasks import bulk_import_parts_inline, delete_organization, batch_index_resources, \
@@ -1398,9 +1398,11 @@ class ImportIndexer:
         for resource in ('concept', 'mapping'):
             for chunk in chunks(sorted(self.ids[resource]), self.CHUNK_SIZE):
                 batch_index_resources.apply_async(
-                    (resource, {'id__in': chunk}, True, False), queue='indexing', permanent=False)
+                    (resource, {'id__in': chunk}, True, False), queue='indexing', permanent=False,
+                    priority=BULK_INDEXING_PRIORITY)
         for chunk in chunks(sorted(self.get_mapped_concept_ids() - self.ids['concept']), self.CHUNK_SIZE):
-            index_concepts_mapped_codes.apply_async((chunk,), queue='indexing', permanent=False)
+            index_concepts_mapped_codes.apply_async(
+                (chunk,), queue='indexing', permanent=False, priority=BULK_INDEXING_PRIORITY)
 
     @property
     def deferred_superseded_ids(self):
