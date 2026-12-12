@@ -2079,7 +2079,7 @@ class BaseLogoView:
         return Response(self.get_serializer_class()(obj).data, status=status.HTTP_200_OK)
 
 
-class FeedbackView(APIView):  # pragma: no cover
+class FeedbackView(APIView):
     permission_classes = (AllowAny, )
 
     def get_throttles(self):
@@ -2112,17 +2112,18 @@ class FeedbackView(APIView):  # pragma: no cover
             email = user.email
         else:
             username = name or 'Guest'
-            email = email or None
 
         message += '\n\n' + 'Reported By: ' + username
+        if email:
+            message += f'\n\nReply To: {email}'
         subject = f"[{settings.ENV.upper()}] [FEEDBACK] From: {username}"
 
+        # the reporter's email is unverified, signed in or not, so it is only ever text in the body
         mail = EmailMessage(
             subject=subject,
             body=message,
             from_email=settings.DEFAULT_FROM_EMAIL,
             to=[settings.COMMUNITY_EMAIL],
-            cc=[email] if email else [],
         )
 
         image = request.data.get('image', False)
