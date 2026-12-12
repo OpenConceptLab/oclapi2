@@ -527,7 +527,7 @@ class Importer:
             if tasks:  # its claim then ends with the import (ImportTask.finish)
                 return self.queue_import(tasks, resources, time_started, dependencies)
         except BaseException:
-            Task.release_import_targets(self.task_id)
+            Task.give_up_import(self.task_id)
             raise
         Task.release_import_targets(self.task_id)  # nothing to import
 

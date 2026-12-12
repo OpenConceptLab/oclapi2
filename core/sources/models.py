@@ -509,10 +509,10 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
 
     @staticmethod
     def get_import_target_uris(lines):
-        """The sources an import's concept and mapping lines write to."""
+        """The sources an import's concept, mapping and version lines write to, or copy to a version."""
         return {
             Source.get_import_target_uri(Source.get_import_target(line)) for line in lines
-            if isinstance(line, dict) and str(line.get('type', '')).lower() in ('concept', 'mapping')
+            if isinstance(line, dict) and str(line.get('type', '')).lower() in ('concept', 'mapping', 'source version')
         }
 
     @staticmethod

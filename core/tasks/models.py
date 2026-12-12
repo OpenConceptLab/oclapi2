@@ -9,6 +9,7 @@ from celery.signals import task_revoked
 from celery.worker.request import Request
 from celery_once import QueueOnce, AlreadyQueued
 from django.contrib.postgres.fields import ArrayField
+from django.contrib.postgres.indexes import GinIndex
 from django.db import models, transaction
 from django.utils import timezone
 from django_redis import get_redis_connection
@@ -24,6 +25,11 @@ from core.side_effects import refuse
 class Task(models.Model):
     class Meta:
         db_table = 'celery_tasks'
+        indexes = [
+            GinIndex(
+                fields=['import_targets'], name='celery_tasks_imp_targets_idx',
+                condition=models.Q(import_targets__isnull=False)),
+        ]
     STATE_CHOICES = ((state, state) for state in sorted(ALL_STATES))
     id = models.TextField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=1000)
@@ -48,7 +54,7 @@ class Task(models.Model):
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
     children = ArrayField(models.TextField(), null=True, blank=True, default=list)
-    import_targets = ArrayField(models.TextField(), null=True, blank=True, default=list)  # the sources it writes to
+    import_targets = ArrayField(models.TextField(), null=True, blank=True)  # the sources an import writes to
     UNFINISHED_STATES = (PENDING, STARTED, RETRY)
     # its import goes on in subtasks after its own task ends, until ImportTask.finish
     IMPORT_IN_SUBTASKS_TASK_NAME = 'core.common.tasks.bulk_import_new'
@@ -140,13 +146,12 @@ class Task(models.Model):
             task = cls.objects.select_for_update().filter(id=task_id, state__in=(PENDING, STARTED)).first()
             if task:
                 message = IMPORT_STOPPED_WHILE_PREPARED.format(exception)
-                # with any plan it recorded, by which import_finisher ends the import if it queued its subtasks
+                # with any plan it recorded, by which import_finisher ends the import if its subtasks started
                 result = task.result_all if isinstance(task.result_all, dict) else {}
                 task.result = json.dumps({**result, 'detailed_summary': message, 'report': message}, default=str)
                 task.state = FAILURE
                 task.finished_at = timezone.now()
-                if not result.get('import_task'):  # no subtasks were queued, so its import has ended
-                    task.import_targets = None
+                task.drop_unstarted_subtasks()
                 task.record_exception(exception)
 
     def save_common(self, args, kwargs, einfo=None):  # pylint: disable=unused-argument
@@ -195,6 +200,14 @@ class Task(models.Model):
         return task
 
     @classmethod
+    def get_import_claims(cls, uris):
+        """The imports that claim one of these sources (claim_import_targets)."""
+        return cls.objects.filter(
+            models.Q(state__in=cls.UNFINISHED_STATES) | (
+                models.Q(name=cls.IMPORT_IN_SUBTASKS_TASK_NAME) & ~models.Q(state=REVOKED)),
+            import_targets__overlap=uris)
+
+    @classmethod
     def claim_import_targets(cls, task_id, uris):
         """
         Records the sources (uris) the import `task_id` writes to, unless an unfinished import already has one of them:
@@ -207,11 +220,7 @@ class Task(models.Model):
         with transaction.atomic():
             with transaction.get_connection().cursor() as cursor:  # claims are made one at a time
                 cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended('import_targets', 0))")
-            other = cls.objects.filter(
-                models.Q(state__in=cls.UNFINISHED_STATES) | (
-                    models.Q(name=cls.IMPORT_IN_SUBTASKS_TASK_NAME) & ~models.Q(state=REVOKED)),
-                import_targets__overlap=uris
-            ).exclude(id=task_id).first()
+            other = cls.get_import_claims(uris).exclude(id=task_id).first()
             if other:
                 return other
             cls.objects.filter(id=task_id).update(import_targets=uris)
@@ -222,6 +231,44 @@ class Task(models.Model):
         """Ends the claim of the import `task_id` on its sources (claim_import_targets)."""
         if task_id:
             cls.objects.filter(id=task_id).exclude(import_targets=None).update(import_targets=None)
+
+    @classmethod
+    def start_import_subtasks(cls, task_id):
+        """
+        Records that the subtasks of the import `task_id` start, and returns whether they may: not once it was given up
+        (drop_unstarted_subtasks), as another import may write to its sources by then.
+        """
+        with transaction.atomic():
+            task = cls.objects.select_for_update().filter(id=task_id).first()
+            result = task.result_all if task else None
+            if not isinstance(result, dict):
+                return True
+            if result.get('is_given_up'):
+                return False
+            if task.state in cls.UNFINISHED_STATES and not result.get('has_started_subtasks'):
+                cls.objects.filter(id=task_id).update(result=json.dumps({**result, 'has_started_subtasks': True}))
+        return True
+
+    def drop_unstarted_subtasks(self):
+        """
+        Gives up this import, whose own task failed, and ends its claim on its sources, unless its subtasks started:
+        import_finisher then ends both. Any still queued won't start. Saves nothing: the caller holds the row's lock.
+        """
+        result = self.result_all if isinstance(self.result_all, dict) else {}
+        if result.get('has_started_subtasks'):
+            return
+        self.import_targets = None
+        if result.pop('import_task', None):
+            self.result = json.dumps({**result, 'is_given_up': True})
+
+    @classmethod
+    def give_up_import(cls, task_id):
+        """drop_unstarted_subtasks of the import `task_id`, whose own task is failing."""
+        with transaction.atomic():
+            task = cls.objects.select_for_update().filter(id=task_id).first() if task_id else None
+            if task:
+                task.drop_unstarted_subtasks()
+                task.save(update_fields=['import_targets', 'result'])
 
     @classmethod
     def mark_started(cls, task_id):

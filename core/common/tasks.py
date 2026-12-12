@@ -361,11 +361,14 @@ def bulk_import_subtask(  # pylint: disable=too-many-arguments
 def bulk_import_queue(task_queue):
     """
     Schedules an import's next group of subtasks and, after the last group, import_finisher, the end of the queue. That
-    also runs when a group, or this task, fails, since no later group is scheduled then.
+    also runs when a group, or this task, fails, since no later group is scheduled then. Nothing runs of an import that
+    was given up before this started it (Task.start_import_subtasks).
     """
     tasks = task_queue.pop(0)
     if not task_queue:
         return signature(tasks).apply_async()
+    if not Task.start_import_subtasks(signature(task_queue[-1]).args[0]):  # import_finisher's argument
+        return None
     return chord(
         tasks, bulk_import_queue.si(task_queue).on_error(signature(task_queue[-1]))).apply_async(queue='concurrent')
 

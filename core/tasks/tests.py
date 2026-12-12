@@ -101,6 +101,14 @@ class TaskTest(OCLTestCase):
         self.assertIsNone(result)
         self.assertFalse(Task.objects.filter(id='unknown-task-id-xyz').exists())
 
+    def test_import_claims_are_found_with_their_index(self):
+        self.assertIsNone(Task.new(username='ocladmin').import_targets)  # so only imports are in the index
+
+        with db.connection.cursor() as cursor:
+            cursor.execute('SET LOCAL enable_seqscan = off')  # the table is too small for an index to be worth it
+        self.assertIn(
+            'celery_tasks_imp_targets_idx', Task.get_import_claims(['/orgs/O/sources/S/']).explain())
+
     def test_after_return_task_not_found(self):
         self.assertIsNone(Task.after_return('SUCCESS', 'ok', 'no-such-task-id', [], {}, None))
 

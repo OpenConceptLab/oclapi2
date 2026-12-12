@@ -29,7 +29,7 @@ from core.common.models import BatchIndexRun
 from core.common.tasks import bulk_import_parts_inline, delete_organization, batch_index_resources, \
     post_import_update_resource_counts, index_concepts_mapped_codes, get_batch_index_relations, \
     run_deferred_import_indexing
-from core.common.utils import drop_version, is_url_encoded_string, encode_string, to_parent_uri, chunks
+from core.common.utils import drop_version, is_url_encoded_string, encode_string, decode_string, to_parent_uri, chunks
 from core.importers.constants import IMPORT_TARGET_BUSY
 from core.concepts.models import Concept
 from core.importers.constants import DEFERRED_INDEX_LOCK_KEY, DEFERRED_INDEX_LOCK_SECONDS, \
@@ -235,6 +235,14 @@ class BaseResourceImporter:
         '' when that isn't known from the line alone.
         """
         return ''
+
+    @staticmethod
+    def normalize_code(code):
+        """One form of a code for a line key, however it's written: `A B`, `A%20B` and `a+b` are the same."""
+        code = str(code or '')
+        while (decoded := decode_string(code)) != code:
+            code = decoded
+        return code.lower()
 
     def get(self, attr, default_value=None):
         return self.data.get(attr, default_value)
@@ -991,8 +999,8 @@ class ConceptImporter(BaseResourceImporter):
 
     @staticmethod
     def get_line_key(line):
-        """Its id, whatever its case or type. '' without one: the concept it makes is a new one."""
-        return str(get(line, 'id', '') or '').lower()
+        """Its id, whatever its case, type or encoding. '' without one: the concept it makes is a new one."""
+        return BaseResourceImporter.normalize_code(get(line, 'id'))
 
     def __init__(  # pylint: disable=too-many-arguments
             self, data, user, update_if_exists, skip_hierarchy_tasks=False, cache=None, isolated=False,
@@ -1123,17 +1131,17 @@ class MappingImporter(BaseResourceImporter):
     @staticmethod
     def get_line_key(line):
         """Its id, or without one its map type and the codes of its two ends, as MappingIdentity matches them."""
-        mapping_id = str(get(line, 'id', '') or '')
+        mapping_id = BaseResourceImporter.normalize_code(get(line, 'id'))
         if mapping_id:
-            return f'id:{mapping_id.lower()}'
+            return f'id:{mapping_id}'
         ends = []
         for end in MappingIdentity.ENDS:
             url = drop_version(str(get(line, f'{end}_concept_url', '') or ''))
             code = get(line, f'{end}_concept_code') or (MappingIdentity.last_segment(url) if url.strip('/') else '')
-            ends.append(str(code))
+            ends.append(BaseResourceImporter.normalize_code(code))
         if not any(ends):
             return ''
-        return '|'.join(['identity', str(get(line, 'map_type', '') or ''), *ends]).lower()
+        return '|'.join(['identity', str(get(line, 'map_type', '') or '').lower(), *ends])
 
     def __init__(  # pylint: disable=too-many-arguments
             self, data, user, update_if_exists, cache=None, isolated=False, write_refusals=None
