@@ -23,6 +23,14 @@ services:
       - .:/code
     command: ["bash", "-c", "CELERY_WORKER_NAME=default ./start_celery_worker.sh -P prefork -Q default -c 1"]
     restart: "no"
+  celery_beat:
+    environment:
+      - ENVIRONMENT=ci
+    image: ${API_IMAGE-openconceptlab/oclapi2:latest}
+    build: .
+    volumes:
+      - .:/code
+    restart: "no"
   celery_indexing:
     environment:
       - ENVIRONMENT=ci
@@ -49,7 +57,7 @@ services:
     volumes:
       - .:/code
     restart: "no"
-  celery_bulk_import_0_2:
+  celery_bulk_import_2_3:
     environment:
       - ENVIRONMENT=ci
     image: ${API_IMAGE-openconceptlab/oclapi2:latest}

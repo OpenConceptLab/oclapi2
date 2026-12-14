@@ -29,7 +29,7 @@ If you previously pulled the amd64 image and have it cached, force a one-time re
 
 ### Configuration
 #### Required secrets
-Unless `ENVIRONMENT` is set to `development`, `dev` or `ci` (an unset `ENVIRONMENT` counts as production, and `docker-compose.yml` defaults it to `production`), the API refuses to start until these are set to unique values:
+Unless `ENVIRONMENT` is `development`, `dev` or `ci` (`docker-compose.yml` defaults it to `production`), the API refuses to start until these are set to unique values:
 - `SECRET_KEY`: Django's secret key, e.g. `python -c "import secrets; print(secrets.token_urlsafe(50))"`.
 - `API_SUPERUSER_PASSWORD`: the password of the `ocladmin` superuser.
 - `API_SUPERUSER_TOKEN`: the API token of the `ocladmin` superuser, 40 characters, e.g. `python -c "import secrets; print(secrets.token_hex(20))"`.
@@ -42,7 +42,7 @@ API_SUPERUSER_PASSWORD=$(python3 -c "import secrets; print(secrets.token_urlsafe
 API_SUPERUSER_TOKEN=$(python3 -c "import secrets; print(secrets.token_hex(20))")
 EOF
 ```
-Keep `.env` out of version control (it is git-ignored). Every API, Celery and Flower container that doesn't set `ENVIRONMENT` to `development`, `dev` or `ci` needs the same `SECRET_KEY`. To run `manage.py` outside Docker without them, set `ENVIRONMENT=development`.
+Keep `.env` out of version control (it is git-ignored). The API, Celery, beat and Flower start scripts refuse to run when `ENVIRONMENT` is unset, so set it on every container, and give them all the same `SECRET_KEY`. Outside those scripts (`manage.py`, tests) an unset `ENVIRONMENT` means development.
 
 #### Authentication
 OCL API supports authentication using 2 methods. One is Django Auth (integrated into API) and the other is SSO using external service supporting OpenID such as Keycloak, Active Directory, etc.

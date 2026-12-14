@@ -2,6 +2,8 @@
 
 set -e
 
+source ./require_environment.sh
+
 # Fails unless the superuser's password and token are set (or ENVIRONMENT is development or CI); writes nothing
 NO_LM=TRUE NO_ENCODER=TRUE python manage.py setup_superuser --check
 

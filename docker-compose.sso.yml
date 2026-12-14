@@ -56,6 +56,12 @@ services:
       - celery_bulk_import_0_1
       - celery_bulk_import_2_3
       - celery_bulk_import_root
+  celery_beat:
+    environment:
+      - ENVIRONMENT=development
+    build: .
+    volumes:
+      - .:/code:z
   celery_indexing:
     environment:
       - ENVIRONMENT=development

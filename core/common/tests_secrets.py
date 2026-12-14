@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from django.conf import settings
 from django.core.management import call_command, CommandError
+from django.db import IntegrityError
 from django.test import SimpleTestCase, override_settings
 
 from core.common.tests import OCLTestCase
@@ -57,19 +58,44 @@ class SettingsSecretKeyTest(SimpleTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip().splitlines()[-1], 'a-unique-key')
 
-    def test_an_unset_or_blank_environment_needs_a_secret_key(self):
+    def test_an_unset_or_blank_environment_counts_as_development(self):
         for env in [{}, {'ENVIRONMENT': ''}]:
             with self.subTest(env=env):
                 result = self.import_settings(**env)
 
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn('SECRET_KEY must be set', result.stderr)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip().splitlines()[-1], settings.DEV_SECRET_KEY)
 
     def test_ci_falls_back_to_the_development_secret_key(self):
         result = self.import_settings(ENVIRONMENT='ci')
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip().splitlines()[-1], settings.DEV_SECRET_KEY)
+
+
+class StartScriptsTest(SimpleTestCase):
+    SCRIPTS = ['startup.sh', 'start_celery_worker.sh', 'start_celery_beat.sh', 'start_flower.sh']
+
+    @staticmethod
+    def run_script(script, **env):
+        base = {key: value for key, value in os.environ.items() if key != 'ENVIRONMENT'}
+        return subprocess.run(
+            ['bash', script], cwd=BASE_DIR, env={**base, **env}, capture_output=True, text=True, timeout=60,
+            check=False)
+
+    def test_refuse_an_unset_or_blank_environment(self):
+        for script in self.SCRIPTS:
+            for env in [{}, {'ENVIRONMENT': ''}, {'ENVIRONMENT': ' '}]:
+                with self.subTest(script=script, env=env):
+                    result = self.run_script(script, **env)
+
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn('ENVIRONMENT must be set', result.stderr)
+
+    def test_the_shared_check_accepts_a_set_environment(self):
+        result = self.run_script('require_environment.sh', ENVIRONMENT='production')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class SetupSuperuserCommandTest(OCLTestCase):
@@ -109,3 +135,28 @@ class SetupSuperuserCommandTest(OCLTestCase):
 
         profiles.get.assert_not_called()
         self.assertEqual(UserProfile.objects.get(username='ocladmin').password, password)
+
+    @override_settings(API_SUPERUSER_PASSWORD='a-unique-password', API_SUPERUSER_TOKEN='a' * 41)
+    def test_refuses_a_token_of_the_wrong_length(self):
+        password = UserProfile.objects.get(username='ocladmin').password
+
+        for args in [[], ['--check']]:
+            with self.subTest(args=args), self.assertRaisesMessage(
+                    CommandError, 'API_SUPERUSER_TOKEN must be exactly 40 characters.'):
+                call_command('setup_superuser', *args)
+
+        self.assertEqual(UserProfile.objects.get(username='ocladmin').password, password)
+
+    @override_settings(API_SUPERUSER_PASSWORD='a-unique-password', API_SUPERUSER_TOKEN='a' * 40)
+    def test_keeps_the_old_password_and_token_when_the_token_update_fails(self):
+        call_command('setup_superuser')
+        password = UserProfile.objects.get(username='ocladmin').password
+
+        with override_settings(API_SUPERUSER_PASSWORD='another-password', API_SUPERUSER_TOKEN='b' * 40), patch(
+                'core.users.models.Token.objects.create', side_effect=IntegrityError('boom')):
+            with self.assertRaises(IntegrityError):
+                call_command('setup_superuser')
+
+        ocladmin = UserProfile.objects.get(username='ocladmin')
+        self.assertEqual(ocladmin.password, password)
+        self.assertEqual(ocladmin.get_token(), 'a' * 40)

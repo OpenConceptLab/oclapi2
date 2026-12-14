@@ -38,8 +38,8 @@ API_INTERNAL_BASE_URL = os.environ.get('API_INTERNAL_BASE_URL', 'http://api:8000
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.environ.get('DEBUG') == 'TRUE'
 ENV = os.environ.get('ENVIRONMENT', 'development')
-# Built-in secrets need ENVIRONMENT set explicitly to a development or CI value
-IS_DEV_ENV = os.environ.get('ENVIRONMENT', '').strip() in ['ci', 'dev', 'development']
+# Unset means development here; the container start scripts refuse to run without ENVIRONMENT
+IS_DEV_ENV = not ENV or ENV in ['ci', 'dev', 'development']
 
 
 def get_secret_from_env(name, dev_default, is_dev_env):
@@ -66,7 +66,7 @@ LOG_REQUEST_BODIES = DEBUG and ENV == 'development'
 
 ES_SYNC = True
 
-if not ENV or ENV in ['ci', 'dev', 'development']:
+if IS_DEV_ENV:
     ENABLE_THROTTLING = False
     ES_SYNC = False
 else:
