@@ -741,7 +741,17 @@ class ExpansionParametersValidationMixin:
         return value
 
 
-class ExpansionSerializer(ExpansionParametersValidationMixin, ValueSetAccessMixin, ModelSerializer):
+class ExpansionReaderParametersMixin:
+    """parameters as the reader may see them (Expansion.get_parameters_for); what's sent in is read as given"""
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if 'parameters' in data:
+            data['parameters'] = instance.get_parameters_for(self.value_set_access)
+        return data
+
+
+class ExpansionSerializer(
+        ExpansionReaderParametersMixin, ExpansionParametersValidationMixin, ValueSetAccessMixin, ModelSerializer):
     summary = SerializerMethodField()
     url = CharField(source='uri', read_only=True)
     parameters = JSONField()
@@ -781,7 +791,8 @@ class ExpansionSerializer(ExpansionParametersValidationMixin, ValueSetAccessMixi
         return summary
 
 
-class ExpansionDetailSerializer(ExpansionParametersValidationMixin, ValueSetAccessMixin, ModelSerializer):
+class ExpansionDetailSerializer(
+        ExpansionReaderParametersMixin, ExpansionParametersValidationMixin, ValueSetAccessMixin, ModelSerializer):
     COLLECTION_VERSION_RELATIONS = ('explicit_collection_versions', 'evaluated_collection_versions')
     summary = SerializerMethodField()
     url = CharField(source='uri', read_only=True)
@@ -789,9 +800,9 @@ class ExpansionDetailSerializer(ExpansionParametersValidationMixin, ValueSetAcce
     created_on = DateTimeField(source='created_at', read_only=True)
     created_by = DateTimeField(source='created_by.username', read_only=True)
     explicit_collection_versions = SerializerMethodField()
-    explicit_source_versions = SourceVersionListSerializer(many=True, read_only=True)
+    explicit_source_versions = SerializerMethodField()
     evaluated_collection_versions = SerializerMethodField()
-    evaluated_source_versions = SourceVersionListSerializer(many=True, read_only=True)
+    evaluated_source_versions = SerializerMethodField()
     collection_version = CharField(read_only=True, source='collection_version_name')
     unresolved_repo_versions = SerializerMethodField()
     health = SerializerMethodField()
@@ -847,6 +858,16 @@ class ExpansionDetailSerializer(ExpansionParametersValidationMixin, ValueSetAcce
 
     def get_evaluated_collection_versions(self, obj):
         return self.get_viewable_collection_versions(obj.evaluated_collection_versions.all())
+
+    def get_viewable_source_versions(self, obj, relation):
+        versions = obj.get_viewable_source_versions(relation, self.value_set_access.user)
+        return SourceVersionListSerializer(versions, many=True, context=self.context).data
+
+    def get_explicit_source_versions(self, obj):
+        return self.get_viewable_source_versions(obj, 'explicit_source_versions')
+
+    def get_evaluated_source_versions(self, obj):
+        return self.get_viewable_source_versions(obj, 'evaluated_source_versions')
 
     def get_summary(self, obj):
         summary = None

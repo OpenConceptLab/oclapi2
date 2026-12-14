@@ -13,6 +13,7 @@ from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from core.celery import app
 from core.common.tasks import rerun_indexing_job
 from core.common.tests import OCLTestCase, OCLAPITestCase
 from core.tasks.constants import TASK_NOT_COMPLETED
@@ -565,6 +566,29 @@ class RerunIndexingJobTest(OCLTestCase):
 
         self.assertEqual(rerun_mock.call_count, 2)
 
+    @patch('core.tasks.models.Task.rerun')
+    @patch('core.common.tasks.app')
+    def test_skips_job_whose_queued_child_carries_it_on(self, app_mock, rerun_mock):
+        app_mock.control.inspect = Mock(return_value=self.inspector_mock())
+        Task(id='done-chunk', name='x', state=SUCCESS, queue='indexing').save()
+        Task(id='queued-chunk', name='x', state=PENDING, queue='indexing').save()
+        Task.objects.filter(id='stranded-id').update(children=['done-chunk', 'queued-chunk'])
+
+        rerun_indexing_job()
+
+        rerun_mock.assert_not_called()
+
+    @patch('core.tasks.models.Task.rerun')
+    @patch('core.common.tasks.app')
+    def test_reruns_job_whose_children_have_all_ended(self, app_mock, rerun_mock):
+        app_mock.control.inspect = Mock(return_value=self.inspector_mock())
+        Task(id='done-chunk', name='x', state=SUCCESS, queue='indexing').save()
+        Task.objects.filter(id='stranded-id').update(children=['done-chunk'])
+
+        rerun_indexing_job()
+
+        rerun_mock.assert_called_once_with(force=True)
+
 
 class TaskAPITest(OCLAPITestCase):
     def setUp(self):
@@ -948,9 +972,23 @@ class TaskSerializerTest(OCLTestCase):
             data = TaskDetailSerializer(task, context={'request': request}).data
 
         self.assertEqual(data['state'], STARTED)  # reassigned from the import task's PENDING state
-        self.assertEqual(data['summary'], {
-            'total': 9, 'processed': 9, 'created': 3, 'updated': 2, 'deleted': 1, 'exists': 0, 'failed': 1,
-            'permission_denied': 1, 'unchanged': 1, 'dependencies': ['a']})
+        self.assertEqual(data['summary'], {  # as an import without import_type keeps it while it runs
+            'total': 9, 'processed': 9, 'created': 3, 'updated': 2, 'deleted': 1, 'invalid': 0, 'failed': 1,
+            'exists': 0, 'not_found': 0, 'permission_denied': 1, 'unchanged': 1})
+
+    def test_a_poll_reads_the_finisher_s_state_once(self):
+        user = UserProfile.objects.filter(is_superuser=True).first()
+        plan = {
+            'import_task': [['finisher-id', None], None], 'subtask_ids': ['a', 'b'], 'initial_summary': {'total': 2}}
+        task = Task(id='poll-task-id', name='x', state=SUCCESS, result=json.dumps(plan), created_by=user)
+        task.save()
+        request = Mock(query_params=QueryDict(''))
+
+        with patch.object(app.backend, 'get_task_meta', return_value={'status': PENDING, 'result': None}) as meta_mock:
+            data = TaskDetailSerializer(task, context={'request': request}).data
+
+        self.assertEqual((data['state'], data['summary']['total']), (STARTED, 2))
+        meta_mock.assert_called_once_with('finisher-id')
 
     def test_get_result_json_type(self):
         user = UserProfile.objects.filter(is_superuser=True).first()
