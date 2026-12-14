@@ -30,6 +30,7 @@ from core.collections.constants import SOURCE_TO_CONCEPTS, TRANSFORM_TO_RESOURCE
     REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_ALREADY_EXISTS, \
     REFERENCE_FILTER_NOT_APPLIED
 from core.collections.dry_runs import ExpansionDryRun
+from core.collections.evaluation import ExpansionEvaluation
 from core.collections.documents import CollectionDocument
 from core.common.constants import SERIALIZATION_RETRY_ATTEMPTS
 from core.collections.models import CollectionReference, Collection, Expansion
@@ -3288,6 +3289,16 @@ class TasksTest(OCLTestCase):
 
         self.assertEqual(expansion.get_locked_system_version_parameter(), f'{source.uri}|v2,{other.uri}|HEAD')
 
+    def test_locked_system_version_parameter_locks_a_source_only_an_unreadable_entry_names(self):
+        source, _, v1, _ = CollectionReferenceTest.source_with_replaced_concept_version()
+        for entry in (f'{source.uri}|v1|v2', f'{source.uri}|%00'):
+            with self.subTest(entry=entry):
+                expansion = ExpansionFactory(
+                    collection_version=OrganizationCollectionFactory(), parameters={'system-version': entry})
+                expansion.evaluated_source_versions.add(v1)
+
+                self.assertEqual(expansion.get_locked_system_version_parameter(), f'{entry},{source.uri}|v1')
+
     def test_locked_system_version_parameter_reads_a_stored_key_with_spaces(self):
         source, _, v1, _ = CollectionReferenceTest.source_with_replaced_concept_version()
         other = OrganizationSourceFactory()
@@ -5611,6 +5622,21 @@ class ExpansionTest(OCLTestCase):
 
         self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
 
+    def test_resolved_repo_updates_keep_a_pin_after_an_unreadable_entry_for_its_source(self):
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        source, (source_v1, _) = self._released_versions(OrganizationSourceFactory, 'v1', 'v2')
+        CollectionReference(
+            expression=f'{source.uri}concepts/c1/', collection=collection, system=source.uri, code='c1').save()
+        expansion.evaluated_source_versions.add(source_v1)
+
+        for value in (f'{source.uri}|v1', f'{source.uri}|v1|v2,{source.uri}|v1', f'{source.uri}|%00,{source.uri}|v1'):
+            with self.subTest(value=value):
+                Expansion.objects.filter(id=expansion.id).update(parameters={'system-version': value})
+                expansion.refresh_from_db()
+                with patch.object(ExpansionEvaluation, 'fhir_rules', True):
+                    self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
+
     def test_resolved_repo_updates_leave_out_a_version_a_reference_s_system_names(self):
         collection = OrganizationCollectionFactory()
         expansion = ExpansionFactory(collection_version=collection)
@@ -6780,6 +6806,21 @@ class ExpansionParametersTest(OCLTestCase):
             list(result.order_by('id').values_list('id', flat=True)),
             [1, 2]
         )
+
+    def test_apply_exclude_system_filter_reads_past_an_unreadable_entry(self):
+        source = OrganizationSourceFactory(canonical_url='https://s1.com')
+        piped = OrganizationSourceFactory(
+            mnemonic=source.mnemonic, organization=source.organization, canonical_url='https://s1.com',
+            version='v1|v2')
+        concept = ConceptFactory(parent=source)
+        concept.sources.set([source, piped])
+        queryset = Concept.objects.filter(id=concept.id)
+
+        for value in ('https://s1.com|v1|v2', 'https://s1.com|v1|v2,https://s2.com', 'https://s1.com|%00'):
+            with self.subTest(value=value):
+                self.assertEqual(ExpansionParameters({'exclude-system': value}).apply(queryset).count(), 1)
+        self.assertEqual(ExpansionParameters({'exclude-system': 'https://s1.com|v1|v2,https://s1.com'}).apply(
+            queryset).count(), 0)
 
     def test_apply_exclude_system_filter(self):  # pylint: disable=too-many-locals,too-many-statements
         source1 = OrganizationSourceFactory(

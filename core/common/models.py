@@ -34,7 +34,7 @@ from core.common.tasks import update_collection_active_concepts_count, update_co
 from core.common.utils import reverse_resource, reverse_resource_version, parse_updated_since_param, drop_version, \
     to_parent_uri, is_canonical_uri, get_export_service, from_string_to_date, get_truthy_values, \
     canonical_url_to_url_and_version, get_current_authorized_user, encode_string, decode_string, \
-    normalize_public_access, get_export_key_pattern, EXPORT_KEY_TIMESTAMP_PATTERN
+    normalize_public_access, get_export_key_pattern, EXPORT_KEY_TIMESTAMP_PATTERN, is_unreadable_canonical
 from core.common.utils import to_owner_uri, chunks
 from core.common.utils import is_version_wildcard, version_matches, newest_version
 from core.common.constants import VERSION_UNCOPYABLE_EXTRAS, SERIALIZATION_RETRY_ATTEMPTS, REINDEX_CHUNK_SIZE
@@ -2210,6 +2210,9 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         resolution = resolution or ReferenceResolution()
 
         resolution_url, version, is_canonical = cls.__get_resolution_url(url, version)
+        # a url naming no version as written, or one given apart with a NUL, which no version holds: none is so named
+        if is_unreadable_canonical(url) or '\x00' in decode_string(version or ''):
+            return cls.resolve_repo(None, version, is_canonical, resolution_url, resolution), None
         instance = None
         is_global_namespace = not namespace or namespace == '/'
         criteria = models.Q(is_active=True, retired=False)
@@ -2250,8 +2253,6 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
     def resolve_repo(  # pylint: disable=too-many-arguments
             cls, instance, version, is_canonical, resolution_url, resolution=None):
         resolution = resolution or ReferenceResolution()
-        if version and '\x00' in decode_string(version):
-            instance = None  # a version can't hold a NUL, so none is so named
         instance = (resolution.version(instance, version) if instance else None) or resolution.unresolved()
 
         instance.is_fqdn = is_canonical

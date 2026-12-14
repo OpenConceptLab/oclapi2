@@ -744,6 +744,12 @@ def split_canonical(value):
     return url, version if separator else None
 
 
+def is_unreadable_canonical(value):
+    """Whether a url|version names no version as written: with more than one | (one in a version is written %7C), or
+    a NUL character once decoded, which no version can hold"""
+    return value.count('|') > 1 or '\x00' in decode_string(value)
+
+
 def generate_temp_version():
     return f"{TEMP_PREFIX}{str(uuid.uuid4())[:8]}"
 

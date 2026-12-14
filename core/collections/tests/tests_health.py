@@ -2015,6 +2015,24 @@ class ExpansionHealthVisibilityTest(OCLAPITestCase):
                 diff = self.get(self.expansion.uri + 'resolved-repo-updates/', self.member)
                 self.assertEqual(diff.get(v1.url), v2.url)
 
+    def test_resolved_repo_updates_move_a_version_named_with_a_raw_second_pipe(self):
+        head = OrganizationSourceFactory(
+            canonical_url='https://example.org/fhir/CodeSystem/piped', organization=self.collection.organization)
+        piped, latest = [
+            OrganizationSourceFactory(
+                mnemonic=head.mnemonic, organization=head.organization, version=version, released=True,
+                canonical_url=head.canonical_url) for version in ('v1|v2', 'v3')]
+        self.expansion.evaluated_source_versions.add(piped)
+        # create refuses the raw form, so a stored one doesn't pin the version; %7C does
+        for entry, moves in (
+                (f'{head.uri}|v1|v2', True), (f'{head.canonical_url}|v1|v2', True), (f'{head.uri}|v1%7Cv2', False),
+                (f'{head.canonical_url}|v1%7Cv2', False)):
+            with self.subTest(entry=entry):
+                Expansion.objects.filter(id=self.expansion.id).update(parameters={'system-version': entry})
+                self.expansion.refresh_from_db()
+                diff = self.get(self.expansion.uri + 'resolved-repo-updates/', self.member)
+                self.assertEqual(diff.get(piped.url), latest.url if moves else None)
+
     @staticmethod
     def reason_count(health, code='value_set_without_expansion'):
         return next((reason['count'] for reason in health['reasons'] if reason['code'] == code), 0)

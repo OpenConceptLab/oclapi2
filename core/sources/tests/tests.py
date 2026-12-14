@@ -1628,6 +1628,17 @@ class SourceTest(OCLTestCase):
         OrganizationSourceFactory(mnemonic='source', organization=org, canonical_url='https://source.org.com')
         OrganizationSourceFactory(
             mnemonic='source', organization=org, canonical_url='https://source.org.com', version='v1', released=True)
+        piped = OrganizationSourceFactory(
+            mnemonic='source', organization=org, canonical_url='https://source.org.com', version='v1|v2',
+            released=True)
+
+        # a | in a version is written %7C in a url, and a version given apart is as it is
+        for url, version in (
+                ('/orgs/org/sources/source/|v1%7Cv2', None), ('https://source.org.com|v1%7Cv2', None),
+                ('/orgs/org/sources/source/', 'v1|v2'), ('https://source.org.com', 'v1|v2')):
+            with self.subTest(url=url, version=version):
+                resolved, _ = Source.resolve_reference_expression(url, namespace='/orgs/org/', version=version)
+                self.assertEqual(resolved.id, piped.id)
 
         for url, version in (
                 ('/orgs/org/sources/source/|v1|v2', None), ('https://source.org.com|v1|v2', None),

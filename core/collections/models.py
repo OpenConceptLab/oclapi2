@@ -59,7 +59,7 @@ from core.common.utils import drop_version, to_owner_uri, generate_temp_version,
     get_resource_class_from_resource_name, to_snake_case, \
     es_to_pks, id_batches, split_list_by_condition, decode_string, is_canonical_uri, encode_string, \
     get_truthy_values, get_falsy_values, get_current_authorized_user, to_camel_case, to_parent_kwargs_from_uri, \
-    is_versioned_uri, split_canonical, to_parent_uri
+    is_versioned_uri, split_canonical, to_parent_uri, is_unreadable_canonical
 from core.common.utils import is_version_wildcard, version_matches, newest_version, fhir_spelling, holdable, \
     to_database_upper
 from core.concepts.constants import LOCALES_FULLY_SPECIFIED
@@ -3926,10 +3926,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     @classmethod
     def get_system_version_entry_repos(cls, value, namespace=None):
         """Each system-version entry with the repository it names and the version it asks for.
-        An entry that doesn't resolve still names a repository, by its URL without the version."""
+        An entry that doesn't resolve still names a repository, by its URL without the version; one it can't read
+        (is_unreadable_canonical) names none."""
         from core.sources.models import Source
         repos = []
         for entry, version in cls.resolve_system_version_entries(value, namespace):
+            if is_unreadable_canonical(entry):
+                continue
             url, requested = split_canonical(entry)
             if version.id:
                 repo_url, requested = drop_version(version.uri), version.version
@@ -3945,10 +3948,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     @staticmethod
     def get_unreadable_system_version_entries(value):
-        """The system-version entries it can't read: with more than one | (one in a version is written %7C), or a NUL
-        character once decoded"""
-        return [entry for entry in ExpansionParameters.entries_of(value)
-                if entry.count('|') > 1 or '\x00' in decode_string(entry)]
+        """The system-version entries it can't read (is_unreadable_canonical)"""
+        return [entry for entry in ExpansionParameters.entries_of(value) if is_unreadable_canonical(entry)]
 
     @classmethod
     def get_system_version_conflicts(cls, value, namespace=None):
@@ -4621,9 +4622,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         Entries resolve in the owner's namespace, as the expansion built from them will."""
         namespace = self.get_system_version_namespace(self.collection_version.parent_url)
         value = str(ExpansionParameters.get_system_version(self.parameters) or '')
-        repos = self.get_system_version_entry_repos(value, namespace)
-        entries = [entry for entry, _, _ in repos]
-        named = {repo_url for _, repo_url, _ in repos}
+        entries = ExpansionParameters.entries_of(value)
+        named = {repo_url for _, repo_url, _ in self.get_system_version_entry_repos(value, namespace)}
         for version in self.evaluated_source_versions.filter(is_active=True).order_by('-id'):
             if version.versioned_object_url in named:
                 continue
@@ -6607,6 +6607,8 @@ class VersionRules:
         klass = Collection if name == DEFAULT_VALUESET_VERSION else Source
         rules = Rules()
         for index, entry in enumerate(self.parameters[name]):
+            if is_unreadable_canonical(entry):
+                continue  # it names no version, so it decides none, nor hides a later entry for its repository
             url, spec = split_canonical(entry)  # a canonical URL or an OCL path, |version
             version, _ = self.evaluation.resolve(klass, url, self.namespace, spec)
             if self.evaluation.hides(version):  # at request time, one its caller can't view is one not found
@@ -6719,12 +6721,11 @@ class ExpansionSystemParameter(ExpansionParameter):
     after_filter = True
 
     def get_criterion(self):
-        criterion = models.Q()
+        criterion = models.Q(pk__in=[])  # none, unless an entry it can read names one
         for system in self.value.split(','):
-            canonical_url = system
-            version = None
-            if '|' in system:
-                canonical_url, version = system.split('|')
+            if is_unreadable_canonical(system):
+                continue
+            canonical_url, version = split_canonical(system)
             filters = {'canonical_url': canonical_url}
             if version:
                 filters['version'] = version
