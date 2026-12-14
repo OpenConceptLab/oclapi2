@@ -13,6 +13,7 @@ https://docs.djangoproject.com/en/3.0/ref/settings/
 import os
 
 from corsheaders.defaults import default_headers
+from django.core.exceptions import ImproperlyConfigured
 from kombu import Queue, Exchange
 from redis.backoff import ExponentialBackoff
 from redis.exceptions import ConnectionError  # pylint: disable=redefined-builtin
@@ -34,19 +35,36 @@ API_INTERNAL_BASE_URL = os.environ.get('API_INTERNAL_BASE_URL', 'http://api:8000
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/3.0/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = '=q1%fd62$x!35xzzlc3lix3g!s&!2%-1d@5a=rm!n4lu74&6)p'
-
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.environ.get('DEBUG') == 'TRUE'
 ENV = os.environ.get('ENVIRONMENT', 'development')
+IS_DEV_ENV = not ENV or ENV in ['ci', 'dev', 'development']
+
+
+def get_secret_from_env(name, dev_default, is_dev_env):
+    """Return the named secret. Development falls back to the public default; elsewhere an unset or default
+    value returns None."""
+    value = os.environ.get(name, '').strip()
+    if is_dev_env:
+        return value or dev_default
+    return value if value and value != dev_default else None
+
+
+# Public values, for development and CI only
+DEV_SECRET_KEY = '=q1%fd62$x!35xzzlc3lix3g!s&!2%-1d@5a=rm!n4lu74&6)p'
+DEV_API_SUPERUSER_PASSWORD = 'Root123'
+DEV_API_SUPERUSER_TOKEN = '891b4b17feab99f3ff7e5b5d04ccc5da7aa96da6'
+
+SECRET_KEY = get_secret_from_env('SECRET_KEY', DEV_SECRET_KEY, IS_DEV_ENV)
+if not SECRET_KEY:
+    raise ImproperlyConfigured(f'SECRET_KEY must be set to a unique random value when ENVIRONMENT is "{ENV}".')
 # Request and response bodies, and GraphQL query text, reach the logs only in development with DEBUG on, so a
 # deployment that leaves ENVIRONMENT unset doesn't log them.
 LOG_REQUEST_BODIES = DEBUG and ENV == 'development'
 
 ES_SYNC = True
 
-if not ENV or ENV in ['ci', 'dev', 'development']:
+if IS_DEV_ENV:
     ENABLE_THROTTLING = False
     ES_SYNC = False
 else:
@@ -432,8 +450,9 @@ EXPORT_SERVICE = os.environ.get('EXPORT_SERVICE', 'core.services.storages.cloud.
 HIGHLIGHTED_EVENTS_FROM_USERNAME = os.environ.get('HIGHLIGHTED_EVENTS_FROM_USERNAME', 'ocladmin')
 
 DISABLE_VALIDATION = os.environ.get('DISABLE_VALIDATION', False)
-API_SUPERUSER_PASSWORD = os.environ.get('API_SUPERUSER_PASSWORD', 'Root123')  # password for ocladmin superuser
-API_SUPERUSER_TOKEN = os.environ.get('API_SUPERUSER_TOKEN', '891b4b17feab99f3ff7e5b5d04ccc5da7aa96da6')
+# ocladmin's password and API token; setup_superuser refuses to run when either is None
+API_SUPERUSER_PASSWORD = get_secret_from_env('API_SUPERUSER_PASSWORD', DEV_API_SUPERUSER_PASSWORD, IS_DEV_ENV)
+API_SUPERUSER_TOKEN = get_secret_from_env('API_SUPERUSER_TOKEN', DEV_API_SUPERUSER_TOKEN, IS_DEV_ENV)
 
 # Redis
 REDIS_CONNECTION_OPTIONS = {
