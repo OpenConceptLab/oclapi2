@@ -1455,8 +1455,9 @@ def rerun_indexing_job():
         state=STARTED,
         started_at__lt=timezone.now() - timezone.timedelta(minutes=INDEXING_JOB_GRACE_PERIOD_MINUTES)
     ).exclude(id__in=live_task_ids).order_by('started_at')
-    #  A job that handed on to children it queued (HandOffTask) waits for them; each is judged on its own
-    stranded = [task for task in stranded.iterator() if not task.children_still_playing().exists()]
+    #  A job that handed on to children it queued (HandOffTask) waits for them; each is judged on its own.
+    #  No .iterator(): a server-side cursor doesn't survive pgbouncer's transaction pooling.
+    stranded = [task for task in stranded if not task.children_still_playing().exists()]
 
     for task in stranded[:INDEXING_JOB_BATCH_SIZE]:
         try:
