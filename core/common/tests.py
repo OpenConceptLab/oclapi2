@@ -701,6 +701,13 @@ class UtilsTest(OCLTestCase):
             with self.subTest(value=value):
                 self.assertEqual(is_unreadable_canonical(value), unreadable)
 
+        # a reader comparing a version as written: only a second | or a literal NUL
+        for value, unreadable in (
+                ('https://example.org/cs|%00', False), ('https://example.org/cs|v1%00', False),
+                ('https://example.org/cs|v1|v2', True), ('https://example.org/cs|v1\x00', True)):
+            with self.subTest(value=value):
+                self.assertEqual(is_unreadable_canonical(value, decodes_version=False), unreadable)
+
     def test_separate_version(self):
         self.assertEqual(
             separate_version("/orgs/org/collections/coll/coll-version/concepts/concept/1.24/"),

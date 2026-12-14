@@ -6724,8 +6724,8 @@ class ExpansionSystemParameter(ExpansionParameter):
     def get_criterion(self):
         criterion = models.Q(pk__in=[])  # none, unless an entry it can read names one
         for system in self.value.split(','):
-            if is_unreadable_canonical(system):
-                continue
+            if is_unreadable_canonical(system, decodes_version=False):
+                continue  # a version is compared as written, so v1%00 names the version so labelled
             canonical_url, version = split_canonical(system)
             filters = {'canonical_url': canonical_url}
             if version:

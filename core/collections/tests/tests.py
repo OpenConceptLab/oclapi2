@@ -6841,6 +6841,18 @@ class ExpansionParametersTest(OCLTestCase):
         self.assertEqual(ExpansionParameters({'exclude-system': 'https://s1.com|v1|v2,https://s1.com'}).apply(
             queryset).count(), 0)
 
+    def test_apply_exclude_system_filter_compares_a_version_label_as_written(self):
+        source = OrganizationSourceFactory(canonical_url='https://s1.com')
+        escaped = OrganizationSourceFactory(
+            mnemonic=source.mnemonic, organization=source.organization, canonical_url='https://s1.com',
+            version='v1%00')
+        concept = ConceptFactory(parent=source)
+        concept.sources.set([source, escaped])
+        queryset = Concept.objects.filter(id=concept.id)
+
+        self.assertEqual(ExpansionParameters({'exclude-system': 'https://s1.com|v1%00'}).apply(queryset).count(), 0)
+        self.assertEqual(ExpansionParameters({'exclude-system': 'https://s1.com|v1'}).apply(queryset).count(), 1)
+
     def test_apply_exclude_system_filter(self):  # pylint: disable=too-many-locals,too-many-statements
         source1 = OrganizationSourceFactory(
             mnemonic='s1', version='HEAD', canonical_url='https://s1.com')
