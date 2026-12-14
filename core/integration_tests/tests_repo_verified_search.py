@@ -65,11 +65,11 @@ class RepoVerifiedSearchTest(OCLAPITestCase):
 
     def make_repos(self):
         """
-        Per model, `<key>-a` named as the word, `<key>-b` named the word plus another, and the verified `<key>-c`
-        that matches worse than both: the word in the middle of a long name.
+        Per model, `<key>-a` and `<key>-b` named the word plus another, and the verified `<key>-c` that matches worse
+        than both: the word in the middle of a long name.
         """
         for key, (factory, _) in REPOS.items():
-            names = {'a': self.word, 'b': f'{self.word} copy', 'c': f'A long and distant {self.word}'}
+            names = {'a': f'{self.word} base', 'b': f'{self.word} copy', 'c': f'A long and distant {self.word}'}
             *_, verified = [
                 factory(organization=self.organization, mnemonic=f'{key}-{suffix}', name=name)
                 for suffix, name in names.items()
@@ -122,6 +122,14 @@ class RepoVerifiedSearchTest(OCLAPITestCase):
                 response = self.client.get('/repos/', {'q': exact.mnemonic})
 
                 self.assertEqual([item['id'] for item in response.json()][:2], [exact.mnemonic, official.mnemonic])
+
+    def test_an_exact_name_match_ranks_above_the_verified_repos(self):
+        self.make_repos()
+        for key, (factory, _) in REPOS.items():
+            factory(organization=self.organization, mnemonic=f'{key}-named', name=self.word)
+
+        self.assertEqual(self.get_ids('/sources/')[:2], ['source-named', 'source-c'])
+        self.assertEqual(self.get_ids('/collections/')[:2], ['collection-named', 'collection-c'])
 
     def test_verified_is_a_filter(self):
         self.make_repos()

@@ -1599,24 +1599,16 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
             }
         }
 
-    def get_repo_rescore(self):
-        """Repositories that match: an exact id first, then the verified ones, then the rest, each by its score"""
+    @staticmethod
+    def get_repo_rescore():
+        """
+        Lifts the verified repositories above the other matches: the boost sits above any text score and below the
+        points of an exact id or name (get_repo_exact_match_criterion), which stay first.
+        """
         return {
             'window_size': 1000,
             'query': {
-                'rescore_query': {
-                    'bool': {
-                        'should': [
-                            {'constant_score': {  # boosts sit above any text score, so they order in tiers
-                                'filter': {'term': {'verified': 'true'}}, 'boost': 10_000}},
-                            {'constant_score': {
-                                'filter': {'term': {'_mnemonic': {
-                                    'value': self.get_search_string(lower=False, decode=False),
-                                    'case_insensitive': True}}},
-                                'boost': 100_000}},
-                        ]
-                    }
-                }
+                'rescore_query': {'constant_score': {'filter': {'term': {'verified': 'true'}}, 'boost': 10_000}}
             }
         }
 
