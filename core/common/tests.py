@@ -18,6 +18,7 @@ from celery_once import AlreadyQueued
 from colour_runner.django_runner import ColourRunnerMixin
 from django.conf import settings
 from django.contrib.auth.models import AnonymousUser, Group
+from django.core import mail
 from django.core.cache.backends.dummy import DummyCache
 from django.core.files.base import File
 from django.core.management import call_command, CommandError
@@ -4005,6 +4006,56 @@ class ChecksumViewTest(OCLAPITestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data, 'checksum')
+
+
+class FeedbackViewTest(OCLAPITestCase):
+    def assert_sent_only_to_community(self):
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].recipients(), [settings.COMMUNITY_EMAIL])
+
+    def test_post_400_without_description_and_url(self):
+        response = self.client.post('/feedback/', {'email': 'guest@example.com'}, format='json')
+
+        self.assertEqual(response.status_code, 400)
+        # the request logger emails a 4xx to the admins
+        recipients = [recipient for message in mail.outbox for recipient in message.recipients()]
+        self.assertNotIn(settings.COMMUNITY_EMAIL, recipients)
+        self.assertNotIn('guest@example.com', recipients)
+
+    def test_post_signed_out(self):
+        response = self.client.post(
+            '/feedback/',
+            {'description': 'Nice', 'url': '/orgs/OCL/', 'name': 'Guest Name', 'email': 'guest@example.com'},
+            format='json'
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assert_sent_only_to_community()
+        self.assertEqual(
+            mail.outbox[0].body,
+            'Nice\n\nURL: /orgs/OCL/\n\nReported By: Guest Name\n\nReply To: guest@example.com'
+        )
+
+    def test_post_signed_out_without_name_and_email(self):
+        response = self.client.post('/feedback/', {'description': 'Nice'}, format='json')
+
+        self.assertEqual(response.status_code, 200)
+        self.assert_sent_only_to_community()
+        self.assertEqual(mail.outbox[0].body, 'Nice\n\nReported By: Guest')
+
+    def test_post_signed_in(self):
+        user = UserProfileFactory(username='reporter', email='reporter@example.com')
+
+        response = self.client.post(
+            '/feedback/',
+            {'description': 'Nice', 'name': 'Other', 'email': 'other@example.com'},
+            HTTP_AUTHORIZATION=f'Token {user.get_token()}',
+            format='json'
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assert_sent_only_to_community()
+        self.assertEqual(mail.outbox[0].body, 'Nice\n\nReported By: reporter\n\nReply To: reporter@example.com')
 
 
 @patch.dict('rest_framework.throttling.UserRateThrottle.THROTTLE_RATES', {
