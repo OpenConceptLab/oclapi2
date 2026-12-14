@@ -40,7 +40,7 @@ from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
 from core.collections import filters as database_filters
 from core.collections.reserved_members import ReservedMembers, can_hold, may_hold
 from core.sources.supplements import concepts_of as supplement_concepts_of, spellings
-from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for
+from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for, may_know_deleted_version
 from core.collections.parsers import CollectionReferenceParser
 from core.collections.translators import CollectionReferenceTranslator
 from core.collections.utils import is_concept, is_mapping
@@ -699,6 +699,11 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 list(expansion.mappings.values_list('id', flat=True)))
         return True
 
+    def has_default_in_place_of(self, expansion):
+        """Its default is another expansion, not abandoned: what an earlier seed made in place of an abandoned one"""
+        default = self.expansion
+        return bool(default) and default.id != expansion.id and not default.is_build_abandoned
+
     def seed_from_head_expansion_in_snapshot(self, is_outermost, lock=True):
         """References, parameters and locks read from HEAD in one transaction, so all come from the same HEAD state"""
         with transaction.atomic():
@@ -706,13 +711,17 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 with transaction.get_connection().cursor() as cursor:
                     cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
             self.lock_for_new_expansion()  # a seed running at the same time finds this one's expansion
+            self.refresh_from_db(fields=['expansion_uri'])  # under the lock: a default another seed set meanwhile
             mnemonic = Expansion.get_auto_expand_mnemonic(self.version)
-            expansion = self.expansions.filter(mnemonic=mnemonic).first()
-            if expansion:
-                return expansion
+            existing = self.expansions.filter(mnemonic=mnemonic).first()
+            if existing and not existing.is_build_abandoned:
+                return existing
+            if existing and self.has_default_in_place_of(existing):
+                return self.expansion
             head = self.head
             head_expansion = Expansion.objects.filter(uri=head.expansion_uri).first() if head.expansion_uri else None
-            self.seed_references()
+            if not existing or not self.references.exists():  # what made the existing one may have seeded them
+                self.seed_references()
             parameters = dict(get(head_expansion, 'parameters') or {})
             system_versions = head_expansion.get_locked_system_version_parameter() if lock and head_expansion else None
             if system_versions:
@@ -720,8 +729,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             if lock and head_expansion:
                 parameters = head_expansion.pin_wildcard_parameters(parameters)
             expansion = Expansion(
-                mnemonic=mnemonic, collection_version=self, parameters=parameters,
-                built_with=VERSION_EXPANSION_LOCK if lock else VERSION_EXPANSION_LATEST,
+                # one not to reuse (take_mnemonic) keeps its name, so this one is named by its id
+                mnemonic=generate_temp_version() if existing else mnemonic, collection_version=self,
+                parameters=parameters, built_with=VERSION_EXPANSION_LOCK if lock else VERSION_EXPANSION_LATEST,
                 created_by_id=self.created_by_id, updated_by_id=self.created_by_id,
                 # built under HEAD's locks, so it stands on HEAD's deleted ones too
                 deleted_locked_repo_versions=list(get(head_expansion, 'deleted_locked_repo_versions') or [])
@@ -732,11 +742,14 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             expansion.clean()
             expansion.full_clean()
             expansion.save()
+            if existing:
+                expansion.mnemonic = expansion.get_id_mnemonic()
+                expansion.save()
             if lock and head_expansion:
                 # system-version doesn't reach value sets, so they start from HEAD's value set lock
                 expansion.evaluated_collection_versions.set(
                     head_expansion.evaluated_collection_versions.filter(is_active=True))
-            if not self.expansion_uri:
+            if not self.expansion_uri or (existing and self.expansion_uri == existing.uri):
                 self.expansion_uri = expansion.uri
                 self.save()
             references = list(self.references.all())
@@ -843,11 +856,15 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         return Collection._with_version_meta_uris(result, version1, version2)
 
     def get_owner_viewable_versions_criteria(self, klass):
-        """A filter of klass's repo versions this collection's owner can view: publicly viewable ones (their HEAD public
-        too) and the owner's own. What OCL records for the collection's expansions names no other's private one"""
-        owner = models.Q(organization_id=self.organization_id) if self.organization_id else models.Q(
-            user_id=self.user_id)
-        return klass.get_viewable_versions_criteria(None) | owner
+        """A filter of klass's repo versions this collection's owner can view, as its builds evaluate references
+        (can_be_viewed_by): publicly viewable ones (their HEAD public too), the owner's own, and a user's orgs'"""
+        if self.organization_id:
+            return klass.get_viewable_versions_criteria(None) | models.Q(organization_id=self.organization_id)
+        return klass.get_viewable_versions_criteria(self.user) or models.Q()
+
+    def owner_can_view(self, repo_version):
+        """get_owner_viewable_versions_criteria for one repo version"""
+        return repo_version.can_be_viewed_by(self.parent)
 
     def get_reference_systems(self, expression):
         """
@@ -5091,7 +5108,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         (record_build_queued), else it may never have been"""
         parameters = ExpansionParameters.normalize_keys(self.parameters or {})
         return self.is_active and (not parameters or parameters == default_expansion_parameters()) and (
-            not self.is_processing or bool(self.build_queued_at))
+            not self.is_build_abandoned)
+
+    @property
+    def is_build_abandoned(self):
+        """Still processing with no build recorded as queued (record_build_queued): its build may never have been"""
+        return self.is_processing and not self.build_queued_at
 
     def record_build_queued(self):
         """Its build is queued: read by is_reusable_as_automatic. Not once it's ended, so a fast build leaves none"""
@@ -5191,6 +5213,91 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     @cached_property
     def recorded_evaluated_source_versions(self):
         return list(self.evaluated_source_versions.all())
+
+    def get_parameters_for(self, access):
+        """Its parameters as a reader (ValueSetViewAccess) may see them: an entry of a parameter that names repo
+        versions is kept only if it's verified as theirs to see. The stored ones are unchanged"""
+        parameters = self.parameters
+        if access.is_staff or not isinstance(parameters, dict):
+            return parameters
+        shown, resolution = dict(parameters), {}
+        for key, value in parameters.items():
+            klasses = self.get_parameter_repo_classes(key)
+            if not klasses or not value:
+                continue
+            if not isinstance(value, str):
+                if not access.is_insider(self.collection_version):
+                    shown.pop(key)
+                continue
+            if not resolution:  # read only when an entry is judged, so a page of the defaults reads nothing more
+                resolution.update(
+                    namespace=self.get_system_version_namespace(self.collection_version.parent_url),
+                    evaluation=ExpansionEvaluation())
+            entries = ExpansionParameters.entries_of(value)
+            kept = [entry for entry in entries if self.is_parameter_entry_visible(
+                entry, klasses, access, resolution['namespace'], resolution['evaluation'])]
+            if len(kept) < len(entries):
+                shown[key] = ','.join(kept)
+                if not kept:
+                    shown.pop(key)
+        return shown
+
+    @staticmethod
+    def get_parameter_repo_classes(key):
+        """The repository classes a parameter's entries name: none for one that names no repo versions"""
+        from core.sources.models import Source
+        name = key.replace(' ', '') if isinstance(key, str) else key
+        if name in (SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION):
+            return (Source,)
+        if name == DEFAULT_VALUESET_VERSION:
+            return (Collection,)
+        if name == ExpansionParameters.EXCLUDE_SYSTEM:
+            return Source, Collection
+        return ()
+
+    def is_parameter_entry_visible(self, entry, klasses, access, namespace, evaluation):  # pylint: disable=too-many-arguments
+        """Whether a reader may see a parameter entry, in any form (url|version, a version in an OCL path, a canonical
+        URL): a live version if they can view it, a deleted locked one if they may know it. Anything else only shows
+        to the collection's owner and its organization's members"""
+        try:
+            for klass in klasses:
+                url, version = ExpansionEvaluation.split_version(entry)
+                found, _ = evaluation.resolve(klass, url, namespace, version)
+                if found.id:  # a source's resolver can answer a collection URL too
+                    found_class = type(found)
+                    criteria = found_class.get_viewable_versions_criteria(access.user)
+                    return criteria is None or found_class.objects.filter(criteria, id=found.id).exists()
+                record = self.get_deleted_lock_record(klass, url, version, namespace, evaluation)
+                if record:
+                    return may_know_deleted_version(record.get('url'), record.get('public'), access)
+        except ValueError:
+            pass  # malformed, so the resolver refuses to read it (two |, or a NUL in its version): not verified
+        return access.is_insider(self.collection_version)
+
+    def get_deleted_lock_record(self, klass, url, version, namespace, evaluation):  # pylint: disable=too-many-arguments
+        """The record of the deleted locked version an entry names (deleted_locked_repo_versions), its repository read
+        from a canonical URL or an OCL path, with the version given apart or in the path. None if it names none"""
+        repo_url = None
+        if is_canonical_uri(url):
+            repository, _ = evaluation.resolve(klass, url, namespace)
+            repo_url = drop_version(repository.uri) if repository.id else None
+        else:
+            path = url if url.endswith('/') else url + '/'
+            if version is None and is_versioned_uri(path):
+                version = path.split('/')[-2]
+            repo_url = drop_version(path)
+        version = decode_string(version) if version else version
+        return next((
+            record for record in self.deleted_locked_repo_versions or []
+            if repo_url and record.get('repo_url') == repo_url and record.get('version') == version), None)
+
+    def get_viewable_source_versions(self, relation, user):
+        """A recorded source version list without the versions `user` can't view (has_view_access): it may name the
+        owner's private ones, which its builds view"""
+        from core.sources.models import Source
+        criteria = Source.get_viewable_versions_criteria(user)
+        versions = getattr(self, relation).all()
+        return versions if criteria is None else versions.filter(criteria)
 
     @property
     def recorded_source_versions(self):
@@ -5360,7 +5467,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def get_resolved_repo_version_diff_with_latest_updates(self, access=None):
         """Each recorded repo version a rebuild would move, with what its repository resolves to now. With a reader's
-        ValueSetViewAccess, a value set's only when they can view both versions"""
+        ValueSetViewAccess, only when they can view both versions"""
         diff = {}
         evaluation = ExpansionEvaluation()  # what a rebuild given no evaluation follows
         kept_ids = self.get_repo_version_ids_a_rebuild_keeps(evaluation)
@@ -5373,7 +5480,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 resolved, _ = evaluation.resolve(ConceptContainerModel, repo_url)
                 # a repository that no longer resolves is answered as an unsaved one, with no URL
                 if resolved and resolved.id and resolved.url != version.url:
-                    if access and 'collection' in rel and not (access.can_view(version) and access.can_view(resolved)):
+                    if access and not (access.can_view_repo_version(version) and
+                                       access.can_view_repo_version(resolved)):
                         continue
                     diff[version.url] = resolved.url
 
