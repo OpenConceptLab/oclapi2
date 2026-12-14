@@ -582,5 +582,7 @@ class ExpansionsCSVTest(OCLAPITestCase):
                 rows = list(write_csv.call_args.args[0])
                 self.assertEqual([row['mnemonic'] for row in rows], ['e1'])
                 self.assertIn('health', rows[0])
-                self.assertNotIn('supplements_used', rows[0])
-                self.assertNotIn('reserved_codes', rows[0])
+                for name in ('supplements_used', 'reserved_codes'):  # by its name or its column's
+                    column = Expansion._meta.get_field(name).verbose_name  # pylint: disable=protected-access
+                    self.assertFalse({name, column} & set(rows[0]), name)
+                    self.assertNotIn(column, write_csv.call_args.kwargs.get('headers') or [])

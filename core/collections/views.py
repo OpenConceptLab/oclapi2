@@ -1041,15 +1041,36 @@ class ExpansionsCSVMixin:
     # fields the API doesn't show, so the CSV doesn't list them either
     CSV_LEFT_OUT = ('supplements_used', 'reserved_codes')
 
+    @classmethod
+    def get_csv_columns(cls):
+        """{field attname: its column}, as a values() export named them: a field's verbose name, an FK's attname; but
+        those the API doesn't show (CSV_LEFT_OUT)"""
+        return {
+            field.attname: field.verbose_name if field.attname == field.name else field.attname
+            for field in Expansion._meta.concrete_fields  # pylint: disable=protected-access
+            if field.name not in cls.CSV_LEFT_OUT}
+
+    def get_csv_headers(self):
+        return list(self.get_csv_columns().values())
+
     def get_csv_rows(self, queryset):
-        """The expansions' fields as values() gives them, but those the API doesn't show (CSV_LEFT_OUT)"""
-        fields = queryset.model._meta.concrete_fields  # pylint: disable=protected-access
-        return queryset.values(*(field.attname for field in fields if field.name not in self.CSV_LEFT_OUT))
+        """A row of its columns per expansion, read once, with the parameters and unresolved versions the reader may
+        see, as the JSON has them"""
+        access = ValueSetViewAccess(self.request.user)
+        columns = self.get_csv_columns()
+        rows = []
+        for expansion in queryset.select_related('collection_version'):
+            row = {column: getattr(expansion, attname) for attname, column in columns.items()}
+            row[columns['parameters']] = expansion.get_parameters_for(access)
+            row[columns['unresolved_repo_versions']] = expansion.get_unresolved_repo_versions_for(access.user)
+            rows.append(row)
+        return rows
 
     def get_csv_field_serializers(self):
         access = ValueSetViewAccess(self.request.user)
-        return {'health': lambda value: str(get_health_for(value, access)),
-                'deleted_locked_repo_versions': lambda value: str(get_deleted_locks_for(value, access))}
+        columns = self.get_csv_columns()
+        return {columns['health']: lambda value: str(get_health_for(value, access)),
+                columns['deleted_locked_repo_versions']: lambda value: str(get_deleted_locks_for(value, access))}
 
 
 class CollectionVersionExpansionsView(ExpansionsCSVMixin, CollectionBaseView, ListWithHeadersMixin, CreateAPIView):
