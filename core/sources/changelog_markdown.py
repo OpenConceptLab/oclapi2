@@ -41,6 +41,7 @@ class ChangelogMarkdownGenerator:
                 "new": {"id": {"id": "...", "display_name": "...", "names": [...], ...}},
                 "removed": {...},
                 "changed_retired": {...},
+                "changed_unretired": {...},
                 "changed_major": {...},
                 "changed_minor": {...},
                 "changed_mappings_only": {...},
@@ -51,6 +52,10 @@ class ChangelogMarkdownGenerator:
             },
         }
     """
+
+    # The changed concepts whose prev_* details show what else changed
+    CHANGED_KEYS = ('changed_retired', 'changed_unretired', 'changed_major', 'changed_minor')
+    RETIRED_MARK = ' *(retired)*'
 
     def __init__(self, changelog_data, default_locale='en'):
         self.data = changelog_data
@@ -76,11 +81,11 @@ class ChangelogMarkdownGenerator:
         rendering so a low-verbosity input still yields a useful document
         (Summary + Added/Removed/Retired/Updated lists) rather than an empty one.
         """
-        for key in ('new', 'changed_major', 'changed_minor', 'removed', 'changed_retired'):
+        for key in ('new', 'changed_major', 'changed_minor', 'removed', 'changed_retired', 'changed_unretired'):
             for info in (self.concepts.get(key) or {}).values():
                 if info.get('names') is not None or info.get('prev_names') is not None:
                     return True
-        for key in ('changed_major', 'changed_minor', 'new'):
+        for key in (*self.CHANGED_KEYS, 'new'):
             for m in (self.mappings.get(key) or {}).values():
                 if self._mapping_is_enriched(m):
                     return True
@@ -133,7 +138,8 @@ class ChangelogMarkdownGenerator:
     def _visible_changed(self, items):
         """Filter out checksum-only changes when enriched data lets us detect them."""
         return (
-            {cid: info for cid, info in items.items() if self._changed_axes(info)}
+            {cid: info for cid, info in items.items()
+             if self._changed_axes(info) or not ('prev_names' in info or 'prev_descriptions' in info)}
             if self.is_enriched else items
         )
 
@@ -182,12 +188,11 @@ class ChangelogMarkdownGenerator:
         v1_mappings = self._v1_meta.get('mappings', 0)
         v2_mappings = self._v2_meta.get('mappings', 0)
 
-        concepts_added   = len(self.concepts.get('new') or {})
-        # "Removed" in the overview encompasses both hard-removes and retirements.
-        concepts_removed = (
-            len(self.concepts.get('removed') or {}) +
-            len(self.concepts.get('changed_retired') or {})
-        )
+        # The overview counts active concepts, as its version columns do: "Added" are active additions and
+        # unretirements; "Removed", removals of active concepts and retirements.
+        concepts = self.concepts
+        concepts_added = self._count_active(concepts.get('new')) + len(concepts.get('changed_unretired') or {})
+        concepts_removed = self._count_active(concepts.get('removed')) + len(concepts.get('changed_retired') or {})
         concepts_changed = (
             len(self.concepts.get('changed_major') or {}) +
             len(self.concepts.get('changed_minor') or {}) +
@@ -209,18 +214,24 @@ class ChangelogMarkdownGenerator:
                 f'| {concepts_removed:,} | {concepts_changed:,} |'
             ),
             (
-                f'| Mappings | {v1_mappings:,} | {v2_mappings:,} | {len(mappings_added):,} '
-                f'| {len(mappings_removed):,} | {len(mappings_changed):,} |'
+                # active mappings, as for concepts; their retirements and returns are changes
+                f'| Mappings | {v1_mappings:,} | {v2_mappings:,} | {self._count_active(mappings_added):,} '
+                f'| {self._count_active(mappings_removed):,} | {len(mappings_changed):,} |'
             ),
             '',
             '---',
         ]
         return '\n'.join(lines)
 
+    @staticmethod
+    def _count_active(rows):
+        return sum(1 for row in (rows or {}).values() if not row.get('retired'))
+
     def _summary_table(self):
         concepts_new           = len(self.concepts.get('new') or {})
         concepts_removed       = len(self.concepts.get('removed') or {})
         concepts_retired       = len(self.concepts.get('changed_retired') or {})
+        concepts_unretired     = len(self.concepts.get('changed_unretired') or {})
         concepts_major         = len(self.concepts.get('changed_major') or {})
         concepts_minor         = len(self.concepts.get('changed_minor') or {})
         concepts_mappings_only = len(self.concepts.get('changed_mappings_only') or {})
@@ -244,6 +255,10 @@ class ChangelogMarkdownGenerator:
             (
                 f'| Retired concepts | {concepts_retired:,} | Concepts flagged as retired — '
                 'kept for reference but no longer recommended for use. |'
+            ),
+            (
+                f'| Unretired concepts | {concepts_unretired:,} | Concepts retired in the older version '
+                'and in use again in this one. |'
             ),
             (
                 f'| Major changes | {concepts_major:,} | Changes to the core definition of a concept: '
@@ -294,6 +309,8 @@ class ChangelogMarkdownGenerator:
             subs.append(('Removed', 'concepts-removed'))
         if self.concepts.get('changed_retired'):
             subs.append(('Retired', 'concepts-retired'))
+        if self.concepts.get('changed_unretired'):
+            subs.append(('Unretired', 'concepts-unretired'))
         if self._visible_changed(self.concepts.get('changed_major') or {}):
             subs.append(('Updated (Major)', 'concepts-updated-major'))
         if self._visible_changed(self.concepts.get('changed_minor') or {}):
@@ -355,6 +372,7 @@ class ChangelogMarkdownGenerator:
         added = self.concepts.get('new') or {}
         removed = self.concepts.get('removed') or {}
         retired = self.concepts.get('changed_retired') or {}
+        unretired = self.concepts.get('changed_unretired') or {}
         changed_major = self.concepts.get('changed_major') or {}
         changed_minor = self.concepts.get('changed_minor') or {}
 
@@ -366,6 +384,7 @@ class ChangelogMarkdownGenerator:
             added=len(added),
             removed=len(removed),
             retired=len(retired),
+            unretired=len(unretired),
             changed=len(visible_major) + len(visible_minor),
         )
 
@@ -382,7 +401,10 @@ class ChangelogMarkdownGenerator:
             parts += self._concept_table(removed, version_uri=v1_uri)
         if retired:
             parts += ['', self._anchor('concepts-retired'), '### Retired', '']
-            parts += self._concept_table(retired, version_uri=v2_uri)
+            parts += self._concept_table(retired, version_uri=v2_uri, mark_retired=False)
+        if unretired:
+            parts += ['', self._anchor('concepts-unretired'), '### Unretired', '']
+            parts += self._concept_table(unretired, version_uri=v2_uri)
         if visible_major:
             parts += ['', self._anchor('concepts-updated-major'), '### Updated (Major)', '']
             parts += self._concept_table(
@@ -399,7 +421,8 @@ class ChangelogMarkdownGenerator:
         parts += ['', '---']
         return '\n'.join(parts)
 
-    def _concept_table(self, concepts_dict, show_changes=False, axes_as_links=False, version_uri=None):
+    def _concept_table(  # pylint: disable=too-many-arguments
+            self, concepts_dict, show_changes=False, axes_as_links=False, version_uri=None, mark_retired=True):
         if show_changes:
             rows = [
                 '| Concept ID | Display Name | Concept Class | Changed |',
@@ -411,7 +434,9 @@ class ChangelogMarkdownGenerator:
                 '|-----------:|-------------|---------------|',
             ]
         for concept_id, info in concepts_dict.items():
-            display = info.get('display_name') or ''
+            display = self._escape(info.get('display_name') or '')
+            if mark_retired and info.get('retired'):
+                display += self.RETIRED_MARK
             concept_class = info.get('concept_class') or ''
             link = self._concept_link(concept_id, version_uri)
             if show_changes:
@@ -422,10 +447,10 @@ class ChangelogMarkdownGenerator:
                 )
                 changed_str = ', '.join(axes) if axes else '—'
                 rows.append(
-                    f'| {link} | {self._escape(display)} | {self._escape(concept_class)} | {changed_str} |'
+                    f'| {link} | {display} | {self._escape(concept_class)} | {changed_str} |'
                 )
             else:
-                rows.append(f'| {link} | {self._escape(display)} | {self._escape(concept_class)} |')
+                rows.append(f'| {link} | {display} | {self._escape(concept_class)} |')
         return rows
 
     @staticmethod
@@ -486,12 +511,15 @@ class ChangelogMarkdownGenerator:
                 return f'[{label}](#{section})'
             return label
 
+        # Names and descriptions are compared only when the older revision's are known
         # Default-locale names → Names section
-        if self._names_changed(info.get('prev_names') or [], info.get('names') or [], self.default_locale):
+        names_known = 'prev_names' in info
+        if names_known and self._names_changed(info['prev_names'] or [], info.get('names') or [], self.default_locale):
             axes.append(_link('Names', 'names'))
 
         # Non-default-locale names → Translations section
-        if self._names_changed(info.get('prev_names') or [], info.get('names') or [], self.default_locale, invert=True):
+        if names_known and self._names_changed(
+                info['prev_names'] or [], info.get('names') or [], self.default_locale, invert=True):
             axes.append(_link('Translations', 'translations'))
 
         # Descriptions
@@ -503,7 +531,7 @@ class ChangelogMarkdownGenerator:
             (d.get('type'), d.get('locale'), d.get('description'))
             for d in info.get('descriptions') or []
         )
-        if prev_descs != curr_descs:
+        if 'prev_descriptions' in info and prev_descs != curr_descs:
             axes.append(_link('Descriptions', 'descriptions'))
 
         # Metadata (class or datatype changed) — no dedicated section
@@ -605,8 +633,10 @@ class ChangelogMarkdownGenerator:
                     removed_rows.append(row_tuple(concept_id, n.get('name'), n.get('type'), n.get('locale'), v1_uri))
 
         # Compare prev vs current names for changed concepts
-        for key in ('changed_major', 'changed_minor'):
+        for key in self.CHANGED_KEYS:
             for concept_id, info in (self.concepts.get(key) or {}).items():
+                if 'prev_names' not in info:  # its older revision's names aren't known
+                    continue
                 prev_names = [n for n in (info.get('prev_names') or []) if matches_locale(n)]
                 curr_names = [n for n in (info.get('names') or []) if matches_locale(n)]
 
@@ -744,8 +774,10 @@ class ChangelogMarkdownGenerator:
                 first = False
                 removed_rows.append((link, desc.get('description', ''), desc.get('type', ''), desc.get('locale', '')))
 
-        for key in ('changed_major', 'changed_minor'):
+        for key in self.CHANGED_KEYS:
             for concept_id, info in (self.concepts.get(key) or {}).items():
+                if 'prev_descriptions' not in info:  # its older revision's descriptions aren't known
+                    continue
                 prev_descs = info.get('prev_descriptions') or []
                 curr_descs = info.get('descriptions') or []
                 prev_map = {(d.get('type'), d.get('locale')): d.get('description', '') for d in prev_descs}
@@ -883,8 +915,10 @@ class ChangelogMarkdownGenerator:
             normalized['from_concept'] = from_concept
         return normalized
 
-    def _add_mapping_to_collection(self, collection, mapping, mapping_id=None, from_concept=None):
+    def _add_mapping_to_collection(  # pylint: disable=too-many-arguments
+            self, collection, mapping, mapping_id=None, from_concept=None, change=None):
         normalized = self._normalize_mapping(mapping, mapping_id=mapping_id, from_concept=from_concept)
+        normalized['change'] = change
         key = normalized.get('id') and f'{normalized.get("source") or ""}{normalized["id"]}' or (
             f'{from_concept or ""}:{normalized.get("to_source") or ""}:'
             f'{normalized.get("to_concept") or ""}:{normalized.get("map_type") or ""}'
@@ -912,15 +946,10 @@ class ChangelogMarkdownGenerator:
         added, removed, changed = {}, {}, {}
         collections = {'added': added, 'removed': removed, 'changed': changed}
 
-        for change_key, bucket in (
-            ('new', added),
-            ('removed', removed),
-            ('changed_major', changed),
-            ('changed_minor', changed),
-            ('changed_retired', changed),
-        ):
+        for change_key in ('new', 'removed', 'changed_major', 'changed_minor', 'changed_retired', 'changed_unretired'):
+            bucket = collections[self._mapping_bucket_for(change_key)]
             for mapping_id, mapping in (self.mappings.get(change_key) or {}).items():
-                self._add_mapping_to_collection(bucket, mapping, mapping_id=mapping_id)
+                self._add_mapping_to_collection(bucket, mapping, mapping_id=mapping_id, change=change_key)
 
         for concepts in self.concepts.values():
             if not isinstance(concepts, dict):
@@ -930,7 +959,7 @@ class ChangelogMarkdownGenerator:
                     bucket = collections[self._mapping_bucket_for(change_key)]
                     for mapping_id, mapping in self._mapping_items(mapping_list):
                         self._add_mapping_to_collection(
-                            bucket, mapping, mapping_id=mapping_id, from_concept=concept_id
+                            bucket, mapping, mapping_id=mapping_id, from_concept=concept_id, change=change_key
                         )
 
         self._mapping_collections_cache = added, removed, changed
@@ -952,18 +981,23 @@ class ChangelogMarkdownGenerator:
 
         _, _, changed = self._mapping_collections()
         rows = []
+        fields = ('to_concept', 'to_source', 'map_type')
         for m in changed.values():
-            updated = self._inline_mapping(m.get('to_concept'), m.get('to_source'), m.get('map_type'))
-            prev_to = m.get('prev_to_concept')
-            prev_source = m.get('prev_to_source')
-            prev_map_type = m.get('prev_map_type')
-            has_prev = prev_to is not None or prev_source is not None or prev_map_type is not None
-            previous = self._inline_mapping(
-                m.get('to_concept') if prev_to is None else prev_to,
-                m.get('to_source') if prev_source is None else prev_source,
-                m.get('map_type') if prev_map_type is None else prev_map_type,
-            )
-            if (has_prev or self.is_enriched) and previous == updated:
+            known = m.get('to_concept') or m.get('map_type')  # else only its id is known, and its row stays
+            if known:
+                updated = self._inline_mapping(*(m.get(field) for field in fields))
+                # a prev_* field that is there is the older value, even when it's null
+                previous = self._inline_mapping(*(
+                    m[f'prev_{field}'] if f'prev_{field}' in m else m.get(field) for field in fields))
+            else:
+                updated = previous = self._escape(m.get('id'))
+            has_prev = any(m.get(f'prev_{field}') is not None for field in fields)
+            # a mapping's retirement or return shows though its target is the same
+            if m.get('change') == 'changed_unretired' or (m.get('retired') and m.get('change') != 'changed_retired'):
+                previous += self.RETIRED_MARK
+            if m.get('retired'):
+                updated += self.RETIRED_MARK
+            if known and (has_prev or self.is_enriched) and previous == updated:
                 continue
             rows.append((m.get('from_concept'), previous, updated))
 
@@ -1056,10 +1090,10 @@ class ChangelogMarkdownGenerator:
         ]
         make_link = self._from_link_builder(version_uri)
         for m in mappings_dict.values():
-            rows.append(
-                f'| {make_link(m.get("from_concept"))} '
-                f'| {self._inline_mapping(m.get("to_concept"), m.get("to_source"), m.get("map_type"))} |'
-            )
+            mapping = self._inline_mapping(m.get('to_concept'), m.get('to_source'), m.get('map_type')) if (
+                m.get('to_concept') or m.get('map_type')) else self._escape(m.get('id'))  # only its id is known
+            mark = self.RETIRED_MARK if m.get('retired') else ''
+            rows.append(f'| {make_link(m.get("from_concept"))} | {mapping}{mark} |')
         return rows
 
     def _mappings_updated_table(self, changed_rows, version_uri=None):
@@ -1078,7 +1112,7 @@ class ChangelogMarkdownGenerator:
     # ------------------------------------------------------------------
 
     def _has_concepts(self):
-        for key in ('new', 'removed', 'changed_retired', 'changed_major', 'changed_minor'):
+        for key in ('new', 'removed', 'changed_retired', 'changed_unretired', 'changed_major', 'changed_minor'):
             if self.concepts.get(key):
                 return True
         return False
@@ -1093,7 +1127,7 @@ class ChangelogMarkdownGenerator:
 
     @staticmethod
     def _static_highlight(  # pylint: disable=too-many-arguments
-        section, added=0, removed=0, changed=0, updated=0, retired=0, extra=None
+        section, added=0, removed=0, changed=0, updated=0, retired=0, extra=None, unretired=0
     ):
         """
         Returns a short descriptive string for a changelog section.
@@ -1111,6 +1145,8 @@ class ChangelogMarkdownGenerator:
             parts.append(f'{removed:,} removal{"s" if removed != 1 else ""}')
         if retired:
             parts.append(f'{retired:,} retirement{"s" if retired != 1 else ""}')
+        if unretired:
+            parts.append(f'{unretired:,} unretirement{"s" if unretired != 1 else ""}')
         summary = ', '.join(parts) if parts else 'No changes'
         if extra:
             summary += f'. {extra}.'

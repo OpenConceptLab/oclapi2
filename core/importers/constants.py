@@ -20,3 +20,4 @@ DEFERRED_INDEX_REJECTED_RETRY_SECONDS = 20 * 60  # a row whose writes Elasticsea
 DEFERRED_INDEX_FLAGS_SECONDS = 10 * 60  # how often a run in the window updates the latest flags between rows
 DEFERRED_INDEX_RUN_SECONDS = 5 * 60  # how long a run indexes before it queues the next, so other indexing gets in
 DEFERRED_INDEX_BEAT_SECONDS = 10 * 60  # between runs from beat, as core/celery.py schedules them
+DEFERRED_INDEX_QUEUED_SECONDS = 6 * 60 * 60  # longest a queued run keeps beat's next ones out, if it's lost

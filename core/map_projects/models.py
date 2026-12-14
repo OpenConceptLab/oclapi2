@@ -523,6 +523,16 @@ class AutomatchRun(BaseModel):
     def calculate_uri(self):
         return f"/auto-match-runs/{self.id or generate_temp_version()}/"
 
+    @property
+    def max_rerun_rows(self):
+        """Most rows a re-run of this run may declare: the fewest rows of any run up its parent chain."""
+        rows, run, seen = self.intended_rows, self.parent_run, {self.id}
+        while run and run.id not in seen:
+            rows = min(rows, run.intended_rows)
+            seen.add(run.id)
+            run = run.parent_run
+        return rows
+
     # A run the client never closed, e.g. its tab closed before the create
     # response arrived. The Mapper PATCHes a run only when it ends, so this must
     # outlast the longest run.
