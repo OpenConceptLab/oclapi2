@@ -73,6 +73,27 @@ class SettingsSecretKeyTest(SimpleTestCase):
         self.assertEqual(result.stdout.strip().splitlines()[-1], settings.DEV_SECRET_KEY)
 
 
+class SettingsEsSyncTest(SimpleTestCase):
+    @staticmethod
+    def get_es_sync(**env):
+        base = {key: value for key, value in os.environ.items() if key not in ['SECRET_KEY', 'ENVIRONMENT', 'ES_SYNC']}
+        result = subprocess.run(
+            [sys.executable, '-c', 'import core.settings as s; print(s.ES_SYNC)'],
+            cwd=BASE_DIR, env={**base, **env}, capture_output=True, text=True, timeout=120, check=True)
+        return result.stdout.strip().splitlines()[-1]
+
+    def test_follows_the_environment_when_unset(self):
+        self.assertEqual(self.get_es_sync(ENVIRONMENT='production', SECRET_KEY='a-unique-key'), 'True')
+        self.assertEqual(self.get_es_sync(ENVIRONMENT='production', SECRET_KEY='a-unique-key', ES_SYNC=''), 'True')
+        self.assertEqual(self.get_es_sync(ENVIRONMENT='ci'), 'False')
+
+    def test_overrides_the_environment_when_set(self):
+        production = {'ENVIRONMENT': 'production', 'SECRET_KEY': 'a-unique-key'}
+        self.assertEqual(self.get_es_sync(**production, ES_SYNC='false'), 'False')
+        self.assertEqual(self.get_es_sync(ENVIRONMENT='ci', ES_SYNC='true'), 'True')
+        self.assertEqual(self.get_es_sync(ENVIRONMENT='ci', ES_SYNC='TRUE'), 'True')
+
+
 class StartScriptsTest(SimpleTestCase):
     SCRIPTS = ['startup.sh', 'start_celery_worker.sh', 'start_celery_beat.sh', 'start_flower.sh']
 

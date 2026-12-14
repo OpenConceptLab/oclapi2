@@ -72,6 +72,10 @@ if IS_DEV_ENV:
 else:
     ENABLE_THROTTLING = os.environ.get('ENABLE_THROTTLING', False) in ['true', 'True', 'TRUE', True]
 
+# When set, ES_SYNC overrides the environment's default, e.g. for Celery workers
+if os.environ.get('ES_SYNC', '').strip():
+    ES_SYNC = os.environ['ES_SYNC'].strip().lower() == 'true'
+
 
 def get_set_from_env(name):
     """Return a trimmed set for comma-separated environment variables."""
