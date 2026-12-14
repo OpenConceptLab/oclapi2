@@ -141,6 +141,14 @@ class RepairSourceVersionCountsTest(OCLTestCase):
         self.assertEqual(batches, [ids[0:2], ids[2:4], ids[4:6]])
         self.assertIn('"versions": 6', totals)
 
+        batches.clear()
+        with patch('core.common.management.commands.repair_source_version_counts.id_batches', record_batches):
+            stale, totals = self.run_command(all=True, start_after_id=ids[0], limit=1)
+
+        self.assertEqual([entry['id'] for entry in stale], [ids[1]])
+        self.assertEqual(batches, [[ids[1]]])  # a batch no bigger than the limit
+        self.assertIn('"versions": 1', totals)
+
         stale, totals = self.run_command(all=True, start_after_id=ids[0], limit=3)
 
         self.assertEqual([entry['id'] for entry in stale], ids[1:4])
