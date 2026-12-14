@@ -422,7 +422,7 @@ class ResolvedVersionsTest(VersionAnswersTestCase):
     def test_added_to_an_auto_generated_expansion(self):
         """It reuses what its references were saved with, except where a parameter decides their version"""
         auto = ExpansionFactory(
-            collection_version=self.collection, mnemonic='autoexpand-HEAD', parameters=FORCED)
+            collection_version=self.collection, mnemonic='autoexpand-HEAD', parameters=FORCED, is_automatic=True)
         Collection.objects.filter(id=self.collection.id).update(expansion_uri=auto.uri)
         reference = self.add(system=CODE_SYSTEM, version='1.2.0')
         self.assertEqual(self.members(), {'code1', 'code2'})

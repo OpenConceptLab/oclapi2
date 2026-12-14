@@ -685,10 +685,23 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 list(expansion.mappings.values_list('id', flat=True)))
         return True
 
-    def has_default_in_place_of(self, expansion):
-        """Its default is another expansion, not abandoned: what an earlier seed made in place of an abandoned one"""
+    def get_reusable_automatic_expansion(self):
+        """Its automatic expansion, by whatever name, if it can be reused (is_reusable_as_automatic); its default first,
+        else the newest. Read under lock_for_new_expansion, so one is made only when none can be"""
+        expansions = self.expansions.filter(
+            models.Q(is_automatic=True) | models.Q(
+                is_automatic__isnull=True, mnemonic=Expansion.get_auto_expand_mnemonic(self.version)),
+            is_active=True).order_by('-id')
+        reusable = [expansion for expansion in expansions if expansion.is_reusable_as_automatic]
+        default = next((expansion for expansion in reusable if expansion.uri == self.expansion_uri), None)
+        return default or (reusable[0] if reusable else None)
+
+    def has_default_to_replace(self):
+        """No default, or one not to keep: a build maybe never queued, or an automatic expansion not to reuse. A
+        request-made default that can stand is kept"""
         default = self.expansion
-        return bool(default) and default.id != expansion.id and not default.is_build_abandoned
+        return not default or default.is_build_abandoned or (
+            default.is_auto_generated and not default.is_reusable_as_automatic)
 
     def seed_from_head_expansion_in_snapshot(self, is_outermost, lock=True):
         """References, parameters and locks read from HEAD in one transaction, so all come from the same HEAD state"""
@@ -699,11 +712,10 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             self.lock_for_new_expansion()  # a seed running at the same time finds this one's expansion
             self.refresh_from_db(fields=['expansion_uri'])  # under the lock: a default another seed set meanwhile
             mnemonic = Expansion.get_auto_expand_mnemonic(self.version)
+            expansion = self.get_reusable_automatic_expansion()
+            if expansion:
+                return expansion
             existing = self.expansions.filter(mnemonic=mnemonic).first()
-            if existing and not existing.is_build_abandoned:
-                return existing
-            if existing and self.has_default_in_place_of(existing):
-                return self.expansion
             head = self.head
             head_expansion = Expansion.objects.filter(uri=head.expansion_uri).first() if head.expansion_uri else None
             if not existing or not self.references.exists():  # what made the existing one may have seeded them
@@ -718,7 +730,7 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 # one not to reuse (take_mnemonic) keeps its name, so this one is named by its id
                 mnemonic=generate_temp_version() if existing else mnemonic, collection_version=self,
                 parameters=parameters, built_with=VERSION_EXPANSION_LOCK if lock else VERSION_EXPANSION_LATEST,
-                created_by_id=self.created_by_id, updated_by_id=self.created_by_id,
+                created_by_id=self.created_by_id, updated_by_id=self.created_by_id, is_automatic=True,
                 # built under HEAD's locks, so it stands on HEAD's deleted ones too
                 deleted_locked_repo_versions=list(get(head_expansion, 'deleted_locked_repo_versions') or [])
                 if lock else [],
@@ -735,7 +747,7 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 # system-version doesn't reach value sets, so they start from HEAD's value set lock
                 expansion.evaluated_collection_versions.set(
                     head_expansion.evaluated_collection_versions.filter(is_active=True))
-            if not self.expansion_uri or (existing and self.expansion_uri == existing.uri):
+            if self.has_default_to_replace():
                 self.expansion_uri = expansion.uri
                 self.save()
             references = list(self.references.all())
@@ -3536,6 +3548,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     evaluated_again = models.JSONField(null=True, blank=True)
     # when the build it's processing for was known to be queued (record_build_queued); cleared as a build starts or ends
     build_queued_at = models.DateTimeField(null=True, blank=True)
+    # True: the system made it for its version. False: a request did. Null: made before this was recorded
+    is_automatic = models.BooleanField(null=True, blank=True)
     SEPARATELY_WRITTEN_FIELDS = (
         *HEALTH_FIELDS, 'deleted_locked_repo_versions', 'build_failed_at', 'versions_apart', 'build_queued_at',
         'built_under_fhir_rules', 'evaluated_again')
@@ -3546,7 +3560,18 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     @property
     def is_auto_generated(self):
-        return self.mnemonic == self.auto_generated_mnemonic
+        """Made for its version by the system, whatever it's named (is_automatic). One made before that was recorded:
+        named as its version's automatic expansion, with parameters one has"""
+        if self.is_automatic is not None:
+            return self.is_automatic
+        return self.mnemonic == self.auto_generated_mnemonic and self.has_automatic_parameters
+
+    @property
+    def has_automatic_parameters(self):
+        """The default parameters, or those version create's seed set from HEAD's (built_with), as an automatic
+        expansion has"""
+        parameters = ExpansionParameters.normalize_keys(self.parameters or {})
+        return bool(self.built_with) or not parameters or parameters == default_expansion_parameters()
 
     @property
     def auto_generated_mnemonic(self):
@@ -4876,6 +4901,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         claim_default = kwargs.pop('claim_default', False)
         auto_mnemonic = kwargs.pop('auto_mnemonic', None)
         expansion = cls(**kwargs)
+        expansion.is_automatic = bool(auto_mnemonic)
         builds_now = get(settings, 'TEST_MODE', False) or sync
         # a seed's build is recorded as queued under this lock, however it's queued: another seed waits for that record,
         # or for this one to be gone. The toggle is read inside it, so seeds on either side of a switch take turns too
@@ -4929,24 +4955,22 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         version.lock_for_new_expansion()
         expansions = Expansion.objects.filter(collection_version_id=version.id)
         if auto_mnemonic:
-            existing = expansions.filter(mnemonic=auto_mnemonic).first()
-            if existing and existing.is_reusable_as_automatic:
-                return existing
-            if not existing:
+            reusable = version.get_reusable_automatic_expansion()
+            if reusable:
+                return reusable
+            if not expansions.filter(mnemonic=auto_mnemonic).exists():
                 self.mnemonic = auto_mnemonic
-            # else not one to reuse (a request named so before the name was the seed's, or a build maybe never
-            # queued), so this one is named by its id
+            # else held by one not to reuse (a request named so before the name was the seed's, or a build maybe
+            # never queued), so this one is named by its id
         if self.mnemonic and expansions.filter(mnemonic=self.mnemonic).exists():
             raise ValidationError({'mnemonic': [EXPANSION_MNEMONIC_TAKEN.format(self.mnemonic)]})
         return None
 
     @property
     def is_reusable_as_automatic(self):
-        """Active with the automatic expansion's parameters; still building only if that build is recorded as queued
-        (record_build_queued), else it may never have been"""
-        parameters = ExpansionParameters.normalize_keys(self.parameters or {})
-        return self.is_active and (not parameters or parameters == default_expansion_parameters()) and (
-            not self.is_build_abandoned)
+        """Its version's automatic expansion (is_auto_generated), active; still building only if that build is recorded
+        as queued (record_build_queued), else it may never have been"""
+        return self.is_active and self.is_auto_generated and not self.is_build_abandoned
 
     @property
     def is_build_abandoned(self):
@@ -5003,7 +5027,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             raise PermissionDenied()
         expansion = cls(
             collection_version=collection_version, parameters=parameters or {}, mnemonic=generate_temp_version(),
-            created_by=collection_version.updated_by, updated_by=collection_version.updated_by,
+            created_by=collection_version.updated_by, updated_by=collection_version.updated_by, is_automatic=False,
             built_with=locks_of.built_with if locks_of else None,
             # which of its system-version entries fall back (system_versions_that_fall_back)
             unresolved_repo_versions=locks_of.unresolved_by_parameters if locks_of else [])
