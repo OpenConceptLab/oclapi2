@@ -162,6 +162,8 @@ CANONICAL_URL_REQUEST_PARAM = 'canonicalUrl'
 SAME_STANDARD_CHECKSUM_ERROR = 'No changes detected. Standard checksum is same as last version.'
 # Docs per bulk request when (re)indexing or syncing a repo's resources (batch_index_full, sync_concept_vectors)
 INDEX_BATCH_SIZE = 500
+# Redis priority of an import's bulk indexing on the indexing queue: its workers take every message without one first
+BULK_INDEXING_PRIORITY = 9
 
 VERIFICATION_FIELDS = {'verified_at', 'process', 'hash'}
 VERIFICATION_VERIFIED_AT_REGEX = r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?' \
