@@ -1623,6 +1623,44 @@ class SourceTest(OCLTestCase):
         resolved, _ = Source.resolve_reference_expression('/orgs/org/sources/source/')
         self.assertEqual(resolved.id, head.id)
 
+    def test_resolve_reference_expression_of_a_version_with_two_pipes_or_a_nul(self):
+        org = OrganizationFactory(mnemonic='org')
+        OrganizationSourceFactory(mnemonic='source', organization=org, canonical_url='https://source.org.com')
+        OrganizationSourceFactory(
+            mnemonic='source', organization=org, canonical_url='https://source.org.com', version='v1', released=True)
+        piped = OrganizationSourceFactory(
+            mnemonic='source', organization=org, canonical_url='https://source.org.com', version='v1|v2',
+            released=True)
+
+        # a | in a version is written %7C in a url, and a version given apart is as it is
+        for url, version in (
+                ('/orgs/org/sources/source/|v1%7Cv2', None), ('https://source.org.com|v1%7Cv2', None),
+                ('/orgs/org/sources/source/', 'v1|v2'), ('https://source.org.com', 'v1|v2')):
+            with self.subTest(url=url, version=version):
+                resolved, _ = Source.resolve_reference_expression(url, namespace='/orgs/org/', version=version)
+                self.assertEqual(resolved.id, piped.id)
+
+        for url, version in (
+                ('/orgs/org/sources/source/|v1|v2', None), ('https://source.org.com|v1|v2', None),
+                ('/orgs/org/sources/source/|%00', None), ('/orgs/org/sources/source/', 'v1%00'),
+                ('https://source.org.com|%00', None), ('/orgs/org/sources/source/v1/', '%00')):
+            with self.subTest(url=url, version=version):
+                resolved, _ = Source.resolve_reference_expression(url, version=version)
+                self.assertIsNone(resolved.id)
+                resolved, _ = Source.resolve_reference_expression(url, namespace='/orgs/org/', version=version)
+                self.assertIsNone(resolved.id)
+
+        # a url is compared as written: an escape in it isn't a NUL in a version
+        OrganizationSourceFactory(mnemonic='escaped', organization=org, canonical_url='https://x.org/cs%00')
+        escaped_v1 = OrganizationSourceFactory(
+            mnemonic='escaped', organization=org, canonical_url='https://x.org/cs%00', version='v1', released=True)
+        for url, version, expected in (
+                ('https://x.org/cs%00|v1', None, escaped_v1), ('https://x.org/cs%00', 'v1', escaped_v1),
+                ('/orgs/org/sources/escaped/|v1', None, escaped_v1), ('https://x.org/cs%00|%00', None, None)):
+            with self.subTest(url=url, version=version):
+                resolved, _ = Source.resolve_reference_expression(url, namespace='/orgs/org/', version=version)
+                self.assertEqual(resolved.id, expected.id if expected else None)
+
     def test_resolve_reference_expression_relative_url_of_a_retired_head_of_an_owner_named_like_a_resource(self):
         owner = OrganizationFactory(mnemonic='sources')
         OrganizationSourceFactory(mnemonic='source', organization=owner, retired=True)

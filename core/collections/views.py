@@ -1131,6 +1131,12 @@ class CollectionVersionExpansionsView(ExpansionsCSVMixin, CollectionBaseView, Li
             return []
         if not isinstance(value, str):
             return ['Must be a comma-separated string of canonical URLs (url|version) or repository version URLs.']
+        unreadable = Expansion.get_unreadable_system_version_entries(value)
+        if unreadable:
+            return [
+                f"Cannot read {entry}. Use at most one | (write a | in a version as %7C) and no NUL character."
+                for entry in unreadable
+            ]
         conflicts = Expansion.get_system_version_conflicts(
             value, Expansion.get_system_version_namespace(version.parent_url))
         return [
