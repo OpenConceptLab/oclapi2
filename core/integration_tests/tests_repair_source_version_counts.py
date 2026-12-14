@@ -3,8 +3,10 @@ from io import StringIO
 from unittest.mock import patch
 
 from django.core.management import call_command, CommandError
+from django.db.models import QuerySet
 
 from core.common.tests import OCLTestCase
+from core.common.utils import id_batches
 from core.concepts.tests.factories import ConceptFactory
 from core.mappings.tests.factories import MappingFactory
 from core.sources.models import Source
@@ -115,3 +117,38 @@ class RepairSourceVersionCountsTest(OCLTestCase):
             self.run_command()
         with self.assertRaises(CommandError):
             self.run_command(self.source.uri)  # HEAD
+
+    @patch('core.common.management.commands.repair_source_version_counts.BATCH_SIZE', 2)
+    @patch.object(QuerySet, 'iterator', side_effect=AssertionError('a server-side cursor'))
+    def test_all_walks_every_version_in_id_batches(self, _):
+        ids = [self.version.id] + [
+            OrganizationSourceFactory(
+                mnemonic='MySource', organization=self.source.organization, version=f'v{number}', released=True).id
+            for number in range(2, 7)
+        ]
+        Source.objects.filter(id__in=ids).update(active_concepts=5)  # each one stale, so each one is reported
+        batches = []
+
+        def record_batches(*args):
+            for batch in id_batches(*args):
+                batches.append(batch)
+                yield batch
+
+        with patch('core.common.management.commands.repair_source_version_counts.id_batches', record_batches):
+            stale, totals = self.run_command(all=True)
+
+        self.assertEqual([entry['id'] for entry in stale], ids)
+        self.assertEqual(batches, [ids[0:2], ids[2:4], ids[4:6]])
+        self.assertIn('"versions": 6', totals)
+
+        stale, totals = self.run_command(all=True, start_after_id=ids[0], limit=3)
+
+        self.assertEqual([entry['id'] for entry in stale], ids[1:4])
+        self.assertIn('"versions": 3', totals)
+
+        Source.objects.filter(id__in=ids[1:5]).update(active_concepts=1, active_mappings=1)
+        Source.objects.filter(id__in=[ids[0], ids[5]]).update(active_concepts=0, active_mappings=3)
+        stale, totals = self.run_command(all=True, only_zero=True, start_after_id=ids[0])
+
+        self.assertEqual([entry['id'] for entry in stale], [ids[5]])
+        self.assertIn('"versions": 1', totals)

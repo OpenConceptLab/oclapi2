@@ -1,15 +1,18 @@
 import json
 from collections import Counter
+from itertools import islice
 
 from django.core.management import BaseCommand, CommandError
 from django.db.models import Q
 
 from core.common.constants import HEAD
+from core.common.utils import id_batches
 from core.sources.models import Source
 
 FIELDS = ('active_concepts', 'active_mappings')
 # printed even when 0, so a dry run after --apply can show that nothing is left to change
 ZERO_TOTALS = ('versions', 'unchanged', 'stale', 'repaired', 'uncounted', 'skipped_processing')
+BATCH_SIZE = 500
 
 
 class Command(BaseCommand):
@@ -47,8 +50,8 @@ class Command(BaseCommand):
         if self.options['only_zero']:
             versions = versions.filter(Q(active_concepts=0) | Q(active_mappings=0))
         if self.options['all']:
-            versions = versions.filter(id__gt=self.options['start_after_id']).order_by('id')
-            return versions[:self.options['limit']] if self.options['limit'] else versions.iterator()
+            versions = versions.filter(id__gt=self.options['start_after_id'])
+            return islice(self.get_versions_in_batches(versions), self.options['limit'] or None)
         found = []
         for uri in self.options['uris']:
             version = versions.filter(uri=uri).first()
@@ -56,6 +59,12 @@ class Command(BaseCommand):
                 raise CommandError(f'No source version to check at {uri}')
             found.append(version)
         return found
+
+    @staticmethod
+    def get_versions_in_batches(versions):
+        # batches by id, not .iterator(): a server-side cursor doesn't survive PgBouncer's transaction pooling
+        for ids in id_batches(versions, BATCH_SIZE):
+            yield from versions.filter(id__in=ids).order_by('id')
 
     @staticmethod
     def get_actual_counts(version):
