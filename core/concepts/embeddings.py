@@ -14,6 +14,7 @@ from elasticsearch_dsl.connections import connections
 from pydash import get, compact, flatten
 
 from core.common.constants import INDEX_BATCH_SIZE
+from core.common.exceptions import BatchIndexingError
 from core.common.utils import encode_texts
 
 
@@ -135,7 +136,17 @@ class ConceptVectors:
         return [value] if value else []
 
 
-def sync_concept_vectors(version, parallel=True):
+def get_vector_sync_ids(version, before_id=None, limit=None):
+    """The ids of a repo version's concept rows, newest first: only those below before_id, and at most limit."""
+    from core.concepts.models import Concept
+    queryset = Concept.sources.through.objects.filter(source_id=version.id)
+    if before_id is not None:
+        queryset = queryset.filter(concept_id__lt=before_id)
+    queryset = queryset.order_by('-concept_id').values_list('concept_id', flat=True)
+    return list(queryset[:limit] if limit else queryset)
+
+
+def sync_concept_vectors(version, parallel=True, ids=None):
     """
     Gives a repo version's concept docs the vectors they need, and leaves every other doc alone:
     - a doc that needs vectors and has none is rebuilt, which embeds it (reusing what it can);
@@ -144,7 +155,8 @@ def sync_concept_vectors(version, parallel=True):
       vectors another semantic version (HEAD included) still uses.
     Checks INDEX_BATCH_SIZE rows at a time, from the flags as they are at that moment, after refreshing the index so
     that what an earlier sync wrote counts. Every batch is attempted, and a failed one fails the run (BatchIndexRun).
-    Returns the run's summary, plus the docs filled and stripped, and the vectors reused and texts encoded.
+    Returns the run's summary, plus the docs filled and stripped, and the vectors reused and texts encoded; a failed
+    run raises BatchIndexingError with that summary. `ids` limits it to those concept rows (VectorSyncRun's chunks).
 
     A doc written from flags read just before a change can land after that change's own sync has checked it, so
     every sync that a change queues runs once more a few minutes later (sync_source_concept_vectors).
@@ -160,8 +172,7 @@ def sync_concept_vectors(version, parallel=True):
     index_name = doc._index._name  # pylint: disable=protected-access
     run = BatchIndexRun(ConceptDocument)
     counts = {'filled': 0, 'stripped': 0}
-    ids = sorted(Concept.sources.through.objects.filter(
-        source_id=version.id).values_list('concept_id', flat=True), reverse=True)
+    ids = get_vector_sync_ids(version) if ids is None else ids
 
     def sync_batch(batch):
         batch_ids = set(batch)
@@ -182,4 +193,226 @@ def sync_concept_vectors(version, parallel=True):
     for start in range(0, len(ids), INDEX_BATCH_SIZE):
         run.attempt(start, ids[start:start + INDEX_BATCH_SIZE], sync_batch)
 
-    return {**run.finish(), **counts, 'vectors_reused': doc.vectors_reused, 'texts_encoded': doc.texts_encoded}
+    summary = {**run.summary, **counts, 'vectors_reused': doc.vectors_reused, 'texts_encoded': doc.texts_encoded}
+    try:
+        run.finish()
+    except BatchIndexingError as ex:
+        ex.summary = summary
+        raise
+    return summary
+
+
+class VectorSyncRun:
+    """
+    A repo version's vector sync, run as a chain of chunks of VECTOR_SYNC_CHUNK_SIZE concept rows, newest first, so
+    that no task holds an indexing worker for long (sync_source_concept_vectors_chunk). Each chunk is the run's
+    child, and queues the next one at bulk priority, so other indexing runs between them. The run's Task row, the one
+    sync_concept_vectors_async returns, stays STARTED until the last chunk ends: its summary sums every chunk's counts,
+    and 'chunks' says how many are done. Then it ends SUCCESS, or FAILURE if any batch failed, and queues the recheck.
+
+    - One run per version at a time: a sync queued while another runs waits for it (start).
+    - A chunk is sent in the same transaction that records the one before it, under the run's row lock, so a recorded
+      chunk always has its successor sent. The successor waits on that lock, then runs only if its row committed.
+    - Once the run hands off, its start delivered again writes nothing to it (HandOffTask), and the chunks write it
+      field by field under its row lock.
+    - Only the run's current child, its last, at the index the run is at, syncs and records: a chunk redelivered after
+      it recorded, or left from before a rerun, does nothing.
+    - A chunk that raises ends the run as failed; one whose worker was lost runs again, at most MAX_CHUNK_ATTEMPTS
+      times, and resumes where the run stopped.
+    """
+    MAX_CHUNK_ATTEMPTS = 3
+
+    def __init__(self, task):
+        self.task = task
+
+    @classmethod
+    def of(cls, task_id):
+        """The run whose Task row this is, or None without one (a sync called inline)."""
+        from core.tasks.models import Task
+        task = Task.objects.filter(id=task_id).first() if task_id else None
+        return cls(task) if task else None
+
+    @property
+    def source_id(self):
+        return get(self.task.args, '0')
+
+    @property
+    def recheck(self):
+        return get(self.task.args, '1', True) is not False
+
+    @property
+    def has_handed_off(self):
+        return 'chunks' in (self.task.summary or {})
+
+    def lock(self):
+        from core.tasks.models import Task
+        self.task = Task.objects.select_for_update().filter(id=self.task.id).first()
+        return self.task
+
+    def is_another_running(self):
+        """Whether another sync of this version has started its chunks and not ended."""
+        from celery.states import STARTED
+        from core.tasks.models import Task
+        return Task.objects.filter(
+            name__endswith=self.task.name.rsplit('.', 1)[-1], args__0=self.source_id, state=STARTED,
+            summary__has_key='chunks'
+        ).exclude(id=self.task.id).exists()
+
+    def start(self):
+        """
+        Queues the run's first chunk, unless another sync of this version is running: returns whether the run is on.
+        Each version's syncs start one at a time, so only one of two can see the other's start and pass it. A start
+        delivered again once the run handed off leaves the run to its chunks (resume_handoff).
+        """
+        from django.db import transaction
+        from core.sources.models import Source
+        with transaction.atomic():
+            Source.objects.select_for_update().filter(id=self.source_id).first()
+            if not self.lock():
+                return False
+            if self.has_handed_off:
+                self.resume_handoff()
+                return True
+            if self.is_another_running():
+                return False
+            self.task.summary = {'chunks': 0}
+            self.task.save(update_fields=['summary'])
+            self.queue_chunk(0)
+        return True
+
+    def resume_handoff(self):
+        """Its start ran again, which marked it STARTED: a run that had ended gets back the state it ended in."""
+        from celery.states import FAILURE, SUCCESS
+        if self.task.finished_at:
+            self.task.state = FAILURE if self.task.error_message else SUCCESS
+            self.task.save(update_fields=['state'])
+
+    def queue_chunk(self, index, before_id=None):
+        """
+        Sends the run's next chunk at bulk priority, as its child, inside the caller's transaction: the chunk's row
+        and the run's record of it commit together, or neither does. Raises when it can't be sent.
+        """
+        from core.common.constants import BULK_INDEXING_PRIORITY
+        from core.common.tasks import sync_source_concept_vectors_chunk
+        from core.tasks.models import Task
+        chunk = Task.new(
+            queue='indexing', user=self.task.created_by, name=sync_source_concept_vectors_chunk.__name__)
+        if not sync_source_concept_vectors_chunk.apply_async(
+                (self.task.id, index, before_id), task_id=chunk.id, queue='indexing', persist_args=True,
+                priority=BULK_INDEXING_PRIORITY):
+            raise RuntimeError('it could not be queued')
+        self.task.children = [*(self.task.children or []), chunk.id]
+        self.task.save(update_fields=['children'])
+
+    @staticmethod
+    def is_committed(run_id, chunk_id):
+        """
+        Whether a chunk's row committed. Whatever sent it holds the run's row lock until its transaction ends, so
+        taking that lock waits for the commit or the rollback, and the row is read after it.
+        """
+        from django.db import transaction
+        from core.tasks.models import Task
+        with transaction.atomic():
+            Task.objects.select_for_update().filter(id=run_id).first()
+            return Task.objects.filter(id=chunk_id).exists()
+
+    @classmethod
+    def run_chunk(cls, run_id, index, before_id, chunk_id):
+        """Syncs chunk `index`, the run's next rows below before_id, and records it (record)."""
+        run = cls.of(run_id)
+        if not run or not run.is_current(index, chunk_id):
+            return
+        attempts = cls.count_attempt(chunk_id)
+        if attempts > cls.MAX_CHUNK_ATTEMPTS:
+            run.record(index, chunk_id, None, None, RuntimeError(f'its worker was lost {attempts - 1} times'))
+            return
+        run.record(index, chunk_id, *run.sync_rows(before_id))
+
+    @staticmethod
+    def count_attempt(chunk_id):
+        """Counts one more start of this chunk's task on its Task row, and returns how many there have been."""
+        from django.db.models import F
+        from core.tasks.models import Task
+        Task.objects.filter(id=chunk_id).update(retry=F('retry') + 1)
+        return Task.objects.filter(id=chunk_id).values_list('retry', flat=True).first() or 1
+
+    def sync_rows(self, before_id):
+        """
+        Syncs the next VECTOR_SYNC_CHUNK_SIZE rows below before_id, recording their counts in the chunk's own Task too.
+        Returns those counts, where the next chunk starts (None after the last one), and the error that ends the run.
+        """
+        from core.common.tasks import batch_index_with_summary
+        from core.sources.models import Source
+        size = settings.VECTOR_SYNC_CHUNK_SIZE
+        source = Source.objects.filter(id=self.source_id).first()
+        if not source:
+            return None, None, RuntimeError(f'its repo version {self.source_id} was not found')
+        ids = get_vector_sync_ids(source, before_id, size + 1)
+        summary, error = None, None
+        try:
+            summary = batch_index_with_summary(sync_concept_vectors, source, ids=ids[:size]) if ids else None
+        except BatchIndexingError as ex:
+            summary = ex.summary
+            error = ex if ex.rejected else None  # ES refusing writes: the next chunks would only fail the same way
+        except Exception as ex:  # pylint: disable=broad-except
+            error = ex
+        return summary, ids[size - 1] if len(ids) > size else None, error
+
+    def is_current(self, index, chunk_id):
+        """Whether this chunk is the running run's last child, at the index the run is at."""
+        from celery.states import STARTED
+        return (
+            self.task.state == STARTED and get(self.task.summary, 'chunks') == index and
+            (self.task.children or [None])[-1] == chunk_id
+        )
+
+    def record(self, index, chunk_id, summary, next_before_id, error=None):  # pylint: disable=too-many-arguments
+        """
+        Adds chunk `index`'s counts to the run, then sends the next chunk, or, after the last one or an error, ends
+        the run and queues its recheck. Only the run's current chunk records (is_current); returns whether it did.
+        """
+        from django.db import transaction
+        with transaction.atomic():
+            if not self.lock() or not self.is_current(index, chunk_id):
+                return False
+            counts = {key: value for key, value in (self.task.summary or {}).items() if key != 'chunks'}
+            for key, value in (summary or {}).items():
+                if isinstance(value, (int, float)):
+                    counts[key] = counts.get(key, 0) + value
+            self.task.summary = {**counts, 'chunks': index + 1}
+            self.task.save(update_fields=['summary'])
+            if error is None and next_before_id is not None:
+                try:
+                    with transaction.atomic():
+                        self.queue_chunk(index + 1, next_before_id)
+                except Exception as ex:  # pylint: disable=broad-except
+                    self.end(index + 1, ex)
+            else:
+                self.end(index, error)
+        return True
+
+    def end(self, index, error=None):
+        from celery.states import FAILURE, SUCCESS
+        from django.utils import timezone
+        summary = self.task.summary
+        message = None
+        if error is not None:
+            message = f'Vector sync stopped at chunk {index + 1}: {error.__class__.__name__}: {str(error)[:1000]}'
+        elif summary.get('failed_batches'):
+            message = (f'Vector sync failed: {summary["failed_batches"]} of {summary["batches"]} batch(es) and '
+                       f'{summary["failed_docs"]} of {summary["docs"]} document(s) failed to index')
+        self.task.state = FAILURE if message else SUCCESS
+        self.task.error_message = message
+        self.task.finished_at = timezone.now()
+        self.task.save(update_fields=['state', 'error_message', 'finished_at'])
+        if self.recheck:
+            self.queue_recheck()
+
+    def queue_recheck(self):
+        from core.sources.models import Source
+        source = Source.objects.filter(id=self.source_id).first()
+        recheck = source.sync_concept_vectors_async(
+            recheck=False, countdown=settings.VECTOR_SYNC_RECHECK_SECONDS) if source else None
+        if recheck:
+            self.task.children = [*(self.task.children or []), recheck.id]
+            self.task.save(update_fields=['children'])

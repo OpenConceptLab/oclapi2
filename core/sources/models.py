@@ -18,7 +18,7 @@ from pydash import get, compact
 
 from core.collections.constants import HEALTH_RELEVANT_VERSION_FIELDS
 from core.common.checksums import VersionCompareMixin
-from core.common.constants import HEAD, LATEST, VERSION_UNCOPYABLE_EXTRAS
+from core.common.constants import HEAD, LATEST, VERSION_UNCOPYABLE_EXTRAS, BULK_INDEXING_PRIORITY
 from core.common.fields import URIField
 from core.common.models import ConceptContainerModel, on_commit_reaching_write
 from core.common.tasks import update_mappings_source, index_source_concepts, index_source_mappings, \
@@ -415,7 +415,8 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             task = Task.new(queue='indexing', user=self.updated_by, name=index_dropped_source_children.name,
                             args=args)
             try:
-                index_dropped_source_children.apply_async(args, task_id=task.id, queue='indexing', persist_args=True)
+                index_dropped_source_children.apply_async(
+                    args, task_id=task.id, queue='indexing', persist_args=True, priority=BULK_INDEXING_PRIORITY)
             except Exception as ex:  # pylint: disable=broad-except
                 task.state = FAILURE
                 task.finished_at = timezone.now()
