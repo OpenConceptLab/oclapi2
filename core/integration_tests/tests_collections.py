@@ -5800,7 +5800,10 @@ class CollectionVersionExpansionsViewTest(OCLAPITestCase):
                     'character.']}})
                 self.assertEqual(self.collection.expansions.count(), 0)
 
-        for index, entry in enumerate((f'{source.canonical_url}|1.0', f'{source.uri}|', f'{source.uri}|1.0')):
+        escaped = OrganizationSourceFactory(organization=source.organization, canonical_url='https://example.org/x%00')
+        for index, entry in enumerate((
+                f'{source.canonical_url}|1.0', f'{source.uri}|', f'{source.uri}|1.0', f'{escaped.canonical_url}|1.0',
+                escaped.canonical_url)):
             with self.subTest(entry=entry):
                 response = self.client.post(
                     self.collection.url + 'HEAD/expansions/',

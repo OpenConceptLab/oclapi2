@@ -1650,6 +1650,17 @@ class SourceTest(OCLTestCase):
                 resolved, _ = Source.resolve_reference_expression(url, namespace='/orgs/org/', version=version)
                 self.assertIsNone(resolved.id)
 
+        # a url is compared as written: an escape in it isn't a NUL in a version
+        OrganizationSourceFactory(mnemonic='escaped', organization=org, canonical_url='https://x.org/cs%00')
+        escaped_v1 = OrganizationSourceFactory(
+            mnemonic='escaped', organization=org, canonical_url='https://x.org/cs%00', version='v1', released=True)
+        for url, version, expected in (
+                ('https://x.org/cs%00|v1', None, escaped_v1), ('https://x.org/cs%00', 'v1', escaped_v1),
+                ('/orgs/org/sources/escaped/|v1', None, escaped_v1), ('https://x.org/cs%00|%00', None, None)):
+            with self.subTest(url=url, version=version):
+                resolved, _ = Source.resolve_reference_expression(url, namespace='/orgs/org/', version=version)
+                self.assertEqual(resolved.id, expected.id if expected else None)
+
     def test_resolve_reference_expression_relative_url_of_a_retired_head_of_an_owner_named_like_a_resource(self):
         owner = OrganizationFactory(mnemonic='sources')
         OrganizationSourceFactory(mnemonic='source', organization=owner, retired=True)

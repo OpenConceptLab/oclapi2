@@ -4628,9 +4628,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if version.versioned_object_url in named:
                 continue
             named.add(version.versioned_object_url)
-            entry = f"{version.canonical_url}|{version.version}" if version.canonical_url else None
+            label = encode_string(version.version, safe='')  # read back decoded, as pin_entry writes it
+            entry = f"{version.canonical_url}|{label}" if version.canonical_url else None
             if not entry or self.resolve_system_version_entries(entry, namespace)[0][1].id != version.id:
-                entry = f"{version.versioned_object_url}|{version.version}"
+                entry = f"{version.versioned_object_url}|{label}"
             entries.append(entry)
         locked = ','.join(entries)
         # as on expansion create, one version per source: never add a conflict HEAD's own parameter doesn't have

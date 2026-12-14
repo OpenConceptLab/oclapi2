@@ -745,9 +745,10 @@ def split_canonical(value):
 
 
 def is_unreadable_canonical(value):
-    """Whether a url|version names no version as written: with more than one | (one in a version is written %7C), or
-    a NUL character once decoded, which no version can hold"""
-    return value.count('|') > 1 or '\x00' in decode_string(value)
+    """Whether a url|version names no version as written: with more than one | (one in a version is written %7C), or a
+    NUL character in its url or, once decoded as lookups decode it, its version. A url is compared as written"""
+    url, version = split_canonical(value)
+    return value.count('|') > 1 or '\x00' in url or '\x00' in decode_string(version or '')
 
 
 def generate_temp_version():

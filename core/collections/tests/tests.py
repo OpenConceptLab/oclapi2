@@ -3299,6 +3299,25 @@ class TasksTest(OCLTestCase):
 
                 self.assertEqual(expansion.get_locked_system_version_parameter(), f'{entry},{source.uri}|v1')
 
+    def test_locked_system_version_parameter_encodes_a_version_with_a_pipe(self):
+        collection = OrganizationCollectionFactory()
+        for canonical_url in (None, 'https://piped.example.org/cs'):
+            with self.subTest(canonical_url=canonical_url):
+                head = OrganizationSourceFactory(organization=collection.organization, canonical_url=canonical_url)
+                piped = OrganizationSourceFactory(
+                    mnemonic=head.mnemonic, organization=head.organization, canonical_url=canonical_url,
+                    version='v1|v2', released=True)
+                OrganizationSourceFactory(
+                    mnemonic=head.mnemonic, organization=head.organization, canonical_url=canonical_url,
+                    version='v3', released=True)
+                expansion = ExpansionFactory(collection_version=collection, parameters={})
+                expansion.evaluated_source_versions.add(piped)
+
+                locked = expansion.get_locked_system_version_parameter()
+                self.assertEqual(locked, f'{canonical_url or head.uri}|v1%7Cv2')
+                self.assertEqual(Expansion.resolve_system_version_entries(
+                    locked, Expansion.get_system_version_namespace(collection.parent_url))[0][1].id, piped.id)
+
     def test_locked_system_version_parameter_reads_a_stored_key_with_spaces(self):
         source, _, v1, _ = CollectionReferenceTest.source_with_replaced_concept_version()
         other = OrganizationSourceFactory()

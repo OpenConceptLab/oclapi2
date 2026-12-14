@@ -76,7 +76,8 @@ from core.common.utils import (
     get_resource_class_from_resource_uri, encode_string,
     to_parent_kwargs_from_uri, reverse_resource, reverse_resource_version, write_export_file, queue_bulk_import,
     get_bulk_import_celery_once_lock_key, generic_sort, get_embeddings, encode_texts, get_lm_model, cap_page_size,
-    write_csv_to_s3, write_rows_to_csv, cd_temp, canonical_url_to_url_and_version, split_canonical)
+    write_csv_to_s3, write_rows_to_csv, cd_temp, canonical_url_to_url_and_version, split_canonical,
+    is_unreadable_canonical)
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.mappings.models import Mapping
@@ -689,6 +690,16 @@ class UtilsTest(OCLTestCase):
             # a second | stays in the version, which then names none
             self.assertEqual(split('https://example.org/cs|1.0|2.0'), ('https://example.org/cs', '1.0|2.0'))
             self.assertEqual(split('||'), ('', '|'))
+
+    def test_is_unreadable_canonical(self):
+        for value, unreadable in (
+                ('https://example.org/cs', False), ('https://example.org/cs|1.0', False),
+                ('/orgs/O/sources/S/|v1%7Cv2', False), ('https://example.org/cs%00', False),
+                ('https://example.org/cs%00|1.0', False), ('https://example.org/cs|1.0|2.0', True), ('||', True),
+                ('https://example.org/cs|%00', True), ('https://example.org/cs|1.0%00', True),
+                ('https://example.org/cs%00|%00', True), ('https://example.org/cs\x00|1.0', True)):
+            with self.subTest(value=value):
+                self.assertEqual(is_unreadable_canonical(value), unreadable)
 
     def test_separate_version(self):
         self.assertEqual(
