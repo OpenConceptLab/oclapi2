@@ -778,6 +778,7 @@ class SourceChildMixin(ChecksumModel):
         loaders = {
             'version_url': cls.load_latest_version_uris,
             'previous_version_url': cls.load_previous_version_uris,
+            'verified': cls.load_verified,
         }
         for field, loader in loaders.items():
             if field in fields:
@@ -834,6 +835,20 @@ class SourceChildMixin(ChecksumModel):
             uris.setdefault(row_id, set()).add(uri)
         for instance in instances:
             instance._collection_versions = sorted(uris.get(instance.id, ()))  # pylint: disable=protected-access
+
+    @classmethod
+    def load_verified(cls, instances):
+        """
+        Sets each row's _in_verified_release, whether the newest release holding it has a verification record, from
+        one query for the page: is_verified_in_list only checks the rows that have one.
+        """
+        key = f'{cls._meta.model_name}_id'
+        verifications = dict(cls.sources.through.objects.filter(
+            **{f'{key}__in': [instance.id for instance in instances]},
+            source__is_active=True, source__released=True, source__retired=False
+        ).order_by(key, '-source__created_at').distinct(key).values_list(key, 'source__verification'))
+        for instance in instances:
+            instance._in_verified_release = bool(verifications.get(instance.id))  # pylint: disable=protected-access
 
     @classmethod
     def load_latest_source_versions(cls, instances, user=None):
@@ -1012,12 +1027,10 @@ class SourceChildMixin(ChecksumModel):
     @property
     def is_verified_in_list(self):
         """
-        is_verified on a list page, where load_latest_source_versions has read the latest version holding each row: a
-        row whose version has no verification record isn't verified, with no query; only the others are checked.
+        is_verified on a list page, where load_verified has read whether the newest release holding each row has a
+        verification record: a row without one isn't verified, with no query; only the others are checked.
         """
-        if hasattr(self, '_latest_source_version') and not get(self._latest_source_version, 'verification'):
-            return False
-        return self.is_verified
+        return getattr(self, '_in_verified_release', True) and self.is_verified
 
     @property
     def is_verified(self):

@@ -41,9 +41,26 @@ class ConceptIsVerifiedTest(OCLTestCase):
         self.release('v2', None, [self.concept])
         self.assertFalse(self.fresh().is_verified)
 
-    def test_on_a_list_page_a_version_with_no_record_needs_no_query(self):
-        release = self.release('v1', None, [self.concept])
+    def on_a_list_page(self):
         concept = self.fresh()
-        concept._latest_source_version = release  # pylint: disable=protected-access
+        with self.assertNumQueries(1):
+            type(concept).load_verified([concept])
+        return concept
+
+    def test_on_a_list_page_a_release_with_no_record_needs_no_query_of_its_own(self):
+        self.release('v1', None, [self.concept])
+        concept = self.on_a_list_page()
         with self.assertNumQueries(0):
             self.assertFalse(concept.is_verified_in_list)
+
+    def test_on_a_list_page_a_newer_unreleased_version_with_no_record_keeps_the_latest_release_s_flag(self):
+        self.release('v1', VALID, [self.concept])
+        unreleased = OrganizationSourceFactory(
+            mnemonic=self.head.mnemonic, organization=self.head.organization, version='v2', released=False)
+        self.concept.sources.add(unreleased)
+        self.assertTrue(self.on_a_list_page().is_verified_in_list)
+
+    def test_on_a_list_page_a_newer_release_without_the_concept_clears_the_flag(self):
+        self.release('v1', VALID, [self.concept])
+        self.release('v2', VALID)
+        self.assertFalse(self.on_a_list_page().is_verified_in_list)
