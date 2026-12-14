@@ -5778,6 +5778,39 @@ class CollectionVersionExpansionsViewTest(OCLAPITestCase):
         self.assertEqual(
             self.collection.expansions.get(mnemonic='e1').parameters, {'system-version': v1.uri, 'activeOnly': True})
 
+    def test_post_system_version_with_an_unreadable_entry_400(self):
+        source = OrganizationSourceFactory(canonical_url='https://example.org/fhir/CodeSystem/x')
+        OrganizationSourceFactory(
+            organization=source.organization, mnemonic=source.mnemonic, version='1.0', released=True)
+
+        for entries in (
+                [f'{source.canonical_url}|1.0|2.0'], [f'{source.uri}|1.0|2.0', source.canonical_url], ['||'],
+                [f'{source.uri}|%00'], [f'{source.canonical_url}|1.0%00']):
+            with self.subTest(entries=entries):
+                response = self.client.post(
+                    self.collection.url + 'HEAD/expansions/',
+                    {'mnemonic': 'e1', 'parameters': {'system-version': ','.join(entries)}},
+                    HTTP_AUTHORIZATION='Token ' + self.token,
+                    format='json'
+                )
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data, {'parameters': {'system-version': [
+                    f'Cannot read {entries[0]}. Use at most one | (write a | in a version as %7C) and no NUL '
+                    'character.']}})
+                self.assertEqual(self.collection.expansions.count(), 0)
+
+        for index, entry in enumerate((f'{source.canonical_url}|1.0', f'{source.uri}|', f'{source.uri}|1.0')):
+            with self.subTest(entry=entry):
+                response = self.client.post(
+                    self.collection.url + 'HEAD/expansions/',
+                    {'mnemonic': f'e{index}', 'parameters': {'system-version': entry}},
+                    HTTP_AUTHORIZATION='Token ' + self.token,
+                    format='json'
+                )
+
+                self.assertEqual(response.status_code, 201)
+
     def test_post_system_version_with_two_versions_of_one_source_400(self):
         source = OrganizationSourceFactory()
         v1 = OrganizationSourceFactory(organization=source.organization, mnemonic=source.mnemonic, version='v1')

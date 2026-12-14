@@ -2250,6 +2250,8 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
     def resolve_repo(  # pylint: disable=too-many-arguments
             cls, instance, version, is_canonical, resolution_url, resolution=None):
         resolution = resolution or ReferenceResolution()
+        if version and '\x00' in decode_string(version):
+            instance = None  # a version can't hold a NUL, so none is so named
         instance = (resolution.version(instance, version) if instance else None) or resolution.unresolved()
 
         instance.is_fqdn = is_canonical

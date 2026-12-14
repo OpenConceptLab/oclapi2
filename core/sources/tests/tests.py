@@ -1623,6 +1623,22 @@ class SourceTest(OCLTestCase):
         resolved, _ = Source.resolve_reference_expression('/orgs/org/sources/source/')
         self.assertEqual(resolved.id, head.id)
 
+    def test_resolve_reference_expression_of_a_version_with_two_pipes_or_a_nul(self):
+        org = OrganizationFactory(mnemonic='org')
+        OrganizationSourceFactory(mnemonic='source', organization=org, canonical_url='https://source.org.com')
+        OrganizationSourceFactory(
+            mnemonic='source', organization=org, canonical_url='https://source.org.com', version='v1', released=True)
+
+        for url, version in (
+                ('/orgs/org/sources/source/|v1|v2', None), ('https://source.org.com|v1|v2', None),
+                ('/orgs/org/sources/source/|%00', None), ('/orgs/org/sources/source/', 'v1%00'),
+                ('https://source.org.com|%00', None), ('/orgs/org/sources/source/v1/', '%00')):
+            with self.subTest(url=url, version=version):
+                resolved, _ = Source.resolve_reference_expression(url, version=version)
+                self.assertIsNone(resolved.id)
+                resolved, _ = Source.resolve_reference_expression(url, namespace='/orgs/org/', version=version)
+                self.assertIsNone(resolved.id)
+
     def test_resolve_reference_expression_relative_url_of_a_retired_head_of_an_owner_named_like_a_resource(self):
         owner = OrganizationFactory(mnemonic='sources')
         OrganizationSourceFactory(mnemonic='source', organization=owner, retired=True)

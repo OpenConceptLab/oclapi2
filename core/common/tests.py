@@ -76,7 +76,7 @@ from core.common.utils import (
     get_resource_class_from_resource_uri, encode_string,
     to_parent_kwargs_from_uri, reverse_resource, reverse_resource_version, write_export_file, queue_bulk_import,
     get_bulk_import_celery_once_lock_key, generic_sort, get_embeddings, encode_texts, get_lm_model, cap_page_size,
-    write_csv_to_s3, write_rows_to_csv, cd_temp)
+    write_csv_to_s3, write_rows_to_csv, cd_temp, canonical_url_to_url_and_version, split_canonical)
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.mappings.models import Mapping
@@ -680,6 +680,15 @@ class UtilsTest(OCLTestCase):
         self.assertTrue(is_versioned_uri("/orgs/org/collections/coll/coll-version/concepts/concept/1.24/"))
         self.assertTrue(is_versioned_uri("/users/user/collections/coll/coll-version/concepts/concept/1.23/"))
         self.assertTrue(is_versioned_uri("/users/user/collections/coll/concepts/concept/1.23/"))
+
+    def test_canonical_url_to_url_and_version(self):
+        for split in (canonical_url_to_url_and_version, split_canonical):
+            self.assertEqual(split('https://example.org/cs'), ('https://example.org/cs', None))
+            self.assertEqual(split('https://example.org/cs|1.0'), ('https://example.org/cs', '1.0'))
+            self.assertEqual(split('https://example.org/cs|'), ('https://example.org/cs', ''))
+            # a second | stays in the version, which then names none
+            self.assertEqual(split('https://example.org/cs|1.0|2.0'), ('https://example.org/cs', '1.0|2.0'))
+            self.assertEqual(split('||'), ('', '|'))
 
     def test_separate_version(self):
         self.assertEqual(

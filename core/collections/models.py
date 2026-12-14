@@ -59,7 +59,7 @@ from core.common.utils import drop_version, to_owner_uri, generate_temp_version,
     get_resource_class_from_resource_name, to_snake_case, \
     es_to_pks, id_batches, split_list_by_condition, decode_string, is_canonical_uri, encode_string, \
     get_truthy_values, get_falsy_values, get_current_authorized_user, to_camel_case, to_parent_kwargs_from_uri, \
-    is_versioned_uri, canonical_url_to_url_and_version, split_canonical, to_parent_uri
+    is_versioned_uri, split_canonical, to_parent_uri
 from core.common.utils import is_version_wildcard, version_matches, newest_version, fhir_spelling, holdable, \
     to_database_upper
 from core.concepts.constants import LOCALES_FULLY_SPECIFIED
@@ -3930,7 +3930,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         from core.sources.models import Source
         repos = []
         for entry, version in cls.resolve_system_version_entries(value, namespace):
-            url, requested = canonical_url_to_url_and_version(entry)
+            url, requested = split_canonical(entry)
             if version.id:
                 repo_url, requested = drop_version(version.uri), version.version
             elif is_canonical_uri(url):
@@ -3942,6 +3942,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 requested = requested or path[len(repo_url):].strip('/') or None
             repos.append((entry, repo_url, requested))
         return repos
+
+    @staticmethod
+    def get_unreadable_system_version_entries(value):
+        """The system-version entries it can't read: with more than one | (one in a version is written %7C), or a NUL
+        character once decoded"""
+        return [entry for entry in ExpansionParameters.entries_of(value)
+                if entry.count('|') > 1 or '\x00' in decode_string(entry)]
 
     @classmethod
     def get_system_version_conflicts(cls, value, namespace=None):
@@ -5109,7 +5116,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 if record:
                     return may_know_deleted_version(record.get('url'), record.get('public'), access)
         except ValueError:
-            pass  # malformed, so the resolver refuses to read it (two |, or a NUL in its version): not verified
+            pass  # malformed, so the resolver can't read it: not verified
         return access.is_insider(self.collection_version)
 
     def get_deleted_lock_record(self, klass, url, version, namespace, evaluation):  # pylint: disable=too-many-arguments
