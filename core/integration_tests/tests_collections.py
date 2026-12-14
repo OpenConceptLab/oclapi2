@@ -20,7 +20,8 @@ from rest_framework.exceptions import ErrorDetail
 
 from core.collections.constants import REFERENCE_VERSION_NOT_HELD, REFERENCE_EXCLUDED_BY_PARAMETERS, \
     REFERENCE_FOUND_NOTHING, REFERENCE_FILTER_NOT_APPLIED, REFERENCE_VALUESET_NOT_FOUND, \
-    REFERENCE_VALUESET_NOT_EXPANDED, RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD
+    REFERENCE_VALUESET_NOT_EXPANDED, RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD, \
+    REFERENCES_FROM_NOT_FOUND, REFERENCES_FROM_PROCESSING
 from core.collections.models import CollectionReference, Collection, Expansion, default_expansion_parameters
 from core.collections.serializers import CollectionVersionExportSerializer, CollectionReferenceDetailSerializer, \
     CollectionVersionDetailSerializer
@@ -4392,7 +4393,7 @@ class CollectionVersionListViewTest(OCLAPITestCase):
                 self.assertEqual(response.status_code, 201)
                 version = self.collection.versions.get(version=f'v{index}')
                 if built:
-                    seed_mock.assert_called_once_with(version, lock=built == 'lock')
+                    seed_mock.assert_called_once_with(version, lock=built == 'lock', references_from=None)
                 else:
                     seed_mock.assert_not_called()
                 self.assertEqual(version.autoexpand, expands)
@@ -4411,7 +4412,65 @@ class CollectionVersionListViewTest(OCLAPITestCase):
             response = self.post_version('v1')
 
         self.assertEqual(response.status_code, 201)
-        seed_mock.assert_called_once_with(self.collection.versions.get(version='v1'), lock=False)
+        seed_mock.assert_called_once_with(
+            self.collection.versions.get(version='v1'), lock=False, references_from=None)
+
+    def test_post_201_references_from_an_older_version(self):
+        v1 = self.post_version('v1')
+        self.assertEqual(v1.status_code, 201)
+        v1 = self.collection.versions.get(version='v1')
+        self.collection.add_expressions({'expressions': [ConceptFactory().uri]}, self.user)
+        self.assertEqual(self.collection.references.count(), 2)
+        seed_from_head = Collection.seed_from_head_expansion
+
+        for choice in ['lock', 'latest', 'none']:
+            with self.subTest(choice=choice), patch.object(
+                    Collection, 'seed_from_head_expansion', autospec=True, side_effect=seed_from_head) as seed_mock:
+                response = self.post_version(f'fixed-{choice}', references_from='v1', expansion=choice)
+
+                self.assertEqual(response.status_code, 201)
+                version = self.collection.versions.get(version=f'fixed-{choice}')
+                self.assertEqual(version.references.count(), 1)
+                self.assertEqual(
+                    list(version.references.values_list('expression', flat=True)),
+                    list(v1.references.values_list('expression', flat=True)))
+                if choice == 'none':
+                    seed_mock.assert_not_called()
+                    self.assertFalse(version.expansions.exists())
+                else:
+                    seed_mock.assert_called_once_with(version, lock=choice == 'lock', references_from=v1.id)
+                    self.assertEqual(version.expansion.concepts.count(), 1)
+        self.assertEqual(v1.references.count(), 1)
+        self.assertEqual(self.collection.references.count(), 2)
+
+    def test_post_201_references_from_head_is_heads(self):
+        response = self.post_version('v1', references_from='HEAD')
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(self.collection.versions.get(version='v1').references.count(), 1)
+
+    def test_post_400_references_from_a_version_it_does_not_have(self):
+        UserCollectionFactory(version='v9')  # another collection's
+        UserCollectionFactory(mnemonic=self.collection.mnemonic, user=self.user, version='gone', is_active=False)
+
+        for version in ['v9', 'gone']:
+            with self.subTest(version=version):
+                response = self.post_version('v1', references_from=version)
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(
+                    response.data, {'references_from': [REFERENCES_FROM_NOT_FOUND.format(version)]})
+                self.assertFalse(self.collection.versions.filter(version='v1').exists())
+
+    def test_post_409_references_from_a_version_still_being_built(self):
+        UserCollectionFactory(mnemonic=self.collection.mnemonic, user=self.user, version='v1')
+
+        with patch.object(Collection, 'is_processing', new_callable=PropertyMock, return_value=True):
+            response = self.post_version('v2', references_from='v1')
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.data, {'detail': REFERENCES_FROM_PROCESSING.format('v1')})
+        self.assertFalse(self.collection.versions.filter(version='v2').exists())
 
     def test_post_400_expansion_choice_invalid(self):
         response = self.client.post(
