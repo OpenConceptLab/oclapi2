@@ -2,6 +2,9 @@
 
 set -e
 
+# Fails unless the superuser's password and token are set (or ENVIRONMENT is development or CI); writes nothing
+NO_LM=TRUE NO_ENCODER=TRUE python manage.py setup_superuser --check
+
 if [[ "$SKIP_MIGRATE_DB" != "true" ]]; then
     /bin/bash ./pre_startup.sh
 else

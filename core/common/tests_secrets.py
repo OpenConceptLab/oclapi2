@@ -57,6 +57,14 @@ class SettingsSecretKeyTest(SimpleTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip().splitlines()[-1], 'a-unique-key')
 
+    def test_an_unset_or_blank_environment_needs_a_secret_key(self):
+        for env in [{}, {'ENVIRONMENT': ''}]:
+            with self.subTest(env=env):
+                result = self.import_settings(**env)
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('SECRET_KEY must be set', result.stderr)
+
     def test_ci_falls_back_to_the_development_secret_key(self):
         result = self.import_settings(ENVIRONMENT='ci')
 
@@ -73,20 +81,31 @@ class SetupSuperuserCommandTest(OCLTestCase):
         self.assertTrue(ocladmin.check_password('a-unique-password'))
         self.assertEqual(ocladmin.get_token(), 'a' * 40)
 
-    @override_settings(API_SUPERUSER_PASSWORD=None, API_SUPERUSER_TOKEN=None, ENV='production')
+    @override_settings(API_SUPERUSER_PASSWORD=None, API_SUPERUSER_TOKEN=None)
     def test_refuses_to_run_without_a_password_and_token(self):
         password = UserProfile.objects.get(username='ocladmin').password
 
-        with self.assertRaisesMessage(
-                CommandError,
-                'API_SUPERUSER_PASSWORD and API_SUPERUSER_TOKEN must be set to unique values when ENVIRONMENT is '
-                '"production".'
-        ):
-            call_command('setup_superuser')
+        for args in [[], ['--check']]:
+            with self.subTest(args=args), self.assertRaisesMessage(
+                    CommandError,
+                    'API_SUPERUSER_PASSWORD and API_SUPERUSER_TOKEN must be set to unique values unless ENVIRONMENT is '
+                    'development, dev or ci.'
+            ):
+                call_command('setup_superuser', *args)
 
         self.assertEqual(UserProfile.objects.get(username='ocladmin').password, password)
 
-    @override_settings(API_SUPERUSER_PASSWORD='a-unique-password', API_SUPERUSER_TOKEN=None, ENV='production')
+    @override_settings(API_SUPERUSER_PASSWORD='a-unique-password', API_SUPERUSER_TOKEN=None)
     def test_refuses_to_run_without_a_token(self):
         with self.assertRaisesMessage(CommandError, 'API_SUPERUSER_TOKEN must be set'):
-            call_command('setup_superuser')
+            call_command('setup_superuser', '--check')
+
+    @override_settings(API_SUPERUSER_PASSWORD='a-unique-password', API_SUPERUSER_TOKEN='a' * 40)
+    def test_check_writes_nothing(self):
+        password = UserProfile.objects.get(username='ocladmin').password
+
+        with patch('core.common.management.commands.setup_superuser.UserProfile.objects') as profiles:
+            call_command('setup_superuser', '--check')
+
+        profiles.get.assert_not_called()
+        self.assertEqual(UserProfile.objects.get(username='ocladmin').password, password)

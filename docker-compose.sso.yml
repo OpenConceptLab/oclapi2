@@ -43,6 +43,8 @@ services:
     healthcheck:
       test: "curl --silent --fail http://localhost:8080/health || exit 1"
   celery:
+    environment:
+      - ENVIRONMENT=development
     build: .
     volumes:
       - .:/code:z
@@ -55,31 +57,43 @@ services:
       - celery_bulk_import_2_3
       - celery_bulk_import_root
   celery_indexing:
+    environment:
+      - ENVIRONMENT=development
     build: .
     volumes:
       - .:/code:z
     restart: "no"
   celery_concurrent:
+    environment:
+      - ENVIRONMENT=development
     build: .
     volumes:
       - .:/code:z
     restart: "no"
   celery_bulk_import_0_1:
+    environment:
+      - ENVIRONMENT=development
     build: .
     volumes:
       - .:/code:z
     restart: "no"
   celery_bulk_import_2_3:
+    environment:
+      - ENVIRONMENT=development
     build: .
     volumes:
       - .:/code:z
     restart: "no"
   celery_bulk_import_root:
+    environment:
+      - ENVIRONMENT=development
     build: .
     volumes:
       - .:/code:z
     restart: "no"
   flower:
+    environment:
+      - ENVIRONMENT=development
     build: .
     volumes:
       - .:/code:z

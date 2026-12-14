@@ -43,7 +43,7 @@ RUN rm -rf /wheels
 
 ADD --chown=ocl:ocl . $APP_HOME
 
-RUN python manage.py collectstatic --noinput
+RUN ENVIRONMENT=development python manage.py collectstatic --noinput
 
 USER ocl
 

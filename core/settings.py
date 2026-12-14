@@ -38,7 +38,8 @@ API_INTERNAL_BASE_URL = os.environ.get('API_INTERNAL_BASE_URL', 'http://api:8000
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.environ.get('DEBUG') == 'TRUE'
 ENV = os.environ.get('ENVIRONMENT', 'development')
-IS_DEV_ENV = not ENV or ENV in ['ci', 'dev', 'development']
+# Built-in secrets need ENVIRONMENT set explicitly to a development or CI value
+IS_DEV_ENV = os.environ.get('ENVIRONMENT', '').strip() in ['ci', 'dev', 'development']
 
 
 def get_secret_from_env(name, dev_default, is_dev_env):
@@ -57,14 +58,15 @@ DEV_API_SUPERUSER_TOKEN = '891b4b17feab99f3ff7e5b5d04ccc5da7aa96da6'
 
 SECRET_KEY = get_secret_from_env('SECRET_KEY', DEV_SECRET_KEY, IS_DEV_ENV)
 if not SECRET_KEY:
-    raise ImproperlyConfigured(f'SECRET_KEY must be set to a unique random value when ENVIRONMENT is "{ENV}".')
+    raise ImproperlyConfigured(
+        'SECRET_KEY must be set to a unique random value unless ENVIRONMENT is development, dev or ci.')
 # Request and response bodies, and GraphQL query text, reach the logs only in development with DEBUG on, so a
 # deployment that leaves ENVIRONMENT unset doesn't log them.
 LOG_REQUEST_BODIES = DEBUG and ENV == 'development'
 
 ES_SYNC = True
 
-if IS_DEV_ENV:
+if not ENV or ENV in ['ci', 'dev', 'development']:
     ENABLE_THROTTLING = False
     ES_SYNC = False
 else:
