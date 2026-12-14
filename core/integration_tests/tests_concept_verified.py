@@ -64,3 +64,10 @@ class ConceptIsVerifiedTest(OCLTestCase):
         self.release('v1', VALID, [self.concept])
         self.release('v2', VALID)
         self.assertFalse(self.on_a_list_page().is_verified_in_list)
+
+    def test_being_in_the_latest_release_is_read_once(self):
+        self.release('v1', VALID, [self.concept])
+        concept = self.fresh()
+        self.assertTrue(concept.is_in_latest_source_version)  # what indexing a concept reads first
+        with self.assertNumQueries(0):
+            self.assertTrue(concept.is_verified)

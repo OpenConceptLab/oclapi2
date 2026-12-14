@@ -1019,7 +1019,7 @@ class SourceChildMixin(ChecksumModel):
             uri += str(self.version) + '/'
         return uri
 
-    @property
+    @cached_property
     def is_in_latest_source_version(self):
         version = self._cached_latest_source_version
         return self.sources.filter(version=version.version).exists() if version else False
