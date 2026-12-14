@@ -1,5 +1,6 @@
 import difflib
 import gc
+import hashlib
 import re
 import threading
 import time
@@ -8,6 +9,7 @@ from collections import OrderedDict
 
 from cid.locals import get_cid
 from django.conf import settings
+from django.core.cache import cache
 from django.db.models import Case, When, IntegerField
 from elasticsearch_dsl import FacetedSearch, Q
 from elasticsearch_dsl.query import Query
@@ -492,7 +494,7 @@ class Reranker:
     ]
     SCORE_KEY = 'search_rerank_score'
     MISSING_SCORE = -1000000.0
-    MAX_SYNONYMS_TO_SCORE = 5
+    SCORE_CACHE_KEY_PREFIX = 'rerank_score:v1:'
     CUSTOM_ENCODER_CACHE = OrderedDict()
     CUSTOM_ENCODER_CACHE_LOCK = threading.Lock()
     CUSTOM_ENCODER_LOAD_LOCKS = {}
@@ -537,13 +539,49 @@ class Reranker:
                 valid.append((i, doc))
         if not valid:
             return scores_full
-        with self.encoder_predict_lock:
-            scores = self.encoder.predict([(txt, d) for _, d in valid], **self._get_predict_kwargs())
+        doc_scores = self._score_texts(txt, list(dict.fromkeys(doc for _, doc in valid)))
         # A hit scores as its best-matching text, so an exact synonym match is not lost to a dissimilar name.
-        for (i, _), s in zip(valid, scores):
-            scores_full[i] = max(scores_full[i], float(s))
+        for i, doc in valid:
+            scores_full[i] = max(scores_full[i], doc_scores[doc])
 
         return scores_full
+
+    def _score_texts(self, txt, docs):
+        """Score of each distinct text against txt: cached ones from Redis, the rest from one model call."""
+        keys = {doc: self._get_score_cache_key(txt, doc) for doc in docs}
+        cached = self._get_cached_scores(list(keys.values()))
+        doc_scores = {doc: float(cached[key]) for doc, key in keys.items() if key in cached}
+        missing = [doc for doc in docs if doc not in doc_scores]
+        if missing:
+            with self.encoder_predict_lock:
+                scores = self.encoder.predict([(txt, doc) for doc in missing], **self._get_predict_kwargs())
+            new_scores = {doc: float(score) for doc, score in zip(missing, scores)}
+            doc_scores.update(new_scores)
+            self._set_cached_scores({keys[doc]: score for doc, score in new_scores.items()})
+        return doc_scores
+
+    def _get_score_cache_key(self, txt, doc):
+        model_name = self.model_name or self.default_model or ''
+        digest = hashlib.sha256('\x00'.join([model_name, txt, doc]).encode('utf-8')).hexdigest()
+        return f'{self.SCORE_CACHE_KEY_PREFIX}{digest}'
+
+    @staticmethod
+    def _get_cached_scores(keys):
+        if not settings.RERANKER_SCORE_CACHE_SECONDS:
+            return {}
+        try:
+            return cache.get_many(keys)
+        except Exception:  # pylint: disable=broad-except
+            return {}
+
+    @staticmethod
+    def _set_cached_scores(scores):
+        if not settings.RERANKER_SCORE_CACHE_SECONDS or not scores:
+            return
+        try:
+            cache.set_many(scores, timeout=settings.RERANKER_SCORE_CACHE_SECONDS)
+        except Exception:  # pylint: disable=broad-except
+            pass
 
     @classmethod
     def _get_candidate_texts(cls, txt, source, name_key, synonyms_key):
@@ -562,7 +600,7 @@ class Reranker:
                 candidates.append(synonym.strip())
         query = txt.strip().lower()
         candidates.sort(key=lambda syn: difflib.SequenceMatcher(None, query, syn.lower()).ratio(), reverse=True)
-        return texts + candidates[:cls.MAX_SYNONYMS_TO_SCORE]
+        return texts + candidates[:max(0, settings.RERANKER_MAX_SYNONYMS)]
 
     @staticmethod
     def _get_synonyms(source, synonyms_key):

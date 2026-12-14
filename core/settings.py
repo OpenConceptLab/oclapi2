@@ -711,6 +711,12 @@ NO_LM = os.environ.get('NO_LM') == 'TRUE'
 NO_ENCODER = os.environ.get('NO_ENCODER') == 'TRUE'
 RERANKER_CUSTOM_ENCODER_CACHE_SIZE = int(os.environ.get('RERANKER_CUSTOM_ENCODER_CACHE_SIZE', 1))
 RERANKER_CUSTOM_ENCODER_CACHE_TTL = int(os.environ.get('RERANKER_CUSTOM_ENCODER_CACHE_TTL', 60 * 5))
+# Synonyms scored per candidate besides its name, the closest in spelling to the query
+RERANKER_MAX_SYNONYMS = int(os.environ.get('RERANKER_MAX_SYNONYMS', 2))
+# How long a rerank score for a query, model and text stays in Redis; 0 is off
+RERANKER_SCORE_CACHE_SECONDS = int(os.environ.get('RERANKER_SCORE_CACHE_SECONDS', 7 * 24 * 60 * 60))
+# Torch threads per process; unset keeps torch's default (all cores), which oversubscribes with several workers
+TORCH_NUM_THREADS = int(os.environ.get('TORCH_NUM_THREADS', 0))
 RERANKER_SIGMOID_MODEL_PREFIXES = [
     value.strip() for value in os.environ.get('RERANKER_SIGMOID_MODEL_PREFIXES', 'Qwen/').split(',')
     if value.strip()
@@ -733,6 +739,9 @@ LM_DISABLED = ENV in ['ci', 'demo']
 LM = None
 if not LM_DISABLED and not NO_LM:
     from sentence_transformers import SentenceTransformer, CrossEncoder
+    if TORCH_NUM_THREADS:
+        import torch
+        torch.set_num_threads(TORCH_NUM_THREADS)
     LM = SentenceTransformer(LM_MODEL_NAME)
     if not NO_ENCODER:
         ENCODER_MODEL_NAME = "BAAI/bge-reranker-v2-m3"
