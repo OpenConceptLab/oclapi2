@@ -14,13 +14,14 @@ from django.db import IntegrityError, connection, transaction
 from django.test.utils import CaptureQueriesContext
 from django.http import Http404, QueryDict
 from django.test import override_settings, tag
+import requests
 from pydash import omit
 from rest_framework.test import APIClient
 
 from core.collections.models import CollectionReference
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.common.constants import OPENMRS_VALIDATION_SCHEMA, HEAD, ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, LATEST
-from core.common.search import Reranker
+from core.common.search import CustomESSearch, Reranker, RerankerUnavailable
 from core.common.mixins import SourceChildMixin
 from core.common.tests import OCLTestCase, OCLAPITestCase, OCLAPITransactionTestCase, PREVIEW_GROUP_NAME
 from core.concepts.constants import (
@@ -762,6 +763,105 @@ class ConceptTest(OCLTestCase):
         )
 
         self.assertEqual(scores, [0.3])
+
+    @staticmethod
+    def _rerank_service_response(scores_by_index):
+        response = Mock()
+        response.json.return_value = [{'index': i, 'score': score} for i, score in scores_by_index]
+        return response
+
+    @override_settings(
+        RERANKER_SERVICE_URL='http://reranker', RERANKER_SERVICE_TOKEN='secret', RERANKER_SERVICE_BATCH_SIZE=2,
+        RERANKER_SCORE_CACHE_SECONDS=0, ENCODER_MODEL_NAME='default/model')
+    @patch.object(Reranker, 'SERVICE_SESSION')
+    @patch.object(Reranker, '_get_encoder_state')
+    def test_reranker_scores_with_endpoint_in_batches(self, get_encoder_state_mock, session_mock):
+        get_encoder_state_mock.return_value = {'encoder': None, 'predict_lock': threading.Lock()}
+        session_mock.post.side_effect = [
+            self._rerank_service_response([(1, 0.2), (0, 0.9)]), self._rerank_service_response([(0, 0.5)])]
+
+        scores = Reranker()._predict_scores(  # pylint: disable=protected-access
+            hits=[{'_source': {'name': 'A'}}, {'_source': {'name': 'B'}}, {'_source': {'name': 'C'}}],
+            txt='a', name_key='name', source_attr='_source', should_convert_source_to_dict=True,
+        )
+
+        self.assertEqual(scores, [0.9, 0.2, 0.5])
+        self.assertEqual(session_mock.post.call_count, 2)
+        first, second = session_mock.post.call_args_list
+        self.assertEqual(first.args, ('http://reranker/rerank',))
+        self.assertEqual(
+            first.kwargs['json'], {'query': 'a', 'texts': ['A', 'B'], 'truncate': True, 'raw_scores': False})
+        self.assertEqual(second.kwargs['json']['texts'], ['C'])
+        self.assertEqual(first.kwargs['headers']['Authorization'], 'Bearer secret')
+
+    @override_settings(
+        RERANKER_SERVICE_URL='http://reranker', RERANKER_SCORE_CACHE_SECONDS=0, ENCODER_MODEL_NAME='default/model')
+    @patch.object(Reranker, 'SERVICE_SESSION')
+    @patch.object(Reranker, '_get_encoder_state')
+    def test_reranker_is_unavailable_when_endpoint_fails_and_no_model_is_loaded(
+            self, get_encoder_state_mock, session_mock):
+        get_encoder_state_mock.return_value = {'encoder': None, 'predict_lock': threading.Lock()}
+        for failure in [requests.ConnectionError('down'), self._rerank_service_response([])]:
+            session_mock.post.reset_mock()
+            session_mock.post.side_effect = [failure]
+
+            with self.assertRaises(RerankerUnavailable):
+                Reranker().rerank(hits=[{'name': 'A'}], txt='a')
+
+    @override_settings(
+        RERANKER_SERVICE_URL='http://reranker', RERANKER_SCORE_CACHE_SECONDS=0, ENCODER_MODEL_NAME='default/model')
+    @patch.object(Reranker, 'SERVICE_SESSION')
+    @patch.object(Reranker, '_get_encoder_state')
+    def test_reranker_scores_in_process_when_endpoint_fails_and_model_is_loaded(
+            self, get_encoder_state_mock, session_mock):
+        encoder_mock = Mock()
+        encoder_mock.predict.return_value = [0.7]
+        get_encoder_state_mock.return_value = {'encoder': encoder_mock, 'predict_lock': threading.Lock()}
+        unavailable = Mock()
+        unavailable.raise_for_status.side_effect = requests.HTTPError('503 Service Unavailable')
+        session_mock.post.return_value = unavailable
+
+        scores = Reranker()._predict_scores(  # pylint: disable=protected-access
+            hits=[{'name': 'A'}], txt='a', name_key='name', source_attr=None, should_convert_source_to_dict=True)
+
+        self.assertEqual(scores, [0.7])
+        encoder_mock.predict.assert_called_once_with([('a', 'A')])
+
+    @override_settings(
+        RERANKER_SERVICE_URL='http://reranker', RERANKER_SCORE_CACHE_SECONDS=0, ENCODER_MODEL_NAME='default/model')
+    @patch.object(Reranker, 'SERVICE_SESSION')
+    @patch.object(Reranker, '_get_encoder_state')
+    def test_reranker_uses_endpoint_only_for_default_model(self, get_encoder_state_mock, session_mock):
+        encoder_mock = Mock()
+        encoder_mock.predict.return_value = [0.4]
+        get_encoder_state_mock.return_value = {'encoder': encoder_mock, 'predict_lock': threading.Lock()}
+
+        self.assertTrue(Reranker().uses_service)
+        self.assertTrue(Reranker(model_name='default/model').uses_service)
+        custom = Reranker(model_name='custom/model')
+        self.assertFalse(custom.uses_service)
+        self.assertEqual(
+            custom._predict_scores(  # pylint: disable=protected-access
+                hits=[{'name': 'A'}], txt='a', name_key='name', source_attr=None, should_convert_source_to_dict=True),
+            [0.4])
+        session_mock.post.assert_not_called()
+        with override_settings(RERANKER_SERVICE_URL=''):
+            self.assertFalse(Reranker().uses_service)
+
+    @patch('core.common.search.Reranker')
+    def test_search_skips_reranking_when_reranker_is_unavailable(self, reranker_mock):
+        hits = [{'_id': 1}, {'_id': 2}]
+        search = CustomESSearch(None)
+        reranker_mock.return_value.rerank.return_value = list(reversed(hits))
+
+        self.assertEqual(
+            search._rerank_hits(hits, 'malaria', None), (list(reversed(hits)), True))  # pylint: disable=protected-access
+        self.assertTrue(search.reranked)
+
+        reranker_mock.return_value.rerank.side_effect = RerankerUnavailable('endpoint down')
+
+        self.assertEqual(search._rerank_hits(hits, 'malaria', None), (hits, False))  # pylint: disable=protected-access
+        self.assertFalse(search.reranked)
 
     def test_reranker_score_cache_key_differs_by_model_query_and_text(self):
         with patch.object(Reranker, '_get_encoder_state', return_value={'encoder': None, 'predict_lock': None}):

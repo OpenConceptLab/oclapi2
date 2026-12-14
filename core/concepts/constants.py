@@ -52,3 +52,6 @@ NESTED_MAPPING_FIELDS = (
 )
 CONCEPT_PATTERN = r'[a-zA-Z0-9\-\.\_\@\+\%\s]+'
 CONCEPT_REGEX = re.compile(r'^' + CONCEPT_PATTERN + '$')
+
+# On a $match response whose rows were asked to be reranked and some weren't, the rerank endpoint being unavailable
+HEADER_RERANKED = 'X-OCL-Reranked'

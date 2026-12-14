@@ -31,6 +31,7 @@ from core.collections.views import CollectionVersionResourceRetrieveView
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
 from core.common.constants import ACCESS_TYPE_NONE, OPENMRS_VALIDATION_SCHEMA
 from core.common.mixins import FACETS_CACHE_SUFFIX
+from core.common.search import RerankerUnavailable
 from core.common.tests import OCLAPITestCase, PREVIEW_GROUP_NAME
 from core.concepts.constants import CONCEPT_HARD_DELETE_REQUIRES_HEAD_ONLY
 from core.concepts.documents import ConceptDocument
@@ -5308,6 +5309,16 @@ class RerankConceptsListViewTest(CapacityRedisMockMixin, OCLAPITestCase):
 
             self.assertEqual(response.status_code, 400)
             self.assertEqual(response.data['detail'], str(error))
+
+    @patch('core.concepts.views.Reranker')
+    def test_post_503_when_reranking_is_unavailable(self, reranker_mock):
+        reranker_mock.return_value.rerank.side_effect = RerankerUnavailable('endpoint down')
+
+        response = self.rerank()
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.data['detail'], 'Reranking is unavailable right now. Please try again shortly.')
+        self.assertEqual(response['Retry-After'], '30')
 
     @patch('core.concepts.views.ERRBIT_LOGGER')
     @patch('core.concepts.views.Reranker')

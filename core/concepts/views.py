@@ -34,7 +34,7 @@ from core.capabilities.writes import check_write, get_write_target
 from core.capacity.constants import ENDPOINT_MATCH, ENDPOINT_RERANK
 from core.capacity.limiter import CapacityLimitMixin
 from core.common.permissions import CanUseMapper
-from core.common.search import CustomESSearch, Reranker, get_visible_repo_criteria
+from core.common.search import CustomESSearch, Reranker, RerankerUnavailable, get_visible_repo_criteria
 from core.common.swagger_parameters import (
     q_param, limit_param, sort_desc_param, page_param, sort_asc_param, verbose_param,
     include_facets_header, updated_since_param, include_inverse_mappings_param, include_retired_param,
@@ -53,7 +53,7 @@ from core.common.views import SourceChildCommonBaseView, SourceChildExtrasView, 
     SourceChildExtraRetrieveUpdateDestroyView, BaseAPIView
 from core.concepts.constants import (
     CONCEPT_HARD_DELETE_REQUIRES_HEAD_ONLY,
-    PARENT_VERSION_NOT_LATEST_CANNOT_UPDATE_CONCEPT,
+    PARENT_VERSION_NOT_LATEST_CANNOT_UPDATE_CONCEPT, HEADER_RERANKED,
 )
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept, ConceptName
@@ -1050,6 +1050,8 @@ class MetadataToConceptsListView(CapacityLimitMixin, BaseAPIView):
     serializer_class = ConceptListSerializer
     permission_classes = (IsAuthenticated, CanUseMapper)
     document_model = ConceptDocument  # the filters' collection facets count only versions the requester can view
+    # set when a row's reranking was asked for and skipped, the rerank endpoint being unavailable
+    rerank_skipped = False
     # the filters that match a concept row by the collections it's a member of
     COLLECTION_MEMBERSHIP_FILTERS = (
         'collection', 'collection_url', 'collection_owner_url', 'collection_version', 'expansion', 'expansion_url')
@@ -1168,6 +1170,8 @@ class MetadataToConceptsListView(CapacityLimitMixin, BaseAPIView):
             es_search = CustomESSearch(search[start:end], ConceptDocument)
             name = row.get('name') or row.get('Name') if reranker else None
             es_search.to_queryset(False, True, False, name, encoder_model)
+            row_reranker = reranker and es_search.reranked
+            self.rerank_skipped = self.rerank_skipped or (reranker and not es_search.reranked)
             if visible_repo_criteria:  # as the database has them now, so a stale index document can't show
                 es_search.queryset = self.get_viewable_hits(es_search.queryset)
             print(f"[{cid}] ES Search (including reranker={reranker}) executed in {time.time() - start_time} seconds")
@@ -1177,7 +1181,7 @@ class MetadataToConceptsListView(CapacityLimitMixin, BaseAPIView):
                 concept._highlight = es_search.highlights.get(concept.id, {})  # pylint:disable=protected-access
                 score_info = es_search.scores.get(concept.id, {})
                 normalized_score = get(score_info, 'normalized') or 0
-                self.apply_score(concept, is_semantic, score_info, score_threshold, reranker, limit)
+                self.apply_score(concept, is_semantic, score_info, score_threshold, row_reranker, limit)
                 if not best_match or concept._match_type in ['medium', 'high', 'very_high']:  # pylint:disable=protected-access
                     if apply_for_name_locale:
                         concept._requested_locale = locale_filter  # pylint:disable=protected-access
@@ -1189,8 +1193,9 @@ class MetadataToConceptsListView(CapacityLimitMixin, BaseAPIView):
             print(f"[{cid}] Concepts serialized in {time.time() - start_time} seconds")
             start_time = time.time()
             if 'results' in result:
+                sort_key = score_to_sort if row_reranker else 'search_normalized_score'
                 result['results'] = sorted(
-                    result['results'], key=lambda res: get(res, f'search_meta.{score_to_sort}'), reverse=True)
+                    result['results'], key=lambda res, key=sort_key: get(res, f'search_meta.{key}'), reverse=True)
             print(f"[{cid}] Concepts sorted in {time.time() - start_time} seconds")
             results.append(result)
 
@@ -1433,6 +1438,8 @@ class MetadataToConceptsListView(CapacityLimitMixin, BaseAPIView):
                 policy.reverse(usage_event, usage_event.units)
             raise
         response = Response(results)
+        if self.rerank_skipped:
+            response[HEADER_RERANKED] = 'false'
         # num_returned is picked up by the analytics middleware as
         # APITransaction.item_count (see ocl_online#73).
         if isinstance(results, list):
@@ -1481,6 +1488,10 @@ class RerankConceptsListView(CapacityLimitMixin, BaseAPIView):
                     hits=rows, name_key=name_key, txt=text, score_key=score_key, order_results=True,
                     synonyms_key=synonyms_key)
                 return Response(results)
+            except RerankerUnavailable:
+                return Response(
+                    {'detail': 'Reranking is unavailable right now. Please try again shortly.'},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE, headers={'Retry-After': '30'})
             except (ValueError, RuntimeError, OSError) as e:
                 return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
             except Exception as e:

@@ -1,12 +1,14 @@
 import difflib
 import gc
 import hashlib
+import logging
 import re
 import threading
 import time
 import urllib
 from collections import OrderedDict
 
+import requests
 from cid.locals import get_cid
 from django.conf import settings
 from django.core.cache import cache
@@ -20,6 +22,8 @@ import torch
 from core.common.constants import ES_REQUEST_TIMEOUT
 from core.common.utils import is_url_encoded_string
 
+
+logger = logging.getLogger(__name__)
 
 # Exact-case owner field: `owner` is lowercase-normalized, and owner names that differ only in case belong to
 # different users or orgs.
@@ -124,6 +128,8 @@ class CustomESSearch:
         self.score_stats = None
         self.score_distribution = None
         self.total = 0
+        # False when reranking was asked for and the rerank endpoint couldn't score
+        self.reranked = True
 
     @classmethod
     def get_must_haves(cls, search_str):
@@ -316,6 +322,18 @@ class CustomESSearch:
                     highlight.setdefault(field.split('.')[-1], fragments)
         return highlight
 
+    def _rerank_hits(self, hits, txt, encoder_model):
+        """The hits with rerank scores, and whether they have them: not when the rerank endpoint is unavailable."""
+        try:
+            return Reranker(encoder_model).rerank(
+                txt=txt, hits=hits, name_key='name', source_attr='_source', should_convert_source_to_dict=True,
+                order_results=False, synonyms_key='synonyms'
+            ), True
+        except RerankerUnavailable as ex:
+            logger.warning('Reranking skipped: %s', ex)
+            self.reranked = False
+            return hits, False
+
     def to_queryset(  # pylint:disable=too-many-locals,too-many-arguments
             self, keep_order=True, normalized_score=False, exact_count=True, txt=None,
             encoder_model=None, address_duplicates=False, brief=False
@@ -332,10 +350,9 @@ class CustomESSearch:
         max_score = hits.max_score or 1
         cid = get_cid()
         start_time = time.time()
-        hits = Reranker(encoder_model).rerank(
-            txt=txt, hits=hits.hits, name_key='name', source_attr='_source', should_convert_source_to_dict=True,
-            order_results=False, synonyms_key='synonyms'
-        ) if encoder else hits.hits
+        hits = hits.hits
+        if encoder:
+            hits, encoder = self._rerank_hits(hits, txt, encoder_model)
         print(f"[{cid}] Cross encoder time: {time.time() - start_time} seconds")
         for result in hits:
             _id = get(result, '_id')
@@ -460,6 +477,10 @@ class CustomESSearch:
         return self._dsl_search, None, total
 
 
+class RerankerUnavailable(Exception):
+    """The rerank endpoint can't score now, and no model is loaded in-process to score instead."""
+
+
 class Reranker:
     """Rerank semantic search hits with model-specific score normalization."""
 
@@ -499,6 +520,7 @@ class Reranker:
     CUSTOM_ENCODER_CACHE_LOCK = threading.Lock()
     CUSTOM_ENCODER_LOAD_LOCKS = {}
     DEFAULT_ENCODER_PREDICT_LOCK = threading.Lock()
+    SERVICE_SESSION = requests.Session()
 
     def __init__(self, model_name=None):
         self.model_name = model_name
@@ -553,12 +575,52 @@ class Reranker:
         doc_scores = {doc: float(cached[key]) for doc, key in keys.items() if key in cached}
         missing = [doc for doc in docs if doc not in doc_scores]
         if missing:
-            with self.encoder_predict_lock:
-                scores = self.encoder.predict([(txt, doc) for doc in missing], **self._get_predict_kwargs())
+            scores = self._predict(txt, missing)
             new_scores = {doc: float(score) for doc, score in zip(missing, scores)}
             doc_scores.update(new_scores)
             self._set_cached_scores({keys[doc]: score for doc, score in new_scores.items()})
         return doc_scores
+
+    @property
+    def uses_service(self):
+        """The default model is scored by the rerank endpoint when there is one; other models load in-process."""
+        return bool(settings.RERANKER_SERVICE_URL) and self.model_name in (None, self.default_model)
+
+    def _predict(self, txt, docs):
+        if self.uses_service:
+            try:
+                return self._predict_with_service(txt, docs)
+            except (requests.RequestException, ValueError, KeyError, TypeError, IndexError) as ex:
+                if not self.encoder:
+                    raise RerankerUnavailable(str(ex)) from ex
+                logger.warning('Rerank endpoint failed, scoring in-process: %s', ex)
+        with self.encoder_predict_lock:
+            return self.encoder.predict([(txt, doc) for doc in docs], **self._get_predict_kwargs())
+
+    def _predict_with_service(self, txt, docs):
+        """Scores from the TEI /rerank endpoint, in batches it accepts, in the order of docs."""
+        scores = [None] * len(docs)
+        batch_size = max(1, settings.RERANKER_SERVICE_BATCH_SIZE)
+        for start in range(0, len(docs), batch_size):
+            response = self.SERVICE_SESSION.post(
+                f'{settings.RERANKER_SERVICE_URL}/rerank',
+                headers=self._get_service_headers(),
+                json={'query': txt, 'texts': docs[start:start + batch_size], 'truncate': True, 'raw_scores': False},
+                timeout=settings.RERANKER_SERVICE_TIMEOUT_SECONDS
+            )
+            response.raise_for_status()
+            for item in response.json():
+                scores[start + item['index']] = float(item['score'])
+        if None in scores:
+            raise ValueError('The rerank endpoint did not score every text.')
+        return scores
+
+    @staticmethod
+    def _get_service_headers():
+        headers = {'Content-Type': 'application/json'}
+        if settings.RERANKER_SERVICE_TOKEN:
+            headers['Authorization'] = f'Bearer {settings.RERANKER_SERVICE_TOKEN}'
+        return headers
 
     def _get_score_cache_key(self, txt, doc):
         model_name = self.model_name or self.default_model or ''

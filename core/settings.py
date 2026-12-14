@@ -721,8 +721,15 @@ RERANKER_SIGMOID_MODEL_PREFIXES = [
     value.strip() for value in os.environ.get('RERANKER_SIGMOID_MODEL_PREFIXES', 'Qwen/').split(',')
     if value.strip()
 ]
-ENCODER_MODEL_NAME = None
+# The reranker model: the one the rerank endpoint serves, or loaded in-process (unless NO_ENCODER) when there's none
+ENCODER_MODEL_NAME = os.environ.get('RERANKER_MODEL_NAME', 'BAAI/bge-reranker-v2-m3')
 ENCODER = None
+# A rerank endpoint in the TEI /rerank format, e.g. a Hugging Face Inference Endpoint. Unset reranks in-process.
+RERANKER_SERVICE_URL = os.environ.get('RERANKER_SERVICE_URL', '').rstrip('/')
+RERANKER_SERVICE_TOKEN = os.environ.get('RERANKER_SERVICE_TOKEN', '')
+RERANKER_SERVICE_TIMEOUT_SECONDS = float(os.environ.get('RERANKER_SERVICE_TIMEOUT_SECONDS', 10))
+# Texts per endpoint request; TEI refuses more than its --max-client-batch-size (32 by default)
+RERANKER_SERVICE_BATCH_SIZE = int(os.environ.get('RERANKER_SERVICE_BATCH_SIZE', 32))
 # The model concept vectors are encoded with. Each concept doc records it, and a vector is only reused while it's
 # unchanged (OpenConceptLab/ocl_online#247), so it's set even where the model isn't loaded.
 LM_MODEL_NAME = 'all-MiniLM-L6-v2'
@@ -744,7 +751,6 @@ if not LM_DISABLED and not NO_LM:
         torch.set_num_threads(TORCH_NUM_THREADS)
     LM = SentenceTransformer(LM_MODEL_NAME)
     if not NO_ENCODER:
-        ENCODER_MODEL_NAME = "BAAI/bge-reranker-v2-m3"
         ENCODER = CrossEncoder(ENCODER_MODEL_NAME, device="cpu", max_length=128)
 
 
