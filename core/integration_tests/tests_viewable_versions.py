@@ -17,6 +17,7 @@ from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
 from core.integration_tests.tests_access_control import AccessTestMixin
+from core.integration_tests.tests_repo_verification import VALID
 from core.mappings.models import Mapping
 from core.mappings.tests.factories import MappingFactory
 from core.pins.models import Pin
@@ -168,6 +169,17 @@ class NestedVersionsTest(ViewableVersionsMixin, OCLAPITestCase):
                     pins = data if isinstance(data, list) else data['pins']
                     self.assertEqual([pin['resource']['summary']['versions'] for pin in pins], [count, count])
 
+    def test_a_pinned_repository_names_the_latest_release_the_requester_can_view_and_whether_it_s_verified(self):
+        for repo in self.repos:  # only the private release 2 has a verification record
+            repo.__class__.objects.filter(mnemonic=repo.mnemonic, version='2').update(verification=VALID)
+            Pin.objects.create(resource=repo, created_by=self.member, organization=self.org)
+        for user, release in [(self.member, ('2', True)), (self.staff, ('2', True)), (self.outsider, ('1', False))]:
+            with self.subTest(user=user):
+                self.assertEqual(
+                    [(pin['resource']['latest_released_version'], pin['resource']['verified'])
+                     for pin in self.get(self.org.uri + 'pins/', user).data],
+                    [release, release])
+
     def test_an_expansion_s_value_set_versions(self):
         expansion = ExpansionFactory(collection_version=self.collection)
         expansion.evaluated_collection_versions.add(self.collection.versions.get(version='3'))
@@ -233,6 +245,19 @@ class VersionFilterListTest(ViewableVersionsMixin, OCLAPITestCase):
                         self.assertEqual(
                             {item['latest_released_version'] for item in data if item['short_code'] != 'closed'},
                             {release})
+
+    def test_verified_is_of_the_latest_released_version_the_requester_can_view(self):
+        for repo in self.repos:  # only the private release 2 has a verification record
+            repo.__class__.objects.filter(mnemonic=repo.mnemonic, version='2').update(verification=VALID)
+        for user, is_insider in self.others_and_insiders():
+            for owner in ('/', self.org.uri):
+                for kind in ('sources', 'collections', 'repos'):
+                    with self.subTest(owner=owner, kind=kind, user=user):
+                        data = self.get(f'{owner}{kind}/?includeLatestReleasedVersion=true', user).data
+                        self.assertEqual(
+                            {(item['latest_released_version'], item['verified'])
+                             for item in data if item['short_code'] != 'closed'},
+                            {('2', True) if is_insider else ('1', False)})
 
 
 class LatestReleaseMixin(ViewableVersionsMixin):

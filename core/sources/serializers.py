@@ -97,11 +97,6 @@ class SourceListSerializer(RequesterVersionsMixin, AbstractResourceSerializer):
         return obj.get_all_checksums()
 
 
-    def get_verified(self, obj):
-        """Whether the latest released version has a verification record; what the search index's verified flag holds"""
-        return obj.is_verified if (self.include_latest_released_version and obj.is_head) else None
-
-
 class SourceVersionListSerializer(RequesterVersionsMixin, ModelSerializer):
     type = CharField(source='resource_version_type')
     short_code = CharField(source='mnemonic')
