@@ -263,6 +263,10 @@ class AutomatchRunCreateSerializer(serializers.ModelSerializer):
         if parent_run and map_project and parent_run.map_project_id != map_project.id:
             raise serializers.ValidationError(
                 {'parent_run': 'parent_run must belong to the same map project.'})
+        # A re-run repeats rows of its parent run, so it can't declare more rows than any run in that chain.
+        if parent_run and attrs.get('intended_rows', 0) > parent_run.max_rerun_rows:
+            raise serializers.ValidationError(
+                {'intended_rows': 'A re-run cannot have more rows than its parent run.'})
         return attrs
 
 

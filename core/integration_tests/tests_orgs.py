@@ -1080,6 +1080,111 @@ class OrganizationLogoViewTest(OCLAPITestCase):
         self.assertEqual(self.organization.updated_by, self.user)
         upload_base64_mock.assert_called_once_with('base64-data', 'orgs/org-1/logo.png', False, True)
 
+    def delete(self):
+        return self.client.delete(self.organization.uri + 'logo/', HTTP_AUTHORIZATION='Token ' + self.token)
+
+    def set_logo_path(self, logo_path):
+        self.organization.logo_path = logo_path
+        self.organization.save()
+
+    @patch('core.services.storages.cloud.aws.S3.remove')
+    def test_delete_204_removes_file(self, remove_mock):
+        self.set_logo_path('orgs/org-1/logo.png')
+
+        self.assertEqual(self.delete().status_code, 204)
+
+        self.organization.refresh_from_db()
+        self.assertIsNone(self.organization.logo_path)
+        self.assertEqual(self.organization.updated_by, self.user)
+        remove_mock.assert_called_once_with('orgs/org-1/logo.png')
+
+    @patch('core.services.storages.cloud.aws.S3.remove')
+    def test_delete_204_keeps_file_not_at_logo_key(self, remove_mock):
+        for logo_path in [
+                'orgs/org-10/logo.png', 'users/someone/logo.png', 'orgs/org-1/banner/0123abcd.png',
+                'orgs/org-1/sources/source1/logo.png', 'orgs/org-1/other.png',
+        ]:
+            self.set_logo_path(logo_path)
+
+            self.assertEqual(self.delete().status_code, 204)
+
+            self.organization.refresh_from_db()
+            self.assertIsNone(self.organization.logo_path)
+        remove_mock.assert_not_called()
+
+    @patch('core.services.storages.cloud.aws.S3.remove')
+    def test_delete_204_without_logo(self, remove_mock):
+        self.assertEqual(self.delete().status_code, 204)
+
+        self.organization.refresh_from_db()
+        self.assertIsNone(self.organization.logo_path)
+        remove_mock.assert_not_called()
+
+    @patch('core.services.storages.cloud.aws.S3.remove', side_effect=Exception('storage is down'))
+    def test_delete_204_when_file_cannot_be_deleted(self, remove_mock):
+        self.set_logo_path('orgs/org-1/logo.png')
+
+        self.assertEqual(self.delete().status_code, 204)
+
+        self.organization.refresh_from_db()
+        self.assertIsNone(self.organization.logo_path)
+        remove_mock.assert_called_once_with('orgs/org-1/logo.png')
+
+
+
+class OrganizationLogoConcurrencyTest(OCLAPITransactionTestCase):
+    """A logo upload that overlaps a logo delete waits for it, so the delete can't remove the new file."""
+
+    def test_upload_during_delete_keeps_the_new_logo(self):
+        admin = UserProfileFactory(username='admin')
+        org = OrganizationFactory(mnemonic='logo-org', created_by=admin, updated_by=admin)
+        org.set_member_role(admin, ROLE_ADMIN)
+        org.logo_path = 'orgs/logo-org/logo.png'
+        org.save()
+        token = admin.get_token()
+        delete_is_removing = threading.Event()
+        calls = []
+
+        def remove(key):
+            calls.append(('remove', key))
+            delete_is_removing.set()
+            time.sleep(1)  # the upload starts and waits for the lock
+            calls.append(('removed', key))
+
+        def upload_base64(data, name, *args):  # pylint: disable=unused-argument
+            calls.append(('upload', name))
+            return name
+
+        statuses = {}
+
+        def send(method, data=None):
+            try:
+                statuses[method] = getattr(APIClient(), method)(
+                    '/orgs/logo-org/logo/', data, format='json', HTTP_AUTHORIZATION='Token ' + token).status_code
+            finally:
+                connection.close()
+
+        def upload_once_delete_is_removing():
+            delete_is_removing.wait(timeout=5)
+            send('post', {'base64': 'base64-data'})
+
+        with patch('core.services.storages.cloud.aws.S3.remove', side_effect=remove), \
+                patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=upload_base64):
+            threads = [threading.Thread(target=send, args=('delete', )),
+                       threading.Thread(target=upload_once_delete_is_removing)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+        self.assertEqual(statuses, {'delete': 204, 'post': 200})
+        self.assertEqual(calls, [
+            ('remove', 'orgs/logo-org/logo.png'),
+            ('removed', 'orgs/logo-org/logo.png'),
+            ('upload', 'orgs/logo-org/logo.png'),
+        ])
+        org.refresh_from_db()
+        self.assertEqual(org.logo_path, 'orgs/logo-org/logo.png')
 
 def to_data_url(content, data_type='image/png'):
     return f'data:{data_type};base64,{base64.b64encode(content).decode()}'
