@@ -32,7 +32,7 @@ If you previously pulled the amd64 image and have it cached, force a one-time re
 Unless `ENVIRONMENT` is `development`, `dev` or `ci` (`docker-compose.yml` defaults it to `production`), the API refuses to start until these are set to unique values:
 - `SECRET_KEY`: Django's secret key, e.g. `python -c "import secrets; print(secrets.token_urlsafe(50))"`.
 - `API_SUPERUSER_PASSWORD`: the password of the `ocladmin` superuser.
-- `API_SUPERUSER_TOKEN`: the API token of the `ocladmin` superuser, 40 characters, e.g. `python -c "import secrets; print(secrets.token_hex(20))"`.
+- `API_SUPERUSER_TOKEN`: the API token of the `ocladmin` superuser, 22 to 40 characters, e.g. `python -c "import secrets; print(secrets.token_hex(20))"`.
 
 `ocladmin`'s password and token are reset from these on every API start. In development they fall back to public defaults. To create them in `.env`:
 ```

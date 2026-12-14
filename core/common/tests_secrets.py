@@ -136,16 +136,26 @@ class SetupSuperuserCommandTest(OCLTestCase):
         profiles.get.assert_not_called()
         self.assertEqual(UserProfile.objects.get(username='ocladmin').password, password)
 
-    @override_settings(API_SUPERUSER_PASSWORD='a-unique-password', API_SUPERUSER_TOKEN='a' * 41)
-    def test_refuses_a_token_of_the_wrong_length(self):
+    def test_refuses_a_token_shorter_than_22_or_longer_than_40_characters(self):
         password = UserProfile.objects.get(username='ocladmin').password
 
-        for args in [[], ['--check']]:
-            with self.subTest(args=args), self.assertRaisesMessage(
-                    CommandError, 'API_SUPERUSER_TOKEN must be exactly 40 characters.'):
-                call_command('setup_superuser', *args)
+        for length in [21, 41]:
+            for args in [[], ['--check']]:
+                with self.subTest(length=length, args=args), override_settings(
+                        API_SUPERUSER_PASSWORD='a-unique-password', API_SUPERUSER_TOKEN='a' * length
+                ), self.assertRaisesMessage(CommandError, 'API_SUPERUSER_TOKEN must be 22 to 40 characters long.'):
+                    call_command('setup_superuser', *args)
 
         self.assertEqual(UserProfile.objects.get(username='ocladmin').password, password)
+
+    def test_accepts_a_token_of_22_to_40_characters(self):
+        for length in [22, 40]:
+            with self.subTest(length=length), override_settings(
+                    API_SUPERUSER_PASSWORD='a-unique-password', API_SUPERUSER_TOKEN='c' * length):
+                call_command('setup_superuser', '--check')
+                call_command('setup_superuser')
+
+                self.assertEqual(UserProfile.objects.get(username='ocladmin').get_token(), 'c' * length)
 
     @override_settings(API_SUPERUSER_PASSWORD='a-unique-password', API_SUPERUSER_TOKEN='a' * 40)
     def test_keeps_the_old_password_and_token_when_the_token_update_fails(self):
