@@ -4,12 +4,15 @@ import uuid
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone as dt_timezone
 
+import fakeredis
+from celery.signals import task_revoked
 from django.core.cache import cache
 from django.db.models import F
 from django.utils import timezone
 from django.test import override_settings, tag
 from elasticsearch.helpers import streaming_bulk, BulkIndexError
-from mock import patch, ANY
+from kombu.exceptions import OperationalError
+from mock import patch, ANY, Mock
 
 from core.celery import app
 from core.common.es import ESScript
@@ -17,7 +20,7 @@ from core.common.exceptions import BatchIndexingError
 from core.common.tasks import run_deferred_import_indexing, batch_index_resources, get_batch_index_relations, \
     index_concepts_mapped_codes
 from core.common.tests import OCLAPITestCase, OCLTestCase
-from core.common.constants import ACCESS_TYPE_NONE
+from core.common.constants import ACCESS_TYPE_NONE, BULK_INDEXING_PRIORITY
 from core.concepts.documents import ConceptDocument, MappedCodes, RELEASE_MAP_CODES
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
@@ -26,6 +29,7 @@ from core.importers.constants import DEFERRED_INDEX_LOCK_KEY, DEFERRED_INDEX_MAX
     DEFERRED_INDEX_RUN_SECONDS
 from core.importers.importer import ImporterSubtask
 from core.importers.models import BulkImportInline, DeferredImportIndex, ImportIndexer, CREATED
+from core.tasks.models import OneQueuedCopyTask
 from core.mappings.documents import MappingDocument
 from core.mappings.models import Mapping
 from core.orgs.tests.factories import OrganizationFactory
@@ -124,7 +128,8 @@ class DeferredImportIndexRecordTest(OCLTestCase):
 
         self.assertEqual(batch_index_mock.apply_async.call_count, 2)
         batch_index_mock.apply_async.assert_called_with(
-            ('concept', {'id__in': ANY}, True, False), queue='indexing', permanent=False)
+            ('concept', {'id__in': ANY}, True, False), queue='indexing', permanent=False,
+            priority=BULK_INDEXING_PRIORITY)
         self.assertFalse(DeferredImportIndex.objects.exists())
 
     def test_mapping_import_records_the_mapped_codes_of_the_concepts_it_maps_from(self, batch_index_mock, _):
@@ -685,10 +690,73 @@ class DeferredImportIndexRunTest(OCLTestCase):
             (timedelta(seconds=DEFERRED_INDEX_BEAT_SECONDS), DEFERRED_INDEX_BEAT_SECONDS - 60))
         queue = app.amqp.router.route({}, run_deferred_import_indexing.name)['queue']
         self.assertEqual(getattr(queue, 'name', queue), 'indexing')
-        with patch.object(DeferredImportIndex, 'run', return_value=3) as run_mock:
+        with patch.object(DeferredImportIndex, 'run', return_value=3) as run_mock, \
+                patch.object(OneQueuedCopyTask, 'get_lock_client', return_value=fakeredis.FakeRedis()):
             self.assertEqual(run_deferred_import_indexing(), 3)
         run_mock.assert_called_once_with()
 
+    def queued_copies(self):
+        """A patched broker and lock store: send() is beat's send, and the mock counts what reached the broker."""
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(
+            OneQueuedCopyTask, 'get_lock_client', return_value=fakeredis.FakeRedis(server=fakeredis.FakeServer())))
+        stack.enter_context(patch.object(DeferredImportIndex, 'run', return_value=0))
+        return stack.enter_context(patch.object(app, 'send_task', side_effect=self.sent))
+
+    @staticmethod
+    def sent(*_, **kwargs):
+        return Mock(id=kwargs['task_id'])
+
+    @staticmethod
+    def send():
+        return run_deferred_import_indexing.apply_async(queue='indexing')
+
+    @staticmethod
+    def drop(result):
+        """A worker discards the copy unrun, as when it expired in the queue."""
+        task_revoked.send(run_deferred_import_indexing, request=Mock(id=result.id), terminated=False, expired=True)
+
+    def test_beat_queues_no_copy_while_one_waits(self):
+        send_task_mock = self.queued_copies()
+        first = self.send()
+        self.assertIsNone(self.send())  # beat's next, while the first waits
+        self.assertEqual(send_task_mock.call_count, 1)
+
+        run_deferred_import_indexing.push_request(id=first.id)
+        try:
+            run_deferred_import_indexing()  # starting, it lets the next one in: a run may queue its own resume
+        finally:
+            run_deferred_import_indexing.pop_request()
+        resumed = self.send()
+        self.assertIsNotNone(resumed)
+
+        self.drop(resumed)
+        self.assertIsNotNone(self.send())
+        self.assertEqual(send_task_mock.call_count, 3)
+
+    def test_a_failed_send_leaves_the_next_beat_free_to_queue(self):
+        send_task_mock = self.queued_copies()
+        send_task_mock.side_effect = OperationalError('broker down')
+        with self.assertRaises(OperationalError):
+            self.send()
+
+        send_task_mock.side_effect = self.sent
+        self.assertIsNotNone(self.send())
+        self.assertEqual(send_task_mock.call_count, 2)
+
+    def test_a_stale_copy_dropped_after_its_lock_expired_keeps_its_replacements(self):
+        send_task_mock = self.queued_copies()
+        stale = self.send()
+        run_deferred_import_indexing.get_lock_client().delete(run_deferred_import_indexing.queued_lock_key)  # expired
+        replacement = self.send()
+        self.assertIsNotNone(replacement)
+
+        self.drop(stale)  # reached at last, behind a backlog
+        self.assertIsNone(self.send())  # the replacement still waits
+        self.drop(replacement)
+        self.assertIsNotNone(self.send())
+        self.assertEqual(send_task_mock.call_count, 3)
 
 @patch('core.importers.models.index_concepts_mapped_codes')
 @patch('core.importers.models.batch_index_resources')

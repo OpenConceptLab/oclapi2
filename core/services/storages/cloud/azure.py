@@ -1,4 +1,5 @@
 import base64
+import logging
 import mimetypes
 import re
 import time
@@ -12,6 +13,8 @@ from django.utils.http import content_disposition_header
 from pydash import get
 
 from core.services.storages.cloud.core import CloudStorageServiceInterface
+
+logger = logging.getLogger('oclapi')
 
 
 class BlobStorage(CloudStorageServiceInterface):
@@ -106,8 +109,8 @@ class BlobStorage(CloudStorageServiceInterface):
     def remove(self, key):
         try:
             return self._remove(key)
-        except:  # pylint: disable=bare-except
-            pass
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.warning('Could not delete %s', key, exc_info=True)
 
         return None
 
