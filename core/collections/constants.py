@@ -78,6 +78,9 @@ EXPANSION_MNEMONIC_RESERVED = "'{}' is the mnemonic of this collection version's
 EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT = "HEAD has no default expansion to take parameters from."
 VERSION_EXPANSION_NOT_AN_OBJECT = 'Must be an object, as an expansion create takes: mnemonic, parameters, ' \
     'parameters_from, canonical_url (or, deprecated, one of lock, latest, none).'
+EXPANSION_PARAMETERS_FROM_HEAD_LOST = "Not built: it was to take HEAD's default expansion's parameters " \
+    "(parameters_from HEAD), but HEAD had no default expansion when this version's references were copied. Give HEAD " \
+    "a default expansion, then create this version's expansion again with parameters_from HEAD."
 VERSION_SEED_PENDING = "This version's references are still being copied from HEAD. Create its expansion once " \
     "they are."
 SOURCE_MAPPINGS = 'sourcemappings'

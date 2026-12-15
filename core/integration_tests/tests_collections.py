@@ -5743,6 +5743,10 @@ class CollectionVersionExpansionsViewTest(OCLAPITestCase):
     def test_post_409_until_the_versions_seed_has_copied_its_references(self):
         version = OrganizationCollectionFactory(
             organization=self.collection.organization, mnemonic=self.collection.mnemonic, version='v1')
+        # a source version's seed, with the same id, doesn't hold it back
+        Task.new(user=self.collection.created_by, name='seed_children_to_new_version',
+                 args=['source', version.id, True, False])
+        self.assertEqual(self.post_expansion(version.uri, 'e0').status_code, 201)
         task = Task.new(
             user=self.collection.created_by, name='seed_children_to_new_version',
             args=['collection', version.id, True, False])
@@ -5751,7 +5755,7 @@ class CollectionVersionExpansionsViewTest(OCLAPITestCase):
 
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response.data, {'detail': VERSION_SEED_PENDING})
-        self.assertFalse(version.expansions.exists())
+        self.assertFalse(version.expansions.filter(mnemonic='e1').exists())
 
         for state in ('STARTED', 'SUCCESS'):
             Task.objects.filter(id=task.id).update(state=state)

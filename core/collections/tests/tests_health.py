@@ -2182,6 +2182,14 @@ class ExpansionHealthOwnerOrgReleaseTest(OCLAPITestCase):
 
         self.assert_parameters_shown(self.expansion, self.collection, private, [public.uri])
 
+        # the version a wildcard reference keeps (wildcard-system-version), as the only parameter naming it
+        parameters = self.expansion.parameters
+        Expansion.objects.filter(id=self.expansion.id).update(
+            parameters={'wildcard-system-version': f'{canonical}|v1,{public.uri}'})
+        self.expansion.refresh_from_db()
+        self.assert_parameters_shown(self.expansion, self.collection, [f'{canonical}|v1'], [public.uri])
+        Expansion.objects.filter(id=self.expansion.id).update(parameters=parameters)
+
         # gone, its entries no longer resolve: still named only to whom may know it
         self.release.delete()
         self.expansion.refresh_from_db()

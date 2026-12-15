@@ -466,6 +466,8 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
             instance.get_checksums(recalculate=True)
             if is_collection and not expansion and task_id:
                 expansion = get(Task.objects.filter(id=task_id).values_list('kwargs', flat=True).first(), 'expansion')
+            if is_collection and isinstance(expansion, str):  # a deprecated choice older code queued
+                expansion = instance.get_legacy_expansion_data(expansion)
             if is_collection and isinstance(expansion, dict):
                 expansion = instance.seed_references_and_expansion_parameters(expansion)
             else:
@@ -501,8 +503,7 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
                     from core.collections.models import Expansion
                     Expansion.mark_health_not_current_for_repository(instance)
             elif autoexpand:
-                # what an expansion create is given, made once the references are copied; else its automatic one. A
-                # choice queued by older code (lock, latest) makes the automatic one
+                # what an expansion create is given, made once the references are copied; else its automatic one
                 instance.cascade_children_to_expansion(
                     expansion_data=dict(expansion) if isinstance(expansion, dict) else None, index=True, sync=sync)
                 instance.update_children_counts(sync)

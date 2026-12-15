@@ -22,6 +22,7 @@ from elasticsearch_dsl import Q
 from pydash import get, compact, find
 
 from core.collections.constants import (
+    EXPANSION_PARAMETERS_FROM_HEAD_LOST,
     COLLECTION_TYPE, REFERENCE_ALREADY_EXISTS, CONCEPT_FULLY_SPECIFIED_NAME_UNIQUE_PER_COLLECTION_AND_LOCALE,
     CONCEPT_PREFERRED_NAME_UNIQUE_PER_COLLECTION_AND_LOCALE, COLLECTION_VERSION_TYPE,
     REFERENCE_TYPE_CHOICES, CONCEPT_REFERENCE_TYPE, MAPPING_REFERENCE_TYPE, SOURCE_MAPPINGS, SOURCE_TO_CONCEPTS,
@@ -533,9 +534,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
 
         if is_automatic and should_auto_expand:
             expansion_data['auto_mnemonic'] = Expansion.get_auto_expand_mnemonic(self.version)
-            # a release's is evaluated with its parameters, not read from the results its references were copied with
-            expansion_data['force_reevaluate'] = not self.is_head and \
-                CollectionReference.is_expansion_locked_repo_version_on()
+            # a release's is evaluated with its parameters, not read from the results its references were copied with,
+            # whatever the lock toggle
+            expansion_data['force_reevaluate'] = not self.is_head
         else:
             self.check_expansion_mnemonic(get(expansion_data, 'mnemonic'))
         if 'created_by_id' not in expansion_data:
@@ -584,9 +585,17 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             return parameters
         return {**head_expansion.get_parameters_to_recreate(), **ExpansionParameters.normalize_keys(parameters or {})}
 
+    def get_legacy_expansion_data(self, choice):
+        """What a deprecated version create choice asks for (a request's, or one older code queued): lock, the
+        automatic expansion from HEAD's parameters when HEAD has a default; latest, none and lock without one, the
+        automatic expansion as none sent"""
+        if choice == VERSION_EXPANSION_LOCK and get(self.head, 'expansion'):
+            return {'parameters_from': HEAD, 'automatic': True}
+        return None
+
     def seed_references_and_expansion_parameters(self, expansion_data):
         """Copies HEAD's references and resolves the expansion's parameters_from HEAD from the same HEAD: in one
-        REPEATABLE READ transaction, unless already in one. HEAD left with no default: the parameters given alone"""
+        REPEATABLE READ transaction, unless already in one. HEAD left with no default: the expansion fails to build"""
         expansion_data = dict(expansion_data) if isinstance(expansion_data, dict) else expansion_data
         parameters_from = expansion_data.pop('parameters_from', None) if expansion_data else None
         db_connection = transaction.get_connection()
@@ -600,8 +609,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 try:
                     expansion_data['parameters'] = self.resolve_expansion_parameters(
                         expansion_data.get('parameters'), parameters_from)
-                except ValidationError:
+                except ValidationError:  # HEAD lost its default since the request: never built without its parameters
                     expansion_data['parameters'] = expansion_data.get('parameters') or {}
+                    expansion_data['fails_with'] = EXPANSION_PARAMETERS_FROM_HEAD_LOST
         return expansion_data
 
     def lock_for_new_expansion(self):
@@ -926,7 +936,7 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def is_seeding_references(self):
         """Its version create's seed hasn't finished, so HEAD's references may not be copied to it yet"""
         return not self.is_head and Task.objects.filter(
-            name__iendswith='seed_children_to_new_version', args__1=self.id
+            name__iendswith='seed_children_to_new_version', args__0='collection', args__1=self.id
         ).exclude(state__in=(SUCCESS, FAILURE, REVOKED, REJECTED)).exists()
 
     def get_changelog_task(self):
@@ -4990,6 +5000,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         claim_default = kwargs.pop('claim_default', False)
         auto_mnemonic = kwargs.pop('auto_mnemonic', None)
         force_reevaluate = kwargs.pop('force_reevaluate', False)
+        fails_with = kwargs.pop('fails_with', None)
         expansion = cls(**kwargs)
         expansion.is_automatic = bool(auto_mnemonic)
         expansion.set_built_as_release()
@@ -5025,7 +5036,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             task = Task.new(queue='indexing', username=expansion.created_by, name=seed_children_to_expansion.__name__)
             # force_reevaluate only when set: the task's args stay as older code queues and reads them
             args = (expansion.id, index, True) if force_reevaluate else (expansion.id, index)
-            if not builds_now:
+            if fails_with:  # recorded as a failed build is, the reason on its build task, which never runs
+                Task.objects.filter(id=task.id).update(
+                    args=list(args), state=FAILURE, error_message=fails_with, finished_at=timezone.now())
+                expansion.record_build_failed()
+                builds_now = False
+            elif not builds_now:
                 def queue_build():
                     seed_children_to_expansion.apply_async(
                         args, queue=task.queue, task_id=task.id, persist_args=True)
@@ -5037,7 +5053,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 else:
                     transaction.on_commit(queue_build)
         if builds_now:
-            seed_children_to_expansion(expansion.id, index, force_reevaluate)
+            seed_children_to_expansion(*args)  # as it's queued
 
         return expansion
 
@@ -5209,7 +5225,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """The repository classes a parameter's entries name: none for one that names no repo versions"""
         from core.sources.models import Source
         name = key.replace(' ', '') if isinstance(key, str) else key
-        if name in (SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION):
+        if name in (SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION, WILDCARD_SYSTEM_VERSION):
             return (Source,)
         if name == DEFAULT_VALUESET_VERSION:
             return (Collection,)

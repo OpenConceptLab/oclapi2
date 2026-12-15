@@ -13,7 +13,7 @@ from rest_framework.serializers import ModelSerializer, Serializer, ValidationEr
 
 from core.client_configs.serializers import ClientConfigSerializer
 from core.collections.constants import VERSION_EXPANSION_NOT_AN_OBJECT, VERSION_EXPANSION_CHOICES, \
-    VERSION_EXPANSION_NONE, VERSION_EXPANSION_LOCK
+    VERSION_EXPANSION_NONE
 from core.collections.health import ValueSetViewAccess, get_health_for, get_health_urls
 from core.collections.models import Collection, CollectionReference, Expansion, ExpansionParameters
 from core.common.constants import HEAD, DEFAULT_ACCESS_TYPE, NAMESPACE_REGEX, INCLUDE_SUMMARY, \
@@ -370,9 +370,7 @@ class CollectionCreateSerializer(CollectionCreateOrUpdateSerializer):
         one. Deprecated choices: lock, the automatic one from HEAD's parameters (its default ones if HEAD has no
         default); latest and none, as none sent"""
         if not expansion or expansion in VERSION_EXPANSION_CHOICES:
-            if expansion == VERSION_EXPANSION_LOCK and get(version.head, 'expansion'):
-                return {'parameters_from': HEAD, 'automatic': True}
-            return None
+            return version.get_legacy_expansion_data(expansion)
         return expansion.get_expansion_data(version, user, resolve=False)
 
     def create_version(self, validated_data):
