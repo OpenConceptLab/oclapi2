@@ -9,6 +9,7 @@ import threading
 import time
 import urllib
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 
 import requests
 from cid.locals import get_cid
@@ -604,6 +605,9 @@ class Reranker:
     CUSTOM_ENCODER_LOAD_LOCKS = {}
     DEFAULT_ENCODER_PREDICT_LOCK = threading.Lock()
     SERVICE_SESSION = requests.Session()
+    SERVICE_EXECUTOR = None
+    SERVICE_EXECUTOR_PID = None
+    SERVICE_EXECUTOR_LOCK = threading.Lock()
 
     LOCAL_MAX_LENGTH = 128
     # scores are cached per backend, as the endpoint's and in-process ones may differ (e.g. by truncation)
@@ -705,22 +709,52 @@ class Reranker:
             timeout = self.budget.get_timeout()
             started_at = time.monotonic()
             try:
-                response = self.SERVICE_SESSION.post(
-                    f'{settings.RERANKER_SERVICE_URL}/rerank',
-                    headers=self._get_service_headers(),
-                    json={
-                        'query': txt, 'texts': docs[start:start + batch_size], 'truncate': True, 'raw_scores': False
-                    },
-                    timeout=timeout
-                )
+                results = self._call_service(
+                    {'query': txt, 'texts': docs[start:start + batch_size], 'truncate': True, 'raw_scores': False},
+                    timeout)
             finally:
                 self.budget.spend(time.monotonic() - started_at)
-            response.raise_for_status()
-            for item in response.json():
+            for item in results:
                 scores[start + item['index']] = float(item['score'])
         if None in scores:
             raise ValueError('The rerank endpoint did not score every text.')
         return scores
+
+    def _call_service(self, payload, timeout):
+        """
+        The endpoint's answer within timeout seconds in all. Requests' own timeout only limits connecting and each
+        wait between bytes, so the call runs on a worker thread, which stops reading once the caller gives up.
+        """
+        cancelled = threading.Event()
+        future = self._get_service_executor().submit(self._fetch_from_service, payload, timeout, cancelled)
+        try:
+            return future.result(timeout=timeout)
+        except FutureTimeoutError as ex:
+            cancelled.set()
+            future.cancel()
+            raise requests.Timeout(f'No answer from the rerank endpoint within {timeout:.1f} s') from ex
+
+    def _fetch_from_service(self, payload, timeout, cancelled):
+        with self.SERVICE_SESSION.post(
+                f'{settings.RERANKER_SERVICE_URL}/rerank', headers=self._get_service_headers(), json=payload,
+                timeout=timeout, stream=True) as response:
+            response.raise_for_status()
+            body = bytearray()
+            for chunk in response.iter_content(chunk_size=8192):
+                if cancelled.is_set():
+                    raise requests.Timeout('The caller stopped waiting for the rerank endpoint.')
+                body.extend(chunk)
+        return json.loads(bytes(body))
+
+    @classmethod
+    def _get_service_executor(cls):
+        if cls.SERVICE_EXECUTOR is None or cls.SERVICE_EXECUTOR_PID != os.getpid():
+            with cls.SERVICE_EXECUTOR_LOCK:
+                if cls.SERVICE_EXECUTOR is None or cls.SERVICE_EXECUTOR_PID != os.getpid():  # gunicorn forks workers
+                    cls.SERVICE_EXECUTOR = ThreadPoolExecutor(
+                        max_workers=settings.RERANKER_SERVICE_THREADS, thread_name_prefix='rerank-endpoint')
+                    cls.SERVICE_EXECUTOR_PID = os.getpid()
+        return cls.SERVICE_EXECUTOR
 
     @staticmethod
     def _get_service_headers():

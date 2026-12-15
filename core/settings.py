@@ -734,6 +734,8 @@ RERANKER_SERVICE_TOKEN = os.environ.get('RERANKER_SERVICE_TOKEN', '')
 RERANKER_SERVICE_TIMEOUT_SECONDS = float(os.environ.get('RERANKER_SERVICE_TIMEOUT_SECONDS', 10))
 # An API request's time for the rerank endpoint, across its batches and rows, before it stops calling it
 RERANKER_SERVICE_BUDGET_SECONDS = float(os.environ.get('RERANKER_SERVICE_BUDGET_SECONDS', 20))
+# Threads per process that call the endpoint, so a call can be given up on at its deadline
+RERANKER_SERVICE_THREADS = int(os.environ.get('RERANKER_SERVICE_THREADS', 4))
 # Texts per endpoint request; TEI refuses more than its --max-client-batch-size (32 by default)
 RERANKER_SERVICE_BATCH_SIZE = int(os.environ.get('RERANKER_SERVICE_BATCH_SIZE', 32))
 # The model concept vectors are encoded with. Each concept doc records it, and a vector is only reused while it's

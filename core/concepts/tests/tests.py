@@ -3,7 +3,7 @@ from datetime import timedelta
 import threading
 import time
 from io import StringIO
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import ANY, MagicMock, Mock, patch
 
 import factory
 from elasticsearch_dsl.utils import AttrDict
@@ -790,9 +790,11 @@ class ConceptTest(OCLTestCase):
         RerankScoreCache.client = None
 
     @staticmethod
-    def _rerank_service_response(scores_by_index):
-        response = Mock()
-        response.json.return_value = [{'index': i, 'score': score} for i, score in scores_by_index]
+    def _rerank_service_response(scores_by_index=None, chunks=None):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        body = json.dumps([{'index': i, 'score': score} for i, score in scores_by_index or []]).encode('utf-8')
+        response.iter_content.side_effect = lambda **_: chunks if chunks is not None else [body]
         return response
 
     @override_settings(
@@ -842,7 +844,7 @@ class ConceptTest(OCLTestCase):
         encoder_mock = Mock()
         encoder_mock.predict.return_value = [0.7]
         get_encoder_state_mock.return_value = {'encoder': encoder_mock, 'predict_lock': threading.Lock()}
-        unavailable = Mock()
+        unavailable = self._rerank_service_response()
         unavailable.raise_for_status.side_effect = requests.HTTPError('503 Service Unavailable')
         session_mock.post.return_value = unavailable
 
@@ -917,6 +919,37 @@ class ConceptTest(OCLTestCase):
         with self.assertRaises(RerankerUnavailable):
             Reranker(budget=budget).rerank(hits=[{'name': 'D'}], txt='d')
         session_mock.post.assert_not_called()
+
+    @override_settings(
+        RERANKER_SERVICE_URL='http://reranker', RERANKER_SERVICE_TIMEOUT_SECONDS=10,
+        RERANKER_SERVICE_BUDGET_SECONDS=0.3, RERANKER_SCORE_CACHE_SECONDS=0, ENCODER_MODEL_NAME='default/model')
+    @patch.object(Reranker, 'SERVICE_SESSION')
+    @patch.object(Reranker, '_get_encoder_state')
+    def test_reranker_gives_up_on_an_endpoint_still_streaming_at_the_deadline(
+            self, get_encoder_state_mock, session_mock):
+        encoder_mock = Mock()
+        encoder_mock.predict.return_value = [0.6]
+        get_encoder_state_mock.return_value = {'encoder': encoder_mock, 'predict_lock': threading.Lock()}
+        chunks_read = []
+
+        def trickle(**_):  # never idle long enough for requests' own timeout, but 3 s in all
+            for _ in range(30):
+                time.sleep(0.1)
+                chunks_read.append(1)
+                yield b' '
+        session_mock.post.return_value = self._rerank_service_response(chunks=trickle())
+        budget = RerankBudget()
+
+        started_at = time.monotonic()
+        scores = Reranker(budget=budget)._predict_scores(  # pylint: disable=protected-access
+            hits=[{'name': 'A'}], txt='a', name_key='name', source_attr=None, should_convert_source_to_dict=True)
+
+        self.assertLess(time.monotonic() - started_at, 1)
+        self.assertEqual(scores, [0.6])  # scored in-process instead
+        self.assertTrue(budget.failed)
+        self.assertTrue(session_mock.post.call_args.kwargs['stream'])
+        time.sleep(0.3)
+        self.assertLess(len(chunks_read), 10)  # the worker stopped reading too
 
     @override_settings(
         RERANKER_SERVICE_URL='http://reranker', RERANKER_SCORE_CACHE_SECONDS=0, ENCODER_MODEL_NAME='default/model')
