@@ -4024,6 +4024,22 @@ class TasksTest(OCLTestCase):
         collection_v1.refresh_from_db()
         self.assertEqual(collection_v1.expansion_uri, made[0].uri)
 
+    def test_cascade_children_to_expansion_reuses_its_replacement_of_an_inactive_auto_expansion(self):
+        collection = OrganizationCollectionFactory()
+        collection_v1 = OrganizationCollectionFactory(
+            organization=collection.organization, mnemonic=collection.mnemonic, version='v1')
+        inactive = ExpansionFactory(collection_version=collection_v1, mnemonic='autoexpand-v1', is_active=False)
+
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
+            first = collection_v1.cascade_children_to_expansion(index=False)
+            second = collection_v1.cascade_children_to_expansion(index=False)
+
+        self.assertNotEqual(first.id, inactive.id)
+        self.assertEqual(first.mnemonic, str(first.id))
+        self.assertTrue(first.is_automatic)
+        self.assertEqual(second, first)
+        self.assertEqual(collection_v1.expansions.count(), 2)
+
     def test_cascade_children_to_expansion_names_an_unnamed_request_by_its_id_not_the_automatic_name(self):
         collection = OrganizationCollectionFactory()
 
@@ -4367,8 +4383,44 @@ class TasksTest(OCLTestCase):
 
         collection_v1.refresh_from_db()
         self.assertEqual(collection_v1.expansion_uri, seeded.uri)
+        self.assertTrue(seeded.is_automatic)
+        self.assertTrue(seeded.is_reusable_as_automatic)
         self.assertEqual(list(collection_v1.expansions.all()), [seeded])
         self.assertEqual(collection_v1.references.count(), 1)
+
+    def test_seed_from_head_expansion_replaces_an_inactive_auto_expansion(self):
+        _, _, collection_v1 = self.head_with_head_concept_member()
+        inactive = ExpansionFactory(collection_version=collection_v1, mnemonic='autoexpand-v1', is_active=False)
+        collection_v1.expansion_uri = inactive.uri
+        collection_v1.save()
+
+        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+
+        collection_v1.refresh_from_db()
+        replacement = collection_v1.expansion
+        self.assertNotEqual(replacement.id, inactive.id)
+        self.assertEqual(replacement.mnemonic, str(replacement.id))
+        self.assertTrue(replacement.is_auto_generated)
+        self.assertEqual(collection_v1.expansions.count(), 2)
+
+    def test_seed_from_head_expansion_does_not_reuse_a_request_made_expansion_named_as_the_automatic_one(self):
+        _, concept, collection_v1 = self.head_with_head_concept_member()
+        request_made = ExpansionFactory(
+            collection_version=collection_v1, mnemonic='autoexpand-v1', parameters={'activeOnly': True})
+        collection_v1.expansion_uri = request_made.uri
+        collection_v1.save()
+        self.assertFalse(request_made.is_auto_generated)
+
+        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+
+        collection_v1.refresh_from_db()
+        self.assertEqual(collection_v1.expansion_uri, request_made.uri)  # a request-made default that can stand
+        automatic = collection_v1.expansions.exclude(id=request_made.id).get()
+        self.assertEqual(automatic.mnemonic, str(automatic.id))
+        self.assertTrue(automatic.is_auto_generated)
+        self.assertEqual(list(automatic.concepts.all()), [concept.get_latest_version()])
 
     def test_seed_from_head_expansion_replacement_keeps_references_already_seeded(self):
         _, concept, collection_v1 = self.head_with_head_concept_member()
@@ -5271,6 +5323,21 @@ class ExpansionTest(OCLTestCase):
             Expansion(mnemonic='autoexpand-v2', collection_version=Collection(version='v2')).is_auto_generated)
         self.assertTrue(
             Expansion(mnemonic='autoexpand-HEAD', collection_version=Collection(version='HEAD')).is_auto_generated)
+
+    def test_is_auto_generated_follows_what_made_it(self):
+        version = Collection(version='v1')
+        # recorded: whatever it's named
+        self.assertTrue(Expansion(mnemonic='123', collection_version=version, is_automatic=True).is_auto_generated)
+        self.assertFalse(
+            Expansion(mnemonic='autoexpand-v1', collection_version=version, is_automatic=False).is_auto_generated)
+        # not recorded: a request's own parameters under the name, unless the seed set them from HEAD's
+        own = {'activeOnly': True}
+        self.assertFalse(
+            Expansion(mnemonic='autoexpand-v1', collection_version=version, parameters=own).is_auto_generated)
+        self.assertTrue(Expansion(
+            mnemonic='autoexpand-v1', collection_version=version, parameters=own,
+            built_with=VERSION_EXPANSION_LOCK).is_auto_generated)
+        self.assertFalse(Expansion(mnemonic='123', collection_version=version).is_auto_generated)
 
     def test_get_auto_expand_mnemonic(self):
         self.assertEqual(Expansion.get_auto_expand_mnemonic('HEAD'), 'autoexpand-HEAD')
@@ -6977,7 +7044,7 @@ class ExpansionParametersTest(OCLTestCase):
         errors = Concept.create_new_version_for(
             concept1.clone(),
             {
-                'extras': 'c1.1',
+                'extras': {'version': 'c1.1'},
                 'names': [{
                               'locale': 'en',
                               'name': 'English',
