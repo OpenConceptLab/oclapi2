@@ -2,6 +2,7 @@ import json
 from datetime import timedelta
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from unittest.mock import ANY, MagicMock, Mock, patch
 
@@ -790,11 +791,11 @@ class ConceptTest(OCLTestCase):
         RerankScoreCache.client = None
 
     @staticmethod
-    def _rerank_service_response(scores_by_index=None, chunks=None):
+    def _rerank_service_response(scores_by_index=None):
         response = MagicMock()
         response.__enter__.return_value = response
-        body = json.dumps([{'index': i, 'score': score} for i, score in scores_by_index or []]).encode('utf-8')
-        response.iter_content.side_effect = lambda **_: chunks if chunks is not None else [body]
+        response.content = json.dumps(
+            [{'index': i, 'score': score} for i, score in scores_by_index or []]).encode('utf-8')
         return response
 
     @override_settings(
@@ -920,36 +921,72 @@ class ConceptTest(OCLTestCase):
             Reranker(budget=budget).rerank(hits=[{'name': 'D'}], txt='d')
         session_mock.post.assert_not_called()
 
-    @override_settings(
-        RERANKER_SERVICE_URL='http://reranker', RERANKER_SERVICE_TIMEOUT_SECONDS=10,
-        RERANKER_SERVICE_BUDGET_SECONDS=0.3, RERANKER_SCORE_CACHE_SECONDS=0, ENCODER_MODEL_NAME='default/model')
-    @patch.object(Reranker, 'SERVICE_SESSION')
     @patch.object(Reranker, '_get_encoder_state')
-    def test_reranker_gives_up_on_an_endpoint_still_streaming_at_the_deadline(
-            self, get_encoder_state_mock, session_mock):
+    def test_reranker_gives_up_on_a_slow_endpoint_and_its_next_call_goes_through(self, get_encoder_state_mock):
         encoder_mock = Mock()
         encoder_mock.predict.return_value = [0.6]
         get_encoder_state_mock.return_value = {'encoder': encoder_mock, 'predict_lock': threading.Lock()}
-        chunks_read = []
+        slow_read_ended = threading.Event()
 
-        def trickle(**_):  # never idle long enough for requests' own timeout, but 3 s in all
-            for _ in range(30):
-                time.sleep(0.1)
-                chunks_read.append(1)
-                yield b' '
-        session_mock.post.return_value = self._rerank_service_response(chunks=trickle())
-        budget = RerankBudget()
+        class RerankEndpoint(BaseHTTPRequestHandler):
+            def do_POST(self):  # pylint: disable=invalid-name
+                payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                if payload['query'] == 'slow':  # a body that trickles in for 3 s, never idle for long
+                    self.send_response(200)
+                    self.send_header('Content-Length', '1000')
+                    self.end_headers()
+                    try:
+                        for _ in range(60):
+                            self.wfile.write(b' ')
+                            self.wfile.flush()
+                            time.sleep(0.05)
+                    except OSError:
+                        slow_read_ended.set()
+                    return
+                body = json.dumps([{'index': 0, 'score': 0.42}]).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
-        started_at = time.monotonic()
-        scores = Reranker(budget=budget)._predict_scores(  # pylint: disable=protected-access
-            hits=[{'name': 'A'}], txt='a', name_key='name', source_attr=None, should_convert_source_to_dict=True)
+            def log_message(self, *_):
+                pass
 
-        self.assertLess(time.monotonic() - started_at, 1)
-        self.assertEqual(scores, [0.6])  # scored in-process instead
-        self.assertTrue(budget.failed)
-        self.assertTrue(session_mock.post.call_args.kwargs['stream'])
-        time.sleep(0.3)
-        self.assertLess(len(chunks_read), 10)  # the worker stopped reading too
+        server = ThreadingHTTPServer(('127.0.0.1', 0), RerankEndpoint)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with override_settings(
+                    RERANKER_SERVICE_URL=f'http://127.0.0.1:{server.server_port}', RERANKER_SERVICE_TIMEOUT_SECONDS=10,
+                    RERANKER_SERVICE_BUDGET_SECONDS=0.3, RERANKER_SCORE_CACHE_SECONDS=0,
+                    ENCODER_MODEL_NAME='default/model'):
+                started_at = time.monotonic()
+                scores = Reranker(budget=RerankBudget())._predict_scores(  # pylint: disable=protected-access
+                    hits=[{'name': 'A'}], txt='slow', name_key='name', source_attr=None,
+                    should_convert_source_to_dict=True)
+
+                self.assertLess(time.monotonic() - started_at, 1)
+                self.assertEqual(scores, [0.6])  # scored in-process instead
+
+                # the abandoned read ends at once, so the endpoint stops sending and no thread is left reading
+                self.assertTrue(slow_read_ended.wait(2))
+                deadline = time.monotonic() + 2
+                while any(thread.name == 'rerank-endpoint' for thread in threading.enumerate()):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+
+                # and the next request's call reaches the endpoint promptly
+                started_at = time.monotonic()
+                scores = Reranker(budget=RerankBudget())._predict_scores(  # pylint: disable=protected-access
+                    hits=[{'name': 'B'}], txt='fast', name_key='name', source_attr=None,
+                    should_convert_source_to_dict=True)
+
+                self.assertLess(time.monotonic() - started_at, 1)
+                self.assertEqual(scores, [0.42])
+                encoder_mock.predict.assert_called_once()
+        finally:
+            server.shutdown()
+            server.server_close()
 
     @override_settings(
         RERANKER_SERVICE_URL='http://reranker', RERANKER_SCORE_CACHE_SECONDS=0, ENCODER_MODEL_NAME='default/model')

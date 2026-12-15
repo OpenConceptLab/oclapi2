@@ -5,11 +5,12 @@ import json
 import logging
 import os
 import re
+import socket
 import threading
 import time
 import urllib
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 
 import requests
 from cid.locals import get_cid
@@ -533,6 +534,73 @@ class RerankScoreCache:
         logger.warning('Rerank score cache skipped for %s s: %s', settings.RERANKER_SCORE_CACHE_RETRY_SECONDS, error)
 
 
+class RerankEndpointCall:
+    """
+    One call to the rerank endpoint, answered within its timeout in all. Requests' own timeout only limits connecting
+    and each wait between bytes, so the call runs on a thread of its own, which the caller abandons at the timeout.
+    A thread per call means an abandoned one never holds up the next, and abandoning shuts the call's socket, so a
+    read in progress ends at once and the thread exits.
+    """
+    def __init__(self, session, url, headers, payload, timeout):  # pylint: disable=too-many-arguments
+        self.session = session
+        self.url = url
+        self.headers = headers
+        self.payload = payload
+        self.timeout = timeout
+        self.future = Future()
+        self.response = None
+        self.abandoned = False
+        self.lock = threading.Lock()
+
+    def run(self):
+        """The endpoint's JSON answer."""
+        threading.Thread(target=self._fetch, name='rerank-endpoint', daemon=True).start()
+        try:
+            return self.future.result(timeout=self.timeout)
+        except FutureTimeoutError as ex:
+            self.abandon()
+            raise requests.Timeout(f'No answer from the rerank endpoint within {self.timeout:.1f} s') from ex
+
+    def abandon(self):
+        with self.lock:
+            self.abandoned = True
+            response = self.response
+        if response is not None:
+            self._shut(response)
+
+    def _fetch(self):
+        try:
+            response = self.session.post(
+                self.url, headers=self.headers, json=self.payload, timeout=self.timeout, stream=True)
+            with self.lock:
+                self.response = response
+                abandoned = self.abandoned
+            if abandoned:
+                response.close()
+                return
+            with response:
+                response.raise_for_status()
+                body = response.content
+            self.future.set_result(json.loads(body))
+        except Exception as ex:  # pylint: disable=broad-except
+            if not self.future.done():
+                self.future.set_exception(ex)
+
+    @staticmethod
+    def _shut(response):
+        """
+        Shut the response's socket, which ends a read blocked on it in the call's thread. Closing it from here would
+        wait for that read instead, so the call's thread closes it.
+        """
+        raw = getattr(response, 'raw', None)
+        sock = getattr(getattr(raw, 'connection', None), 'sock', None) or get(raw, '_fp.fp.raw._sock')
+        if isinstance(sock, socket.socket):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
 class RerankerUnavailable(Exception):
     """The rerank endpoint can't score now, and no model is loaded in-process to score instead."""
 
@@ -605,9 +673,6 @@ class Reranker:
     CUSTOM_ENCODER_LOAD_LOCKS = {}
     DEFAULT_ENCODER_PREDICT_LOCK = threading.Lock()
     SERVICE_SESSION = requests.Session()
-    SERVICE_EXECUTOR = None
-    SERVICE_EXECUTOR_PID = None
-    SERVICE_EXECUTOR_LOCK = threading.Lock()
 
     LOCAL_MAX_LENGTH = 128
     # scores are cached per backend, as the endpoint's and in-process ones may differ (e.g. by truncation)
@@ -721,40 +786,10 @@ class Reranker:
         return scores
 
     def _call_service(self, payload, timeout):
-        """
-        The endpoint's answer within timeout seconds in all. Requests' own timeout only limits connecting and each
-        wait between bytes, so the call runs on a worker thread, which stops reading once the caller gives up.
-        """
-        cancelled = threading.Event()
-        future = self._get_service_executor().submit(self._fetch_from_service, payload, timeout, cancelled)
-        try:
-            return future.result(timeout=timeout)
-        except FutureTimeoutError as ex:
-            cancelled.set()
-            future.cancel()
-            raise requests.Timeout(f'No answer from the rerank endpoint within {timeout:.1f} s') from ex
-
-    def _fetch_from_service(self, payload, timeout, cancelled):
-        with self.SERVICE_SESSION.post(
-                f'{settings.RERANKER_SERVICE_URL}/rerank', headers=self._get_service_headers(), json=payload,
-                timeout=timeout, stream=True) as response:
-            response.raise_for_status()
-            body = bytearray()
-            for chunk in response.iter_content(chunk_size=8192):
-                if cancelled.is_set():
-                    raise requests.Timeout('The caller stopped waiting for the rerank endpoint.')
-                body.extend(chunk)
-        return json.loads(bytes(body))
-
-    @classmethod
-    def _get_service_executor(cls):
-        if cls.SERVICE_EXECUTOR is None or cls.SERVICE_EXECUTOR_PID != os.getpid():
-            with cls.SERVICE_EXECUTOR_LOCK:
-                if cls.SERVICE_EXECUTOR is None or cls.SERVICE_EXECUTOR_PID != os.getpid():  # gunicorn forks workers
-                    cls.SERVICE_EXECUTOR = ThreadPoolExecutor(
-                        max_workers=settings.RERANKER_SERVICE_THREADS, thread_name_prefix='rerank-endpoint')
-                    cls.SERVICE_EXECUTOR_PID = os.getpid()
-        return cls.SERVICE_EXECUTOR
+        return RerankEndpointCall(
+            self.SERVICE_SESSION, f'{settings.RERANKER_SERVICE_URL}/rerank', self._get_service_headers(), payload,
+            timeout
+        ).run()
 
     @staticmethod
     def _get_service_headers():
