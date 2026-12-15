@@ -1408,7 +1408,7 @@ class MappingConceptCodeFilterTest(OCLAPITestCase):
     def test_code_created_through_api_matches_as_returned(self):
         user = UserProfile.objects.filter(is_superuser=True).first()
         # the API stores codes URL-encoded and returns them decoded: input 'QA%252FB' reads 'QA%2FB'
-        returned = {'6C44/Z': '6C44/Z', 'XA&B': 'XA&B', 'QA/B': 'QA/B', 'QA%252FB': 'QA%2FB'}
+        returned = {'6C44/Z': '6C44/Z', 'XA&B': 'XA&B', 'QA/B': 'QA/B', 'QA%252FB': 'QA%2FB', 'CAFÉ': 'CAFÉ'}
         for code, returned_code in returned.items():
             response = self.client.post(
                 self.source.mappings_url,
@@ -1423,7 +1423,9 @@ class MappingConceptCodeFilterTest(OCLAPITestCase):
 
         for code in returned.values():
             self.assertEqual(self.get_to_codes(f'?to_concept={quote(code)}'), [code])
-            self.assertEqual(self.get_to_codes(f'?to_concept={quote(code.lower())}'), [code])
+            self.assertEqual(self.get_to_codes(f'?to_concept={quote(code.lower())}'), [code])  # café too
+        self.assertEqual(self.get_to_codes(f'?to_concept={quote("QA%")}*'), ['QA%2FB'])  # a literal % prefix
+        self.assertEqual(self.get_to_codes(f'?to_concept={quote("qa/")}*'), ['QA/B'])
 
     def test_unfilled_docs_fall_back_until_filled(self):
         es = connections.get_connection()
@@ -1435,11 +1437,11 @@ class MappingConceptCodeFilterTest(OCLAPITestCase):
         self.assertEqual(self.get_to_codes('?to_concept=1234'), ['1234'])  # matched as before
         self.assertEqual(self.get_to_codes('?to_concept=BA00.Z'), [])
 
-        call_command(
-            'mapping_concept_code_fields', fill=True, wait=True, source=[self.source.uri], stdout=StringIO())
+        call_command('mapping_concept_code_fields', fill=True, source=[self.source.uri], stdout=StringIO())
 
         self.assertEqual(self.get_to_codes('?to_concept=BA00.Z'), ['BA00.Z'])
         self.assertEqual(self.get_to_codes('?to_concept=ba00.z'), ['BA00.Z'])
+        self.assertEqual(self.get_to_codes('?to_concept=8500/3'), ['8500/3'])
         self.assertEqual(len(self.get_to_codes('?from_concept=140987')), 5)
 
     def test_fill_stays_in_source_namespace_and_marks_docs_without_code(self):
@@ -1466,16 +1468,17 @@ class MappingConceptCodeFilterTest(OCLAPITestCase):
                 'must_not': [{'exists': {'field': 'to_concept_code'}}]}})['count']
 
         out = StringIO()
-        call_command('mapping_concept_code_fields', fill=True, wait=True, source=[self.source.uri], stdout=out)
+        call_command('mapping_concept_code_fields', fill=True, source=[self.source.uri], stdout=out)
 
-        self.assertRegex(out.getvalue(), r'([1-9]\d*) of \1 docs filled, 0 failures, 0 of other sources')
+        self.assertRegex(
+            out.getvalue(), r'[1-9]\d* docs filled in .*, 0 changed meanwhile, 0 failures, 0 of other sources')
         self.assertEqual(unfilled(user_mapping.id), 1)  # the user's source of the same names is left alone
         self.assertEqual(unfilled(no_code.id), 0)
         self.assertEqual(self.get_to_codes('?to_concept=hypertension'), [])
 
         out = StringIO()
-        call_command('mapping_concept_code_fields', fill=True, wait=True, source=[self.source.uri], stdout=out)
-        self.assertIn('0 of 0 docs filled', out.getvalue())
+        call_command('mapping_concept_code_fields', fill=True, source=[self.source.uri], stdout=out)
+        self.assertIn(' 0 docs filled', out.getvalue())
 
     def test_fill_leaves_source_whose_name_differs_only_in_case(self):
         other = OrganizationSourceFactory(mnemonic=self.source.mnemonic.lower(), organization=self.source.parent)
@@ -1491,7 +1494,7 @@ class MappingConceptCodeFilterTest(OCLAPITestCase):
             script={'source': "ctx._source.remove('to_concept_code'); ctx._source.remove('from_concept_code')"})
 
         out = StringIO()
-        call_command('mapping_concept_code_fields', fill=True, wait=True, source=[self.source.uri], stdout=out)
+        call_command('mapping_concept_code_fields', fill=True, source=[self.source.uri], stdout=out)
 
         self.assertRegex(out.getvalue(), r'0 failures, [1-9]\d* of other sources left as is')
         self.assertEqual(es.count(index='mappings', query={'bool': {

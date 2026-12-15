@@ -3,7 +3,7 @@ from django_elasticsearch_dsl import Document, fields
 from django_elasticsearch_dsl.registries import registry
 from pydash import get
 
-from core.common.utils import jsonify_safe, flatten_extras
+from core.common.utils import jsonify_safe, flatten_extras, decode_string
 from core.mappings.models import Mapping
 
 
@@ -111,14 +111,21 @@ class MappingDocument(Document):
     def prepare_to_concept(instance):
         return [instance.get_to_concept_code(), instance.get_to_concept_name()]
 
-    # '' for no code, so that the field exists once a doc is indexed or filled
     @staticmethod
-    def prepare_from_concept_code(instance):
-        return instance.from_concept_code or ''
+    def get_code_filter_value(code):
+        """
+        A code as the code filters match it: as the API returns it (decoded; the normalizer lowercases it), and ''
+        for no code, so that the field exists once a doc is indexed or filled.
+        """
+        return decode_string(code) if code else ''
 
-    @staticmethod
-    def prepare_to_concept_code(instance):
-        return instance.get_to_concept_code() or ''
+    @classmethod
+    def prepare_from_concept_code(cls, instance):
+        return cls.get_code_filter_value(instance.from_concept_code)
+
+    @classmethod
+    def prepare_to_concept_code(cls, instance):
+        return cls.get_code_filter_value(instance.get_to_concept_code())
 
     @staticmethod
     def prepare_source_version(instance):

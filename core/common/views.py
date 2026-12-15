@@ -40,8 +40,7 @@ from core.common.serializers import RootSerializer
 from core.common.swagger_parameters import all_resource_query_param
 from core.common.throttling import ThrottleUtil
 from core.common.utils import compact_dict_by_values, to_snake_case, parse_updated_since_param, \
-    to_int, get_falsy_values, get_truthy_values, format_url_for_search, cap_page_size, to_owner_uri, \
-    encode_string, decode_string
+    to_int, get_falsy_values, get_truthy_values, format_url_for_search, cap_page_size, to_owner_uri
 from core.concepts.permissions import CanViewParentDictionary, CanEditParentDictionary
 from core.orgs.constants import ORG_OBJECT_TYPE
 from core.users.constants import USER_OBJECT_TYPE, LIST_UNPAGINATED_PERMISSION
@@ -636,16 +635,15 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
 
     def get_filter_field_criterion(self, attr, value, build):
         """
-        build(attr, value), or when es_fields names a filter field for attr, build() on it with the value lowercased,
-        as the API stores it (URL-encoded) and, if decoding leaves it as it is, as given (a code stored unencoded),
-        falling back to build(attr, value) on a doc indexed before that field was (so lacking it).
+        build(attr, value), or when es_fields names a filter field for attr, build() on it with the value lowercased
+        (the field holds the value as the API returns it, lowercased), falling back to build(attr, value) on a doc
+        indexed before that field was (so lacking it).
         """
         filter_field = self.get_filter_field(attr)
         if not filter_field:
             return build(attr, value)
-        stored = [encode_string(value, safe=' '), *([value] if decode_string(value) == value else [])]
         return Q('bool', should=[
-            *[build(filter_field, _value) for _value in dict.fromkeys(_value.lower() for _value in stored)],
+            build(filter_field, value.lower()),
             Q('bool', must=[build(attr, value)], must_not=[Q('exists', field=filter_field)])
         ])
 

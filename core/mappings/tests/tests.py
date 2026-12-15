@@ -598,22 +598,25 @@ class MappingConceptCodeFilterQueryTest(OCLTestCase):
             self.with_fallback(
                 [{'term': {'to_concept_code': 'ba00.z'}}], {'term': {'to_concept': 'BA00.Z'}}, 'to_concept_code')
         )
-        self.assertEqual(  # as given and as the API stores it
+        self.assertEqual(  # as the API returns it, which the field holds
             self.get_criterion({'from_concept': '8500/3'}),
             self.with_fallback(
-                [{'term': {'from_concept_code': '8500%2f3'}}, {'term': {'from_concept_code': '8500/3'}}],
-                {'term': {'from_concept': '8500/3'}}, 'from_concept_code')
+                [{'term': {'from_concept_code': '8500/3'}}], {'term': {'from_concept': '8500/3'}}, 'from_concept_code')
         )
-        self.assertEqual(  # a literal escape in the code: only as the API stores it, never the stored '8500%2F3'
-            self.get_criterion({'to_concept': '8500%2F3'}),
+        self.assertEqual(  # a literal escape in the code returned stays literal
+            self.get_criterion({'to_concept': 'QA%2FB'}),
             self.with_fallback(
-                [{'term': {'to_concept_code': '8500%252f3'}}], {'term': {'to_concept': '8500%2F3'}},
-                'to_concept_code')
+                [{'term': {'to_concept_code': 'qa%2fb'}}], {'term': {'to_concept': 'QA%2FB'}}, 'to_concept_code')
         )
         self.assertEqual(
-            self.get_criterion({'to_concept': 'BA00*'}),
+            self.get_criterion({'to_concept': 'CAFÉ'}),
             self.with_fallback(
-                [{'regexp': {'to_concept_code': {'value': 'ba00.*'}}}], {'regexp': {'to_concept': {'value': 'BA00.*'}}},
+                [{'term': {'to_concept_code': 'café'}}], {'term': {'to_concept': 'CAFÉ'}}, 'to_concept_code')
+        )
+        self.assertEqual(
+            self.get_criterion({'to_concept': 'QA%*'}),
+            self.with_fallback(
+                [{'regexp': {'to_concept_code': {'value': 'qa%.*'}}}], {'regexp': {'to_concept': {'value': 'QA%.*'}}},
                 'to_concept_code')
         )
 
@@ -623,6 +626,12 @@ class MappingConceptCodeFilterQueryTest(OCLTestCase):
             {'bool': {'should': [{'term': {'map_type': 'SAME-AS'}}]}}
         )
 
+    def test_document_holds_codes_as_the_api_returns_them(self):
+        self.assertEqual(MappingDocument.get_code_filter_value('CAF%C3%89'), 'CAFÉ')
+        self.assertEqual(MappingDocument.get_code_filter_value('QA%252FB'), 'QA%2FB')
+        self.assertEqual(MappingDocument.get_code_filter_value('8500/3'), '8500/3')
+        self.assertEqual(MappingDocument.get_code_filter_value(None), '')
+
 
 class MappingConceptCodeFieldsCommandTest(OCLTestCase):
     command = 'core.mappings.management.commands.mapping_concept_code_fields'
@@ -631,21 +640,37 @@ class MappingConceptCodeFieldsCommandTest(OCLTestCase):
         'to_concept_code': {'type': 'keyword', 'normalizer': 'lowercase'},
     }
 
-    def call(self, es, properties=None, **options):
+    @staticmethod
+    def hit(_id, to_concept, owner='CIEL', source='CIEL', owner_type='Organization'):
+        return {
+            '_index': 'mappings-1', '_id': _id, '_seq_no': 7, '_primary_term': 1,
+            '_source': {'from_concept': ['140987', 'Hypertension'], 'to_concept': to_concept,
+                        'owner_type': owner_type, 'owner': owner, 'source': source}
+        }
+
+    def call(self, es, properties=None, hits=(), results=None, **options):  # pylint: disable=too-many-arguments
         es.indices.get_mapping.return_value = {
             'mappings-index': {'mappings': {'properties': self.expected if properties is None else properties}}}
-        es.update_by_query.return_value = {'task': 'node:1', 'updated': 3, 'total': 3, 'failures': []}
+        written = []
+
+        def bulk(_es, actions, **kwargs):
+            written.append(kwargs)
+            written.extend(actions)
+            return results if results is not None else [(True, {}) for _ in written[1:]]
+
         out = StringIO()
-        with patch(f'{self.command}.connections') as connections:
+        with patch(f'{self.command}.connections') as connections, \
+                patch(f'{self.command}.scan', return_value=iter(hits)) as scan, \
+                patch(f'{self.command}.parallel_bulk', side_effect=bulk):
             connections.get_connection.return_value = es
-            call_command('mapping_concept_code_fields', stdout=out, **options)
-        return out.getvalue()
+            call_command('mapping_concept_code_fields', stdout=out, stderr=StringIO(), **options)
+        return out.getvalue(), scan, written
 
     def test_adds_and_checks_the_fields(self):
         es = Mock()
-        out = self.call(es)
+        out, scan, _ = self.call(es)
         es.indices.put_mapping.assert_called_once_with(index='mappings', properties=self.expected)
-        es.update_by_query.assert_not_called()
+        scan.assert_not_called()
         self.assertIn('mappings: to_concept_code ok', out)
 
     def test_check_changes_nothing_and_reports_a_missing_field(self):
@@ -654,43 +679,51 @@ class MappingConceptCodeFieldsCommandTest(OCLTestCase):
             self.call(es, properties={}, check=True)
         es.indices.put_mapping.assert_not_called()
 
-    def test_fill_starts_a_task_for_docs_lacking_a_field(self):
+    def test_fill_writes_codes_as_the_api_returns_them(self):
         es = Mock()
-        out = self.call(es, fill=True, requests_per_second=500.0)
-        kwargs = es.update_by_query.call_args.kwargs
-        self.assertEqual(kwargs['index'], 'mappings')
-        self.assertEqual(kwargs['script']['params']['fields'], {
-            'from_concept': 'from_concept_code', 'to_concept': 'to_concept_code'})
-        self.assertEqual(kwargs['query']['bool']['minimum_should_match'], 1)
-        self.assertNotIn('filter', kwargs['query']['bool'])
-        self.assertIsNone(kwargs['script']['params']['sources'])
-        self.assertEqual((kwargs['slices'], kwargs['requests_per_second'], kwargs['wait_for_completion']),
-                         ('auto', 500.0, False))
-        self.assertEqual(kwargs['conflicts'], 'proceed')
-        self.assertIn('task node:1', out)
+        out, scan, written = self.call(es, fill=True, batch_size=500, threads=2, hits=[
+            self.hit('1', ['CAF%C3%89', 'Cafe']), self.hit('2', [None, 'Essential hypertension'])])
 
-    def test_fill_narrowed_to_a_source(self):
+        query = scan.call_args.kwargs['query']['query']
+        self.assertEqual(query['bool']['minimum_should_match'], 1)
+        self.assertNotIn('filter', query['bool'])
+        self.assertEqual((scan.call_args.kwargs['size'], scan.call_args.kwargs['seq_no_primary_term']), (500, True))
+        self.assertEqual(written[0]['thread_count'], 2)
+        self.assertEqual(written[1:], [
+            {'_op_type': 'update', '_index': 'mappings-1', '_id': '1', 'if_seq_no': 7, 'if_primary_term': 1,
+             'doc': {'from_concept_code': '140987', 'to_concept_code': 'CAFÉ'}},
+            {'_op_type': 'update', '_index': 'mappings-1', '_id': '2', 'if_seq_no': 7, 'if_primary_term': 1,
+             'doc': {'from_concept_code': '140987', 'to_concept_code': ''}},
+        ])
+        es.indices.refresh.assert_called_once_with(index='mappings')
+        self.assertIn('mappings: 2 docs filled', out)
+
+    def test_fill_narrowed_to_a_source_keeps_its_case(self):
         source = OrganizationSourceFactory(mnemonic='CIEL', organization=OrganizationFactory(mnemonic='CIEL'))
         es = Mock()
-        out = self.call(es, fill=True, source=[source.uri], wait=True, slices='4')
-        kwargs = es.update_by_query.call_args.kwargs
-        self.assertEqual(kwargs['query']['bool']['filter'][0]['bool']['should'], [
+        out, scan, written = self.call(es, fill=True, source=[source.uri], hits=[
+            self.hit('1', ['A', 'a']), self.hit('2', ['B', 'b'], source='ciel')])
+
+        self.assertEqual(scan.call_args.kwargs['query']['query']['bool']['filter'][0]['bool']['should'], [
             {'bool': {'filter': [
                 {'term': {'owner_type': 'Organization'}}, {'term': {'owner': 'ciel'}}, {'term': {'source': 'ciel'}}
             ]}}])
-        self.assertEqual(kwargs['script']['params']['sources'], ['Organization/CIEL/CIEL'])
-        self.assertEqual((kwargs['slices'], kwargs['wait_for_completion']), (4, True))
-        self.assertIn('3 of 3 docs filled, 0 failures', out)
+        self.assertEqual([action['_id'] for action in written[1:]], ['1'])
+        self.assertIn('1 docs filled', out)
+        self.assertIn('1 of other sources left as is', out)
 
-    def test_fill_script_writes_empty_code_for_none(self):
-        es = Mock()
-        self.call(es, fill=True)
-        self.assertIn("code == null ? '' : code", es.update_by_query.call_args.kwargs['script']['source'])
+    def test_fill_counts_docs_changed_meanwhile_and_failures(self):
+        out, _, _ = self.call(Mock(), fill=True, hits=[self.hit('1', ['A', 'a'])], results=[
+            (True, {}), (False, {'update': {'status': 409}}), (False, {'update': {'status': 400}})])
+        self.assertIn('1 docs filled', out)
+        self.assertIn('1 changed meanwhile, 1 failures', out)
 
     def test_bad_options(self):
         with self.assertRaisesRegex(CommandError, 'add --fill'):
             call_command('mapping_concept_code_fields', source=['/orgs/CIEL/sources/CIEL/'], stdout=StringIO())
         with self.assertRaisesRegex(CommandError, 'leave out --fill'):
             call_command('mapping_concept_code_fields', check=True, fill=True, stdout=StringIO())
+        with self.assertRaisesRegex(CommandError, '1 or more'):
+            call_command('mapping_concept_code_fields', fill=True, threads=0, stdout=StringIO())
         with self.assertRaisesRegex(CommandError, 'no such source'):
             self.call(Mock(), fill=True, source=['/orgs/None/sources/None/'])
