@@ -478,10 +478,7 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
             clean_val = val.strip('\"').strip('\'')
             if attr == 'retired':  # indexed as 'true'/'false'; other spellings read as the retired rule reads them
                 clean_val = 'true' if clean_val in TRUTHY else 'false' if clean_val in FALSY else clean_val
-            filter_field = self.get_filter_field(attr)
-            if filter_field:  # a lowercase-normalized keyword field: matches the whole value, any case
-                attr, clean_val = filter_field, clean_val.lower()
-            return Q('term', **{attr: clean_val})
+            return self.get_filter_field_criterion(attr, clean_val, lambda field, value: Q('term', **{field: value}))
 
         def get_query(attr, val):
             """
@@ -494,15 +491,14 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
             not_query = val.startswith('!')
             vals = val.replace('!', '', 1).split(',')
             if prefix_query:
-                filter_field = self.get_filter_field(attr)
                 regexp_field = f"properties.{attr.split('properties__', 1)[1]}.keyword" \
-                    if attr.startswith('properties__') else (filter_field or attr)
+                    if attr.startswith('properties__') else attr
                 queries = []
                 for _val in vals:
                     clean_val = _val.strip('\"').strip('\'').rstrip('*')
-                    if filter_field:
-                        clean_val = clean_val.lower()
-                    queries.append(Q('regexp', **{regexp_field: {'value': f"{re.escape(clean_val)}.*"}}))
+                    queries.append(self.get_filter_field_criterion(
+                        regexp_field, clean_val,
+                        lambda field, value: Q('regexp', **{field: {'value': f"{re.escape(value)}.*"}})))
             else:
                 queries = [
                     get_query_criteria(attr, _val) for _val in vals
@@ -636,6 +632,19 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
     def get_filter_field(self, attr):
         """The lowercase-normalized keyword field a filter on attr queries in place of attr, if es_fields names one."""
         return get(self, f'es_fields.{attr}.filter_field') if isinstance(attr, str) and '.' not in attr else None
+
+    def get_filter_field_criterion(self, attr, value, build):
+        """
+        build(attr, value), or when es_fields names a filter field for attr, build() on it with the value lowercased,
+        falling back to build(attr, value) on a doc indexed before that field was (so lacking it).
+        """
+        filter_field = self.get_filter_field(attr)
+        if not filter_field:
+            return build(attr, value)
+        return Q('bool', should=[
+            build(filter_field, value.lower()),
+            Q('bool', must=[build(attr, value)], must_not=[Q('exists', field=filter_field)])
+        ])
 
     def get_faceted_fields(self):
         es_fields = get(self, 'es_fields', {})

@@ -1,10 +1,10 @@
 from io import StringIO
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 from uuid import UUID
 
 import factory
 from django.core.exceptions import ValidationError
-from django.core.management import call_command
+from django.core.management import call_command, CommandError
 
 from core.common.constants import HEAD, OPENMRS_VALIDATION_SCHEMA
 from core.common.tests import OCLTestCase
@@ -585,18 +585,29 @@ class MappingConceptCodeFilterQueryTest(OCLTestCase):
         view.kwargs = {}
         return view.get_faceted_criterion(params=params).to_dict()
 
-    def test_filter_queries_lowercased_code_keyword(self):
+    @staticmethod
+    def with_fallback(code_query, old_query, code_field):
+        return {'bool': {'should': [{'bool': {'should': [
+            code_query,
+            {'bool': {'must': [old_query], 'must_not': [{'exists': {'field': code_field}}]}}
+        ]}}]}}
+
+    def test_filter_queries_lowercased_code_keyword_falling_back_on_unfilled_docs(self):
         self.assertEqual(
             self.get_criterion({'to_concept': 'BA00.Z'}),
-            {'bool': {'should': [{'term': {'to_concept_code': 'ba00.z'}}]}}
+            self.with_fallback(
+                {'term': {'to_concept_code': 'ba00.z'}}, {'term': {'to_concept': 'BA00.Z'}}, 'to_concept_code')
         )
         self.assertEqual(
             self.get_criterion({'from_concept': '8500/3'}),
-            {'bool': {'should': [{'term': {'from_concept_code': '8500/3'}}]}}
+            self.with_fallback(
+                {'term': {'from_concept_code': '8500/3'}}, {'term': {'from_concept': '8500/3'}}, 'from_concept_code')
         )
         self.assertEqual(
             self.get_criterion({'to_concept': 'BA00*'}),
-            {'bool': {'should': [{'regexp': {'to_concept_code': {'value': 'ba00.*'}}}]}}
+            self.with_fallback(
+                {'regexp': {'to_concept_code': {'value': 'ba00.*'}}}, {'regexp': {'to_concept': {'value': 'BA00.*'}}},
+                'to_concept_code')
         )
 
     def test_other_filters_unchanged(self):
@@ -604,3 +615,66 @@ class MappingConceptCodeFilterQueryTest(OCLTestCase):
             self.get_criterion({'map_type': 'SAME-AS'}),
             {'bool': {'should': [{'term': {'map_type': 'SAME-AS'}}]}}
         )
+
+
+class MappingConceptCodeFieldsCommandTest(OCLTestCase):
+    command = 'core.mappings.management.commands.mapping_concept_code_fields'
+    expected = {
+        'from_concept_code': {'type': 'keyword', 'normalizer': 'lowercase'},
+        'to_concept_code': {'type': 'keyword', 'normalizer': 'lowercase'},
+    }
+
+    def call(self, es, properties=None, **options):
+        es.indices.get_mapping.return_value = {
+            'mappings-index': {'mappings': {'properties': self.expected if properties is None else properties}}}
+        es.update_by_query.return_value = {'task': 'node:1', 'updated': 3, 'total': 3, 'failures': []}
+        out = StringIO()
+        with patch(f'{self.command}.connections') as connections:
+            connections.get_connection.return_value = es
+            call_command('mapping_concept_code_fields', stdout=out, **options)
+        return out.getvalue()
+
+    def test_adds_and_checks_the_fields(self):
+        es = Mock()
+        out = self.call(es)
+        es.indices.put_mapping.assert_called_once_with(index='mappings', properties=self.expected)
+        es.update_by_query.assert_not_called()
+        self.assertIn('mappings: to_concept_code ok', out)
+
+    def test_check_changes_nothing_and_reports_a_missing_field(self):
+        es = Mock()
+        with self.assertRaisesRegex(CommandError, 'from_concept_code is missing'):
+            self.call(es, properties={}, check=True)
+        es.indices.put_mapping.assert_not_called()
+
+    def test_fill_starts_a_task_for_docs_lacking_a_field(self):
+        es = Mock()
+        out = self.call(es, fill=True, requests_per_second=500.0)
+        kwargs = es.update_by_query.call_args.kwargs
+        self.assertEqual(kwargs['index'], 'mappings')
+        self.assertEqual(kwargs['script']['params']['fields'], {
+            'from_concept': 'from_concept_code', 'to_concept': 'to_concept_code'})
+        self.assertEqual(kwargs['query']['bool']['minimum_should_match'], 1)
+        self.assertNotIn('filter', kwargs['query']['bool'])
+        self.assertEqual((kwargs['slices'], kwargs['requests_per_second'], kwargs['wait_for_completion']),
+                         ('auto', 500.0, False))
+        self.assertEqual(kwargs['conflicts'], 'proceed')
+        self.assertIn('task node:1', out)
+
+    def test_fill_narrowed_to_a_source(self):
+        source = OrganizationSourceFactory(mnemonic='CIEL', organization=OrganizationFactory(mnemonic='CIEL'))
+        es = Mock()
+        out = self.call(es, fill=True, source=[source.uri], wait=True, slices='4')
+        kwargs = es.update_by_query.call_args.kwargs
+        self.assertEqual(kwargs['query']['bool']['filter'][0]['bool']['should'], [
+            {'bool': {'filter': [{'term': {'owner': 'ciel'}}, {'term': {'source': 'ciel'}}]}}])
+        self.assertEqual((kwargs['slices'], kwargs['wait_for_completion']), (4, True))
+        self.assertIn('3 of 3 docs filled, 0 failures', out)
+
+    def test_bad_options(self):
+        with self.assertRaisesRegex(CommandError, 'add --fill'):
+            call_command('mapping_concept_code_fields', source=['/orgs/CIEL/sources/CIEL/'], stdout=StringIO())
+        with self.assertRaisesRegex(CommandError, 'leave out --fill'):
+            call_command('mapping_concept_code_fields', check=True, fill=True, stdout=StringIO())
+        with self.assertRaisesRegex(CommandError, 'no such source'):
+            self.call(Mock(), fill=True, source=['/orgs/None/sources/None/'])

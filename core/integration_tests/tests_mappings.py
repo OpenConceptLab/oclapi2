@@ -1,6 +1,10 @@
+from io import StringIO
+
 from django.core.cache import cache
+from django.core.management import call_command
 from django.db.models import F
 from django.test import override_settings, tag
+from elasticsearch_dsl.connections import connections
 from rest_framework.exceptions import ErrorDetail
 
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
@@ -1372,7 +1376,7 @@ class MappingConceptCodeFilterTest(OCLAPITestCase):
             MappingFactory(
                 parent=self.source, from_concept=self.from_concept, from_source=self.source,
                 from_concept_code='140987', to_concept=None, to_concept_code=code,
-                to_concept_name='Essential hypertension 1234', to_source_url='/orgs/WHO/sources/ICD-11-WHO/')
+                to_concept_name='Essential hypertension', to_source_url='/orgs/WHO/sources/ICD-11-WHO/')
         MappingDocument().update(Mapping.objects.filter(parent=self.source))
 
     def get_to_codes(self, query):
@@ -1397,3 +1401,20 @@ class MappingConceptCodeFilterTest(OCLAPITestCase):
     def test_from_concept(self):
         self.assertEqual(len(self.get_to_codes('?from_concept=140987')), 5)
         self.assertEqual(self.get_to_codes('?from_concept=hypertension'), [])
+
+    def test_unfilled_docs_fall_back_until_filled(self):
+        es = connections.get_connection()
+        es.indices.refresh(index='mappings')
+        es.update_by_query(
+            index='mappings', query={'term': {'source': self.source.mnemonic.lower()}}, refresh=True,
+            script={'source': "ctx._source.remove('to_concept_code'); ctx._source.remove('from_concept_code')"})
+
+        self.assertEqual(self.get_to_codes('?to_concept=1234'), ['1234'])  # matched as before
+        self.assertEqual(self.get_to_codes('?to_concept=BA00.Z'), [])
+
+        call_command(
+            'mapping_concept_code_fields', fill=True, wait=True, source=[self.source.uri], stdout=StringIO())
+
+        self.assertEqual(self.get_to_codes('?to_concept=BA00.Z'), ['BA00.Z'])
+        self.assertEqual(self.get_to_codes('?to_concept=ba00.z'), ['BA00.Z'])
+        self.assertEqual(len(self.get_to_codes('?from_concept=140987')), 5)
