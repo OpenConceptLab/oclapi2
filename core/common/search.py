@@ -1,7 +1,9 @@
 import difflib
 import gc
 import hashlib
+import json
 import logging
+import os
 import re
 import threading
 import time
@@ -11,7 +13,6 @@ from collections import OrderedDict
 import requests
 from cid.locals import get_cid
 from django.conf import settings
-from django.core.cache import cache
 from django.db.models import Case, When, IntegerField
 from elasticsearch_dsl import FacetedSearch, Q
 from elasticsearch_dsl.query import Query
@@ -21,6 +22,7 @@ import torch
 
 from core.common.constants import ES_REQUEST_TIMEOUT
 from core.common.utils import is_url_encoded_string
+from core.side_effects import refuse
 
 
 logger = logging.getLogger(__name__)
@@ -477,6 +479,59 @@ class CustomESSearch:
         return self._dsl_search, None, total
 
 
+class RerankScoreCache:
+    """
+    Rerank scores in Redis. It must never slow reranking down: its own client fails fast (short timeouts, no retries),
+    and after an error this process skips Redis for RERANKER_SCORE_CACHE_RETRY_SECONDS.
+    """
+    client = None
+    client_pid = None
+    unavailable_until = 0.0
+    lock = threading.Lock()
+
+    @classmethod
+    def is_enabled(cls):
+        return settings.RERANKER_SCORE_CACHE_SECONDS > 0 and time.monotonic() >= cls.unavailable_until
+
+    @classmethod
+    def get_client(cls):
+        if cls.client is None or cls.client_pid != os.getpid():
+            with cls.lock:
+                if cls.client is None or cls.client_pid != os.getpid():  # gunicorn forks workers
+                    from core.capacity.limiter import build_redis_client  # pylint: disable=import-outside-toplevel
+                    cls.client = build_redis_client(timeout=settings.RERANKER_SCORE_CACHE_TIMEOUT_SECONDS)
+                    cls.client_pid = os.getpid()
+        return cls.client
+
+    @classmethod
+    def get_many(cls, keys):
+        if not keys or not cls.is_enabled():
+            return {}
+        try:
+            values = cls.get_client().mget(keys)
+        except Exception as ex:  # pylint: disable=broad-except
+            cls.mark_unavailable(ex)
+            return {}
+        return {key: float(value) for key, value in zip(keys, values) if value is not None}
+
+    @classmethod
+    def set_many(cls, scores):
+        if not scores or not cls.is_enabled() or refuse('cache write', 'rerank scores'):
+            return
+        try:
+            pipeline = cls.get_client().pipeline(transaction=False)
+            for key, score in scores.items():
+                pipeline.set(key, repr(score), ex=settings.RERANKER_SCORE_CACHE_SECONDS)
+            pipeline.execute()
+        except Exception as ex:  # pylint: disable=broad-except
+            cls.mark_unavailable(ex)
+
+    @classmethod
+    def mark_unavailable(cls, error):
+        cls.unavailable_until = time.monotonic() + settings.RERANKER_SCORE_CACHE_RETRY_SECONDS
+        logger.warning('Rerank score cache skipped for %s s: %s', settings.RERANKER_SCORE_CACHE_RETRY_SECONDS, error)
+
+
 class RerankerUnavailable(Exception):
     """The rerank endpoint can't score now, and no model is loaded in-process to score instead."""
 
@@ -515,7 +570,7 @@ class Reranker:
     ]
     SCORE_KEY = 'search_rerank_score'
     MISSING_SCORE = -1000000.0
-    SCORE_CACHE_KEY_PREFIX = 'rerank_score:v1:'
+    SCORE_CACHE_KEY_PREFIX = 'rerank_score:v2:'
     CUSTOM_ENCODER_CACHE = OrderedDict()
     CUSTOM_ENCODER_CACHE_LOCK = threading.Lock()
     CUSTOM_ENCODER_LOAD_LOCKS = {}
@@ -571,14 +626,14 @@ class Reranker:
     def _score_texts(self, txt, docs):
         """Score of each distinct text against txt: cached ones from Redis, the rest from one model call."""
         keys = {doc: self._get_score_cache_key(txt, doc) for doc in docs}
-        cached = self._get_cached_scores(list(keys.values()))
+        cached = RerankScoreCache.get_many(list(keys.values()))
         doc_scores = {doc: float(cached[key]) for doc, key in keys.items() if key in cached}
         missing = [doc for doc in docs if doc not in doc_scores]
         if missing:
             scores = self._predict(txt, missing)
             new_scores = {doc: float(score) for doc, score in zip(missing, scores)}
             doc_scores.update(new_scores)
-            self._set_cached_scores({keys[doc]: score for doc, score in new_scores.items()})
+            RerankScoreCache.set_many({keys[doc]: score for doc, score in new_scores.items()})
         return doc_scores
 
     @property
@@ -624,26 +679,9 @@ class Reranker:
 
     def _get_score_cache_key(self, txt, doc):
         model_name = self.model_name or self.default_model or ''
-        digest = hashlib.sha256('\x00'.join([model_name, txt, doc]).encode('utf-8')).hexdigest()
+        # JSON keeps the three apart whatever characters they hold
+        digest = hashlib.sha256(json.dumps([model_name, txt, doc]).encode('utf-8')).hexdigest()
         return f'{self.SCORE_CACHE_KEY_PREFIX}{digest}'
-
-    @staticmethod
-    def _get_cached_scores(keys):
-        if not settings.RERANKER_SCORE_CACHE_SECONDS:
-            return {}
-        try:
-            return cache.get_many(keys)
-        except Exception:  # pylint: disable=broad-except
-            return {}
-
-    @staticmethod
-    def _set_cached_scores(scores):
-        if not settings.RERANKER_SCORE_CACHE_SECONDS or not scores:
-            return
-        try:
-            cache.set_many(scores, timeout=settings.RERANKER_SCORE_CACHE_SECONDS)
-        except Exception:  # pylint: disable=broad-except
-            pass
 
     @classmethod
     def _get_candidate_texts(cls, txt, source, name_key, synonyms_key):
