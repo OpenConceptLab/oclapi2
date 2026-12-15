@@ -14,13 +14,14 @@ from django.db import IntegrityError, connection, transaction
 from django.test.utils import CaptureQueriesContext
 from django.http import Http404, QueryDict
 from django.test import override_settings, tag
+import redis
 from pydash import omit
 from rest_framework.test import APIClient
 
 from core.collections.models import CollectionReference
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.common.constants import OPENMRS_VALIDATION_SCHEMA, HEAD, ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, LATEST
-from core.common.search import Reranker
+from core.common.search import Reranker, RerankScoreCache
 from core.common.mixins import SourceChildMixin
 from core.common.tests import OCLTestCase, OCLAPITestCase, OCLAPITransactionTestCase, PREVIEW_GROUP_NAME
 from core.concepts.constants import (
@@ -725,16 +726,18 @@ class ConceptTest(OCLTestCase):
             encoder_mock.predict.call_args[0][0], [('carbagen', 'Carbamazepine'), ('carbagen', 'Carbagen')])
 
     @override_settings(RERANKER_SCORE_CACHE_SECONDS=600)
-    @patch('core.common.search.cache')
+    @patch.object(RerankScoreCache, 'get_client')
     @patch.object(Reranker, '_get_encoder_state')
-    def test_reranker_scores_only_uncached_texts_and_caches_them(self, get_encoder_state_mock, cache_mock):
+    def test_reranker_scores_only_uncached_texts_and_caches_them(self, get_encoder_state_mock, get_client_mock):
+        RerankScoreCache.unavailable_until = 0.0
         encoder_mock = Mock()
         encoder_mock.predict.return_value = [0.3]
         get_encoder_state_mock.return_value = {'encoder': encoder_mock, 'predict_lock': threading.Lock()}
+        client = get_client_mock.return_value
+        client.mget.return_value = [b'0.8', None]
         reranker = Reranker()
         cached_key = reranker._get_score_cache_key('malaria', 'Malaria')  # pylint: disable=protected-access
         new_key = reranker._get_score_cache_key('malaria', 'Malaria smear')  # pylint: disable=protected-access
-        cache_mock.get_many.return_value = {cached_key: 0.8}
 
         scores = reranker._predict_scores(  # pylint: disable=protected-access
             hits=[{'_source': {'name': 'Malaria'}}, {'_source': {'name': 'Malaria smear'}}],
@@ -742,26 +745,46 @@ class ConceptTest(OCLTestCase):
         )
 
         self.assertEqual(scores, [0.8, 0.3])
-        cache_mock.get_many.assert_called_once_with([cached_key, new_key])
+        client.mget.assert_called_once_with([cached_key, new_key])
         encoder_mock.predict.assert_called_once_with([('malaria', 'Malaria smear')])
-        cache_mock.set_many.assert_called_once_with({new_key: 0.3}, timeout=600)
+        client.pipeline.return_value.set.assert_called_once_with(new_key, '0.3', ex=600)
+        client.pipeline.return_value.execute.assert_called_once_with()
 
-    @override_settings(RERANKER_SCORE_CACHE_SECONDS=600)
-    @patch('core.common.search.cache')
+    @override_settings(RERANKER_SCORE_CACHE_SECONDS=600, RERANKER_SCORE_CACHE_RETRY_SECONDS=30)
+    @patch.object(RerankScoreCache, 'get_client')
     @patch.object(Reranker, '_get_encoder_state')
-    def test_reranker_scores_with_model_when_cache_fails(self, get_encoder_state_mock, cache_mock):
+    def test_reranker_skips_score_cache_after_redis_fails(self, get_encoder_state_mock, get_client_mock):
+        RerankScoreCache.unavailable_until = 0.0
         encoder_mock = Mock()
         encoder_mock.predict.return_value = [0.3]
         get_encoder_state_mock.return_value = {'encoder': encoder_mock, 'predict_lock': threading.Lock()}
-        cache_mock.get_many.side_effect = ConnectionError('redis down')
-        cache_mock.set_many.side_effect = ConnectionError('redis down')
+        client = get_client_mock.return_value
+        client.mget.side_effect = redis.TimeoutError('Timeout reading from socket')
 
-        scores = Reranker()._predict_scores(  # pylint: disable=protected-access
-            hits=[{'_source': {'name': 'Malaria'}}],
-            txt='malaria', name_key='name', source_attr='_source', should_convert_source_to_dict=True,
-        )
+        for _ in range(3):
+            scores = Reranker()._predict_scores(  # pylint: disable=protected-access
+                hits=[{'_source': {'name': 'Malaria'}}],
+                txt='malaria', name_key='name', source_attr='_source', should_convert_source_to_dict=True,
+            )
+            self.assertEqual(scores, [0.3])
 
-        self.assertEqual(scores, [0.3])
+        # one failed read, then Redis is skipped: no more reads and no writes, the model scoring every call
+        client.mget.assert_called_once()
+        client.pipeline.assert_not_called()
+        self.assertEqual(encoder_mock.predict.call_count, 3)
+        self.assertFalse(RerankScoreCache.is_enabled())
+        RerankScoreCache.unavailable_until = 0.0
+        self.assertTrue(RerankScoreCache.is_enabled())
+
+    @override_settings(RERANKER_SCORE_CACHE_TIMEOUT_SECONDS=0.2)
+    @patch('core.capacity.limiter.build_redis_client')
+    def test_rerank_score_cache_client_fails_fast(self, build_redis_client_mock):
+        RerankScoreCache.client = None
+
+        self.assertIs(RerankScoreCache.get_client(), build_redis_client_mock.return_value)
+        self.assertIs(RerankScoreCache.get_client(), build_redis_client_mock.return_value)
+        build_redis_client_mock.assert_called_once_with(timeout=0.2)
+        RerankScoreCache.client = None
 
     def test_reranker_score_cache_key_differs_by_model_query_and_text(self):
         with patch.object(Reranker, '_get_encoder_state', return_value={'encoder': None, 'predict_lock': None}):
@@ -774,6 +797,12 @@ class ConceptTest(OCLTestCase):
         self.assertNotEqual(key, custom._get_score_cache_key('malaria', 'Malaria'))  # pylint: disable=protected-access
         self.assertNotEqual(key, default._get_score_cache_key('malaria ', 'Malaria'))  # pylint: disable=protected-access
         self.assertNotEqual(key, default._get_score_cache_key('malaria', 'Malaria smear'))  # pylint: disable=protected-access
+        self.assertNotEqual(
+            default._get_score_cache_key('a\x00b', 'c'),  # pylint: disable=protected-access
+            default._get_score_cache_key('a', 'b\x00c'))  # pylint: disable=protected-access
+        self.assertNotEqual(
+            default._get_score_cache_key('a", "b', 'c'),  # pylint: disable=protected-access
+            default._get_score_cache_key('a', 'b", "c'))  # pylint: disable=protected-access
 
     @override_settings(RERANKER_SCORE_CACHE_SECONDS=0)
     @patch.object(Reranker, '_get_encoder_state')

@@ -715,6 +715,9 @@ RERANKER_CUSTOM_ENCODER_CACHE_TTL = int(os.environ.get('RERANKER_CUSTOM_ENCODER_
 RERANKER_MAX_SYNONYMS = int(os.environ.get('RERANKER_MAX_SYNONYMS', 2))
 # How long a rerank score for a query, model and text stays in Redis; 0 is off
 RERANKER_SCORE_CACHE_SECONDS = int(os.environ.get('RERANKER_SCORE_CACHE_SECONDS', 7 * 24 * 60 * 60))
+# The score cache must never slow reranking: its Redis timeout, and how long a process skips Redis after an error
+RERANKER_SCORE_CACHE_TIMEOUT_SECONDS = float(os.environ.get('RERANKER_SCORE_CACHE_TIMEOUT_SECONDS', 0.2))
+RERANKER_SCORE_CACHE_RETRY_SECONDS = int(os.environ.get('RERANKER_SCORE_CACHE_RETRY_SECONDS', 30))
 # Torch threads per process; unset keeps torch's default (all cores), which oversubscribes with several workers
 TORCH_NUM_THREADS = int(os.environ.get('TORCH_NUM_THREADS', 0))
 RERANKER_SIGMOID_MODEL_PREFIXES = [
