@@ -756,7 +756,6 @@ ENCODER = None
 # A rerank endpoint in the TEI /rerank format, e.g. a Hugging Face Inference Endpoint. Unset reranks in-process.
 RERANKER_SERVICE_URL = os.environ.get('RERANKER_SERVICE_URL', '').rstrip('/')
 RERANKER_SERVICE_TOKEN = os.environ.get('RERANKER_SERVICE_TOKEN', '')
-RERANKER_SERVICE_TIMEOUT_SECONDS = float(os.environ.get('RERANKER_SERVICE_TIMEOUT_SECONDS', 10))
 # An API request's time for the rerank endpoint, across its batches and rows, before it stops calling it
 RERANKER_SERVICE_BUDGET_SECONDS = float(os.environ.get('RERANKER_SERVICE_BUDGET_SECONDS', 20))
 # Texts per endpoint request; TEI refuses more than its --max-client-batch-size (32 by default)

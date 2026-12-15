@@ -1,3 +1,4 @@
+import asyncio
 import difflib
 import gc
 import hashlib
@@ -5,14 +6,12 @@ import json
 import logging
 import os
 import re
-import socket
 import threading
 import time
 import urllib
 from collections import OrderedDict
-from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 
-import requests
+import aiohttp
 from cid.locals import get_cid
 from django.conf import settings
 from django.db.models import Case, When, IntegerField
@@ -534,73 +533,6 @@ class RerankScoreCache:
         logger.warning('Rerank score cache skipped for %s s: %s', settings.RERANKER_SCORE_CACHE_RETRY_SECONDS, error)
 
 
-class RerankEndpointCall:
-    """
-    One call to the rerank endpoint, answered within its timeout in all. Requests' own timeout only limits connecting
-    and each wait between bytes, so the call runs on a thread of its own, which the caller abandons at the timeout.
-    A thread per call means an abandoned one never holds up the next, and abandoning shuts the call's socket, so a
-    read in progress ends at once and the thread exits.
-    """
-    def __init__(self, session, url, headers, payload, timeout):  # pylint: disable=too-many-arguments
-        self.session = session
-        self.url = url
-        self.headers = headers
-        self.payload = payload
-        self.timeout = timeout
-        self.future = Future()
-        self.response = None
-        self.abandoned = False
-        self.lock = threading.Lock()
-
-    def run(self):
-        """The endpoint's JSON answer."""
-        threading.Thread(target=self._fetch, name='rerank-endpoint', daemon=True).start()
-        try:
-            return self.future.result(timeout=self.timeout)
-        except FutureTimeoutError as ex:
-            self.abandon()
-            raise requests.Timeout(f'No answer from the rerank endpoint within {self.timeout:.1f} s') from ex
-
-    def abandon(self):
-        with self.lock:
-            self.abandoned = True
-            response = self.response
-        if response is not None:
-            self._shut(response)
-
-    def _fetch(self):
-        try:
-            response = self.session.post(
-                self.url, headers=self.headers, json=self.payload, timeout=self.timeout, stream=True)
-            with self.lock:
-                self.response = response
-                abandoned = self.abandoned
-            if abandoned:
-                response.close()
-                return
-            with response:
-                response.raise_for_status()
-                body = response.content
-            self.future.set_result(json.loads(body))
-        except Exception as ex:  # pylint: disable=broad-except
-            if not self.future.done():
-                self.future.set_exception(ex)
-
-    @staticmethod
-    def _shut(response):
-        """
-        Shut the response's socket, which ends a read blocked on it in the call's thread. Closing it from here would
-        wait for that read instead, so the call's thread closes it.
-        """
-        raw = getattr(response, 'raw', None)
-        sock = getattr(getattr(raw, 'connection', None), 'sock', None) or get(raw, '_fp.fp.raw._sock')
-        if isinstance(sock, socket.socket):
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-
-
 class RerankerUnavailable(Exception):
     """The rerank endpoint can't score now, and no model is loaded in-process to score instead."""
 
@@ -612,19 +544,19 @@ class RerankBudgetSpent(Exception):
 class RerankBudget:
     """
     An API request's time for the rerank endpoint (RERANKER_SERVICE_BUDGET_SECONDS), shared by all its batches and rows.
-    Each call waits at most what's left, and once it's spent or the endpoint fails, the request stops calling it.
+    A ranking's calls wait at most what's left, and once it's spent or the endpoint fails, the request stops calling it.
     """
     def __init__(self, seconds=None):
         self.remaining = settings.RERANKER_SERVICE_BUDGET_SECONDS if seconds is None else seconds
         self.failed = False
 
-    def get_timeout(self):
+    def get_remaining(self):
         if self.failed:
             raise RerankBudgetSpent('The rerank endpoint already failed in this request.')
         if self.remaining <= 0:
             self.failed = True
             raise RerankBudgetSpent('This request has no time left for the rerank endpoint.')
-        return min(settings.RERANKER_SERVICE_TIMEOUT_SECONDS, self.remaining)
+        return self.remaining
 
     def spend(self, seconds):
         self.remaining -= seconds
@@ -672,12 +604,11 @@ class Reranker:
     CUSTOM_ENCODER_CACHE_LOCK = threading.Lock()
     CUSTOM_ENCODER_LOAD_LOCKS = {}
     DEFAULT_ENCODER_PREDICT_LOCK = threading.Lock()
-    SERVICE_SESSION = requests.Session()
 
     LOCAL_MAX_LENGTH = 128
     # scores are cached per backend, as the endpoint's and in-process ones may differ (e.g. by truncation)
     LOCAL_BACKEND = f'local max_length={LOCAL_MAX_LENGTH}'
-    SERVICE_ERRORS = (requests.RequestException, ValueError, KeyError, TypeError, IndexError, RerankBudgetSpent)
+    SERVICE_ERRORS = (aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError, IndexError, RerankBudgetSpent)
 
     def __init__(self, model_name=None, budget=None):
         self.model_name = model_name
@@ -768,28 +699,37 @@ class Reranker:
 
     def _predict_with_service(self, txt, docs):
         """Scores from the TEI /rerank endpoint, in batches it accepts, in the order of docs."""
-        scores = [None] * len(docs)
         batch_size = max(1, settings.RERANKER_SERVICE_BATCH_SIZE)
-        for start in range(0, len(docs), batch_size):
-            timeout = self.budget.get_timeout()
-            started_at = time.monotonic()
-            try:
-                results = self._call_service(
-                    {'query': txt, 'texts': docs[start:start + batch_size], 'truncate': True, 'raw_scores': False},
-                    timeout)
-            finally:
-                self.budget.spend(time.monotonic() - started_at)
-            for item in results:
-                scores[start + item['index']] = float(item['score'])
+        batches = [docs[start:start + batch_size] for start in range(0, len(docs), batch_size)]
+        remaining = self.budget.get_remaining()
+        started_at = time.monotonic()
+        try:
+            answers = asyncio.run(self._fetch_from_service(txt, batches, remaining))
+        finally:
+            self.budget.spend(time.monotonic() - started_at)
+        scores = []
+        for batch, answer in zip(batches, answers):
+            batch_scores = [None] * len(batch)
+            for item in answer:
+                batch_scores[item['index']] = float(item['score'])
+            scores.extend(batch_scores)
         if None in scores:
             raise ValueError('The rerank endpoint did not score every text.')
         return scores
 
-    def _call_service(self, payload, timeout):
-        return RerankEndpointCall(
-            self.SERVICE_SESSION, f'{settings.RERANKER_SERVICE_URL}/rerank', self._get_service_headers(), payload,
-            timeout
-        ).run()
+    async def _fetch_from_service(self, txt, batches, timeout):
+        """Every batch's answer, all within timeout, which cancels the call wherever it is: headers or body."""
+        async with asyncio.timeout(timeout):
+            async with aiohttp.ClientSession(headers=self._get_service_headers()) as session:
+                answers = []
+                for batch in batches:
+                    async with session.post(
+                            f'{settings.RERANKER_SERVICE_URL}/rerank',
+                            json={'query': txt, 'texts': batch, 'truncate': True, 'raw_scores': False}
+                    ) as response:
+                        response.raise_for_status()
+                        answers.append(await response.json(content_type=None))
+                return answers
 
     @staticmethod
     def _get_service_headers():
