@@ -33,6 +33,8 @@ class MappingDocument(Document):
     map_type = fields.KeywordField(attr='map_type', normalizer="lowercase")
     from_concept = fields.ListField(fields.TextField())
     to_concept = fields.ListField(fields.TextField())
+    from_concept_code = fields.KeywordField(attr='from_concept_code', normalizer='lowercase')
+    to_concept_code = fields.KeywordField(attr='get_to_concept_code', normalizer='lowercase')
     from_concept_owner = fields.KeywordField(attr='from_source_owner')
     to_concept_owner = fields.KeywordField(attr='to_source_owner')
     from_concept_owner_type = fields.KeywordField(attr='from_source_owner_type')

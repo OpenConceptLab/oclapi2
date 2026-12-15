@@ -1357,3 +1357,43 @@ class MappingListQueryCountTest(SourceChildListQueryCountMixin, OCLAPITestCase):
         for mapping in mappings:
             mapping.set_checksums()  # a GET calculates and saves missing checksums, one row at a time
         self.set_released_versions(mappings)
+
+
+@tag('es')
+class MappingConceptCodeFilterTest(OCLAPITestCase):
+    """to_concept / from_concept filters match the whole code, in any case, and never a word of the name."""
+
+    def setUp(self):
+        super().setUp()
+        self.source = OrganizationSourceFactory(mnemonic='CodeFilterSource')
+        self.from_concept = ConceptFactory(parent=self.source, mnemonic='140987')
+        self.codes = ['BA00.Z', '2345-7', '8500/3', 'E11.9', '1234']
+        for code in self.codes:
+            MappingFactory(
+                parent=self.source, from_concept=self.from_concept, from_source=self.source,
+                from_concept_code='140987', to_concept=None, to_concept_code=code,
+                to_concept_name='Essential hypertension 1234', to_source_url='/orgs/WHO/sources/ICD-11-WHO/')
+        MappingDocument().update(Mapping.objects.filter(parent=self.source))
+
+    def get_to_codes(self, query):
+        response = self.client.get(self.source.mappings_url + query)
+        self.assertEqual(response.status_code, 200)
+        return sorted(data['to_concept_code'] for data in response.data)
+
+    def test_to_concept_matches_whole_code_in_any_case(self):
+        for code in self.codes:
+            self.assertEqual(self.get_to_codes(f'?to_concept={code}'), [code])
+            self.assertEqual(self.get_to_codes(f'?to_concept={code.lower()}'), [code])
+
+    def test_to_concept_does_not_match_part_of_code_or_name(self):
+        self.assertEqual(self.get_to_codes('?to_concept=BA00'), [])
+        self.assertEqual(self.get_to_codes('?to_concept=hypertension'), [])
+
+    def test_to_concept_multiple_negated_and_prefix(self):
+        self.assertEqual(self.get_to_codes('?to_concept=ba00.z,8500/3'), ['8500/3', 'BA00.Z'])
+        self.assertEqual(self.get_to_codes('?to_concept=!BA00.Z'), ['1234', '2345-7', '8500/3', 'E11.9'])
+        self.assertEqual(self.get_to_codes('?to_concept=ba00*'), ['BA00.Z'])
+
+    def test_from_concept(self):
+        self.assertEqual(len(self.get_to_codes('?from_concept=140987')), 5)
+        self.assertEqual(self.get_to_codes('?from_concept=hypertension'), [])

@@ -478,6 +478,9 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
             clean_val = val.strip('\"').strip('\'')
             if attr == 'retired':  # indexed as 'true'/'false'; other spellings read as the retired rule reads them
                 clean_val = 'true' if clean_val in TRUTHY else 'false' if clean_val in FALSY else clean_val
+            filter_field = self.get_filter_field(attr)
+            if filter_field:  # a lowercase-normalized keyword field: matches the whole value, any case
+                attr, clean_val = filter_field, clean_val.lower()
             return Q('term', **{attr: clean_val})
 
         def get_query(attr, val):
@@ -491,11 +494,14 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
             not_query = val.startswith('!')
             vals = val.replace('!', '', 1).split(',')
             if prefix_query:
+                filter_field = self.get_filter_field(attr)
                 regexp_field = f"properties.{attr.split('properties__', 1)[1]}.keyword" \
-                    if attr.startswith('properties__') else attr
+                    if attr.startswith('properties__') else (filter_field or attr)
                 queries = []
                 for _val in vals:
                     clean_val = _val.strip('\"').strip('\'').rstrip('*')
+                    if filter_field:
+                        clean_val = clean_val.lower()
                     queries.append(Q('regexp', **{regexp_field: {'value': f"{re.escape(clean_val)}.*"}}))
             else:
                 queries = [
@@ -626,6 +632,10 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
                     field, False) or merged_filters.get(field.replace('_text.keyword', ''))
                 faceted_filters[field] = query_value.split(',') if split else query_value
         return faceted_filters
+
+    def get_filter_field(self, attr):
+        """The lowercase-normalized keyword field a filter on attr queries in place of attr, if es_fields names one."""
+        return get(self, f'es_fields.{attr}.filter_field') if isinstance(attr, str) and '.' not in attr else None
 
     def get_faceted_fields(self):
         es_fields = get(self, 'es_fields', {})

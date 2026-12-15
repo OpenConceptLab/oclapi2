@@ -572,3 +572,35 @@ class OpenMRSMappingValidatorTest(OCLTestCase):
             parent=source, to_concept=concept1, from_concept=concept2, map_type='Q-AND-A', external_id='1'*36)
         mapping.populate_fields_from_relations({})
         mapping.clean()
+
+
+class MappingConceptCodeFilterQueryTest(OCLTestCase):
+    @staticmethod
+    def get_criterion(params):
+        from rest_framework.request import Request  # pylint: disable=import-outside-toplevel
+        from rest_framework.test import APIRequestFactory  # pylint: disable=import-outside-toplevel
+        from core.mappings.views import MappingListView  # pylint: disable=import-outside-toplevel
+        view = MappingListView()
+        view.request = Request(APIRequestFactory().get('/mappings/'))
+        view.kwargs = {}
+        return view.get_faceted_criterion(params=params).to_dict()
+
+    def test_filter_queries_lowercased_code_keyword(self):
+        self.assertEqual(
+            self.get_criterion({'to_concept': 'BA00.Z'}),
+            {'bool': {'should': [{'term': {'to_concept_code': 'ba00.z'}}]}}
+        )
+        self.assertEqual(
+            self.get_criterion({'from_concept': '8500/3'}),
+            {'bool': {'should': [{'term': {'from_concept_code': '8500/3'}}]}}
+        )
+        self.assertEqual(
+            self.get_criterion({'to_concept': 'BA00*'}),
+            {'bool': {'should': [{'regexp': {'to_concept_code': {'value': 'ba00.*'}}}]}}
+        )
+
+    def test_other_filters_unchanged(self):
+        self.assertEqual(
+            self.get_criterion({'map_type': 'SAME-AS'}),
+            {'bool': {'should': [{'term': {'map_type': 'SAME-AS'}}]}}
+        )
