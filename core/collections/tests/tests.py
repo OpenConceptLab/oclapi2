@@ -4429,6 +4429,51 @@ class TasksTest(OCLTestCase):
         apply_async.assert_called_once_with(
             ('collection', collection_v1.id, True, False), task_id=task.id, queue='default', persist_args=True)
 
+    @override_settings(TEST_MODE=False)
+    @patch('core.common.models.handle_m2m_changed', Mock())
+    @patch('core.common.models.handle_save', Mock())
+    @patch('core.common.models.seed_children_to_new_version.apply_async', Mock())
+    @patch('core.common.tasks.export_collection')
+    def test_parameters_from_head_are_resolved_with_the_references_the_seed_copies(self, _):
+        source, old, _, _, head, _ = self.head_locked_to_v1()
+        collection_v2 = Collection(version='v2', mnemonic=head.mnemonic, organization=head.organization)
+        expansion = {'mnemonic': 'e1', 'parameters_from': HEAD}
+
+        with self.captureOnCommitCallbacks(execute=True):
+            Collection.persist_new_version(collection_v2, head.created_by, expansion=expansion)
+
+        task = Task.objects.get(name='seed_children_to_new_version', args__1=collection_v2.id)
+        self.assertEqual(task.kwargs, {'expansion': expansion})  # resolved by the seed, not the request
+        self.assertTrue(collection_v2.is_seeding_references)
+        with override_settings(TEST_MODE=True):
+            # HEAD changes before the seed runs
+            other_source = OrganizationSourceFactory()
+            other = ConceptFactory(parent=other_source)
+            release = OrganizationSourceFactory(
+                mnemonic=other_source.mnemonic, organization=other_source.organization, version='r1', released=True)
+            other.get_latest_version().sources.add(release)
+            head.add_expressions({'expressions': [other.uri]}, head.created_by)
+
+            seed_children_to_new_version.push_request(id=task.id)
+            try:
+                seed_children_to_new_version.run('collection', collection_v2.id, False)
+            finally:
+                seed_children_to_new_version.pop_request()
+        Task.objects.filter(id=task.id).update(state='SUCCESS')
+
+        collection_v2.refresh_from_db()
+        self.assertFalse(collection_v2.is_seeding_references)
+        self.assertEqual(collection_v2.references.count(), 2)
+        built = collection_v2.expansion
+        self.assertEqual(built.mnemonic, 'e1')
+        system_version = built.parameters['system-version']
+        self.assertIn(f'{source.uri}|v1', system_version)
+        self.assertIn(other_source.uri, system_version)
+        self.assertEqual(
+            set(built.concepts.values_list('versioned_object_id', flat=True)),
+            {old.versioned_object_id, other.versioned_object_id})
+        self.assertIn(old, built.concepts.all())
+
     @patch('core.common.tasks.export_collection')
     def test_seed_children_task_reads_the_expansion_from_its_task(self, _):
         _, _, _, v2, _, version = self.head_locked_to_v1()

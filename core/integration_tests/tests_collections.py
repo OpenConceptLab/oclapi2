@@ -21,7 +21,7 @@ from rest_framework.exceptions import ErrorDetail
 from core.collections.constants import REFERENCE_VERSION_NOT_HELD, REFERENCE_EXCLUDED_BY_PARAMETERS, \
     REFERENCE_FOUND_NOTHING, REFERENCE_FILTER_NOT_APPLIED, REFERENCE_VALUESET_NOT_FOUND, \
     REFERENCE_VALUESET_NOT_EXPANDED, RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD, \
-    EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT, VERSION_EXPANSION_NOT_AN_OBJECT
+    EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT, VERSION_EXPANSION_NOT_AN_OBJECT, VERSION_SEED_PENDING
 from core.collections.models import CollectionReference, Collection, Expansion, default_expansion_parameters
 from core.collections.serializers import CollectionVersionExportSerializer, CollectionReferenceDetailSerializer, \
     CollectionVersionDetailSerializer
@@ -4352,7 +4352,8 @@ class CollectionVersionListViewTest(OCLAPITestCase):
         for released in [True, 'true']:
             for payload in [
                     {}, {'autoexpand': True}, {'expansion': {'mnemonic': 'e1', 'parameters': {}}},
-                    {'expansion': {'mnemonic': 'e1', 'parameters_from': 'HEAD'}}]:
+                    {'expansion': {'mnemonic': 'e1', 'parameters_from': 'HEAD'}}, {'expansion': 'lock'},
+                    {'expansion': 'latest'}]:
                 with self.subTest(released=released, payload=payload):
                     response = self.post_version('v1', released=released, **payload)
 
@@ -4363,7 +4364,7 @@ class CollectionVersionListViewTest(OCLAPITestCase):
     def test_post_201_released_with_no_expansion_to_build(self):
         for version, payload in [
                 ('v1', {'expansion': None, 'autoexpand': False}), ('v2', {'autoexpand': False}),
-                ('v3', {'autoexpand': 'False'})]:
+                ('v3', {'autoexpand': 'False'}), ('v4', {'expansion': 'none'})]:
             with self.subTest(payload=payload):
                 response = self.post_version(version, released=True, **payload)
 
@@ -4441,7 +4442,7 @@ class CollectionVersionListViewTest(OCLAPITestCase):
         self.assertEqual(self.collection.versions.count(), 1)
 
     def test_post_400_expansion_invalid(self):
-        for expansion in ['rebuild', 'lock', 'latest', 'none', ['e1'], {'mnemonic': 'e1'}]:
+        for expansion in ['rebuild', ['e1'], {'mnemonic': 'e1'}]:
             with self.subTest(expansion=expansion):
                 response = self.post_version('v1', expansion=expansion)
 
@@ -4449,8 +4450,40 @@ class CollectionVersionListViewTest(OCLAPITestCase):
                 self.assertIn('expansion', response.data)
                 self.assertEqual(self.collection.versions.count(), 1)
 
-        response = self.post_version('v1', expansion='lock')
+        response = self.post_version('v1', expansion='rebuild')
         self.assertEqual(response.data, {'expansion': [VERSION_EXPANSION_NOT_AN_OBJECT]})
+
+    def test_post_201_deprecated_expansion_choices(self):
+        self.expansion.parameters = {'activeOnly': True}
+        self.expansion.save()
+
+        for version, choice in (('v1', 'none'), ('v2', 'latest'), ('v3', 'lock')):
+            with self.subTest(choice=choice):
+                response = self.post_version(version, expansion=choice)
+
+                self.assertEqual(response.status_code, 201)
+                created = self.collection.versions.get(version=version)
+                self.assertEqual(created.references.count(), 1)
+                if choice == 'none':
+                    self.assertFalse(created.autoexpand)
+                    self.assertFalse(created.expansions.exists())
+                    continue
+                self.assertTrue(created.autoexpand)
+                self.assertEqual(list(created.expansions.values_list('mnemonic', flat=True)), [f'autoexpand-{version}'])
+                self.assertTrue(created.expansion.is_automatic)
+                self.assertEqual(created.expansion.concepts.count(), 1)
+                # lock: HEAD's parameters, as parameters_from HEAD gives them; latest: the default ones
+                self.assertIs(bool(created.expansion.parameters.get('activeOnly')), choice == 'lock')
+
+    def test_post_201_deprecated_lock_without_a_head_default_builds_the_automatic_one(self):
+        Collection.objects.filter(id=self.collection.id).update(expansion_uri=None)
+
+        response = self.post_version('v1', expansion='lock')
+
+        self.assertEqual(response.status_code, 201)
+        version = self.collection.versions.get(version='v1')
+        self.assertTrue(version.expansion.is_automatic)
+        self.assertEqual(version.expansion.mnemonic, 'autoexpand-v1')
 
     def test_post_400_expansion_named_as_the_versions_automatic_one(self):
         response = self.post_version('v1', expansion={'mnemonic': 'autoexpand-v1', 'parameters': {}})
@@ -5706,6 +5739,28 @@ class CollectionVersionExpansionsViewTest(OCLAPITestCase):
         expansion = version.expansions.get(mnemonic='e1')
         self.assertEqual(expansion.parameters['activeOnly'], True)
         self.assertEqual(expansion.parameters['filter'], '')
+
+    def test_post_409_until_the_versions_seed_has_copied_its_references(self):
+        version = OrganizationCollectionFactory(
+            organization=self.collection.organization, mnemonic=self.collection.mnemonic, version='v1')
+        task = Task.new(
+            user=self.collection.created_by, name='seed_children_to_new_version',
+            args=['collection', version.id, True, False])
+
+        response = self.post_expansion(version.uri, 'e1')
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.data, {'detail': VERSION_SEED_PENDING})
+        self.assertFalse(version.expansions.exists())
+
+        for state in ('STARTED', 'SUCCESS'):
+            Task.objects.filter(id=task.id).update(state=state)
+            response = self.post_expansion(version.uri, 'e1')
+        self.assertEqual(response.status_code, 201)
+        # another version's seed, or HEAD's, doesn't hold it back
+        Task.new(user=self.collection.created_by, name='seed_children_to_new_version',
+                 args=['collection', self.collection.id + 10000, True, False])
+        self.assertEqual(self.post_expansion(self.collection.url + 'HEAD/', 'e2').status_code, 201)
 
     def test_post_parameters_from_head_without_a_default_400(self):
         for body in [{'mnemonic': 'e1', 'parameters_from': 'HEAD'},

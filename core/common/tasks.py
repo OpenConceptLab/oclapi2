@@ -466,7 +466,10 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
             instance.get_checksums(recalculate=True)
             if is_collection and not expansion and task_id:
                 expansion = get(Task.objects.filter(id=task_id).values_list('kwargs', flat=True).first(), 'expansion')
-            instance.seed_references()
+            if is_collection and isinstance(expansion, dict):
+                expansion = instance.seed_references_and_expansion_parameters(expansion)
+            else:
+                instance.seed_references()
             if is_source:
                 # Together, so a doc rebuilt meanwhile never sees the release hold a concept without its mappings: it
                 # would get an entry with no codes for the release, which the append below keeps (MappedCodes)

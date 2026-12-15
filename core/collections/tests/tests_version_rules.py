@@ -682,22 +682,26 @@ class DefaultValueSetVersionTest(VersionRulesTestMixin, OCLTestCase):
             [self.value_set_versions['1.0.0']], Rules({self.value_set.repository_key: given}))
         self.assertEqual(reference.resolve_valueset_version(VALUE_SET), self.value_set_versions['2.0.0'])
 
-    def test_without_the_rules_it_is_not_applied(self):
+    def test_without_the_rules_it_is_applied_too(self):
         for evaluation in (OFF, None):
             with self.subTest(evaluation=evaluation):
+                self.assertEqual(self.expand(evaluation), {'code2'})
                 self.assertEqual(
-                    self.expand(evaluation, **{'default-valueset-version': f'{VALUE_SET}|1.0.0'}), {'code2'})
+                    self.expand(evaluation, **{'default-valueset-version': f'{VALUE_SET}|1.0.0'}), {'code1'})
+                self.assertEqual(
+                    self.expand(evaluation, **{'default-valueset-version': f'{VALUE_SET}|3.0.0'}), set())
+                self.assertEqual(
+                    [entry.get('parameter') for entry in self.unresolved('reference.valueset')], [f'{VALUE_SET}|3.0.0'])
+                self.expansion.parameters = {}
 
-    def test_the_api_accepts_it_only_under_the_rules(self):
+    def test_the_api_accepts_it_under_either_rules(self):
         parameters = {'default-valueset-version': f'{VALUE_SET}|1.0.0'}
-        self.assertEqual(ExpansionParameters.get_unsupported_keys(parameters), ['default-valueset-version'])
-        with self.assertRaises(Exception):
-            ExpansionParametersValidationMixin.validate_parameters(parameters)
-
-        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
-        self.assertEqual(ExpansionParameters.get_unsupported_keys(parameters), [])
-        self.assertEqual(ExpansionParametersValidationMixin.validate_parameters(parameters), parameters)
-        self.assertEqual(ExpansionParameters.get_unsupported_keys({'nope': 1}), ['nope'])
+        for fhir_rules in (False, True):
+            with self.subTest(fhir_rules=fhir_rules):
+                set_toggle(EXPANSION_FHIR_RULES_TOGGLE, fhir_rules)
+                self.assertEqual(ExpansionParameters.get_unsupported_keys(parameters), [])
+                self.assertEqual(ExpansionParametersValidationMixin.validate_parameters(parameters), parameters)
+                self.assertEqual(ExpansionParameters.get_unsupported_keys({'nope': 1}), ['nope'])
 
 
 class RebuildDiffTest(VersionRulesTestMixin, OCLTestCase):
@@ -823,13 +827,30 @@ class ParametersFromHeadTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual(expansion.parameters['force-system-version'], f'{CODE_SYSTEM}|1.2.0')
         self.assertEqual(self.members(expansion), self.EVERY_CODE)
 
-    def test_a_wildcard_reference_beside_another_version_of_its_code_system_is_not_pinned(self):
-        """force-system-version would move the other reference too"""
+    def test_a_wildcard_reference_beside_another_version_of_its_code_system_keeps_its_pick(self):
+        """force-system-version would move the other reference too: wildcard-system-version pins the wildcard alone"""
+        self.reference(system=CODE_SYSTEM, version='1.x')
+        self.reference(system=CODE_SYSTEM, version='1.0.0')
+        self.assertEqual(self.expand(ON), self.EVERY_CODE)
+        self.release('1.3.0', 'code1')  # newer, and named by 1.x
+        version, expansion = self.lock()
+        self.assertNotIn('force-system-version', expansion.parameters)
+        self.assertEqual(expansion.parameters['wildcard-system-version'], f'{CODE_SYSTEM}|1.2.0')
+        self.assertEqual(self.members(expansion), self.EVERY_CODE)
+        self.release('1.4.0', 'code1')
+        self.assertEqual(self.rebuild(version, expansion), self.EVERY_CODE)
+        self.assertEqual(self.expand(ON), {'code1', 'code2'})  # HEAD's wildcard takes the newest
+
+    def test_a_wildcard_s_pinned_version_deleted_leaves_it_unresolved(self):
         self.reference(system=CODE_SYSTEM, version='1.x')
         self.reference(system=CODE_SYSTEM, version='1.0.0')
         self.expand(ON)
-        _, expansion = self.lock()
-        self.assertNotIn('force-system-version', expansion.parameters)
+        version, expansion = self.lock()
+        with patch('core.common.models.delete_s3_objects'):
+            self.v120.delete()
+        self.assertEqual(self.rebuild(version, Expansion.objects.get(id=expansion.id)), {'code1', 'code2'})
+        expansion = Expansion.objects.get(id=expansion.id)
+        self.assertIn(f'{CODE_SYSTEM}|1.2.0', [entry.get('parameter') for entry in expansion.unresolved_repo_versions])
 
     def test_a_version_named_like_the_wildcard_after_the_lock_doesn_t_replace_its_pick(self):
         self.reference(system=CODE_SYSTEM, version='1.x')
@@ -974,7 +995,8 @@ class ParametersFromHeadMembersTest(VersionRulesTestMixin, OCLTestCase):
         self.reference(system=CODE_SYSTEM, version='1.x')
         self.assert_heads_members(False)
 
-    def test_a_value_set_reference_under_the_rules(self):
+    def assert_heads_value_set_members(self, fhir_rules):
+        """HEAD read the value set at 1.0.0 (code2); releases holding code1 come before the version and its rebuild"""
         value_set = OrganizationCollectionFactory(organization=self.source.organization, canonical_url=VALUE_SET)
 
         def value_set_release(version, code='code1'):
@@ -989,10 +1011,15 @@ class ParametersFromHeadMembersTest(VersionRulesTestMixin, OCLTestCase):
         value_set_release('1.0.0', 'code2')
         self.reference(system=self.source.uri, valueset=[VALUE_SET])
 
-        self.assertEqual(self.assert_heads_members(True, newer=value_set_release), {'code2'})
-        self.assertEqual(
-            self.collection.versions.get(version='v1').expansion.parameters['default-valueset-version'],
-            f'{VALUE_SET}|1.0.0')
+        self.assertEqual(self.assert_heads_members(fhir_rules, newer=value_set_release), {'code2'})
+        self.assertTrue(self.collection.versions.get(
+            version='v1').expansion.parameters['default-valueset-version'].endswith('|1.0.0'))
+
+    def test_a_value_set_reference(self):
+        self.assert_heads_value_set_members(True)
+
+    def test_a_value_set_reference_without_the_rules(self):
+        self.assert_heads_value_set_members(False)
 
 
 class ReleasesOnly(ReferenceResolution):

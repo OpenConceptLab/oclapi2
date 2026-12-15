@@ -25,7 +25,7 @@ from core.collections.constants import (
     INCLUDE_REFERENCES_PARAM, CONCEPT_VERSION_ADDED_TO_COLLECTION,
     MAPPING_VERSION_ADDED_TO_COLLECTION, CONCEPT_ADDED_TO_COLLECTION_FMT, MAPPING_ADDED_TO_COLLECTION_FMT,
     DELETE_FAILURE, DELETE_SUCCESS, NO_MATCH, VERSION_ALREADY_EXISTS,
-    SOURCE_MAPPINGS,
+    SOURCE_MAPPINGS, VERSION_SEED_PENDING,
     UNKNOWN_REFERENCE_ADDED_TO_COLLECTION_FMT, TRANSFORM_TO_RESOURCE_VERSIONS, TRANSFORM_TO_EXTENSIONAL,
     REFERENCE_RESOLVED_TO_NOTHING_FMT, REFERENCE_VERSION_NOT_HELD_FMT, REFERENCE_VERSION_NOT_HELD,
     REFERENCE_NAMED_VERSION_NOT_HELD_FMT, REFERENCE_EXCLUDED_BY_PARAMETERS_FMT, REFERENCE_EXCLUDED_BY_PARAMETERS,
@@ -1105,6 +1105,8 @@ class CollectionVersionExpansionsView(ExpansionsCSVMixin, CollectionBaseView, Li
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         version = self.get_object()
+        if version.is_seeding_references:  # built now, it would hold none of the references still to be copied
+            raise Http409(VERSION_SEED_PENDING)
         try:
             expansion = version.cascade_children_to_expansion(
                 expansion_data=serializer.get_expansion_data(version, request.user), index=True, sync=self.sync)

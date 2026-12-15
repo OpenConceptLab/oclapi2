@@ -7,6 +7,7 @@ from operator import or_
 import time
 from contextlib import nullcontext
 
+from celery.states import SUCCESS, FAILURE, REVOKED, REJECTED
 from dirtyfields import DirtyFieldsMixin
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
@@ -33,7 +34,8 @@ from core.collections.constants import (
     EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS,
     VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT, UNRESOLVED_ENTRY_IDS,
     REFERENCE_SEARCH_OPTIONS_TOGGLE, SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION,
-    DEFAULT_VALUESET_VERSION, PARAMETERS, VERSIONS_MATCH, MEMBERSHIP_BATCH_SIZE, PROPAGATED_TYPES,
+    DEFAULT_VALUESET_VERSION, PARAMETERS, VERSIONS_MATCH, WILDCARD_SYSTEM_VERSION,
+    MEMBERSHIP_BATCH_SIZE, PROPAGATED_TYPES,
     RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD, EXPANSION_MNEMONIC_TAKEN,
     EXPANSION_MNEMONIC_RESERVED, EXPANSION_BUILD_QUEUED_IN_TRANSACTION_TOGGLE,
     EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT)
@@ -522,8 +524,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         return mapping_uris
 
     def cascade_children_to_expansion(self, expansion_data=None, index=True, sync=False):  # pylint: disable=arguments-differ
-        # none from its own seed: its automatic expansion, the one name a request can't take
-        is_automatic = expansion_data is None
+        # none from its own seed, or one it marks automatic: its automatic expansion, the one name a request can't take
+        expansion_data = dict(expansion_data) if expansion_data else None
+        is_automatic = expansion_data is None or bool(expansion_data.pop('automatic', False))
         if not expansion_data:
             expansion_data = {}
         should_auto_expand = self.should_auto_expand
@@ -564,15 +567,42 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         if mnemonic == auto_mnemonic:
             raise ValidationError({'mnemonic': [EXPANSION_MNEMONIC_RESERVED.format(auto_mnemonic)]})
 
-    def resolve_expansion_parameters(self, parameters, parameters_from=None):
-        """An expansion create's parameters. parameters_from HEAD: those that recreate HEAD's default expansion
-        (Expansion.get_parameters_to_recreate), resolved now, with any given overriding them"""
+    def check_parameters_from(self, parameters_from):
+        """HEAD's default expansion, which parameters_from HEAD takes parameters from: a ValidationError if none"""
         if parameters_from != HEAD:
-            return parameters
+            return None
         head_expansion = get(self.head, 'expansion')
         if not head_expansion:
             raise ValidationError({'parameters_from': [EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT]})
+        return head_expansion
+
+    def resolve_expansion_parameters(self, parameters, parameters_from=None):
+        """An expansion create's parameters. parameters_from HEAD: those that recreate HEAD's default expansion
+        (Expansion.get_parameters_to_recreate), resolved now, with any given overriding them"""
+        head_expansion = self.check_parameters_from(parameters_from)
+        if not head_expansion:
+            return parameters
         return {**head_expansion.get_parameters_to_recreate(), **ExpansionParameters.normalize_keys(parameters or {})}
+
+    def seed_references_and_expansion_parameters(self, expansion_data):
+        """Copies HEAD's references and resolves the expansion's parameters_from HEAD from the same HEAD: in one
+        REPEATABLE READ transaction, unless already in one. HEAD left with no default: the parameters given alone"""
+        expansion_data = dict(expansion_data) if isinstance(expansion_data, dict) else expansion_data
+        parameters_from = expansion_data.pop('parameters_from', None) if expansion_data else None
+        db_connection = transaction.get_connection()
+        is_outermost = not db_connection.in_atomic_block
+        with transaction.atomic():
+            if is_outermost:  # its first statement: both read one snapshot of HEAD (it only adds rows)
+                with db_connection.cursor() as cursor:
+                    cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+            self.seed_references()
+            if parameters_from:
+                try:
+                    expansion_data['parameters'] = self.resolve_expansion_parameters(
+                        expansion_data.get('parameters'), parameters_from)
+                except ValidationError:
+                    expansion_data['parameters'] = expansion_data.get('parameters') or {}
+        return expansion_data
 
     def lock_for_new_expansion(self):
         """Holds its row until the transaction ends, so its expansions are made one at a time. An update, not a lock
@@ -891,6 +921,13 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         if expansion:
             task = Task.find(name__iendswith='seed_children_to_expansion', args__contains=[self.id])
         return task
+
+    @property
+    def is_seeding_references(self):
+        """Its version create's seed hasn't finished, so HEAD's references may not be copied to it yet"""
+        return not self.is_head and Task.objects.filter(
+            name__iendswith='seed_children_to_new_version', args__1=self.id
+        ).exclude(state__in=(SUCCESS, FAILURE, REVOKED, REJECTED)).exists()
 
     def get_changelog_task(self):
         return self.get_changelog_task_by_name('collection_version_compare')
@@ -4050,7 +4087,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             system_versions_held_apart or any(len(ids) > 1 for ids in versions_by.values())
         version_rules = VersionRules.of(
             self, build_evaluation, system_version_differs, falls_back) if should_reevaluate else None
-        value_set_versions = version_rules.value_set_versions if version_rules else None
+        value_set_versions = version_rules.value_set_versions if version_rules else (
+            VersionRules.value_set_versions_of(self, build_evaluation) if should_reevaluate else None)
+        pinned_wildcards = self.get_pinned_wildcard_versions(build_evaluation, owner_namespace) \
+            if should_reevaluate else {}
         # under the rules, one that doesn't fall back counts where it decides a reference's version
         unresolved_repo_versions += [
             entry for entry in unresolved_system_versions if not version_rules or entry['url'] in falls_back]
@@ -4132,11 +4172,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 else:
                     unresolved_repo_versions.append(ref.to_unresolved_system(rule.entry))
 
-            if should_use_ref_system_version and wildcard_picks and ref.names_wildcard_version and \
+            pinned = pinned_wildcards.get(ref.system_repository) if ref.names_wildcard_version else None
+            if should_use_ref_system_version and (wildcard_picks or pinned) and ref.names_wildcard_version and \
                     build_evaluation.fhir_rules:
-                kept_pick = ref.get_kept_wildcard_version(wildcard_picks)
+                kept_pick = ref.get_kept_wildcard_version(pinned[1] if pinned else wildcard_picks)
                 if kept_pick:
                     ref_system_versions.append(kept_pick)
+                    should_use_ref_system_version = False
+                elif pinned:  # the version it keeps is gone, or never matched it: never a newer one
+                    unresolved_repo_versions.append(ref.to_unresolved_system(pinned[0]))
                     should_use_ref_system_version = False
             if should_use_ref_system_version:
                 _system_version = get_ref_system_version(ref)
@@ -4553,15 +4597,17 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def get_parameters_to_recreate(self):
         """Its parameters with each repository version it resolved to named, so an expansion built from them alone gives
-        its members: system-version, and under FHIR's rules default-valueset-version and force-system-version for
-        wildcard references too. A version deleted since is named all the same, so it's reported unresolved"""
+        its members: system-version, default-valueset-version, and under FHIR's rules force-system-version or
+        wildcard-system-version for wildcard references too. A version deleted since is named all the same, so it's
+        reported unresolved"""
         parameters = ExpansionParameters.normalize_keys(dict(self.parameters or {}))
         evaluation = ExpansionEvaluation()
         namespace = self.get_system_version_namespace(self.collection_version.parent_url)
+        force, wildcard = self.get_wildcard_pick_parameters(namespace, evaluation)
         for name, value in (
                 (ExpansionParameters.INCLUDE_SYSTEM, self.get_locked_system_version_parameter(namespace, evaluation)),
                 (DEFAULT_VALUESET_VERSION, self.get_locked_valueset_version_parameter(namespace, evaluation)),
-                (FORCE_SYSTEM_VERSION, self.get_wildcard_pick_parameter(namespace, evaluation))):
+                (FORCE_SYSTEM_VERSION, force), (WILDCARD_SYSTEM_VERSION, wildcard)):
             if value:
                 parameters[name] = value
         return self.pin_wildcard_parameters(parameters)
@@ -4609,11 +4655,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         return locked
 
     def get_locked_valueset_version_parameter(self, namespace, evaluation):
-        """Its default-valueset-version, plus each value set it locked that the parameter doesn't name yet: only under
-        FHIR's rules, the only ones that apply it"""
+        """Its default-valueset-version, plus each value set it locked that the parameter doesn't name yet: both rules
+        apply it"""
         value = str(ExpansionParameters.normalize_keys(self.parameters or {}).get(DEFAULT_VALUESET_VERSION) or '')
-        if not evaluation.fhir_rules:
-            return value
         entries = ExpansionParameters.entries_of(value)
         named = {evaluation.repository_of(Collection, entry, namespace) for entry in entries} - {None}
         for version in self.evaluated_collection_versions.order_by('-id'):
@@ -4622,25 +4666,66 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 entries.append(self.get_version_entry(version, namespace, evaluation))
         return ','.join([*entries, *self.get_deleted_lock_entries(Collection, named, namespace, evaluation)])
 
-    def get_wildcard_pick_parameter(self, namespace, evaluation):
-        """Its force-system-version, plus, under FHIR's rules, for each code system its wildcard references name, the
-        version they picked when that's the only one its references to it used: a reference's own version wins over
-        system-version, so only force-system-version pins a pick. One used beside other versions can't be pinned so"""
-        value = str(ExpansionParameters.normalize_keys(self.parameters or {}).get(FORCE_SYSTEM_VERSION) or '')
+    def get_wildcard_pick_parameters(self, namespace, evaluation):
+        """Its force-system-version and wildcard-system-version, plus, under FHIR's rules, for each code system its
+        wildcard references name, the versions they picked: a reference's own version wins over system-version, so
+        force-system-version pins a pick that's the only version its references to the code system used, and
+        wildcard-system-version one used beside others, as forcing it would move those too"""
+        parameters = ExpansionParameters.normalize_keys(self.parameters or {})
+        force, wildcard = (
+            str(parameters.get(name) or '') for name in (FORCE_SYSTEM_VERSION, WILDCARD_SYSTEM_VERSION))
         references = [reference for reference in self.collection_version.references.filter(system__isnull=False)
                       if not reference.resource_version]
         if not evaluation.fhir_rules or not any(reference.names_wildcard_version for reference in references):
-            return value
+            return force, wildcard
         from core.sources.models import Source
-        entries = ExpansionParameters.entries_of(value)
-        named = {evaluation.repository_of(Source, entry, namespace) for entry in entries} - {None}
+        force_entries = ExpansionParameters.entries_of(force)
+        wildcard_entries = ExpansionParameters.entries_of(wildcard)
+        named = {evaluation.repository_of(Source, entry, namespace) for entry in force_entries + wildcard_entries}
         used = self.get_versions_used_by(references, evaluation)
+        picks = self.get_wildcard_picks_of(references, evaluation)
         for repository in {reference.system_repository for reference in references
-                           if reference.names_wildcard_version} - named:
+                           if reference.names_wildcard_version} - (named - {None}):
             versions = used.get(repository, set())
             if len(versions) == 1 and None not in versions:
-                entries.append(self.get_version_entry(versions.pop(), namespace, evaluation))
-        return ','.join(entries)
+                force_entries.append(self.get_version_entry(versions.pop(), namespace, evaluation))
+            else:
+                wildcard_entries += [
+                    self.get_version_entry(pick, namespace, evaluation) for pick in picks.get(repository, [])]
+        return ','.join(force_entries), ','.join(wildcard_entries)
+
+    def get_wildcard_picks_of(self, references, evaluation):
+        """{repository: the versions its wildcard references picked}, oldest first"""
+        explicit = list(self.explicit_source_versions.all())
+        picks = {}
+        for reference in references:
+            if reference.names_wildcard_version:
+                reference.set_evaluation(evaluation)
+                pick = reference.get_kept_wildcard_version(explicit)
+                if pick and pick not in picks.setdefault(reference.system_repository, []):
+                    picks[reference.system_repository].append(pick)
+        return {repository: sorted(versions, key=lambda version: version.id) for repository, versions in picks.items()}
+
+    def get_pinned_wildcard_versions(self, evaluation, namespace):
+        """Under FHIR's rules, {repository: (entry, the versions wildcard-system-version names there)}: a version
+        that doesn't exist is left out, so a wildcard reference pinned to it is unresolved"""
+        entries = ExpansionParameters.entries_of(
+            ExpansionParameters.normalize_keys(self.parameters or {}).get(WILDCARD_SYSTEM_VERSION))
+        if not entries or not evaluation.fhir_rules:
+            return {}
+        from core.sources.models import Source
+        pinned = {}
+        for entry in entries:
+            if is_unreadable_canonical(entry):
+                continue
+            url, spec = split_canonical(entry)
+            version, _ = evaluation.resolve(Source, url, namespace, spec)
+            repository = version.repository_key if version.id else evaluation.repository_of(Source, url, namespace)
+            if repository:
+                versions = pinned.setdefault(repository, (entry, []))[1]
+                if version.id:
+                    versions.append(version)
+        return pinned
 
     def get_versions_used_by(self, references, evaluation):
         """{repository: the source versions these references used in it, None for one it holds none for}: a wildcard's
@@ -6434,10 +6519,11 @@ class ExpansionParameters:
     EXCLUDE_SYSTEM = 'exclude-system'
     INCLUDE_SYSTEM = 'system-version'
     DATE = 'date'
-    # the keys an expansion stores by default; any other key is rejected on create
-    SUPPORTED = tuple(default_expansion_parameters())
+    # the keys an expansion stores by default, and default-valueset-version, which OCL's rules apply too; any other
+    # key is rejected on create
+    SUPPORTED = (*default_expansion_parameters(), DEFAULT_VALUESET_VERSION)
     # keys only FHIR's rules apply (VersionRules), so accepted only under them
-    FHIR_RULES_ONLY = (DEFAULT_VALUESET_VERSION, VERSIONS_MATCH)
+    FHIR_RULES_ONLY = (VERSIONS_MATCH, WILDCARD_SYSTEM_VERSION)
 
     def __init__(self, parameters, is_concept_queryset=True):
         self.parameters = parameters or {}
@@ -6617,6 +6703,17 @@ class VersionRules:
         return cls(
             evaluation, expansion.get_system_version_namespace(expansion.collection_version.parent_url), given,
             falls_back)
+
+    @classmethod
+    def value_set_versions_of(cls, expansion, evaluation):
+        """Under OCL's rules, the versions default-valueset-version gives value sets, which they apply too; None when
+        it gives none"""
+        given = ExpansionParameters.version_parameters(expansion.parameters)
+        if not given[DEFAULT_VALUESET_VERSION]:
+            return None
+        return cls(
+            evaluation, expansion.get_system_version_namespace(expansion.collection_version.parent_url),
+            given).value_set_versions
 
     @cached_property
     def system_version(self):

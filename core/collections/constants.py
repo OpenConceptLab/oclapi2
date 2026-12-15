@@ -77,7 +77,9 @@ EXPANSION_MNEMONIC_TAKEN = "This collection version already has an expansion wit
 EXPANSION_MNEMONIC_RESERVED = "'{}' is the mnemonic of this collection version's automatic expansion. Use another one."
 EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT = "HEAD has no default expansion to take parameters from."
 VERSION_EXPANSION_NOT_AN_OBJECT = 'Must be an object, as an expansion create takes: mnemonic, parameters, ' \
-    'parameters_from, canonical_url.'
+    'parameters_from, canonical_url (or, deprecated, one of lock, latest, none).'
+VERSION_SEED_PENDING = "This version's references are still being copied from HEAD. Create its expansion once " \
+    "they are."
 SOURCE_MAPPINGS = 'sourcemappings'
 SOURCE_TO_CONCEPTS = 'sourcetoconcepts'
 TRANSFORM_TO_RESOURCE_VERSIONS = 'resourceversions'  # intentional
@@ -117,6 +119,9 @@ EXPANSION_HEALTH_RECHECK_WINDOW_SECONDS = 4 * 60 * 60
 # made it); latest, as a release under the lock toggle (Expansion.set_built_as_release)
 VERSION_EXPANSION_LOCK = 'lock'
 VERSION_EXPANSION_LATEST = 'latest'
+# deprecated: the choices version create once took for expansion, still read until clients send an object
+VERSION_EXPANSION_NONE = 'none'
+VERSION_EXPANSION_CHOICES = (VERSION_EXPANSION_LOCK, VERSION_EXPANSION_LATEST, VERSION_EXPANSION_NONE)
 
 # the version parameters FHIR's rules apply (VersionRules)
 SYSTEM_VERSION = 'system-version'
@@ -124,6 +129,9 @@ FORCE_SYSTEM_VERSION = 'force-system-version'
 CHECK_SYSTEM_VERSION = 'check-system-version'
 DEFAULT_VALUESET_VERSION = 'default-valueset-version'
 PARAMETERS = (SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION)
+# OCL's: the version each wildcard reference to a code system keeps (url|version), whatever newer one it names, and
+# leaving the code system's other references as they are
+WILDCARD_SYSTEM_VERSION = 'wildcard-system-version'
 
 # an expansion that keeps two versions of one source apart (MemberVersions)
 VERSIONS_MATCH = 'versionsMatch'

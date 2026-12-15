@@ -12,7 +12,8 @@ from rest_framework.relations import PrimaryKeyRelatedField
 from rest_framework.serializers import ModelSerializer, Serializer, ValidationError, ListSerializer
 
 from core.client_configs.serializers import ClientConfigSerializer
-from core.collections.constants import VERSION_EXPANSION_NOT_AN_OBJECT
+from core.collections.constants import VERSION_EXPANSION_NOT_AN_OBJECT, VERSION_EXPANSION_CHOICES, \
+    VERSION_EXPANSION_NONE, VERSION_EXPANSION_LOCK
 from core.collections.health import ValueSetViewAccess, get_health_for, get_health_urls
 from core.collections.models import Collection, CollectionReference, Expansion, ExpansionParameters
 from core.common.constants import HEAD, DEFAULT_ACCESS_TYPE, NAMESPACE_REGEX, INCLUDE_SUMMARY, \
@@ -348,8 +349,8 @@ class CollectionCreateSerializer(CollectionCreateOrUpdateSerializer):
 
     @staticmethod
     def validate_expansion(value):
-        if value is None:
-            return None
+        if value is None or value in VERSION_EXPANSION_CHOICES:  # a deprecated choice, read in create_version
+            return value
         if not isinstance(value, dict):
             raise ValidationError(VERSION_EXPANSION_NOT_AN_OBJECT)
         serializer = ExpansionSerializer(data=value)
@@ -363,13 +364,26 @@ class CollectionCreateSerializer(CollectionCreateOrUpdateSerializer):
         self._errors.update(errors)
         return collection
 
+    @staticmethod
+    def get_version_expansion_data(expansion, version, user):
+        """What the version's seed makes its expansion with once its references are copied: None for its automatic
+        one. Deprecated choices: lock, the automatic one from HEAD's parameters (its default ones if HEAD has no
+        default); latest and none, as none sent"""
+        if not expansion or expansion in VERSION_EXPANSION_CHOICES:
+            if expansion == VERSION_EXPANSION_LOCK and get(version.head, 'expansion'):
+                return {'parameters_from': HEAD, 'automatic': True}
+            return None
+        return expansion.get_expansion_data(version, user, resolve=False)
+
     def create_version(self, validated_data):
         collection = self.prepare_object(validated_data)
         # the raw payload's autoexpand can be text ("false"): the version is made with its validated value
         collection.autoexpand = self.validated_data.get('autoexpand', collection.autoexpand)
         user = self.context['request'].user
         expansion = self.validated_data.get('expansion')
-        if expansion:
+        if expansion == VERSION_EXPANSION_NONE:
+            collection.autoexpand = False
+        elif expansion:
             collection.autoexpand = True
         # Made released, it would be released before its seed builds its expansion: it's released once that's built, by
         # an update. Only a request to versions/ comes here; an import or a FHIR write builds before it answers.
@@ -377,7 +391,7 @@ class CollectionCreateSerializer(CollectionCreateOrUpdateSerializer):
         if waits_for:
             raise Http409(waits_for)
         try:
-            expansion_data = expansion.get_expansion_data(collection, user) if expansion else None
+            expansion_data = self.get_version_expansion_data(expansion, collection, user)
         except ValidationError as ex:
             raise ValidationError({'expansion': ex.detail}) from ex
         errors = Collection.persist_new_version(collection, user, expansion=expansion_data)
@@ -761,17 +775,23 @@ class ExpansionParametersValidationMixin:
             raise ValidationError({key: [message] for key in unsupported})
         return value
 
-    def get_expansion_data(self, version, user):
+    def get_expansion_data(self, version, user, resolve=True):
         """What the version's new expansion is made with (Collection.cascade_children_to_expansion): these validated
-        data, parameters_from resolved now and the parameters checked. A ValidationError, answered 400, if they can't"""
+        data, the parameters checked and parameters_from resolved now, else (resolve False) once the version's
+        references are copied, from the same HEAD. A ValidationError, answered 400, if they can't be"""
         data = dict(self.validated_data)
         parameters_from = data.pop('parameters_from', None)
         try:
             version.check_expansion_mnemonic(data.get('mnemonic'))
-            data['parameters'] = version.resolve_expansion_parameters(data.get('parameters'), parameters_from)
+            if resolve:
+                data['parameters'] = version.resolve_expansion_parameters(data.get('parameters'), parameters_from)
+            else:
+                version.check_parameters_from(parameters_from)
+                if parameters_from:
+                    data['parameters_from'] = parameters_from
         except DjangoValidationError as ex:
             raise ValidationError(ex.message_dict) from ex
-        errors = self.get_system_version_errors(data['parameters'], version)
+        errors = self.get_system_version_errors(data.get('parameters'), version)
         if errors:
             raise ValidationError({'parameters': {ExpansionParameters.INCLUDE_SYSTEM: errors}})
         return {**data, 'created_by_id': user.id, 'updated_by_id': user.id}
