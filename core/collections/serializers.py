@@ -779,6 +779,9 @@ class ExpansionParametersValidationMixin:
         references are copied, from the same HEAD. A ValidationError, answered 400, if they can't be"""
         data = dict(self.validated_data)
         parameters_from = data.pop('parameters_from', None)
+        if isinstance(data.get('extras'), dict):  # what a build still has to resolve is never a client's to set
+            data['extras'] = {
+                key: value for key, value in data['extras'].items() if key != Expansion.PENDING_PARAMETERS_FROM}
         try:
             version.check_expansion_mnemonic(data.get('mnemonic'))
             if resolve:

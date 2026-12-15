@@ -25,7 +25,7 @@ from core.collections.constants import (
     INCLUDE_REFERENCES_PARAM, CONCEPT_VERSION_ADDED_TO_COLLECTION,
     MAPPING_VERSION_ADDED_TO_COLLECTION, CONCEPT_ADDED_TO_COLLECTION_FMT, MAPPING_ADDED_TO_COLLECTION_FMT,
     DELETE_FAILURE, DELETE_SUCCESS, NO_MATCH, VERSION_ALREADY_EXISTS,
-    SOURCE_MAPPINGS, VERSION_SEED_PENDING,
+    SOURCE_MAPPINGS, VERSION_SEED_PENDING, EXPANSION_PARAMETERS_FROM_HEAD_LOST,
     UNKNOWN_REFERENCE_ADDED_TO_COLLECTION_FMT, TRANSFORM_TO_RESOURCE_VERSIONS, TRANSFORM_TO_EXTENSIONAL,
     REFERENCE_RESOLVED_TO_NOTHING_FMT, REFERENCE_VERSION_NOT_HELD_FMT, REFERENCE_VERSION_NOT_HELD,
     REFERENCE_NAMED_VERSION_NOT_HELD_FMT, REFERENCE_EXCLUDED_BY_PARAMETERS_FMT, REFERENCE_EXCLUDED_BY_PARAMETERS,
@@ -1218,6 +1218,9 @@ class CollectionVersionExpansionReEvaluateView(CollectionVersionExpansionBaseVie
         if exporting:
             expansions.update(is_processing=False)
             return Response({'detail': 'Collection version is being exported'}, status=status.HTTP_409_CONFLICT)
+        if not obj.resolve_pending_parameters():  # failed again, as its build would, and kept pending
+            obj.record_build_failed()
+            return Response({'detail': EXPANSION_PARAMETERS_FROM_HEAD_LOST}, status=status.HTTP_409_CONFLICT)
 
         result = self.perform_task(seed_children_to_expansion, (obj.id, True, True), queue='indexing')
 

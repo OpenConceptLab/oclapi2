@@ -5,7 +5,7 @@ from collections import Counter
 from functools import reduce
 from operator import or_
 import time
-from contextlib import nullcontext
+from contextlib import nullcontext, contextmanager
 
 from celery.states import SUCCESS, FAILURE, REVOKED, REJECTED
 from dirtyfields import DirtyFieldsMixin
@@ -593,17 +593,24 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             return {'parameters_from': HEAD, 'automatic': True}
         return None
 
-    def seed_references_and_expansion_parameters(self, expansion_data):
-        """Copies HEAD's references and resolves the expansion's parameters_from HEAD from the same HEAD: in one
-        REPEATABLE READ transaction, unless already in one. HEAD left with no default: the expansion fails to build"""
-        expansion_data = dict(expansion_data) if isinstance(expansion_data, dict) else expansion_data
-        parameters_from = expansion_data.pop('parameters_from', None) if expansion_data else None
+    @staticmethod
+    @contextmanager
+    def head_snapshot():
+        """One REPEATABLE READ transaction, unless already in one: what's read of HEAD in it is one state of HEAD"""
         db_connection = transaction.get_connection()
         is_outermost = not db_connection.in_atomic_block
         with transaction.atomic():
-            if is_outermost:  # its first statement: both read one snapshot of HEAD (it only adds rows)
+            if is_outermost:  # its first statement
                 with db_connection.cursor() as cursor:
                     cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+            yield
+
+    def seed_references_and_expansion_parameters(self, expansion_data):
+        """Copies HEAD's references and resolves the expansion's parameters_from HEAD in one snapshot of HEAD (the
+        copy only adds rows). HEAD left with no default: the expansion fails to build, and keeps what it still needs"""
+        expansion_data = dict(expansion_data) if isinstance(expansion_data, dict) else expansion_data
+        parameters_from = expansion_data.pop('parameters_from', None) if expansion_data else None
+        with self.head_snapshot():
             self.seed_references()
             if parameters_from:
                 try:
@@ -611,6 +618,8 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                         expansion_data.get('parameters'), parameters_from)
                 except ValidationError:  # HEAD lost its default since the request: never built without its parameters
                     expansion_data['parameters'] = expansion_data.get('parameters') or {}
+                    expansion_data['extras'] = {
+                        **(expansion_data.get('extras') or {}), Expansion.PENDING_PARAMETERS_FROM: parameters_from}
                     expansion_data['fails_with'] = EXPANSION_PARAMETERS_FROM_HEAD_LOST
         return expansion_data
 
@@ -3455,6 +3464,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     COMPARES_BY_SOURCE = True
     COMPARES_HEAD_AS_NEWEST = False  # an expansion's is_head means it's the default, which can be the older one
     SYSTEM_VERSION_UNRESOLVED_TYPE = SYSTEM_VERSION_PARAMETER_TYPE
+    # in extras: parameters_from it still has to resolve before it's built (pending_parameters_from)
+    PENDING_PARAMETERS_FROM = '__parameters_from'
     REPO_VERSION_RELATIONS = (
         'explicit_source_versions', 'evaluated_source_versions',
         'explicit_collection_versions', 'evaluated_collection_versions'
@@ -5966,6 +5977,29 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         expansions.update(health_revision=bump)
         if expansions.exclude(health_is_current=False).update(health_is_current=False):
             self.queue_health_recompute(self.id)
+
+    @property
+    def pending_parameters_from(self):
+        """parameters_from it was made with that couldn't be resolved yet (HEAD had no default expansion): its
+        parameters are only those given to override them"""
+        return get(self.extras, self.PENDING_PARAMETERS_FROM)
+
+    def resolve_pending_parameters(self):
+        """Before any build: its pending parameters_from resolved now, in one snapshot of HEAD, as its version's seed
+        would have, the given ones overriding them, and stored in full. False, still pending, if it still can't be"""
+        parameters_from = self.pending_parameters_from
+        if not parameters_from:
+            return True
+        version = self.collection_version
+        with version.head_snapshot():
+            try:
+                parameters = version.resolve_expansion_parameters(self.parameters, parameters_from)
+            except ValidationError:
+                return False
+        self.parameters = parameters
+        self.extras = {key: value for key, value in (self.extras or {}).items() if key != self.PENDING_PARAMETERS_FROM}
+        Expansion.objects.filter(id=self.id).update(parameters=self.parameters, extras=self.extras)
+        return True
 
     def record_build_failed(self):
         """Its build failed: it's no longer processing, so it can be re-evaluated, and it says it may be partial"""

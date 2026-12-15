@@ -4538,14 +4538,13 @@ class TasksTest(OCLTestCase):
                     self.assertEqual(list(expansion.evaluated_source_versions.all()), [v2])
 
     @override_settings(TEST_MODE=False)
-    @patch('core.common.models.handle_m2m_changed', Mock())
-    @patch('core.common.models.handle_save', Mock())
-    @patch('core.common.models.seed_children_to_new_version.apply_async', Mock())
-    @patch('core.common.tasks.export_collection')
-    def test_parameters_from_head_fail_the_build_if_head_has_no_default_once_the_seed_runs(self, _):
-        _, _, _, _, head, _ = self.head_locked_to_v1()
+    def fail_parameters_from_head(self):
+        """A version created with its expansion's parameters_from HEAD, seeded once HEAD has lost its default"""
+        source, old, v1, _, head, _ = self.head_locked_to_v1()
+        head_expansion_uri = head.expansion_uri
         collection_v2 = Collection(version='v2', mnemonic=head.mnemonic, organization=head.organization)
-        with self.captureOnCommitCallbacks(execute=True):
+        with patch('core.common.models.seed_children_to_new_version.apply_async', Mock()), \
+                self.captureOnCommitCallbacks(execute=True):
             Collection.persist_new_version(
                 collection_v2, head.created_by, expansion={'mnemonic': 'e1', 'parameters_from': HEAD})
         task = Task.objects.get(name='seed_children_to_new_version', args__1=collection_v2.id)
@@ -4559,15 +4558,97 @@ class TasksTest(OCLTestCase):
                 seed_children_to_new_version.pop_request()
 
         collection_v2.refresh_from_db()
-        self.assertEqual(collection_v2.references.count(), 1)
-        expansion = collection_v2.expansion
+        return {'source': source, 'old': old, 'v1': v1, 'head': head, 'head_expansion_uri': head_expansion_uri,
+                'version': collection_v2, 'expansion': collection_v2.expansion}
+
+    def assert_still_needs_head_s_parameters(self, expansion):
+        expansion = Expansion.objects.get(id=expansion.id)
         self.assertEqual(expansion.mnemonic, 'e1')
         self.assertFalse(expansion.is_processing)
         self.assertIsNotNone(expansion.build_failed_at)
         self.assertFalse(expansion.concepts.exists())
+        self.assertEqual(expansion.parameters, {})
+        self.assertEqual(expansion.pending_parameters_from, HEAD)
+        return expansion
+
+    def assert_built_from_head_s_parameters(self, failed):
+        expansion = Expansion.objects.get(id=failed['expansion'].id)
+        self.assertEqual(expansion.parameters, {'activeOnly': True, 'system-version': f"{failed['source'].uri}|v1"})
+        self.assertIsNone(expansion.pending_parameters_from)
+        self.assertIsNone(expansion.build_failed_at)
+        self.assertFalse(expansion.is_processing)
+        self.assertEqual(list(expansion.concepts.all()), [failed['old']])
+        self.assertEqual(list(expansion.evaluated_source_versions.all()), [failed['v1']])
+
+    @patch('core.common.models.handle_m2m_changed', Mock())
+    @patch('core.common.models.handle_save', Mock())
+    @patch('core.common.tasks.export_collection')
+    def test_parameters_from_head_fail_the_build_if_head_has_no_default_once_the_seed_runs(self, _):
+        failed = self.fail_parameters_from_head()
+
+        self.assertEqual(failed['version'].references.count(), 1)
+        expansion = self.assert_still_needs_head_s_parameters(failed['expansion'])
         build = Task.objects.get(name='seed_children_to_expansion', args__0=expansion.id)
         self.assertEqual(build.state, 'FAILURE')
         self.assertEqual(build.error_message, EXPANSION_PARAMETERS_FROM_HEAD_LOST)
+
+    @patch('core.common.models.handle_m2m_changed', Mock())
+    @patch('core.common.models.handle_save', Mock())
+    @patch('core.common.tasks.export_collection')
+    @patch('core.collections.models.Expansion.reindex_former_members', Mock())
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_re_evaluate_resolves_head_s_parameters_once_head_has_a_default_again(self, _):
+        failed = self.fail_parameters_from_head()
+        url = failed['expansion'].url + 're-evaluate/'
+        token = 'Token ' + failed['head'].created_by.get_token()
+        first_failed_at = Expansion.objects.get(id=failed['expansion'].id).build_failed_at
+
+        response = self.client.post(url, HTTP_AUTHORIZATION=token)
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.data, {'detail': EXPANSION_PARAMETERS_FROM_HEAD_LOST})
+        expansion = self.assert_still_needs_head_s_parameters(failed['expansion'])
+        self.assertGreater(expansion.build_failed_at, first_failed_at)
+
+        Collection.objects.filter(id=failed['head'].id).update(expansion_uri=failed['head_expansion_uri'])
+        response = self.client.post(url, HTTP_AUTHORIZATION=token)
+
+        self.assertEqual(response.status_code, 204)
+        self.assert_built_from_head_s_parameters(failed)
+
+    @patch('core.common.models.handle_m2m_changed', Mock())
+    @patch('core.common.models.handle_save', Mock())
+    @patch('core.common.tasks.export_collection')
+    @patch('core.tasks.models.Task.clear_celery_once_lock', Mock())
+    @patch('core.tasks.models.app')
+    def test_a_rerun_of_the_failed_build_resolves_head_s_parameters_once_head_has_a_default_again(self, app_mock, _):
+        def run_as_a_worker(args, kwargs, task_id, **_):
+            seed_children_to_expansion.push_request(id=task_id)
+            try:
+                retval = seed_children_to_expansion.run(*args, **kwargs)
+            except Exception as exc:  # pylint: disable=broad-except
+                Task.on_failure(exc, task_id, args, kwargs, None)
+            else:
+                Task.on_success(retval, task_id, args, kwargs)
+            finally:
+                seed_children_to_expansion.pop_request()
+        app_mock.tasks.get = Mock(return_value=Mock(apply_async=run_as_a_worker))
+        failed = self.fail_parameters_from_head()
+        build = Task.objects.get(name='seed_children_to_expansion', args__0=failed['expansion'].id)
+
+        build.rerun()
+
+        build.refresh_from_db()
+        self.assertEqual(build.state, 'FAILURE')
+        self.assertEqual(build.error_message, EXPANSION_PARAMETERS_FROM_HEAD_LOST)
+        self.assert_still_needs_head_s_parameters(failed['expansion'])
+
+        Collection.objects.filter(id=failed['head'].id).update(expansion_uri=failed['head_expansion_uri'])
+        build.rerun()
+
+        build.refresh_from_db()
+        self.assertEqual(build.state, 'SUCCESS')
+        self.assert_built_from_head_s_parameters(failed)
 
     def test_expansion_created_later_does_not_copy_head_expansion(self):
         collection = OrganizationCollectionFactory()
