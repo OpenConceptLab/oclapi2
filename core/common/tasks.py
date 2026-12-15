@@ -6,7 +6,7 @@ from json import JSONDecodeError
 
 from billiard.exceptions import WorkerLostError
 from celery import chord, current_task, signature
-from celery.states import REVOKED, STARTED
+from celery.states import REVOKED, STARTED, READY_STATES
 from celery.utils.log import get_task_logger
 from dateutil.relativedelta import relativedelta
 from django.apps import apps
@@ -35,6 +35,7 @@ from core.reports.models import ResourceUsageReport
 from core.sources.constants import SEED_MEMBERS_WRITTEN
 from core.side_effects import refuse
 from core.tasks.models import QueueOnceCustomTask, OneQueuedCopyTask, Task, HandOffTask
+from core.tasks.utils import get_stuck_work_lines
 
 logger = get_task_logger(__name__)
 
@@ -1413,20 +1414,29 @@ def expire_stale_auto_match_runs():
     AutomatchRun.expire_stale()
 
 
+def get_live_workers():
+    """Each worker that answers, with the names of the queues it consumes: answering is itself the proof of life"""
+    inspector = app.control.inspect(timeout=INDEXING_JOB_INSPECT_TIMEOUT)
+    return {
+        worker: {queue.get('name') for queue in queues or []}
+        for worker, queues in (inspector.active_queues() or {}).items()
+    }
+
+
 def get_live_indexing_task_ids():
     """
     Task ids currently held by the indexing workers -- executing, prefetched or scheduled.
     Returns None when no indexing worker answers, i.e. liveness could not be established at all.
     """
-    inspector = app.control.inspect(timeout=INDEXING_JOB_INSPECT_TIMEOUT)
-    workers = [
-        worker for worker, queues in (inspector.active_queues() or {}).items()
-        if any(queue.get('name') == INDEXING_QUEUE for queue in queues or [])
-    ]
-    if not workers:  # answering active_queues is itself the proof of life
+    workers = [worker for worker, queues in get_live_workers().items() if INDEXING_QUEUE in queues]
+    if not workers:
         return None
+    return get_held_task_ids(workers)
 
-    inspector = app.control.inspect(destination=workers, timeout=INDEXING_JOB_INSPECT_TIMEOUT)
+
+def get_held_task_ids(workers):
+    """Task ids these workers hold -- executing, prefetched or scheduled"""
+    inspector = app.control.inspect(destination=list(workers), timeout=INDEXING_JOB_INSPECT_TIMEOUT)
     task_ids = set()
     for reply in (inspector.active(), inspector.reserved(), inspector.scheduled()):
         for tasks in (reply or {}).values():
@@ -1435,6 +1445,57 @@ def get_live_indexing_task_ids():
                 if task_id:
                     task_ids.add(task_id)
     return task_ids
+
+
+def is_worker_alive(worker):
+    """Whether the worker answers a ping given LOST_TASK_PING_TIMEOUT_SECONDS: a busy one may miss inspect's timeout"""
+    return bool(app.control.ping(destination=[worker], timeout=settings.LOST_TASK_PING_TIMEOUT_SECONDS))
+
+
+@app.task(ignore_result=True)
+def fail_lost_tasks():
+    """
+    Fails the tasks, other than indexing jobs (rerun_indexing_job), left STARTED by a worker that died mid-task: no
+    answering worker holds them and their own worker is gone. Then fails expansions that no build will end.
+    """
+    workers = get_live_workers()
+    if workers:
+        live_queues = set().union(*workers.values())
+        held_task_ids = get_held_task_ids(workers)
+        alive = {}
+        failed = 0
+        #  No .iterator(): a server-side cursor doesn't survive pgbouncer's transaction pooling.
+        for task in Task.get_lost_candidates(held_task_ids, INDEXING_QUEUE):
+            if failed >= settings.LOST_TASK_BATCH_SIZE:
+                break
+            if task.queue_name not in live_queues or task.children_still_playing().exists():
+                continue
+            state, worker = task.get_result_state()
+            if state in READY_STATES:  # it ended; only its row missed it
+                continue
+            if worker and worker not in workers:
+                if worker not in alive:
+                    alive[worker] = is_worker_alive(worker)
+                if alive[worker]:
+                    continue
+            try:
+                if task.fail_as_lost(worker):
+                    failed += 1
+                    logger.warning('fail_lost_tasks: %s (%s) on %s was lost', task.id, task.name, worker)
+            except Exception as ex:  # pylint: disable=broad-except
+                logger.error('fail_lost_tasks: failed to end %s: %s', task.id, ex)
+    else:
+        logger.warning('fail_lost_tasks: no worker answered, skipping the task sweep')
+
+    from core.collections.models import Expansion
+    Expansion.fail_abandoned_builds()
+
+
+@app.task(ignore_result=True)
+def report_stuck_work():
+    """Logs the expansions processing and export tasks running for over STUCK_WORK_SECONDS, a line each"""
+    for line in get_stuck_work_lines():
+        logger.warning(line)
 
 
 @app.task(ignore_result=True)

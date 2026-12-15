@@ -1323,14 +1323,14 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         """The Celery task that writes its export"""
         raise NotImplementedError
 
-    def queue_export(self, user=None):
+    def queue_export(self, user=None, retry=0):
         """
         Queues a new export of this version, with its id stored on the task so get_export_task finds it. False when one
-        is already queued or being made
+        is already queued or being made. retry: how many exports of it were lost before this one
         """
         from core.tasks.models import Task
         export_task = self.get_export_task_function()
-        task = Task.new(queue='default', user=user, name=export_task.__name__)
+        task = Task.new(queue='default', user=user, name=export_task.__name__, retry=retry)
         try:
             export_task.apply_async((self.id,), queue=task.queue, task_id=task.id, persist_args=True)
             return True
@@ -1979,6 +1979,12 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 finished_ids.add(task_id)
         except Exception:  # pylint: disable=broad-except
             finished_ids = set()
+        unresolved_ids = [process_id for process_id in valid_ids if process_id not in finished_ids]
+        if unresolved_ids:
+            # its result expired, or its worker died (fail_lost_tasks): its row says it ended
+            from core.tasks.models import Task
+            finished_ids.update(Task.objects.filter(
+                id__in=unresolved_ids, state__in=Task.FINISHED_STATES).values_list('id', flat=True))
 
         still_processing = False
         for process_id in valid_ids:

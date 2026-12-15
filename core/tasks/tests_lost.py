@@ -1,0 +1,346 @@
+from io import StringIO
+from unittest.mock import patch, Mock
+
+from celery.exceptions import Ignore
+from celery.states import STARTED, FAILURE, SUCCESS, PENDING
+from django.core.management import call_command
+from django.test import override_settings
+from django.utils import timezone
+
+from core.collections.models import Expansion, Collection
+from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
+from core.common.tasks import fail_lost_tasks, report_stuck_work
+from core.common.tests import OCLTestCase
+from core.sources.models import Source
+from core.sources.tests.factories import OrganizationSourceFactory
+from core.tasks.models import Task
+from core.tasks.utils import get_stuck_work_lines
+
+DEAD_WORKER = 'celery@default-dead0001'
+LIVE_WORKER = 'celery@default-live0001'
+
+
+def hours_ago(hours):
+    return timezone.now() - timezone.timedelta(hours=hours)
+
+
+def inspector_mock(active=None, active_queues=None):
+    if active_queues is None:
+        active_queues = {LIVE_WORKER: [{'name': 'default'}]}
+    return Mock(
+        active_queues=Mock(return_value=active_queues),
+        active=Mock(return_value=active or {}),
+        reserved=Mock(return_value={}),
+        scheduled=Mock(return_value={}),
+    )
+
+
+@patch('core.common.models.celery_app', Mock(backend=Mock(get_many=Mock(return_value=[]))))
+@patch('core.tasks.models.Task.store_lost_result')
+@patch('core.tasks.models.Task.clear_celery_once_lock')
+@patch('core.common.tasks.export_source.apply_async')
+@patch('core.common.tasks.app')
+class FailLostTasksTest(OCLTestCase):
+    def setUp(self):
+        super().setUp()
+        self.version = OrganizationSourceFactory(version='v1')
+        self.task = self.lost_task('export-task-id', 'core.common.tasks.export_source', [self.version.id])
+        Source.objects.filter(id=self.version.id).update(_background_process_ids=[self.task.id])
+
+    @staticmethod
+    def lost_task(task_id, name, args=None, queue='default', started_at=None, **kwargs):
+        return Task.objects.create(
+            id=task_id, name=name, args=args, state=STARTED, queue=queue, started_at=started_at or hours_ago(1),
+            **kwargs)
+
+    @staticmethod
+    def sweep(  # pylint: disable=too-many-arguments
+            app_mock, active=None, active_queues=None, worker=DEAD_WORKER, state=STARTED, ping=None):
+        app_mock.control.inspect = Mock(return_value=inspector_mock(active, active_queues))
+        app_mock.control.ping = Mock(return_value=ping or [])
+        with patch('core.tasks.models.Task.get_result_state', return_value=(state, worker)):
+            fail_lost_tasks()
+        return app_mock
+
+    def test_fails_a_lost_export_releases_its_version_and_queues_it_again(
+            self, app_mock, apply_async_mock, clear_lock_mock, store_mock):
+        self.sweep(app_mock)
+
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.state, FAILURE)
+        self.assertTrue(self.task.was_lost)
+        self.assertIn(DEAD_WORKER, self.task.error_message)
+        self.assertIsNotNone(self.task.finished_at)
+        clear_lock_mock.assert_called_once()
+        store_mock.assert_called_once()
+        version = Source.objects.get(id=self.version.id)
+        self.assertEqual(version._background_process_ids, [])  # pylint: disable=protected-access
+        self.assertFalse(version.is_processing)
+        app_mock.control.ping.assert_called_once_with(destination=[DEAD_WORKER], timeout=30)
+        requeued = Task.objects.exclude(id=self.task.id).get(name__iendswith='export_source')
+        self.assertEqual(requeued.retry, 1)
+        apply_async_mock.assert_called_once_with(
+            (self.version.id,), queue='default', task_id=requeued.id, persist_args=True)
+
+    def test_a_lost_export_is_queued_again_only_once(self, app_mock, apply_async_mock, *_):
+        Task.objects.filter(id=self.task.id).update(retry=1)
+
+        self.sweep(app_mock)
+
+        self.assertTrue(Task.objects.get(id=self.task.id).was_lost)
+        apply_async_mock.assert_not_called()
+
+    def test_fails_a_task_whose_worker_answers_but_does_not_hold_it(self, app_mock, *_):
+        self.sweep(app_mock, worker=LIVE_WORKER)
+
+        self.assertTrue(Task.objects.get(id=self.task.id).was_lost)
+        app_mock.control.ping.assert_not_called()
+
+    def test_fails_a_task_whose_result_expired(self, app_mock, *_):
+        self.sweep(app_mock, worker=None, state=PENDING)
+
+        self.assertTrue(Task.objects.get(id=self.task.id).was_lost)
+        self.assertIn('(unknown)', Task.objects.get(id=self.task.id).error_message)
+
+    def test_skips_a_task_a_worker_holds(self, app_mock, apply_async_mock, *_):
+        self.sweep(app_mock, active={LIVE_WORKER: [{'id': self.task.id}]})
+
+        self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
+        apply_async_mock.assert_not_called()
+
+    def test_skips_a_task_whose_worker_answers_a_ping(self, app_mock, *_):
+        self.sweep(app_mock, ping=[{DEAD_WORKER: {'ok': 'pong'}}])
+
+        self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
+
+    def test_pings_each_missing_worker_once(self, app_mock, *_):
+        self.lost_task('other-task-id', 'core.common.tasks.add_references')
+
+        self.sweep(app_mock, ping=[{DEAD_WORKER: {'ok': 'pong'}}])
+
+        app_mock.control.ping.assert_called_once()
+
+    def test_skips_a_task_whose_result_ended(self, app_mock, *_):
+        self.sweep(app_mock, state=SUCCESS)
+
+        self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
+
+    def test_skips_the_sweep_when_no_worker_answers(self, app_mock, *_):
+        self.sweep(app_mock, active_queues={})
+
+        self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
+
+    def test_skips_a_task_on_a_queue_no_answering_worker_consumes(self, app_mock, *_):
+        Task.objects.filter(id=self.task.id).update(queue='bulk_import_0')
+
+        self.sweep(app_mock)
+
+        self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
+
+    def test_skips_a_task_within_the_grace_period(self, app_mock, *_):
+        Task.objects.filter(id=self.task.id).update(started_at=timezone.now())
+
+        self.sweep(app_mock)
+
+        self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
+
+    def test_leaves_indexing_jobs_to_rerun_indexing_job(self, app_mock, *_):
+        Task.objects.filter(id=self.task.id).update(queue='indexing')
+
+        self.sweep(app_mock, active_queues={LIVE_WORKER: [{'name': 'indexing'}]})
+
+        self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
+
+    def test_skips_a_task_with_children_still_running(self, app_mock, *_):
+        self.lost_task('child-id', 'core.common.tasks.bulk_import_parts_inline', started_at=timezone.now())
+        Task.objects.filter(id=self.task.id).update(children=['child-id'])
+
+        self.sweep(app_mock)
+
+        self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
+
+    @override_settings(LOST_TASK_BATCH_SIZE=1)
+    def test_fails_the_oldest_up_to_the_batch_size(self, app_mock, *_):
+        older = self.lost_task('older-id', 'core.common.tasks.add_references', started_at=hours_ago(2))
+
+        self.sweep(app_mock)
+
+        self.assertTrue(Task.objects.get(id=older.id).was_lost)
+        self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
+
+    def test_a_lost_import_fails_with_its_report(self, app_mock, *_):
+        Task.objects.filter(id=self.task.id).delete()
+        task = self.lost_task('import-id', 'core.common.tasks.bulk_import_new', queue='bulk_import_0')
+
+        self.sweep(app_mock, active_queues={LIVE_WORKER: [{'name': 'bulk_import_0'}]})
+
+        task.refresh_from_db()
+        self.assertTrue(task.was_lost)
+        self.assertIn(DEAD_WORKER, task.message)
+
+    def test_a_lost_collection_seed_fails_the_expansion_it_was_building(self, app_mock, *_):
+        collection = OrganizationCollectionFactory(version='v1')
+        expansion = ExpansionFactory(collection_version=collection, is_processing=True)
+        Expansion.objects.filter(id=expansion.id).update(updated_at=hours_ago(1))
+        seed = self.lost_task(
+            'seed-id', 'core.common.tasks.seed_children_to_new_version', ['collection', collection.id])
+        Collection.objects.filter(id=collection.id).update(_background_process_ids=[seed.id])
+
+        self.sweep(app_mock)
+
+        self.assertTrue(Task.objects.get(id=seed.id).was_lost)
+        expansion.refresh_from_db()
+        self.assertFalse(expansion.is_processing)
+        self.assertIsNotNone(expansion.build_failed_at)
+
+
+class LostTaskRowTest(OCLTestCase):
+    def test_a_message_delivered_again_for_a_lost_task_is_ignored(self):
+        Task.objects.create(id='lost-id', state=FAILURE, error_message='Lost: its worker (w) stopped before ...')
+
+        with patch('core.tasks.models.Task.store_lost_result') as store_mock, self.assertRaises(Ignore):
+            Task.before_start('lost-id', [], {}, 'core.common.tasks.export_source')
+
+        store_mock.assert_called_once()
+        self.assertEqual(Task.objects.get(id='lost-id').state, FAILURE)
+
+    def test_a_lost_task_rerun_is_not_ignored(self):
+        # Task.rerun sets it PENDING before it queues it again
+        Task.objects.create(id='failed-id', state=PENDING, error_message='Lost: its worker (w) stopped before ...')
+
+        task = Task.before_start('failed-id', [], {}, 'core.common.tasks.export_source')
+
+        self.assertEqual(task.state, STARTED)
+
+    @patch('core.tasks.models.app')
+    def test_store_lost_result_marks_the_result_failed(self, app_mock):
+        task = Task(id='lost-id', error_message='Lost: its worker (w) stopped before ...')
+
+        task.store_lost_result()
+
+        app_mock.backend.mark_as_failure.assert_called_once()
+        self.assertEqual(app_mock.backend.mark_as_failure.call_args[0][0], 'lost-id')
+
+    @patch('core.tasks.models.app')
+    def test_get_result_state_reads_the_worker_from_the_result(self, app_mock):
+        app_mock.backend.get_task_meta.return_value = {'status': STARTED, 'result': {'hostname': DEAD_WORKER}}
+
+        self.assertEqual(Task(id='some-id').get_result_state(), (STARTED, DEAD_WORKER))
+
+    def test_fail_as_lost_leaves_a_task_that_ended_meanwhile(self):
+        task = Task.objects.create(id='ended-id', name='core.common.tasks.add_references', state=SUCCESS)
+
+        self.assertFalse(task.fail_as_lost(DEAD_WORKER))
+        self.assertEqual(Task.objects.get(id='ended-id').state, SUCCESS)
+
+
+@patch('core.common.models.celery_app')
+class IsProcessingTest(OCLTestCase):
+    def test_an_id_whose_task_row_ended_is_not_processing(self, celery_app_mock):
+        celery_app_mock.backend.get_many.return_value = []  # its result expired
+        version = OrganizationSourceFactory(version='v1')
+        Task.objects.create(id='ended-id', state=FAILURE)
+        Task.objects.create(id='running-id', state=STARTED)
+        Source.objects.filter(id=version.id).update(_background_process_ids=['ended-id', 'running-id'])
+        version.refresh_from_db()
+
+        self.assertTrue(version.is_processing)
+        self.assertEqual(
+            Source.objects.get(id=version.id)._background_process_ids, ['running-id'])  # pylint: disable=protected-access
+
+        Task.objects.filter(id='running-id').update(state=SUCCESS)
+        self.assertFalse(version.is_processing)
+
+
+class AbandonedExpansionBuildTest(OCLTestCase):
+    def setUp(self):
+        super().setUp()
+        self.collection = OrganizationCollectionFactory(version='v1')
+        self.expansion = ExpansionFactory(collection_version=self.collection, is_processing=True)
+        Expansion.objects.filter(id=self.expansion.id).update(updated_at=hours_ago(1))
+
+    def build_task(self, args, state=STARTED):
+        return Task.objects.create(
+            id=f'build-{state}-{args}', name='core.common.tasks.seed_children_to_expansion', args=args, state=state)
+
+    def assert_still_processing(self):
+        self.assertEqual(Expansion.fail_abandoned_builds(), [])
+        self.expansion.refresh_from_db()
+        self.assertTrue(self.expansion.is_processing)
+        self.assertIsNone(self.expansion.build_failed_at)
+
+    def test_fails_an_expansion_no_build_will_end(self):
+        self.build_task([self.expansion.id, True, True], state=FAILURE)
+
+        self.assertEqual(Expansion.fail_abandoned_builds(), [self.expansion.id])
+
+        self.expansion.refresh_from_db()
+        self.assertFalse(self.expansion.is_processing)
+        self.assertIsNotNone(self.expansion.build_failed_at)
+
+    def test_keeps_one_whose_build_is_queued_or_running(self):
+        self.build_task([self.expansion.id, True], state=PENDING)
+
+        self.assert_still_processing()
+
+    def test_keeps_one_an_unnamed_build_may_be_running(self):
+        self.build_task(None)
+
+        self.assert_still_processing()
+
+    def test_keeps_one_whose_version_is_processing(self):
+        Task.objects.create(id='seed-id', state=STARTED)
+        Collection.objects.filter(id=self.collection.id).update(_background_process_ids=['seed-id'])
+
+        with patch('core.common.models.celery_app') as celery_app_mock:
+            celery_app_mock.backend.get_many.return_value = []
+            self.assert_still_processing()
+
+    def test_keeps_one_within_the_grace_period(self):
+        Expansion.objects.filter(id=self.expansion.id).update(updated_at=timezone.now())
+
+        self.assert_still_processing()
+
+    @override_settings(EXPORT_EXPANSION_WAIT_SECONDS=0)
+    @patch('core.collections.models.time.sleep')
+    def test_an_export_waiting_for_it_times_out_with_a_reason(self, _):
+        with self.assertRaises(TimeoutError) as context:
+            self.expansion.wait_until_processed()
+
+        self.assertIn(self.expansion.uri, str(context.exception))
+
+
+class StuckWorkReportTest(OCLTestCase):
+    def test_reports_expansions_processing_and_exports_started_over_the_threshold(self):
+        collection = OrganizationCollectionFactory(version='v1')
+        stuck = ExpansionFactory(collection_version=collection, is_processing=True)
+        ExpansionFactory(collection_version=collection, is_processing=True)  # recently updated
+        ExpansionFactory(collection_version=collection, is_processing=False)
+        Expansion.objects.filter(id=stuck.id).update(updated_at=hours_ago(2))
+        Task.objects.create(
+            id='stuck-export', name='core.common.tasks.export_collection', state=STARTED, started_at=hours_ago(2),
+            args=[collection.id])
+        Task.objects.create(
+            id='recent-export', name='core.common.tasks.export_source', state=STARTED, started_at=timezone.now())
+        Task.objects.create(
+            id='old-seed', name='core.common.tasks.seed_children_to_new_version', state=STARTED,
+            started_at=hours_ago(2))
+
+        lines = get_stuck_work_lines()
+
+        self.assertEqual(len(lines), 2)
+        self.assertIn(stuck.uri, lines[0])
+        self.assertIn('stuck-export', lines[1])
+
+        stdout = StringIO()
+        call_command('report_stuck_work', stdout=stdout)
+        self.assertEqual(stdout.getvalue().splitlines(), lines)
+
+        with patch('core.common.tasks.logger') as logger_mock:
+            report_stuck_work()
+        self.assertEqual(logger_mock.warning.call_count, 2)
+
+    def test_says_when_nothing_is_stuck(self):
+        stdout = StringIO()
+        call_command('report_stuck_work', stdout=stdout)
+        self.assertEqual(stdout.getvalue().strip(), 'Nothing stuck.')

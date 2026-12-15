@@ -1,13 +1,17 @@
 import json
+import logging
 import traceback
 import uuid
 
+from billiard.exceptions import WorkerLostError
 from celery import Task as CeleryTask
+from celery.exceptions import Ignore
 from celery.result import AsyncResult
 from celery.states import PENDING, ALL_STATES, FAILURE, RETRY, SUCCESS, REJECTED, REVOKED, STARTED
 from celery.signals import task_revoked
 from celery.worker.request import Request
 from celery_once import QueueOnce, AlreadyQueued
+from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.db import models, transaction
 from django.utils import timezone
@@ -19,6 +23,9 @@ from core.common.constants import SUPER_ADMIN_USER_ID
 from core.common.utils import get_bulk_import_celery_once_lock_key
 from core.importers.constants import IMPORT_STOPPED_WHILE_PREPARED
 from core.side_effects import refuse
+from core.tasks.constants import LOST_TASK_MESSAGE, LOST_TASK_PREFIX, EXPORT_TASK_NAMES
+
+logger = logging.getLogger('oclapi')
 
 
 class Task(models.Model):
@@ -49,6 +56,8 @@ class Task(models.Model):
     finished_at = models.DateTimeField(null=True, blank=True)
     children = ArrayField(models.TextField(), null=True, blank=True, default=list)
     READD_REFERENCES_TASK_NAME = 'core.common.tasks.readd_references_to_expansion_on_references_removal'
+    FINISHED_STATES = (SUCCESS, FAILURE, REVOKED)
+    UNFINISHED_STATES = (PENDING, STARTED, RETRY)
     RERUN_RESTORED_FIELDS = (
         'state', 'result', 'summary', 'error_message', 'traceback', 'retry', 'started_at', 'finished_at', 'children')
 
@@ -77,6 +86,19 @@ class Task(models.Model):
     @property
     def is_finished(self):
         return self.state in (SUCCESS, FAILURE)
+
+    @property
+    def short_name(self):
+        return (self.name or '').rsplit('.', 1)[-1]
+
+    @property
+    def is_export(self):
+        return self.short_name in EXPORT_TASK_NAMES
+
+    @property
+    def was_lost(self):
+        """Failed by fail_as_lost: its worker died while it ran"""
+        return self.state == FAILURE and (self.error_message or '').startswith(LOST_TASK_PREFIX)
 
     @property
     def is_readd_references_task(self):
@@ -172,6 +194,10 @@ class Task(models.Model):
             return None
         from core.users.models import UserProfile
         task = cls.objects.filter(id=task_id).first()
+        if task and task.was_lost:
+            # delivered again after it was failed as lost, so it doesn't run twice; its result reads failed again
+            task.store_lost_result()
+            raise Ignore()
         if not task:
             if name and 'bulk_import_parts_inline' in name:
                 task = cls(id=task_id, state=STARTED)
@@ -385,6 +411,67 @@ class Task(models.Model):
             self.delete()
         rerun.refresh_from_db()
         return rerun
+
+    @classmethod
+    def get_lost_candidates(cls, held_task_ids, excluded_queue):
+        """Started before the grace period and held by no worker that answered: maybe lost, maybe its worker is busy"""
+        started_before = timezone.now() - timezone.timedelta(seconds=settings.LOST_TASK_GRACE_SECONDS)
+        return cls.objects.filter(state=STARTED, started_at__lt=started_before).exclude(
+            cls.queue_criteria(excluded_queue)).exclude(id__in=held_task_ids).order_by('started_at')
+
+    def get_result_state(self):
+        """Its state and the worker that ran it, as the result backend has them; the worker is None once expired"""
+        meta = app.backend.get_task_meta(self.id) or {}
+        return meta.get('status'), meta.get('worker') or get(meta, 'result.hostname')
+
+    def store_lost_result(self):
+        """Its result reads failed, so is_processing counts it as ended wherever it's marked"""
+        try:
+            app.backend.mark_as_failure(self.id, WorkerLostError(self.error_message))
+        except Exception as ex:  # pylint: disable=broad-exception-caught
+            logger.warning('Could not store the lost task %s as failed: %s', self.id, ex)
+
+    def fail_as_lost(self, worker=None):
+        """
+        Ends a task whose worker died while it ran: its row fails with the reason, its result reads failed, its lock is
+        freed and the repo versions it marked processing are released. A lost export is queued again, once.
+        False if it ended meanwhile.
+        """
+        from core.common.tasks import bulk_import_new
+        exception = WorkerLostError(LOST_TASK_MESSAGE.format(worker or 'unknown'))
+        if self.short_name == bulk_import_new.__name__:
+            self.fail_lost_import(self.id, exception)
+        else:
+            Task.objects.filter(id=self.id, state=STARTED).update(
+                state=FAILURE, finished_at=timezone.now(), error_message=str(exception), traceback=None)
+        self.refresh_from_db()
+        if not self.was_lost:
+            return False
+        try:
+            self.clear_celery_once_lock()  # read from its result's args, before they're overwritten below
+        except Exception as ex:  # pylint: disable=broad-exception-caught
+            logger.warning('Could not clear the lock of the lost task %s: %s', self.id, ex)
+        self.store_lost_result()
+        self.release_processing_marks()
+        if self.is_export and not self.retry:
+            self.queue_lost_export_again()
+        return True
+
+    def release_processing_marks(self):
+        """Takes it off the repo versions it marked processing"""
+        from core.sources.models import Source
+        from core.collections.models import Collection
+        for model in (Source, Collection):
+            for version in model.objects.filter(_background_process_ids__contains=[self.id]).only('id'):
+                version.remove_processing(self.id)
+
+    def queue_lost_export_again(self):
+        from core.sources.models import Source
+        from core.collections.models import Collection
+        model = Source if self.short_name == 'export_source' else Collection
+        version = model.objects.filter(id=get(self.args, '0')).first()
+        if version:
+            version.queue_export(self.created_by, retry=self.retry + 1)
 
     @classmethod
     def find(cls, **kwargs):

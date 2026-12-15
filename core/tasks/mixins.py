@@ -22,7 +22,8 @@ class TaskMixin:
     def task_response(task):
         return Response(TaskBriefSerializer(task).data, status=status.HTTP_202_ACCEPTED)
 
-    def perform_task(self, task_func, task_args, queue='default', is_default_async=False):
+    def perform_task(  # pylint: disable=too-many-arguments
+            self, task_func, task_args, queue='default', is_default_async=False, persist_args=False):
         is_async = is_default_async or self.is_async_requested()
         if self.is_inline_requested() or (get(settings, 'TEST_MODE', False) and not is_async):
             result = task_func(*task_args)
@@ -30,7 +31,8 @@ class TaskMixin:
             celery_task = None
             try:
                 celery_task = Task.new(queue, self.request.user, name=task_func.__name__)
-                task_func.apply_async(task_args, task_id=celery_task.id, queue=queue)
+                options = {'persist_args': True} if persist_args else {}
+                task_func.apply_async(task_args, task_id=celery_task.id, queue=queue, **options)
             except AlreadyQueued:
                 if celery_task:
                     celery_task.delete()

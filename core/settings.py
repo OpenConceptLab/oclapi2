@@ -606,6 +606,16 @@ CELERY_ONCE = {
         'settings': {}
 }
 CELERYBEAT_HEALTHCHECK_KEY = 'celery_beat_healthcheck'
+# A task started this long ago that no live worker holds is lost (fail_lost_tasks); an expansion this long processing
+# with no build left to run is failed
+LOST_TASK_GRACE_SECONDS = int(os.environ.get('LOST_TASK_GRACE_SECONDS', 15 * 60))
+# How long the worker that started such a task gets to answer a ping before it counts as gone
+LOST_TASK_PING_TIMEOUT_SECONDS = int(os.environ.get('LOST_TASK_PING_TIMEOUT_SECONDS', 30))
+LOST_TASK_BATCH_SIZE = int(os.environ.get('LOST_TASK_BATCH_SIZE', 50))
+# How long a collection export waits for its default expansion to build before it fails
+EXPORT_EXPANSION_WAIT_SECONDS = int(os.environ.get('EXPORT_EXPANSION_WAIT_SECONDS', 2 * 60 * 60))
+# Expansions processing and export tasks running longer than this are reported as stuck (report_stuck_work)
+STUCK_WORK_SECONDS = int(os.environ.get('STUCK_WORK_SECONDS', 60 * 60))
 ELASTICSEARCH_DSL_PARALLEL = True
 ELASTICSEARCH_DSL_AUTO_REFRESH = True
 ELASTICSEARCH_DSL_AUTOSYNC = True
