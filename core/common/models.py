@@ -1,5 +1,6 @@
 import logging
 import re
+import threading
 import time
 from contextlib import nullcontext
 from urllib.parse import quote
@@ -220,7 +221,9 @@ class Role(models.Model):
 
 
 INDEXING_SETTINGS = ('ELASTICSEARCH_DSL_AUTO_REFRESH', 'ELASTICSEARCH_DSL_AUTOSYNC', 'ES_SYNC')
-_INDEXING_BEFORE_PAUSE = {}  # the indexing settings while paused: what resume_indexing puts back
+# the pauses open in this process, and the indexing settings the first found: what the last to end puts back
+_INDEXING_PAUSES = {'count': 0, 'before': {}}
+_INDEXING_PAUSES_LOCK = threading.Lock()
 
 
 class BaseModel(models.Model):
@@ -405,17 +408,27 @@ class BaseModel(models.Model):
 
     @classmethod
     def pause_indexing(cls):
-        """Turns indexing off until resume_indexing, which puts back the settings the first pause found."""
-        if not _INDEXING_BEFORE_PAUSE:
-            _INDEXING_BEFORE_PAUSE.update({name: get(settings, name) for name in INDEXING_SETTINGS})
-        cls.toggle_indexing(False)
+        """
+        Turns indexing off until this pause ends with resume_indexing. Pauses nest and may overlap across threads:
+        indexing stays off while any is open, and the last to end puts back the settings the first found.
+        """
+        with _INDEXING_PAUSES_LOCK:
+            if not _INDEXING_PAUSES['count']:
+                _INDEXING_PAUSES['before'] = {name: get(settings, name) for name in INDEXING_SETTINGS}
+            _INDEXING_PAUSES['count'] += 1
+            cls.toggle_indexing(False)
 
     @classmethod
     def resume_indexing(cls):
-        """Puts back the indexing settings pause_indexing found, so a pause never outlives it; else does nothing."""
-        for name, value in _INDEXING_BEFORE_PAUSE.items():
-            setattr(settings, name, value)
-        _INDEXING_BEFORE_PAUSE.clear()
+        """Ends one pause (call it once per pause_indexing); the last open pause puts back the settings."""
+        with _INDEXING_PAUSES_LOCK:
+            if not _INDEXING_PAUSES['count']:
+                return
+            _INDEXING_PAUSES['count'] -= 1
+            if not _INDEXING_PAUSES['count']:
+                for name, value in _INDEXING_PAUSES['before'].items():
+                    setattr(settings, name, value)
+                _INDEXING_PAUSES['before'] = {}
 
     @staticmethod
     def toggle_indexing(state=True):

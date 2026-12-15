@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
 import unittest
 import uuid
@@ -17,6 +18,7 @@ import factory
 from celery_once import AlreadyQueued
 from colour_runner.django_runner import ColourRunnerMixin
 from django.conf import settings
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.contrib.auth.models import AnonymousUser, Group
 from django.core import mail
 from django.core.cache.backends.dummy import DummyCache
@@ -1749,13 +1751,38 @@ class BaseModelTest(OCLTestCase):
     @override_settings(ES_SYNC=True, ELASTICSEARCH_DSL_AUTOSYNC=True, ELASTICSEARCH_DSL_AUTO_REFRESH=True)
     def test_resume_indexing_puts_back_what_pause_found(self):
         Concept.pause_indexing()
-        Mapping.pause_indexing()  # a second pause keeps what the first one found
+        Mapping.pause_indexing()  # nested: keeps what the first one found
+        self.assertEqual(set(self.get_indexing_settings().values()), {False})
+
+        Mapping.resume_indexing()  # the outer pause is still open
         self.assertEqual(set(self.get_indexing_settings().values()), {False})
 
         Concept.resume_indexing()
         self.assertEqual(set(self.get_indexing_settings().values()), {True})
 
         Mapping.resume_indexing()  # nothing paused: no change
+        self.assertEqual(set(self.get_indexing_settings().values()), {True})
+
+    @override_settings(ES_SYNC=True, ELASTICSEARCH_DSL_AUTOSYNC=True, ELASTICSEARCH_DSL_AUTO_REFRESH=True)
+    def test_overlapping_pauses_across_threads(self):
+        errors, barrier = [], threading.Barrier(8)
+
+        def pause_and_resume():
+            try:
+                barrier.wait()
+                for _ in range(200):
+                    Concept.pause_indexing()
+                    Concept.resume_indexing()
+            except Exception as ex:  # pylint: disable=broad-except
+                errors.append(ex)
+
+        threads = [threading.Thread(target=pause_and_resume) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(errors, [])
         self.assertEqual(set(self.get_indexing_settings().values()), {True})
 
     @override_settings(ES_SYNC=False, ELASTICSEARCH_DSL_AUTOSYNC=False, ELASTICSEARCH_DSL_AUTO_REFRESH=True)
@@ -1766,13 +1793,44 @@ class BaseModelTest(OCLTestCase):
         self.assertEqual(self.get_indexing_settings(), {
             'ES_SYNC': False, 'ELASTICSEARCH_DSL_AUTOSYNC': False, 'ELASTICSEARCH_DSL_AUTO_REFRESH': True})
 
-    def test_save_as_new_version_leaves_indexing_as_it_found_it(self):
-        before = self.get_indexing_settings()
+    @staticmethod
+    def get_mapping_clone():
         mapping = MappingFactory()
         cloned_mapping = mapping.clone(mapping.created_by)
         cloned_mapping.extras = {'foo': 'bar'}
+        return mapping, cloned_mapping
+
+    def test_save_as_new_version_leaves_indexing_as_it_found_it(self):
+        before = self.get_indexing_settings()
+        mapping, cloned_mapping = self.get_mapping_clone()
 
         self.assertEqual(cloned_mapping.save_as_new_version(mapping.created_by), {})
+        self.assertEqual(self.get_indexing_settings(), before)
+
+    def test_save_as_new_version_inside_a_pause_leaves_it_open(self):
+        before = self.get_indexing_settings()
+        mapping, cloned_mapping = self.get_mapping_clone()
+
+        Concept.pause_indexing()
+        try:
+            self.assertEqual(cloned_mapping.save_as_new_version(mapping.created_by), {})
+            self.assertEqual(set(self.get_indexing_settings().values()), {False})
+        finally:
+            Concept.resume_indexing()
+        self.assertEqual(self.get_indexing_settings(), before)
+
+    def test_save_as_new_version_failing_before_its_pause_leaves_an_open_one(self):
+        before = self.get_indexing_settings()
+        mapping, cloned_mapping = self.get_mapping_clone()
+
+        Concept.pause_indexing()
+        try:
+            with patch.object(
+                    Mapping, '_lock_and_get_latest_versions', side_effect=DjangoValidationError({'foo': ['bar']})):
+                self.assertEqual(cloned_mapping.save_as_new_version(mapping.created_by), {'foo': ['bar']})
+            self.assertEqual(set(self.get_indexing_settings().values()), {False})
+        finally:
+            Concept.resume_indexing()
         self.assertEqual(self.get_indexing_settings(), before)
 
     def test_is_public_access(self):
