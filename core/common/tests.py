@@ -158,6 +158,7 @@ class SetupTestEnvironment:
         # No redis service available on CI; use a no-op cache so cache reads/writes are harmless no-ops
         # instead of raising connection errors. Its writes are refused at request time, as the deployed cache's are.
         settings.CACHES = {'default': {'BACKEND': 'core.common.tests.RefusingDummyCache'}}
+        settings.RERANKER_SCORE_CACHE_SECONDS = 0
 
 
 class RefusingDummyCache(RefusingWrites, DummyCache):
