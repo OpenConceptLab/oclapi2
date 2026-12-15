@@ -154,3 +154,5 @@ class Command(BaseCommand):
             f"{index}: {counts['filled']} docs filled in {time.monotonic() - started:.1f}s, "
             f"{counts['changed']} changed meanwhile, {counts['failed']} failures, "
             f"{counts['other']} of other sources left as is")
+        if counts['failed']:
+            raise CommandError(f"{index}: {counts['failed']} docs were not filled; re-run to retry them")

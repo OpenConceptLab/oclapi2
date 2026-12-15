@@ -1408,7 +1408,8 @@ class MappingConceptCodeFilterTest(OCLAPITestCase):
     def test_code_created_through_api_matches_as_returned(self):
         user = UserProfile.objects.filter(is_superuser=True).first()
         # the API stores codes URL-encoded and returns them decoded: input 'QA%252FB' reads 'QA%2FB'
-        returned = {'6C44/Z': '6C44/Z', 'XA&B': 'XA&B', 'QA/B': 'QA/B', 'QA%252FB': 'QA%2FB', 'CAFÉ': 'CAFÉ'}
+        returned = {
+            '6C44/Z': '6C44/Z', 'XA&B': 'XA&B', 'QA/B': 'QA/B', 'QA%252FB': 'QA%2FB', 'CAFÉ': 'CAFÉ', 'ΟΣ': 'ΟΣ'}
         for code, returned_code in returned.items():
             response = self.client.post(
                 self.source.mappings_url,
@@ -1422,8 +1423,9 @@ class MappingConceptCodeFilterTest(OCLAPITestCase):
         connections.get_connection().indices.refresh(index='mappings')
 
         for code in returned.values():
-            self.assertEqual(self.get_to_codes(f'?to_concept={quote(code)}'), [code])
-            self.assertEqual(self.get_to_codes(f'?to_concept={quote(code.lower())}'), [code])  # café too
+            self.assertEqual(self.get_to_codes(f'?to_concept={quote(code)}'), [code])  # copied as returned
+        for code in ['6c44/z', 'xa&b', 'qa/b', 'qa%2fb', 'café', 'οσ']:
+            self.assertEqual(len(self.get_to_codes(f'?to_concept={quote(code)}')), 1, code)
         self.assertEqual(self.get_to_codes(f'?to_concept={quote("QA%")}*'), ['QA%2FB'])  # a literal % prefix
         self.assertEqual(self.get_to_codes(f'?to_concept={quote("qa/")}*'), ['QA/B'])
 

@@ -596,7 +596,7 @@ class MappingConceptCodeFilterQueryTest(OCLTestCase):
         self.assertEqual(
             self.get_criterion({'to_concept': 'BA00.Z'}),
             self.with_fallback(
-                [{'term': {'to_concept_code': 'ba00.z'}}], {'term': {'to_concept': 'BA00.Z'}}, 'to_concept_code')
+                [{'term': {'to_concept_code': 'BA00.Z'}}], {'term': {'to_concept': 'BA00.Z'}}, 'to_concept_code')
         )
         self.assertEqual(  # as the API returns it, which the field holds
             self.get_criterion({'from_concept': '8500/3'}),
@@ -606,17 +606,16 @@ class MappingConceptCodeFilterQueryTest(OCLTestCase):
         self.assertEqual(  # a literal escape in the code returned stays literal
             self.get_criterion({'to_concept': 'QA%2FB'}),
             self.with_fallback(
-                [{'term': {'to_concept_code': 'qa%2fb'}}], {'term': {'to_concept': 'QA%2FB'}}, 'to_concept_code')
+                [{'term': {'to_concept_code': 'QA%2FB'}}], {'term': {'to_concept': 'QA%2FB'}}, 'to_concept_code')
         )
-        self.assertEqual(
-            self.get_criterion({'to_concept': 'CAFÉ'}),
-            self.with_fallback(
-                [{'term': {'to_concept_code': 'café'}}], {'term': {'to_concept': 'CAFÉ'}}, 'to_concept_code')
+        self.assertEqual(  # as given: ES lowercases it as it lowercased the code (Python would make ΟΣ 'ος')
+            self.get_criterion({'to_concept': 'ΟΣ'}),
+            self.with_fallback([{'term': {'to_concept_code': 'ΟΣ'}}], {'term': {'to_concept': 'ΟΣ'}}, 'to_concept_code')
         )
         self.assertEqual(
             self.get_criterion({'to_concept': 'QA%*'}),
             self.with_fallback(
-                [{'regexp': {'to_concept_code': {'value': 'qa%.*'}}}], {'regexp': {'to_concept': {'value': 'QA%.*'}}},
+                [{'regexp': {'to_concept_code': {'value': 'QA%.*'}}}], {'regexp': {'to_concept': {'value': 'QA%.*'}}},
                 'to_concept_code')
         )
 
@@ -712,11 +711,16 @@ class MappingConceptCodeFieldsCommandTest(OCLTestCase):
         self.assertIn('1 docs filled', out)
         self.assertIn('1 of other sources left as is', out)
 
-    def test_fill_counts_docs_changed_meanwhile_and_failures(self):
+    def test_fill_counts_docs_changed_meanwhile(self):
         out, _, _ = self.call(Mock(), fill=True, hits=[self.hit('1', ['A', 'a'])], results=[
-            (True, {}), (False, {'update': {'status': 409}}), (False, {'update': {'status': 400}})])
+            (True, {}), (False, {'update': {'status': 409}})])
         self.assertIn('1 docs filled', out)
-        self.assertIn('1 changed meanwhile, 1 failures', out)
+        self.assertIn('1 changed meanwhile, 0 failures', out)
+
+    def test_fill_fails_when_a_write_fails(self):
+        with self.assertRaisesRegex(CommandError, '1 docs were not filled'):
+            self.call(Mock(), fill=True, hits=[self.hit('1', ['A', 'a'])], results=[
+                (True, {}), (False, {'update': {'status': 400}})])
 
     def test_bad_options(self):
         with self.assertRaisesRegex(CommandError, 'add --fill'):

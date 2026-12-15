@@ -635,15 +635,15 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
 
     def get_filter_field_criterion(self, attr, value, build):
         """
-        build(attr, value), or when es_fields names a filter field for attr, build() on it with the value lowercased
-        (the field holds the value as the API returns it, lowercased), falling back to build(attr, value) on a doc
-        indexed before that field was (so lacking it).
+        build(attr, value), or when es_fields names a filter field for attr, build() on it with the value as given
+        (the field holds the value as the API returns it; ES lowercases both with the field's normalizer), falling
+        back to build(attr, value) on a doc indexed before that field was (so lacking it).
         """
         filter_field = self.get_filter_field(attr)
         if not filter_field:
             return build(attr, value)
         return Q('bool', should=[
-            build(filter_field, value.lower()),
+            build(filter_field, value),
             Q('bool', must=[build(attr, value)], must_not=[Q('exists', field=filter_field)])
         ])
 
