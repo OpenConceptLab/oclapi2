@@ -106,6 +106,7 @@ CORS_EXPOSE_HEADERS = (
     'X-OCL-Capacity-Tier-Limit',
     'X-OCL-Capacity-Tier-In-Flight',
     'X-OCL-Capacity-Suggested-Concurrency',
+    'X-OCL-Reranked',
 )
 
 CORS_ORIGIN_ALLOW_ALL = True
@@ -731,6 +732,8 @@ ENCODER = None
 RERANKER_SERVICE_URL = os.environ.get('RERANKER_SERVICE_URL', '').rstrip('/')
 RERANKER_SERVICE_TOKEN = os.environ.get('RERANKER_SERVICE_TOKEN', '')
 RERANKER_SERVICE_TIMEOUT_SECONDS = float(os.environ.get('RERANKER_SERVICE_TIMEOUT_SECONDS', 10))
+# An API request's time for the rerank endpoint, across its batches and rows, before it stops calling it
+RERANKER_SERVICE_BUDGET_SECONDS = float(os.environ.get('RERANKER_SERVICE_BUDGET_SECONDS', 20))
 # Texts per endpoint request; TEI refuses more than its --max-client-batch-size (32 by default)
 RERANKER_SERVICE_BATCH_SIZE = int(os.environ.get('RERANKER_SERVICE_BATCH_SIZE', 32))
 # The model concept vectors are encoded with. Each concept doc records it, and a vector is only reused while it's

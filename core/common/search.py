@@ -324,10 +324,10 @@ class CustomESSearch:
                     highlight.setdefault(field.split('.')[-1], fragments)
         return highlight
 
-    def _rerank_hits(self, hits, txt, encoder_model):
+    def _rerank_hits(self, hits, txt, encoder_model, budget=None):
         """The hits with rerank scores, and whether they have them: not when the rerank endpoint is unavailable."""
         try:
-            return Reranker(encoder_model).rerank(
+            return Reranker(encoder_model, budget=budget).rerank(
                 txt=txt, hits=hits, name_key='name', source_attr='_source', should_convert_source_to_dict=True,
                 order_results=False, synonyms_key='synonyms'
             ), True
@@ -338,7 +338,7 @@ class CustomESSearch:
 
     def to_queryset(  # pylint:disable=too-many-locals,too-many-arguments
             self, keep_order=True, normalized_score=False, exact_count=True, txt=None,
-            encoder_model=None, address_duplicates=False, brief=False
+            encoder_model=None, address_duplicates=False, brief=False, rerank_budget=None
     ):
         """
         This method return a django queryset from the an elasticsearch result.
@@ -354,7 +354,7 @@ class CustomESSearch:
         start_time = time.time()
         hits = hits.hits
         if encoder:
-            hits, encoder = self._rerank_hits(hits, txt, encoder_model)
+            hits, encoder = self._rerank_hits(hits, txt, encoder_model, rerank_budget)
         print(f"[{cid}] Cross encoder time: {time.time() - start_time} seconds")
         for result in hits:
             _id = get(result, '_id')
@@ -536,6 +536,34 @@ class RerankerUnavailable(Exception):
     """The rerank endpoint can't score now, and no model is loaded in-process to score instead."""
 
 
+class RerankBudgetSpent(Exception):
+    """The request has no time left for the rerank endpoint, or the endpoint already failed in it."""
+
+
+class RerankBudget:
+    """
+    An API request's time for the rerank endpoint (RERANKER_SERVICE_BUDGET_SECONDS), shared by all its batches and rows.
+    Each call waits at most what's left, and once it's spent or the endpoint fails, the request stops calling it.
+    """
+    def __init__(self, seconds=None):
+        self.remaining = settings.RERANKER_SERVICE_BUDGET_SECONDS if seconds is None else seconds
+        self.failed = False
+
+    def get_timeout(self):
+        if self.failed:
+            raise RerankBudgetSpent('The rerank endpoint already failed in this request.')
+        if self.remaining <= 0:
+            self.failed = True
+            raise RerankBudgetSpent('This request has no time left for the rerank endpoint.')
+        return min(settings.RERANKER_SERVICE_TIMEOUT_SECONDS, self.remaining)
+
+    def spend(self, seconds):
+        self.remaining -= seconds
+
+    def mark_failed(self):
+        self.failed = True
+
+
 class Reranker:
     """Rerank semantic search hits with model-specific score normalization."""
 
@@ -577,8 +605,14 @@ class Reranker:
     DEFAULT_ENCODER_PREDICT_LOCK = threading.Lock()
     SERVICE_SESSION = requests.Session()
 
-    def __init__(self, model_name=None):
+    LOCAL_MAX_LENGTH = 128
+    # scores are cached per backend, as the endpoint's and in-process ones may differ (e.g. by truncation)
+    LOCAL_BACKEND = f'local max_length={LOCAL_MAX_LENGTH}'
+    SERVICE_ERRORS = (requests.RequestException, ValueError, KeyError, TypeError, IndexError, RerankBudgetSpent)
+
+    def __init__(self, model_name=None, budget=None):
         self.model_name = model_name
+        self.budget = budget or RerankBudget()
         self.encoder_state = self._get_encoder_state(self.model_name)
         self.encoder = self.encoder_state['encoder']
         self.encoder_predict_lock = self.encoder_state['predict_lock']
@@ -624,31 +658,42 @@ class Reranker:
         return scores_full
 
     def _score_texts(self, txt, docs):
-        """Score of each distinct text against txt: cached ones from Redis, the rest from one model call."""
-        keys = {doc: self._get_score_cache_key(txt, doc) for doc in docs}
+        """
+        Each distinct text's score against txt. All come from one backend, so a ranking never mixes the endpoint's
+        scores with in-process ones: when the endpoint fails, every text is scored in-process.
+        """
+        if self.uses_service:
+            try:
+                return self._score_texts_with(txt, docs, self._predict_with_service, self.service_backend)
+            except self.SERVICE_ERRORS as ex:
+                self.budget.mark_failed()
+                if not self.encoder:
+                    raise RerankerUnavailable(str(ex)) from ex
+                logger.warning('Rerank endpoint failed, scoring in-process: %s', ex)
+        return self._score_texts_with(txt, docs, self._predict_locally, self.LOCAL_BACKEND)
+
+    def _score_texts_with(self, txt, docs, predict, backend):
+        """Scores cached for this backend from Redis, the rest from predict."""
+        keys = {doc: self._get_score_cache_key(txt, doc, backend) for doc in docs}
         cached = RerankScoreCache.get_many(list(keys.values()))
         doc_scores = {doc: float(cached[key]) for doc, key in keys.items() if key in cached}
         missing = [doc for doc in docs if doc not in doc_scores]
         if missing:
-            scores = self._predict(txt, missing)
-            new_scores = {doc: float(score) for doc, score in zip(missing, scores)}
+            new_scores = {doc: float(score) for doc, score in zip(missing, predict(txt, missing))}
             doc_scores.update(new_scores)
             RerankScoreCache.set_many({keys[doc]: score for doc, score in new_scores.items()})
         return doc_scores
+
+    @property
+    def service_backend(self):
+        return f'tei {settings.RERANKER_SERVICE_URL}'
 
     @property
     def uses_service(self):
         """The default model is scored by the rerank endpoint when there is one; other models load in-process."""
         return bool(settings.RERANKER_SERVICE_URL) and self.model_name in (None, self.default_model)
 
-    def _predict(self, txt, docs):
-        if self.uses_service:
-            try:
-                return self._predict_with_service(txt, docs)
-            except (requests.RequestException, ValueError, KeyError, TypeError, IndexError) as ex:
-                if not self.encoder:
-                    raise RerankerUnavailable(str(ex)) from ex
-                logger.warning('Rerank endpoint failed, scoring in-process: %s', ex)
+    def _predict_locally(self, txt, docs):
         with self.encoder_predict_lock:
             return self.encoder.predict([(txt, doc) for doc in docs], **self._get_predict_kwargs())
 
@@ -657,12 +702,19 @@ class Reranker:
         scores = [None] * len(docs)
         batch_size = max(1, settings.RERANKER_SERVICE_BATCH_SIZE)
         for start in range(0, len(docs), batch_size):
-            response = self.SERVICE_SESSION.post(
-                f'{settings.RERANKER_SERVICE_URL}/rerank',
-                headers=self._get_service_headers(),
-                json={'query': txt, 'texts': docs[start:start + batch_size], 'truncate': True, 'raw_scores': False},
-                timeout=settings.RERANKER_SERVICE_TIMEOUT_SECONDS
-            )
+            timeout = self.budget.get_timeout()
+            started_at = time.monotonic()
+            try:
+                response = self.SERVICE_SESSION.post(
+                    f'{settings.RERANKER_SERVICE_URL}/rerank',
+                    headers=self._get_service_headers(),
+                    json={
+                        'query': txt, 'texts': docs[start:start + batch_size], 'truncate': True, 'raw_scores': False
+                    },
+                    timeout=timeout
+                )
+            finally:
+                self.budget.spend(time.monotonic() - started_at)
             response.raise_for_status()
             for item in response.json():
                 scores[start + item['index']] = float(item['score'])
@@ -677,10 +729,11 @@ class Reranker:
             headers['Authorization'] = f'Bearer {settings.RERANKER_SERVICE_TOKEN}'
         return headers
 
-    def _get_score_cache_key(self, txt, doc):
+    def _get_score_cache_key(self, txt, doc, backend=None):
         model_name = self.model_name or self.default_model or ''
-        # JSON keeps the three apart whatever characters they hold
-        digest = hashlib.sha256(json.dumps([model_name, txt, doc]).encode('utf-8')).hexdigest()
+        # JSON keeps the parts apart whatever characters they hold
+        digest = hashlib.sha256(
+            json.dumps([backend or self.LOCAL_BACKEND, model_name, txt, doc]).encode('utf-8')).hexdigest()
         return f'{self.SCORE_CACHE_KEY_PREFIX}{digest}'
 
     @classmethod
@@ -809,7 +862,7 @@ class Reranker:
 
     @staticmethod
     def _load_encoder(model_name):
-        return CrossEncoder(model_name, device="cpu", max_length=128)
+        return CrossEncoder(model_name, device="cpu", max_length=Reranker.LOCAL_MAX_LENGTH)
 
     @staticmethod
     def _load_default_encoder_state():

@@ -34,7 +34,7 @@ from core.capabilities.writes import check_write, get_write_target
 from core.capacity.constants import ENDPOINT_MATCH, ENDPOINT_RERANK
 from core.capacity.limiter import CapacityLimitMixin
 from core.common.permissions import CanUseMapper
-from core.common.search import CustomESSearch, Reranker, RerankerUnavailable, get_visible_repo_criteria
+from core.common.search import CustomESSearch, Reranker, RerankerUnavailable, RerankBudget, get_visible_repo_criteria
 from core.common.swagger_parameters import (
     q_param, limit_param, sort_desc_param, page_param, sort_asc_param, verbose_param,
     include_facets_header, updated_since_param, include_inverse_mappings_param, include_retired_param,
@@ -1157,6 +1157,7 @@ class MetadataToConceptsListView(CapacityLimitMixin, BaseAPIView):
                      drop_version(target_repo_filter) != search_repo_url)
         algorithm = ('ocl-bridge' if is_bridge else 'ocl-semantic') if is_semantic else 'ocl-search'
         results = []
+        rerank_budget = RerankBudget()  # one for the whole request, across its rows
         for row in rows:
             start_time = time.time()
             search = ConceptFuzzySearch.search(
@@ -1169,7 +1170,7 @@ class MetadataToConceptsListView(CapacityLimitMixin, BaseAPIView):
             search = search.params(track_total_hits=False, request_cache=True)
             es_search = CustomESSearch(search[start:end], ConceptDocument)
             name = row.get('name') or row.get('Name') if reranker else None
-            es_search.to_queryset(False, True, False, name, encoder_model)
+            es_search.to_queryset(False, True, False, name, encoder_model, rerank_budget=rerank_budget)
             row_reranker = reranker and es_search.reranked
             self.rerank_skipped = self.rerank_skipped or (reranker and not es_search.reranked)
             if visible_repo_criteria:  # as the database has them now, so a stale index document can't show

@@ -33,7 +33,7 @@ from core.common.constants import ACCESS_TYPE_NONE, OPENMRS_VALIDATION_SCHEMA
 from core.common.mixins import FACETS_CACHE_SUFFIX
 from core.common.search import RerankerUnavailable
 from core.common.tests import OCLAPITestCase, PREVIEW_GROUP_NAME
-from core.concepts.constants import CONCEPT_HARD_DELETE_REQUIRES_HEAD_ONLY
+from core.concepts.constants import CONCEPT_HARD_DELETE_REQUIRES_HEAD_ONLY, HEADER_RERANKED
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.concepts.search import ConceptFuzzySearch
@@ -5309,6 +5309,22 @@ class RerankConceptsListViewTest(CapacityRedisMockMixin, OCLAPITestCase):
 
             self.assertEqual(response.status_code, 400)
             self.assertEqual(response.data['detail'], str(error))
+
+    def test_match_without_reranking_says_so_to_a_cross_origin_browser(self):
+        def match_without_reranking(view, *_):
+            view.rerank_skipped = True
+            return []
+
+        with patch.object(
+                MetadataToConceptsListView, 'filter_queryset', autospec=True, side_effect=match_without_reranking):
+            response = self.client.post(
+                '/concepts/$match/?semantic=true&reranker=true',
+                {'rows': [{'name': 'malaria'}], 'target_repo_url': '/orgs/org/sources/src/'}, format='json',
+                HTTP_AUTHORIZATION='Token ' + self.user.get_token(), HTTP_ORIGIN='https://app.openconceptlab.org')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response[HEADER_RERANKED], 'false')
+        self.assertIn(HEADER_RERANKED, response['Access-Control-Expose-Headers'])
 
     @patch('core.concepts.views.Reranker')
     def test_post_503_when_reranking_is_unavailable(self, reranker_mock):
