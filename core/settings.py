@@ -13,6 +13,7 @@ https://docs.djangoproject.com/en/3.0/ref/settings/
 import os
 
 from corsheaders.defaults import default_headers
+from django.core.exceptions import ImproperlyConfigured
 from kombu import Queue, Exchange
 from redis.backoff import ExponentialBackoff
 from redis.exceptions import ConnectionError  # pylint: disable=redefined-builtin
@@ -34,23 +35,46 @@ API_INTERNAL_BASE_URL = os.environ.get('API_INTERNAL_BASE_URL', 'http://api:8000
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/3.0/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = '=q1%fd62$x!35xzzlc3lix3g!s&!2%-1d@5a=rm!n4lu74&6)p'
-
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.environ.get('DEBUG') == 'TRUE'
 ENV = os.environ.get('ENVIRONMENT', 'development')
+# Unset means development here; the container start scripts refuse to run without ENVIRONMENT
+IS_DEV_ENV = not ENV or ENV in ['ci', 'dev', 'development']
+
+
+def get_secret_from_env(name, dev_default, is_dev_env):
+    """Return the named secret. Development falls back to the public default; elsewhere an unset or default
+    value returns None."""
+    value = os.environ.get(name, '').strip()
+    if is_dev_env:
+        return value or dev_default
+    return value if value and value != dev_default else None
+
+
+# Public values, for development and CI only
+DEV_SECRET_KEY = '=q1%fd62$x!35xzzlc3lix3g!s&!2%-1d@5a=rm!n4lu74&6)p'
+DEV_API_SUPERUSER_PASSWORD = 'Root123'
+DEV_API_SUPERUSER_TOKEN = '891b4b17feab99f3ff7e5b5d04ccc5da7aa96da6'
+
+SECRET_KEY = get_secret_from_env('SECRET_KEY', DEV_SECRET_KEY, IS_DEV_ENV)
+if not SECRET_KEY:
+    raise ImproperlyConfigured(
+        'SECRET_KEY must be set to a unique random value unless ENVIRONMENT is development, dev or ci.')
 # Request and response bodies, and GraphQL query text, reach the logs only in development with DEBUG on, so a
 # deployment that leaves ENVIRONMENT unset doesn't log them.
 LOG_REQUEST_BODIES = DEBUG and ENV == 'development'
 
 ES_SYNC = True
 
-if not ENV or ENV in ['ci', 'dev', 'development']:
+if IS_DEV_ENV:
     ENABLE_THROTTLING = False
     ES_SYNC = False
 else:
     ENABLE_THROTTLING = os.environ.get('ENABLE_THROTTLING', False) in ['true', 'True', 'TRUE', True]
+
+# When set, ES_SYNC overrides the environment's default, e.g. for Celery workers
+if os.environ.get('ES_SYNC', '').strip():
+    ES_SYNC = os.environ['ES_SYNC'].strip().lower() == 'true'
 
 
 def get_set_from_env(name):
@@ -432,8 +456,9 @@ EXPORT_SERVICE = os.environ.get('EXPORT_SERVICE', 'core.services.storages.cloud.
 HIGHLIGHTED_EVENTS_FROM_USERNAME = os.environ.get('HIGHLIGHTED_EVENTS_FROM_USERNAME', 'ocladmin')
 
 DISABLE_VALIDATION = os.environ.get('DISABLE_VALIDATION', False)
-API_SUPERUSER_PASSWORD = os.environ.get('API_SUPERUSER_PASSWORD', 'Root123')  # password for ocladmin superuser
-API_SUPERUSER_TOKEN = os.environ.get('API_SUPERUSER_TOKEN', '891b4b17feab99f3ff7e5b5d04ccc5da7aa96da6')
+# ocladmin's password and API token; setup_superuser refuses to run when either is None
+API_SUPERUSER_PASSWORD = get_secret_from_env('API_SUPERUSER_PASSWORD', DEV_API_SUPERUSER_PASSWORD, IS_DEV_ENV)
+API_SUPERUSER_TOKEN = get_secret_from_env('API_SUPERUSER_TOKEN', DEV_API_SUPERUSER_TOKEN, IS_DEV_ENV)
 
 # Redis
 REDIS_CONNECTION_OPTIONS = {
@@ -711,6 +736,15 @@ NO_LM = os.environ.get('NO_LM') == 'TRUE'
 NO_ENCODER = os.environ.get('NO_ENCODER') == 'TRUE'
 RERANKER_CUSTOM_ENCODER_CACHE_SIZE = int(os.environ.get('RERANKER_CUSTOM_ENCODER_CACHE_SIZE', 1))
 RERANKER_CUSTOM_ENCODER_CACHE_TTL = int(os.environ.get('RERANKER_CUSTOM_ENCODER_CACHE_TTL', 60 * 5))
+# Synonyms scored per candidate besides its name, the closest in spelling to the query
+RERANKER_MAX_SYNONYMS = int(os.environ.get('RERANKER_MAX_SYNONYMS', 2))
+# How long a rerank score for a query, model and text stays in Redis; 0 is off
+RERANKER_SCORE_CACHE_SECONDS = int(os.environ.get('RERANKER_SCORE_CACHE_SECONDS', 7 * 24 * 60 * 60))
+# The score cache must never slow reranking: its Redis timeout, and how long a process skips Redis after an error
+RERANKER_SCORE_CACHE_TIMEOUT_SECONDS = float(os.environ.get('RERANKER_SCORE_CACHE_TIMEOUT_SECONDS', 0.2))
+RERANKER_SCORE_CACHE_RETRY_SECONDS = int(os.environ.get('RERANKER_SCORE_CACHE_RETRY_SECONDS', 30))
+# Torch threads per process; unset keeps torch's default (all cores), which oversubscribes with several workers
+TORCH_NUM_THREADS = int(os.environ.get('TORCH_NUM_THREADS', 0))
 RERANKER_SIGMOID_MODEL_PREFIXES = [
     value.strip() for value in os.environ.get('RERANKER_SIGMOID_MODEL_PREFIXES', 'Qwen/').split(',')
     if value.strip()
@@ -733,6 +767,9 @@ LM_DISABLED = ENV in ['ci', 'demo']
 LM = None
 if not LM_DISABLED and not NO_LM:
     from sentence_transformers import SentenceTransformer, CrossEncoder
+    if TORCH_NUM_THREADS:
+        import torch
+        torch.set_num_threads(TORCH_NUM_THREADS)
     LM = SentenceTransformer(LM_MODEL_NAME)
     if not NO_ENCODER:
         ENCODER_MODEL_NAME = "BAAI/bge-reranker-v2-m3"

@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
 import unittest
 import uuid
@@ -17,6 +18,7 @@ import factory
 from celery_once import AlreadyQueued
 from colour_runner.django_runner import ColourRunnerMixin
 from django.conf import settings
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.contrib.auth.models import AnonymousUser, Group
 from django.core import mail
 from django.core.cache.backends.dummy import DummyCache
@@ -44,7 +46,7 @@ from core.common.checksums import VersionCompareMixin, ChecksumDiff, COMPARE_RUL
 from core.common.constants import HEAD
 from core.common.es import ESScript
 from core.common.exceptions import BatchIndexingError, DeactivatedAccountLoginRefused
-from core.common.models import BaseModel
+from core.common.models import BaseModel, INDEXING_SETTINGS
 from core.common.tasks import delete_s3_objects, bulk_import_parallel_inline, resources_report, calculate_checksums, \
     delete_organization, delete_source, delete_collection, add_references, handle_m2m_changed, handle_pre_delete, \
     populate_indexes, rebuild_indexes, bulk_import_subtask_empty, import_finisher, \
@@ -156,6 +158,7 @@ class SetupTestEnvironment:
         # No redis service available on CI; use a no-op cache so cache reads/writes are harmless no-ops
         # instead of raising connection errors. Its writes are refused at request time, as the deployed cache's are.
         settings.CACHES = {'default': {'BACKEND': 'core.common.tests.RefusingDummyCache'}}
+        settings.RERANKER_SCORE_CACHE_SECONDS = 0
 
 
 class RefusingDummyCache(RefusingWrites, DummyCache):
@@ -1742,6 +1745,95 @@ class HeadExportSnapshotTransactionTest(OCLAPITransactionTestCase):
 
 @tag('es')
 class BaseModelTest(OCLTestCase):
+    @staticmethod
+    def get_indexing_settings():
+        return {name: getattr(settings, name) for name in INDEXING_SETTINGS}
+
+    @override_settings(ES_SYNC=True, ELASTICSEARCH_DSL_AUTOSYNC=True, ELASTICSEARCH_DSL_AUTO_REFRESH=True)
+    def test_resume_indexing_puts_back_what_pause_found(self):
+        Concept.pause_indexing()
+        Mapping.pause_indexing()  # nested: keeps what the first one found
+        self.assertEqual(set(self.get_indexing_settings().values()), {False})
+
+        Mapping.resume_indexing()  # the outer pause is still open
+        self.assertEqual(set(self.get_indexing_settings().values()), {False})
+
+        Concept.resume_indexing()
+        self.assertEqual(set(self.get_indexing_settings().values()), {True})
+
+        Mapping.resume_indexing()  # nothing paused: no change
+        self.assertEqual(set(self.get_indexing_settings().values()), {True})
+
+    @override_settings(ES_SYNC=True, ELASTICSEARCH_DSL_AUTOSYNC=True, ELASTICSEARCH_DSL_AUTO_REFRESH=True)
+    def test_overlapping_pauses_across_threads(self):
+        errors, barrier = [], threading.Barrier(8)
+
+        def pause_and_resume():
+            try:
+                barrier.wait()
+                for _ in range(200):
+                    Concept.pause_indexing()
+                    Concept.resume_indexing()
+            except Exception as ex:  # pylint: disable=broad-except
+                errors.append(ex)
+
+        threads = [threading.Thread(target=pause_and_resume) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(set(self.get_indexing_settings().values()), {True})
+
+    @override_settings(ES_SYNC=False, ELASTICSEARCH_DSL_AUTOSYNC=False, ELASTICSEARCH_DSL_AUTO_REFRESH=True)
+    def test_resume_indexing_leaves_indexing_off_when_it_was(self):
+        Concept.pause_indexing()
+        Concept.resume_indexing()
+
+        self.assertEqual(self.get_indexing_settings(), {
+            'ES_SYNC': False, 'ELASTICSEARCH_DSL_AUTOSYNC': False, 'ELASTICSEARCH_DSL_AUTO_REFRESH': True})
+
+    @staticmethod
+    def get_mapping_clone():
+        mapping = MappingFactory()
+        cloned_mapping = mapping.clone(mapping.created_by)
+        cloned_mapping.extras = {'foo': 'bar'}
+        return mapping, cloned_mapping
+
+    def test_save_as_new_version_leaves_indexing_as_it_found_it(self):
+        before = self.get_indexing_settings()
+        mapping, cloned_mapping = self.get_mapping_clone()
+
+        self.assertEqual(cloned_mapping.save_as_new_version(mapping.created_by), {})
+        self.assertEqual(self.get_indexing_settings(), before)
+
+    def test_save_as_new_version_inside_a_pause_leaves_it_open(self):
+        before = self.get_indexing_settings()
+        mapping, cloned_mapping = self.get_mapping_clone()
+
+        Concept.pause_indexing()
+        try:
+            self.assertEqual(cloned_mapping.save_as_new_version(mapping.created_by), {})
+            self.assertEqual(set(self.get_indexing_settings().values()), {False})
+        finally:
+            Concept.resume_indexing()
+        self.assertEqual(self.get_indexing_settings(), before)
+
+    def test_save_as_new_version_failing_before_its_pause_leaves_an_open_one(self):
+        before = self.get_indexing_settings()
+        mapping, cloned_mapping = self.get_mapping_clone()
+
+        Concept.pause_indexing()
+        try:
+            with patch.object(
+                    Mapping, '_lock_and_get_latest_versions', side_effect=DjangoValidationError({'foo': ['bar']})):
+                self.assertEqual(cloned_mapping.save_as_new_version(mapping.created_by), {'foo': ['bar']})
+            self.assertEqual(set(self.get_indexing_settings().values()), {False})
+        finally:
+            Concept.resume_indexing()
+        self.assertEqual(self.get_indexing_settings(), before)
+
     def test_is_public_access(self):
         for value in ('View', 'view', 'Edit', 'EDIT'):
             self.assertTrue(BaseModel.is_public_access(value), value)

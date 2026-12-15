@@ -2031,7 +2031,8 @@ class CollectionReferenceTest(OCLTestCase):
             reference = CollectionReference(system=source.uri, created_by=source.created_by, filter=filters)
             return sorted(reference.get_concepts()[0].values_list('id', flat=True))
 
-        unindexed = ConceptFactory(parent=source)
+        with override_settings(ES_SYNC=False):  # saved, not indexed
+            unindexed = ConceptFactory(parent=source)
         with patch('core.collections.models.es_to_pks') as searched:  # all it has, indexed or not
             self.assertEqual(
                 select(self.SEARCH_URL_OPTIONS), sorted(c.id for c in [*everything, unindexed]))
@@ -5506,7 +5507,7 @@ class ExpansionTest(OCLTestCase):
         collection = Collection(mnemonic='coll')
         self.assertEqual(Expansion(collection_version=collection).parent, collection)
 
-    @override_settings(TEST_MODE=False)
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.index_expansion_concepts')
     def test_index_concepts_not_test_mode(self, index_expansion_concepts_mock):
         index_expansion_concepts_mock.__name__ = 'index_expansion_concepts'
@@ -5522,7 +5523,7 @@ class ExpansionTest(OCLTestCase):
             (expansion.id, 1, None), task_id=ANY, queue='indexing', persist_args=True)
         self.assertTrue(Task.objects.filter(name='index_expansion_concepts').exists())
 
-    @override_settings(TEST_MODE=False)
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.index_expansion_concepts')
     def test_index_concepts_not_test_mode_already_queued_deletes_task(self, index_expansion_concepts_mock):
         index_expansion_concepts_mock.__name__ = 'index_expansion_concepts'
@@ -5538,7 +5539,7 @@ class ExpansionTest(OCLTestCase):
 
         self.assertEqual(Task.objects.count(), task_count_before)
 
-    @override_settings(TEST_MODE=False)
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.index_expansion_mappings')
     def test_index_mappings_not_test_mode(self, index_expansion_mappings_mock):
         index_expansion_mappings_mock.__name__ = 'index_expansion_mappings'
@@ -5556,7 +5557,7 @@ class ExpansionTest(OCLTestCase):
             (expansion.id, 1, None), task_id=ANY, queue='indexing', persist_args=True)
         self.assertTrue(Task.objects.filter(name='index_expansion_mappings').exists())
 
-    @override_settings(TEST_MODE=False)
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.index_expansion_mappings')
     def test_index_mappings_not_test_mode_already_queued_deletes_task(self, index_expansion_mappings_mock):
         index_expansion_mappings_mock.__name__ = 'index_expansion_mappings'
@@ -5574,7 +5575,7 @@ class ExpansionTest(OCLTestCase):
 
         self.assertEqual(Task.objects.count(), task_count_before)
 
-    @override_settings(TEST_MODE=False)
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.readd_references_to_expansion_on_references_removal')
     @patch('core.collections.models.batch_index_resources')
     def test_delete_references_not_test_mode_queues_readd_task(self, batch_index_mock, readd_task_mock):
@@ -5597,7 +5598,7 @@ class ExpansionTest(OCLTestCase):
             (expansion.id, [reference.id]), queue='default', task_id=task.id, persist_args=True)
         self.assertTrue(Task.unfinished_readd_references_tasks().filter(args__0=expansion.id).exists())
 
-    @override_settings(TEST_MODE=False)
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.readd_references_to_expansion_on_references_removal')
     @patch('core.collections.models.batch_index_resources')
     def test_delete_references_not_test_mode_queues_readd_task_with_toggle_off(
@@ -5618,7 +5619,7 @@ class ExpansionTest(OCLTestCase):
         readd_task_mock.apply_async.assert_called_once_with(
             (expansion.id, [reference.id]), queue='default', permanent=False)
 
-    @override_settings(TEST_MODE=False)
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.batch_index_resources')
     def test_delete_expressions_not_test_mode_queues_batch_index(self, batch_index_mock):
         collection = OrganizationCollectionFactory()
@@ -5637,7 +5638,7 @@ class ExpansionTest(OCLTestCase):
         batch_index_mock.apply_async.assert_any_call(
             ('mapping', {'uri__in': [mapping.url]}), queue='indexing', permanent=False)
 
-    @override_settings(TEST_MODE=False)
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.seed_children_to_expansion')
     def test_persist_not_test_mode_queues_seed_children_task(self, seed_children_mock):
         seed_children_mock.__name__ = 'seed_children_to_expansion'
@@ -5805,7 +5806,7 @@ class ExpansionTest(OCLTestCase):
             ExpansionSystemParameter.filter_queryset(
                 Concept.objects.none(), Source.objects.none(), Collection.objects.none())
 
-    @override_settings(TEST_MODE=False)
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.batch_index_resources')
     def test_add_references_excludes_via_queryset_with_include_system_versions(self, batch_index_mock):
         source = OrganizationSourceFactory()
@@ -7046,7 +7047,7 @@ class ExpansionParametersTest(OCLTestCase):
         errors = Concept.create_new_version_for(
             concept1.clone(),
             {
-                'extras': 'c1.1',
+                'extras': {'version': 'c1.1'},
                 'names': [{
                               'locale': 'en',
                               'name': 'English',

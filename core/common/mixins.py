@@ -1567,6 +1567,7 @@ class SourceChildMixin(ChecksumModel):
         self.version = self.version or generate_temp_version()
         parent = self.parent
         persisted = False
+        paused = False  # ends once, on whichever path gets there first
         prev_latest = None
         stale_latest_versions = []
         is_concept = self.__class__.__name__ == 'Concept'
@@ -1575,6 +1576,7 @@ class SourceChildMixin(ChecksumModel):
                 prev_latest, *stale_latest_versions = self._lock_and_get_latest_versions()
                 self.validate_locales_limit(get(self, 'cloned_names'), get(self, 'cloned_descriptions'))
                 cls.pause_indexing()
+                paused = True
                 self.is_latest_version = True
                 self.save(**kwargs)
 
@@ -1611,12 +1613,14 @@ class SourceChildMixin(ChecksumModel):
                         self._process_latest_version_hierarchy(prev_latest, parent_concept_uris, create_parent_version)
                     persisted = True
                     cls.resume_indexing()
+                    paused = False
 
                 transaction.on_commit(lambda: self._index_on_new_version_creation(prev_latest, stale_latest_versions))
         except ValidationError as err:
             errors.update(get(err, 'message_dict') or get(err, 'error_dict') or {})
         finally:
-            cls.resume_indexing()
+            if paused:
+                cls.resume_indexing()
             if not persisted:
                 # The rollback has already restored prev_latest; re-marking it here could undo a newer writer's demote.
                 if self.id:
