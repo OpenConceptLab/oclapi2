@@ -75,6 +75,9 @@ RELEASE_WAITS_FOR_EXPANSION = "This version's expansion is still being built. Re
 RELEASE_WAITS_FOR_REBUILD = "This version's expansion failed to build. Rebuild it, then release the version."
 EXPANSION_MNEMONIC_TAKEN = "This collection version already has an expansion with mnemonic '{}'."
 EXPANSION_MNEMONIC_RESERVED = "'{}' is the mnemonic of this collection version's automatic expansion. Use another one."
+EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT = "HEAD has no default expansion to take parameters from."
+VERSION_EXPANSION_NOT_AN_OBJECT = 'Must be an object, as an expansion create takes: mnemonic, parameters, ' \
+    'parameters_from, canonical_url.'
 SOURCE_MAPPINGS = 'sourcemappings'
 SOURCE_TO_CONCEPTS = 'sourcetoconcepts'
 TRANSFORM_TO_RESOURCE_VERSIONS = 'resourceversions'  # intentional
@@ -110,10 +113,10 @@ HEALTH_RELEVANT_VERSION_FIELDS = {'released', 'retired', 'is_active', 'public_ac
 EXPANSION_HEALTH_RECHECK_LIMIT = 5000
 # the nightly recheck spreads its runs over this long, so they don't all reach the workers at once
 EXPANSION_HEALTH_RECHECK_WINDOW_SECONDS = 4 * 60 * 60
+# how a version's expansion is built (Expansion.built_with): lock, from HEAD's with its locks (as version create once
+# made it); latest, as a release under the lock toggle (Expansion.set_built_as_release)
 VERSION_EXPANSION_LOCK = 'lock'
 VERSION_EXPANSION_LATEST = 'latest'
-VERSION_EXPANSION_NONE = 'none'
-VERSION_EXPANSION_CHOICES = (VERSION_EXPANSION_LOCK, VERSION_EXPANSION_LATEST, VERSION_EXPANSION_NONE)
 
 # the version parameters FHIR's rules apply (VersionRules)
 SYSTEM_VERSION = 'system-version'

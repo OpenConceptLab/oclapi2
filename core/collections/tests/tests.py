@@ -32,7 +32,6 @@ from core.collections.constants import SOURCE_TO_CONCEPTS, TRANSFORM_TO_RESOURCE
 from core.collections.dry_runs import ExpansionDryRun
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.documents import CollectionDocument
-from core.common.constants import SERIALIZATION_RETRY_ATTEMPTS
 from core.collections.models import CollectionReference, Collection, Expansion
 from core.collections.models import ExpansionParameters, ExpansionSystemParameter, default_expansion_parameters
 from core.collections.parsers import CollectionReferenceExpressionStringParser, \
@@ -41,7 +40,8 @@ from core.collections.parsers import CollectionReferenceExpressionStringParser, 
 from core.collections.serializers import CollectionVersionListSerializer, CollectionCreateSerializer, \
     CollectionDetailSerializer, CollectionVersionDetailSerializer, CollectionReferenceSerializer, \
     CollectionSummaryFieldDistributionSerializer, CollectionListSerializer
-from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
+from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory, \
+    parameters_from_head, build_with_lock
 from core.collections.utils import is_mapping, is_concept, is_version_specified, \
     get_concept_by_expression
 from core.common.constants import OPENMRS_VALIDATION_SCHEMA, ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, \
@@ -3237,17 +3237,19 @@ class TasksTest(OCLTestCase):
         return source, old, v1, v2, head, version
 
     @patch('core.common.tasks.export_collection')
-    def test_seed_children_task_lock_keeps_heads_versions_through_a_rebuild(self, _):
+    def test_seed_children_task_parameters_from_head_keep_heads_versions_through_a_rebuild(self, _):
         source, old, v1, _, head, version = self.head_locked_to_v1()
         self.assertEqual(list(head.expansion.concepts.all()), [old])
 
-        seed_children_to_new_version('collection', version.id, False, expansion='lock')  # pylint: disable=no-value-for-parameter
+        seed_children_to_new_version('collection', version.id, False, expansion=parameters_from_head(version))  # pylint: disable=no-value-for-parameter
 
         version.refresh_from_db()
         expansion = version.expansion
         self.assertEqual(list(expansion.concepts.all()), [old])
         self.assertEqual(list(expansion.evaluated_source_versions.all()), [v1])
         self.assertEqual(expansion.parameters, {'activeOnly': True, 'system-version': f'{source.uri}|v1'})
+        self.assertEqual(expansion.built_with, VERSION_EXPANSION_LATEST)
+        self.assertFalse(expansion.is_automatic)
         self.assertEqual(list(version.references.first().concepts.all()), [old])
 
         expansion.seed_children(index=False, force_reevaluate=True)
@@ -3256,28 +3258,24 @@ class TasksTest(OCLTestCase):
         self.assertEqual(list(expansion.evaluated_source_versions.all()), [v1])
 
     @patch('core.common.tasks.export_collection')
-    def test_seed_children_task_latest_evaluates_against_the_latest_release(self, _):
+    def test_seed_children_task_without_an_expansion_evaluates_the_default_parameters(self, _):
         _, old, _, v2, _, version = self.head_locked_to_v1()
         new = old.versioned_object.get_latest_version()
 
-        seed_children_to_new_version('collection', version.id, False, expansion='latest')  # pylint: disable=no-value-for-parameter
+        seed_children_to_new_version('collection', version.id, False)  # pylint: disable=no-value-for-parameter
 
         version.refresh_from_db()
         expansion = version.expansion
         self.assertEqual(list(expansion.concepts.all()), [new])
         self.assertEqual(list(expansion.evaluated_source_versions.all()), [v2])
-        self.assertEqual(expansion.parameters, {'activeOnly': True})
+        self.assertEqual(expansion.parameters, {})
+        self.assertTrue(expansion.is_automatic)
         self.assertEqual(list(version.references.first().concepts.all()), [new])
 
-    @patch('core.common.tasks.export_collection')
-    def test_seed_children_task_defaults_to_lock_with_a_head_expansion(self, _):
-        _, old, v1, _, _, version = self.head_locked_to_v1()
-
-        seed_children_to_new_version('collection', version.id, False)  # pylint: disable=no-value-for-parameter
-
-        version.refresh_from_db()
-        self.assertEqual(list(version.expansion.concepts.all()), [old])
-        self.assertEqual(list(version.expansion.evaluated_source_versions.all()), [v1])
+    @staticmethod
+    def locked_system_version(expansion):
+        return expansion.get_locked_system_version_parameter(
+            Expansion.get_system_version_namespace(expansion.collection_version.parent_url), ExpansionEvaluation())
 
     def test_locked_system_version_parameter_keeps_sources_the_parameters_name(self):
         source, _, v1, _ = CollectionReferenceTest.source_with_replaced_concept_version()
@@ -3287,7 +3285,7 @@ class TasksTest(OCLTestCase):
             parameters={'system-version': f'{source.uri}|v2'})
         expansion.evaluated_source_versions.add(v1, other)
 
-        self.assertEqual(expansion.get_locked_system_version_parameter(), f'{source.uri}|v2,{other.uri}|HEAD')
+        self.assertEqual(self.locked_system_version(expansion), f'{source.uri}|v2,{other.uri}|HEAD')
 
     def test_locked_system_version_parameter_locks_a_source_only_an_unreadable_entry_names(self):
         source, _, v1, _ = CollectionReferenceTest.source_with_replaced_concept_version()
@@ -3297,7 +3295,7 @@ class TasksTest(OCLTestCase):
                     collection_version=OrganizationCollectionFactory(), parameters={'system-version': entry})
                 expansion.evaluated_source_versions.add(v1)
 
-                self.assertEqual(expansion.get_locked_system_version_parameter(), f'{entry},{source.uri}|v1')
+                self.assertEqual(self.locked_system_version(expansion), f'{entry},{source.uri}|v1')
 
     def test_locked_system_version_parameter_encodes_a_version_with_a_pipe(self):
         collection = OrganizationCollectionFactory()
@@ -3313,7 +3311,7 @@ class TasksTest(OCLTestCase):
                 expansion = ExpansionFactory(collection_version=collection, parameters={})
                 expansion.evaluated_source_versions.add(piped)
 
-                locked = expansion.get_locked_system_version_parameter()
+                locked = self.locked_system_version(expansion)
                 self.assertEqual(locked, f'{canonical_url or head.uri}|v1%7Cv2')
                 self.assertEqual(Expansion.resolve_system_version_entries(
                     locked, Expansion.get_system_version_namespace(collection.parent_url))[0][1].id, piped.id)
@@ -3326,7 +3324,7 @@ class TasksTest(OCLTestCase):
             parameters={'system - version': f'{source.uri}|v2'})
         expansion.evaluated_source_versions.add(v1, other)
 
-        self.assertEqual(expansion.get_locked_system_version_parameter(), f'{source.uri}|v2,{other.uri}|HEAD')
+        self.assertEqual(self.locked_system_version(expansion), f'{source.uri}|v2,{other.uri}|HEAD')
 
     def test_locked_system_version_parameter_keeps_a_source_named_with_a_version_that_doesnt_resolve(self):
         source, _, v1, _ = CollectionReferenceTest.source_with_replaced_concept_version()
@@ -3336,7 +3334,7 @@ class TasksTest(OCLTestCase):
                     collection_version=OrganizationCollectionFactory(), parameters={'system-version': entry})
                 expansion.evaluated_source_versions.add(v1)
 
-                self.assertEqual(expansion.get_locked_system_version_parameter(), entry)
+                self.assertEqual(self.locked_system_version(expansion), entry)
 
     def test_locked_system_version_parameter_never_adds_a_conflict(self):
         source, _, v1, _ = CollectionReferenceTest.source_with_replaced_concept_version()
@@ -3348,18 +3346,15 @@ class TasksTest(OCLTestCase):
             return {source.uri: []} if source.uri in value else {}
 
         with patch.object(Expansion, 'get_system_version_conflicts', side_effect=conflicts):
-            self.assertEqual(expansion.get_locked_system_version_parameter(), 'https://a.org|v1')
+            self.assertEqual(self.locked_system_version(expansion), 'https://a.org|v1')
 
     def test_locked_system_version_parameter_names_the_ocl_url_when_the_canonical_url_resolves_elsewhere(self):
         source = OrganizationSourceFactory(canonical_url='https://example.com/cs')
         expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
         expansion.evaluated_source_versions.add(source)
 
-        def unresolved(value, namespace=None):  # pylint: disable=unused-argument
-            return [(entry.strip(), Mock(id=None)) for entry in value.split(',') if entry]
-
-        with patch.object(Expansion, 'resolve_system_version_entries', side_effect=unresolved):
-            self.assertEqual(expansion.get_locked_system_version_parameter(), f'{source.uri}|HEAD')
+        with patch.object(ExpansionEvaluation, 'resolve', return_value=(Mock(id=None), None)):
+            self.assertEqual(self.locked_system_version(expansion), f'{source.uri}|HEAD')
 
     @staticmethod
     def head_with_head_concept_member():
@@ -3417,7 +3412,7 @@ class TasksTest(OCLTestCase):
     def test_rebuild_keeps_members_past_the_cascade_cap_as_creation_does(self, _):
         grandchild, version = self.head_cascading_past_the_cap()
 
-        seed_children_to_new_version('collection', version.id, False, expansion='lock')  # pylint: disable=no-value-for-parameter
+        seed_children_to_new_version('collection', version.id, False)  # pylint: disable=no-value-for-parameter
         version.refresh_from_db()
         expansion = version.expansion
         self.assertEqual(expansion.concepts.count(), 5)
@@ -3441,7 +3436,7 @@ class TasksTest(OCLTestCase):
         reference.clean()
         reference.save()
         version = OrganizationCollectionFactory(organization=head.organization, version='v1', mnemonic=head.mnemonic)
-        seed_children_to_new_version('collection', version.id, False, expansion='lock')  # pylint: disable=no-value-for-parameter
+        seed_children_to_new_version('collection', version.id, False)  # pylint: disable=no-value-for-parameter
         version.refresh_from_db()
         expansion = version.expansion
         self.assertEqual(list(expansion.concepts.all()), [concept])
@@ -3454,7 +3449,7 @@ class TasksTest(OCLTestCase):
     @patch('core.common.tasks.export_collection')
     def test_rebuild_keeps_members_past_the_cascade_cap_after_the_toggle_is_turned_off(self, _):
         grandchild, version = self.head_cascading_past_the_cap()
-        seed_children_to_new_version('collection', version.id, False, expansion='lock')  # pylint: disable=no-value-for-parameter
+        seed_children_to_new_version('collection', version.id, False)  # pylint: disable=no-value-for-parameter
         version.refresh_from_db()
         expansion = version.expansion
         member_ids = set(expansion.concepts.values_list('id', flat=True))
@@ -3486,7 +3481,7 @@ class TasksTest(OCLTestCase):
     @patch('core.common.tasks.export_collection')
     def test_rebuild_keeps_members_past_the_cascade_cap_when_another_expansion_is_the_default(self, _):
         grandchild, version = self.head_cascading_past_the_cap()
-        seed_children_to_new_version('collection', version.id, False, expansion='latest')  # pylint: disable=no-value-for-parameter
+        seed_children_to_new_version('collection', version.id, False)  # pylint: disable=no-value-for-parameter
         version.refresh_from_db()
         expansion = version.expansion
         member_ids = set(expansion.concepts.values_list('id', flat=True))
@@ -3515,7 +3510,7 @@ class TasksTest(OCLTestCase):
         cascade = Concept.cascade
 
         with patch.object(Concept, 'cascade', autospec=True, side_effect=cascade) as cascade_mock:
-            seed_children_to_new_version('collection', version.id, False, expansion='lock')  # pylint: disable=no-value-for-parameter
+            seed_children_to_new_version('collection', version.id, False)  # pylint: disable=no-value-for-parameter
             version.refresh_from_db()
             created = [call.kwargs.get('max_results', 1000) for call in cascade_mock.call_args_list]
             cascade_mock.reset_mock()
@@ -3528,10 +3523,13 @@ class TasksTest(OCLTestCase):
 
     @patch('core.common.tasks.export_collection')
     def test_rebuild_keeps_the_resource_versions_a_head_resolved_version_was_created_with(self, _):
-        for choice in ('lock', 'latest'):
-            with self.subTest(choice=choice):
+        for built_with in (VERSION_EXPANSION_LOCK, VERSION_EXPANSION_LATEST):
+            with self.subTest(built_with=built_with):
                 _, concept, collection_v1 = self.head_with_head_concept_member()
-                seed_children_to_new_version('collection', collection_v1.id, False, expansion=choice)  # pylint: disable=no-value-for-parameter
+                if built_with == VERSION_EXPANSION_LOCK:
+                    build_with_lock(collection_v1)
+                else:
+                    seed_children_to_new_version('collection', collection_v1.id, False)  # pylint: disable=no-value-for-parameter
                 collection_v1.refresh_from_db()
                 latest = concept.get_latest_version()
                 expansion = collection_v1.expansion
@@ -3539,7 +3537,7 @@ class TasksTest(OCLTestCase):
 
                 expansion.seed_children(index=False, force_reevaluate=True)
 
-                self.assertEqual(expansion.built_with, choice)
+                self.assertEqual(expansion.built_with, built_with)
                 self.assertEqual(list(expansion.concepts.all()), [latest])
                 self.assertEqual(list(collection_v1.references.first().concepts.all()), [latest])
 
@@ -3704,7 +3702,7 @@ class TasksTest(OCLTestCase):
         locked, locked_concept = self.valueset_release(valueset, 'v1')
         head, _ = self.head_with_valueset_reference(locked)
         version = OrganizationCollectionFactory(organization=head.organization, version='v1', mnemonic=head.mnemonic)
-        seed_children_to_new_version('collection', version.id, False, expansion='lock')  # pylint: disable=no-value-for-parameter
+        build_with_lock(version)
         self.valueset_release(valueset, 'v2')
         version.refresh_from_db()
 
@@ -3723,7 +3721,7 @@ class TasksTest(OCLTestCase):
         locked, locked_concept = self.valueset_release(valueset, 'v1')
         head, _ = self.head_with_valueset_reference(locked)
         version = OrganizationCollectionFactory(organization=head.organization, version='v1', mnemonic=head.mnemonic)
-        seed_children_to_new_version('collection', version.id, False, expansion='lock')  # pylint: disable=no-value-for-parameter
+        build_with_lock(version)
         self.valueset_release(valueset, 'v2')
         version.refresh_from_db()
         expansion = Expansion.objects.get(uri=version.expansion_uri)
@@ -3751,7 +3749,7 @@ class TasksTest(OCLTestCase):
         locked, locked_concept = self.valueset_release(valueset, 'v1')
         head, _ = self.head_with_valueset_reference(locked)
         version = OrganizationCollectionFactory(organization=head.organization, version='v1', mnemonic=head.mnemonic)
-        seed_children_to_new_version('collection', version.id, False, expansion='lock')  # pylint: disable=no-value-for-parameter
+        build_with_lock(version)
         self.valueset_release(valueset, 'v2')
         version.refresh_from_db()
         expansion = Expansion.objects.get(uri=version.expansion_uri)
@@ -4278,167 +4276,7 @@ class TasksTest(OCLTestCase):
         self.assertEqual(list(head.references.first().concepts.all()), [named_concept])
 
     @patch('core.common.tasks.export_collection')
-    def test_seed_from_head_expansion_seeds_when_another_expansion_exists(self, _):
-        expansion, concept, collection_v1 = self.head_with_head_concept_member()
-        ExpansionFactory(collection_version=collection_v1, mnemonic='posted')
-
-        seed_children_to_new_version('collection', collection_v1.id, False)  # pylint: disable=no-value-for-parameter
-
-        self.assertEqual(collection_v1.references.count(), 1)
-        autoexpansion = collection_v1.expansions.get(mnemonic='autoexpand-v1')
-        self.assertEqual(list(autoexpansion.concepts.all()), [concept.get_latest_version()])
-        self.assertEqual(expansion.concepts.count(), 1)
-
-    @patch('core.common.tasks.export_collection')
-    def test_seed_from_head_expansion_is_a_no_op_once_seeded(self, _):
-        expansion, concept, collection_v1 = self.head_with_head_concept_member()
-        seed_children_to_new_version('collection', collection_v1.id, False)  # pylint: disable=no-value-for-parameter
-        expansion.concepts.add(ConceptFactory().get_latest_version())
-        collection_v1.refresh_from_db()
-
-        self.assertTrue(collection_v1.seed_from_head_expansion())
-
-        self.assertEqual(collection_v1.references.count(), 1)
-        self.assertEqual(list(collection_v1.expansion.concepts.all()), [concept.get_latest_version()])
-
-    @patch('core.common.tasks.export_collection')
-    def test_seed_from_head_expansion_reuses_the_auto_expansion_another_seed_made(self, _):
-        _, _, collection_v1 = self.head_with_head_concept_member()
-        made = []
-
-        with patch.object(Collection, 'lock_for_new_expansion', autospec=True,
-                          side_effect=self.another_seed_makes('autoexpand-v1', made)):
-            self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
-
-        self.assertEqual(list(collection_v1.expansions.all()), made)
-        self.assertEqual(collection_v1.references.count(), 0)
-
-    def test_seed_from_head_expansion_reuses_the_auto_expansion_whose_build_is_queued(self):
-        _, _, collection_v1 = self.head_with_head_concept_member()
-        queued = ExpansionFactory(
-            collection_version=collection_v1, mnemonic='autoexpand-v1', is_processing=True,
-            build_queued_at=timezone.now())
-        collection_v1.expansion_uri = queued.uri
-        collection_v1.save()
-
-        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
-
-        self.assertEqual(list(collection_v1.expansions.all()), [queued])
-        collection_v1.refresh_from_db()
-        self.assertEqual(collection_v1.expansion_uri, queued.uri)
-        self.assertEqual(collection_v1.references.count(), 0)
-
-    def test_seed_from_head_expansion_replaces_the_auto_expansion_whose_build_was_never_queued(self):
-        _, concept, collection_v1 = self.head_with_head_concept_member()
-        abandoned = ExpansionFactory(
-            collection_version=collection_v1, mnemonic='autoexpand-v1', is_processing=True, build_queued_at=None)
-        collection_v1.expansion_uri = abandoned.uri
-        collection_v1.save()
-
-        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
-
-        collection_v1.refresh_from_db()
-        replacement = collection_v1.expansion
-        self.assertNotEqual(replacement.id, abandoned.id)
-        self.assertEqual(replacement.mnemonic, str(replacement.id))
-        self.assertFalse(replacement.is_processing)
-        self.assertEqual(list(replacement.concepts.all()), [concept.get_latest_version()])
-        self.assertEqual(collection_v1.references.count(), 1)
-        self.assertIsNone(collection_v1.release_waits_for_expansion())
-        abandoned.refresh_from_db()
-        self.assertEqual(abandoned.mnemonic, 'autoexpand-v1')
-
-        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
-
-        collection_v1.refresh_from_db()
-        self.assertEqual(collection_v1.expansion_uri, replacement.uri)
-        self.assertEqual(collection_v1.expansions.count(), 2)
-        self.assertEqual(collection_v1.references.count(), 1)
-
-    def test_seed_from_head_expansion_reads_the_default_another_seed_made_meanwhile(self):
-        _, _, collection_v1 = self.head_with_head_concept_member()
-        abandoned = ExpansionFactory(
-            collection_version=collection_v1, mnemonic='autoexpand-v1', is_processing=True, build_queued_at=None)
-        collection_v1.expansion_uri = abandoned.uri
-        collection_v1.save()
-        other_worker_v1 = Collection.objects.get(id=collection_v1.id)
-
-        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
-        collection_v1.refresh_from_db()
-        replacement = collection_v1.expansion
-        self.assertTrue(other_worker_v1.seed_from_head_expansion(index=False))
-
-        collection_v1.refresh_from_db()
-        self.assertEqual(collection_v1.expansion_uri, replacement.uri)
-        self.assertEqual(collection_v1.expansions.count(), 2)
-
-    def test_seed_from_head_expansion_reuses_its_locked_expansion_on_retry(self):
-        _, _, collection_v1 = self.head_with_head_concept_member()
-        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
-        collection_v1.refresh_from_db()
-        seeded = collection_v1.expansion
-        self.assertIn('system-version', seeded.parameters)
-
-        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
-
-        collection_v1.refresh_from_db()
-        self.assertEqual(collection_v1.expansion_uri, seeded.uri)
-        self.assertTrue(seeded.is_automatic)
-        self.assertTrue(seeded.is_reusable_as_automatic)
-        self.assertEqual(list(collection_v1.expansions.all()), [seeded])
-        self.assertEqual(collection_v1.references.count(), 1)
-
-    def test_seed_from_head_expansion_replaces_an_inactive_auto_expansion(self):
-        _, _, collection_v1 = self.head_with_head_concept_member()
-        inactive = ExpansionFactory(collection_version=collection_v1, mnemonic='autoexpand-v1', is_active=False)
-        collection_v1.expansion_uri = inactive.uri
-        collection_v1.save()
-
-        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
-        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
-
-        collection_v1.refresh_from_db()
-        replacement = collection_v1.expansion
-        self.assertNotEqual(replacement.id, inactive.id)
-        self.assertEqual(replacement.mnemonic, str(replacement.id))
-        self.assertTrue(replacement.is_auto_generated)
-        self.assertEqual(collection_v1.expansions.count(), 2)
-
-    def test_seed_from_head_expansion_does_not_reuse_a_request_made_expansion_named_as_the_automatic_one(self):
-        _, concept, collection_v1 = self.head_with_head_concept_member()
-        request_made = ExpansionFactory(
-            collection_version=collection_v1, mnemonic='autoexpand-v1', parameters={'activeOnly': True})
-        collection_v1.expansion_uri = request_made.uri
-        collection_v1.save()
-        self.assertFalse(request_made.is_auto_generated)
-
-        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
-        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
-
-        collection_v1.refresh_from_db()
-        self.assertEqual(collection_v1.expansion_uri, request_made.uri)  # a request-made default that can stand
-        automatic = collection_v1.expansions.exclude(id=request_made.id).get()
-        self.assertEqual(automatic.mnemonic, str(automatic.id))
-        self.assertTrue(automatic.is_auto_generated)
-        self.assertEqual(list(automatic.concepts.all()), [concept.get_latest_version()])
-
-    def test_seed_from_head_expansion_replacement_keeps_references_already_seeded(self):
-        _, concept, collection_v1 = self.head_with_head_concept_member()
-        collection_v1.seed_references()
-        abandoned = ExpansionFactory(
-            collection_version=collection_v1, mnemonic='autoexpand-v1', is_processing=True, build_queued_at=None)
-        collection_v1.expansion_uri = abandoned.uri
-        collection_v1.save()
-
-        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
-
-        collection_v1.refresh_from_db()
-        self.assertEqual(collection_v1.references.count(), 1)
-        self.assertNotEqual(collection_v1.expansion.id, abandoned.id)
-        self.assertEqual(list(collection_v1.expansion.concepts.all()), [concept.get_latest_version()])
-
-    @patch('core.common.tasks.export_collection')
-    def test_seed_from_head_expansion_converts_head_resources_held_only_by_references(self, _):
+    def test_seed_children_task_converts_head_resources_held_only_by_references(self, _):
         expansion, concept, collection_v1 = self.head_with_head_concept_member()
         latest = concept.get_latest_version()
         expansion.concepts.set([latest])
@@ -4463,7 +4301,7 @@ class TasksTest(OCLTestCase):
         with self.captureOnCommitCallbacks(execute=False) as callbacks:
             Collection.persist_new_version(collection_v1, collection.created_by, sync=True)
 
-        seed_mock.assert_called_once_with('collection', collection_v1.id, True, True, expansion='latest')
+        seed_mock.assert_called_once_with('collection', collection_v1.id, True, True, expansion=None)
         self.assertEqual(callbacks, [])
 
     def test_persist_new_version_sync_queues_index_export_and_compare_once_the_version_commits(self):
@@ -4549,48 +4387,25 @@ class TasksTest(OCLTestCase):
     @patch('core.common.models.handle_m2m_changed', Mock())
     @patch('core.common.models.handle_save', Mock())
     @patch('core.common.models.seed_children_to_new_version.apply_async')
-    def test_persist_new_version_records_the_choice_with_the_task_not_in_its_message(self, apply_async):
+    def test_persist_new_version_records_the_expansion_with_the_task_not_in_its_message(self, apply_async):
         collection = OrganizationCollectionFactory()
         collection_v1 = Collection(version='v1', mnemonic=collection.mnemonic, organization=collection.organization)
+        expansion = {'mnemonic': 'e1', 'parameters': {'activeOnly': True}}
 
         with self.captureOnCommitCallbacks(execute=True):
-            Collection.persist_new_version(collection_v1, collection.created_by, expansion='latest')
+            Collection.persist_new_version(collection_v1, collection.created_by, expansion=expansion)
 
         task = Task.objects.get(name='seed_children_to_new_version')
         self.assertEqual(task.args, ['collection', collection_v1.id, True, False])
-        self.assertEqual(task.kwargs, {'expansion': 'latest'})
+        self.assertEqual(task.kwargs, {'expansion': expansion})
         apply_async.assert_called_once_with(
             ('collection', collection_v1.id, True, False), task_id=task.id, queue='default', persist_args=True)
 
-    @patch('core.common.models.handle_m2m_changed', Mock())
-    @patch('core.common.models.handle_save', Mock())
-    @patch('core.common.models.seed_children_to_new_version.apply_async')
-    def test_persist_new_version_settles_the_default_before_the_task_runs(self, _):
-        _, _, _, _, head, _ = self.head_locked_to_v1()
-        collection_v2 = Collection(version='v2', mnemonic=head.mnemonic, organization=head.organization)
-
-        # only the queuing runs as outside tests, and its index tasks are mocked, so nothing reaches Redis
-        with override_settings(TEST_MODE=False), self.captureOnCommitCallbacks(execute=True):
-            Collection.persist_new_version(collection_v2, head.created_by)
-
-        task = Task.objects.get(name='seed_children_to_new_version', args__1=collection_v2.id)
-        self.assertEqual(task.kwargs, {'expansion': 'lock'})
-
-        Collection.objects.filter(id=head.id).update(expansion_uri=None)
-        with patch.object(Collection, 'seed_from_head_expansion', autospec=True, return_value=True) as seed_mock, \
-                patch('core.common.tasks.export_collection'):
-            seed_children_to_new_version.push_request(id=task.id)
-            try:
-                seed_children_to_new_version.run('collection', collection_v2.id, False)
-            finally:
-                seed_children_to_new_version.pop_request()
-
-        seed_mock.assert_called_once_with(ANY, lock=True)
-
     @patch('core.common.tasks.export_collection')
-    def test_seed_children_task_reads_the_choice_from_its_task(self, _):
+    def test_seed_children_task_reads_the_expansion_from_its_task(self, _):
         _, _, _, v2, _, version = self.head_locked_to_v1()
-        task = Task.new(user=version.created_by, name='seed_children_to_new_version', kwargs={'expansion': 'latest'})
+        expansion = {'mnemonic': 'e1', 'parameters': {}}
+        task = Task.new(user=version.created_by, name='seed_children_to_new_version', kwargs={'expansion': expansion})
         Task.before_start(task.id, ['collection', version.id, False], {}, name='seed_children_to_new_version')
 
         seed_children_to_new_version.push_request(id=task.id)
@@ -4600,68 +4415,21 @@ class TasksTest(OCLTestCase):
             seed_children_to_new_version.pop_request()
 
         version.refresh_from_db()
+        self.assertEqual(version.expansion.mnemonic, 'e1')
         self.assertEqual(list(version.expansion.evaluated_source_versions.all()), [v2])
         task.refresh_from_db()
-        self.assertEqual(task.kwargs, {'expansion': 'latest'})
+        self.assertEqual(task.kwargs, {'expansion': expansion})
 
-    @override_settings(TEST_MODE=False)
-    def test_persist_new_version_retries_serialization_failures_for_overlapping_versions(self):
-        collection = OrganizationCollectionFactory()
-        collection_v1 = Collection(
-            version='v1', mnemonic=collection.mnemonic, organization=collection.organization)
-        failure = OperationalError('could not serialize access')
-        failure.__cause__ = serialization_cause()
-        calls = []
+    @patch('core.common.tasks.export_collection')
+    def test_seed_children_task_reads_a_choice_older_code_queued_as_no_expansion(self, _):
+        _, _, _, v2, _, version = self.head_locked_to_v1()
 
-        def conflict_until_last_attempt(*_, **__):
-            calls.append(1)
-            if len(calls) < SERIALIZATION_RETRY_ATTEMPTS:
-                raise failure
+        seed_children_to_new_version('collection', version.id, False, expansion='lock')  # pylint: disable=no-value-for-parameter
 
-        with patch.object(Collection, 'get_expansion_choice', return_value='lock'), \
-                patch('core.common.models.transaction.get_connection', return_value=Mock(in_atomic_block=False)), \
-                patch.object(Collection, 'persist_new_version_in_transaction', side_effect=conflict_until_last_attempt):
-            errors = Collection.persist_new_version(collection_v1, collection.created_by, sync=True)
-
-        self.assertEqual(errors, {})
-        self.assertEqual(len(calls), SERIALIZATION_RETRY_ATTEMPTS)
-
-    @override_settings(TEST_MODE=False)
-    def test_persist_new_version_gives_up_after_the_serialization_retry_attempts(self):
-        collection = OrganizationCollectionFactory()
-        collection_v1 = Collection(
-            version='v1', mnemonic=collection.mnemonic, organization=collection.organization)
-        failure = OperationalError('could not serialize access')
-        failure.__cause__ = serialization_cause()
-
-        with patch.object(Collection, 'get_expansion_choice', return_value='lock'), \
-                patch('core.common.models.transaction.get_connection', return_value=Mock(in_atomic_block=False)), \
-                patch.object(
-                    Collection, 'persist_new_version_in_transaction', side_effect=failure) as in_transaction:
-            with self.assertRaises(OperationalError):
-                Collection.persist_new_version(collection_v1, collection.created_by, sync=True)
-
-        self.assertEqual(in_transaction.call_count, SERIALIZATION_RETRY_ATTEMPTS)
-
-    def test_seed_from_head_expansion_retries_serialization_failures(self):
-        collection_v1 = OrganizationCollectionFactory(version='v1')
-        failure = OperationalError('could not serialize access')
-        failure.__cause__ = serialization_cause()
-        expansion = ExpansionFactory(collection_version=collection_v1)
-        calls = []
-
-        def conflict_until_last_attempt(*_, **__):
-            calls.append(1)
-            if len(calls) < SERIALIZATION_RETRY_ATTEMPTS:
-                raise failure
-            return expansion
-
-        with patch('core.collections.models.transaction.get_connection', return_value=Mock(in_atomic_block=False)), \
-                patch.object(
-                    Collection, 'seed_from_head_expansion_in_snapshot', side_effect=conflict_until_last_attempt):
-            self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
-
-        self.assertEqual(len(calls), SERIALIZATION_RETRY_ATTEMPTS)
+        version.refresh_from_db()
+        self.assertTrue(version.expansion.is_automatic)
+        self.assertEqual(version.expansion.parameters, {})
+        self.assertEqual(list(version.expansion.evaluated_source_versions.all()), [v2])
 
     def test_expansion_created_later_does_not_copy_head_expansion(self):
         collection = OrganizationCollectionFactory()
@@ -6602,13 +6370,10 @@ class ExpansionTest(OCLTestCase):
         report = ExpansionDryRun([EXPANSION_LOCKED_REPO_VERSION_TOGGLE]).create_version(collection)
 
         self.assertEqual(report['key'], collection.uri)
-        self.assertEqual(report['concepts'], {'added': 0, 'removed': 0, 'changed': 0})
-        self.assertEqual(report['evaluated_source_versions'], {'before': [v2.uri], 'after': [v1.uri]})
-        self.assertIsNone(report['off']['built_with'])
-        self.assertEqual(report['on']['built_with'], 'lock')
-        self.assertEqual(report['on']['versus_head']['concepts'], {})
-        self.assertEqual(report['off']['newest_not_in_source_versions'], 0)
-        self.assertEqual(report['on']['newest_not_in_source_versions'], 1)
+        # the version's own expansion is evaluated with its parameters, not seeded from HEAD's locks
+        self.assertEqual(report['evaluated_source_versions']['after'], [v2.uri])
+        self.assertEqual(report['on']['parameters'], report['off']['parameters'])
+        self.assertEqual(report['on']['newest_not_in_source_versions'], 0)
         self.assertFalse(Collection.objects.filter(mnemonic=collection.mnemonic, version='dry-run').exists())
 
     def test_dry_run_import_with_lock_toggle(self):
@@ -9548,7 +9313,7 @@ class ExpansionSystemVersionNamespaceTest(OCLTestCase):
         self.assertEqual(list(self.collection.expansion.concepts.all()), [old])
         version = OrganizationCollectionFactory(organization=self.owner, mnemonic='vs', version='v1')
 
-        seed_children_to_new_version('collection', version.id, False, expansion='lock')  # pylint: disable=no-value-for-parameter
+        seed_children_to_new_version('collection', version.id, False, expansion=parameters_from_head(version))  # pylint: disable=no-value-for-parameter
 
         version.refresh_from_db()
         self.assertEqual(version.expansion.parameters['system-version'], f'{self.other_source.uri}|v1')

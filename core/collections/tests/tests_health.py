@@ -18,7 +18,8 @@ from core.collections.health import (
 from core.collections.constants import EXPANSION_HEALTH_RECHECK_WINDOW_SECONDS
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.models import Collection, CollectionReference, Expansion
-from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
+from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory, \
+    parameters_from_head
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, HEAD
 from core.common.tasks import seed_children_to_new_version, recheck_expansion_health, compute_expansion_health
 from core.common.tests import OCLTestCase, OCLAPITestCase
@@ -2137,12 +2138,12 @@ class ExpansionHealthOwnerOrgReleaseTest(OCLAPITestCase):
 
     @patch('core.common.models.delete_s3_objects', Mock())
     @patch('core.common.tasks.export_collection')
-    def test_a_locked_seed_names_a_private_release_in_its_parameters_only_to_readers_who_can_view_it(self, _):
+    def test_parameters_from_head_name_a_private_release_only_to_readers_who_can_view_it(self, _):
         self.org.members.add(self.owner)
         self.expansion.evaluated_source_versions.add(self.release)
         collection_v1 = UserCollectionFactory(
             user=self.owner, mnemonic=self.collection.mnemonic, version='v1', released=True)
-        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+        collection_v1.cascade_children_to_expansion(expansion_data=parameters_from_head(collection_v1), index=False)
         expansion = collection_v1.expansions.get()
         entry = f'{self.release.versioned_object_url}|{self.release.version}'
         self.assertIn(entry, expansion.parameters['system-version'])

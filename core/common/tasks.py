@@ -24,7 +24,6 @@ from pydash import get, compact
 
 from core.celery import app
 from core.common import ERRBIT_LOGGER
-from core.collections.constants import VERSION_EXPANSION_LOCK
 from core.common.constants import CONFIRM_EMAIL_ADDRESS_MAIL_SUBJECT, PASSWORD_RESET_MAIL_SUBJECT
 from core.common.exceptions import BatchIndexingError
 from core.common.utils import write_export_file, web_url, get_resource_class_from_resource_name, get_export_service, \
@@ -467,10 +466,7 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
             instance.get_checksums(recalculate=True)
             if is_collection and not expansion and task_id:
                 expansion = get(Task.objects.filter(id=task_id).values_list('kwargs', flat=True).first(), 'expansion')
-            choice = instance.get_expansion_choice(expansion) if is_collection else None
-            seed_from_head = bool(choice) and instance.seed_from_head_expansion(lock=choice == VERSION_EXPANSION_LOCK)
-            if not seed_from_head:
-                instance.seed_references()
+            instance.seed_references()
             if is_source:
                 # Together, so a doc rebuilt meanwhile never sees the release hold a concept without its mappings: it
                 # would get an entry with no codes for the release, which the append below keeps (MappedCodes)
@@ -502,8 +498,10 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
                     from core.collections.models import Expansion
                     Expansion.mark_health_not_current_for_repository(instance)
             elif autoexpand:
-                if not seed_from_head:
-                    instance.cascade_children_to_expansion(index=True, sync=sync)
+                # what an expansion create is given, made once the references are copied; else its automatic one. A
+                # choice queued by older code (lock, latest) makes the automatic one
+                instance.cascade_children_to_expansion(
+                    expansion_data=dict(expansion) if isinstance(expansion, dict) else None, index=True, sync=sync)
                 instance.update_children_counts(sync)
 
             if export:

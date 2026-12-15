@@ -1,6 +1,7 @@
 import json
 from datetime import datetime
 
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import RegexValidator
 from django.db.models import prefetch_related_objects
 from django.db.models.manager import BaseManager
@@ -11,7 +12,7 @@ from rest_framework.relations import PrimaryKeyRelatedField
 from rest_framework.serializers import ModelSerializer, Serializer, ValidationError, ListSerializer
 
 from core.client_configs.serializers import ClientConfigSerializer
-from core.collections.constants import VERSION_EXPANSION_CHOICES, VERSION_EXPANSION_NONE
+from core.collections.constants import VERSION_EXPANSION_NOT_AN_OBJECT
 from core.collections.health import ValueSetViewAccess, get_health_for, get_health_urls
 from core.collections.models import Collection, CollectionReference, Expansion, ExpansionParameters
 from core.common.constants import HEAD, DEFAULT_ACCESS_TYPE, NAMESPACE_REGEX, INCLUDE_SUMMARY, \
@@ -330,7 +331,8 @@ class CollectionCreateSerializer(CollectionCreateOrUpdateSerializer):
     locked_date = DateTimeField(required=False, allow_null=True)
     autoexpand_head = BooleanField(required=False, default=True)
     autoexpand = BooleanField(required=False, default=True)
-    expansion = ChoiceField(choices=VERSION_EXPANSION_CHOICES, required=False, write_only=True)
+    # what an expansion create takes (ExpansionSerializer), made the version's default once its references are copied
+    expansion = JSONField(required=False, allow_null=True, write_only=True)
 
     def validate(self, attrs):
         # create/create_version consume the raw payload (not validated_data), so DRF's boolean
@@ -344,6 +346,16 @@ class CollectionCreateSerializer(CollectionCreateOrUpdateSerializer):
                 raise ValidationError({'released': ex.detail}) from ex
         return super().validate(attrs)
 
+    @staticmethod
+    def validate_expansion(value):
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise ValidationError(VERSION_EXPANSION_NOT_AN_OBJECT)
+        serializer = ExpansionSerializer(data=value)
+        serializer.is_valid(raise_exception=True)
+        return serializer
+
     def create(self, validated_data):
         collection = self.prepare_object(validated_data)
         user = self.context['request'].user
@@ -356,17 +368,19 @@ class CollectionCreateSerializer(CollectionCreateOrUpdateSerializer):
         # the raw payload's autoexpand can be text ("false"): the version is made with its validated value
         collection.autoexpand = self.validated_data.get('autoexpand', collection.autoexpand)
         user = self.context['request'].user
-        expansion = validated_data.get('expansion')
-        if expansion == VERSION_EXPANSION_NONE:
-            collection.autoexpand = False
-        elif expansion:
+        expansion = self.validated_data.get('expansion')
+        if expansion:
             collection.autoexpand = True
         # Made released, it would be released before its seed builds its expansion: it's released once that's built, by
         # an update. Only a request to versions/ comes here; an import or a FHIR write builds before it answers.
         waits_for = collection.release_waits_for_expansion() if collection.released else None
         if waits_for:
             raise Http409(waits_for)
-        errors = Collection.persist_new_version(collection, user, expansion=expansion)
+        try:
+            expansion_data = expansion.get_expansion_data(collection, user) if expansion else None
+        except ValidationError as ex:
+            raise ValidationError({'expansion': ex.detail}) from ex
+        errors = Collection.persist_new_version(collection, user, expansion=expansion_data)
         self._errors.update(errors)
         return collection
 
@@ -728,6 +742,13 @@ class CollectionVersionExportSerializer(CollectionVersionDetailSerializer):
 
 
 class ExpansionParametersValidationMixin:
+    """What an expansion create is given: parameters, or parameters_from HEAD with any parameters overriding them"""
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        if 'parameters' not in attrs and not attrs.get('parameters_from'):
+            raise ValidationError({'parameters': [self.fields['parameters'].error_messages['required']]})
+        return attrs
+
     @staticmethod
     def validate_parameters(value):
         """Keys lose their spaces, as they are read; a key no expansion applies or stores is rejected"""
@@ -739,6 +760,43 @@ class ExpansionParametersValidationMixin:
             message = f"Not a supported expansion parameter. Use one of: {', '.join(ExpansionParameters.SUPPORTED)}."
             raise ValidationError({key: [message] for key in unsupported})
         return value
+
+    def get_expansion_data(self, version, user):
+        """What the version's new expansion is made with (Collection.cascade_children_to_expansion): these validated
+        data, parameters_from resolved now and the parameters checked. A ValidationError, answered 400, if they can't"""
+        data = dict(self.validated_data)
+        parameters_from = data.pop('parameters_from', None)
+        try:
+            version.check_expansion_mnemonic(data.get('mnemonic'))
+            data['parameters'] = version.resolve_expansion_parameters(data.get('parameters'), parameters_from)
+        except DjangoValidationError as ex:
+            raise ValidationError(ex.message_dict) from ex
+        errors = self.get_system_version_errors(data['parameters'], version)
+        if errors:
+            raise ValidationError({'parameters': {ExpansionParameters.INCLUDE_SYSTEM: errors}})
+        return {**data, 'created_by_id': user.id, 'updated_by_id': user.id}
+
+    @staticmethod
+    def get_system_version_errors(parameters, version):
+        """As FHIR's $expand, system-version may name only one version of a source."""
+        value = get(parameters, ExpansionParameters.INCLUDE_SYSTEM)
+        if value is None or value == '':
+            return []
+        if not isinstance(value, str):
+            return ['Must be a comma-separated string of canonical URLs (url|version) or repository version URLs.']
+        unreadable = Expansion.get_unreadable_system_version_entries(value)
+        if unreadable:
+            return [
+                f"Cannot read {entry}. Use at most one | (write a | in a version as %7C) and no NUL character."
+                for entry in unreadable
+            ]
+        conflicts = Expansion.get_system_version_conflicts(
+            value, Expansion.get_system_version_namespace(version.parent_url))
+        return [
+            f"Names more than one version of {repo_url}: {', '.join(entries)}. "
+            "Use only one version of a source in system-version."
+            for repo_url, entries in conflicts.items()
+        ]
 
 
 class ExpansionReaderParametersMixin:
@@ -754,14 +812,15 @@ class ExpansionSerializer(
         ExpansionReaderParametersMixin, ExpansionParametersValidationMixin, ValueSetAccessMixin, ModelSerializer):
     summary = SerializerMethodField()
     url = CharField(source='uri', read_only=True)
-    parameters = JSONField()
+    parameters = JSONField(required=False)
+    parameters_from = ChoiceField(choices=[HEAD], required=False, write_only=True)
     collection_version = CharField(read_only=True, source='collection_version_name')
     health = SerializerMethodField()
 
     class Meta:
         model = Expansion
         fields = (
-            'mnemonic', 'id', 'parameters', 'canonical_url', 'url', 'summary', 'is_processing',
+            'mnemonic', 'id', 'parameters', 'parameters_from', 'canonical_url', 'url', 'summary', 'is_processing',
             'collection_version', 'extras', 'health', 'health_is_current', 'built_with', 'build_failed_at'
         )
         read_only_fields = ('health_is_current', 'built_with', 'build_failed_at')
@@ -796,7 +855,8 @@ class ExpansionDetailSerializer(
     COLLECTION_VERSION_RELATIONS = ('explicit_collection_versions', 'evaluated_collection_versions')
     summary = SerializerMethodField()
     url = CharField(source='uri', read_only=True)
-    parameters = JSONField()
+    parameters = JSONField(required=False)
+    parameters_from = ChoiceField(choices=[HEAD], required=False, write_only=True)
     created_on = DateTimeField(source='created_at', read_only=True)
     created_by = DateTimeField(source='created_by.username', read_only=True)
     explicit_collection_versions = SerializerMethodField()
@@ -810,7 +870,8 @@ class ExpansionDetailSerializer(
     class Meta:
         model = Expansion
         fields = (
-            'mnemonic', 'id', 'parameters', 'canonical_url', 'url', 'summary', 'created_on', 'created_by',
+            'mnemonic', 'id', 'parameters', 'parameters_from', 'canonical_url', 'url', 'summary', 'created_on',
+            'created_by',
             'is_processing', 'unresolved_repo_versions', 'collection_version',
             'explicit_collection_versions', 'explicit_source_versions',
             'evaluated_collection_versions', 'evaluated_source_versions', 'extras', 'health', 'health_is_current',

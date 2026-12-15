@@ -14,7 +14,7 @@ from django.contrib.postgres.fields import ArrayField
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
-from django.db import models, IntegrityError, OperationalError, transaction
+from django.db import models, IntegrityError, transaction
 from django.db.models import Value, Q, Count, Func, Exists, OuterRef
 from django.db.models.expressions import CombinedExpression, F
 from django.utils import timezone
@@ -37,7 +37,7 @@ from core.common.utils import reverse_resource, reverse_resource_version, parse_
     normalize_public_access, get_export_key_pattern, EXPORT_KEY_TIMESTAMP_PATTERN, is_unreadable_canonical
 from core.common.utils import to_owner_uri, chunks
 from core.common.utils import is_version_wildcard, version_matches, newest_version
-from core.common.constants import VERSION_UNCOPYABLE_EXTRAS, SERIALIZATION_RETRY_ATTEMPTS, REINDEX_CHUNK_SIZE
+from core.common.constants import VERSION_UNCOPYABLE_EXTRAS, REINDEX_CHUNK_SIZE
 from core.settings import DEFAULT_LOCALE
 from core.side_effects import refuse, is_refusing
 from . import ERRBIT_LOGGER
@@ -1621,41 +1621,22 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             errors[repo_resource_name.lower()] = 'Version Head not found.'
             return errors
 
-        is_test_mode = get(settings, 'TEST_MODE', False)
-        # a synchronous seed from HEAD runs in this transaction, so it needs this transaction's snapshot
-        is_repeatable_read = sync and not is_test_mode and not transaction.get_connection().in_atomic_block and \
-            bool(obj.get_expansion_choice(expansion))
-        attempts = SERIALIZATION_RETRY_ATTEMPTS if is_repeatable_read else 1
-        for attempt in range(1, attempts + 1):
-            try:
-                cls.persist_new_version_in_transaction(
-                    obj, head, user, sync, is_repeatable_read, expansion, **kwargs)
-                break
-            except OperationalError as ex:
-                if attempt == attempts or not cls.is_serialization_failure(ex):
-                    raise
-                # rolled back, so start again as an unsaved version
-                obj.id = None
-                obj._state.adding = True  # pylint: disable=protected-access
-
+        cls.persist_new_version_in_transaction(obj, head, user, sync, expansion, **kwargs)
         return errors
 
     @classmethod
     def persist_new_version_in_transaction(  # pylint: disable=too-many-arguments
-            cls, obj, head, user, sync, is_repeatable_read, expansion=None, **kwargs):
+            cls, obj, head, user, sync, expansion=None, **kwargs):
+        """`expansion`: what an expansion create is given (Collection.cascade_children_to_expansion), for its seed to
+        make once its references are copied"""
         is_test_mode = get(settings, 'TEST_MODE', False)
         with transaction.atomic():
-            if is_repeatable_read:
-                with transaction.get_connection().cursor() as cursor:
-                    cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
             # Serialize version creation with destructive child operations on the HEAD repository.
             head = cls.objects.select_for_update().get(id=head.id)
             obj.apply_version_metadata_to_head(head)
             obj.update_version_data(head)
             obj.store_blank_access_as_none()  # a HEAD stored blank before blanks were stored as None
             obj.save(**kwargs)
-            # the default is settled while HEAD is locked, so a queued task can't see another HEAD
-            expansion = obj.get_expansion_choice(expansion) or expansion
 
             if obj.id:
                 obj.sibling_versions.update(is_latest_version=False)
@@ -1665,7 +1646,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 seed_children_to_new_version(*task_args, expansion=expansion)
             else:
                 from core.tasks.models import Task
-                # the choice rides on the task record, so a worker on older code still takes the message
+                # the expansion rides on the task record, so a worker on older code still takes the message
                 task = Task.new(
                     queue='default',
                     user=user,
@@ -1688,15 +1669,8 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
 
                 transaction.on_commit(enqueue_seed_task)
 
-    @staticmethod
-    def is_serialization_failure(ex):
-        return getattr(ex.__cause__, 'pgcode', None) == '40001'
-
     def index_resources_for_self_as_latest_released(self, only_update=False):  # pylint: disable=unused-argument
         pass
-
-    def get_expansion_choice(self, expansion=None):  # pylint: disable=unused-argument
-        return None
 
     def store_blank_access_as_none(self):
         """A blank access is private (public_can_view): it's stored as None, the value the lists read as private"""
