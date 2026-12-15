@@ -219,6 +219,10 @@ class Role(models.Model):
     description = models.TextField(blank=True, default='')
 
 
+INDEXING_SETTINGS = ('ELASTICSEARCH_DSL_AUTO_REFRESH', 'ELASTICSEARCH_DSL_AUTOSYNC', 'ES_SYNC')
+_INDEXING_BEFORE_PAUSE = {}  # the indexing settings while paused: what resume_indexing puts back
+
+
 class BaseModel(models.Model):
     """
     Base model from which all resources inherit.
@@ -401,18 +405,22 @@ class BaseModel(models.Model):
 
     @classmethod
     def pause_indexing(cls):
+        """Turns indexing off until resume_indexing, which puts back the settings the first pause found."""
+        if not _INDEXING_BEFORE_PAUSE:
+            _INDEXING_BEFORE_PAUSE.update({name: get(settings, name) for name in INDEXING_SETTINGS})
         cls.toggle_indexing(False)
 
     @classmethod
     def resume_indexing(cls):
-        if not get(settings, 'TEST_MODE', False):
-            cls.toggle_indexing(True)   # pragma: no cover
+        """Puts back the indexing settings pause_indexing found, so a pause never outlives it; else does nothing."""
+        for name, value in _INDEXING_BEFORE_PAUSE.items():
+            setattr(settings, name, value)
+        _INDEXING_BEFORE_PAUSE.clear()
 
     @staticmethod
     def toggle_indexing(state=True):
-        settings.ELASTICSEARCH_DSL_AUTO_REFRESH = state
-        settings.ELASTICSEARCH_DSL_AUTOSYNC = state
-        settings.ES_SYNC = state
+        for name in INDEXING_SETTINGS:
+            setattr(settings, name, state)
 
     @staticmethod
     def get_exact_or_criteria(attr, values, decode=False):

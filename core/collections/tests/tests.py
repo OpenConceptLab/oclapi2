@@ -7044,7 +7044,7 @@ class ExpansionParametersTest(OCLTestCase):
         errors = Concept.create_new_version_for(
             concept1.clone(),
             {
-                'extras': 'c1.1',
+                'extras': {'version': 'c1.1'},
                 'names': [{
                               'locale': 'en',
                               'name': 'English',

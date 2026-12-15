@@ -44,7 +44,7 @@ from core.common.checksums import VersionCompareMixin, ChecksumDiff, COMPARE_RUL
 from core.common.constants import HEAD
 from core.common.es import ESScript
 from core.common.exceptions import BatchIndexingError, DeactivatedAccountLoginRefused
-from core.common.models import BaseModel
+from core.common.models import BaseModel, INDEXING_SETTINGS
 from core.common.tasks import delete_s3_objects, bulk_import_parallel_inline, resources_report, calculate_checksums, \
     delete_organization, delete_source, delete_collection, add_references, handle_m2m_changed, handle_pre_delete, \
     populate_indexes, rebuild_indexes, bulk_import_subtask_empty, import_finisher, \
@@ -1742,6 +1742,39 @@ class HeadExportSnapshotTransactionTest(OCLAPITransactionTestCase):
 
 @tag('es')
 class BaseModelTest(OCLTestCase):
+    @staticmethod
+    def get_indexing_settings():
+        return {name: getattr(settings, name) for name in INDEXING_SETTINGS}
+
+    @override_settings(ES_SYNC=True, ELASTICSEARCH_DSL_AUTOSYNC=True, ELASTICSEARCH_DSL_AUTO_REFRESH=True)
+    def test_resume_indexing_puts_back_what_pause_found(self):
+        Concept.pause_indexing()
+        Mapping.pause_indexing()  # a second pause keeps what the first one found
+        self.assertEqual(set(self.get_indexing_settings().values()), {False})
+
+        Concept.resume_indexing()
+        self.assertEqual(set(self.get_indexing_settings().values()), {True})
+
+        Mapping.resume_indexing()  # nothing paused: no change
+        self.assertEqual(set(self.get_indexing_settings().values()), {True})
+
+    @override_settings(ES_SYNC=False, ELASTICSEARCH_DSL_AUTOSYNC=False, ELASTICSEARCH_DSL_AUTO_REFRESH=True)
+    def test_resume_indexing_leaves_indexing_off_when_it_was(self):
+        Concept.pause_indexing()
+        Concept.resume_indexing()
+
+        self.assertEqual(self.get_indexing_settings(), {
+            'ES_SYNC': False, 'ELASTICSEARCH_DSL_AUTOSYNC': False, 'ELASTICSEARCH_DSL_AUTO_REFRESH': True})
+
+    def test_save_as_new_version_leaves_indexing_as_it_found_it(self):
+        before = self.get_indexing_settings()
+        mapping = MappingFactory()
+        cloned_mapping = mapping.clone(mapping.created_by)
+        cloned_mapping.extras = {'foo': 'bar'}
+
+        self.assertEqual(cloned_mapping.save_as_new_version(mapping.created_by), {})
+        self.assertEqual(self.get_indexing_settings(), before)
+
     def test_is_public_access(self):
         for value in ('View', 'view', 'Edit', 'EDIT'):
             self.assertTrue(BaseModel.is_public_access(value), value)
