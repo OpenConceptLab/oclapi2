@@ -33,8 +33,8 @@ class MappingDocument(Document):
     map_type = fields.KeywordField(attr='map_type', normalizer="lowercase")
     from_concept = fields.ListField(fields.TextField())
     to_concept = fields.ListField(fields.TextField())
-    from_concept_code = fields.KeywordField(attr='from_concept_code', normalizer='lowercase')
-    to_concept_code = fields.KeywordField(attr='get_to_concept_code', normalizer='lowercase')
+    from_concept_code = fields.KeywordField(normalizer='lowercase')
+    to_concept_code = fields.KeywordField(normalizer='lowercase')
     from_concept_owner = fields.KeywordField(attr='from_source_owner')
     to_concept_owner = fields.KeywordField(attr='to_source_owner')
     from_concept_owner_type = fields.KeywordField(attr='from_source_owner_type')
@@ -110,6 +110,15 @@ class MappingDocument(Document):
     @staticmethod
     def prepare_to_concept(instance):
         return [instance.get_to_concept_code(), instance.get_to_concept_name()]
+
+    # '' for no code, so that the field exists once a doc is indexed or filled
+    @staticmethod
+    def prepare_from_concept_code(instance):
+        return instance.from_concept_code or ''
+
+    @staticmethod
+    def prepare_to_concept_code(instance):
+        return instance.get_to_concept_code() or ''
 
     @staticmethod
     def prepare_source_version(instance):

@@ -7,10 +7,11 @@ from core.mappings.documents import MappingDocument
 from core.sources.models import Source
 
 CODE_FIELDS = {'from_concept': 'from_concept_code', 'to_concept': 'to_concept_code'}
-# the code is the first item of the stored [code, name] list
+# the code is the first item of the stored [code, name] list; '' for no code, as the document writes it
 FILL_SCRIPT = (
     "for (entry in params.fields.entrySet()) { def value = ctx._source[entry.getKey()]; "
-    "ctx._source[entry.getValue()] = value instanceof List ? (value.isEmpty() ? null : value[0]) : value; }"
+    "def code = value instanceof List ? (value.isEmpty() ? null : value[0]) : value; "
+    "ctx._source[entry.getValue()] = code == null ? '' : code; }"
 )
 
 
@@ -88,6 +89,7 @@ class Command(BaseCommand):
                     'should': [{
                         'bool': {
                             'filter': [
+                                {'term': {'owner_type': source.parent_resource_type}},
                                 {'term': {'owner': source.parent.mnemonic.lower()}},
                                 {'term': {'source': source.mnemonic.lower()}},
                             ]

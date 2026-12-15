@@ -586,9 +586,9 @@ class MappingConceptCodeFilterQueryTest(OCLTestCase):
         return view.get_faceted_criterion(params=params).to_dict()
 
     @staticmethod
-    def with_fallback(code_query, old_query, code_field):
+    def with_fallback(code_queries, old_query, code_field):
         return {'bool': {'should': [{'bool': {'should': [
-            code_query,
+            *code_queries,
             {'bool': {'must': [old_query], 'must_not': [{'exists': {'field': code_field}}]}}
         ]}}]}}
 
@@ -596,17 +596,23 @@ class MappingConceptCodeFilterQueryTest(OCLTestCase):
         self.assertEqual(
             self.get_criterion({'to_concept': 'BA00.Z'}),
             self.with_fallback(
-                {'term': {'to_concept_code': 'ba00.z'}}, {'term': {'to_concept': 'BA00.Z'}}, 'to_concept_code')
+                [{'term': {'to_concept_code': 'ba00.z'}}], {'term': {'to_concept': 'BA00.Z'}}, 'to_concept_code')
         )
-        self.assertEqual(
+        self.assertEqual(  # as given and as the API stores it
             self.get_criterion({'from_concept': '8500/3'}),
             self.with_fallback(
-                {'term': {'from_concept_code': '8500/3'}}, {'term': {'from_concept': '8500/3'}}, 'from_concept_code')
+                [{'term': {'from_concept_code': '8500/3'}}, {'term': {'from_concept_code': '8500%2f3'}}],
+                {'term': {'from_concept': '8500/3'}}, 'from_concept_code')
+        )
+        self.assertEqual(
+            self.get_criterion({'to_concept': '8500%2F3'}),
+            self.with_fallback(
+                [{'term': {'to_concept_code': '8500%2f3'}}], {'term': {'to_concept': '8500%2F3'}}, 'to_concept_code')
         )
         self.assertEqual(
             self.get_criterion({'to_concept': 'BA00*'}),
             self.with_fallback(
-                {'regexp': {'to_concept_code': {'value': 'ba00.*'}}}, {'regexp': {'to_concept': {'value': 'BA00.*'}}},
+                [{'regexp': {'to_concept_code': {'value': 'ba00.*'}}}], {'regexp': {'to_concept': {'value': 'BA00.*'}}},
                 'to_concept_code')
         )
 
@@ -667,9 +673,16 @@ class MappingConceptCodeFieldsCommandTest(OCLTestCase):
         out = self.call(es, fill=True, source=[source.uri], wait=True, slices='4')
         kwargs = es.update_by_query.call_args.kwargs
         self.assertEqual(kwargs['query']['bool']['filter'][0]['bool']['should'], [
-            {'bool': {'filter': [{'term': {'owner': 'ciel'}}, {'term': {'source': 'ciel'}}]}}])
+            {'bool': {'filter': [
+                {'term': {'owner_type': 'Organization'}}, {'term': {'owner': 'ciel'}}, {'term': {'source': 'ciel'}}
+            ]}}])
         self.assertEqual((kwargs['slices'], kwargs['wait_for_completion']), (4, True))
         self.assertIn('3 of 3 docs filled, 0 failures', out)
+
+    def test_fill_script_writes_empty_code_for_none(self):
+        es = Mock()
+        self.call(es, fill=True)
+        self.assertIn("code == null ? '' : code", es.update_by_query.call_args.kwargs['script']['source'])
 
     def test_bad_options(self):
         with self.assertRaisesRegex(CommandError, 'add --fill'):
