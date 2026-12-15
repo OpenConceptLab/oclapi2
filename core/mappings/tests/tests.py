@@ -601,13 +601,14 @@ class MappingConceptCodeFilterQueryTest(OCLTestCase):
         self.assertEqual(  # as given and as the API stores it
             self.get_criterion({'from_concept': '8500/3'}),
             self.with_fallback(
-                [{'term': {'from_concept_code': '8500/3'}}, {'term': {'from_concept_code': '8500%2f3'}}],
+                [{'term': {'from_concept_code': '8500%2f3'}}, {'term': {'from_concept_code': '8500/3'}}],
                 {'term': {'from_concept': '8500/3'}}, 'from_concept_code')
         )
-        self.assertEqual(
+        self.assertEqual(  # a literal escape in the code: only as the API stores it, never the stored '8500%2F3'
             self.get_criterion({'to_concept': '8500%2F3'}),
             self.with_fallback(
-                [{'term': {'to_concept_code': '8500%2f3'}}], {'term': {'to_concept': '8500%2F3'}}, 'to_concept_code')
+                [{'term': {'to_concept_code': '8500%252f3'}}], {'term': {'to_concept': '8500%2F3'}},
+                'to_concept_code')
         )
         self.assertEqual(
             self.get_criterion({'to_concept': 'BA00*'}),
@@ -662,6 +663,7 @@ class MappingConceptCodeFieldsCommandTest(OCLTestCase):
             'from_concept': 'from_concept_code', 'to_concept': 'to_concept_code'})
         self.assertEqual(kwargs['query']['bool']['minimum_should_match'], 1)
         self.assertNotIn('filter', kwargs['query']['bool'])
+        self.assertIsNone(kwargs['script']['params']['sources'])
         self.assertEqual((kwargs['slices'], kwargs['requests_per_second'], kwargs['wait_for_completion']),
                          ('auto', 500.0, False))
         self.assertEqual(kwargs['conflicts'], 'proceed')
@@ -676,6 +678,7 @@ class MappingConceptCodeFieldsCommandTest(OCLTestCase):
             {'bool': {'filter': [
                 {'term': {'owner_type': 'Organization'}}, {'term': {'owner': 'ciel'}}, {'term': {'source': 'ciel'}}
             ]}}])
+        self.assertEqual(kwargs['script']['params']['sources'], ['Organization/CIEL/CIEL'])
         self.assertEqual((kwargs['slices'], kwargs['wait_for_completion']), (4, True))
         self.assertIn('3 of 3 docs filled, 0 failures', out)
 

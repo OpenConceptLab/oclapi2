@@ -7,11 +7,14 @@ from core.mappings.documents import MappingDocument
 from core.sources.models import Source
 
 CODE_FIELDS = {'from_concept': 'from_concept_code', 'to_concept': 'to_concept_code'}
-# the code is the first item of the stored [code, name] list; '' for no code, as the document writes it
+# the code is the first item of the stored [code, name] list; '' for no code, as the document writes it.
+# The query's source terms are lowercase, so a doc of another source whose names differ only in case is left as is.
 FILL_SCRIPT = (
-    "for (entry in params.fields.entrySet()) { def value = ctx._source[entry.getKey()]; "
+    "if (params.sources != null && !params.sources.contains("
+    "ctx._source.owner_type + '/' + ctx._source.owner + '/' + ctx._source.source)) { ctx.op = 'noop'; } "
+    "else { for (entry in params.fields.entrySet()) { def value = ctx._source[entry.getKey()]; "
     "def code = value instanceof List ? (value.isEmpty() ? null : value[0]) : value; "
-    "ctx._source[entry.getValue()] = code == null ? '' : code; }"
+    "ctx._source[entry.getValue()] = code == null ? '' : code; } }"
 )
 
 
@@ -76,6 +79,11 @@ class Command(BaseCommand):
         return source
 
     @staticmethod
+    def get_source_key(source):
+        """How a doc of `source` reads in the fill script: owner type, owner and source as stored (case kept)."""
+        return f'{source.parent_resource_type}/{source.parent.mnemonic}/{source.mnemonic}'
+
+    @staticmethod
     def get_fill_query(sources):
         query = {
             'bool': {
@@ -104,7 +112,8 @@ class Command(BaseCommand):
         slices = options['slices']
         result = es.update_by_query(
             index=index, query=self.get_fill_query(sources),
-            script={'source': FILL_SCRIPT, 'lang': 'painless', 'params': {'fields': CODE_FIELDS}},
+            script={'source': FILL_SCRIPT, 'lang': 'painless', 'params': {
+                'fields': CODE_FIELDS, 'sources': [self.get_source_key(source) for source in sources] or None}},
             conflicts='proceed', slices=int(slices) if str(slices).isdigit() else 'auto',
             requests_per_second=options['requests_per_second'],
             wait_for_completion=options['wait'], refresh=options['wait']
@@ -112,7 +121,7 @@ class Command(BaseCommand):
         if options['wait']:
             self.stdout.write(
                 f"{index}: {result.get('updated', 0)} of {result.get('total', 0)} docs filled, "
-                f"{len(result.get('failures') or [])} failures")
+                f"{len(result.get('failures') or [])} failures, {result.get('noops', 0)} of other sources left as is")
         else:
             task = result['task']
             self.stdout.write(

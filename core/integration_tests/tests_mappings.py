@@ -1,5 +1,6 @@
 from io import StringIO
 from urllib.parse import quote
+from uuid import uuid4
 
 from django.core.cache import cache
 from django.core.management import call_command
@@ -1370,7 +1371,8 @@ class MappingConceptCodeFilterTest(OCLAPITestCase):
 
     def setUp(self):
         super().setUp()
-        self.source = OrganizationSourceFactory(mnemonic='CodeFilterSource')
+        # a source of its own per test: docs of earlier tests stay in the index
+        self.source = OrganizationSourceFactory(mnemonic=f'CodeFilter{uuid4().hex[:12]}')
         self.from_concept = ConceptFactory(parent=self.source, mnemonic='140987')
         self.codes = ['BA00.Z', '2345-7', '8500/3', 'E11.9', '1234']
         for code in self.codes:
@@ -1405,16 +1407,21 @@ class MappingConceptCodeFilterTest(OCLAPITestCase):
 
     def test_code_created_through_api_matches_as_returned(self):
         user = UserProfile.objects.filter(is_superuser=True).first()
-        for code in ('6C44/Z', 'XA&B'):  # the API stores these URL-encoded and returns them decoded
+        # the API stores codes URL-encoded and returns them decoded: input 'QA%252FB' reads 'QA%2FB'
+        returned = {'6C44/Z': '6C44/Z', 'XA&B': 'XA&B', 'QA/B': 'QA/B', 'QA%252FB': 'QA%2FB'}
+        for code, returned_code in returned.items():
             response = self.client.post(
                 self.source.mappings_url,
                 {'map_type': 'same as', 'from_concept_url': self.from_concept.uri, 'to_concept_code': code,
                  'to_source_url': '/orgs/WHO/sources/ICD-11-WHO/'},
                 HTTP_AUTHORIZATION='Token ' + user.get_token(), format='json')
             self.assertEqual(response.status_code, 201)
-            self.assertEqual(response.data['to_concept_code'], code)
-            connections.get_connection().indices.refresh(index='mappings')
+            self.assertEqual(response.data['to_concept_code'], returned_code)
+        # indexed as saved; not left to the save signal, which an earlier test's paused indexing can turn off
+        MappingDocument().update(Mapping.objects.filter(parent=self.source))
+        connections.get_connection().indices.refresh(index='mappings')
 
+        for code in returned.values():
             self.assertEqual(self.get_to_codes(f'?to_concept={quote(code)}'), [code])
             self.assertEqual(self.get_to_codes(f'?to_concept={quote(code.lower())}'), [code])
 
@@ -1461,7 +1468,7 @@ class MappingConceptCodeFilterTest(OCLAPITestCase):
         out = StringIO()
         call_command('mapping_concept_code_fields', fill=True, wait=True, source=[self.source.uri], stdout=out)
 
-        self.assertRegex(out.getvalue(), r'([1-9]\d*) of \1 docs filled, 0 failures')
+        self.assertRegex(out.getvalue(), r'([1-9]\d*) of \1 docs filled, 0 failures, 0 of other sources')
         self.assertEqual(unfilled(user_mapping.id), 1)  # the user's source of the same names is left alone
         self.assertEqual(unfilled(no_code.id), 0)
         self.assertEqual(self.get_to_codes('?to_concept=hypertension'), [])
@@ -1469,3 +1476,25 @@ class MappingConceptCodeFilterTest(OCLAPITestCase):
         out = StringIO()
         call_command('mapping_concept_code_fields', fill=True, wait=True, source=[self.source.uri], stdout=out)
         self.assertIn('0 of 0 docs filled', out.getvalue())
+
+    def test_fill_leaves_source_whose_name_differs_only_in_case(self):
+        other = OrganizationSourceFactory(mnemonic=self.source.mnemonic.lower(), organization=self.source.parent)
+        other_concept = ConceptFactory(parent=other, mnemonic='1')
+        other_mapping = MappingFactory(
+            parent=other, from_concept=other_concept, from_source=other, from_concept_code='1',
+            to_concept=None, to_concept_code='BA00.Z', to_source_url='/orgs/WHO/sources/ICD-11-WHO/')
+        MappingDocument().update(Mapping.objects.filter(id=other_mapping.id))
+        es = connections.get_connection()
+        es.indices.refresh(index='mappings')
+        es.update_by_query(
+            index='mappings', query={'term': {'source': self.source.mnemonic.lower()}}, refresh=True,
+            script={'source': "ctx._source.remove('to_concept_code'); ctx._source.remove('from_concept_code')"})
+
+        out = StringIO()
+        call_command('mapping_concept_code_fields', fill=True, wait=True, source=[self.source.uri], stdout=out)
+
+        self.assertRegex(out.getvalue(), r'0 failures, [1-9]\d* of other sources left as is')
+        self.assertEqual(es.count(index='mappings', query={'bool': {
+            'filter': [{'term': {'_id': str(other_mapping.id)}}],
+            'must_not': [{'exists': {'field': 'to_concept_code'}}]}})['count'], 1)
+        self.assertEqual(self.get_to_codes('?to_concept=BA00.Z'), ['BA00.Z'])
