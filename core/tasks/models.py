@@ -148,14 +148,14 @@ class Task(models.Model):
         return self
 
     @classmethod
-    def fail_lost_import(cls, task_id, exception):
+    def fail_lost_import(cls, task_id, exception, states=(PENDING, STARTED)):
         """
         An import whose own task's process was lost fails, rather than staying STARTED: Task.on_failure, which runs in
-        that process, can't record it.
+        that process, can't record it. Whether this call failed it: it was still in one of states
         """
         with transaction.atomic():
             # only one it hadn't ended: its process can be lost after it recorded its result, and the import ended
-            task = cls.objects.select_for_update().filter(id=task_id, state__in=(PENDING, STARTED)).first()
+            task = cls.objects.select_for_update().filter(id=task_id, state__in=states).first()
             if task:
                 message = IMPORT_STOPPED_WHILE_PREPARED.format(exception)
                 # with any plan it recorded, by which import_finisher ends the import if it queued its subtasks
@@ -164,6 +164,7 @@ class Task(models.Model):
                 task.state = FAILURE
                 task.finished_at = timezone.now()
                 task.record_exception(exception)
+        return bool(task)
 
     def save_common(self, args, kwargs, einfo=None):  # pylint: disable=unused-argument
         self.kwargs = kwargs or self.kwargs
@@ -435,18 +436,18 @@ class Task(models.Model):
         """
         Ends a task whose worker died while it ran: its row fails with the reason, its result reads failed, its lock is
         freed and the repo versions it marked processing are released. A lost export is queued again, once.
-        False if it ended meanwhile.
+        Only the call that moves it from STARTED does this; False for any other, or if it ended meanwhile.
         """
         from core.common.tasks import bulk_import_new
         exception = WorkerLostError(LOST_TASK_MESSAGE.format(worker or 'unknown'))
         if self.short_name == bulk_import_new.__name__:
-            self.fail_lost_import(self.id, exception)
+            claimed = self.fail_lost_import(self.id, exception, states=(STARTED,))
         else:
-            Task.objects.filter(id=self.id, state=STARTED).update(
+            claimed = Task.objects.filter(id=self.id, state=STARTED).update(
                 state=FAILURE, finished_at=timezone.now(), error_message=str(exception), traceback=None)
-        self.refresh_from_db()
-        if not self.was_lost:
+        if not claimed:
             return False
+        self.refresh_from_db()
         try:
             self.clear_celery_once_lock()  # read from its result's args, before they're overwritten below
         except Exception as ex:  # pylint: disable=broad-exception-caught

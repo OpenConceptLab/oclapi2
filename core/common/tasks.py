@@ -1436,15 +1436,24 @@ def get_live_indexing_task_ids():
 
 def get_held_task_ids(workers):
     """Task ids these workers hold -- executing, prefetched or scheduled"""
+    return get_worker_holdings(workers)[0]
+
+
+def get_worker_holdings(workers):
+    """
+    The task ids these workers hold -- executing, prefetched or scheduled -- and the workers that said which tasks
+    they're executing: only those say for sure that they aren't running one
+    """
     inspector = app.control.inspect(destination=list(workers), timeout=INDEXING_JOB_INSPECT_TIMEOUT)
+    active = inspector.active() or {}
     task_ids = set()
-    for reply in (inspector.active(), inspector.reserved(), inspector.scheduled()):
+    for reply in (active, inspector.reserved(), inspector.scheduled()):
         for tasks in (reply or {}).values():
             for entry in tasks or []:
                 task_id = entry.get('id') or get(entry, 'request.id')  # scheduled nests under request
                 if task_id:
                     task_ids.add(task_id)
-    return task_ids
+    return task_ids, set(active)
 
 
 def is_worker_alive(worker):
@@ -1452,36 +1461,50 @@ def is_worker_alive(worker):
     return bool(app.control.ping(destination=[worker], timeout=settings.LOST_TASK_PING_TIMEOUT_SECONDS))
 
 
+def is_no_longer_held(task, owner, workers, answered, alive):  # pylint: disable=too-many-arguments
+    """
+    Whether there's proof that no worker runs this task, which no answering worker listed. With its owner on record:
+    the owner said what it runs, or doesn't answer a long ping. Without: every worker consuming its broker queue said
+    what it runs, and its result has had time to expire. Anything less, such as a reply missed, proves nothing.
+    """
+    if owner:
+        if owner in answered:
+            return True
+        if owner not in alive:
+            alive[owner] = is_worker_alive(owner)
+        return not alive[owner]
+    consumers = {worker for worker, queues in workers.items() if task.queue in queues}
+    expired_before = timezone.now() - timezone.timedelta(seconds=settings.CELERY_RESULT_EXPIRES)
+    return bool(consumers) and consumers <= answered and task.started_at < expired_before
+
+
 @app.task(ignore_result=True)
 def fail_lost_tasks():
     """
     Fails the tasks, other than indexing jobs (rerun_indexing_job), left STARTED by a worker that died mid-task: no
-    answering worker holds them and their own worker is gone. Then fails expansions that no build will end.
+    answering worker holds them, with proof that none runs them (is_no_longer_held). Then fails expansions that no
+    build will end.
     """
     workers = get_live_workers()
     if workers:
-        live_queues = set().union(*workers.values())
-        held_task_ids = get_held_task_ids(workers)
+        held_task_ids, answered = get_worker_holdings(workers)
         alive = {}
         failed = 0
         #  No .iterator(): a server-side cursor doesn't survive pgbouncer's transaction pooling.
         for task in Task.get_lost_candidates(held_task_ids, INDEXING_QUEUE):
             if failed >= settings.LOST_TASK_BATCH_SIZE:
                 break
-            if task.queue_name not in live_queues or task.children_still_playing().exists():
+            if task.children_still_playing().exists():
                 continue
-            state, worker = task.get_result_state()
+            state, owner = task.get_result_state()
             if state in READY_STATES:  # it ended; only its row missed it
                 continue
-            if worker and worker not in workers:
-                if worker not in alive:
-                    alive[worker] = is_worker_alive(worker)
-                if alive[worker]:
-                    continue
+            if not is_no_longer_held(task, owner, workers, answered, alive):
+                continue
             try:
-                if task.fail_as_lost(worker):
+                if task.fail_as_lost(owner):
                     failed += 1
-                    logger.warning('fail_lost_tasks: %s (%s) on %s was lost', task.id, task.name, worker)
+                    logger.warning('fail_lost_tasks: %s (%s) on %s was lost', task.id, task.name, owner)
             except Exception as ex:  # pylint: disable=broad-except
                 logger.error('fail_lost_tasks: failed to end %s: %s', task.id, ex)
     else:

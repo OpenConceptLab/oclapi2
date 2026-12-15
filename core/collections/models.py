@@ -4944,8 +4944,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 ).update(expansion_uri=expansion.uri)
                 expansion.collection_version.refresh_from_db(fields=['expansion_uri'])
 
-            task = Task.new(queue='indexing', username=expansion.created_by, name=seed_children_to_expansion.__name__)
             if not builds_now:
+                # its args name the expansion, so has_build_to_run tells it from others' builds. A synchronous build
+                # has none, which would stay PENDING
+                task = Task.new(
+                    queue='indexing', username=expansion.created_by, name=seed_children_to_expansion.__name__,
+                    args=[expansion.id, index])
+
                 def queue_build():
                     seed_children_to_expansion.apply_async(
                         (expansion.id, index), queue=task.queue, task_id=task.id, persist_args=True)
@@ -5889,13 +5894,18 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         return failed
 
     def has_build_to_run(self):
-        """A build of it is queued or running, as far as can be told: an older build's task may not name it"""
+        """
+        A build of it is queued or running: a build task naming it, or a recent one naming none (queued before builds
+        named their expansion), which may be its own
+        """
         if self.collection_version.is_processing:
             return True
         builds = Task.objects.filter(
             name__iendswith=SEED_EXPANSION_TASK_NAME, state__in=Task.UNFINISHED_STATES)
+        unnamed_since = max(
+            self.created_at, timezone.now() - timezone.timedelta(seconds=settings.UNNAMED_BUILD_MAX_AGE_SECONDS))
         return builds.filter(
-            models.Q(args__contains=[self.id]) | models.Q(args__isnull=True, created_at__gte=self.created_at)).exists()
+            models.Q(args__contains=[self.id]) | models.Q(args__isnull=True, created_at__gte=unnamed_since)).exists()
 
     @classmethod
     def get_stuck(cls):

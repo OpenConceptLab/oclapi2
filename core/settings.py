@@ -612,6 +612,8 @@ LOST_TASK_GRACE_SECONDS = int(os.environ.get('LOST_TASK_GRACE_SECONDS', 15 * 60)
 # How long the worker that started such a task gets to answer a ping before it counts as gone
 LOST_TASK_PING_TIMEOUT_SECONDS = int(os.environ.get('LOST_TASK_PING_TIMEOUT_SECONDS', 30))
 LOST_TASK_BATCH_SIZE = int(os.environ.get('LOST_TASK_BATCH_SIZE', 50))
+# A build task naming no expansion, as queued before builds named theirs, counts as a build of any for this long
+UNNAMED_BUILD_MAX_AGE_SECONDS = int(os.environ.get('UNNAMED_BUILD_MAX_AGE_SECONDS', 24 * 60 * 60))
 # How long a collection export waits for its default expansion to build before it fails
 EXPORT_EXPANSION_WAIT_SECONDS = int(os.environ.get('EXPORT_EXPANSION_WAIT_SECONDS', 2 * 60 * 60))
 # Expansions processing and export tasks running longer than this are reported as stuck (report_stuck_work)

@@ -11,10 +11,12 @@ from core.collections.models import Expansion, Collection
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.common.tasks import fail_lost_tasks, report_stuck_work
 from core.common.tests import OCLTestCase
+from core.common.utils import get_queue_task_names
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.tasks.models import Task
 from core.tasks.utils import get_stuck_work_lines
+from core.users.tests.factories import UserProfileFactory
 
 DEAD_WORKER = 'celery@default-dead0001'
 LIVE_WORKER = 'celery@default-live0001'
@@ -27,9 +29,11 @@ def hours_ago(hours):
 def inspector_mock(active=None, active_queues=None):
     if active_queues is None:
         active_queues = {LIVE_WORKER: [{'name': 'default'}]}
+    if active is None:  # each worker answers, running nothing
+        active = {worker: [] for worker in active_queues}
     return Mock(
         active_queues=Mock(return_value=active_queues),
-        active=Mock(return_value=active or {}),
+        active=Mock(return_value=active),
         reserved=Mock(return_value={}),
         scheduled=Mock(return_value={}),
     )
@@ -96,11 +100,69 @@ class FailLostTasksTest(OCLTestCase):
         self.assertTrue(Task.objects.get(id=self.task.id).was_lost)
         app_mock.control.ping.assert_not_called()
 
-    def test_fails_a_task_whose_result_expired(self, app_mock, *_):
+    def test_skips_a_task_whose_owner_misses_active_but_answers_a_ping(self, app_mock, *_):
+        self.sweep(app_mock, worker=LIVE_WORKER, active={}, ping=[{LIVE_WORKER: {'ok': 'pong'}}])
+
+        self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
+        app_mock.control.ping.assert_called_once_with(destination=[LIVE_WORKER], timeout=30)
+
+    def test_fails_a_task_with_no_owner_on_record_once_every_consumer_answered_and_its_result_expired(
+            self, app_mock, *_):
+        Task.objects.filter(id=self.task.id).update(started_at=hours_ago(73))
+
         self.sweep(app_mock, worker=None, state=PENDING)
 
         self.assertTrue(Task.objects.get(id=self.task.id).was_lost)
         self.assertIn('(unknown)', Task.objects.get(id=self.task.id).error_message)
+
+    def test_skips_a_task_with_no_owner_on_record_whose_result_cannot_have_expired(self, app_mock, *_):
+        # another worker on its queue answering proves nothing about the one that ran it
+        self.sweep(app_mock, worker=None, state=PENDING)
+
+        self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
+
+    def test_skips_a_task_with_no_owner_on_record_when_a_consumer_misses_active(self, app_mock, *_):
+        Task.objects.filter(id=self.task.id).update(started_at=hours_ago(73))
+        other = 'celery@default-live0002'
+
+        self.sweep(
+            app_mock, worker=None, state=PENDING, active={LIVE_WORKER: []},
+            active_queues={LIVE_WORKER: [{'name': 'default'}], other: [{'name': 'default'}]})
+
+        self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
+
+    def test_a_lost_import_on_a_named_queue_is_judged_by_its_broker_queue(self, app_mock, *_):
+        Task.objects.filter(id=self.task.id).delete()
+        user = UserProfileFactory(username='importer')
+        task = get_queue_task_names('my-label', user.username, name='core.common.tasks.bulk_import_new')
+        Task.objects.filter(id=task.id).update(state=STARTED, started_at=hours_ago(73))
+        self.assertNotEqual(task.queue, task.queue_name)
+
+        self.sweep(app_mock, worker=None, state=PENDING, active_queues={LIVE_WORKER: [{'name': task.queue}]})
+
+        self.assertTrue(Task.objects.get(id=task.id).was_lost)
+
+    def test_only_the_sweep_that_claims_a_lost_export_recovers_it(
+            self, app_mock, apply_async_mock, clear_lock_mock, store_mock):  # pylint: disable=unused-argument
+        first, second = Task.objects.get(id=self.task.id), Task.objects.get(id=self.task.id)
+
+        self.assertTrue(first.fail_as_lost(DEAD_WORKER))
+        self.assertFalse(second.fail_as_lost(DEAD_WORKER))
+
+        apply_async_mock.assert_called_once()
+        clear_lock_mock.assert_called_once()
+        store_mock.assert_called_once()
+
+    def test_only_the_sweep_that_claims_a_lost_import_recovers_it(
+            self, app_mock, apply_async_mock, clear_lock_mock, store_mock):  # pylint: disable=unused-argument
+        self.lost_task('import-id', 'core.common.tasks.bulk_import_new', queue='bulk_import_0')
+        first, second = Task.objects.get(id='import-id'), Task.objects.get(id='import-id')
+
+        self.assertTrue(first.fail_as_lost(DEAD_WORKER))
+        self.assertFalse(second.fail_as_lost(DEAD_WORKER))
+
+        clear_lock_mock.assert_called_once()
+        store_mock.assert_called_once()
 
     def test_skips_a_task_a_worker_holds(self, app_mock, apply_async_mock, *_):
         self.sweep(app_mock, active={LIVE_WORKER: [{'id': self.task.id}]})
@@ -130,10 +192,10 @@ class FailLostTasksTest(OCLTestCase):
 
         self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
 
-    def test_skips_a_task_on_a_queue_no_answering_worker_consumes(self, app_mock, *_):
-        Task.objects.filter(id=self.task.id).update(queue='bulk_import_0')
+    def test_skips_a_task_with_no_owner_on_record_on_a_queue_no_answering_worker_consumes(self, app_mock, *_):
+        Task.objects.filter(id=self.task.id).update(queue='bulk_import_0', started_at=hours_ago(73))
 
-        self.sweep(app_mock)
+        self.sweep(app_mock, worker=None, state=PENDING)
 
         self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
 
@@ -287,6 +349,29 @@ class AbandonedExpansionBuildTest(OCLTestCase):
         self.build_task(None)
 
         self.assert_still_processing()
+
+    def test_an_old_unnamed_build_does_not_keep_it(self):
+        build = self.build_task(None, state=PENDING)
+        Task.objects.filter(id=build.id).update(created_at=hours_ago(25))
+        Expansion.objects.filter(id=self.expansion.id).update(created_at=hours_ago(26))
+
+        self.assertEqual(Expansion.fail_abandoned_builds(), [self.expansion.id])
+
+    def test_a_build_of_another_expansion_does_not_keep_it(self):
+        other = ExpansionFactory(collection_version=OrganizationCollectionFactory(version='v1'))
+        self.build_task([other.id, True], state=PENDING)
+
+        self.assertEqual(Expansion.fail_abandoned_builds(), [self.expansion.id])
+
+    def test_a_synchronous_build_leaves_no_build_task_behind(self):
+        collection = OrganizationCollectionFactory(version='v1')
+
+        built = Expansion.persist(index=False, collection_version=collection)
+
+        built.refresh_from_db()
+        self.assertFalse(built.is_processing)
+        self.assertFalse(Task.objects.filter(name__iendswith='seed_children_to_expansion').exists())
+        self.assertEqual(Expansion.fail_abandoned_builds(), [self.expansion.id])
 
     def test_keeps_one_whose_version_is_processing(self):
         Task.objects.create(id='seed-id', state=STARTED)
