@@ -585,6 +585,13 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             return parameters
         return {**head_expansion.get_parameters_to_recreate(), **ExpansionParameters.normalize_keys(parameters or {})}
 
+    @property
+    def readable_expansion(self):
+        """Its default expansion, unless it still waits for its parameters_from (pending_parameters_from): its members
+        and parameters are incomplete, so an import reads it as not expanded until that's resolved"""
+        expansion = self.expansion if self.expansion_uri else None
+        return None if get(expansion, 'pending_parameters_from') else expansion
+
     def get_legacy_expansion_data(self, choice):
         """What a deprecated version create choice asks for (a request's, or one older code queued): lock, the
         automatic expansion from HEAD's parameters when HEAD has a default; latest, none and lock without one, the
@@ -3005,8 +3012,8 @@ class CollectionReference(models.Model):
                     if version.id in self.viewable_valueset_version_ids and not self._imports.leads_back(version)
                 }
         return {
-            version.id: version.expansion for version in self.resolve_valueset_versions
-            if version.expansion_uri and version.id in self.viewable_valueset_version_ids
+            version.id: expansion for version in self.resolve_valueset_versions
+            if version.id in self.viewable_valueset_version_ids and (expansion := version.readable_expansion)
         }
 
     @cached_property
@@ -5579,6 +5586,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def dry_run_rebuild(self):
         """What a rebuild would change. Rolled back, so nothing is saved or indexed"""
+        self.check_parameters_resolved()
         before = self.get_rebuild_snapshot()
         with transaction.atomic():
             started_at = time.time()
@@ -5984,6 +5992,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         parameters are only those given to override them"""
         return get(self.extras, self.PENDING_PARAMETERS_FROM)
 
+    def check_parameters_resolved(self):
+        """Refuses to build one still waiting for its parameters_from: its overrides alone would build it incomplete"""
+        if self.pending_parameters_from:
+            raise ValueError(EXPANSION_PARAMETERS_FROM_HEAD_LOST)
+
     def resolve_pending_parameters(self):
         """Before any build: its pending parameters_from resolved now, in one snapshot of HEAD, as its version's seed
         would have, the given ones overriding them, and stored in full. False, still pending, if it still can't be"""
@@ -6204,7 +6217,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
     def default_expansion(self, version):
         defaults = self.root._defaults  # pylint: disable=protected-access
         if version.id not in defaults:
-            defaults[version.id] = version.expansion if version.expansion_uri else None
+            defaults[version.id] = version.readable_expansion
         return defaults[version.id]
 
     # --- the parameters an import is evaluated under ---

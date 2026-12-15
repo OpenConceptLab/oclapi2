@@ -18,7 +18,7 @@ from core.collections.models import ImportedValueSet
 from core.collections.models import Collection, CollectionReference, ConceptMembership, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.collections.tests.tests_version_rules import VersionRulesTestMixin, CODE_SYSTEM, set_toggle
-from core.common.constants import ACCESS_TYPE_NONE
+from core.common.constants import ACCESS_TYPE_NONE, HEAD
 from core.common.tests import OCLTestCase
 from core.concepts.tests.factories import ConceptFactory
 from core.mappings.tests.factories import MappingFactory
@@ -611,6 +611,25 @@ class ReadAsItIsTest(ImportsTestMixin, OCLTestCase):
                 self.assertEqual(self.expansion.unresolved_repo_versions, [{
                     'url': VALUE_SET, 'namespace': None, 'type': 'reference.valueset',
                     'reason': 'valueset_not_expanded'}])
+
+    def test_one_whose_default_expansion_still_waits_for_its_parameters_from_is_not_expanded(self):
+        """Neither read as it is nor evaluated again from its overrides alone, until its parameters_from resolves"""
+        value_set = self.imported()
+        Expansion.objects.filter(uri=value_set.expansion_uri).update(
+            parameters={'activeOnly': True}, extras={Expansion.PENDING_PARAMETERS_FROM: HEAD})
+        self.import_reference()
+        for name, evaluation, parameters in (
+                ('read as it is', on(), {}), ('read as it is, OCL rules', off(), {}),
+                ('evaluated again', on(), {'system-version': f'{CODE_SYSTEM}|1.2.0'})):
+            with self.subTest(name):
+                self.assertEqual(self.build(evaluation, **parameters), set())
+                self.assertEqual(self.expansion.unresolved_repo_versions, [{
+                    'url': VALUE_SET, 'namespace': None, 'type': 'reference.valueset',
+                    'reason': 'valueset_not_expanded'}])
+
+        Expansion.objects.filter(uri=value_set.expansion_uri).update(extras={})
+        self.assertEqual(self.build(on()), {'code1'})
+        self.assertEqual(self.build(on(), **{'system-version': f'{CODE_SYSTEM}|1.2.0'}), {'code1', 'code2', 'code3'})
 
 
 class UnrecordedVersionsTest(ImportsTestMixin, OCLTestCase):

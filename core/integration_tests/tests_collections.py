@@ -4453,6 +4453,16 @@ class CollectionVersionListViewTest(OCLAPITestCase):
         response = self.post_version('v1', expansion='rebuild')
         self.assertEqual(response.data, {'expansion': [VERSION_EXPANSION_NOT_AN_OBJECT]})
 
+    def test_post_400_expansion_extras_that_are_not_an_object(self):
+        for extras in [['x'], 'x', 1]:
+            with self.subTest(extras=extras):
+                response = self.post_version(
+                    'v1', expansion={'mnemonic': 'e1', 'parameters_from': 'HEAD', 'extras': extras})
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data, {'expansion': {'extras': ['Must be an object.']}})
+                self.assertEqual(self.collection.versions.count(), 1)
+
     def test_post_201_deprecated_expansion_choices(self):
         self.expansion.parameters = {'activeOnly': True}
         self.expansion.save()
@@ -5778,6 +5788,26 @@ class CollectionVersionExpansionsViewTest(OCLAPITestCase):
                 self.assertEqual(
                     response.data, {'parameters_from': [EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT]})
                 self.assertFalse(self.collection.expansions.exists())
+
+    def test_post_extras_that_are_not_an_object_400(self):
+        for extras in [['x'], 'x', 1]:
+            with self.subTest(extras=extras):
+                response = self.client.post(
+                    self.collection.url + 'HEAD/expansions/', {'mnemonic': 'e1', 'parameters': {}, 'extras': extras},
+                    HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data, {'extras': ['Must be an object.']})
+                self.assertFalse(self.collection.expansions.filter(mnemonic='e1').exists())
+
+        for mnemonic, extras in (('e1', None), ('e2', {'note': 'x'})):
+            with self.subTest(extras=extras):
+                body = {'mnemonic': mnemonic, 'parameters': {}, 'extras': extras}
+                response = self.client.post(
+                    self.collection.url + 'HEAD/expansions/', body, HTTP_AUTHORIZATION='Token ' + self.token,
+                    format='json')
+
+                self.assertEqual(response.status_code, 201)
 
     def test_post_parameters_from_anything_but_head_400(self):
         response = self.client.post(

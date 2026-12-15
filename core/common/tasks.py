@@ -525,7 +525,6 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
 
 @app.task
 def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False):
-    from core.collections.constants import EXPANSION_PARAMETERS_FROM_HEAD_LOST
     from core.collections.models import Expansion
     # queued before a new expansion commits: read once that's ended, and marked started as before_start couldn't
     Expansion.wait_until_committed(expansion_id)
@@ -534,8 +533,8 @@ def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False)
     if expansion:
         was_default = expansion.is_default
         try:
-            if not expansion.resolve_pending_parameters():
-                raise ValueError(EXPANSION_PARAMETERS_FROM_HEAD_LOST)
+            expansion.resolve_pending_parameters()
+            expansion.check_parameters_resolved()
             expansion.seed_children(index=index, force_reevaluate=force_reevaluate)
         except Exception:
             try:

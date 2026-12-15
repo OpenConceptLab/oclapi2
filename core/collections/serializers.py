@@ -762,6 +762,13 @@ class ExpansionParametersValidationMixin:
         return attrs
 
     @staticmethod
+    def validate_extras(value):
+        """An object, or none: what its build still has to resolve is kept in it (Expansion.PENDING_PARAMETERS_FROM)"""
+        if value is not None and not isinstance(value, dict):
+            raise ValidationError('Must be an object.')
+        return value
+
+    @staticmethod
     def validate_parameters(value):
         """Keys lose their spaces, as they are read; a key no expansion applies or stores is rejected"""
         if value and not isinstance(value, dict):

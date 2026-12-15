@@ -6,6 +6,7 @@ import random
 import tempfile
 import threading
 from datetime import timedelta
+from functools import partial
 from io import StringIO
 
 from celery_once import AlreadyQueued
@@ -6487,6 +6488,22 @@ class ExpansionTest(OCLTestCase):
         self.assertEqual(report['explicit_source_versions'], {'before': [v1.uri], 'after': [v2.uri]})
         self.assertEqual(list(expansion.concepts.all()), [old])
         self.assertEqual(list(expansion.explicit_source_versions.all()), [v1])
+
+    def test_dry_runs_refuse_to_rebuild_one_still_waiting_for_its_parameters_from(self):
+        source, old, _, _ = CollectionReferenceTest.source_with_replaced_concept_version()
+        collection, expansion, _ = self._expansion_with_resource_version_reference(source, old)
+        self._rebuild(collection, expansion)
+        Expansion.objects.filter(id=expansion.id).update(extras={Expansion.PENDING_PARAMETERS_FROM: HEAD})
+        expansion.refresh_from_db()
+        dry_run = ExpansionDryRun([EXPANSION_LOCKED_REPO_VERSION_TOGGLE])
+
+        for name, run in (
+                ('dry_run_rebuild', expansion.dry_run_rebuild), ('rebuild', partial(dry_run.rebuild, expansion)),
+                ('rebuild_against_stored', partial(dry_run.rebuild_against_stored, expansion))):
+            with self.subTest(name), patch.object(Expansion, 'seed_children') as seed_children:
+                with self.assertRaisesMessage(ValueError, EXPANSION_PARAMETERS_FROM_HEAD_LOST):
+                    run()
+                seed_children.assert_not_called()
 
     def test_dry_run_rebuild_without_changes(self):
         source, old, _, _ = CollectionReferenceTest.source_with_replaced_concept_version()
