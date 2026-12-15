@@ -25,7 +25,7 @@ from rest_framework.response import Response
 
 from core.collections.constants import SOURCE_TO_CONCEPTS, TRANSFORM_TO_RESOURCE_VERSIONS, TRANSFORM_TO_EXTENSIONAL, \
     EXPANSION_LOCKED_REPO_VERSION_TOGGLE, RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE, REFERENCE_FOUND_NOTHING, \
-    REFERENCE_SEARCH_OPTIONS_TOGGLE, \
+    REFERENCE_SEARCH_OPTIONS_TOGGLE, EXPANSION_FHIR_RULES_TOGGLE, \
     REFERENCE_VERSION_NOT_HELD, REFERENCE_EXCLUDED_BY_PARAMETERS, VERSION_EXPANSION_LOCK, VERSION_EXPANSION_LATEST, \
     REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_ALREADY_EXISTS, \
     REFERENCE_FILTER_NOT_APPLIED
@@ -3547,18 +3547,25 @@ class TasksTest(OCLTestCase):
 
     @patch('core.common.tasks.export_collection')
     def test_seed_children_task_evaluates_references_while_head_expansion_is_processing(self, _):
-        expansion, concept, collection_v1 = self.head_with_head_concept_member()
-        Expansion.objects.filter(id=expansion.id).update(is_processing=True, parameters={'activeOnly': True})
+        for from_head in (False, True):
+            with self.subTest(from_head=from_head):
+                expansion, concept, collection_v1 = self.head_with_head_concept_member()
+                Expansion.objects.filter(id=expansion.id).update(is_processing=True, parameters={'activeOnly': True})
 
-        seed_children_to_new_version('collection', collection_v1.id, False)  # pylint: disable=no-value-for-parameter
+                seed_children_to_new_version(  # pylint: disable=no-value-for-parameter
+                    'collection', collection_v1.id, False,
+                    expansion=parameters_from_head(collection_v1) if from_head else None)
 
-        collection_v1.refresh_from_db()
-        latest = concept.get_latest_version()
-        copy = collection_v1.expansion
-        self.assertFalse(copy.is_processing)
-        self.assertEqual(copy.parameters, {'activeOnly': True, 'system-version': f'{concept.parent.uri}|HEAD'})
-        self.assertEqual(list(copy.concepts.all()), [latest])
-        self.assertEqual(list(collection_v1.references.first().concepts.all()), [latest])
+                collection_v1.refresh_from_db()
+                latest = concept.get_latest_version()
+                built = collection_v1.expansion
+                self.assertFalse(built.is_processing)
+                # nothing sent: the default parameters, not HEAD's
+                self.assertEqual(
+                    built.parameters,
+                    {'activeOnly': True, 'system-version': f'{concept.parent.uri}|HEAD'} if from_head else {})
+                self.assertEqual(list(built.concepts.all()), [latest])
+                self.assertEqual(list(collection_v1.references.first().concepts.all()), [latest])
 
     @patch('core.collections.models.Expansion.is_health_on', Mock(return_value=False))
     @patch('core.collections.models.batch_index_resources')
@@ -3658,11 +3665,11 @@ class TasksTest(OCLTestCase):
         expansion.concepts.add(concept)
         return release, concept
 
-    @patch('core.common.tasks.export_collection')
-    def test_seed_children_task_keeps_head_valueset_lock_while_head_expansion_is_processing(self, _):
+    def head_locking_a_valueset_while_processing(self):
+        """HEAD's expansion, still processing, locks the value set at v1; v2 is newer"""
         valueset = OrganizationCollectionFactory()
         locked, locked_concept = self.valueset_release(valueset, 'v1')
-        newer, _ = self.valueset_release(valueset, 'v2')
+        newer, newer_concept = self.valueset_release(valueset, 'v2')
         head = OrganizationCollectionFactory()
         expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD', is_processing=True)
         expansion.evaluated_collection_versions.add(locked)
@@ -3674,14 +3681,35 @@ class TasksTest(OCLTestCase):
         reference.save()
         collection_v1 = OrganizationCollectionFactory(
             organization=head.organization, version='v1', mnemonic=head.mnemonic)
+        return collection_v1, (locked, locked_concept), (newer, newer_concept)
+
+    @patch('core.common.tasks.export_collection')
+    def test_seed_children_task_without_an_expansion_evaluates_valuesets_afresh_while_head_expansion_is_processing(
+            self, _):
+        collection_v1, _, (newer, newer_concept) = self.head_locking_a_valueset_while_processing()
 
         seed_children_to_new_version('collection', collection_v1.id, False)  # pylint: disable=no-value-for-parameter
 
         collection_v1.refresh_from_db()
-        copy = collection_v1.expansion
-        self.assertEqual(list(copy.concepts.all()), [locked_concept])
-        self.assertEqual(list(copy.evaluated_collection_versions.all()), [locked])
-        self.assertNotIn(newer, copy.evaluated_collection_versions.all())
+        built = collection_v1.expansion
+        self.assertEqual(list(built.concepts.all()), [newer_concept])
+        self.assertEqual(list(built.evaluated_collection_versions.all()), [newer])
+
+    @patch('core.common.tasks.export_collection')
+    def test_seed_children_task_parameters_from_head_keep_heads_valueset_lock_under_the_rules(self, _):
+        Toggle.objects.update_or_create(
+            name=EXPANSION_FHIR_RULES_TOGGLE, defaults={'dev': True, 'is_active': True})
+        collection_v1, (locked, locked_concept), (newer, _) = self.head_locking_a_valueset_while_processing()
+
+        seed_children_to_new_version(  # pylint: disable=no-value-for-parameter
+            'collection', collection_v1.id, False, expansion=parameters_from_head(collection_v1))
+
+        collection_v1.refresh_from_db()
+        built = collection_v1.expansion
+        self.assertEqual(built.parameters['default-valueset-version'], f'{locked.versioned_object_url}|v1')
+        self.assertEqual(list(built.concepts.all()), [locked_concept])
+        self.assertEqual(list(built.evaluated_collection_versions.all()), [locked])
+        self.assertNotIn(newer, built.evaluated_collection_versions.all())
 
     def head_with_valueset_reference(self, lock):
         head = OrganizationCollectionFactory()

@@ -4418,17 +4418,17 @@ class CollectionVersionListViewTest(OCLAPITestCase):
         self.assertEqual(version.expansion.concepts.count(), 1)
 
     def test_post_201_with_an_expansion_from_heads_parameters(self):
-        self.expansion.parameters = {'activeOnly': True}
+        self.expansion.parameters = {'activeOnly': True, 'includeDesignations': False}
         self.expansion.save()
 
         response = self.post_version(
-            'v1', expansion={'mnemonic': 'e1', 'parameters_from': 'HEAD', 'parameters': {'filter': 'abc'}})
+            'v1', expansion={'mnemonic': 'e1', 'parameters_from': 'HEAD', 'parameters': {'activeOnly': False}})
 
         self.assertEqual(response.status_code, 201)
         version = self.collection.versions.get(version='v1')
         self.assertEqual(version.expansion.mnemonic, 'e1')
-        self.assertEqual(version.expansion.parameters['activeOnly'], True)
-        self.assertEqual(version.expansion.parameters['filter'], 'abc')
+        self.assertEqual(version.expansion.parameters['activeOnly'], False)
+        self.assertEqual(version.expansion.parameters['includeDesignations'], False)
 
     def test_post_400_expansion_from_head_without_a_default(self):
         Collection.objects.filter(id=self.collection.id).update(expansion_uri=None)

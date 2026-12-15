@@ -4938,10 +4938,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 expansion.collection_version.refresh_from_db(fields=['expansion_uri'])
 
             task = Task.new(queue='indexing', username=expansion.created_by, name=seed_children_to_expansion.__name__)
+            # force_reevaluate only when set: the task's args stay as older code queues and reads them
+            args = (expansion.id, index, True) if force_reevaluate else (expansion.id, index)
             if not builds_now:
                 def queue_build():
                     seed_children_to_expansion.apply_async(
-                        (expansion.id, index, force_reevaluate), queue=task.queue, task_id=task.id, persist_args=True)
+                        args, queue=task.queue, task_id=task.id, persist_args=True)
                     expansion.record_build_queued()  # only once it's published
                 if queues_in_transaction:
                     # never committed without its build, which waits for the commit (no worker on older code does)

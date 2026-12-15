@@ -46,7 +46,8 @@ def set_toggle(name, value):
 def from_head(version):
     """The version's expansion made as version create makes one sent with parameters_from HEAD"""
     version.seed_references()
-    return version.cascade_children_to_expansion(expansion_data=parameters_from_head(version), index=False)
+    expansion = version.cascade_children_to_expansion(expansion_data=parameters_from_head(version), index=False)
+    return Expansion.objects.get(id=expansion.id)  # as its build, which loads its own copy, saved it
 
 
 class VersionRulesTestMixin:
