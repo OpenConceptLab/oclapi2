@@ -1418,9 +1418,6 @@ class MappingConceptCodeFilterTest(OCLAPITestCase):
                 HTTP_AUTHORIZATION='Token ' + user.get_token(), format='json')
             self.assertEqual(response.status_code, 201)
             self.assertEqual(response.data['to_concept_code'], returned_code)
-        # indexed as saved; not left to the save signal, which an earlier test's paused indexing can turn off
-        MappingDocument().update(Mapping.objects.filter(parent=self.source))
-        connections.get_connection().indices.refresh(index='mappings')
 
         for code in returned.values():
             self.assertEqual(self.get_to_codes(f'?to_concept={quote(code)}'), [code])  # copied as returned
