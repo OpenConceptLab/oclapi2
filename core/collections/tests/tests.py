@@ -2030,7 +2030,8 @@ class CollectionReferenceTest(OCLTestCase):
             reference = CollectionReference(system=source.uri, created_by=source.created_by, filter=filters)
             return sorted(reference.get_concepts()[0].values_list('id', flat=True))
 
-        unindexed = ConceptFactory(parent=source)
+        with override_settings(ES_SYNC=False):  # saved, not indexed
+            unindexed = ConceptFactory(parent=source)
         with patch('core.collections.models.es_to_pks') as searched:  # all it has, indexed or not
             self.assertEqual(
                 select(self.SEARCH_URL_OPTIONS), sorted(c.id for c in [*everything, unindexed]))
@@ -4024,6 +4025,22 @@ class TasksTest(OCLTestCase):
         collection_v1.refresh_from_db()
         self.assertEqual(collection_v1.expansion_uri, made[0].uri)
 
+    def test_cascade_children_to_expansion_reuses_its_replacement_of_an_inactive_auto_expansion(self):
+        collection = OrganizationCollectionFactory()
+        collection_v1 = OrganizationCollectionFactory(
+            organization=collection.organization, mnemonic=collection.mnemonic, version='v1')
+        inactive = ExpansionFactory(collection_version=collection_v1, mnemonic='autoexpand-v1', is_active=False)
+
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
+            first = collection_v1.cascade_children_to_expansion(index=False)
+            second = collection_v1.cascade_children_to_expansion(index=False)
+
+        self.assertNotEqual(first.id, inactive.id)
+        self.assertEqual(first.mnemonic, str(first.id))
+        self.assertTrue(first.is_automatic)
+        self.assertEqual(second, first)
+        self.assertEqual(collection_v1.expansions.count(), 2)
+
     def test_cascade_children_to_expansion_names_an_unnamed_request_by_its_id_not_the_automatic_name(self):
         collection = OrganizationCollectionFactory()
 
@@ -4367,8 +4384,44 @@ class TasksTest(OCLTestCase):
 
         collection_v1.refresh_from_db()
         self.assertEqual(collection_v1.expansion_uri, seeded.uri)
+        self.assertTrue(seeded.is_automatic)
+        self.assertTrue(seeded.is_reusable_as_automatic)
         self.assertEqual(list(collection_v1.expansions.all()), [seeded])
         self.assertEqual(collection_v1.references.count(), 1)
+
+    def test_seed_from_head_expansion_replaces_an_inactive_auto_expansion(self):
+        _, _, collection_v1 = self.head_with_head_concept_member()
+        inactive = ExpansionFactory(collection_version=collection_v1, mnemonic='autoexpand-v1', is_active=False)
+        collection_v1.expansion_uri = inactive.uri
+        collection_v1.save()
+
+        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+
+        collection_v1.refresh_from_db()
+        replacement = collection_v1.expansion
+        self.assertNotEqual(replacement.id, inactive.id)
+        self.assertEqual(replacement.mnemonic, str(replacement.id))
+        self.assertTrue(replacement.is_auto_generated)
+        self.assertEqual(collection_v1.expansions.count(), 2)
+
+    def test_seed_from_head_expansion_does_not_reuse_a_request_made_expansion_named_as_the_automatic_one(self):
+        _, concept, collection_v1 = self.head_with_head_concept_member()
+        request_made = ExpansionFactory(
+            collection_version=collection_v1, mnemonic='autoexpand-v1', parameters={'activeOnly': True})
+        collection_v1.expansion_uri = request_made.uri
+        collection_v1.save()
+        self.assertFalse(request_made.is_auto_generated)
+
+        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+
+        collection_v1.refresh_from_db()
+        self.assertEqual(collection_v1.expansion_uri, request_made.uri)  # a request-made default that can stand
+        automatic = collection_v1.expansions.exclude(id=request_made.id).get()
+        self.assertEqual(automatic.mnemonic, str(automatic.id))
+        self.assertTrue(automatic.is_auto_generated)
+        self.assertEqual(list(automatic.concepts.all()), [concept.get_latest_version()])
 
     def test_seed_from_head_expansion_replacement_keeps_references_already_seeded(self):
         _, concept, collection_v1 = self.head_with_head_concept_member()
@@ -5272,6 +5325,21 @@ class ExpansionTest(OCLTestCase):
         self.assertTrue(
             Expansion(mnemonic='autoexpand-HEAD', collection_version=Collection(version='HEAD')).is_auto_generated)
 
+    def test_is_auto_generated_follows_what_made_it(self):
+        version = Collection(version='v1')
+        # recorded: whatever it's named
+        self.assertTrue(Expansion(mnemonic='123', collection_version=version, is_automatic=True).is_auto_generated)
+        self.assertFalse(
+            Expansion(mnemonic='autoexpand-v1', collection_version=version, is_automatic=False).is_auto_generated)
+        # not recorded: a request's own parameters under the name, unless the seed set them from HEAD's
+        own = {'activeOnly': True}
+        self.assertFalse(
+            Expansion(mnemonic='autoexpand-v1', collection_version=version, parameters=own).is_auto_generated)
+        self.assertTrue(Expansion(
+            mnemonic='autoexpand-v1', collection_version=version, parameters=own,
+            built_with=VERSION_EXPANSION_LOCK).is_auto_generated)
+        self.assertFalse(Expansion(mnemonic='123', collection_version=version).is_auto_generated)
+
     def test_get_auto_expand_mnemonic(self):
         self.assertEqual(Expansion.get_auto_expand_mnemonic('HEAD'), 'autoexpand-HEAD')
         self.assertEqual(Expansion.get_auto_expand_mnemonic('v1.0_beta@2'), 'autoexpand-v1.0_beta@2')
@@ -5451,7 +5519,7 @@ class ExpansionTest(OCLTestCase):
         collection = Collection(mnemonic='coll')
         self.assertEqual(Expansion(collection_version=collection).parent, collection)
 
-    @override_settings(TEST_MODE=False)
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.index_expansion_concepts')
     def test_index_concepts_not_test_mode(self, index_expansion_concepts_mock):
         index_expansion_concepts_mock.__name__ = 'index_expansion_concepts'
@@ -5467,7 +5535,7 @@ class ExpansionTest(OCLTestCase):
             (expansion.id, 1, None), task_id=ANY, queue='indexing', persist_args=True)
         self.assertTrue(Task.objects.filter(name='index_expansion_concepts').exists())
 
-    @override_settings(TEST_MODE=False)
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.index_expansion_concepts')
     def test_index_concepts_not_test_mode_already_queued_deletes_task(self, index_expansion_concepts_mock):
         index_expansion_concepts_mock.__name__ = 'index_expansion_concepts'
@@ -5483,7 +5551,7 @@ class ExpansionTest(OCLTestCase):
 
         self.assertEqual(Task.objects.count(), task_count_before)
 
-    @override_settings(TEST_MODE=False)
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.index_expansion_mappings')
     def test_index_mappings_not_test_mode(self, index_expansion_mappings_mock):
         index_expansion_mappings_mock.__name__ = 'index_expansion_mappings'
@@ -5501,7 +5569,7 @@ class ExpansionTest(OCLTestCase):
             (expansion.id, 1, None), task_id=ANY, queue='indexing', persist_args=True)
         self.assertTrue(Task.objects.filter(name='index_expansion_mappings').exists())
 
-    @override_settings(TEST_MODE=False)
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.index_expansion_mappings')
     def test_index_mappings_not_test_mode_already_queued_deletes_task(self, index_expansion_mappings_mock):
         index_expansion_mappings_mock.__name__ = 'index_expansion_mappings'
@@ -5519,7 +5587,7 @@ class ExpansionTest(OCLTestCase):
 
         self.assertEqual(Task.objects.count(), task_count_before)
 
-    @override_settings(TEST_MODE=False)
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.readd_references_to_expansion_on_references_removal')
     @patch('core.collections.models.batch_index_resources')
     def test_delete_references_not_test_mode_queues_readd_task(self, batch_index_mock, readd_task_mock):
@@ -5542,7 +5610,7 @@ class ExpansionTest(OCLTestCase):
             (expansion.id, [reference.id]), queue='default', task_id=task.id, persist_args=True)
         self.assertTrue(Task.unfinished_readd_references_tasks().filter(args__0=expansion.id).exists())
 
-    @override_settings(TEST_MODE=False)
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.readd_references_to_expansion_on_references_removal')
     @patch('core.collections.models.batch_index_resources')
     def test_delete_references_not_test_mode_queues_readd_task_with_toggle_off(
@@ -5563,7 +5631,7 @@ class ExpansionTest(OCLTestCase):
         readd_task_mock.apply_async.assert_called_once_with(
             (expansion.id, [reference.id]), queue='default', permanent=False)
 
-    @override_settings(TEST_MODE=False)
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.batch_index_resources')
     def test_delete_expressions_not_test_mode_queues_batch_index(self, batch_index_mock):
         collection = OrganizationCollectionFactory()
@@ -5582,7 +5650,7 @@ class ExpansionTest(OCLTestCase):
         batch_index_mock.apply_async.assert_any_call(
             ('mapping', {'uri__in': [mapping.url]}), queue='indexing', permanent=False)
 
-    @override_settings(TEST_MODE=False)
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.seed_children_to_expansion')
     def test_persist_not_test_mode_queues_seed_children_task(self, seed_children_mock):
         seed_children_mock.__name__ = 'seed_children_to_expansion'
@@ -5750,7 +5818,7 @@ class ExpansionTest(OCLTestCase):
             ExpansionSystemParameter.filter_queryset(
                 Concept.objects.none(), Source.objects.none(), Collection.objects.none())
 
-    @override_settings(TEST_MODE=False)
+    @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.batch_index_resources')
     def test_add_references_excludes_via_queryset_with_include_system_versions(self, batch_index_mock):
         source = OrganizationSourceFactory()
@@ -6977,7 +7045,7 @@ class ExpansionParametersTest(OCLTestCase):
         errors = Concept.create_new_version_for(
             concept1.clone(),
             {
-                'extras': 'c1.1',
+                'extras': {'version': 'c1.1'},
                 'names': [{
                               'locale': 'en',
                               'name': 'English',

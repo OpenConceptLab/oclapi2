@@ -2,6 +2,8 @@
 
 set -e
 
+source ./require_environment.sh
+
 ./wait_for_it.sh ${DB_HOST}:${DB_PORT} -t 0
 
 if [[ -z "$ES_HOSTS" ]]; then
