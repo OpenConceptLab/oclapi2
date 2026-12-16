@@ -75,6 +75,15 @@ RELEASE_WAITS_FOR_EXPANSION = "This version's expansion is still being built. Re
 RELEASE_WAITS_FOR_REBUILD = "This version's expansion failed to build. Rebuild it, then release the version."
 EXPANSION_MNEMONIC_TAKEN = "This collection version already has an expansion with mnemonic '{}'."
 EXPANSION_MNEMONIC_RESERVED = "'{}' is the mnemonic of this collection version's automatic expansion. Use another one."
+EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT = "HEAD has no default expansion to take parameters from."
+EXPANSION_PARAMETERS_FROM_VERSION_WITHOUT_DEFAULT = "{} has no default expansion to take parameters from."
+EXPANSION_PARAMETERS_FROM_NOT_FOUND = "Use HEAD, or the URL of a version or an expansion of this collection."
+EXPANSION_PARAMETERS_FROM_PROCESSING = "{} is being built. Take its parameters once it's built."
+EXPANSION_PARAMETERS_FROM_FAILED = "{}'s last build failed. Re-evaluate it before taking its parameters."
+VERSION_EXPANSION_NOT_AN_OBJECT = 'Must be an object, as an expansion create takes: mnemonic, parameters, ' \
+    'parameters_from, canonical_url (or, deprecated, one of lock, latest, none).'
+VERSION_SEED_PENDING = "This version's references are still being copied from HEAD. Create its expansion once " \
+    "they are."
 SOURCE_MAPPINGS = 'sourcemappings'
 SOURCE_TO_CONCEPTS = 'sourcetoconcepts'
 TRANSFORM_TO_RESOURCE_VERSIONS = 'resourceversions'  # intentional
@@ -110,8 +119,11 @@ HEALTH_RELEVANT_VERSION_FIELDS = {'released', 'retired', 'is_active', 'public_ac
 EXPANSION_HEALTH_RECHECK_LIMIT = 5000
 # the nightly recheck spreads its runs over this long, so they don't all reach the workers at once
 EXPANSION_HEALTH_RECHECK_WINDOW_SECONDS = 4 * 60 * 60
+# how a version's expansion is built (Expansion.built_with): lock, from HEAD's with its locks (as version create once
+# made it); latest, as a release under the lock toggle (Expansion.set_built_as_release)
 VERSION_EXPANSION_LOCK = 'lock'
 VERSION_EXPANSION_LATEST = 'latest'
+# deprecated: the choices version create once took for expansion, still read until clients send an object
 VERSION_EXPANSION_NONE = 'none'
 VERSION_EXPANSION_CHOICES = (VERSION_EXPANSION_LOCK, VERSION_EXPANSION_LATEST, VERSION_EXPANSION_NONE)
 
@@ -121,6 +133,9 @@ FORCE_SYSTEM_VERSION = 'force-system-version'
 CHECK_SYSTEM_VERSION = 'check-system-version'
 DEFAULT_VALUESET_VERSION = 'default-valueset-version'
 PARAMETERS = (SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION)
+# OCL's: the version each wildcard reference to a code system keeps (url|version), whatever newer one it names, and
+# leaving the code system's other references as they are
+WILDCARD_SYSTEM_VERSION = 'wildcard-system-version'
 
 # an expansion that keeps two versions of one source apart (MemberVersions)
 VERSIONS_MATCH = 'versionsMatch'

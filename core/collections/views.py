@@ -25,7 +25,7 @@ from core.collections.constants import (
     INCLUDE_REFERENCES_PARAM, CONCEPT_VERSION_ADDED_TO_COLLECTION,
     MAPPING_VERSION_ADDED_TO_COLLECTION, CONCEPT_ADDED_TO_COLLECTION_FMT, MAPPING_ADDED_TO_COLLECTION_FMT,
     DELETE_FAILURE, DELETE_SUCCESS, NO_MATCH, VERSION_ALREADY_EXISTS,
-    SOURCE_MAPPINGS,
+    SOURCE_MAPPINGS, VERSION_SEED_PENDING,
     UNKNOWN_REFERENCE_ADDED_TO_COLLECTION_FMT, TRANSFORM_TO_RESOURCE_VERSIONS, TRANSFORM_TO_EXTENSIONAL,
     REFERENCE_RESOLVED_TO_NOTHING_FMT, REFERENCE_VERSION_NOT_HELD_FMT, REFERENCE_VERSION_NOT_HELD,
     REFERENCE_NAMED_VERSION_NOT_HELD_FMT, REFERENCE_EXCLUDED_BY_PARAMETERS_FMT, REFERENCE_EXCLUDED_BY_PARAMETERS,
@@ -35,7 +35,7 @@ from core.collections.constants import (
     REFERENCE_VALUESET_LOOP, REFERENCE_VALUESET_LOOP_FMT)
 from core.collections.documents import CollectionDocument
 from core.collections.health import ValueSetViewAccess, get_health_for, get_deleted_locks_for
-from core.collections.models import Collection, CollectionReference, Expansion, ExpansionParameters
+from core.collections.models import Collection, CollectionReference, Expansion
 from core.collections.search import CollectionFacetedSearch
 from core.collections.serializers import (
     CollectionDetailSerializer, CollectionListSerializer,
@@ -1016,8 +1016,11 @@ class CollectionVersionRetrieveUpdateDestroyView(CollectionBaseView, RetrieveAPI
                 serializer.validated_data.get('released') and not was_released else None
             if waits_for:
                 return Response({'detail': waits_for}, status=status.HTTP_409_CONFLICT)
+            had_default = self.object.expansion_uri
             self.object = serializer.save(force_update=True)
             if serializer.is_valid():
+                if self.object.expansion_uri != had_default:
+                    self.object.forget_changelog()
                 if self.object.released and not was_released:
                     from core.events.models import Event
                     self.object.record_event(Event.RELEASED)
@@ -1105,45 +1108,17 @@ class CollectionVersionExpansionsView(ExpansionsCSVMixin, CollectionBaseView, Li
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         version = self.get_object()
-        errors = self.get_system_version_errors(serializer.validated_data.get('parameters'), version)
-        if errors:
-            return Response({'parameters': {ExpansionParameters.INCLUDE_SYSTEM: errors}},
-                            status=status.HTTP_400_BAD_REQUEST)
-        user = request.user
+        if version.is_seeding_references:  # built now, it would hold none of the references still to be copied
+            raise Http409(VERSION_SEED_PENDING)
         try:
             expansion = version.cascade_children_to_expansion(
-                expansion_data={**serializer.validated_data, 'created_by_id': user.id, 'updated_by_id': user.id},
-                index=True,
-                sync=self.sync
-            )
+                expansion_data=serializer.get_expansion_data(version, request.user), index=True, sync=self.sync)
         except DjangoValidationError as ex:
             return Response(ex.message_dict, status=status.HTTP_400_BAD_REQUEST)
         headers = self.get_success_headers(serializer.validated_data)
         return Response(
             self.get_response_serializer_class()(expansion, context={'request': request}).data,
             status=status.HTTP_201_CREATED, headers=headers)
-
-    @staticmethod
-    def get_system_version_errors(parameters, version):
-        """As FHIR's $expand, system-version may name only one version of a source."""
-        value = get(parameters, ExpansionParameters.INCLUDE_SYSTEM)
-        if value is None or value == '':
-            return []
-        if not isinstance(value, str):
-            return ['Must be a comma-separated string of canonical URLs (url|version) or repository version URLs.']
-        unreadable = Expansion.get_unreadable_system_version_entries(value)
-        if unreadable:
-            return [
-                f"Cannot read {entry}. Use at most one | (write a | in a version as %7C) and no NUL character."
-                for entry in unreadable
-            ]
-        conflicts = Expansion.get_system_version_conflicts(
-            value, Expansion.get_system_version_namespace(version.parent_url))
-        return [
-            f"Names more than one version of {repo_url}: {', '.join(entries)}. "
-            "Use only one version of a source in system-version."
-            for repo_url, entries in conflicts.items()
-        ]
 
 
 class CollectionExpansionsView(ExpansionsCSVMixin, CollectionBaseView, ListWithHeadersMixin):
