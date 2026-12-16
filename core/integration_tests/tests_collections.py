@@ -3220,6 +3220,36 @@ class CollectionVersionRetrieveUpdateDestroyViewTest(OCLAPITestCase):
 
         self.assertEqual(response.status_code, 404)
 
+    def test_get_200_include_tasks_and_states_show_its_expansion_build(self):
+        expansion = ExpansionFactory(collection_version=self.collection_v1)
+        if expansion.id == self.collection_v1.id:  # apart, so a lookup by the version's id can't find the build
+            expansion = ExpansionFactory(collection_version=self.collection_v1)
+        self.assertNotEqual(expansion.id, self.collection_v1.id)
+        self.collection_v1.expansion_uri = expansion.uri
+        self.collection_v1.save()
+        build = Task.objects.create(
+            id='task-build', name='core.common.tasks.seed_children_to_expansion', args=[expansion.id, True],
+            state='STARTED', created_by=self.user)
+        # newer builds of other expansions, one whose id is the version's
+        Task.objects.create(
+            id='task-other-build', name='core.common.tasks.seed_children_to_expansion',
+            args=[self.collection_v1.id, True], state='SUCCESS', created_by=self.user)
+        Task.objects.create(
+            id='task-another-build', name='core.common.tasks.seed_children_to_expansion',
+            args=[expansion.id + 1, expansion.id], state='FAILURE', created_by=self.user)
+
+        response = self.client.get(
+            self.collection_v1.uri + '?includeTasks=true&includeStates=true',
+            HTTP_AUTHORIZATION='Token ' + self.token,
+            format='json'
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['tasks']['seeded_concepts']['id'], build.id)
+        self.assertEqual(response.data['tasks']['seeded_mappings']['id'], build.id)
+        self.assertEqual(response.data['states']['seeded_concepts'], 'STARTED')
+        self.assertEqual(response.data['states']['seeded_mappings'], 'STARTED')
+
     def test_put_200(self):
         self.assertEqual(self.collection.versions.count(), 2)
         self.assertIsNone(self.collection_v1.external_id)
