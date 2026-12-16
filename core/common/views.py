@@ -478,7 +478,7 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
             clean_val = val.strip('\"').strip('\'')
             if attr == 'retired':  # indexed as 'true'/'false'; other spellings read as the retired rule reads them
                 clean_val = 'true' if clean_val in TRUTHY else 'false' if clean_val in FALSY else clean_val
-            return Q('term', **{attr: clean_val})
+            return self.get_filter_field_criterion(attr, clean_val, lambda field, value: Q('term', **{field: value}))
 
         def get_query(attr, val):
             """
@@ -496,7 +496,9 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
                 queries = []
                 for _val in vals:
                     clean_val = _val.strip('\"').strip('\'').rstrip('*')
-                    queries.append(Q('regexp', **{regexp_field: {'value': f"{re.escape(clean_val)}.*"}}))
+                    queries.append(self.get_filter_field_criterion(
+                        regexp_field, clean_val,
+                        lambda field, value: Q('regexp', **{field: {'value': f"{re.escape(value)}.*"}})))
             else:
                 queries = [
                     get_query_criteria(attr, _val) for _val in vals
@@ -626,6 +628,24 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
                     field, False) or merged_filters.get(field.replace('_text.keyword', ''))
                 faceted_filters[field] = query_value.split(',') if split else query_value
         return faceted_filters
+
+    def get_filter_field(self, attr):
+        """The lowercase-normalized keyword field a filter on attr queries in place of attr, if es_fields names one."""
+        return get(self, f'es_fields.{attr}.filter_field') if isinstance(attr, str) and '.' not in attr else None
+
+    def get_filter_field_criterion(self, attr, value, build):
+        """
+        build(attr, value), or when es_fields names a filter field for attr, build() on it with the value as given
+        (the field holds the value as the API returns it; ES lowercases both with the field's normalizer), falling
+        back to build(attr, value) on a doc indexed before that field was (so lacking it).
+        """
+        filter_field = self.get_filter_field(attr)
+        if not filter_field:
+            return build(attr, value)
+        return Q('bool', should=[
+            build(filter_field, value),
+            Q('bool', must=[build(attr, value)], must_not=[Q('exists', field=filter_field)])
+        ])
 
     def get_faceted_fields(self):
         es_fields = get(self, 'es_fields', {})
