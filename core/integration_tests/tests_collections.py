@@ -20,15 +20,18 @@ from rest_framework.exceptions import ErrorDetail
 
 from core.collections.constants import REFERENCE_VERSION_NOT_HELD, REFERENCE_EXCLUDED_BY_PARAMETERS, \
     REFERENCE_FOUND_NOTHING, REFERENCE_FILTER_NOT_APPLIED, REFERENCE_VALUESET_NOT_FOUND, \
-    REFERENCE_VALUESET_NOT_EXPANDED, RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD
+    REFERENCE_VALUESET_NOT_EXPANDED, RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD, \
+    EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT, VERSION_EXPANSION_NOT_AN_OBJECT, VERSION_SEED_PENDING, \
+    EXPANSION_PARAMETERS_FROM_NOT_FOUND, EXPANSION_PARAMETERS_FROM_PROCESSING, EXPANSION_PARAMETERS_FROM_FAILED
 from core.collections.models import CollectionReference, Collection, Expansion, default_expansion_parameters
 from core.collections.serializers import CollectionVersionExportSerializer, CollectionReferenceDetailSerializer, \
     CollectionVersionDetailSerializer
-from core.collections.tests.factories import OrganizationCollectionFactory, UserCollectionFactory, ExpansionFactory
+from core.collections.tests.factories import OrganizationCollectionFactory, UserCollectionFactory, ExpansionFactory, \
+    build_with_lock
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
 from core.common.tasks import export_collection, delete_s3_objects, add_references, \
     update_collection_active_concepts_count, update_collection_active_mappings_count, seed_children_to_expansion, \
-    readd_references_to_expansion_on_references_removal
+    readd_references_to_expansion_on_references_removal, collection_version_compare
 from core.common.tests import OCLAPITestCase
 from core.integration_tests.tests_access_control import PrivateHeadVersionAccessMixin
 from core.common.utils import drop_version, get_export_key_pattern, write_export_file, \
@@ -4348,7 +4351,10 @@ class CollectionVersionListViewTest(OCLAPITestCase):
 
     def test_post_409_released_with_an_expansion_to_build(self):
         for released in [True, 'true']:
-            for payload in [{}, {'autoexpand': True}, {'expansion': 'lock'}, {'expansion': 'latest'}]:
+            for payload in [
+                    {}, {'autoexpand': True}, {'expansion': {'mnemonic': 'e1', 'parameters': {}}},
+                    {'expansion': {'mnemonic': 'e1', 'parameters_from': 'HEAD'}}, {'expansion': 'lock'},
+                    {'expansion': 'latest'}]:
                 with self.subTest(released=released, payload=payload):
                     response = self.post_version('v1', released=released, **payload)
 
@@ -4358,7 +4364,8 @@ class CollectionVersionListViewTest(OCLAPITestCase):
 
     def test_post_201_released_with_no_expansion_to_build(self):
         for version, payload in [
-                ('v1', {'expansion': 'none'}), ('v2', {'autoexpand': False}), ('v3', {'autoexpand': 'False'})]:
+                ('v1', {'expansion': None, 'autoexpand': False}), ('v2', {'autoexpand': False}),
+                ('v3', {'autoexpand': 'False'}), ('v4', {'expansion': 'none'})]:
             with self.subTest(payload=payload):
                 response = self.post_version(version, released=True, **payload)
 
@@ -4368,58 +4375,192 @@ class CollectionVersionListViewTest(OCLAPITestCase):
                 self.assertIs(created.autoexpand, False)
                 self.assertFalse(created.expansions.exists())
 
-    def test_post_201_expansion_choice(self):
-        seed_from_head = Collection.seed_from_head_expansion
-        cases = [
-            (True, None, None, 'lock', True), (True, None, True, 'lock', True), (True, None, False, None, False),
-            (True, 'lock', None, 'lock', True), (True, 'latest', None, 'latest', True),
-            (True, 'none', None, None, False), (False, None, None, None, True),
-            (False, None, True, None, True), (False, None, False, None, False),
-            (False, 'lock', None, None, True), (False, 'latest', None, None, True),
-            (False, 'none', None, None, False),
-        ]
-        for index, (is_locked, choice, autoexpand, built, expands) in enumerate(cases):
-            with self.subTest(is_locked=is_locked, choice=choice, autoexpand=autoexpand), \
-                    patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=is_locked), \
-                    patch.object(
-                        Collection, 'seed_from_head_expansion', autospec=True, side_effect=seed_from_head
-                    ) as seed_mock:
-                payload = {'expansion': choice} if choice else {}
-                if autoexpand is not None:
-                    payload['autoexpand'] = autoexpand
-                response = self.post_version(f'v{index}', **payload)
+    def test_post_201_with_an_expansion_is_as_the_version_then_the_expansion(self):
+        """Two calls give what one gives: the first expansion made on a version with no default becomes it, and
+        parameters_from HEAD, with a system-version sent beside it, resolves the same in the request either way"""
+        Expansion.objects.filter(id=self.expansion.id).update(parameters={'activeOnly': True})
+        expansion = {'mnemonic': 'e1', 'parameters_from': 'HEAD',
+                     'parameters': {'system-version': 'http://example.org/cs|1.0'}}
 
-                self.assertEqual(response.status_code, 201)
-                version = self.collection.versions.get(version=f'v{index}')
-                if built:
-                    seed_mock.assert_called_once_with(version, lock=built == 'lock')
-                else:
-                    seed_mock.assert_not_called()
-                self.assertEqual(version.autoexpand, expands)
-                self.assertEqual(version.references.count(), 1)
-                if expands:
-                    self.assertEqual(version.expansions.count(), 1)
-                    self.assertEqual(version.expansion.concepts.count(), 1)
-                else:
-                    self.assertEqual(version.expansions.count(), 0)
-                    self.assertIsNone(version.expansion_uri)
-
-    def test_post_201_defaults_to_latest_without_head_expansion(self):
-        Collection.objects.filter(id=self.collection.id).update(expansion_uri=None)
-
-        with patch.object(Collection, 'seed_from_head_expansion', autospec=True, return_value=True) as seed_mock:
-            response = self.post_version('v1')
+        response = self.post_version('v1', expansion=expansion)
 
         self.assertEqual(response.status_code, 201)
-        seed_mock.assert_called_once_with(self.collection.versions.get(version='v1'), lock=False)
-
-    def test_post_400_expansion_choice_invalid(self):
+        self.assertEqual(self.post_version('v2', autoexpand=False).status_code, 201)
+        two_step = self.collection.versions.get(version='v2')
+        self.assertFalse(two_step.expansions.exists())
         response = self.client.post(
-            self.collection.uri + 'versions/', {'id': 'v1', 'description': 'version1', 'expansion': 'rebuild'},
-            HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+            two_step.uri + 'expansions/', expansion, HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+        self.assertEqual(response.status_code, 201)
+
+        one_step = self.collection.versions.get(version='v1')
+        two_step.refresh_from_db()
+        for version in (one_step, two_step):
+            with self.subTest(version=version.version):
+                self.assertEqual(version.expansion_uri, version.uri + 'expansions/e1/')
+                self.assertEqual(list(version.expansions.values_list('mnemonic', flat=True)), ['e1'])
+                self.assertFalse(version.expansion.is_automatic)
+                self.assertEqual(
+                    version.expansion.parameters, {'activeOnly': True, 'system-version': 'http://example.org/cs|1.0'})
+        self.assertEqual(one_step.expansion.built_with, two_step.expansion.built_with)
+        self.assertEqual(
+            list(one_step.expansion.concepts.values_list('id', flat=True)),
+            list(two_step.expansion.concepts.values_list('id', flat=True)))
+        self.assertEqual(one_step.expansion.concepts.count(), 1)
+
+    def test_post_the_version_then_its_expansion_gives_the_changelog_one_call_gives(self):
+        """The seed compares a version made with no expansion at once; its first default, made later, compares it
+        again from what that holds"""
+        def compare_now(job, args, **_):
+            if job is collection_version_compare:
+                Collection.save_changelog_and_comparison(*args[:2])
+
+        self.assertEqual(self.post_version('v1', expansion={'mnemonic': 'e1', 'parameters': {}}).status_code, 201)
+        v1 = self.collection.versions.get(version='v1')
+        self.assertEqual(v1.expansion.concepts.count(), 1)
+        with patch.object(Task, 'queue_on_commit', side_effect=compare_now):
+            self.assertEqual(self.post_version('v2', autoexpand=False).status_code, 201)
+            v2 = self.collection.versions.get(version='v2')
+            self.assertTrue(v2.compares_now)  # as its seed (exporting, outside TEST_MODE) compares it
+            stale = Collection.save_changelog_and_comparison(v1.uri, v2.uri)
+            self.assertEqual(stale.comparison['concepts']['removed']['total'], 1)  # it has no default yet
+
+            response = self.client.post(
+                v2.uri + 'expansions/', {'mnemonic': 'e1', 'parameters': {}},
+                HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+        self.assertEqual(response.status_code, 201)
+        v2.refresh_from_db()
+        self.assertEqual(v2.expansion.concepts.count(), 1)
+        changelog = VersionChangelog.objects.get(version1_url=v1.uri, version2_url=v2.uri)
+        self.assertNotEqual(changelog.id, stale.id)
+        self.assertEqual(changelog.comparison['meta']['version2']['concepts'], 1)
+        self.assertEqual(
+            (changelog.comparison['concepts']['removed'], changelog.comparison['concepts']['same_total']), (0, 1))
+
+    def test_put_a_version_s_default_compares_its_changelog_again(self):
+        self.assertEqual(self.post_version('v1', expansion={'mnemonic': 'e1', 'parameters': {}}).status_code, 201)
+        self.assertEqual(self.post_version('v2', expansion={'mnemonic': 'e1', 'parameters': {}}).status_code, 201)
+        v1, v2 = self.collection.versions.get(version='v1'), self.collection.versions.get(version='v2')
+        Collection.save_changelog_and_comparison(v1.uri, v2.uri)
+        ExpansionFactory(collection_version=v2, mnemonic='e2')  # holds nothing
+        with patch.object(Task, 'queue_on_commit') as queue_on_commit:
+            response = self.client.put(
+                v2.uri, {'expansion_url': v2.uri + 'expansions/e2/'}, HTTP_AUTHORIZATION='Token ' + self.token,
+                format='json')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(VersionChangelog.objects.filter(version2_url=v2.uri).exists())
+        self.assertFalse(VersionChecksumMap.objects.filter(version_url=v2.uri).exists())
+        self.assertEqual(
+            [call.args[1][:2] for call in queue_on_commit.call_args_list if call.args[0] is collection_version_compare],
+            [(v1.uri, v2.uri)])
+
+    def test_post_400_with_an_expansion_whose_version_parameter_is_not_readable_entries(self):
+        for key, value in (
+                ('default-valueset-version', ['http://a.org/vs|1.0']),
+                ('wildcard-system-version', 'http://a.org/cs|1|2'),
+                ('force-system-version', 'http://a.org/cs|1.0,http://a.org/cs|2.0')):
+            with self.subTest(key=key):
+                response = self.post_version('v1', expansion={'mnemonic': 'e1', 'parameters': {key: value}})
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(list(response.data['expansion']['parameters']), [key])
+                self.assertFalse(self.collection.versions.filter(version='v1').exists())
+
+    def test_post_201_without_an_expansion_builds_the_automatic_one(self):
+        response = self.post_version('v1')
+
+        self.assertEqual(response.status_code, 201)
+        version = self.collection.versions.get(version='v1')
+        self.assertTrue(version.autoexpand)
+        self.assertEqual(version.references.count(), 1)
+        self.assertEqual(version.expansions.count(), 1)
+        self.assertEqual(version.expansion.mnemonic, 'autoexpand-v1')
+        self.assertTrue(version.expansion.is_automatic)
+        self.assertEqual(version.expansion.concepts.count(), 1)
+
+    def test_post_201_with_an_expansion_from_heads_parameters(self):
+        self.expansion.parameters = {'activeOnly': True, 'includeDesignations': False}
+        self.expansion.save()
+
+        response = self.post_version(
+            'v1', expansion={'mnemonic': 'e1', 'parameters_from': 'HEAD', 'parameters': {'activeOnly': False}})
+
+        self.assertEqual(response.status_code, 201)
+        version = self.collection.versions.get(version='v1')
+        self.assertEqual(version.expansion.mnemonic, 'e1')
+        self.assertEqual(version.expansion.parameters['activeOnly'], False)
+        self.assertEqual(version.expansion.parameters['includeDesignations'], False)
+
+    def test_post_400_expansion_from_head_without_a_default(self):
+        Collection.objects.filter(id=self.collection.id).update(expansion_uri=None)
+
+        response = self.post_version('v1', expansion={'mnemonic': 'e1', 'parameters_from': 'HEAD'})
 
         self.assertEqual(response.status_code, 400)
-        self.assertIn('expansion', response.data)
+        self.assertEqual(
+            response.data, {'expansion': {'parameters_from': [EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT]}})
+        self.assertEqual(self.collection.versions.count(), 1)
+
+    def test_post_400_expansion_invalid(self):
+        for expansion in ['rebuild', ['e1'], {'mnemonic': 'e1'}]:
+            with self.subTest(expansion=expansion):
+                response = self.post_version('v1', expansion=expansion)
+
+                self.assertEqual(response.status_code, 400)
+                self.assertIn('expansion', response.data)
+                self.assertEqual(self.collection.versions.count(), 1)
+
+        response = self.post_version('v1', expansion='rebuild')
+        self.assertEqual(response.data, {'expansion': [VERSION_EXPANSION_NOT_AN_OBJECT]})
+
+    def test_post_400_expansion_extras_that_are_not_an_object(self):
+        for extras in [['x'], 'x', 1]:
+            with self.subTest(extras=extras):
+                response = self.post_version(
+                    'v1', expansion={'mnemonic': 'e1', 'parameters_from': 'HEAD', 'extras': extras})
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data, {'expansion': {'extras': ['Must be an object.']}})
+                self.assertEqual(self.collection.versions.count(), 1)
+
+    def test_post_201_deprecated_expansion_choices(self):
+        self.expansion.parameters = {'activeOnly': True}
+        self.expansion.save()
+
+        for version, choice in (('v1', 'none'), ('v2', 'latest'), ('v3', 'lock')):
+            with self.subTest(choice=choice):
+                response = self.post_version(version, expansion=choice)
+
+                self.assertEqual(response.status_code, 201)
+                created = self.collection.versions.get(version=version)
+                self.assertEqual(created.references.count(), 1)
+                if choice == 'none':
+                    self.assertFalse(created.autoexpand)
+                    self.assertFalse(created.expansions.exists())
+                    continue
+                self.assertTrue(created.autoexpand)
+                self.assertEqual(list(created.expansions.values_list('mnemonic', flat=True)), [f'autoexpand-{version}'])
+                self.assertTrue(created.expansion.is_automatic)
+                self.assertEqual(created.expansion.concepts.count(), 1)
+                # lock: HEAD's parameters, as parameters_from HEAD gives them; latest: the default ones
+                self.assertIs(bool(created.expansion.parameters.get('activeOnly')), choice == 'lock')
+
+    def test_post_201_deprecated_lock_without_a_head_default_builds_the_automatic_one(self):
+        Collection.objects.filter(id=self.collection.id).update(expansion_uri=None)
+
+        response = self.post_version('v1', expansion='lock')
+
+        self.assertEqual(response.status_code, 201)
+        version = self.collection.versions.get(version='v1')
+        self.assertTrue(version.expansion.is_automatic)
+        self.assertEqual(version.expansion.mnemonic, 'autoexpand-v1')
+
+    def test_post_400_expansion_named_as_the_versions_automatic_one(self):
+        response = self.post_version('v1', expansion={'mnemonic': 'autoexpand-v1', 'parameters': {}})
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('mnemonic', response.data['expansion'])
         self.assertEqual(self.collection.versions.count(), 1)
 
     def test_post_201_uses_head_name_when_older_version_exists(self):
@@ -5572,11 +5713,9 @@ class CollectionVersionExpansionViewTest(OCLAPITestCase):
         locked, locked_concept = valueset_release(valueset, 'v1')
         lock_valueset(self.collection, self.expansion_default, locked)
         token = self.collection.created_by.get_token()
-        response = self.client.post(
-            self.collection.url + 'versions/', {'id': 'r1', 'description': 'r1', 'expansion': 'lock'},
-            HTTP_AUTHORIZATION='Token ' + token, format='json')
-        self.assertEqual(response.status_code, 201)
-        version = self.collection.versions.get(version='r1')
+        version = OrganizationCollectionFactory(
+            organization=self.collection.organization, mnemonic=self.collection.mnemonic, version='r1')
+        build_with_lock(version)
         self.assertEqual(list(version.expansion.concepts.all()), [locked_concept])
         valueset_release(valueset, 'v2')
 
@@ -5590,20 +5729,23 @@ class CollectionVersionExpansionViewTest(OCLAPITestCase):
     @patch('core.common.tasks.export_collection')
     def test_get_shows_how_version_create_built_the_expansion(self, _):
         token = self.collection.created_by.get_token()
-        for version, choice in (('r1', 'lock'), ('r2', 'latest')):
+        locked = OrganizationCollectionFactory(
+            organization=self.collection.organization, mnemonic=self.collection.mnemonic, version='r1')
+        build_with_lock(locked)
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=True):
             response = self.client.post(
-                self.collection.url + 'versions/', {'id': version, 'description': version, 'expansion': choice},
+                self.collection.url + 'versions/', {'id': 'r2', 'description': 'r2'},
                 HTTP_AUTHORIZATION='Token ' + token, format='json')
-            self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.status_code, 201)
 
-        for version, choice in (('r1', 'lock'), ('r2', 'latest')):
+        for version, built_with in (('r1', 'lock'), ('r2', 'latest')):
             expansion = self.collection.versions.get(version=version).expansion
             response = self.client.get(expansion.url, HTTP_AUTHORIZATION='Token ' + token)
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.data['built_with'], choice)
+            self.assertEqual(response.data['built_with'], built_with)
             response = self.client.get(
                 expansion.collection_version.uri + 'expansions/', HTTP_AUTHORIZATION='Token ' + token)
-            self.assertEqual([item['built_with'] for item in response.data], [choice])
+            self.assertEqual([item['built_with'] for item in response.data], [built_with])
 
         # an expansion made on its own records no choice, and a client can't set one: it changes what a rebuild keeps
         response = self.client.get(self.expansion.url, HTTP_AUTHORIZATION='Token ' + token)
@@ -5650,6 +5792,217 @@ class CollectionVersionExpansionsViewTest(OCLAPITestCase):
         self.collection.refresh_from_db()
         self.assertEqual(self.collection.expansions.count(), 1)
         self.assertIsNotNone(self.collection.expansion_uri)
+
+    def test_post_parameters_from_head(self):
+        default = ExpansionFactory(
+            collection_version=self.collection, mnemonic='e0', parameters={'activeOnly': True, 'filter': 'abc'})
+        self.collection.expansion_uri = default.uri
+        self.collection.save()
+        version = OrganizationCollectionFactory(
+            organization=self.collection.organization, mnemonic=self.collection.mnemonic, version='v1')
+
+        response = self.client.post(
+            version.uri + 'expansions/', {'mnemonic': 'e1', 'parameters_from': 'HEAD', 'parameters': {'filter': ''}},
+            HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+        self.assertEqual(response.status_code, 201)
+        self.assertNotIn('parameters_from', response.data)
+        expansion = version.expansions.get(mnemonic='e1')
+        self.assertEqual(expansion.parameters['activeOnly'], True)
+        self.assertEqual(expansion.parameters['filter'], '')
+
+    def head_default(self, **kwargs):
+        default = ExpansionFactory(collection_version=self.collection, mnemonic='e0', **kwargs)
+        Collection.objects.filter(id=self.collection.id).update(expansion_uri=default.uri)
+        self.collection.refresh_from_db()
+        return default
+
+    def post_from(self, version, parameters_from, parameters=None, mnemonic='e1'):
+        body = {'mnemonic': mnemonic, 'parameters_from': parameters_from, **(
+            {'parameters': parameters} if parameters is not None else {})}
+        return self.client.post(
+            version.uri + 'expansions/', body, HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+    def new_version(self, version='v1'):
+        return OrganizationCollectionFactory(
+            organization=self.collection.organization, mnemonic=self.collection.mnemonic, version=version)
+
+    def test_post_parameters_from_head_merge_a_version_parameter_entry_by_entry(self):
+        self.head_default(parameters={
+            'system-version': 'http://a.org/cs|1.0,http://b.org/cs|2.0',
+            'default-valueset-version': 'http://a.org/vs|1.0,http://b.org/vs|2.0'})
+        version = self.new_version()
+
+        response = self.post_from(version, 'HEAD', {
+            'system-version': 'http://a.org/cs|1.1', 'default-valueset-version': 'http://b.org/vs|2.1'})
+
+        self.assertEqual(response.status_code, 201)
+        parameters = version.expansions.get(mnemonic='e1').parameters
+        self.assertEqual(parameters['system-version'], 'http://a.org/cs|1.1,http://b.org/cs|2.0')
+        self.assertEqual(parameters['default-valueset-version'], 'http://b.org/vs|2.1,http://a.org/vs|1.0')
+
+    def test_post_parameters_from_a_version_or_an_expansion_of_the_same_collection(self):
+        head_default = self.head_default(parameters={'activeOnly': True})
+        other = ExpansionFactory(collection_version=self.collection, mnemonic='e2', parameters={'filter': 'abc'})
+        release = self.new_version('v0')
+        version = self.new_version()
+
+        response = self.post_from(version, release.uri)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data, {'parameters_from': [f'{release.uri} has no default expansion to take '
+                                                             'parameters from.']})
+        release_default = ExpansionFactory(collection_version=release, mnemonic='r0', parameters={'filter': 'xyz'})
+        Collection.objects.filter(id=release.id).update(expansion_uri=release_default.uri)
+
+        for mnemonic, parameters_from, expected in (
+                ('e1', release.uri, {'filter': 'xyz'}), ('e2', release.uri.rstrip('/'), {'filter': 'xyz'}),
+                ('e3', other.uri, {'filter': 'abc'}), ('e4', self.collection.uri, {'activeOnly': True}),
+                ('e5', head_default.uri, {'activeOnly': True})):
+            with self.subTest(parameters_from=parameters_from):
+                response = self.post_from(version, parameters_from, mnemonic=mnemonic)
+
+                self.assertEqual(response.status_code, 201, response.data)
+                self.assertEqual(version.expansions.get(mnemonic=mnemonic).parameters, expected)
+
+        elsewhere = ExpansionFactory(collection_version=OrganizationCollectionFactory(), mnemonic='x0')
+        for parameters_from in (elsewhere.uri, elsewhere.collection_version.uri, 'v0', 'latest'):
+            with self.subTest(parameters_from=parameters_from):
+                response = self.post_from(version, parameters_from, mnemonic='e9')
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data, {'parameters_from': [EXPANSION_PARAMETERS_FROM_NOT_FOUND]})
+
+    def test_post_parameters_from_one_being_built_409_or_whose_build_failed_400(self):
+        default = self.head_default(parameters={'activeOnly': True}, is_processing=True)
+        version = self.new_version()
+
+        response = self.post_from(version, 'HEAD')
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.data, {'detail': EXPANSION_PARAMETERS_FROM_PROCESSING.format(default.uri)})
+        Expansion.objects.filter(id=default.id).update(is_processing=False, build_failed_at=timezone.now())
+
+        response = self.post_from(version, 'HEAD')
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data, {'parameters_from': [EXPANSION_PARAMETERS_FROM_FAILED.format(default.uri)]})
+        self.assertFalse(version.expansions.exists())
+
+    def test_post_parameters_from_head_leave_out_a_key_no_longer_accepted_and_check_what_they_give(self):
+        self.head_default(parameters={'activeOnly': True, 'versionsMatch': True})  # FHIR's rules are off
+        version = self.new_version()
+
+        response = self.post_from(version, 'HEAD')
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(version.expansions.get(mnemonic='e1').parameters, {'activeOnly': True})
+
+        Expansion.objects.filter(mnemonic='e0').update(parameters={'system-version': 'http://a.org/cs|1|2'})
+        response = self.post_from(version, 'HEAD', mnemonic='e2')
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('system-version', response.data['parameters'])
+
+    def test_post_version_parameters_that_are_not_readable_entries_400(self):
+        version = self.new_version()
+        for key, value in (
+                ('default-valueset-version', ['http://a.org/vs|1.0']),
+                ('wildcard-system-version', 'http://a.org/cs|1|2'),
+                ('force-system-version', 'http://a.org/cs|1.0,http://a.org/cs|2.0'), ('system-version', 7)):
+            with self.subTest(key=key):
+                response = self.client.post(
+                    version.uri + 'expansions/', {'mnemonic': 'e1', 'parameters': {key: value}},
+                    HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(list(response.data['parameters']), [key])
+                self.assertFalse(version.expansions.exists())
+
+    def test_post_the_first_expansion_of_a_version_with_no_default_becomes_it(self):
+        version = self.new_version()
+        version.autoexpand = False
+        version.save()
+
+        response = self.client.post(
+            version.uri + 'expansions/', {'mnemonic': 'e1', 'parameters': {}},
+            HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+        self.assertEqual(response.status_code, 201)
+        version.refresh_from_db()
+        self.assertEqual(version.expansion_uri, version.uri + 'expansions/e1/')
+        response = self.client.post(
+            version.uri + 'expansions/', {'mnemonic': 'e2', 'parameters': {}},
+            HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+        self.assertEqual(response.status_code, 201)
+        version.refresh_from_db()
+        self.assertEqual(version.expansion_uri, version.uri + 'expansions/e1/')
+
+    def test_post_409_until_the_versions_seed_has_copied_its_references(self):
+        version = OrganizationCollectionFactory(
+            organization=self.collection.organization, mnemonic=self.collection.mnemonic, version='v1')
+        # a source version's seed, with the same id, doesn't hold it back
+        Task.new(user=self.collection.created_by, name='seed_children_to_new_version',
+                 args=['source', version.id, True, False])
+        self.assertEqual(self.post_expansion(version.uri, 'e0').status_code, 201)
+        task = Task.new(
+            user=self.collection.created_by, name='seed_children_to_new_version',
+            args=['collection', version.id, True, False])
+
+        response = self.post_expansion(version.uri, 'e1')
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.data, {'detail': VERSION_SEED_PENDING})
+        self.assertFalse(version.expansions.filter(mnemonic='e1').exists())
+
+        for state in ('STARTED', 'SUCCESS'):
+            Task.objects.filter(id=task.id).update(state=state)
+            response = self.post_expansion(version.uri, 'e1')
+        self.assertEqual(response.status_code, 201)
+        # another version's seed, or HEAD's, doesn't hold it back
+        Task.new(user=self.collection.created_by, name='seed_children_to_new_version',
+                 args=['collection', self.collection.id + 10000, True, False])
+        self.assertEqual(self.post_expansion(self.collection.url + 'HEAD/', 'e2').status_code, 201)
+
+    def test_post_parameters_from_head_without_a_default_400(self):
+        for body in [{'mnemonic': 'e1', 'parameters_from': 'HEAD'},
+                     {'mnemonic': 'e1', 'parameters_from': 'HEAD', 'parameters': {'activeOnly': True}}]:
+            with self.subTest(body=body):
+                response = self.client.post(
+                    self.collection.url + 'HEAD/expansions/', body, HTTP_AUTHORIZATION='Token ' + self.token,
+                    format='json')
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(
+                    response.data, {'parameters_from': [EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT]})
+                self.assertFalse(self.collection.expansions.exists())
+
+    def test_post_extras_that_are_not_an_object_400(self):
+        for extras in [['x'], 'x', 1]:
+            with self.subTest(extras=extras):
+                response = self.client.post(
+                    self.collection.url + 'HEAD/expansions/', {'mnemonic': 'e1', 'parameters': {}, 'extras': extras},
+                    HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data, {'extras': ['Must be an object.']})
+                self.assertFalse(self.collection.expansions.filter(mnemonic='e1').exists())
+
+        for mnemonic, extras in (('e1', None), ('e2', {'note': 'x'})):
+            with self.subTest(extras=extras):
+                body = {'mnemonic': mnemonic, 'parameters': {}, 'extras': extras}
+                response = self.client.post(
+                    self.collection.url + 'HEAD/expansions/', body, HTTP_AUTHORIZATION='Token ' + self.token,
+                    format='json')
+
+                self.assertEqual(response.status_code, 201)
+
+    def test_post_parameters_from_anything_but_this_collection_s_versions_or_expansions_400(self):
+        response = self.client.post(
+            self.collection.url + 'HEAD/expansions/', {'mnemonic': 'e1', 'parameters_from': 'v1'},
+            HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data, {'parameters_from': [EXPANSION_PARAMETERS_FROM_NOT_FOUND]})
 
     def post_expansion(self, version_url, mnemonic):
         return self.client.post(
