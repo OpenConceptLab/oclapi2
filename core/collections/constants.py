@@ -76,10 +76,12 @@ RELEASE_WAITS_FOR_REBUILD = "This version's expansion failed to build. Rebuild i
 EXPANSION_MNEMONIC_TAKEN = "This collection version already has an expansion with mnemonic '{}'."
 EXPANSION_MNEMONIC_RESERVED = "'{}' is the mnemonic of this collection version's automatic expansion. Use another one."
 EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT = "HEAD has no default expansion to take parameters from."
+EXPANSION_PARAMETERS_FROM_VERSION_WITHOUT_DEFAULT = "{} has no default expansion to take parameters from."
+EXPANSION_PARAMETERS_FROM_NOT_FOUND = "Use HEAD, or the URL of a version or an expansion of this collection."
+EXPANSION_PARAMETERS_FROM_PROCESSING = "{} is being built. Take its parameters once it's built."
+EXPANSION_PARAMETERS_FROM_FAILED = "{}'s last build failed. Re-evaluate it before taking its parameters."
 VERSION_EXPANSION_NOT_AN_OBJECT = 'Must be an object, as an expansion create takes: mnemonic, parameters, ' \
     'parameters_from, canonical_url (or, deprecated, one of lock, latest, none).'
-EXPANSION_PARAMETERS_FROM_HEAD_LOST = "Not built: it takes HEAD's default expansion's parameters (parameters_from " \
-    "HEAD), and HEAD has no default expansion. Give HEAD a default expansion, then re-evaluate this expansion."
 VERSION_SEED_PENDING = "This version's references are still being copied from HEAD. Create its expansion once " \
     "they are."
 SOURCE_MAPPINGS = 'sourcemappings'

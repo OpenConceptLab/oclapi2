@@ -92,8 +92,6 @@ class ExpansionDryRun:
         return report, runs
 
     def rebuild(self, expansion):
-        expansion.check_parameters_resolved()
-
         def action():
             _expansion = Expansion.objects.get(id=expansion.id)
             _expansion.seed_children(index=False, force_reevaluate=True)

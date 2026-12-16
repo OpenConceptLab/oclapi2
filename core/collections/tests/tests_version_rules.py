@@ -19,7 +19,7 @@ from core.collections.models import CollectionReference, ExpansionParameters, Ex
     VersionRules
 from core.collections.serializers import ExpansionParametersValidationMixin
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, parameters_from_head
-from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
+from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, HEAD
 from core.common.models import ReferenceResolution
 from core.common.tests import OCLTestCase
 from core.common.utils import is_canonical_uri
@@ -30,6 +30,7 @@ from core.sources.tests.factories import OrganizationSourceFactory
 from core.toggles.models import Toggle
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
 from core.url_registry.factories import OrganizationURLRegistryFactory
+from core.users.models import UserProfile
 from core.users.tests.factories import UserProfileFactory
 
 CODE_SYSTEM = 'http://example.org/CodeSystem/version'
@@ -938,13 +939,49 @@ class ParametersFromHeadTest(VersionRulesTestMixin, OCLTestCase):
     def test_a_wildcard_force_system_version_is_pinned_to_the_version_head_used(self):
         self.assert_pinned('force-system-version', f'{self.source.uri}|1.x', f'{self.source.uri}|1.2.0')
 
-    def test_a_wildcard_parameter_without_the_rules_is_copied_as_written(self):
+    def test_a_wildcard_parameter_without_the_rules_is_pinned_too(self):
         self.reference(system=CODE_SYSTEM)
         self.expand(OFF, **{'system-version': f'{CODE_SYSTEM}|1.x'})
         version = OrganizationCollectionFactory(
             mnemonic=self.collection.mnemonic, organization=self.collection.organization, version='v1')
         expansion = from_head(version)
-        self.assertTrue(expansion.parameters['system-version'].startswith(f'{CODE_SYSTEM}|1.x'))
+        self.assertEqual(expansion.parameters['system-version'], f'{CODE_SYSTEM}|1.2.0')
+
+
+class PreviewPinsTest(VersionRulesTestMixin, OCLTestCase):
+    """A reference's versions read outside a build (the reference preview, the filter checks) use the build's pins"""
+
+    def setUp(self):
+        super().setUp()
+        self.collection.expansion_uri = self.expansion.uri
+        self.collection.save()
+
+    def pin(self, **parameters):
+        Expansion.objects.filter(id=self.expansion.id).update(parameters=parameters)
+        self.collection.refresh_from_db()
+
+    def test_a_wildcard_reference_reads_its_wildcard_system_version_pin_under_the_rules(self):
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.pin(**{'wildcard-system-version': f'{CODE_SYSTEM}|1.0.0'})
+        reference = self.reference(system=CODE_SYSTEM, version='1.x')
+
+        self.assertEqual(CollectionReference.objects.get(id=reference.id).resolve_system_version, self.v100)
+        self.pin()
+        self.assertEqual(CollectionReference.objects.get(id=reference.id).resolve_system_version, self.v120)
+
+    def test_a_value_set_reference_reads_default_valueset_version_without_the_rules(self):
+        value_set = OrganizationCollectionFactory(organization=self.source.organization, canonical_url=VALUE_SET)
+        releases = [OrganizationCollectionFactory(
+            mnemonic=value_set.mnemonic, organization=value_set.organization, version=version, released=True,
+            canonical_url=VALUE_SET) for version in ('1.0.0', '2.0.0')]
+        self.pin(**{'default-valueset-version': f'{VALUE_SET}|1.0.0'})
+        reference = self.reference(system=self.source.uri, valueset=[VALUE_SET])
+
+        self.assertEqual(
+            CollectionReference.objects.get(id=reference.id).resolve_valueset_version(VALUE_SET), releases[0])
+        self.pin()
+        self.assertEqual(
+            CollectionReference.objects.get(id=reference.id).resolve_valueset_version(VALUE_SET), releases[1])
 
 
 class ParametersFromHeadMembersTest(VersionRulesTestMixin, OCLTestCase):
@@ -962,18 +999,47 @@ class ParametersFromHeadMembersTest(VersionRulesTestMixin, OCLTestCase):
         heads = self.expand(ExpansionEvaluation(fhir_rules=fhir_rules), **parameters)
         newer = newer or (lambda version: self.release(version, 'code1'))
         newer('1.3.0')
-        version = OrganizationCollectionFactory(
-            mnemonic=self.collection.mnemonic, organization=self.collection.organization, version='v1')
-        expansion = from_head(version)
+        expansion = self.create_version_from_head()
+        version = expansion.collection_version
         self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), heads)
         newer('1.4.0')
         expansion.add_references(version.references.all(), index=False, is_adding_all=True, force_reevaluate=True)
         self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), heads)
         return heads
 
+    def create_version_from_head(self):
+        """As a client makes it: version create sent the literal parameters_from HEAD payload, its seed run as it
+        runs"""
+        token = UserProfile.objects.get(username='ocladmin').get_token()
+        response = self.client.post(
+            self.collection.uri + 'versions/', {'id': 'v1', 'expansion': {'mnemonic': 'e1', 'parameters_from': HEAD}},
+            HTTP_AUTHORIZATION='Token ' + token, content_type='application/json')
+        self.assertEqual(response.status_code, 201, response.content)
+        return Expansion.objects.get(uri=self.collection.versions.get(version='v1').expansion_uri)
+
     def test_a_versioned_reference(self):
         self.reference(system=CODE_SYSTEM, version='1.0.0')
         self.assertEqual(self.assert_heads_members(True), {'code1', 'code2'})
+
+    def assert_entry_pinned(self, fhir_rules, entry):
+        """HEAD's system-version entry naming no version, or a wildcard: the version keeps what HEAD used (1.2.0),
+        not the releases after it"""
+        self.reference(system=CODE_SYSTEM)
+        self.assertEqual(self.assert_heads_members(fhir_rules, **{'system-version': entry}), self.EVERY_CODE)
+        self.assertEqual(
+            self.collection.versions.get(version='v1').expansion.parameters['system-version'], f'{CODE_SYSTEM}|1.2.0')
+
+    def test_a_bare_system_version_entry_is_pinned_to_the_version_head_used(self):
+        self.assert_entry_pinned(True, CODE_SYSTEM)
+
+    def test_a_bare_system_version_entry_is_pinned_without_the_rules_too(self):
+        self.assert_entry_pinned(False, CODE_SYSTEM)
+
+    def test_a_wildcard_system_version_entry_is_pinned_to_the_version_head_used(self):
+        self.assert_entry_pinned(True, f'{CODE_SYSTEM}|1.x')
+
+    def test_a_wildcard_system_version_entry_is_pinned_without_the_rules_too(self):
+        self.assert_entry_pinned(False, f'{CODE_SYSTEM}|1.x')
 
     def test_a_versioned_reference_without_the_rules(self):
         self.reference(system=CODE_SYSTEM, version='1.0.0')

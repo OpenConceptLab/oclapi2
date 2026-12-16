@@ -5,7 +5,7 @@ from collections import Counter
 from functools import reduce
 from operator import or_
 import time
-from contextlib import nullcontext, contextmanager
+from contextlib import nullcontext
 
 from celery.states import SUCCESS, FAILURE, REVOKED, REJECTED
 from dirtyfields import DirtyFieldsMixin
@@ -22,7 +22,6 @@ from elasticsearch_dsl import Q
 from pydash import get, compact, find
 
 from core.collections.constants import (
-    EXPANSION_PARAMETERS_FROM_HEAD_LOST,
     COLLECTION_TYPE, REFERENCE_ALREADY_EXISTS, CONCEPT_FULLY_SPECIFIED_NAME_UNIQUE_PER_COLLECTION_AND_LOCALE,
     CONCEPT_PREFERRED_NAME_UNIQUE_PER_COLLECTION_AND_LOCALE, COLLECTION_VERSION_TYPE,
     REFERENCE_TYPE_CHOICES, CONCEPT_REFERENCE_TYPE, MAPPING_REFERENCE_TYPE, SOURCE_MAPPINGS, SOURCE_TO_CONCEPTS,
@@ -39,7 +38,8 @@ from core.collections.constants import (
     MEMBERSHIP_BATCH_SIZE, PROPAGATED_TYPES,
     RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD, EXPANSION_MNEMONIC_TAKEN,
     EXPANSION_MNEMONIC_RESERVED, EXPANSION_BUILD_QUEUED_IN_TRANSACTION_TOGGLE,
-    EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT)
+    EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT, EXPANSION_PARAMETERS_FROM_VERSION_WITHOUT_DEFAULT,
+    EXPANSION_PARAMETERS_FROM_NOT_FOUND, EXPANSION_PARAMETERS_FROM_PROCESSING, EXPANSION_PARAMETERS_FROM_FAILED)
 from core.collections.evaluation import ExpansionEvaluation, CodeReferenceBatch
 from core.collections import filters as database_filters
 from core.collections.health import SYSTEM_VERSION_PARAMETER_TYPE, get_health_for, may_know_deleted_version
@@ -54,11 +54,12 @@ from core.common.constants import (
     INCLUDE_INVERSE_MAPPINGS_PARAM, INCLUDE_EXTRAS_PARAM,
     CONSECUTIVE_HYPHENS_REGEX)
 from core.common.es import ESScript
+from core.common.exceptions import Http409
 from core.common.models import ConceptContainerModel, BaseResourceModel
 from core.common.search import CustomESSearch
 from core.common.tasks import seed_children_to_expansion, batch_index_resources, index_expansion_concepts, \
     index_expansion_mappings, readd_references_to_expansion_on_references_removal, compute_expansion_health, \
-    refresh_reference_results, job_lock
+    refresh_reference_results, job_lock, collection_version_compare
 from core.common.utils import drop_version, to_owner_uri, generate_temp_version, es_id_in, \
     get_resource_class_from_resource_name, to_snake_case, \
     es_to_pks, id_batches, split_list_by_condition, decode_string, is_canonical_uri, encode_string, \
@@ -435,8 +436,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         return added_references, errors
 
     def seed_references(self):
+        """HEAD's references, copied once: a rerun of its seed finds them already here"""
         head = self.head
-        if head:
+        if head and not self.references.exists():
             for reference in head.references.order_by('id'):
                 # copied, not resolved here: a reference HEAD never resolved stays unresolved
                 new_reference = reference.clone(last_resolved_at=reference.last_resolved_at, collection=self)
@@ -542,18 +544,25 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         if 'created_by_id' not in expansion_data:
             expansion_data['created_by_id'] = self.created_by_id
             expansion_data['updated_by_id'] = self.created_by_id
-        claim_default = should_auto_expand and not self.expansion_uri and \
-            CollectionReference.is_expansion_locked_repo_version_on()
+        # the first made on a version with no default (an automatic one only if it autoexpands) becomes it; the seed's
+        # automatic one also replaces a default not to keep, as a build that was never published
+        may_be_default = should_auto_expand or not is_automatic
+        replaces = self.expansion_uri if is_automatic and should_auto_expand and self.expansion_uri and \
+            self.has_default_to_replace() else None
+        claims = may_be_default and (not self.expansion_uri or bool(replaces))
+        claim_default = claims and CollectionReference.is_expansion_locked_repo_version_on()
         expansion = Expansion.persist(
-            index=index, collection_version=self, sync=sync, claim_default=claim_default, **expansion_data)
+            index=index, collection_version=self, sync=sync, claim_default=claim_default,
+            replaces_default=replaces if claim_default else None, **expansion_data)
 
+        # only its default: a whole-row save would undo an edit made to the version while its references were copied
         if claim_default:
             self.refresh_from_db(fields=['expansion_uri'])
             if self.expansion_uri == expansion.uri:
-                self.save()
-        elif should_auto_expand and not self.expansion_uri:
+                self.save(update_fields=['expansion_uri'])
+        elif claims:
             self.expansion_uri = expansion.uri
-            self.save()
+            self.save(update_fields=['expansion_uri'])
             # a seed that ended before this made it the default stored no health
             if Expansion.objects.filter(id=expansion.id, is_processing=False, health_is_current__isnull=True).exists():
                 # the seed saved what it found (unresolved repositories among it) on its own copy
@@ -562,73 +571,96 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
 
         return expansion
 
+    @property
+    def compares_now(self):
+        """Whether its seed queues its changelog: not while its default expansion is being built, as its members would
+        read as removed and a release keeps what was read. The build queues it once it's ended (queue_changelog)"""
+        return self.is_head or not self.expansion_uri or not Expansion.objects.filter(
+            uri=self.expansion_uri, collection_version_id=self.id, is_processing=True).exists()
+
+    def queue_changelog(self, once=False):
+        """Its changelog against the version before it, if there's one: `once`, only if none was saved yet"""
+        from core.repos.models import VersionChangelog
+        prev_version = None if self.is_head else self.prev_version
+        if not prev_version or (once and VersionChangelog.objects.filter(
+                version1_url=prev_version.uri, version2_url=self.uri).exclude(changelog={}).exists()):
+            return
+        Task.queue_on_commit(
+            collection_version_compare, (prev_version.uri, self.uri, True, 4, 'json', True), user=self.updated_by,
+            persist_args=True)
+
+    def has_default_to_replace(self):
+        """No default, or one not to keep: a build maybe never queued, or an automatic expansion not to reuse. A
+        request-made default that can stand is kept"""
+        default = self.expansion
+        return not default or default.is_build_abandoned or (
+            default.is_auto_generated and not default.is_reusable_as_automatic)
+
     def check_expansion_mnemonic(self, mnemonic):
         """A request can't name an expansion as this version's automatic one"""
         auto_mnemonic = Expansion.get_auto_expand_mnemonic(self.version)
         if mnemonic == auto_mnemonic:
             raise ValidationError({'mnemonic': [EXPANSION_MNEMONIC_RESERVED.format(auto_mnemonic)]})
 
+    @property
+    def owner_url(self):
+        """Its owner's URL: an unsaved version, with no URI yet, takes it from HEAD"""
+        return self.parent_url if self.uri else get(self, 'head.parent_url')
+
     def check_parameters_from(self, parameters_from):
-        """HEAD's default expansion, which parameters_from HEAD takes parameters from: a ValidationError if none"""
-        if parameters_from != HEAD:
+        """The expansion parameters_from names in this collection: HEAD's default expansion, a version's default (by its
+        URL), or an expansion (by its URL). A ValidationError (400) if there's none or its last build failed, Http409
+        while it's being built"""
+        if not parameters_from:
             return None
-        head_expansion = get(self.head, 'expansion')
-        if not head_expansion:
-            raise ValidationError({'parameters_from': [EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT]})
-        return head_expansion
+        head = self.head
+        url = parameters_from if parameters_from == HEAD or parameters_from.endswith('/') else parameters_from + '/'
+        expansion, version = None, None
+        if url in (HEAD, head.uri, f'{head.uri}{HEAD}/'):
+            version = head
+        else:
+            versions = head.active_versions
+            expansion = Expansion.objects.filter(uri=url, collection_version__in=versions).first()
+            version = None if expansion else versions.filter(uri=url).first()
+        if version:
+            expansion = version.expansion if version.expansion_uri else None
+            if not expansion:
+                message = EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT if version.is_head else \
+                    EXPANSION_PARAMETERS_FROM_VERSION_WITHOUT_DEFAULT.format(version.uri)
+                raise ValidationError({'parameters_from': [message]})
+        if not expansion:
+            raise ValidationError({'parameters_from': [EXPANSION_PARAMETERS_FROM_NOT_FOUND]})
+        if expansion.is_processing:
+            raise Http409(EXPANSION_PARAMETERS_FROM_PROCESSING.format(expansion.uri))
+        if expansion.build_failed_at:
+            raise ValidationError({'parameters_from': [EXPANSION_PARAMETERS_FROM_FAILED.format(expansion.uri)]})
+        return expansion
 
     def resolve_expansion_parameters(self, parameters, parameters_from=None):
-        """An expansion create's parameters. parameters_from HEAD: those that recreate HEAD's default expansion
-        (Expansion.get_parameters_to_recreate), resolved now, with any given overriding them"""
-        head_expansion = self.check_parameters_from(parameters_from)
-        if not head_expansion:
+        """An expansion create's parameters. With parameters_from: those that recreate the expansion it names
+        (Expansion.get_parameters_to_recreate), resolved now, without keys no longer accepted, and any given overriding
+        them: a version parameter entry by entry, by the code system or value set each names"""
+        source = self.check_parameters_from(parameters_from)
+        if not source:
             return parameters
-        return {**head_expansion.get_parameters_to_recreate(), **ExpansionParameters.normalize_keys(parameters or {})}
-
-    @property
-    def readable_expansion(self):
-        """Its default expansion, unless it still waits for its parameters_from (pending_parameters_from): its members
-        and parameters are incomplete, so an import reads it as not expanded until that's resolved"""
-        expansion = self.expansion if self.expansion_uri else None
-        return None if get(expansion, 'pending_parameters_from') else expansion
+        inherited = source.get_parameters_to_recreate()
+        unsupported = ExpansionParameters.get_unsupported_keys(inherited)
+        given = ExpansionParameters.normalize_keys(parameters or {})
+        merged = {**{key: value for key, value in inherited.items() if key not in unsupported}, **given}
+        namespace = Expansion.get_system_version_namespace(self.owner_url)
+        for key in ExpansionParameters.ENTRY_MERGED:
+            if key in given and key in inherited:
+                merged[key] = ExpansionParameters.merge_entries(key, inherited[key], given[key], namespace)
+        return merged
 
     def get_legacy_expansion_data(self, choice):
         """What a deprecated version create choice asks for (a request's, or one older code queued): lock, the
-        automatic expansion from HEAD's parameters when HEAD has a default; latest, none and lock without one, the
-        automatic expansion as none sent"""
-        if choice == VERSION_EXPANSION_LOCK and get(self.head, 'expansion'):
-            return {'parameters_from': HEAD, 'automatic': True}
+        automatic expansion with HEAD's parameters resolved now when HEAD has a default; latest, none and lock without
+        one, the automatic expansion as none sent"""
+        head_expansion = get(self.head, 'expansion') if choice == VERSION_EXPANSION_LOCK else None
+        if head_expansion:
+            return {'parameters': head_expansion.get_parameters_to_recreate(), 'automatic': True}
         return None
-
-    @staticmethod
-    @contextmanager
-    def head_snapshot():
-        """One REPEATABLE READ transaction, unless already in one: what's read of HEAD in it is one state of HEAD"""
-        db_connection = transaction.get_connection()
-        is_outermost = not db_connection.in_atomic_block
-        with transaction.atomic():
-            if is_outermost:  # its first statement
-                with db_connection.cursor() as cursor:
-                    cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
-            yield
-
-    def seed_references_and_expansion_parameters(self, expansion_data):
-        """Copies HEAD's references and resolves the expansion's parameters_from HEAD in one snapshot of HEAD (the
-        copy only adds rows). HEAD left with no default: the expansion fails to build, and keeps what it still needs"""
-        expansion_data = dict(expansion_data) if isinstance(expansion_data, dict) else expansion_data
-        parameters_from = expansion_data.pop('parameters_from', None) if expansion_data else None
-        with self.head_snapshot():
-            self.seed_references()
-            if parameters_from:
-                try:
-                    expansion_data['parameters'] = self.resolve_expansion_parameters(
-                        expansion_data.get('parameters'), parameters_from)
-                except ValidationError:  # HEAD lost its default since the request: never built without its parameters
-                    expansion_data['parameters'] = expansion_data.get('parameters') or {}
-                    expansion_data['extras'] = {
-                        **(expansion_data.get('extras') or {}), Expansion.PENDING_PARAMETERS_FROM: parameters_from}
-                    expansion_data['fails_with'] = EXPANSION_PARAMETERS_FROM_HEAD_LOST
-        return expansion_data
 
     def lock_for_new_expansion(self):
         """Holds its row until the transaction ends, so its expansions are made one at a time. An update, not a lock
@@ -717,6 +749,24 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     @cached_property
     def locked_collection_versions(self):
         return self.get_locked_repo_versions('evaluated_collection_versions')
+
+    @property
+    def value_set_version_rules(self):
+        """Its default expansion's (Expansion.value_set_version_rules), read once for each it's given"""
+        expansion_uri, rules = self.__dict__.get('_value_set_version_rules', (None, None))
+        if expansion_uri != self.expansion_uri:
+            rules = get(self.expansion, 'value_set_version_rules')
+            self._value_set_version_rules = (self.expansion_uri, rules)
+        return rules
+
+    @property
+    def wildcard_pins(self):
+        """Its default expansion's (Expansion.wildcard_pins), read once for each it's given"""
+        expansion_uri, pins = self.__dict__.get('_wildcard_pins', (None, {}))
+        if expansion_uri != self.expansion_uri:
+            pins = get(self.expansion, 'wildcard_pins') or {}
+            self._wildcard_pins = (self.expansion_uri, pins)
+        return pins
 
     @property
     def version_rules(self):
@@ -2646,8 +2696,12 @@ class CollectionReference(models.Model):
     @property
     def resolve_system_version(self):
         """The version of its code system it's evaluated in outside a build, as a build of its collection's default
-        expansion would give it: the one a version parameter decides, else its own. A build asks its own rules"""
-        return self.version_rule.version if self.version_rule else self.own_system_version
+        expansion would give it: the one a version parameter decides, a wildcard's pin, else its own"""
+        if self.version_rule:
+            return self.version_rule.version
+        pins = self.collection.wildcard_pins if self.collection_id and self.names_wildcard_version else None
+        pinned = pins.get(self.system_repository) if pins else None
+        return self.get_kept_wildcard_version(pinned[1]) if pinned else self.own_system_version
 
     @cached_property
     def own_system_version(self):
@@ -3012,8 +3066,8 @@ class CollectionReference(models.Model):
                     if version.id in self.viewable_valueset_version_ids and not self._imports.leads_back(version)
                 }
         return {
-            version.id: expansion for version in self.resolve_valueset_versions
-            if version.id in self.viewable_valueset_version_ids and (expansion := version.readable_expansion)
+            version.id: version.expansion for version in self.resolve_valueset_versions
+            if version.expansion_uri and version.id in self.viewable_valueset_version_ids
         }
 
     @cached_property
@@ -3049,7 +3103,7 @@ class CollectionReference(models.Model):
         is_explicit = self.is_explicit_valueset(valueset)
         value_set_versions = self._value_set_versions
         if self._valueset_locks is None and self._imports is None and not value_set_versions and self.collection_id:
-            value_set_versions = get(self.collection.version_rules, 'value_set_versions')
+            value_set_versions = self.collection.value_set_version_rules
         if not is_explicit and value_set_versions:  # by its canonical URL even when that names no version
             alone = version.repository_key if version.id else None  # what the URL names here without a version
             given = value_set_versions.find(alone, VersionRules.canonical_key(url, alone))
@@ -3312,7 +3366,7 @@ class CollectionReference(models.Model):
     def _get_resolved_valueset_versions(self, valueset_version_cache=None, expansion_cache=None):
         """The value set versions its collection version's expansion recorded for it, else resolved now"""
         expansion = self.get_default_expansion(expansion_cache) if self.collection_id else None
-        if expansion and expansion.version_rules and expansion.is_default:
+        if expansion and (expansion.version_rules or expansion.value_set_version_rules) and expansion.is_default:
             valueset_version_cache = None  # resolved by its version parameters, which the cache isn't kept by
         versions = []
         for valueset in self.valueset if isinstance(self.valueset, list) else []:
@@ -3471,8 +3525,6 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     COMPARES_BY_SOURCE = True
     COMPARES_HEAD_AS_NEWEST = False  # an expansion's is_head means it's the default, which can be the older one
     SYSTEM_VERSION_UNRESOLVED_TYPE = SYSTEM_VERSION_PARAMETER_TYPE
-    # in extras: parameters_from it still has to resolve before it's built (pending_parameters_from)
-    PENDING_PARAMETERS_FROM = '__parameters_from'
     REPO_VERSION_RELATIONS = (
         'explicit_source_versions', 'evaluated_source_versions',
         'explicit_collection_versions', 'evaluated_collection_versions'
@@ -3508,7 +3560,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     # the codes in reserved code spaces it holds that no concept defines, when built under FHIR's rules: one entry a
     # code, or one for all of a source version's (core.collections.reserved_members); empty otherwise
     reserved_codes = ArrayField(models.JSONField(), default=list, null=True, blank=True)
-    # lock or latest when version create built it with that choice, so a rebuild repeats how it was built
+    # how it builds outside its parameters, so a rebuild repeats it: lock, made by the old lock seed; latest, any
+    # version's made under the lock toggle (set_built_as_release), under locks, HEAD rows swapped, cascades uncapped
     built_with = models.CharField(
         max_length=10, null=True, blank=True,
         choices=[(choice, choice) for choice in (VERSION_EXPANSION_LOCK, VERSION_EXPANSION_LATEST)])
@@ -4663,15 +4716,45 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             entries.append(f"{lock['repo_url']}|{encode_string(lock['version'], safe='')}")
         return entries
 
+    def pin_floating_entries(self, entries, klass, used, namespace, evaluation):  # pylint: disable=too-many-arguments
+        """Each entry naming no version, or a wildcard, swapped for the version of its repository among `used` (the
+        versions this expansion used) that it resolved to, whichever rules apply, so it doesn't move to a newer one.
+        As it is when it used none: or several, for an entry naming no version"""
+        pinned = []
+        for entry in entries:
+            spec = self.get_floating_spec(entry)
+            if spec is False or is_unreadable_canonical(entry):
+                pinned.append(entry)
+                continue
+            repository = evaluation.repository_of(klass, entry, namespace)
+            candidates = [version for version in used if version.repository_key == repository and (
+                spec is None or version_matches(spec, version.version))] if repository else []
+            pick = candidates[0] if candidates and (spec is not None or len(candidates) == 1) else None
+            pinned.append(self.get_version_entry(pick, namespace, evaluation) if pick else entry)
+        return pinned
+
+    @staticmethod
+    def get_floating_spec(entry):
+        """None for a version parameter entry naming no version, its wildcard for one naming one, else False"""
+        url, named = ExpansionEvaluation.split_version(entry)
+        if named is None and not is_canonical_uri(url):  # an OCL path names its version in the path
+            path = url if url.endswith('/') else url + '/'
+            named = path[len(drop_version(path)):].strip('/') or None
+        if named is None:
+            return None
+        named = decode_string(named)
+        return named if is_version_wildcard(named) else False
+
     def get_locked_system_version_parameter(self, namespace, evaluation):
         """This expansion's system-version, plus each source it locked that the parameter doesn't name yet. Entries
         resolve in the owner's namespace, as the expansion built from them will."""
         from core.sources.models import Source
         value = str(ExpansionParameters.get_system_version(self.parameters) or '')
-        entries = ExpansionParameters.entries_of(value)
+        used = list(self.evaluated_source_versions.order_by('-id'))
+        entries = self.pin_floating_entries(ExpansionParameters.entries_of(value), Source, used, namespace, evaluation)
         named = {evaluation.repository_of(Source, entry, namespace)
                  for entry in entries if not is_unreadable_canonical(entry)} - {None}
-        for version in self.evaluated_source_versions.order_by('-id'):
+        for version in used:
             if version.repository_key not in named:
                 named.add(version.repository_key)
                 entries.append(self.get_version_entry(version, namespace, evaluation))
@@ -4686,9 +4769,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """Its default-valueset-version, plus each value set it locked that the parameter doesn't name yet: both rules
         apply it"""
         value = str(ExpansionParameters.normalize_keys(self.parameters or {}).get(DEFAULT_VALUESET_VERSION) or '')
-        entries = ExpansionParameters.entries_of(value)
+        used = list(self.evaluated_collection_versions.order_by('-id'))
+        entries = self.pin_floating_entries(
+            ExpansionParameters.entries_of(value), Collection, used, namespace, evaluation)
         named = {evaluation.repository_of(Collection, entry, namespace) for entry in entries} - {None}
-        for version in self.evaluated_collection_versions.order_by('-id'):
+        for version in used:
             if version.repository_key not in named:
                 named.add(version.repository_key)
                 entries.append(self.get_version_entry(version, namespace, evaluation))
@@ -4702,9 +4787,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         parameters = ExpansionParameters.normalize_keys(self.parameters or {})
         force, wildcard = (
             str(parameters.get(name) or '') for name in (FORCE_SYSTEM_VERSION, WILDCARD_SYSTEM_VERSION))
+        if not evaluation.fhir_rules:  # before its references are read: a HEAD can have a great many
+            return force, wildcard
         references = [reference for reference in self.collection_version.references.filter(system__isnull=False)
                       if not reference.resource_version]
-        if not evaluation.fhir_rules or not any(reference.names_wildcard_version for reference in references):
+        if not any(reference.names_wildcard_version for reference in references):
             return force, wildcard
         from core.sources.models import Source
         force_entries = ExpansionParameters.entries_of(force)
@@ -5016,9 +5103,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     def persist(cls, index, **kwargs):  # pylint: disable=too-many-locals
         sync = kwargs.pop('sync', False)
         claim_default = kwargs.pop('claim_default', False)
+        replaces_default = kwargs.pop('replaces_default', None)
         auto_mnemonic = kwargs.pop('auto_mnemonic', None)
         force_reevaluate = kwargs.pop('force_reevaluate', False)
-        fails_with = kwargs.pop('fails_with', None)
         expansion = cls(**kwargs)
         expansion.is_automatic = bool(auto_mnemonic)
         expansion.set_built_as_release()
@@ -5045,21 +5132,17 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 expansion.save()
             if claim_default:
                 # before seeding, so the seed knows it builds the version's default expansion
-                Collection.objects.filter(
-                    models.Q(expansion_uri__isnull=True) | models.Q(expansion_uri=''),
-                    id=expansion.collection_version_id
-                ).update(expansion_uri=expansion.uri)
+                unclaimed = models.Q(expansion_uri__isnull=True) | models.Q(expansion_uri='')
+                if replaces_default:
+                    unclaimed |= models.Q(expansion_uri=replaces_default)
+                Collection.objects.filter(unclaimed, id=expansion.collection_version_id).update(
+                    expansion_uri=expansion.uri)
                 expansion.collection_version.refresh_from_db(fields=['expansion_uri'])
 
             task = Task.new(queue='indexing', username=expansion.created_by, name=seed_children_to_expansion.__name__)
             # force_reevaluate only when set: the task's args stay as older code queues and reads them
             args = (expansion.id, index, True) if force_reevaluate else (expansion.id, index)
-            if fails_with:  # recorded as a failed build is, the reason on its build task, which never runs
-                Task.objects.filter(id=task.id).update(
-                    args=list(args), state=FAILURE, error_message=fails_with, finished_at=timezone.now())
-                expansion.record_build_failed()
-                builds_now = False
-            elif not builds_now:
+            if not builds_now:
                 def queue_build():
                     seed_children_to_expansion.apply_async(
                         args, queue=task.queue, task_id=task.id, persist_args=True)
@@ -5251,10 +5334,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             return Source, Collection
         return ()
 
-    def is_parameter_entry_visible(self, entry, klasses, access, namespace, evaluation):  # pylint: disable=too-many-arguments
+    def is_parameter_entry_visible(  # pylint: disable=too-many-arguments
+            self, entry, klasses, access, namespace, evaluation, naming_nothing=None):
         """Whether a reader may see a parameter entry, in any form (url|version, a version in an OCL path, a canonical
         URL): a live version if they can view it, a deleted locked one if they may know it. Anything else only shows
-        to the collection's owner and its organization's members"""
+        to the collection's owner and its organization's members, unless `naming_nothing` says otherwise"""
         try:
             for klass in klasses:
                 url, version = ExpansionEvaluation.split_version(entry)
@@ -5268,7 +5352,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     return may_know_deleted_version(record.get('url'), record.get('public'), access)
         except ValueError:
             pass  # malformed, so the resolver can't read it: not verified
-        return access.is_insider(self.collection_version)
+        return access.is_insider(self.collection_version) if naming_nothing is None else naming_nothing
 
     def get_deleted_lock_record(self, klass, url, version, namespace, evaluation):  # pylint: disable=too-many-arguments
         """The record of the deleted locked version an entry names (deleted_locked_repo_versions), its repository read
@@ -5330,6 +5414,19 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         (core.collections.version_rules): what decides a reference's version, asked outside a build"""
         return VersionRules.of(
             self, ExpansionEvaluation(), system_version_differs=True, falls_back=self.system_versions_that_fall_back)
+
+    @cached_property
+    def wildcard_pins(self):
+        """get_pinned_wildcard_versions, asked outside a build"""
+        return self.get_pinned_wildcard_versions(
+            ExpansionEvaluation(), self.get_system_version_namespace(self.collection_version.parent_url))
+
+    @cached_property
+    def value_set_version_rules(self):
+        """The versions default-valueset-version gives value sets, which a build applies under either rules
+        (VersionRules.value_set_versions_of): asked outside a build, as a build reads them"""
+        rules = self.version_rules
+        return rules.value_set_versions if rules else VersionRules.value_set_versions_of(self, ExpansionEvaluation())
 
     @cached_property
     def built_version_rules(self):
@@ -5396,10 +5493,14 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     def get_unresolved_repo_versions_for(self, user):
         """The unresolved entries as `user` may read them: why a value set couldn't be applied only when they can
         view each version of it this expansion recorded that the entry may name, else it answers as one not found. Ids
-        OCL records for its own checks (UNRESOLVED_ENTRY_IDS) are left out"""
+        OCL records for its own checks (UNRESOLVED_ENTRY_IDS) are left out, and the version parameter's entry that left
+        one unresolved unless they may see it in the parameters (is_parameter_entry_visible)"""
         entries = []
         recorded = None
+        resolution = {}
         for entry in self.unresolved_repo_versions or []:
+            if entry.get('parameter') and not self.is_unresolved_parameter_visible(entry, user, resolution):
+                entry = {key: value for key, value in entry.items() if key != 'parameter'}
             if entry.get('via'):  # met evaluating value sets again: what it is only to a reader who can view them all
                 ids = set(entry.get('via_versions') or [])
                 route = list(Collection.objects.filter(id__in=ids))
@@ -5413,6 +5514,23 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     entry = {key: value for key, value in entry.items() if key != 'reason'}
             entries.append({key: value for key, value in entry.items() if key not in UNRESOLVED_ENTRY_IDS})
         return entries
+
+    def is_unresolved_parameter_visible(self, entry, user, resolution):
+        """Whether `user` may see the version parameter's entry an unresolved entry names: hidden if it names a version
+        they can't view, or a deleted one they may not know. `resolution` holds what's read for the first, for the
+        rest"""
+        from core.collections.health import ValueSetViewAccess
+        if not resolution:
+            resolution.update(
+                access=ValueSetViewAccess(user), evaluation=ExpansionEvaluation(),
+                namespace=self.get_system_version_namespace(self.collection_version.parent_url))
+        access = resolution['access']
+        if access.is_staff:
+            return True
+        klasses = self.get_parameter_repo_classes(
+            DEFAULT_VALUESET_VERSION if entry.get('type') == 'reference.valueset' else SYSTEM_VERSION)
+        return self.is_parameter_entry_visible(
+            entry['parameter'], klasses, access, resolution['namespace'], resolution['evaluation'], naming_nothing=True)
 
     def get_recorded_collection_versions(self):
         return [*self.explicit_collection_versions.all(), *self.evaluated_collection_versions.all()]
@@ -5513,8 +5631,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         version_rules = VersionRules.of(self, evaluation, system_version_differs=True)
         if version_rules:
             kept['evaluated_source_versions'] = set()
-            kept['evaluated_collection_versions'].update(
-                rule.version.id for rule in version_rules.value_set_versions.values() if rule.version)
+        # as a build reads them (add_references): default-valueset-version under either rules, and the versions
+        # wildcard-system-version keeps under FHIR's
+        value_set_versions = version_rules.value_set_versions if version_rules else \
+            VersionRules.value_set_versions_of(self, evaluation)
+        kept['evaluated_collection_versions'].update(
+            rule.version.id for rule in (value_set_versions or {}).values() if rule.version)
+        pinned_wildcards = self.get_pinned_wildcard_versions(evaluation, default_namespace)
         wildcard_picks = None  # a lock-built expansion's, read when a wildcard reference needs them
         resolved = {}
 
@@ -5564,7 +5687,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     kept['evaluated_source_versions'].add(rule.version.id)
                 continue
             version = resolve(Source, reference.system, namespace, reference.version or None)
-            if self.built_with == VERSION_EXPANSION_LOCK and reference.names_wildcard_version and evaluation.fhir_rules:
+            pinned = pinned_wildcards.get(reference.system_repository) if reference.names_wildcard_version and \
+                evaluation.fhir_rules else None
+            if pinned:  # the version it keeps, else none: never a newer one
+                version = reference.get_kept_wildcard_version(pinned[1])
+            elif self.built_with == VERSION_EXPANSION_LOCK and reference.names_wildcard_version and \
+                    evaluation.fhir_rules:
                 if wildcard_picks is None:
                     wildcard_picks = list(self.explicit_source_versions.filter(is_active=True))
                 version = reference.get_kept_wildcard_version(wildcard_picks) or version
@@ -5586,7 +5714,6 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def dry_run_rebuild(self):
         """What a rebuild would change. Rolled back, so nothing is saved or indexed"""
-        self.check_parameters_resolved()
         before = self.get_rebuild_snapshot()
         with transaction.atomic():
             started_at = time.time()
@@ -5986,34 +6113,6 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         if expansions.exclude(health_is_current=False).update(health_is_current=False):
             self.queue_health_recompute(self.id)
 
-    @property
-    def pending_parameters_from(self):
-        """parameters_from it was made with that couldn't be resolved yet (HEAD had no default expansion): its
-        parameters are only those given to override them"""
-        return get(self.extras, self.PENDING_PARAMETERS_FROM)
-
-    def check_parameters_resolved(self):
-        """Refuses to build one still waiting for its parameters_from: its overrides alone would build it incomplete"""
-        if self.pending_parameters_from:
-            raise ValueError(EXPANSION_PARAMETERS_FROM_HEAD_LOST)
-
-    def resolve_pending_parameters(self):
-        """Before any build: its pending parameters_from resolved now, in one snapshot of HEAD, as its version's seed
-        would have, the given ones overriding them, and stored in full. False, still pending, if it still can't be"""
-        parameters_from = self.pending_parameters_from
-        if not parameters_from:
-            return True
-        version = self.collection_version
-        with version.head_snapshot():
-            try:
-                parameters = version.resolve_expansion_parameters(self.parameters, parameters_from)
-            except ValidationError:
-                return False
-        self.parameters = parameters
-        self.extras = {key: value for key, value in (self.extras or {}).items() if key != self.PENDING_PARAMETERS_FROM}
-        Expansion.objects.filter(id=self.id).update(parameters=self.parameters, extras=self.extras)
-        return True
-
     def record_build_failed(self):
         """Its build failed: it's no longer processing, so it can be re-evaluated, and it says it may be partial"""
         self.is_processing = False
@@ -6217,7 +6316,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
     def default_expansion(self, version):
         defaults = self.root._defaults  # pylint: disable=protected-access
         if version.id not in defaults:
-            defaults[version.id] = version.readable_expansion
+            defaults[version.id] = version.expansion if version.expansion_uri else None
         return defaults[version.id]
 
     # --- the parameters an import is evaluated under ---
@@ -6587,6 +6686,10 @@ class ExpansionParameters:
     SUPPORTED = (*default_expansion_parameters(), DEFAULT_VALUESET_VERSION)
     # keys only FHIR's rules apply (VersionRules), so accepted only under them
     FHIR_RULES_ONLY = (VERSIONS_MATCH, WILDCARD_SYSTEM_VERSION)
+    # version parameters, whose value is a list of url|version entries, each naming a repository version
+    VERSION_PINS = (INCLUDE_SYSTEM, FORCE_SYSTEM_VERSION, WILDCARD_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION)
+    # those given beside parameters_from that override what it gives entry by entry (CRMI's manifest overrides)
+    ENTRY_MERGED = (INCLUDE_SYSTEM, FORCE_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION)
 
     def __init__(self, parameters, is_concept_queryset=True):
         self.parameters = parameters or {}
@@ -6632,6 +6735,27 @@ class ExpansionParameters:
         if set(unsupported) & set(cls.FHIR_RULES_ONLY) and ExpansionEvaluation().fhir_rules:
             unsupported = [key for key in unsupported if key not in cls.FHIR_RULES_ONLY]
         return unsupported
+
+    @classmethod
+    def merge_entries(cls, key, inherited, given, namespace):
+        """`given`'s entries, then each of `inherited`'s naming a code system (a value set, for
+        default-valueset-version) none of them names. As given if either isn't a list of entries, which validation
+        then reads"""
+        if not isinstance(given, str) or not isinstance(inherited, str):
+            return given
+        from core.sources.models import Source
+        klass = Collection if key == DEFAULT_VALUESET_VERSION else Source
+        evaluation = ExpansionEvaluation()
+
+        def repository_of(entry):
+            if is_unreadable_canonical(entry):
+                return entry
+            return evaluation.repository_of(klass, entry, namespace) or split_canonical(entry)[0]
+
+        given_entries = cls.entries_of(given)
+        named = {repository_of(entry) for entry in given_entries}
+        return ','.join(
+            [*given_entries, *(entry for entry in cls.entries_of(inherited) if repository_of(entry) not in named)])
 
     @staticmethod
     def entries_of(value):

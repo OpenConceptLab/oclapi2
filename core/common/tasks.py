@@ -468,10 +468,7 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
                 expansion = get(Task.objects.filter(id=task_id).values_list('kwargs', flat=True).first(), 'expansion')
             if is_collection and isinstance(expansion, str):  # a deprecated choice older code queued
                 expansion = instance.get_legacy_expansion_data(expansion)
-            if is_collection and isinstance(expansion, dict):
-                expansion = instance.seed_references_and_expansion_parameters(expansion)
-            else:
-                instance.seed_references()
+            instance.seed_references()
             if is_source:
                 # Together, so a doc rebuilt meanwhile never sees the release hold a concept without its mappings: it
                 # would get an entry with no codes for the release, which the append below keeps (MappedCodes)
@@ -514,11 +511,15 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
                 db_connection.on_commit(
                     lambda: instance.queue_export(instance.updated_by), robust=db_connection.in_atomic_block)
 
-                prev_version = instance.prev_version
-                if prev_version:
-                    Task.queue_on_commit(
-                        changelog_task, (prev_version.uri, instance.uri, True, 4, 'json', True),
-                        user=instance.updated_by, persist_args=True)
+                if is_collection:
+                    if instance.compares_now:
+                        instance.queue_changelog()
+                else:
+                    prev_version = instance.prev_version
+                    if prev_version:
+                        Task.queue_on_commit(
+                            changelog_task, (prev_version.uri, instance.uri, True, 4, 'json', True),
+                            user=instance.updated_by, persist_args=True)
         finally:
             instance.remove_processing(task_id)
 
@@ -533,8 +534,6 @@ def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False)
     if expansion:
         was_default = expansion.is_default
         try:
-            expansion.resolve_pending_parameters()
-            expansion.check_parameters_resolved()
             expansion.seed_children(index=index, force_reevaluate=force_reevaluate)
         except Exception:
             try:
@@ -554,6 +553,9 @@ def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False)
         if default and was_default != (default.id == expansion.id):
             # switched while it was built, so the build wrote the references' results, or didn't, as it began
             default.refresh_reference_results()
+        if default and default.id == expansion.id and not seed_children_to_expansion.request.called_directly:
+            # a queued build of a version's default: its seed left the changelog to it (Collection.compares_now)
+            default.collection_version.queue_changelog(once=True)
 
 
 @app.task(ignore_result=True)

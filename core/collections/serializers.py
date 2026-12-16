@@ -7,13 +7,13 @@ from django.db.models import prefetch_related_objects
 from django.db.models.manager import BaseManager
 from pydash import get
 from rest_framework.fields import CharField, ListField, IntegerField, DateTimeField, JSONField, \
-    BooleanField, SerializerMethodField, ChoiceField
+    BooleanField, SerializerMethodField
 from rest_framework.relations import PrimaryKeyRelatedField
 from rest_framework.serializers import ModelSerializer, Serializer, ValidationError, ListSerializer
 
 from core.client_configs.serializers import ClientConfigSerializer
 from core.collections.constants import VERSION_EXPANSION_NOT_AN_OBJECT, VERSION_EXPANSION_CHOICES, \
-    VERSION_EXPANSION_NONE
+    VERSION_EXPANSION_NONE, FORCE_SYSTEM_VERSION
 from core.collections.health import ValueSetViewAccess, get_health_for, get_health_urls
 from core.collections.models import Collection, CollectionReference, Expansion, ExpansionParameters
 from core.common.constants import HEAD, DEFAULT_ACCESS_TYPE, NAMESPACE_REGEX, INCLUDE_SUMMARY, \
@@ -366,12 +366,12 @@ class CollectionCreateSerializer(CollectionCreateOrUpdateSerializer):
 
     @staticmethod
     def get_version_expansion_data(expansion, version, user):
-        """What the version's seed makes its expansion with once its references are copied: None for its automatic
-        one. Deprecated choices: lock, the automatic one from HEAD's parameters (its default ones if HEAD has no
-        default); latest and none, as none sent"""
+        """What the version's seed makes its expansion with once its references are copied, resolved now as an
+        expansion create resolves it: None for its automatic one. Deprecated choices: lock, the automatic one from
+        HEAD's parameters (its default ones if HEAD has no default); latest and none, as none sent"""
         if not expansion or expansion in VERSION_EXPANSION_CHOICES:
             return version.get_legacy_expansion_data(expansion)
-        return expansion.get_expansion_data(version, user, resolve=False)
+        return expansion.get_expansion_data(version, user)
 
     def create_version(self, validated_data):
         collection = self.prepare_object(validated_data)
@@ -754,7 +754,8 @@ class CollectionVersionExportSerializer(CollectionVersionDetailSerializer):
 
 
 class ExpansionParametersValidationMixin:
-    """What an expansion create is given: parameters, or parameters_from HEAD with any parameters overriding them"""
+    """What an expansion create is given: parameters, or parameters_from (HEAD, or a version's or an expansion's URL)
+    with any parameters overriding them"""
     def validate(self, attrs):
         attrs = super().validate(attrs)
         if 'parameters' not in attrs and not attrs.get('parameters_from'):
@@ -763,7 +764,7 @@ class ExpansionParametersValidationMixin:
 
     @staticmethod
     def validate_extras(value):
-        """An object, or none: what its build still has to resolve is kept in it (Expansion.PENDING_PARAMETERS_FROM)"""
+        """An object, or none"""
         if value is not None and not isinstance(value, dict):
             raise ValidationError('Must be an object.')
         return value
@@ -780,51 +781,52 @@ class ExpansionParametersValidationMixin:
             raise ValidationError({key: [message] for key in unsupported})
         return value
 
-    def get_expansion_data(self, version, user, resolve=True):
-        """What the version's new expansion is made with (Collection.cascade_children_to_expansion): these validated
-        data, the parameters checked and parameters_from resolved now, else (resolve False) once the version's
-        references are copied, from the same HEAD. A ValidationError, answered 400, if they can't be"""
+    def get_expansion_data(self, version, user):
+        """What the version's new expansion is made with (Collection.cascade_children_to_expansion), by an expansion
+        create or a version create alike: these validated data, parameters_from resolved now, and the parameters
+        checked as they'll be stored. A ValidationError, answered 400, if they can't be"""
         data = dict(self.validated_data)
         parameters_from = data.pop('parameters_from', None)
-        if isinstance(data.get('extras'), dict):  # what a build still has to resolve is never a client's to set
-            data['extras'] = {
-                key: value for key, value in data['extras'].items() if key != Expansion.PENDING_PARAMETERS_FROM}
         try:
             version.check_expansion_mnemonic(data.get('mnemonic'))
-            if resolve:
-                data['parameters'] = version.resolve_expansion_parameters(data.get('parameters'), parameters_from)
-            else:
-                version.check_parameters_from(parameters_from)
-                if parameters_from:
-                    data['parameters_from'] = parameters_from
+            data['parameters'] = version.resolve_expansion_parameters(data.get('parameters'), parameters_from)
         except DjangoValidationError as ex:
             raise ValidationError(ex.message_dict) from ex
-        errors = self.get_system_version_errors(data.get('parameters'), version)
+        errors = self.get_version_parameter_errors(
+            data.get('parameters'), Expansion.get_system_version_namespace(version.owner_url))
         if errors:
-            raise ValidationError({'parameters': {ExpansionParameters.INCLUDE_SYSTEM: errors}})
+            raise ValidationError({'parameters': errors})
         return {**data, 'created_by_id': user.id, 'updated_by_id': user.id}
 
     @staticmethod
-    def get_system_version_errors(parameters, version):
-        """As FHIR's $expand, system-version may name only one version of a source."""
-        value = get(parameters, ExpansionParameters.INCLUDE_SYSTEM)
-        if value is None or value == '':
-            return []
-        if not isinstance(value, str):
-            return ['Must be a comma-separated string of canonical URLs (url|version) or repository version URLs.']
-        unreadable = Expansion.get_unreadable_system_version_entries(value)
-        if unreadable:
-            return [
-                f"Cannot read {entry}. Use at most one | (write a | in a version as %7C) and no NUL character."
-                for entry in unreadable
-            ]
-        conflicts = Expansion.get_system_version_conflicts(
-            value, Expansion.get_system_version_namespace(version.parent_url))
-        return [
-            f"Names more than one version of {repo_url}: {', '.join(entries)}. "
-            "Use only one version of a source in system-version."
-            for repo_url, entries in conflicts.items()
-        ]
+    def get_version_parameter_errors(parameters, namespace):
+        """{parameter: errors} for each version parameter (ExpansionParameters.VERSION_PINS) that isn't a list of
+        readable url|version entries, or, as FHIR's $expand reads system-version and force-system-version, that names
+        more than one version of a source"""
+        errors = {}
+        for key in ExpansionParameters.VERSION_PINS:
+            value = get(parameters, key)
+            if value is None or value == '':
+                continue
+            if not isinstance(value, str):
+                errors[key] = [
+                    'Must be a comma-separated string of canonical URLs (url|version) or repository version URLs.']
+                continue
+            unreadable = Expansion.get_unreadable_system_version_entries(value)
+            if unreadable:
+                errors[key] = [
+                    f"Cannot read {entry}. Use at most one | (write a | in a version as %7C) and no NUL character."
+                    for entry in unreadable
+                ]
+            elif key in (ExpansionParameters.INCLUDE_SYSTEM, FORCE_SYSTEM_VERSION):
+                conflicts = Expansion.get_system_version_conflicts(value, namespace)
+                if conflicts:
+                    errors[key] = [
+                        f"Names more than one version of {repo_url}: {', '.join(entries)}. "
+                        f"Use only one version of a source in {key}."
+                        for repo_url, entries in conflicts.items()
+                    ]
+        return errors
 
 
 class ExpansionReaderParametersMixin:
@@ -841,7 +843,8 @@ class ExpansionSerializer(
     summary = SerializerMethodField()
     url = CharField(source='uri', read_only=True)
     parameters = JSONField(required=False)
-    parameters_from = ChoiceField(choices=[HEAD], required=False, write_only=True)
+    # HEAD, or the URL of a version (its default expansion) or an expansion of the same collection
+    parameters_from = CharField(required=False, write_only=True)
     collection_version = CharField(read_only=True, source='collection_version_name')
     health = SerializerMethodField()
 
@@ -884,7 +887,7 @@ class ExpansionDetailSerializer(
     summary = SerializerMethodField()
     url = CharField(source='uri', read_only=True)
     parameters = JSONField(required=False)
-    parameters_from = ChoiceField(choices=[HEAD], required=False, write_only=True)
+    parameters_from = CharField(required=False, write_only=True)
     created_on = DateTimeField(source='created_at', read_only=True)
     created_by = DateTimeField(source='created_by.username', read_only=True)
     explicit_collection_versions = SerializerMethodField()
