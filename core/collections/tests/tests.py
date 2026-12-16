@@ -868,6 +868,9 @@ class CollectionTest(OCLTestCase):
         collection = OrganizationCollectionFactory(
             organization=collection_v0.organization, mnemonic=collection_v0.mnemonic, version='v1')
         expansion = ExpansionFactory(collection_version=collection)
+        if expansion.id == collection.id:  # apart, so a lookup by the version's id can't find the build
+            expansion = ExpansionFactory(collection_version=collection)
+        self.assertNotEqual(expansion.id, collection.id)
         collection.expansion_uri = expansion.uri
         collection.save()
 
@@ -899,7 +902,12 @@ class CollectionTest(OCLTestCase):
         )
         seed_task = Task.objects.create(
             id='task-seed', name='core.collections.models.seed_children_to_expansion',
-            args=[collection.id], created_by=collection.created_by
+            args=[expansion.id, True], created_by=collection.created_by
+        )
+        # another expansion's build, whose id is the version's
+        Task.objects.create(
+            id='task-other-seed', name='core.collections.models.seed_children_to_expansion',
+            args=[collection.id, True], created_by=collection.created_by
         )
         changelog_task = Task.objects.create(
             id='task-changelog', name='core.common.tasks.collection_version_compare',
@@ -3051,6 +3059,35 @@ class CollectionSerializersTest(OCLTestCase):
         serializer = CollectionVersionDetailSerializer(
             context={'request': self._request('includeTasks=true')})
         self.assertEqual(serializer.get_tasks(collection), collection.get_tasks_info())
+
+    def test_version_tasks_and_states_show_its_expansion_build(self):
+        version = OrganizationCollectionFactory(version='v1')
+        expansion = ExpansionFactory(collection_version=version)
+        if expansion.id == version.id:  # apart, so a lookup by the version's id can't find the build
+            expansion = ExpansionFactory(collection_version=version)
+        self.assertNotEqual(expansion.id, version.id)
+        version.expansion_uri = expansion.uri
+        version.save()
+        build = Task.objects.create(
+            id='task-build', name='core.common.tasks.seed_children_to_expansion', args=[expansion.id, True, True],
+            state='STARTED', created_by=version.created_by)
+        # newer: another expansion's build, whose id is the version's, and a task with the expansion's id first
+        Task.objects.create(
+            id='task-other-build', name='core.common.tasks.seed_children_to_expansion', args=[version.id, True],
+            state='SUCCESS', created_by=version.created_by)
+        Task.objects.create(
+            id='task-other-name', name='core.common.tasks.delete_expansion', args=[expansion.id],
+            state='FAILURE', created_by=version.created_by)
+
+        tasks = CollectionVersionDetailSerializer(
+            context={'request': self._request('includeTasks=true')}).get_tasks(version)
+        states = CollectionVersionDetailSerializer(
+            context={'request': self._request('includeStates=true')}).get_states(version)
+
+        self.assertEqual(tasks['seeded_concepts']['id'], build.id)
+        self.assertEqual(tasks['seeded_mappings']['id'], build.id)
+        self.assertEqual(states['seeded_concepts'], 'STARTED')
+        self.assertEqual(states['seeded_mappings'], 'STARTED')
 
     def test_get_resolved_repo_versions_not_included(self):
         serializer = CollectionReferenceSerializer()
