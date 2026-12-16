@@ -1,10 +1,14 @@
 from unittest.mock import patch
+from uuid import uuid4
 
-from django.test import override_settings
+from django.test import override_settings, tag
+from elasticsearch_dsl.connections import connections
 
 from core.collections.tests.factories import OrganizationCollectionFactory
 from core.common.tasks import index_source_concepts
-from core.common.tests import OCLTestCase
+from core.common.tests import OCLAPITestCase, OCLTestCase
+from core.concepts.documents import ConceptDocument
+from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
 from core.integration_tests.tests_repo_verification import VALID
 from core.sources.tests.factories import OrganizationSourceFactory
@@ -123,3 +127,25 @@ class DeletedReleaseTest(OCLTestCase):
                     with self.captureOnCommitCallbacks(execute=True):
                         version.delete(force=True)
                     self.assertEqual([call.args[0].id for call in index_mock.call_args_list], indexed)
+
+
+@tag('es')
+@override_settings(ES_SYNC=True, ELASTICSEARCH_DSL_AUTOSYNC=True, ELASTICSEARCH_DSL_AUTO_REFRESH=True)
+class UnflaggedConceptSearchTest(OCLAPITestCase):
+    """A concept document written before the verified field has no value: it's unverified, as its list row says."""
+    def test_a_document_without_the_flag_is_unverified_in_the_filter_and_the_facet(self):
+        self.patch_concept_es_mapping_for_ci()
+        word = f'zz{uuid4().hex[:12]}'  # the index outlives a test, so each run searches its own word
+        head = OrganizationSourceFactory()
+        concept = ConceptFactory(parent=head, mnemonic=word)
+        rows = Concept.objects.filter(mnemonic=word, parent=head)
+        ConceptDocument().update(rows, refresh=True)
+        for row in rows:
+            connections.get_connection().update(
+                index='concepts', id=row.id, script={'source': "ctx._source.remove('verified')"}, refresh=True)
+
+        url = f'{head.concepts_url}?q={word}'
+        self.assertEqual([item['id'] for item in self.client.get(url + '&verified=false').json()], [concept.mnemonic])
+        self.assertEqual(self.client.get(url + '&verified=true').json(), [])
+        facets = self.client.get(url + '&facetsOnly=true').json()['facets']['fields']
+        self.assertEqual([(name, count) for name, count, _ in facets['verified']], [('false', 1)])
