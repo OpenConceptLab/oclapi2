@@ -44,7 +44,7 @@ class RepoIsVerifiedTest(OCLTestCase):
 @tag('es')
 @override_settings(ES_SYNC=True, ELASTICSEARCH_DSL_AUTOSYNC=True, ELASTICSEARCH_DSL_AUTO_REFRESH=True)
 class RepoVerifiedSearchTest(OCLAPITestCase):
-    """Saves are indexed even after an earlier test's pause_indexing(), which resume_indexing can't undo in tests."""
+    """Saves indexed, for the repository searches below."""
     def setUp(self):
         super().setUp()
         stub_concept_index_tasks(self)
