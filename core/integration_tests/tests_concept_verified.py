@@ -5,6 +5,7 @@ from django.test import override_settings, tag
 from elasticsearch_dsl.connections import connections
 
 from core.collections.tests.factories import OrganizationCollectionFactory
+from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tasks import index_source_concepts
 from core.common.tests import OCLAPITestCase, OCLTestCase
 from core.concepts.documents import ConceptDocument
@@ -12,6 +13,7 @@ from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
 from core.integration_tests.tests_repo_verification import VALID
 from core.sources.tests.factories import OrganizationSourceFactory
+from core.users.tests.factories import UserProfileFactory
 
 
 class ConceptIsVerifiedTest(OCLTestCase):
@@ -51,10 +53,10 @@ class ConceptIsVerifiedTest(OCLTestCase):
         self.release('v2', None, [self.concept])
         self.assertFalse(self.fresh().is_verified)
 
-    def on_a_list_page(self):
-        concept = self.fresh()
+    def on_a_list_page(self, user=None):
+        concept, user = self.fresh(), user or self.head.created_by
         with self.assertNumQueries(1):
-            type(concept).load_verified([concept])
+            type(concept).load_verified([concept], user)
         return concept
 
     def test_on_a_list_page_a_release_with_no_record_needs_no_query_of_its_own(self):
@@ -81,6 +83,21 @@ class ConceptIsVerifiedTest(OCLTestCase):
         self.assertTrue(concept.is_in_latest_source_version)  # what indexing a concept reads first
         with self.assertNumQueries(0):
             self.assertTrue(concept.is_verified)
+
+    def test_on_a_list_page_the_verified_release_is_named_to_those_who_can_view_it(self):
+        release = self.release('v1', VALID, [self.concept])
+        outsider = UserProfileFactory()
+        for access, name in [(release.public_access, 'v1'), (ACCESS_TYPE_NONE, None)]:
+            type(release).objects.filter(id=release.id).update(public_access=access)
+            for user, expected in [(outsider, name), (self.head.created_by, 'v1')]:
+                for concept in (self.on_a_list_page(user), self.fresh()):  # as a page loads it, and row by row
+                    with self.subTest(access=access, user=user, loaded=hasattr(concept, '_verified_release_name')):
+                        self.assertEqual(concept.get_verified_source_version(user), expected)
+
+    def test_no_verified_release_is_named_of_a_release_with_no_record(self):
+        self.release('v1', None, [self.concept])
+        self.assertIsNone(self.on_a_list_page().get_verified_source_version(self.head.created_by))
+
 
 class ReleaseFlagWriteTest(OCLTestCase):
     """A queued write of the release flag takes the verified flag from the release as it is when the write runs."""
@@ -111,6 +128,7 @@ class ReleaseFlagWriteTest(OCLTestCase):
 
     def test_a_write_of_other_fields_is_left_as_it_is(self):
         self.assertEqual(self.written({'retired': True}), {'retired': True})
+
 
 class DeletedReleaseTest(OCLTestCase):
     """Deleting a release indexes its repository again: its verified flag follows its latest release."""

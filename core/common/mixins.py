@@ -778,7 +778,6 @@ class SourceChildMixin(ChecksumModel):
         loaders = {
             'version_url': cls.load_latest_version_uris,
             'previous_version_url': cls.load_previous_version_uris,
-            'verified': cls.load_verified,
         }
         for field, loader in loaders.items():
             if field in fields:
@@ -787,6 +786,8 @@ class SourceChildMixin(ChecksumModel):
             cls.load_source_versions(instances, user)
         if 'collection_versions' in fields:
             cls.load_collection_versions(instances, user)
+        if fields & {'verified', 'verified_source_version'}:
+            cls.load_verified(instances, user)
 
         reads_latest_source_version = fields & set(cls.LATEST_SOURCE_VERSION_FIELDS)
         if collection:  # there latest_source_version shows the collection's resolved version instead
@@ -837,18 +838,27 @@ class SourceChildMixin(ChecksumModel):
             instance._collection_versions = sorted(uris.get(instance.id, ()))  # pylint: disable=protected-access
 
     @classmethod
-    def load_verified(cls, instances):
+    def load_verified(cls, instances, user=None):
         """
-        Sets each row's _in_verified_release, whether the newest release holding it has a verification record, from
-        one query for the page: is_verified_in_list only checks the rows that have one.
+        Sets each row's _in_verified_release, whether the newest release holding it has a verification record, and
+        _verified_release_name, that release's name if it has one and the user can view it, from one query for the
+        page: is_verified_in_list only checks the rows that have a record.
         """
         key = f'{cls._meta.model_name}_id'
-        verifications = dict(cls.sources.through.objects.filter(
-            **{f'{key}__in': [instance.id for instance in instances]},
-            source__is_active=True, source__released=True, source__retired=False
-        ).order_by(key, '-source__created_at').distinct(key).values_list(key, 'source__verification'))
+        criteria = cls.get_viewable_source_version_criteria(user)
+        releases = {row_id: (verification, version, is_viewed) for row_id, verification, version, is_viewed in (
+            cls.sources.through.objects.filter(
+                **{f'{key}__in': [instance.id for instance in instances]},
+                source__is_active=True, source__released=True, source__retired=False
+            ).annotate(_viewable=models.Value(True) if criteria is None else models.ExpressionWrapper(
+                criteria, output_field=models.BooleanField())
+            ).order_by(key, '-source__created_at').distinct(key).values_list(
+                key, 'source__verification', 'source__version', '_viewable'))}
         for instance in instances:
-            instance._in_verified_release = bool(verifications.get(instance.id))  # pylint: disable=protected-access
+            verification, version, is_viewed = releases.get(instance.id, (None, None, False))
+            instance._in_verified_release = bool(verification)  # pylint: disable=protected-access
+            instance._verified_release_name = (  # pylint: disable=protected-access
+                version if verification and is_viewed else None)
 
     @classmethod
     def load_latest_source_versions(cls, instances, user=None):
@@ -1031,6 +1041,15 @@ class SourceChildMixin(ChecksumModel):
         verification record: a row without one isn't verified, with no query; only the others are checked.
         """
         return getattr(self, '_in_verified_release', True) and self.is_verified
+
+    def get_verified_source_version(self, user):
+        """The name of the verified release this row is in (is_verified_in_list), if the user can view it, or None."""
+        if not self.is_verified_in_list:
+            return None
+        if hasattr(self, '_verified_release_name'):  # loaded for the whole page by load_list_fields
+            return self._verified_release_name
+        release = self._cached_latest_source_version
+        return release.version if release.has_view_access(user) else None
 
     @property
     def is_verified(self):
