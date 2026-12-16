@@ -34,7 +34,7 @@ from core.reports.models import ResourceUsageReport
 from core.sources.constants import SEED_MEMBERS_WRITTEN
 from core.side_effects import refuse
 from core.tasks.models import QueueOnceCustomTask, OneQueuedCopyTask, Task, HandOffTask
-from core.tasks.utils import get_stuck_work_lines
+from core.tasks.utils import get_stuck_work_lines, STUCK_WORK_PREFIX
 
 logger = get_task_logger(__name__)
 
@@ -1468,29 +1468,24 @@ def is_worker_alive(worker):
     return bool(app.control.ping(destination=[worker], timeout=settings.LOST_TASK_PING_TIMEOUT_SECONDS))
 
 
-def is_no_longer_held(task, owner, workers, answered, alive):  # pylint: disable=too-many-arguments
+def is_no_longer_held(owner, answered, alive):
     """
-    Whether there's proof that no worker runs this task, which no answering worker listed. With its owner on record:
-    the owner said what it runs, or doesn't answer a long ping. Without: every worker consuming its broker queue said
-    what it runs, and its result has had time to expire. Anything less, such as a reply missed, proves nothing.
+    Whether there's proof that no worker runs a task no answering worker listed: its owner, the worker its result
+    names, said what it runs, or doesn't answer a long ping. Anything less, such as a reply missed, proves nothing.
     """
-    if owner:
-        if owner in answered:
-            return True
-        if owner not in alive:
-            alive[owner] = is_worker_alive(owner)
-        return not alive[owner]
-    consumers = {worker for worker, queues in workers.items() if task.queue in queues}
-    expired_before = timezone.now() - timezone.timedelta(seconds=settings.CELERY_RESULT_EXPIRES)
-    return bool(consumers) and consumers <= answered and task.started_at < expired_before
+    if owner in answered:
+        return True
+    if owner not in alive:
+        alive[owner] = is_worker_alive(owner)
+    return not alive[owner]
 
 
 @app.task(ignore_result=True)
 def fail_lost_tasks():
     """
     Fails the tasks, other than indexing jobs (rerun_indexing_job), left STARTED by a worker that died mid-task: no
-    answering worker holds them, with proof that none runs them (is_no_longer_held). Then fails expansions that no
-    build will end.
+    answering worker holds them, and their owner is gone (is_no_longer_held). One with no owner on record is only
+    reported. Then fails expansions that no build will end.
     """
     workers = get_live_workers()
     if workers:
@@ -1506,7 +1501,13 @@ def fail_lost_tasks():
             state, owner = task.get_result_state()
             if state in READY_STATES:  # it ended; only its row missed it
                 continue
-            if not is_no_longer_held(task, owner, workers, answered, alive):
+            if not owner:
+                # a worker that missed every reply may run it: reported, never failed
+                logger.warning(
+                    '%s task %s (%s) STARTED at %s, held by no answering worker, has no worker on record',
+                    STUCK_WORK_PREFIX, task.id, task.name, task.started_at.isoformat())
+                continue
+            if not is_no_longer_held(owner, answered, alive):
                 continue
             try:
                 if task.fail_as_lost(owner):

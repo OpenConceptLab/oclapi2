@@ -148,14 +148,15 @@ class Task(models.Model):
         return self
 
     @classmethod
-    def fail_lost_import(cls, task_id, exception, states=(PENDING, STARTED)):
+    def fail_lost_import(cls, task_id, exception, states=(PENDING, STARTED), **attempt):
         """
         An import whose own task's process was lost fails, rather than staying STARTED: Task.on_failure, which runs in
-        that process, can't record it. Whether this call failed it: it was still in one of states
+        that process, can't record it. Whether this call failed it: it was still in one of states, and the attempt
+        given (started_at), if any
         """
         with transaction.atomic():
             # only one it hadn't ended: its process can be lost after it recorded its result, and the import ended
-            task = cls.objects.select_for_update().filter(id=task_id, state__in=states).first()
+            task = cls.objects.select_for_update().filter(id=task_id, state__in=states, **attempt).first()
             if task:
                 message = IMPORT_STOPPED_WHILE_PREPARED.format(exception)
                 # with any plan it recorded, by which import_finisher ends the import if it queued its subtasks
@@ -194,25 +195,28 @@ class Task(models.Model):
         if is_temp:
             return None
         from core.users.models import UserProfile
-        task = cls.objects.filter(id=task_id).first()
-        if task and task.was_lost:
-            # delivered again after it was failed as lost, so it doesn't run twice; its result reads failed again
-            task.store_lost_result()
-            raise Ignore()
-        if not task:
-            if name and 'bulk_import_parts_inline' in name:
-                task = cls(id=task_id, state=STARTED)
-                task.save()
-            else:
-                return None
-        task.created_by = UserProfile.objects.filter(username=kwargs.pop('username', None)).first() or task.created_by
-        task.name = name or task.name
-        task.state = STARTED
-        task.queue = kwargs.get('queue', None) or task.queue or 'default'
-        # a message without kwargs keeps the ones recorded with the task
-        task.kwargs = kwargs or task.kwargs
-        task.started_at = timezone.now()
-        task.save()
+        # locked, so a sweep failing an earlier attempt as lost (fail_as_lost) ends first, or finds this one instead
+        with transaction.atomic():
+            task = cls.objects.select_for_update().filter(id=task_id).first()
+            if task and task.was_lost:
+                # delivered again after it was failed as lost, so it doesn't run twice; its result reads failed again
+                task.store_lost_result()
+                raise Ignore()
+            if not task:
+                if name and 'bulk_import_parts_inline' in name:
+                    task = cls(id=task_id, state=STARTED)
+                    task.save()
+                else:
+                    return None
+            task.created_by = UserProfile.objects.filter(
+                username=kwargs.pop('username', None)).first() or task.created_by
+            task.name = name or task.name
+            task.state = STARTED
+            task.queue = kwargs.get('queue', None) or task.queue or 'default'
+            # a message without kwargs keeps the ones recorded with the task
+            task.kwargs = kwargs or task.kwargs
+            task.started_at = timezone.now()
+            task.save()
         return task
 
     @classmethod
@@ -436,14 +440,15 @@ class Task(models.Model):
         """
         Ends a task whose worker died while it ran: its row fails with the reason, its result reads failed, its lock is
         freed and the repo versions it marked processing are released. A lost export is queued again, once.
-        Only the call that moves it from STARTED does this; False for any other, or if it ended meanwhile.
+        Only the call that moves the attempt it read (its started_at) from STARTED does this; False for any other, if
+        it ended meanwhile, or if it started again (a redelivery, which before_start records under the row's lock).
         """
         from core.common.tasks import bulk_import_new
         exception = WorkerLostError(LOST_TASK_MESSAGE.format(worker or 'unknown'))
         if self.short_name == bulk_import_new.__name__:
-            claimed = self.fail_lost_import(self.id, exception, states=(STARTED,))
+            claimed = self.fail_lost_import(self.id, exception, states=(STARTED,), started_at=self.started_at)
         else:
-            claimed = Task.objects.filter(id=self.id, state=STARTED).update(
+            claimed = Task.objects.filter(id=self.id, state=STARTED, started_at=self.started_at).update(
                 state=FAILURE, finished_at=timezone.now(), error_message=str(exception), traceback=None)
         if not claimed:
             return False

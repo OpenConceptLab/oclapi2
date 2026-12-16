@@ -106,41 +106,71 @@ class FailLostTasksTest(OCLTestCase):
         self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
         app_mock.control.ping.assert_called_once_with(destination=[LIVE_WORKER], timeout=30)
 
-    def test_fails_a_task_with_no_owner_on_record_once_every_consumer_answered_and_its_result_expired(
-            self, app_mock, *_):
+    def test_a_task_with_no_owner_on_record_is_reported_not_failed(self, app_mock, apply_async_mock, *_):
+        # a busy worker that missed queue discovery may run it, while an idle one on its queue answers everything
         Task.objects.filter(id=self.task.id).update(started_at=hours_ago(73))
 
-        self.sweep(app_mock, worker=None, state=PENDING)
-
-        self.assertTrue(Task.objects.get(id=self.task.id).was_lost)
-        self.assertIn('(unknown)', Task.objects.get(id=self.task.id).error_message)
-
-    def test_skips_a_task_with_no_owner_on_record_whose_result_cannot_have_expired(self, app_mock, *_):
-        # another worker on its queue answering proves nothing about the one that ran it
-        self.sweep(app_mock, worker=None, state=PENDING)
+        with patch('core.common.tasks.logger') as logger_mock:
+            self.sweep(app_mock, worker=None, state=PENDING)
 
         self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
+        self.assertEqual(Source.objects.get(id=self.version.id)._background_process_ids, [self.task.id])  # pylint: disable=protected-access
+        apply_async_mock.assert_not_called()
+        app_mock.control.ping.assert_not_called()
+        logger_mock.warning.assert_called_once()
+        message, *values = logger_mock.warning.call_args[0]
+        self.assertTrue((message % tuple(values)).startswith(f'Stuck work: task {self.task.id} '))
 
-    def test_skips_a_task_with_no_owner_on_record_when_a_consumer_misses_active(self, app_mock, *_):
-        Task.objects.filter(id=self.task.id).update(started_at=hours_ago(73))
-        other = 'celery@default-live0002'
-
-        self.sweep(
-            app_mock, worker=None, state=PENDING, active={LIVE_WORKER: []},
-            active_queues={LIVE_WORKER: [{'name': 'default'}], other: [{'name': 'default'}]})
-
-        self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
-
-    def test_a_lost_import_on_a_named_queue_is_judged_by_its_broker_queue(self, app_mock, *_):
+    def test_a_lost_import_on_a_named_queue_is_failed(self, app_mock, *_):
         Task.objects.filter(id=self.task.id).delete()
         user = UserProfileFactory(username='importer')
         task = get_queue_task_names('my-label', user.username, name='core.common.tasks.bulk_import_new')
-        Task.objects.filter(id=task.id).update(state=STARTED, started_at=hours_ago(73))
+        Task.objects.filter(id=task.id).update(state=STARTED, started_at=hours_ago(1))
         self.assertNotEqual(task.queue, task.queue_name)
 
-        self.sweep(app_mock, worker=None, state=PENDING, active_queues={LIVE_WORKER: [{'name': task.queue}]})
+        self.sweep(app_mock, active_queues={LIVE_WORKER: [{'name': task.queue}]})
 
         self.assertTrue(Task.objects.get(id=task.id).was_lost)
+
+    def redelivered_while_inspected(self, task_id):
+        """Its owner is read as the old one while the message is delivered again to a new worker"""
+        def get_result_state():
+            Task.before_start(task_id, [], {}, Task.objects.get(id=task_id).name)
+            return STARTED, DEAD_WORKER
+        return patch('core.tasks.models.Task.get_result_state', side_effect=get_result_state)
+
+    def test_an_export_delivered_again_while_inspected_is_not_claimed(self, app_mock, apply_async_mock, *_):
+        app_mock.control.inspect = Mock(return_value=inspector_mock())
+        app_mock.control.ping = Mock(return_value=[])
+
+        with self.redelivered_while_inspected(self.task.id):
+            fail_lost_tasks()
+
+        task = Task.objects.get(id=self.task.id)
+        self.assertEqual(task.state, STARTED)
+        self.assertGreater(task.started_at, hours_ago(0.1))
+        self.assertEqual(Source.objects.get(id=self.version.id)._background_process_ids, [self.task.id])  # pylint: disable=protected-access
+        apply_async_mock.assert_not_called()
+
+    def test_an_import_delivered_again_while_inspected_is_not_claimed(self, app_mock, *_):
+        Task.objects.filter(id=self.task.id).delete()
+        self.lost_task('import-id', 'core.common.tasks.bulk_import_new', queue='bulk_import_0')
+        app_mock.control.inspect = Mock(return_value=inspector_mock(
+            active_queues={LIVE_WORKER: [{'name': 'bulk_import_0'}]}))
+        app_mock.control.ping = Mock(return_value=[])
+
+        with self.redelivered_while_inspected('import-id'):
+            fail_lost_tasks()
+
+        self.assertEqual(Task.objects.get(id='import-id').state, STARTED)
+
+    def test_a_claim_on_an_attempt_that_started_again_fails(self, _app_mock, apply_async_mock, *_):
+        inspected = Task.objects.get(id=self.task.id)
+        Task.before_start(self.task.id, [], {}, inspected.name)
+
+        self.assertFalse(inspected.fail_as_lost(DEAD_WORKER))
+        self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
+        apply_async_mock.assert_not_called()
 
     def test_only_the_sweep_that_claims_a_lost_export_recovers_it(
             self, app_mock, apply_async_mock, clear_lock_mock, store_mock):  # pylint: disable=unused-argument
@@ -189,13 +219,6 @@ class FailLostTasksTest(OCLTestCase):
 
     def test_skips_the_sweep_when_no_worker_answers(self, app_mock, *_):
         self.sweep(app_mock, active_queues={})
-
-        self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
-
-    def test_skips_a_task_with_no_owner_on_record_on_a_queue_no_answering_worker_consumes(self, app_mock, *_):
-        Task.objects.filter(id=self.task.id).update(queue='bulk_import_0', started_at=hours_ago(73))
-
-        self.sweep(app_mock, worker=None, state=PENDING)
 
         self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
 
