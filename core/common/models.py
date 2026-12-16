@@ -16,7 +16,7 @@ from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
 from django.db import models, IntegrityError, transaction
-from django.db.models import Value, Q, Count, Func, Exists, OuterRef
+from django.db.models import Value, Q, Count, Func, Exists, OuterRef, Subquery
 from django.db.models.expressions import CombinedExpression, F
 from django.utils import timezone
 from django.utils.functional import cached_property
@@ -1518,6 +1518,36 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             return None
         return list(cls.objects.filter(
             ~viewable, is_active=True, public_access__in=cls.PUBLIC_ACCESS_VALUES).values_list('id', flat=True))
+
+    @classmethod
+    def get_verified_overrides_for(cls, user):
+        """
+        The repositories (HEAD ids) `user` sees verified otherwise than the index flags them, as (those verified to
+        them only, those unverified to them only). The index flags a repository by its newest release (is_verified),
+        while a list says it of the newest release the requester can view (get_latest_viewable_release): they differ
+        only for a public repository of someone else's with a release that isn't public. None for staff, who can
+        view every version.
+        """
+        if get(user, 'is_staff'):
+            return None
+        # A version shares its mnemonic and owner with its HEAD. One of organization_id and user_id is NULL, and
+        # NULL never equals, so the OR matches on the owner that is set.
+        releases = cls.objects.filter(
+            Q(mnemonic=OuterRef('mnemonic')) & (
+                Q(organization_id=OuterRef('organization_id')) | Q(user_id=OuterRef('user_id'))),
+            is_active=True, released=True, retired=False).order_by('-created_at')
+        public = Q(public_access__in=cls.PUBLIC_ACCESS_VALUES)
+        heads = cls.objects.filter(public, Exists(releases.exclude(public)), version=HEAD, is_active=True)
+        if get(user, 'is_authenticated'):
+            heads = heads.exclude(user_id=user.id).exclude(organization_id__in=user.organizations.values('id'))
+        verified, unverified = [], []
+        for head_id, indexed, viewed in heads.annotate(
+                _indexed=Subquery(releases.values('verification')[:1]),
+                _viewed=Subquery(releases.filter(public).values('verification')[:1])
+        ).values_list('id', '_indexed', '_viewed'):
+            if bool(indexed) != bool(viewed):
+                (verified if viewed else unverified).append(head_id)
+        return verified, unverified
 
     def get_viewable_versions(self, user):
         """Its repository's versions that `user` can view."""

@@ -483,6 +483,55 @@ class LatestReleaseSearchTest(LatestReleaseMixin, OCLAPITestCase):
 
 
 @tag('es')
+class VerifiedSearchTest(ViewableVersionsMixin, OCLAPITestCase):
+    """Verified, in a search of repositories, is of the latest release the requester can view, as the rows say it."""
+    def make_repos(self, verified_release):
+        """A source and a collection named by a token of their own, with a public release 1 and a private 2."""
+        token = 'vrf' + uuid.uuid4().hex[:8]
+        for factory, document in ((OrganizationSourceFactory, SourceDocument),
+                                  (OrganizationCollectionFactory, CollectionDocument)):
+            repo = self.create_repo(
+                factory, token, versions=[('1', ACCESS_TYPE_VIEW, True), ('2', ACCESS_TYPE_NONE, True)],
+                organization=self.org)
+            repo.versions.filter(version=verified_release).update(verification=VALID)
+            document().update(repo.versions, refresh=True)
+        return token
+
+    def assert_verified(self, url, user, count, is_verified):
+        self.assertEqual({row['verified'] for row in self.get(url, user).data}, {is_verified})
+        for value, shown in [('true', is_verified), ('false', not is_verified)]:
+            response = self.get(f'{url}&verified={value}', user)
+            expected = count if shown else 0
+            self.assertEqual((len(response.data), response['num_found']), (expected, str(expected)))
+        facets = self.get(url + '&facetsOnly=true', user).data['facets']['fields']
+        self.assertEqual(
+            {name: found for name, found, _ in facets['verified']}, {'true' if is_verified else 'false': count})
+
+    def test_the_filter_the_facet_and_the_rows_agree(self):
+        for verified_release in ('2', '1'):  # the private newest release, which the index follows, or the public one
+            token = self.make_repos(verified_release)
+            for user, is_insider in self.others_and_insiders():
+                for kind, count in [('sources', 1), ('collections', 1), ('repos', 2)]:
+                    with self.subTest(verified_release=verified_release, kind=kind, user=user):
+                        self.assert_verified(
+                            f'{self.org.uri}{kind}/?q={token}&includeLatestReleasedVersion=true', user, count,
+                            (verified_release == '2') == is_insider)
+
+    def test_a_repository_verified_to_the_requester_ranks_first(self):
+        token = 'vrf' + uuid.uuid4().hex[:8]
+        plain = OrganizationSourceFactory(organization=self.org, mnemonic='plain', name=f'{token} copy')
+        verified = self.create_repo(
+            OrganizationSourceFactory, 'official', organization=self.org,
+            versions=[('1', ACCESS_TYPE_VIEW, True), ('2', ACCESS_TYPE_NONE, True)])
+        Source.objects.filter(id=verified.id).update(name=f'A long and distant {token}')
+        verified.versions.filter(version='1').update(verification=VALID)
+        SourceDocument().update(Source.objects.filter(id__in=[plain.id, verified.id]), refresh=True)
+        for user, first in [(self.outsider, 'official'), (self.member, 'plain')]:  # the member's is release 2
+            with self.subTest(user=user):
+                self.assertEqual(self.get(f'{self.org.uri}sources/?q={token}', user).data[0]['id'], first)
+
+
+@tag('es')
 class EveryVersionSearchTest(ViewableVersionsMixin, OCLAPITestCase):
     """A search of every version of repositories: a version shows, and counts, only with its HEAD."""
     def test_versions_whose_head_is_private(self):

@@ -71,6 +71,7 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
     facet_class = None
     total_count = 0
     _latest_release_scopes = None  # exclude_hidden_latest_releases's, read once per request
+    _verified_overrides = None  # get_verified_criterion's, read once per request
     _member_owners = None  # get_member_owners's, read once per request
     # a fuzzy search's targets, which only the concept list sets: without them it keeps to the URL's scope
     _source_versions = None
@@ -478,7 +479,7 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
             clean_val = val.strip('\"').strip('\'')
             if attr in ('retired', 'verified'):  # indexed as 'true'/'false'; other spellings are read as for retired
                 clean_val = 'true' if clean_val in TRUTHY else 'false' if clean_val in FALSY else clean_val
-            return self.get_filter_field_criterion(attr, clean_val, lambda field, value: Q('term', **{field: value}))
+            return self.get_filter_field_criterion(attr, clean_val, self.get_term_criterion)
 
         def get_query(attr, val):
             """
@@ -871,7 +872,54 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         self.keep_collection_facets_viewable(facets, search)
         self.keep_source_version_facet_viewable(facets, search)
         self.keep_repo_facets_viewable(facets, search)
+        self.keep_verified_facet_viewable(facets, search)
         return facets
+
+    def get_term_criterion(self, attr, value):
+        """A term filter. Verified is read as the requester sees it; unverified is a document without the flag too."""
+        if attr == 'verified' and value in ('true', 'false'):
+            verified = self.get_verified_criterion()
+            return verified if value == 'true' else ~verified
+        return Q('term', **{attr: value})
+
+    def get_verified_criterion(self):
+        """
+        Verified, as the requester sees it. The index flags a repository by its newest release, and a list by the
+        newest release the requester can view, so the repositories that differ for them are matched by id instead
+        (get_verified_overrides_for): hits, counts, the facet and the rank alike. Other documents as indexed.
+        """
+        criterion = Q('term', verified='true')
+        if not (self.is_concept_container_document_model() or self.is_repo_document_model()):
+            return criterion
+        if self._verified_overrides is None:
+            from core.collections.models import Collection
+            from core.sources.models import Source
+            self._verified_overrides = {
+                model.OBJECT_TYPE: model.get_verified_overrides_for(self.request.user) or ([], [])
+                for model in (Source, Collection)}
+        only_theirs = None
+        for repo_type, (verified, unverified) in self._verified_overrides.items():
+            if unverified:
+                criterion &= ~(Q('term', repo_type=repo_type) & Q('ids', values=unverified))
+            if verified:
+                theirs = Q('term', repo_type=repo_type) & Q('ids', values=verified)
+                only_theirs = theirs if only_theirs is None else only_theirs | theirs
+        return criterion if only_theirs is None else criterion | only_theirs
+
+    def keep_verified_facet_viewable(self, facets, search=None):
+        """
+        The verified facet counts repositories as the index flags them. Where some differ for the requester, it counts
+        them as get_verified_criterion matches them, in one more request. `search`: get_facets_search's.
+        """
+        if not facets.get('verified'):
+            return
+        verified = self.get_verified_criterion()
+        if not any(ids for overrides in (self._verified_overrides or {}).values() for ids in overrides):
+            return
+        selected = {name: is_selected for name, _, is_selected in facets['verified']}
+        counts = self.count_facet_matches({'true': verified, 'false': ~verified}, search)
+        facets['verified'] = self.sort_facet_buckets(
+            [(name, count, selected.get(name, False)) for name, count in counts.items()])
 
     def keep_collection_facets_viewable(self, facets, search=None):
         """
@@ -1599,8 +1647,7 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
             }
         }
 
-    @staticmethod
-    def get_repo_rescore():
+    def get_repo_rescore(self):
         """
         Lifts the verified repositories above the other matches: the boost sits above any text score and below the
         points of an exact id or name (get_repo_exact_match_criterion), which stay first.
@@ -1608,7 +1655,8 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         return {
             'window_size': 1000,
             'query': {
-                'rescore_query': {'constant_score': {'filter': {'term': {'verified': 'true'}}, 'boost': 10_000}}
+                'rescore_query': {
+                    'constant_score': {'filter': self.get_verified_criterion().to_dict(), 'boost': 10_000}}
             }
         }
 
