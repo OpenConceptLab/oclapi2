@@ -1163,8 +1163,10 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             organization_id=self.organization_id, user_id=self.user_id
         ).order_by('-created_at')
 
-    def delete(self, using=None, keep_parents=False, force=False, sync=False):  # pylint: disable=arguments-differ
+    def delete(  # pylint: disable=arguments-differ,too-many-locals
+            self, using=None, keep_parents=False, force=False, sync=False):
         from core.collections.models import Expansion
+        head = self.head if self.released and not self.is_head else None
         other_versions = list(self.versions.exclude(id=self.id)) if self.is_head else []
         deleting = {self.id, *(version.id for version in other_versions)}
         export_paths = self.get_export_paths_to_delete(deleting)
@@ -1200,6 +1202,8 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         self.delete_export_paths(export_paths, sync)
         self.post_delete_actions()
         self.relink_url_registry_entries(registry_entry_ids, canonical_urls - {None, ''})
+        if head:  # its verified flag in search follows its latest release, which this one may have been
+            transaction.on_commit(head.index, robust=True)
 
     def queue_children_reindex(self, concept_ids, mapping_ids, user=None):
         """

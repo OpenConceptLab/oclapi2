@@ -1,5 +1,8 @@
 from unittest.mock import patch
 
+from django.test import override_settings
+
+from core.collections.tests.factories import OrganizationCollectionFactory
 from core.common.tasks import index_source_concepts
 from core.common.tests import OCLTestCase
 from core.concepts.tests.factories import ConceptFactory
@@ -104,3 +107,19 @@ class ReleaseFlagWriteTest(OCLTestCase):
 
     def test_a_write_of_other_fields_is_left_as_it_is(self):
         self.assertEqual(self.written({'retired': True}), {'retired': True})
+
+class DeletedReleaseTest(OCLTestCase):
+    """Deleting a release indexes its repository again: its verified flag follows its latest release."""
+    def test_the_repository_is_indexed_again_once_the_delete_commits(self):
+        for factory in (OrganizationSourceFactory, OrganizationCollectionFactory):
+            head = factory()
+            for released, indexed in [(True, [head.id]), (False, [])]:
+                version = factory(
+                    mnemonic=head.mnemonic, organization=head.organization, version=f'v{released}', released=released,
+                    verification=VALID)
+                with self.subTest(model=factory, released=released), \
+                        patch('core.common.models.delete_s3_objects'), \
+                        patch.object(type(head), 'index', autospec=True) as index_mock:
+                    with self.captureOnCommitCallbacks(execute=True):
+                        version.delete(force=True)
+                    self.assertEqual([call.args[0].id for call in index_mock.call_args_list], indexed)
