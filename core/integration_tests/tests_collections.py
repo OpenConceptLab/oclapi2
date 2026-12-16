@@ -31,7 +31,7 @@ from core.collections.tests.factories import OrganizationCollectionFactory, User
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
 from core.common.tasks import export_collection, delete_s3_objects, add_references, \
     update_collection_active_concepts_count, update_collection_active_mappings_count, seed_children_to_expansion, \
-    readd_references_to_expansion_on_references_removal
+    readd_references_to_expansion_on_references_removal, collection_version_compare
 from core.common.tests import OCLAPITestCase
 from core.integration_tests.tests_access_control import PrivateHeadVersionAccessMixin
 from core.common.utils import drop_version, get_export_key_pattern, write_export_file, \
@@ -4406,6 +4406,54 @@ class CollectionVersionListViewTest(OCLAPITestCase):
             list(one_step.expansion.concepts.values_list('id', flat=True)),
             list(two_step.expansion.concepts.values_list('id', flat=True)))
         self.assertEqual(one_step.expansion.concepts.count(), 1)
+
+    def test_post_the_version_then_its_expansion_gives_the_changelog_one_call_gives(self):
+        """The seed compares a version made with no expansion at once; its first default, made later, compares it
+        again from what that holds"""
+        def compare_now(job, args, **_):
+            if job is collection_version_compare:
+                Collection.save_changelog_and_comparison(*args[:2])
+
+        self.assertEqual(self.post_version('v1', expansion={'mnemonic': 'e1', 'parameters': {}}).status_code, 201)
+        v1 = self.collection.versions.get(version='v1')
+        self.assertEqual(v1.expansion.concepts.count(), 1)
+        with patch.object(Task, 'queue_on_commit', side_effect=compare_now):
+            self.assertEqual(self.post_version('v2', autoexpand=False).status_code, 201)
+            v2 = self.collection.versions.get(version='v2')
+            self.assertTrue(v2.compares_now)  # as its seed (exporting, outside TEST_MODE) compares it
+            stale = Collection.save_changelog_and_comparison(v1.uri, v2.uri)
+            self.assertEqual(stale.comparison['concepts']['removed']['total'], 1)  # it has no default yet
+
+            response = self.client.post(
+                v2.uri + 'expansions/', {'mnemonic': 'e1', 'parameters': {}},
+                HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+        self.assertEqual(response.status_code, 201)
+        v2.refresh_from_db()
+        self.assertEqual(v2.expansion.concepts.count(), 1)
+        changelog = VersionChangelog.objects.get(version1_url=v1.uri, version2_url=v2.uri)
+        self.assertNotEqual(changelog.id, stale.id)
+        self.assertEqual(changelog.comparison['meta']['version2']['concepts'], 1)
+        self.assertEqual(
+            (changelog.comparison['concepts']['removed'], changelog.comparison['concepts']['same_total']), (0, 1))
+
+    def test_put_a_version_s_default_compares_its_changelog_again(self):
+        self.assertEqual(self.post_version('v1', expansion={'mnemonic': 'e1', 'parameters': {}}).status_code, 201)
+        self.assertEqual(self.post_version('v2', expansion={'mnemonic': 'e1', 'parameters': {}}).status_code, 201)
+        v1, v2 = self.collection.versions.get(version='v1'), self.collection.versions.get(version='v2')
+        Collection.save_changelog_and_comparison(v1.uri, v2.uri)
+        ExpansionFactory(collection_version=v2, mnemonic='e2')  # holds nothing
+        with patch.object(Task, 'queue_on_commit') as queue_on_commit:
+            response = self.client.put(
+                v2.uri, {'expansion_url': v2.uri + 'expansions/e2/'}, HTTP_AUTHORIZATION='Token ' + self.token,
+                format='json')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(VersionChangelog.objects.filter(version2_url=v2.uri).exists())
+        self.assertFalse(VersionChecksumMap.objects.filter(version_url=v2.uri).exists())
+        self.assertEqual(
+            [call.args[1][:2] for call in queue_on_commit.call_args_list if call.args[0] is collection_version_compare],
+            [(v1.uri, v2.uri)])
 
     def test_post_400_with_an_expansion_whose_version_parameter_is_not_readable_entries(self):
         for key, value in (

@@ -554,8 +554,9 @@ def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False)
             # switched while it was built, so the build wrote the references' results, or didn't, as it began
             default.refresh_reference_results()
         if default and default.id == expansion.id and not seed_children_to_expansion.request.called_directly:
-            # a queued build of a version's default: its seed left the changelog to it (Collection.compares_now)
-            default.collection_version.queue_changelog(once=True)
+            # a queued build of a version's default: its seed left the changelog to it (Collection.compares_now), and
+            # what was compared from its members before it was built is out of date
+            default.collection_version.forget_changelog(compares=True)
 
 
 @app.task(ignore_result=True)

@@ -3314,8 +3314,11 @@ class TasksTest(OCLTestCase):
         prev_version_uri = version.prev_version.uri
         self.assertEqual(run_build(), [(prev_version_uri, version.uri, True, 4, 'json', True)])
         self.assertTrue(version.compares_now)
-        VersionChangelog.objects.create(version1_url=prev_version_uri, version2_url=version.uri, changelog={'x': 1})
-        self.assertEqual(run_build(), [])  # a rebuild once it's saved leaves it
+        saved = VersionChangelog.objects.create(
+            version1_url=prev_version_uri, version2_url=version.uri, changelog={'x': 1})
+        # a rebuild compares it again: what was saved was read from the members it held before
+        self.assertEqual(run_build(), [(prev_version_uri, version.uri, True, 4, 'json', True)])
+        self.assertFalse(VersionChangelog.objects.filter(id=saved.id).exists())
 
     @patch('core.common.tasks.export_collection')
     def test_a_version_s_changelog_is_queued_by_its_seed_when_its_default_is_built_inline(self, _):
@@ -3324,6 +3327,28 @@ class TasksTest(OCLTestCase):
             seed_children_to_new_version('collection', version.id)  # pylint: disable=no-value-for-parameter
 
         self.assertEqual(len(self.changelogs_queued(queue_on_commit, version)), 1)
+
+    def test_a_version_s_references_are_copied_whole_or_not_at_all(self):
+        version = self.released_after_v0()
+        head = version.head
+        head.add_expressions({'expressions': [ConceptFactory().get_latest_version().version_url]}, head.created_by)
+        self.assertEqual(head.references.count(), 2)
+        clone = CollectionReference.clone
+        calls = []
+
+        def stops_on_the_second(reference, **kwargs):
+            calls.append(reference.id)
+            if len(calls) == 2:
+                raise RuntimeError('worker stopped')
+            return clone(reference, **kwargs)
+
+        with patch.object(CollectionReference, 'clone', autospec=True, side_effect=stops_on_the_second), \
+                self.assertRaises(RuntimeError):
+            version.seed_references()
+
+        self.assertEqual(version.references.count(), 0)
+        version.seed_references()  # the rerun finds none, so copies all
+        self.assertEqual(version.references.count(), 2)
 
     @patch('core.common.tasks.export_collection')
     def test_a_rerun_of_a_version_s_seed_copies_its_references_once_and_replaces_an_abandoned_default(self, _):

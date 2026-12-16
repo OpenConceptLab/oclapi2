@@ -436,9 +436,11 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         return added_references, errors
 
     def seed_references(self):
-        """HEAD's references, copied once: a rerun of its seed finds them already here"""
+        """HEAD's references, copied once and whole: a rerun of its seed finds them already here"""
         head = self.head
-        if head and not self.references.exists():
+        if not head or self.references.exists():
+            return
+        with transaction.atomic():  # all or none, so a seed stopped partway leaves none for its rerun to trust
             for reference in head.references.order_by('id'):
                 # copied, not resolved here: a reference HEAD never resolved stays unresolved
                 new_reference = reference.clone(last_resolved_at=reference.last_resolved_at, collection=self)
@@ -560,9 +562,11 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             self.refresh_from_db(fields=['expansion_uri'])
             if self.expansion_uri == expansion.uri:
                 self.save(update_fields=['expansion_uri'])
+                self.forget_changelog()
         elif claims:
             self.expansion_uri = expansion.uri
             self.save(update_fields=['expansion_uri'])
+            self.forget_changelog()
             # a seed that ended before this made it the default stored no health
             if Expansion.objects.filter(id=expansion.id, is_processing=False, health_is_current__isnull=True).exists():
                 # the seed saved what it found (unresolved repositories among it) on its own copy
@@ -578,12 +582,25 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         return self.is_head or not self.expansion_uri or not Expansion.objects.filter(
             uri=self.expansion_uri, collection_version_id=self.id, is_processing=True).exists()
 
-    def queue_changelog(self, once=False):
-        """Its changelog against the version before it, if there's one: `once`, only if none was saved yet"""
-        from core.repos.models import VersionChangelog
+    def forget_changelog(self, compares=False):
+        """Its default expansion changed, or was built again: the changelogs and checksum map read from what it held
+        before are dropped. If there were any (or `compares`), its changelog is compared again, now, or by the
+        default's build once it ends (compares_now). One read later is compared again then (run_diff)"""
+        if self.is_head:
+            return
+        from core.repos.models import VersionChangelog, VersionChecksumMap
+        changelogs = VersionChangelog.objects.filter(models.Q(version1_url=self.url) | models.Q(version2_url=self.url))
+        checksum_maps = VersionChecksumMap.objects.filter(version_url=self.url)
+        compares = compares or changelogs.exists() or checksum_maps.exists()
+        changelogs.delete()
+        checksum_maps.delete()
+        if compares and self.compares_now:
+            self.queue_changelog()
+
+    def queue_changelog(self):
+        """Its changelog against the version before it, if there's one"""
         prev_version = None if self.is_head else self.prev_version
-        if not prev_version or (once and VersionChangelog.objects.filter(
-                version1_url=prev_version.uri, version2_url=self.uri).exclude(changelog={}).exists()):
+        if not prev_version:
             return
         Task.queue_on_commit(
             collection_version_compare, (prev_version.uri, self.uri, True, 4, 'json', True), user=self.updated_by,

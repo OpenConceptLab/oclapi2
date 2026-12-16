@@ -1016,8 +1016,11 @@ class CollectionVersionRetrieveUpdateDestroyView(CollectionBaseView, RetrieveAPI
                 serializer.validated_data.get('released') and not was_released else None
             if waits_for:
                 return Response({'detail': waits_for}, status=status.HTTP_409_CONFLICT)
+            had_default = self.object.expansion_uri
             self.object = serializer.save(force_update=True)
             if serializer.is_valid():
+                if self.object.expansion_uri != had_default:
+                    self.object.forget_changelog()
                 if self.object.released and not was_released:
                     from core.events.models import Event
                     self.object.record_event(Event.RELEASED)
