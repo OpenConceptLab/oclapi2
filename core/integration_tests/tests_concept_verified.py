@@ -1,3 +1,6 @@
+from unittest.mock import patch
+
+from core.common.tasks import index_source_concepts
 from core.common.tests import OCLTestCase
 from core.concepts.tests.factories import ConceptFactory
 from core.integration_tests.tests_repo_verification import VALID
@@ -71,3 +74,33 @@ class ConceptIsVerifiedTest(OCLTestCase):
         self.assertTrue(concept.is_in_latest_source_version)  # what indexing a concept reads first
         with self.assertNumQueries(0):
             self.assertTrue(concept.is_verified)
+
+class ReleaseFlagWriteTest(OCLTestCase):
+    """A queued write of the release flag takes the verified flag from the release as it is when the write runs."""
+    def setUp(self):
+        super().setUp()
+        self.head = OrganizationSourceFactory()
+        self.release = OrganizationSourceFactory(
+            mnemonic=self.head.mnemonic, organization=self.head.organization, version='v1', released=True,
+            verification=VALID)
+
+    def written(self, partial_doc):
+        with patch('core.sources.models.Source.batch_index') as batch_index_mock:
+            index_source_concepts(self.release.id, partial_doc)
+        return batch_index_mock.call_args.kwargs['partial_doc']
+
+    def test_a_write_queued_before_the_record_was_cleared_writes_unverified(self):
+        queued = {'is_in_latest_source_version': True}  # what setting the record queued
+        self.assertEqual(self.written(queued), {**queued, 'verified': True})
+
+        type(self.release).objects.filter(id=self.release.id).update(verification=None)
+
+        self.assertEqual(self.written(queued), {**queued, 'verified': False})
+
+    def test_a_release_that_is_no_longer_the_latest_is_written_unverified(self):
+        self.assertEqual(
+            self.release.with_verified({'is_in_latest_source_version': False}),
+            {'is_in_latest_source_version': False, 'verified': False})
+
+    def test_a_write_of_other_fields_is_left_as_it_is(self):
+        self.assertEqual(self.written({'retired': True}), {'retired': True})
