@@ -1009,10 +1009,11 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         return task
 
     def get_seed_new_version_task(self):
+        """Its default expansion's latest build, which is queued with the expansion's id first"""
         expansion = self.expansion
         task = None
         if expansion:
-            task = Task.find(name__iendswith='seed_children_to_expansion', args__contains=[self.id])
+            task = Task.find(name__iendswith='seed_children_to_expansion', args__0=expansion.id)
         return task
 
     @property
