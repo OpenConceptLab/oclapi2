@@ -1837,39 +1837,30 @@ class ImportedValueSet:
 class CascadeReleases:
     """
     The release each resource a cascade-and-transform reference splits out is pinned to when the reference names no
-    version and no lock decides one: the one an unversioned reference resolves to (ReferenceResolution.version), the
-    latest release of the resource's repository. Its own system's, as the walk evaluated it; another repository's,
-    resolved as the reference's evaluation does. None, so HEAD, where the repository has no release (as for an
-    unversioned reference) or the release doesn't hold the resource: a reference to a release that doesn't hold it
-    would resolve to nothing. Built before get_concepts, which rewrites the reference's version.
+    version and no lock decides one: the one an unversioned reference resolves to (ReferenceResolution.version), its
+    system's latest release as the walk evaluated it. HEAD (None) where its system has no release, as for an
+    unversioned reference, for a resource of another repository (a value set's, which names no system to resolve it
+    in), and for one the release doesn't hold: a reference to a release that doesn't hold it would resolve to nothing.
+    Built before get_concepts, which rewrites the reference's version.
     """
 
     def __init__(self, reference):
         self.reference = reference
-        self.system_version = reference.resolve_system_version
-        self.releases = {}  # repository id: its release, None for HEAD
+        system_version = reference.resolve_system_version
+        self.release = None if not system_version or system_version.is_head else system_version
+        cascade = reference.cascade
+        # a walk under another source version (a label) isn't in the release: what it reached may not be in it
+        self.walked_in_release = not (isinstance(cascade, dict) and cascade.get('source_version'))
 
     def name_for(self, resource):
         """The name of the release the resource is pinned to, None for HEAD"""
-        release = self.release_of(resource)
-        return release.version if release and self.holds(release, resource) else None
+        release = self.release
+        if not release or release.repository_key != resource.parent.repository_key:
+            return None
+        return release.version if self.walked_in_release or self.holds(resource) else None
 
-    def release_of(self, resource):
-        if resource.parent_id not in self.releases:
-            parent, system_version = resource.parent, self.system_version
-            if system_version and system_version.repository_key == parent.repository_key:
-                release = system_version
-            else:
-                from core.sources.models import Source
-                release = self.reference.evaluation.resolve(
-                    Source, parent.uri, self.reference.resolution_namespace)[0]
-            self.releases[resource.parent_id] = None if release.is_head else release
-        return self.releases[resource.parent_id]
-
-    def holds(self, release, resource):
-        if release is self.system_version:  # what the walk evaluated: every resource it reached is in it
-            return True
-        members = release.mappings if isinstance(resource, Mapping) else release.concepts
+    def holds(self, resource):
+        members = self.release.mappings if isinstance(resource, Mapping) else self.release.concepts
         if self.reference.is_static_transform:
             return members.filter(id=resource.id).exists()
         return members.filter(versioned_object_id=resource.versioned_object_id).exists()
@@ -3371,8 +3362,15 @@ class CollectionReference(models.Model):
         self._fetched = True
 
     def get_related_uris(self):
-        self.fetch_concepts()
-        return [*set(self._concepts.values_list('uri', flat=True)), *set(self._mappings.values_list('uri', flat=True))]
+        # fetching applies the transform, which rewrites the reference's version and expression: put them back, so the
+        # reference is generated later as named (versionless, if it was)
+        named = self.version, self.resource_version, self.expression
+        try:
+            self.fetch_concepts()
+            return [*set(self._concepts.values_list('uri', flat=True)),
+                    *set(self._mappings.values_list('uri', flat=True))]
+        finally:
+            self.version, self.resource_version, self.expression = named
 
     @property
     def translation(self):
