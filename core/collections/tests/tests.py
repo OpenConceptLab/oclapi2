@@ -2560,18 +2560,20 @@ class CollectionReferenceTest(OCLTestCase):
         source, release, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
         release.version = 'é' * 43 + '+'  # read back, a plus is a space: it has to be escaped, and that's too long
         release.save()
-        head = OrganizationCollectionFactory(version='HEAD')
-        reference = CollectionReference(
-            system=source.uri, code=concept.mnemonic, created_by=head.created_by,
-            cascade={'method': 'sourcetoconcepts'}, transform='extensional')
+        for auto_expand in (True, False):
+            with self.subTest(auto_expand=auto_expand):
+                head = OrganizationCollectionFactory(version='HEAD', autoexpand_head=auto_expand)
+                reference = CollectionReference(
+                    system=source.uri, code=concept.mnemonic, created_by=head.created_by,
+                    cascade={'method': 'sourcetoconcepts'}, transform='extensional')
 
-        added, errors = head.add_references([reference], head.created_by)
+                added, errors = head.add_references([reference], head.created_by)
 
-        self.assertEqual(added, [])
-        self.assertEqual(len(errors), 3)  # the concept, its child and the mapping: each says the version is too long
-        for messages in errors.values():
-            self.assertIn('Ensure this value has at most 255 characters (it has 261).', messages)
-        self.assertEqual(head.references.count(), 0)
+                self.assertEqual(added, [])
+                self.assertEqual(len(errors), 3)  # the concept, its child and the mapping, each refused
+                for error in errors.values():
+                    self.assertIn('over 255 characters once escaped', str(error))
+                self.assertEqual(head.references.count(), 0)
 
     def test_added_versionless_cascade_with_a_transform_is_expanded_in_the_release_it_names(self):
         """From the add to a version's expansion: the saved references name the release, and the version built from

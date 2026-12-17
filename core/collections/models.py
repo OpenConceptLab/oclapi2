@@ -22,7 +22,7 @@ from elasticsearch_dsl import Q
 from pydash import get, compact, find
 
 from core.collections.constants import (
-    COLLECTION_TYPE, REFERENCE_ALREADY_EXISTS, CONCEPT_FULLY_SPECIFIED_NAME_UNIQUE_PER_COLLECTION_AND_LOCALE,
+    COLLECTION_TYPE, REFERENCE_ALREADY_EXISTS, VERSION_TOO_LONG, CONCEPT_FULLY_SPECIFIED_NAME_UNIQUE_PER_COLLECTION_AND_LOCALE,
     CONCEPT_PREFERRED_NAME_UNIQUE_PER_COLLECTION_AND_LOCALE, COLLECTION_VERSION_TYPE,
     REFERENCE_TYPE_CHOICES, CONCEPT_REFERENCE_TYPE, MAPPING_REFERENCE_TYPE, SOURCE_MAPPINGS, SOURCE_TO_CONCEPTS,
     TRANSFORM_TO_RESOURCE_VERSIONS, COLLECTION_REFERENCE_TYPE, TRANSFORM_TO_EXTENSIONAL,
@@ -235,6 +235,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         Expansion.queue_reference_results_refresh(self.id)
 
     def validate(self, reference):
+        max_length = CollectionReference._meta.get_field('version').max_length  # pylint: disable=protected-access
+        if len(reference.version or '') > max_length:  # checked here too: without auto-expand nothing else would
+            return {reference.expression: {'errors': [{'description': VERSION_TOO_LONG.format(max_length)}]}}
         if self.should_auto_expand:
             reference.full_clean()
         else:
