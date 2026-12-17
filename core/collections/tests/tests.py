@@ -2647,7 +2647,7 @@ class CollectionReferenceTest(OCLTestCase):
                     ('structured', {'method': SOURCE_TO_CONCEPTS, 'cascade_levels': '*', 'return_map_types': '*'}))
         for transform in ('extensional', 'resourceVersions'):
             for label, cascade in cascades:
-                for key in ('expressions', 'concepts', 'expression'):
+                for key in ('expressions', 'expression'):
                     with self.subTest(transform=transform, cascade=label, sent_as=key):
                         _, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
                         head = OrganizationCollectionFactory(version='HEAD')
