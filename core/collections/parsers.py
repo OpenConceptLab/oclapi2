@@ -102,9 +102,9 @@ class CollectionReferenceParser(CollectionReferenceAbstractParser):
                 # under a lock, generated as a dict cascade is (generate_references), so both resolve within it
                 collection_reference.cascade = self.cascade
             elif should_cascade_now and collection_reference.code:
-                # one that will be generated (generate_references) names what it reaches itself, as the release holds
-                # them: the addresses read here would only add a second, HEAD's, for a resource a release renamed
-                will_generate = collection_reference.should_generate_multiple_references()
+                # in a collection, one that will be generated (generate_references) names what it reaches itself, as the
+                # release holds them: the addresses read here would only add a second, HEAD's, for a renamed resource
+                will_generate = bool(self.collection) and collection_reference.should_generate_multiple_references()
                 uris = [] if will_generate else collection_reference.get_related_uris()
                 for uri in uris:
                     existing_uris = [collection_reference.expression, drop_version(collection_reference.expression)]
