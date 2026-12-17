@@ -2661,24 +2661,40 @@ class CollectionReferenceTest(OCLTestCase):
                         self.assertEqual(references.filter(include=False).count(), {
                             'string': 3, 'mappings string': 2, 'structured': 1}[label])
 
-    def test_an_exclusion_with_a_cascade_and_a_transform_keeps_its_own_code_with_its_own_resource(self):
-        """A resource the cascade reaches that was made first doesn't take the place of the one the exclusion names"""
+    def test_an_exclusion_of_all_a_sources_mappings_with_a_concept_saves_only_exclusions(self):
         for transform in ('extensional', 'resourceVersions'):
             with self.subTest(transform=transform):
-                source = OrganizationSourceFactory()
-                target = ConceptFactory(parent=source, mnemonic='bbb')
-                named = ConceptFactory(parent=source, mnemonic='aaa')
-                MappingFactory(parent=source, from_concept=named, to_concept=target, map_type='SAME-AS')
+                source, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
                 head = OrganizationCollectionFactory(version='HEAD')
 
                 _, errors = head.add_expressions(
-                    {'expressions': [named.uri], 'exclude': True}, head.created_by, SOURCE_TO_CONCEPTS, transform)
+                    {'uri': source.uri, 'mappings': '*', 'concepts': [concept.uri], 'exclude': True},
+                    head.created_by, SOURCE_TO_CONCEPTS, transform)
 
                 self.assertEqual(errors, {})
-                concept_references = head.references.filter(reference_type='concepts')
-                self.assertEqual(sorted(concept_references.values_list('code', flat=True)), ['aaa', 'bbb'])
-                for reference in concept_references:
-                    self.assertIn(f'/concepts/{reference.code}/', reference.expression)
+                self.assertTrue(head.references.exists())
+                self.assertFalse(head.references.filter(include=True).exists())
+
+    def test_an_exclusion_with_a_cascade_and_a_transform_removes_what_the_same_inclusion_added(self):
+        for transform, cascade in (('extensional', SOURCE_TO_CONCEPTS), ('resourceVersions', SOURCE_TO_CONCEPTS),
+                                   ('extensional', SOURCE_MAPPINGS)):
+            with self.subTest(transform=transform, cascade=cascade):
+                _, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+                head = OrganizationCollectionFactory(version='HEAD')
+                head_expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+                head.expansion_uri = head_expansion.uri
+                head.save()
+
+                _, errors = head.add_expressions({'expressions': [concept.uri]}, head.created_by, cascade, transform)
+                self.assertEqual(errors, {})
+                self.assertTrue(head_expansion.concepts.exists())
+
+                _, errors = head.add_expressions(
+                    {'expressions': [concept.uri], 'exclude': True}, head.created_by, cascade, transform)
+
+                self.assertEqual(errors, {})
+                self.assertFalse(head_expansion.concepts.exists())
+                self.assertFalse(head_expansion.mappings.exists())
 
     def test_generate_references_the_version_a_reference_names_is_the_one_named(self):
         source, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
