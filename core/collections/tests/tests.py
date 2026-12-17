@@ -2840,6 +2840,40 @@ class CollectionReferenceTest(OCLTestCase):
                 self.assertEqual(len(errors), 3)
                 self.assertEqual(head.references.count(), 0)
 
+    def test_a_string_cascade_with_a_transform_saves_one_reference_to_a_renamed_mapping(self):
+        """Not also the one the HEAD address names, which a build would read as another mapping (the old id)"""
+        source, _, concept, _, _, revision = self.release_holding_a_renamed_mapping()
+        for locked in (False, True):
+            with self.subTest(locked=locked):
+                head = OrganizationCollectionFactory(version='HEAD')
+                head_expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+                head.expansion_uri = head_expansion.uri
+                head.save()
+                if locked:
+                    head_expansion.evaluated_source_versions.add(revision.sources.get(version='v1'))
+
+                _, errors = head.add_expressions(
+                    {'expressions': [concept.uri]}, head.created_by, SOURCE_TO_CONCEPTS, 'extensional')
+
+                self.assertEqual(errors, {})
+                self.assertEqual(
+                    sorted(head.references.filter(reference_type='mappings').values_list('code', 'version')),
+                    [('renamed', 'v1')])
+                self.assertEqual(list(head_expansion.mappings.values_list('id', flat=True)), [revision.id])
+                head.references.all().delete()
+                head_expansion.mappings.clear()
+                head_expansion.concepts.clear()
+
+    def test_cascade_releases_read_a_concepts_id_and_a_mappings_apart(self):
+        releases = CascadeReleases(CollectionReference())
+        releases.release_name = 'v1'
+        releases.key = 'versioned_object_id'
+        releases.codes['concepts'][7] = 'concept-in-v1'
+        resource = Mapping(mnemonic='head-id', versioned_object_id=7)
+
+        self.assertEqual(releases.code_for(resource, 'v1', 'mappings'), 'head-id')
+        self.assertEqual(releases.code_for(resource, 'v1', 'concepts'), 'concept-in-v1')
+
     def test_generate_references_under_a_lock_on_a_long_multibyte_release_stores_it_as_it_is(self):
         source, release, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
         release.version = 'é' * 43  # 258 characters percent-encoded, 43 as it is

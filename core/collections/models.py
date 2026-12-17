@@ -1860,7 +1860,7 @@ class CascadeReleases:
         self.key = 'id' if reference.is_static_transform else 'versioned_object_id'
         # an extensional reference names a HEAD row, but a release holds its own revision of it, which may have
         # another id (mnemonic): {versioned object id: the release's revision's mnemonic}, for the resources it reached
-        self.codes = {}
+        self.codes = {'concepts': {}, 'mappings': {}}  # by type: a concept's id and a mapping's can coincide
 
     @staticmethod
     def name_in_a_version(name):
@@ -1878,7 +1878,7 @@ class CascadeReleases:
         rows = list(members.filter(**{f'{self.key}__in': resources.values(self.key)}).values_list(self.key, 'mnemonic'))
         if self.held is not None:
             self.held = {key for key, _ in rows}
-        self.codes.update(rows)
+        self.codes['mappings' if for_mappings else 'concepts'].update(rows)
 
     def name_for(self, resource):
         """The version the resource is pinned to"""
@@ -1890,11 +1890,11 @@ class CascadeReleases:
         latest = resource.latest_source_version  # as before: the newest version holding it, else HEAD
         return self.name_in_a_version(latest.version) if latest else HEAD
 
-    def code_for(self, resource, version):
+    def code_for(self, resource, version, resource_type):
         """The mnemonic a reference pinned to `version` finds the resource by: its revision's in the release"""
         if version != self.release_name:
             return resource.mnemonic
-        return self.codes.get(getattr(resource, self.key), resource.mnemonic)
+        return self.codes[resource_type].get(getattr(resource, self.key), resource.mnemonic)
 
     @staticmethod
     def expression_for(resource, code):
@@ -2235,7 +2235,7 @@ class CollectionReference(models.Model):
             repo_version, resource_version = self.__get_repo_and_resource_version(
                 resource, is_intensional, locked_version, releases)
 
-            code = releases.code_for(resource, repo_version) if releases else resource.mnemonic
+            code = releases.code_for(resource, repo_version, resource_type) if releases else resource.mnemonic
             references.append(CollectionReference(
                 expression=releases.expression_for(resource, code) if releases else resource.uri,
                 reference_type=resource_type,
