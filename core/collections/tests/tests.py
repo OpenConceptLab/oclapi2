@@ -2556,6 +2556,14 @@ class CollectionReferenceTest(OCLTestCase):
                 self.assertGreater(len(encode_string(long_name, safe='')), 255)
                 head.references.all().delete()
 
+    def test_cascade_releases_store_a_name_as_it_is_unless_reading_it_back_would_change_it(self):
+        name_in_a_version = CascadeReleases.name_in_a_version
+        self.assertEqual(name_in_a_version('v1.0-é'), 'v1.0-é')
+        self.assertEqual(name_in_a_version('v1+rc'), 'v1%2Brc')
+        self.assertEqual(name_in_a_version('100%25'), '100%2525')
+        self.assertEqual(name_in_a_version('v1|rc'), 'v1%7Crc')
+        self.assertEqual(name_in_a_version('a/b?c#d'), 'a%2Fb%3Fc%23d')
+
     def test_added_cascade_on_a_release_name_that_needs_escaping_and_does_not_fit_is_refused(self):
         source, release, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
         release.version = 'é' * 43 + '+'  # read back, a plus is a space: it has to be escaped, and that's too long

@@ -1864,8 +1864,9 @@ class CascadeReleases:
     @staticmethod
     def name_in_a_version(name):
         """A release's name as a reference's version holds it: as it is, unless reading it back (decode_string) would
-        change it, then percent-encoded"""
-        return name if decode_string(name) == name else encode_string(name, safe='')
+        change it or it holds a character that separates the parts of an expression, then percent-encoded"""
+        reads_back = decode_string(name) == name and not set('|:/?#') & set(name)
+        return name if reads_back else encode_string(name, safe='')
 
     def read_held(self, resources, for_mappings):
         """Reads from the release, in one query, which of the resources (a queryset) it holds and, for an extensional
