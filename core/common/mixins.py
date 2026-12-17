@@ -228,17 +228,21 @@ class ListWithHeadersMixin(ListModelMixin):
         """
         A cached page as this requester sees it: the latest_source_version of each concept and mapping on it, embedded
         ones too (EMBEDDED_RESOURCE_FIELDS), names only a version the requester can view, so it's read again for them,
-        in one query. One whose kind or uuid isn't known names none.
+        in one query. One whose kind or uuid isn't known names none. A concept's verified_source_version too, in one
+        more query when some concept on the page is verified (`verified` itself is the same for every requester).
         """
         from core.concepts.models import Concept
         from core.mappings.models import Mapping
         models_by_kind = {Concept.OBJECT_TYPE: Concept, Mapping.OBJECT_TYPE: Mapping}
         labelled = {}
+        verified = []
 
         def collect(items):
             for item in items if isinstance(items, list) else [items]:
                 if not isinstance(item, dict):
                     continue
+                if 'verified_source_version' in item and item.get('type') == Concept.OBJECT_TYPE:
+                    verified.append(item)
                 if 'latest_source_version' in item:
                     kind = item.get('type') if item.get('type') in models_by_kind else None
                     labelled.setdefault(kind, []).append(item)
@@ -251,7 +255,20 @@ class ListWithHeadersMixin(ListModelMixin):
         for kind, items in labelled.items():
             for item in items:
                 item['latest_source_version'] = names.get((kind, to_int(item.get('uuid'), None)))
+        self.label_verified_source_versions(verified)
         return data
+
+    def label_verified_source_versions(self, items):
+        """Each cached concept's verified_source_version, as get_verified_source_version reads it for this requester"""
+        from core.concepts.models import Concept
+        rows = {row_id: Concept(id=row_id) for row_id in {
+            to_int(item.get('uuid'), None) for item in items if item.get('verified')} - {None}}
+        if rows:
+            Concept.load_verified(list(rows.values()), self.request.user)
+        for item in items:
+            row = rows.get(to_int(item.get('uuid'), None)) if item.get('verified') else None
+            item['verified_source_version'] = (
+                row._verified_release_name if row else None)  # pylint: disable=protected-access
 
     def list(self, request, *args, **kwargs):
         """
@@ -786,6 +803,8 @@ class SourceChildMixin(ChecksumModel):
             cls.load_source_versions(instances, user)
         if 'collection_versions' in fields:
             cls.load_collection_versions(instances, user)
+        if fields & {'verified', 'verified_source_version'}:
+            cls.load_verified(instances, user)
 
         reads_latest_source_version = fields & set(cls.LATEST_SOURCE_VERSION_FIELDS)
         if collection:  # there latest_source_version shows the collection's resolved version instead
@@ -834,6 +853,29 @@ class SourceChildMixin(ChecksumModel):
             uris.setdefault(row_id, set()).add(uri)
         for instance in instances:
             instance._collection_versions = sorted(uris.get(instance.id, ()))  # pylint: disable=protected-access
+
+    @classmethod
+    def load_verified(cls, instances, user=None):
+        """
+        Sets each row's _in_verified_release, whether the newest release holding it has a verification record, and
+        _verified_release_name, that release's name if it has one and the user can view it, from one query for the
+        page: is_verified_in_list only checks the rows that have a record.
+        """
+        key = f'{cls._meta.model_name}_id'
+        criteria = cls.get_viewable_source_version_criteria(user)
+        releases = {row_id: (verification, version, is_viewed) for row_id, verification, version, is_viewed in (
+            cls.sources.through.objects.filter(
+                **{f'{key}__in': [instance.id for instance in instances]},
+                source__is_active=True, source__released=True, source__retired=False
+            ).annotate(_viewable=models.Value(True) if criteria is None else models.ExpressionWrapper(
+                criteria, output_field=models.BooleanField())
+            ).order_by(key, '-source__created_at').distinct(key).values_list(
+                key, 'source__verification', 'source__version', '_viewable'))}
+        for instance in instances:
+            verification, version, is_viewed = releases.get(instance.id, (None, None, False))
+            instance._in_verified_release = bool(verification)  # pylint: disable=protected-access
+            instance._verified_release_name = (  # pylint: disable=protected-access
+                version if verification and is_viewed else None)
 
     @classmethod
     def load_latest_source_versions(cls, instances, user=None):
@@ -1004,10 +1046,33 @@ class SourceChildMixin(ChecksumModel):
             uri += str(self.version) + '/'
         return uri
 
-    @property
+    @cached_property
     def is_in_latest_source_version(self):
         version = self._cached_latest_source_version
         return self.sources.filter(version=version.version).exists() if version else False
+
+    @property
+    def is_verified_in_list(self):
+        """
+        is_verified on a list page, where load_verified has read whether the newest release holding each row has a
+        verification record: a row without one isn't verified, with no query; only the others are checked.
+        """
+        return getattr(self, '_in_verified_release', True) and self.is_verified
+
+    def get_verified_source_version(self, user):
+        """The name of the verified release this row is in (is_verified_in_list), if the user can view it, or None."""
+        if not self.is_verified_in_list:
+            return None
+        if hasattr(self, '_verified_release_name'):  # loaded for the whole page by load_list_fields
+            return self._verified_release_name
+        release = self._cached_latest_source_version
+        return release.version if release.has_view_access(user) else None
+
+    @property
+    def is_verified(self):
+        """In its source's latest release, and that release has a verification record (ocl_issues#3027)"""
+        version = self._cached_latest_source_version
+        return bool(version and version.verification) and self.is_in_latest_source_version
 
     @property
     def latest_source_version(self):

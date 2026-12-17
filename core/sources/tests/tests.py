@@ -3245,7 +3245,7 @@ class TasksTest(OCLTestCase):
         index_source_concepts(source.id, {'is_in_latest_source_version': False})
         batch_index_mock.assert_called_once_with(
             source_concepts_mock, ConceptDocument,
-            partial_doc={'is_in_latest_source_version': False},
+            partial_doc={'is_in_latest_source_version': False, 'verified': False},
             single_batch=False,
             parallel=True
         )
@@ -3268,7 +3268,7 @@ class TasksTest(OCLTestCase):
             [
                 call(
                     source_concepts_mock, ConceptDocument,
-                    partial_doc={'is_in_latest_source_version': False},
+                    partial_doc={'is_in_latest_source_version': False, 'verified': False},
                     single_batch=False,
                     parallel=True
                 ),

@@ -2,8 +2,10 @@ import uuid
 from datetime import timedelta
 from unittest.mock import patch
 
+from django.contrib.auth.models import AnonymousUser
+from django.core.cache import cache
 from django.db import connection
-from django.test import tag
+from django.test import tag, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
@@ -17,6 +19,7 @@ from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
 from core.integration_tests.tests_access_control import AccessTestMixin
+from core.integration_tests.tests_repo_verification import VALID
 from core.mappings.models import Mapping
 from core.mappings.tests.factories import MappingFactory
 from core.pins.models import Pin
@@ -168,6 +171,17 @@ class NestedVersionsTest(ViewableVersionsMixin, OCLAPITestCase):
                     pins = data if isinstance(data, list) else data['pins']
                     self.assertEqual([pin['resource']['summary']['versions'] for pin in pins], [count, count])
 
+    def test_a_pinned_repository_names_the_latest_release_the_requester_can_view_and_whether_it_s_verified(self):
+        for repo in self.repos:  # only the private release 2 has a verification record
+            repo.__class__.objects.filter(mnemonic=repo.mnemonic, version='2').update(verification=VALID)
+            Pin.objects.create(resource=repo, created_by=self.member, organization=self.org)
+        for user, release in [(self.member, ('2', True)), (self.staff, ('2', True)), (self.outsider, ('1', False))]:
+            with self.subTest(user=user):
+                self.assertEqual(
+                    [(pin['resource']['latest_released_version'], pin['resource']['verified'])
+                     for pin in self.get(self.org.uri + 'pins/', user).data],
+                    [release, release])
+
     def test_an_expansion_s_value_set_versions(self):
         expansion = ExpansionFactory(collection_version=self.collection)
         expansion.evaluated_collection_versions.add(self.collection.versions.get(version='3'))
@@ -233,6 +247,19 @@ class VersionFilterListTest(ViewableVersionsMixin, OCLAPITestCase):
                         self.assertEqual(
                             {item['latest_released_version'] for item in data if item['short_code'] != 'closed'},
                             {release})
+
+    def test_verified_is_of_the_latest_released_version_the_requester_can_view(self):
+        for repo in self.repos:  # only the private release 2 has a verification record
+            repo.__class__.objects.filter(mnemonic=repo.mnemonic, version='2').update(verification=VALID)
+        for user, is_insider in self.others_and_insiders():
+            for owner in ('/', self.org.uri):
+                for kind in ('sources', 'collections', 'repos'):
+                    with self.subTest(owner=owner, kind=kind, user=user):
+                        data = self.get(f'{owner}{kind}/?includeLatestReleasedVersion=true', user).data
+                        self.assertEqual(
+                            {(item['latest_released_version'], item['verified'])
+                             for item in data if item['short_code'] != 'closed'},
+                            {('2', True) if is_insider else ('1', False)})
 
 
 class LatestReleaseMixin(ViewableVersionsMixin):
@@ -455,6 +482,83 @@ class LatestReleaseSearchTest(LatestReleaseMixin, OCLAPITestCase):
                 response = self.get(f'{self.source.uri}latest/concepts/?q=concept', user)
                 self.assertEqual(
                     {item['id'] for item in response.data}, {'concept2' if is_insider else 'concept1'})
+
+
+@tag('es')
+class VerifiedSearchTest(ViewableVersionsMixin, OCLAPITestCase):
+    """Verified, in a search of repositories, is of the latest release the requester can view, as the rows say it."""
+    def make_repos(self, verified_release):
+        """A source and a collection named by a token of their own, with a public release 1 and a private 2."""
+        token = 'vrf' + uuid.uuid4().hex[:8]
+        for factory, document in ((OrganizationSourceFactory, SourceDocument),
+                                  (OrganizationCollectionFactory, CollectionDocument)):
+            repo = self.create_repo(
+                factory, token, versions=[('1', ACCESS_TYPE_VIEW, True), ('2', ACCESS_TYPE_NONE, True)],
+                organization=self.org)
+            repo.versions.filter(version=verified_release).update(verification=VALID)
+            document().update(repo.versions, refresh=True)
+        return token
+
+    def assert_verified(self, url, user, count, is_verified):
+        self.assertEqual({row['verified'] for row in self.get(url, user).data}, {is_verified})
+        for value, shown in [('true', is_verified), ('false', not is_verified)]:
+            response = self.get(f'{url}&verified={value}', user)
+            expected = count if shown else 0
+            self.assertEqual((len(response.data), response['num_found']), (expected, str(expected)))
+        facets = self.get(url + '&facetsOnly=true', user).data['facets']['fields']
+        self.assertEqual(
+            {name: found for name, found, _ in facets['verified']}, {'true' if is_verified else 'false': count})
+
+    def test_the_filter_the_facet_and_the_rows_agree(self):
+        for verified_release in ('2', '1'):  # the private newest release, which the index follows, or the public one
+            token = self.make_repos(verified_release)
+            for user, is_insider in self.others_and_insiders():
+                for kind, count in [('sources', 1), ('collections', 1), ('repos', 2)]:
+                    with self.subTest(verified_release=verified_release, kind=kind, user=user):
+                        self.assert_verified(
+                            f'{self.org.uri}{kind}/?q={token}&includeLatestReleasedVersion=true', user, count,
+                            (verified_release == '2') == is_insider)
+
+    def test_a_repository_verified_to_the_requester_ranks_first(self):
+        token = 'vrf' + uuid.uuid4().hex[:8]
+        plain = OrganizationSourceFactory(organization=self.org, mnemonic='plain', name=f'{token} copy')
+        verified = self.create_repo(
+            OrganizationSourceFactory, 'official', organization=self.org,
+            versions=[('1', ACCESS_TYPE_VIEW, True), ('2', ACCESS_TYPE_NONE, True)])
+        Source.objects.filter(id=verified.id).update(name=f'A long and distant {token}')
+        verified.versions.filter(version='1').update(verification=VALID)
+        SourceDocument().update(Source.objects.filter(id__in=[plain.id, verified.id]), refresh=True)
+        for user, first in [(self.outsider, 'official'), (self.member, 'plain')]:  # the member's is release 2
+            with self.subTest(user=user):
+                self.assertEqual(self.get(f'{self.org.uri}sources/?q={token}', user).data[0]['id'], first)
+
+
+@override_settings(CACHES={'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'}})
+class AnonymousVerifiedOverridesCacheTest(ViewableVersionsMixin, OCLAPITestCase):
+    """The overrides every anonymous search shares are read once, and again after a version is saved or deleted."""
+    def test_kept_until_a_version_is_saved_or_deleted(self):
+        cache.clear()
+        anonymous = AnonymousUser()
+        release = self.source.versions.get(version='1')  # public, older than the private 2 the index follows
+        Source.objects.filter(id=release.id).update(verification=VALID)
+        self.assertEqual(Source.get_verified_overrides_for(anonymous), ([self.source.id], []))
+        with self.assertNumQueries(0):
+            self.assertEqual(Source.get_verified_overrides_for(anonymous), ([self.source.id], []))
+        with CaptureQueriesContext(connection) as queries:  # someone signed in isn't served the anonymous answer
+            Source.get_verified_overrides_for(self.outsider)
+        self.assertTrue(queries.captured_queries)
+
+        release.refresh_from_db()
+        release.verification = None
+        with self.captureOnCommitCallbacks(execute=True):
+            release.save()
+        self.assertEqual(Source.get_verified_overrides_for(anonymous), ([], []))
+
+        Source.objects.filter(id=release.id).update(verification=VALID)  # no save: the kept answer stays
+        self.assertEqual(Source.get_verified_overrides_for(anonymous), ([], []))
+        with self.captureOnCommitCallbacks(execute=True), patch('core.common.models.delete_s3_objects'):
+            self.source.versions.get(version='3').delete(force=True)
+        self.assertEqual(Source.get_verified_overrides_for(anonymous), ([self.source.id], []))
 
 
 @tag('es')

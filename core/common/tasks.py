@@ -866,6 +866,7 @@ def index_source_concepts(  # pylint: disable=too-many-arguments,too-many-locals
     source = Source.objects.filter(id=source_id).first()
     if source:
         partial_doc, exclude_members_of = source.current_release_write(partial_doc, exclude_members_of)
+        partial_doc = source.with_verified(partial_doc)
     if source and partial_doc != {}:
         prefetch = ['sources', 'names', 'descriptions'] if should_prefetch else []
         select_related = [

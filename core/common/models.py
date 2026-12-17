@@ -2,6 +2,7 @@ import logging
 import re
 import threading
 import time
+import uuid
 from contextlib import nullcontext
 from urllib.parse import quote
 
@@ -16,7 +17,7 @@ from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
 from django.db import models, IntegrityError, transaction
-from django.db.models import Value, Q, Count, Func, Exists, OuterRef
+from django.db.models import Value, Q, Count, Func, Exists, OuterRef, Subquery
 from django.db.models.expressions import CombinedExpression, F
 from django.utils import timezone
 from django.utils.functional import cached_property
@@ -455,19 +456,24 @@ class BaseModel(models.Model):
         if partial_doc:
             version = partial_doc.get('_append_source_version')
             flag = partial_doc.get('is_in_latest_source_version')
-            flag_only = set(partial_doc) <= {'_append_source_version', 'is_in_latest_source_version'}
+            flag_only = set(partial_doc) <= {'_append_source_version', 'is_in_latest_source_version', 'verified'}
             if version or (flag is not None and flag_only):
                 # Scripted, never upserted: a doc missing from ES is full-indexed, not stubbed with flags only
                 return BaseModel.batch_index_source_version_append(
-                    queryset, document, version, flag, single_batch, bool(parallel)
+                    queryset, document, version, flag, single_batch, bool(parallel), partial_doc.get('verified')
                 )
             return BaseModel.batch_index_partial(queryset, document, single_batch, partial_doc, bool(parallel))
         return BaseModel.batch_index_full(
             single_batch, queryset, document, prefetch, select_related, bool(parallel), refresh)
 
     @staticmethod
+    def document_has_field(document, field):
+        return field in document._doc_type.mapping  # pylint: disable=protected-access
+
+    @staticmethod
     def batch_index_source_version_append(  # pylint: disable=too-many-arguments
-            queryset, document, version=None, is_in_latest_source_version=None, single_batch=False, parallel=True
+            queryset, document, version=None, is_in_latest_source_version=None, single_batch=False, parallel=True,
+            verified=None
     ):
         """
         Partial-update: append `version` (if given) to each resource's `source_version` list, and optionally
@@ -483,6 +489,8 @@ class BaseModel(models.Model):
             params['version'] = version
         if is_in_latest_source_version is not None:
             params['is_in_latest_source_version'] = is_in_latest_source_version
+        if verified is not None and BaseModel.document_has_field(document, 'verified'):  # concepts only
+            params['verified'] = verified
 
         def get_actions(batch_ids):
             for rid in batch_ids:
@@ -978,6 +986,9 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
 
     def save(self, *args, force_insert=False, force_update=False, using=None, update_fields=None):
         tracks_changes = hasattr(self, 'get_dirty_fields')  # sources and collections
+        if self.released or (tracks_changes and not self._state.adding and self.VERIFIED_OVERRIDES_FIELDS & set(
+                self.get_dirty_fields())):  # pylint: disable=no-member
+            transaction.on_commit(self.forget_anonymous_verified_overrides, robust=True)
         if not force_insert and not self._state.adding and self.pk is not None and tracks_changes and (
                 'last_child_removal_at' not in self.get_dirty_fields()):  # pylint: disable=no-member
             # written by its own update unless this instance set it, so a save from an older copy can't undo a mark
@@ -1156,8 +1167,10 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             organization_id=self.organization_id, user_id=self.user_id
         ).order_by('-created_at')
 
-    def delete(self, using=None, keep_parents=False, force=False, sync=False):  # pylint: disable=arguments-differ
+    def delete(  # pylint: disable=arguments-differ,too-many-locals
+            self, using=None, keep_parents=False, force=False, sync=False):
         from core.collections.models import Expansion
+        head = self.head if self.released and not self.is_head else None
         other_versions = list(self.versions.exclude(id=self.id)) if self.is_head else []
         deleting = {self.id, *(version.id for version in other_versions)}
         export_paths = self.get_export_paths_to_delete(deleting)
@@ -1193,6 +1206,9 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         self.delete_export_paths(export_paths, sync)
         self.post_delete_actions()
         self.relink_url_registry_entries(registry_entry_ids, canonical_urls - {None, ''})
+        if head:  # its verified flag in search follows its latest release, which this one may have been
+            transaction.on_commit(head.index, robust=True)
+        transaction.on_commit(self.forget_anonymous_verified_overrides, robust=True)
 
     def queue_children_reindex(self, concept_ids, mapping_ids, user=None):
         """
@@ -1507,6 +1523,83 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             return None
         return list(cls.objects.filter(
             ~viewable, is_active=True, public_access__in=cls.PUBLIC_ACCESS_VALUES).values_list('id', flat=True))
+
+    @classmethod
+    def get_verified_overrides_for(cls, user):
+        """
+        The repositories (HEAD ids) `user` sees verified otherwise than the index flags them, as (those verified to
+        them only, those unverified to them only). The index flags a repository by its newest release (is_verified),
+        while a list says it of the newest release the requester can view (get_latest_viewable_release): they differ
+        only for a public repository of someone else's with a release that isn't public. None for staff, who can
+        view every version.
+        """
+        if get(user, 'is_staff'):
+            return None
+        if not get(user, 'is_authenticated'):  # the same for every anonymous requester, so read once and kept
+            key = cls.get_anonymous_verified_overrides_key()
+            overrides = cls.read_verified_overrides_cache(lambda: cache.get(key)) if key else None
+            if overrides is None:
+                overrides = cls.query_verified_overrides(user)
+                if key:
+                    cls.read_verified_overrides_cache(
+                        lambda: cache.set(key, overrides, timeout=cls.VERIFIED_OVERRIDES_TIMEOUT))
+            return overrides
+        return cls.query_verified_overrides(user)
+
+    # the anonymous answer of get_verified_overrides_for is kept under a generation that any version's save or delete
+    # drops, so an answer still being computed during a change lands on a key nobody reads (as RepoCache's summaries)
+    VERIFIED_OVERRIDES_GENERATION_KEY = 'verified_overrides:generation'
+    VERIFIED_OVERRIDES_TIMEOUT = 60 * 60  # a change that bypasses save (a bulk update) shows within this
+    VERIFIED_OVERRIDES_FIELDS = {'released', 'public_access', 'verification', 'retired', 'is_active'}  # what it reads
+
+    @classmethod
+    def get_anonymous_verified_overrides_key(cls):
+        """None when the cache doesn't answer. The generation is read before the overrides are computed."""
+        def read():
+            generation = cache.get(cls.VERIFIED_OVERRIDES_GENERATION_KEY)
+            if generation is None:
+                cache.add(cls.VERIFIED_OVERRIDES_GENERATION_KEY, uuid.uuid4().hex,
+                          timeout=cls.VERIFIED_OVERRIDES_TIMEOUT)
+                generation = cache.get(cls.VERIFIED_OVERRIDES_GENERATION_KEY)  # another request's, if it was first
+            return generation
+        generation = cls.read_verified_overrides_cache(read)
+        return f'verified_overrides:{cls.OBJECT_TYPE}:anonymous:{generation}' if generation else None
+
+    @staticmethod
+    def forget_anonymous_verified_overrides():
+        ConceptContainerModel.read_verified_overrides_cache(
+            lambda: cache.delete(ConceptContainerModel.VERIFIED_OVERRIDES_GENERATION_KEY))
+
+    @staticmethod
+    def read_verified_overrides_cache(call):
+        """The search goes on without the cache when it doesn't answer"""
+        try:
+            return call()
+        except Exception:  # pylint: disable=broad-except
+            logger.warning('Could not use the verified overrides cache', exc_info=True)
+            return None
+
+    @classmethod
+    def query_verified_overrides(cls, user):
+        """get_verified_overrides_for's answer, from the database, for a requester who isn't staff"""
+        # A version shares its mnemonic and owner with its HEAD. One of organization_id and user_id is NULL, and
+        # NULL never equals, so the OR matches on the owner that is set.
+        releases = cls.objects.filter(
+            Q(mnemonic=OuterRef('mnemonic')) & (
+                Q(organization_id=OuterRef('organization_id')) | Q(user_id=OuterRef('user_id'))),
+            is_active=True, released=True, retired=False).order_by('-created_at')
+        public = Q(public_access__in=cls.PUBLIC_ACCESS_VALUES)
+        heads = cls.objects.filter(public, Exists(releases.exclude(public)), version=HEAD, is_active=True)
+        if get(user, 'is_authenticated'):
+            heads = heads.exclude(user_id=user.id).exclude(organization_id__in=user.organizations.values('id'))
+        verified, unverified = [], []
+        for head_id, indexed, viewed in heads.annotate(
+                _indexed=Subquery(releases.values('verification')[:1]),
+                _viewed=Subquery(releases.filter(public).values('verification')[:1])
+        ).values_list('id', '_indexed', '_viewed'):
+            if bool(indexed) != bool(viewed):
+                (verified if viewed else unverified).append(head_id)
+        return verified, unverified
 
     def get_viewable_versions(self, user):
         """Its repository's versions that `user` can view."""
@@ -1839,6 +1932,11 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 failed_concept_validations.append(concept_validation_error)
 
         return failed_concept_validations
+
+    @property
+    def is_verified(self):
+        """A version is verified by its own record, a repository (its HEAD) by the one of its latest release."""
+        return bool(get(self.get_latest_released_version() if self.is_head else self, 'verification'))
 
     def update_version_data(self, head):
         self.description = self.description or head.description
