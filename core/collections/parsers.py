@@ -108,6 +108,7 @@ class CollectionReferenceParser(CollectionReferenceAbstractParser):
                     if uri not in existing_uris and drop_version(uri) not in existing_uris:
                         parser = CollectionReferenceExpressionStringParser(
                             uri, self.transform, evaluation=self.evaluation)
+                        parser.include = collection_reference.include  # what an exclusion cascades to is excluded too
                         parser.parse()
                         _reference = parser.to_reference_structure()[0]
                         _reference['valueset'] = self.get_formatted_valueset(_reference.get('valueset'))

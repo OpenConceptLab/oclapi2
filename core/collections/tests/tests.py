@@ -2640,6 +2640,29 @@ class CollectionReferenceTest(OCLTestCase):
                         concept.id, *([child.id] if cascade == SOURCE_TO_CONCEPTS else [])
                     ]).values_list('id', flat=True)))
 
+    def test_an_exclusion_with_a_cascade_and_a_transform_saves_only_exclusions(self):
+        """Whatever an exclusion cascades to is excluded too, never added: by the string cascade parameter and by the
+        structured one, with either transform, however the expression is sent"""
+        cascades = (('string', SOURCE_TO_CONCEPTS), ('mappings string', SOURCE_MAPPINGS),
+                    ('structured', {'method': SOURCE_TO_CONCEPTS, 'cascade_levels': '*', 'return_map_types': '*'}))
+        for transform in ('extensional', 'resourceVersions'):
+            for label, cascade in cascades:
+                for as_expression in (True, False):
+                    with self.subTest(transform=transform, cascade=label, as_expression=as_expression):
+                        _, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+                        head = OrganizationCollectionFactory(version='HEAD')
+                        data = {'expressions': [concept.uri], 'exclude': True} if as_expression else {
+                            'concepts': [concept.uri], 'exclude': True}
+
+                        _, errors = head.add_expressions(data, head.created_by, cascade, transform)
+
+                        self.assertEqual(errors, {})
+                        references = head.references.all()
+                        self.assertTrue(references.exists())
+                        self.assertEqual(references.filter(include=True).count(), 0)
+                        self.assertEqual(references.filter(include=False).count(), {
+                            'string': 3, 'mappings string': 2, 'structured': 1}[label])
+
     def test_generate_references_the_version_a_reference_names_is_the_one_named(self):
         source, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
         later = OrganizationSourceFactory(
