@@ -1922,7 +1922,7 @@ class ConceptTest(OCLTestCase):
         })
         rows = Concept.objects.filter(versioned_object_id=concept.id)
 
-        for action in ('edit', 'retire'):
+        for action in ('edit', 'retire', 'unretire'):
             rows.update(_index=False)  # as bulk imports leave them
             concept.refresh_from_db()
             prev_latest = concept.get_latest_version()
@@ -1934,7 +1934,7 @@ class ConceptTest(OCLTestCase):
                     new_version.datatype = 'foobar'
                     self.assertEqual(new_version.save_as_new_version(concept.created_by), {})
                 else:
-                    self.assertEqual(concept.retire(concept.created_by), {})
+                    self.assertEqual(getattr(concept, action)(concept.created_by), {})
 
             prev_latest.refresh_from_db()
             latest = concept.get_latest_version()
@@ -1943,9 +1943,9 @@ class ConceptTest(OCLTestCase):
             self.assertTrue(prev_latest._index)
             self.assertFalse(prev_latest.is_latest_version)
             self.assertEqual(
-                {call.args[0].id for call in index_mock.call_args_list}, {latest.id, prev_latest.id})
+                {call.args[0].id for call in index_mock.call_args_list}, {latest.id, prev_latest.id, concept.id})
 
-        self.assertTrue(concept.get_latest_version().retired)
+        self.assertFalse(concept.get_latest_version().retired)
 
     def test_concept_access_changes_with_source(self):
         source = OrganizationSourceFactory(version=HEAD, public_access=ACCESS_TYPE_NONE)
