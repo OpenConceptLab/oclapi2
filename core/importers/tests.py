@@ -2025,7 +2025,7 @@ class BulkImportInlineTest(OCLTestCase):
         # the first run's concepts only: references queue nothing, and the unchanged concepts have nothing to index
         self.assertEqual(queued_index_resources(batch_index_resources_mock), ['concept'])
 
-    @patch('core.collections.models.batch_index_resources', Mock())
+    @patch('core.common.models.batch_index_resources', Mock())
     @patch('core.importers.models.batch_index_resources')
     def test_reference_import_with_delete(self, batch_index_resources_mock):
         importer = BulkImportInline(
@@ -2052,7 +2052,7 @@ class BulkImportInlineTest(OCLTestCase):
         self.assertEqual(collection.references.count(), 2)
         self.assertEqual(queued_index_resources(batch_index_resources_mock), ['concept'])
 
-    @patch('core.collections.models.batch_index_resources', Mock())
+    @patch('core.common.models.batch_index_resources', Mock())
     @patch('core.importers.models.batch_index_resources')
     def test_reference_import_with_delete_all(self, batch_index_resources_mock):
         importer = BulkImportInline(

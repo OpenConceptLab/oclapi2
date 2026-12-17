@@ -1281,11 +1281,9 @@ class ReferenceImporter(BaseResourceImporter):
                         mapping_ids += list(ref.mappings.values_list('id', flat=True))
 
                     if concept_ids:
-                        batch_index_resources.apply_async(
-                            ('concept', {'id__in': concept_ids}), queue='indexing', permanent=False)
+                        Concept.queue_index_resources('concept', {'id__in': concept_ids})
                     if mapping_ids:
-                        batch_index_resources.apply_async(
-                            ('mapping', {'id__in': mapping_ids}), queue='indexing', permanent=False)
+                        Mapping.queue_index_resources('mapping', {'id__in': mapping_ids})
                 if errors:
                     return {
                         'errors': errors,
@@ -1397,9 +1395,8 @@ class ImportIndexer:
             return
         for resource in ('concept', 'mapping'):
             for chunk in chunks(sorted(self.ids[resource]), self.CHUNK_SIZE):
-                batch_index_resources.apply_async(
-                    (resource, {'id__in': chunk}, True, False), queue='indexing', permanent=False,
-                    priority=BULK_INDEXING_PRIORITY)
+                Task.send_index(
+                    batch_index_resources, (resource, {'id__in': chunk}, True, False), priority=BULK_INDEXING_PRIORITY)
         for chunk in chunks(sorted(self.get_mapped_concept_ids() - self.ids['concept']), self.CHUNK_SIZE):
             index_concepts_mapped_codes.apply_async(
                 (chunk,), queue='indexing', permanent=False, priority=BULK_INDEXING_PRIORITY)

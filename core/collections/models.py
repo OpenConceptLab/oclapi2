@@ -58,7 +58,7 @@ from core.common.es import ESScript
 from core.common.exceptions import Http409
 from core.common.models import ConceptContainerModel, BaseResourceModel
 from core.common.search import CustomESSearch
-from core.common.tasks import seed_children_to_expansion, batch_index_resources, index_expansion_concepts, \
+from core.common.tasks import seed_children_to_expansion, index_expansion_concepts, \
     index_expansion_mappings, readd_references_to_expansion_on_references_removal, compute_expansion_health, \
     refresh_reference_results, job_lock, collection_version_compare
 from core.common.utils import drop_version, to_owner_uri, generate_temp_version, es_id_in, \
@@ -2969,14 +2969,6 @@ class CollectionReference(models.Model):
         """A transaction with the locked repo version toggle on; with it off, none, as before"""
         return transaction.atomic() if cls.is_expansion_locked_repo_version_on() else nullcontext()
 
-    @classmethod
-    def on_commit_when_locked(cls, callback):
-        """After commit with the toggle on, isolated from other callbacks' failures; with it off, at once"""
-        if cls.is_expansion_locked_repo_version_on():
-            transaction.on_commit(callback, robust=True)
-        else:
-            callback()
-
     @staticmethod
     def is_resource_version_repo_resolution_on():
         return bool(Toggle.get(RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE))
@@ -3931,8 +3923,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 ids = compact(set(ids))
                 filters = {'id__in': ids}
                 queryset.set(queryset.exclude(**filters))
-                CollectionReference.on_commit_when_locked(
-                    lambda: batch_index_resources.apply_async((rel, filters), queue='indexing', permanent=False))
+                self.queue_index_resources(rel, filters)
 
         is_test_mode = get(settings, 'TEST_MODE', False)
         removed_reference_ids = [ref.id for ref in self.to_ref_list(references)]
@@ -4026,14 +4017,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 mappings_filters = {'uri__in': mapping_expressions}
                 self.mappings.set(self.mappings.exclude(**mappings_filters))
 
-        if not get(settings, 'TEST_MODE', False):
-            # with the toggle on, after commit, so indexing doesn't read members not yet removed
+        if not get(settings, 'TEST_MODE', False):  # after commit, so indexing doesn't read members not yet removed
             if concepts_filters:
-                CollectionReference.on_commit_when_locked(lambda: batch_index_resources.apply_async(
-                    ('concept', concepts_filters), queue='indexing', permanent=False))
+                self.queue_index_resources('concept', concepts_filters)
             if mappings_filters:
-                CollectionReference.on_commit_when_locked(lambda: batch_index_resources.apply_async(
-                    ('mapping', mappings_filters), queue='indexing', permanent=False))
+                self.queue_index_resources('mapping', mappings_filters)
 
     def forget_memberships(self, delete):
         """Members taken out of an expansion that keeps versions apart: their memberships deleted (`delete`) under
@@ -4606,15 +4594,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 list((candidate_mapping_ids | previous_mapping_ids) - member_mapping_ids)
             )
 
-    @staticmethod
-    def full_index_resources(concept_ids, mapping_ids):
+    @classmethod
+    def full_index_resources(cls, concept_ids, mapping_ids):
         for resource, ids in (('concept', concept_ids), ('mapping', mapping_ids)):
             if ids:
-                filters = {'id__in': ids}
-                if get(settings, 'TEST_MODE', False):
-                    batch_index_resources(resource, filters)
-                else:
-                    batch_index_resources.apply_async((resource, filters), queue='indexing', permanent=False)
+                cls.queue_index_resources(resource, {'id__in': ids})
 
     def dedupe_resources(self):
         self.__dedupe_concepts()
@@ -4669,13 +4653,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                         REFERENCE_EXCLUDED_BY_PARAMETERS if concept_ids else REFERENCE_FOUND_NOTHING
         return resolved, unresolved, to_index
 
-    @staticmethod
-    def __index_excluded(resource, ids):
-        filters = {'id__in': sorted(ids)}  # a list: the task's arguments are sent as JSON
-        if get(settings, 'TEST_MODE', False):
-            batch_index_resources(resource, filters)
-        else:
-            batch_index_resources.apply_async((resource, filters), queue='indexing', permanent=False)
+    @classmethod
+    def __index_excluded(cls, resource, ids):
+        cls.queue_index_resources(resource, {'id__in': sorted(ids)})  # a list: the task's arguments are sent as JSON
 
     def __include_resources(self, rel, resources, is_concept_queryset):
         resources_updated = False
