@@ -57,7 +57,7 @@ from core.common.tasks import update_source_active_concepts_count, update_source
 from core.common.search import CustomESSearch
 from core.common.tests import OCLTestCase, OCLAPITestCase, OCLAPITransactionTestCase
 from core.common.utils import to_owner_uri, get_falsy_values, drop_version, get_export_key_pattern, \
-    to_snake_case, es_to_pks
+    to_snake_case, es_to_pks, encode_string
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept, HierarchicalConcepts
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, release_with_a_link_to_an_older_row
@@ -2483,6 +2483,95 @@ class CollectionReferenceTest(OCLTestCase):
         # the concept version the release holds, not HEAD's newer one
         self.assertNotIn(Concept.objects.filter(versioned_object_id=concept.id).latest('id').uri,
                          [ref.expression for ref in references])
+
+    def test_added_extensional_cascade_keeps_a_mapping_whose_released_revision_has_a_new_id(self):
+        """A mapping updated with a new id and map type: its HEAD row keeps the old id, the release holds the revision
+        named by the new one. The reference to it names the release's id, so it's in the expansion"""
+        source = OrganizationSourceFactory()
+        concept = ConceptFactory(parent=source)
+        child = ConceptFactory(parent=source)
+        mapping = MappingFactory(parent=source, from_concept=concept, to_concept=child, map_type='SAME-AS')
+        errors = Mapping.create_new_version_for(
+            mapping.clone(), {'mnemonic': 'renamed', 'map_type': 'NARROWER-THAN'}, mapping.created_by)
+        assert not errors, errors
+        revision = Mapping.objects.get(versioned_object_id=mapping.id, mnemonic='renamed')
+        self.assertNotEqual(str(mapping.mnemonic), revision.mnemonic)
+        self.assertEqual(Mapping.objects.get(id=mapping.id).mnemonic, str(mapping.mnemonic))  # HEAD's row keeps its id
+        release = OrganizationSourceFactory(
+            organization=source.organization, mnemonic=source.mnemonic, version='v1', released=True)
+        release.concepts.add(concept.get_latest_version(), child.get_latest_version())
+        release.mappings.add(revision)
+        head = OrganizationCollectionFactory(version='HEAD')
+        head_expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+        head.expansion_uri = head_expansion.uri
+        head.save()
+        reference = CollectionReference(
+            system=source.uri, code=concept.mnemonic, created_by=head.created_by,
+            cascade={'method': 'sourcetoconcepts'}, transform='extensional')
+
+        added, errors = head.add_references([reference], head.created_by)
+
+        self.assertEqual(errors, {})
+        self.assertEqual({ref.version for ref in added}, {'v1'})
+        self.assertEqual(
+            sorted((ref.reference_type, ref.code) for ref in added),
+            sorted([('concepts', concept.mnemonic), ('concepts', child.mnemonic), ('mappings', 'renamed')]))
+        version1 = OrganizationCollectionFactory.build(
+            name='version1', version='v1', mnemonic=head.mnemonic, organization=head.organization)
+        Collection.persist_new_version(version1, head.created_by)
+        version1.refresh_from_db()
+        self.assertEqual(
+            list(version1.expansion.mappings.values_list('id', flat=True)), [revision.id])
+
+    def test_extensional_cascade_names_a_mapping_by_its_id_when_the_release_holds_the_same_row(self):
+        source, release, concept, _, mapping = self.source_whose_head_moved_on_since_its_release()
+
+        references = self.cascade_and_transform(source, concept, 'extensional')
+
+        self.assertEqual(
+            sorted((ref.reference_type, ref.code) for ref in references if ref.reference_type == 'mappings'),
+            [('mappings', str(mapping.mnemonic))])
+
+    def test_generate_references_names_a_long_multibyte_release_as_it_is_stored(self):
+        """A release name that percent-encoded would exceed the version column (43 of 'é' make 258 characters)"""
+        source, release, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+        long_name = 'é' * 43
+        release.version = long_name
+        release.save()
+        head = OrganizationCollectionFactory(version='HEAD')
+        head_expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+        head.expansion_uri = head_expansion.uri
+        head.save()
+        for transform in ('extensional', 'resourceVersions'):
+            with self.subTest(transform=transform):
+                reference = CollectionReference(
+                    system=source.uri, code=concept.mnemonic, created_by=head.created_by,
+                    cascade={'method': 'sourcetoconcepts'}, transform=transform)
+
+                added, errors = head.add_references([reference], head.created_by)
+
+                self.assertEqual(errors, {})
+                self.assertEqual(len(added), 3)
+                self.assertEqual({ref.version for ref in added}, {long_name})
+                self.assertGreater(len(encode_string(long_name, safe='')), 255)
+                head.references.all().delete()
+
+    def test_added_cascade_on_a_release_name_that_needs_escaping_and_does_not_fit_is_refused(self):
+        source, release, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+        release.version = 'é' * 43 + '+'  # read back, a plus is a space: it has to be escaped, and that's too long
+        release.save()
+        head = OrganizationCollectionFactory(version='HEAD')
+        reference = CollectionReference(
+            system=source.uri, code=concept.mnemonic, created_by=head.created_by,
+            cascade={'method': 'sourcetoconcepts'}, transform='extensional')
+
+        added, errors = head.add_references([reference], head.created_by)
+
+        self.assertEqual(added, [])
+        self.assertEqual(len(errors), 3)  # the concept, its child and the mapping: each says the version is too long
+        for messages in errors.values():
+            self.assertIn('Ensure this value has at most 255 characters (it has 261).', messages)
+        self.assertEqual(head.references.count(), 0)
 
     def test_added_versionless_cascade_with_a_transform_is_expanded_in_the_release_it_names(self):
         """From the add to a version's expansion: the saved references name the release, and the version built from
