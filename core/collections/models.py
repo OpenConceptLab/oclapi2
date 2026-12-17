@@ -22,6 +22,7 @@ from elasticsearch_dsl import Q
 from pydash import get, compact, find
 
 from core.collections.constants import (
+    VERSION_TOO_LONG,
     COLLECTION_TYPE, REFERENCE_ALREADY_EXISTS, CONCEPT_FULLY_SPECIFIED_NAME_UNIQUE_PER_COLLECTION_AND_LOCALE,
     CONCEPT_PREFERRED_NAME_UNIQUE_PER_COLLECTION_AND_LOCALE, COLLECTION_VERSION_TYPE,
     REFERENCE_TYPE_CHOICES, CONCEPT_REFERENCE_TYPE, MAPPING_REFERENCE_TYPE, SOURCE_MAPPINGS, SOURCE_TO_CONCEPTS,
@@ -235,6 +236,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         Expansion.queue_reference_results_refresh(self.id)
 
     def validate(self, reference):
+        max_length = CollectionReference._meta.get_field('version').max_length  # pylint: disable=protected-access
+        if len(reference.version or '') > max_length:  # checked here too: without auto-expand nothing else would
+            return {reference.expression: {'errors': [{'description': VERSION_TOO_LONG.format(max_length)}]}}
         if self.should_auto_expand:
             reference.full_clean()
         else:
@@ -1848,18 +1852,33 @@ class CascadeReleases:
         system_version = reference.resolve_system_version
         self.release = None if not system_version or system_version.is_head else system_version
         self.head_id = get(self.release, 'head.id')
+        self.release_name = self.name_in_a_version(self.release.version) if self.release else None
         # the ids of what it reached that the release holds, read when the walk wasn't in it (a cascade naming its
         # own source version): what it reached there may not be in the release
         cascade = reference.cascade
         self.held = None if not isinstance(cascade, dict) or not cascade.get('source_version') else set()
         self.key = 'id' if reference.is_static_transform else 'versioned_object_id'
+        # an extensional reference names a HEAD row, but a release holds its own revision of it, which may have
+        # another id (mnemonic): {versioned object id: the release's revision's mnemonic}, for the resources it reached
+        self.codes = {}
+
+    @staticmethod
+    def name_in_a_version(name):
+        """A release's name as a reference's version holds it: as it is, unless reading it back (decode_string) would
+        change it or it holds a character that separates the parts of an expression, then percent-encoded"""
+        reads_back = decode_string(name) == name and not set('|:/?#') & set(name)
+        return name if reads_back else encode_string(name, safe='')
 
     def read_held(self, resources, for_mappings):
-        """Reads which of the resources (a queryset) the release holds, in one query"""
-        if self.held is not None and self.release:
-            members = self.release.mappings if for_mappings else self.release.concepts
-            self.held = set(members.filter(**{f'{self.key}__in': resources.values(self.key)}).values_list(
-                self.key, flat=True))
+        """Reads from the release, in one query, which of the resources (a queryset) it holds and, for an extensional
+        reference, the id (mnemonic) of its revision of each"""
+        if not self.release or (self.held is None and self.reference.is_static_transform):
+            return
+        members = self.release.mappings if for_mappings else self.release.concepts
+        rows = list(members.filter(**{f'{self.key}__in': resources.values(self.key)}).values_list(self.key, 'mnemonic'))
+        if self.held is not None:
+            self.held = {key for key, _ in rows}
+        self.codes.update(rows)
 
     def name_for(self, resource):
         """The version the resource is pinned to"""
@@ -1867,9 +1886,15 @@ class CascadeReleases:
         if not release or resource.parent_id != self.head_id:
             return HEAD
         if self.held is None or getattr(resource, self.key) in self.held:
-            return encode_string(release.version, safe='')
+            return self.release_name
         latest = resource.latest_source_version  # as before: the newest version holding it, else HEAD
-        return encode_string(latest.version, safe='') if latest else HEAD
+        return self.name_in_a_version(latest.version) if latest else HEAD
+
+    def code_for(self, resource, version):
+        """The mnemonic a reference pinned to `version` finds the resource by: its revision's in the release"""
+        if version != self.release_name:
+            return resource.mnemonic
+        return self.codes.get(getattr(resource, self.key), resource.mnemonic)
 
 
 class CollectionReference(models.Model):
@@ -2199,10 +2224,11 @@ class CollectionReference(models.Model):
             repo_version, resource_version = self.__get_repo_and_resource_version(
                 resource, is_intensional, locked_version, releases)
 
+            code = releases.code_for(resource, repo_version) if releases and not locked_version else resource.mnemonic
             references.append(CollectionReference(
                 expression=resource.uri,
                 reference_type=resource_type,
-                code=encode_string(resource.mnemonic, safe='') if resource_type == 'concepts' else resource.mnemonic,
+                code=encode_string(code, safe='') if resource_type == 'concepts' else code,
                 collection_id=self.collection_id,
                 created_by=self.created_by,
                 resource_version=resource_version,
