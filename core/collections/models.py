@@ -1861,7 +1861,7 @@ class CascadeReleases:
         self.key = 'id' if reference.is_static_transform else 'versioned_object_id'
         # an extensional reference names a HEAD row, but a release holds its own revision of it, which may have
         # another id (mnemonic): {versioned object id: the release's revision's mnemonic}, for the resources it reached
-        self.codes = {}
+        self.codes = {'concepts': {}, 'mappings': {}}  # by type: a concept's id and a mapping's can coincide
 
     @staticmethod
     def name_in_a_version(name):
@@ -1879,7 +1879,7 @@ class CascadeReleases:
         rows = list(members.filter(**{f'{self.key}__in': resources.values(self.key)}).values_list(self.key, 'mnemonic'))
         if self.held is not None:
             self.held = {key for key, _ in rows}
-        self.codes.update(rows)
+        self.codes['mappings' if for_mappings else 'concepts'].update(rows)
 
     def name_for(self, resource):
         """The version the resource is pinned to"""
@@ -1891,11 +1891,21 @@ class CascadeReleases:
         latest = resource.latest_source_version  # as before: the newest version holding it, else HEAD
         return self.name_in_a_version(latest.version) if latest else HEAD
 
-    def code_for(self, resource, version):
+    def code_for(self, resource, version, resource_type):
         """The mnemonic a reference pinned to `version` finds the resource by: its revision's in the release"""
         if version != self.release_name:
             return resource.mnemonic
-        return self.codes.get(getattr(resource, self.key), resource.mnemonic)
+        return self.codes[resource_type].get(getattr(resource, self.key), resource.mnemonic)
+
+    @staticmethod
+    def expression_for(resource, code):
+        """The address a reference names the resource by: its HEAD row's, but with the id the release's revision has
+        when that's another (code), so the reference reads as the release holds it"""
+        mnemonic = str(resource.mnemonic)
+        tail = f'/{mnemonic}/'
+        if code == mnemonic or not resource.uri.endswith(tail):
+            return resource.uri
+        return resource.uri[:-len(tail)] + f'/{code}/'
 
 
 class CollectionReference(models.Model):
@@ -2213,7 +2223,8 @@ class CollectionReference(models.Model):
         the version `releases` gives it, else the one the reference names"""
         if locked_version:
             is_head = locked_version.is_head
-            return locked_version.version, resource.version if is_intensional and is_head else None
+            name = CascadeReleases.name_in_a_version(locked_version.version)
+            return name, resource.version if is_intensional and is_head else None
         repo_version = releases.name_for(resource) if releases else self.version
         return repo_version, resource.version if is_intensional and repo_version == HEAD else None
 
@@ -2225,9 +2236,9 @@ class CollectionReference(models.Model):
             repo_version, resource_version = self.__get_repo_and_resource_version(
                 resource, is_intensional, locked_version, releases)
 
-            code = releases.code_for(resource, repo_version) if releases and not locked_version else resource.mnemonic
+            code = releases.code_for(resource, repo_version, resource_type) if releases else resource.mnemonic
             references.append(CollectionReference(
-                expression=resource.uri,
+                expression=releases.expression_for(resource, code) if releases else resource.uri,
                 reference_type=resource_type,
                 code=encode_string(code, safe='') if resource_type == 'concepts' else code,
                 collection_id=self.collection_id,
@@ -2249,8 +2260,7 @@ class CollectionReference(models.Model):
             concepts, mappings = self.get_concepts()
             locked_version = self.get_locked_transform_version(is_versionless)
             for resource_type, resources in (('concepts', concepts), ('mappings', mappings)):
-                if not locked_version:
-                    releases.read_held(resources, resource_type == 'mappings')
+                releases.read_held(resources, resource_type == 'mappings')
                 references += self.__generate_references_for_type(resources, resource_type, locked_version, releases)
         else:
             references.append(self)
