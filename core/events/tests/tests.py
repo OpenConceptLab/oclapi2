@@ -22,6 +22,17 @@ class EventTest(OCLTestCase):
         self.org_event = Event(
             object_url='/orgs/waynecorp/', id=2, actor=self.actor, event_type='Subscribed', created_at=self.now)
 
+    def test_hard_deleting_a_user_deletes_their_events(self):
+        user = UserProfileFactory(username='joiner')
+        Event.record(user, Event.JOINED)
+        other_event = Event.objects.create(object_url='/users/other/', event_type='Joined', actor=self.actor)
+        self.assertEqual(Event.objects.filter(actor=user).count(), 1)
+
+        user.delete()
+
+        self.assertFalse(Event.objects.filter(actor_id=user.id).exists())
+        self.assertTrue(Event.objects.filter(id=other_event.id).exists())
+
     def test_type(self):
         self.assertEqual(Event().type, 'Event')
         self.assertEqual(self.user_event.type, 'Event')
