@@ -1834,6 +1834,47 @@ class ImportedValueSet:
         return concepts
 
 
+class CascadeReleases:
+    """
+    The release each resource a cascade-and-transform reference splits out is pinned to when the reference names no
+    version and no lock decides one: the one an unversioned reference resolves to (ReferenceResolution.version), the
+    latest release of the resource's repository. Its own system's, as the walk evaluated it; another repository's,
+    resolved as the reference's evaluation does. None, so HEAD, where the repository has no release (as for an
+    unversioned reference) or the release doesn't hold the resource: a reference to a release that doesn't hold it
+    would resolve to nothing. Built before get_concepts, which rewrites the reference's version.
+    """
+
+    def __init__(self, reference):
+        self.reference = reference
+        self.system_version = reference.resolve_system_version
+        self.releases = {}  # repository id: its release, None for HEAD
+
+    def name_for(self, resource):
+        """The name of the release the resource is pinned to, None for HEAD"""
+        release = self.release_of(resource)
+        return release.version if release and self.holds(release, resource) else None
+
+    def release_of(self, resource):
+        if resource.parent_id not in self.releases:
+            parent, system_version = resource.parent, self.system_version
+            if system_version and system_version.repository_key == parent.repository_key:
+                release = system_version
+            else:
+                from core.sources.models import Source
+                release = self.reference.evaluation.resolve(
+                    Source, parent.uri, self.reference.resolution_namespace)[0]
+            self.releases[resource.parent_id] = None if release.is_head else release
+        return self.releases[resource.parent_id]
+
+    def holds(self, release, resource):
+        if release is self.system_version:  # what the walk evaluated: every resource it reached is in it
+            return True
+        members = release.mappings if isinstance(resource, Mapping) else release.concepts
+        if self.reference.is_static_transform:
+            return members.filter(id=resource.id).exists()
+        return members.filter(versioned_object_id=resource.versioned_object_id).exists()
+
+
 class CollectionReference(models.Model):
     class Meta:
         db_table = 'collection_references'
@@ -2143,31 +2184,26 @@ class CollectionReference(models.Model):
     def dedupe_by_expression(references):
         return list({reference.expression: reference for reference in references}.values())
 
-    def __get_repo_and_resource_version(self, resource, is_intensional, is_extensional, locked_version=None):
+    def __get_repo_and_resource_version(
+            self, resource, is_intensional, locked_version=None, releases=None):
+        """(repo version, resource version) a reference generated for the resource names. Under a lock, the locked
+        version. With no version named, `releases` (get_release_names, built before get_concepts rewrites the
+        version) gives the release it resolves to, as an unversioned reference does, else HEAD."""
         if locked_version:
             is_head = locked_version.is_head
             return locked_version.version, resource.version if is_intensional and is_head else None
         repo_version = self.version
-        resource_version = None
-        if not self.version and self.transform:
-            repo_version = get(resource.latest_source_version, 'version') or HEAD
-            is_head = repo_version == HEAD
-            if is_intensional and is_head:
-                resource_version = resource.version
-            elif is_extensional:
-                resource_version = None
-        if is_intensional and repo_version == HEAD and not resource_version:
-            resource_version = resource.version
-        return repo_version, resource_version
+        if releases is not None:
+            repo_version = releases.name_for(resource) or HEAD
+        return repo_version, resource.version if is_intensional and repo_version == HEAD else None
 
-    def __generate_references_for_type(self, queryset, resource_type, locked_version=None):
+    def __generate_references_for_type(self, queryset, resource_type, locked_version=None, releases=None):
         references = []
-        is_extensional = self.is_extensional_transform
         is_intensional = self.is_static_transform
 
         for resource in queryset:
             repo_version, resource_version = self.__get_repo_and_resource_version(
-                resource, is_intensional, is_extensional, locked_version)
+                resource, is_intensional, locked_version, releases)
 
             references.append(CollectionReference(
                 expression=resource.uri,
@@ -2188,10 +2224,11 @@ class CollectionReference(models.Model):
         if self.should_generate_multiple_references():
             # read before get_concepts, whose transform sets version to the resource's latest release
             is_versionless = not self.version
+            releases = CascadeReleases(self) if is_versionless else None
             concepts, mappings = self.get_concepts()
             locked_version = self.get_locked_transform_version(is_versionless)
-            references += self.__generate_references_for_type(concepts, 'concepts', locked_version)
-            references += self.__generate_references_for_type(mappings, 'mappings', locked_version)
+            references += self.__generate_references_for_type(concepts, 'concepts', locked_version, releases)
+            references += self.__generate_references_for_type(mappings, 'mappings', locked_version, releases)
         else:
             references.append(self)
         return references
