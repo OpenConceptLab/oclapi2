@@ -2483,6 +2483,42 @@ class CollectionReferenceTest(OCLTestCase):
         self.assertNotIn(Concept.objects.filter(versioned_object_id=concept.id).latest('id').uri,
                          [ref.expression for ref in references])
 
+    def test_added_versionless_cascade_with_a_transform_is_expanded_in_the_release_it_names(self):
+        """From the add to a version's expansion: the saved references name the release, and the version built from
+        them expands in that release, not in HEAD, which has moved on"""
+        for transform in ('extensional', 'resourceVersions'):
+            with self.subTest(transform=transform):
+                source, release, concept, child, mapping = self.source_whose_head_moved_on_since_its_release()
+                head = OrganizationCollectionFactory(version='HEAD')
+                head_expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+                head.expansion_uri = head_expansion.uri
+                head.save()
+                reference = CollectionReference(
+                    system=source.uri, code=concept.mnemonic, created_by=head.created_by,
+                    cascade={'method': 'sourcetoconcepts'}, transform=transform)
+
+                added, errors = head.add_references([reference], head.created_by)
+
+                self.assertEqual(errors, {})
+                self.assertEqual({ref.version for ref in added}, {'v1'})
+                self.assertEqual(len(added), 3)  # the concept, its child and the mapping between them
+
+                version1 = OrganizationCollectionFactory.build(
+                    name='version1', version='v1', mnemonic=head.mnemonic, organization=head.organization)
+                Collection.persist_new_version(version1, head.created_by)
+                version1.refresh_from_db()
+                expansion = version1.expansion
+
+                self.assertEqual(
+                    sorted(expansion.concepts.values_list('versioned_object_id', flat=True)),
+                    sorted([concept.id, child.id]))
+                self.assertEqual(
+                    sorted(expansion.concepts.values_list('id', flat=True)),
+                    sorted(release.concepts.values_list('id', flat=True)))  # the release's rows, not HEAD's newer one
+                self.assertEqual(
+                    list(expansion.mappings.values_list('versioned_object_id', flat=True)), [mapping.id])
+                self.assertEqual({ref.version for ref in version1.references.all()}, {'v1'})
+
     def test_generate_references_versionless_transform_names_the_release_not_a_newer_unreleased_version(self):
         source, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
         draft = OrganizationSourceFactory(
