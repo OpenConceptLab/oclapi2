@@ -1,0 +1,206 @@
+import time
+from unittest.mock import patch, Mock
+
+from celery.states import FAILURE, PENDING, STARTED
+from django.conf import settings
+from django.test import override_settings
+
+from core.common.exceptions import StaleReplayRefused
+from core.common.tasks import seed_children_to_new_version, export_source, export_collection, bulk_import, \
+    bulk_import_inline, bulk_import_parallel_inline, bulk_import_new, bulk_import_subtask, bulk_import_queue, \
+    bulk_import_parts_inline, seed_children_to_expansion
+from core.common.tests import OCLTestCase
+from core.tasks.constants import ENQUEUED_AT_HEADER, LATE_TASK_PREFIX, STALE_REPLAY_PREFIX
+from core.tasks.models import Task, stamp_enqueued_at
+
+HOUR = 60 * 60
+
+
+def pipeline_mock(previous=None, error=None):
+    pipeline = Mock(execute=Mock(return_value=[previous, True], side_effect=error))
+    return Mock(pipeline=Mock(return_value=pipeline)), pipeline
+
+
+class StampEnqueuedAtTest(OCLTestCase):
+    def test_stamps_the_message_with_when_it_was_sent(self):
+        headers = {'task': 'core.common.tasks.export_source'}
+
+        stamp_enqueued_at(headers=headers)
+
+        self.assertAlmostEqual(headers[ENQUEUED_AT_HEADER], time.time(), delta=5)
+
+    def test_a_message_without_headers_is_left(self):
+        stamp_enqueued_at(headers=None)
+
+
+class DueAtTest(OCLTestCase):
+    def due_at(self, **request):
+        export_source.push_request(**request)
+        try:
+            return export_source.get_due_at()
+        finally:
+            export_source.pop_request()
+
+    def test_none_for_a_message_not_stamped(self):
+        self.assertIsNone(self.due_at(id='task-id'))
+
+    def test_when_it_was_sent(self):
+        self.assertEqual(self.due_at(**{ENQUEUED_AT_HEADER: 1000.5}), 1000.5)
+
+    def test_its_eta_when_later(self):
+        self.assertEqual(
+            self.due_at(**{ENQUEUED_AT_HEADER: 1000.5, 'eta': '1970-01-01T01:00:00+00:00'}), 3600)
+        self.assertEqual(
+            self.due_at(**{ENQUEUED_AT_HEADER: 5000.5, 'eta': '1970-01-01T01:00:00+00:00'}), 5000.5)
+
+    def test_an_eta_without_a_zone_is_utc(self):
+        self.assertEqual(self.due_at(**{ENQUEUED_AT_HEADER: 0, 'eta': '1970-01-01T01:00:00'}), 3600)
+
+
+class MarkStartedTest(OCLTestCase):
+    def mark_started(self, redis):
+        seed_children_to_new_version.push_request(id='task-id', **{ENQUEUED_AT_HEADER: 1000.5})
+        try:
+            with patch('core.tasks.models.get_redis_connection', return_value=redis):
+                return seed_children_to_new_version.mark_started('task-id')
+        finally:
+            seed_children_to_new_version.pop_request()
+
+    def test_a_first_start_is_marked(self):
+        redis, pipeline = pipeline_mock()
+
+        self.assertFalse(self.mark_started(redis))
+
+        pipeline.set.assert_called_once_with(
+            'task_started:task-id', '1000.5', ex=settings.CELERY_BROKER_TRANSPORT_OPTIONS['visibility_timeout'] + 86400)
+
+    def test_the_same_message_started_before(self):
+        self.assertTrue(self.mark_started(pipeline_mock(b'1000.5')[0]))
+
+    def test_a_rerun_under_the_same_id_is_a_new_message(self):
+        self.assertFalse(self.mark_started(pipeline_mock(b'900.25')[0]))
+
+    def test_not_a_replay_when_redis_fails(self):
+        self.assertFalse(self.mark_started(pipeline_mock(error=ConnectionError('down'))[0]))
+
+
+@override_settings(TASK_LATE_START_SECONDS=HOUR, TASK_REPLAY_MAX_AGE_SECONDS=HOUR)
+@patch('core.tasks.models.ERRBIT_LOGGER')
+class CheckStartTest(OCLTestCase):
+    def check_start(self, task, late_by, started_before=False, task_id='task-id'):
+        task.push_request(id=task_id, **{ENQUEUED_AT_HEADER: time.time() - late_by})
+        try:
+            with patch.object(type(task), 'mark_started', return_value=started_before) as mark_mock:
+                task.check_start(task_id)
+                return mark_mock
+        finally:
+            task.pop_request()
+
+    def test_an_on_time_start_is_not_logged(self, errbit_mock):
+        with self.assertNoLogs('oclapi', level='WARNING'):
+            mark_mock = self.check_start(seed_children_to_new_version, 60)
+
+        mark_mock.assert_called_once_with('task-id')
+        errbit_mock.log.assert_not_called()
+
+    def test_a_late_start_is_logged(self, errbit_mock):
+        with self.assertLogs('oclapi', level='WARNING') as logs:
+            self.check_start(export_source, 2 * HOUR)
+
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(LATE_TASK_PREFIX, logs.output[0])
+        self.assertIn('task-id (core.common.tasks.export_source) started 7200 s after it was due', logs.output[0])
+        errbit_mock.log.assert_not_called()
+
+    def test_a_task_that_takes_replays_is_not_marked(self, _):
+        mark_mock = self.check_start(export_source, 60)
+
+        mark_mock.assert_not_called()
+
+    def test_a_message_not_stamped_is_left(self, _):
+        seed_children_to_new_version.push_request(id='task-id')
+        try:
+            with patch.object(type(seed_children_to_new_version), 'mark_started') as mark_mock:
+                seed_children_to_new_version.check_start('task-id')
+        finally:
+            seed_children_to_new_version.pop_request()
+
+        mark_mock.assert_not_called()
+
+    def test_a_stale_replay_is_refused_and_reported(self, errbit_mock):
+        with self.assertLogs('oclapi', level='WARNING') as logs, self.assertRaises(StaleReplayRefused) as context:
+            self.check_start(seed_children_to_new_version, 72 * HOUR, started_before=True)
+
+        self.assertTrue(str(context.exception).startswith(STALE_REPLAY_PREFIX))
+        self.assertIn('4320 min after it was due', str(context.exception))
+        self.assertIn('and had started before', logs.output[0])
+        self.assertIn('refused', logs.output[1])
+        errbit_mock.log.assert_called_once_with(context.exception)
+
+    def test_a_recent_replay_runs(self, errbit_mock):
+        self.check_start(seed_children_to_new_version, 30 * 60, started_before=True)
+
+        errbit_mock.log.assert_not_called()
+
+    def test_a_late_first_start_runs(self, _):
+        with self.assertLogs('oclapi', level='WARNING'):
+            self.check_start(bulk_import_new, 72 * HOUR)
+
+    def test_a_replay_already_failed_as_lost_is_left_to_be_ignored(self, errbit_mock):
+        Task.objects.create(id='lost-id', state=FAILURE, error_message='Lost: its worker (w) stopped before ...')
+
+        with self.assertLogs('oclapi', level='WARNING'):
+            self.check_start(seed_children_to_new_version, 72 * HOUR, started_before=True, task_id='lost-id')
+
+        errbit_mock.log.assert_not_called()
+
+
+@override_settings(TASK_LATE_START_SECONDS=HOUR, TASK_REPLAY_MAX_AGE_SECONDS=HOUR)
+@patch('core.tasks.models.ERRBIT_LOGGER', Mock())
+class StaleReplayTaskRowTest(OCLTestCase):
+    def test_a_refused_replay_fails_its_row_with_the_reason_and_does_not_start_it(self):
+        Task.objects.create(id='seed-id', name='core.common.tasks.seed_children_to_new_version', state=STARTED)
+        seed_children_to_new_version.push_request(id='seed-id', **{ENQUEUED_AT_HEADER: time.time() - 72 * HOUR})
+        try:
+            with patch.object(type(seed_children_to_new_version), 'mark_started', return_value=True), \
+                    patch('core.tasks.models.Task.before_start') as row_start_mock, \
+                    self.assertLogs('oclapi', level='WARNING'), \
+                    self.assertRaises(StaleReplayRefused) as context:
+                seed_children_to_new_version.before_start('seed-id', [], {})
+        finally:
+            seed_children_to_new_version.pop_request()
+        row_start_mock.assert_not_called()
+
+        seed_children_to_new_version.on_failure(context.exception, 'seed-id', [], {}, None)
+
+        task = Task.objects.get(id='seed-id')
+        self.assertEqual(task.state, FAILURE)
+        self.assertTrue(task.error_message.startswith(STALE_REPLAY_PREFIX))
+
+    def test_a_first_start_marks_the_row_started(self):
+        Task.objects.create(id='seed-id', name='core.common.tasks.seed_children_to_new_version', state=PENDING)
+        seed_children_to_new_version.push_request(id='seed-id', **{ENQUEUED_AT_HEADER: time.time()})
+        try:
+            with patch.object(type(seed_children_to_new_version), 'mark_started', return_value=False):
+                seed_children_to_new_version.before_start('seed-id', [], {})
+        finally:
+            seed_children_to_new_version.pop_request()
+
+        self.assertEqual(Task.objects.get(id='seed-id').state, STARTED)
+
+
+class TaskOptionsTest(OCLTestCase):
+    def test_release_and_collection_seeding_and_imports_refuse_stale_replays(self):
+        for task in (
+                seed_children_to_new_version, bulk_import, bulk_import_inline, bulk_import_parallel_inline,
+                bulk_import_new, bulk_import_subtask, bulk_import_queue, bulk_import_parts_inline):
+            self.assertTrue(task.refuse_stale_replay, task.name)
+        for task in (export_source, export_collection, seed_children_to_expansion):
+            self.assertFalse(task.refuse_stale_replay, task.name)
+
+    def test_export_and_import_locks_outlast_their_runs(self):
+        for task in (export_source, export_collection):
+            self.assertEqual(task.once['timeout'], settings.EXPORT_ONCE_TIMEOUT_SECONDS, task.name)
+        for task in (bulk_import, bulk_import_inline, bulk_import_parallel_inline, bulk_import_new):
+            self.assertEqual(task.once['timeout'], settings.IMPORT_ONCE_TIMEOUT_SECONDS, task.name)
+            self.assertFalse(task.once.get('graceful', False), task.name)

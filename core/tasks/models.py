@@ -1,14 +1,16 @@
 import json
 import logging
+import time
 import traceback
 import uuid
+from datetime import datetime, timezone as dt_timezone
 
 from billiard.exceptions import WorkerLostError
 from celery import Task as CeleryTask
 from celery.exceptions import Ignore
 from celery.result import AsyncResult
 from celery.states import PENDING, ALL_STATES, FAILURE, RETRY, SUCCESS, REJECTED, REVOKED, STARTED
-from celery.signals import task_revoked
+from celery.signals import task_revoked, before_task_publish
 from celery.worker.request import Request
 from celery_once import QueueOnce, AlreadyQueued
 from django.conf import settings
@@ -20,10 +22,13 @@ from pydash import get
 
 from core.celery import app
 from core.common.constants import SUPER_ADMIN_USER_ID
+from core.common.errbit import ERRBIT_LOGGER
+from core.common.exceptions import StaleReplayRefused
 from core.common.utils import get_bulk_import_celery_once_lock_key
 from core.importers.constants import IMPORT_STOPPED_WHILE_PREPARED
 from core.side_effects import refuse
-from core.tasks.constants import LOST_TASK_MESSAGE, LOST_TASK_PREFIX, EXPORT_TASK_NAMES
+from core.tasks.constants import LOST_TASK_MESSAGE, LOST_TASK_PREFIX, EXPORT_TASK_NAMES, ENQUEUED_AT_HEADER, \
+    LATE_TASK_PREFIX, STALE_REPLAY_MESSAGE
 
 logger = logging.getLogger('oclapi')
 
@@ -532,8 +537,20 @@ class WorkerRequest(Request):
         Task.on_failure(exc_info.exception, self.task_id, self.args, self.kwargs, exc_info)
 
 
+@before_task_publish.connect
+def stamp_enqueued_at(headers=None, **kwargs):  # pylint: disable=unused-argument
+    """Each message says when it was sent, so its worker can tell how late it starts (AsyncTask.check_start)"""
+    if isinstance(headers, dict):
+        headers[ENQUEUED_AT_HEADER] = time.time()
+
+
 class AsyncTask(CeleryTask):  # pylint: disable=abstract-method
     Request = WorkerRequest
+    # Its work isn't safe to repeat late, as it acts on the data as it is when it runs: a message that already started
+    # isn't run again once it's TASK_REPLAY_MAX_AGE_SECONDS past due, as when the broker redelivers it after its worker
+    # was killed. Set in the task decorator.
+    refuse_stale_replay = False
+    STARTED_MARK_KEY = 'task_started:{}'
 
     def on_failure(self, exc, task_id, args, kwargs, einfo):  # pylint: disable=too-many-arguments
         super().on_failure(exc, task_id, args, kwargs, einfo)
@@ -553,7 +570,66 @@ class AsyncTask(CeleryTask):  # pylint: disable=abstract-method
 
     def before_start(self, task_id, args, kwargs):
         super().before_start(task_id, args, kwargs)
+        self.check_start(task_id)
         return Task.before_start(task_id, args, kwargs, self.name)
+
+    def get_due_at(self):
+        """When its message was due, in epoch seconds: when it was sent, or its ETA if later. None if not stamped"""
+        enqueued_at = getattr(self.request, ENQUEUED_AT_HEADER, None)
+        if enqueued_at is None:
+            return None
+        due_at = float(enqueued_at)
+        eta = self.request.eta
+        if eta:
+            eta = eta if isinstance(eta, datetime) else datetime.fromisoformat(eta)
+            if eta.tzinfo is None:
+                eta = eta.replace(tzinfo=dt_timezone.utc)
+            due_at = max(due_at, eta.timestamp())
+        return due_at
+
+    def check_start(self, task_id):
+        """
+        Logs a start over TASK_LATE_START_SECONDS past due, for an alarm. Refuses a stale replay, for a task that
+        refuses them; one already failed as lost is left to Task.before_start, which ignores it.
+        """
+        due_at = self.get_due_at()
+        if due_at is None:
+            return
+        delay = time.time() - due_at
+        is_replay = self.refuse_stale_replay and self.mark_started(task_id)
+        if delay > settings.TASK_LATE_START_SECONDS:
+            logger.warning(
+                '%s %s (%s) started %d s after it was due%s', LATE_TASK_PREFIX, task_id, self.name, delay,
+                ', and had started before' if is_replay else '')
+        if is_replay and delay > settings.TASK_REPLAY_MAX_AGE_SECONDS and not Task.objects.filter(
+                id=task_id, state=FAILURE, error_message__startswith=LOST_TASK_PREFIX).exists():
+            exception = StaleReplayRefused(STALE_REPLAY_MESSAGE.format(int(delay // 60)))
+            logger.warning('%s (%s) refused: %s', task_id, self.name, exception)
+            ERRBIT_LOGGER.log(exception)
+            raise exception
+
+    def mark_started(self, task_id):
+        """
+        Records that this message started, and says whether it had before: a message delivered again keeps the stamp it
+        was sent with, which a rerun under the same id doesn't. False if that can't be told.
+        """
+        enqueued_at = str(getattr(self.request, ENQUEUED_AT_HEADER, None))
+        try:
+            pipeline = get_redis_connection('default').pipeline()
+            pipeline.get(self.STARTED_MARK_KEY.format(task_id))
+            pipeline.set(self.STARTED_MARK_KEY.format(task_id), enqueued_at, ex=self.get_started_mark_seconds())
+            previous, _ = pipeline.execute()
+        except Exception as ex:  # pylint: disable=broad-exception-caught
+            logger.warning('Could not mark task %s started: %s', task_id, ex)
+            return False
+        if isinstance(previous, bytes):
+            previous = previous.decode()
+        return previous == enqueued_at
+
+    @staticmethod
+    def get_started_mark_seconds():
+        """Outlasts the broker's redelivery of a message its worker never acknowledged"""
+        return get(settings, 'CELERY_BROKER_TRANSPORT_OPTIONS.visibility_timeout', 72 * 60 * 60) + 24 * 60 * 60
 
     def apply_async(self, args=None, kwargs=None, task_id=None, producer=None,  # pylint: disable=too-many-arguments
                     link=None, link_error=None, shadow=None, **options):

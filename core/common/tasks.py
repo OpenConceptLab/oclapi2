@@ -113,7 +113,11 @@ def delete_collection(collection_id):
         return False
 
 
-@app.task(base=QueueOnceCustomTask, bind=True)
+EXPORT_ONCE = {'timeout': settings.EXPORT_ONCE_TIMEOUT_SECONDS}
+IMPORT_ONCE = {'timeout': settings.IMPORT_ONCE_TIMEOUT_SECONDS}
+
+
+@app.task(base=QueueOnceCustomTask, bind=True, once=EXPORT_ONCE)
 def export_source(self, version_id):
     start_time = time.time()
     from core.sources.models import Source
@@ -141,7 +145,7 @@ def export_source(self, version_id):
         version.remove_processing(self.request.id)
 
 
-@app.task(base=QueueOnceCustomTask, bind=True)
+@app.task(base=QueueOnceCustomTask, bind=True, once=EXPORT_ONCE)
 def export_collection(self, version_id):
     start_time = time.time()
     from core.collections.models import Collection
@@ -297,13 +301,14 @@ def __run_search_index_command(command, app_names=None):
             index._name = name  # pylint: disable=protected-access
 
 
-@app.task(base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0})
+@app.task(base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0}, once=IMPORT_ONCE, refuse_stale_replay=True)
 def bulk_import(to_import, username, update_if_exists):
     from core.importers.models import BulkImport
     return BulkImport(content=to_import, username=username, update_if_exists=update_if_exists).run()
 
 
-@app.task(base=QueueOnceCustomTask, bind=True, retry_kwargs={'max_retries': 0})
+@app.task(
+    base=QueueOnceCustomTask, bind=True, retry_kwargs={'max_retries': 0}, once=IMPORT_ONCE, refuse_stale_replay=True)
 def bulk_import_parallel_inline(  # pylint: disable=too-many-arguments
         self, to_import, username, update_if_exists, threads=5, index=None, isolated_version=False):
     from core.importers.models import BulkImportParallelRunner
@@ -319,7 +324,8 @@ def bulk_import_parallel_inline(  # pylint: disable=too-many-arguments
     return importer.run()
 
 
-@app.task(bind=True, base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0})
+@app.task(
+    bind=True, base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0}, once=IMPORT_ONCE, refuse_stale_replay=True)
 def bulk_import_inline(  # pylint: disable=too-many-arguments
         self, to_import, username, update_if_exists, index=None, isolated_version=False):
     from core.importers.models import BulkImportInline
@@ -329,7 +335,8 @@ def bulk_import_inline(  # pylint: disable=too-many-arguments
 
 
 # pylint: disable=too-many-arguments
-@app.task(bind=True, base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0})
+@app.task(
+    bind=True, base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0}, once=IMPORT_ONCE, refuse_stale_replay=True)
 def bulk_import_new(  # pylint: disable=too-many-arguments
         self, path, username, owner_type, owner, import_type='default', index=None, isolated_version=False,
         update_if_exists=True):
@@ -340,7 +347,7 @@ def bulk_import_new(  # pylint: disable=too-many-arguments
 
 
 # pylint: disable=too-many-arguments
-@app.task(retry_kwargs={'max_retries': 0}, compression='gzip')
+@app.task(retry_kwargs={'max_retries': 0}, compression='gzip', refuse_stale_replay=True)
 def bulk_import_subtask(  # pylint: disable=too-many-arguments
         path, username, owner_type, owner, resource_type, files, index=True, isolated=False, isolated_version=False,
         previous_subtask_ids=None, import_task_id=None, update_if_exists=True):
@@ -350,7 +357,7 @@ def bulk_import_subtask(  # pylint: disable=too-many-arguments
         previous_subtask_ids, import_task_id, update_if_exists).run()
 
 
-@app.task(retry_kwargs={'max_retries': 0}, compression='gzip')
+@app.task(retry_kwargs={'max_retries': 0}, compression='gzip', refuse_stale_replay=True)
 def bulk_import_queue(task_queue):
     """
     Schedules an import's next group of subtasks and, after the last group, import_finisher, the end of the queue. That
@@ -383,7 +390,7 @@ def import_finisher(self, task_id):
         import_task.finish(task)
 
 
-@app.task(bind=True, retry_kwargs={'max_retries': 0})
+@app.task(bind=True, retry_kwargs={'max_retries': 0}, refuse_stale_replay=True)
 def bulk_import_parts_inline(self, input_list, username, update_if_exists, index=True, isolated=False):  # pylint: disable=too-many-arguments
     from core.importers.models import BulkImportInline
     return BulkImportInline(
@@ -433,7 +440,7 @@ def send_user_reset_password_email(user_id):
     return mail if get(settings, 'TEST_MODE', False) else res
 
 
-@app.task(bind=True)
+@app.task(bind=True, refuse_stale_replay=True)
 def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False, expansion=None):  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches,too-many-statements
     changelog_task = None
     autoexpand = True

@@ -618,6 +618,15 @@ UNNAMED_BUILD_MAX_AGE_SECONDS = int(os.environ.get('UNNAMED_BUILD_MAX_AGE_SECOND
 EXPORT_EXPANSION_WAIT_SECONDS = int(os.environ.get('EXPORT_EXPANSION_WAIT_SECONDS', 2 * 60 * 60))
 # Expansions processing and export tasks running longer than this are reported as stuck (report_stuck_work)
 STUCK_WORK_SECONDS = int(os.environ.get('STUCK_WORK_SECONDS', 60 * 60))
+# A task that starts this long after it was due is logged as late (LATE_TASK_PREFIX), so a log metric can alarm on it
+TASK_LATE_START_SECONDS = int(os.environ.get('TASK_LATE_START_SECONDS', 60 * 60))
+# A task unsafe to repeat late (refuse_stale_replay) isn't run again from a message that already started this long
+# after it was due, as when the broker redelivers it once its worker was killed
+TASK_REPLAY_MAX_AGE_SECONDS = int(os.environ.get('TASK_REPLAY_MAX_AGE_SECONDS', 60 * 60))
+# How long an export's or an import's once-lock holds off a duplicate: past its run, queue wait included. A lost
+# task's lock is freed sooner (fail_lost_tasks)
+EXPORT_ONCE_TIMEOUT_SECONDS = int(os.environ.get('EXPORT_ONCE_TIMEOUT_SECONDS', 6 * 60 * 60))
+IMPORT_ONCE_TIMEOUT_SECONDS = int(os.environ.get('IMPORT_ONCE_TIMEOUT_SECONDS', 24 * 60 * 60))
 ELASTICSEARCH_DSL_PARALLEL = True
 ELASTICSEARCH_DSL_AUTO_REFRESH = True
 ELASTICSEARCH_DSL_AUTOSYNC = True
