@@ -22,6 +22,7 @@ from django.db.models.expressions import CombinedExpression, F
 from django.utils import timezone
 from django.utils.functional import cached_property
 from django.utils.text import get_valid_filename
+from django_elasticsearch_dsl.apps import DEDConfig
 from django_elasticsearch_dsl.registries import registry
 from django_elasticsearch_dsl.signals import RealTimeSignalProcessor
 from elasticsearch import ApiError, TransportError
@@ -2567,6 +2568,88 @@ def on_commit_reaching_write(instance, send):
     connection.on_commit(call, robust=connection.in_atomic_block)
 
 
+class SearchDocumentDeletes:
+    """
+    The search documents of the rows a transaction deletes, deleted once it commits: a rolled back delete keeps its
+    documents, and no document goes while its row is still there. Kept per thread and database, by model, then sent
+    to the indexing queue CHUNK_SIZE ids a task, which retries; a chunk that can't be queued is deleted at once.
+    Whatever still fails goes to Errbit with its ids. One commit hook a transaction: Django runs its hooks in a list
+    it pops from the front, so one a row would make a source's delete quadratic.
+    """
+    CHUNK_SIZE = 1000
+    _local = threading.local()
+
+    @classmethod
+    def get_state(cls, using):
+        """{'ids': {(app_label, model_name): set of ids}, 'hooks': the commit hook list its flush is in, or None}"""
+        if not hasattr(cls._local, 'states'):
+            cls._local.states = {}
+        return cls._local.states.setdefault(using, {'ids': {}, 'hooks': None})
+
+    @classmethod
+    def add(cls, instance):
+        using = instance._state.db or 'default'  # pylint: disable=protected-access
+        state = cls.get_state(using)
+        meta = instance._meta  # pylint: disable=protected-access
+        state['ids'].setdefault((meta.app_label, meta.model_name), set()).add(instance.pk)
+        # Django swaps the list on commit, rollback and savepoint rollback, so a new one needs its own flush. Left
+        # from a rollback, ids are checked against the database before their documents go
+        connection = transaction.get_connection(using)
+        if state['hooks'] is not connection.run_on_commit:
+            state['hooks'] = connection.run_on_commit
+            connection.on_commit(lambda: cls.flush(using), robust=True)
+
+    @classmethod
+    def flush(cls, using):
+        from core.common.tasks import delete_search_documents
+        state = cls.get_state(using)
+        pending, state['ids'], state['hooks'] = state['ids'], {}, None
+        for (app_label, model_name), ids in pending.items():
+            for chunk in chunks(sorted(ids), cls.CHUNK_SIZE):
+                try:
+                    delete_search_documents.apply_async((app_label, model_name, chunk), queue='indexing')
+                except Exception:  # pylint: disable=broad-except
+                    cls.delete_or_report(app_label, model_name, chunk)
+
+    @classmethod
+    def delete_or_report(cls, app_label, model_name, ids):
+        try:
+            cls.delete(app_label, model_name, ids)
+        except Exception as ex:  # pylint: disable=broad-except
+            cls.report(app_label, model_name, ids, ex)
+
+    @staticmethod
+    def report(app_label, model_name, ids, ex):
+        message = (f'Search documents of {len(ids)} deleted {app_label}.{model_name} row(s) could not be deleted, '
+                   f'ids: {ids}: {BatchIndexRun.describe(ex)}')
+        logger.error(message)
+        ERRBIT_LOGGER.log(BatchIndexingError(message))
+
+    @staticmethod
+    def delete(app_label, model_name, ids):
+        """Deletes the documents of the rows among `ids` that are gone. Raises BulkIndexError for any that ES failed to
+        delete, but not for one it didn't have."""
+        from django.apps import apps
+        model = apps.get_model(app_label, model_name)
+        manager = model._base_manager  # pylint: disable=protected-access
+        kept = set(manager.filter(id__in=ids).values_list('id', flat=True))
+        gone = [_id for _id in ids if _id not in kept]
+        if not gone:
+            return
+        for document in registry.get_documents([model]):
+            if document.django.ignore_signals:
+                continue
+            doc = document()
+            index_name = doc._index._name  # pylint: disable=protected-access
+            actions = ({'_op_type': 'delete', '_index': index_name, '_id': _id} for _id in gone)
+            try:
+                BatchIndexRun.bulk(doc, actions, parallel=False, refresh=doc.django.auto_refresh)
+            except BulkIndexError as ex:
+                errors = [error for error in ex.errors if BatchIndexRun.get_error_details(error)['status'] != 404]
+                if errors:
+                    raise BulkIndexError(f'{len(errors)} document(s) failed to delete.', errors) from ex
+
+
 class CelerySignalProcessor(RealTimeSignalProcessor):
     """Indexes what's saved, once committed. Not while side effects are refused (core.side_effects): what a
     request-time evaluation saves is rolled back, so it's skipped quietly, not refused row by row"""
@@ -2590,3 +2673,12 @@ class CelerySignalProcessor(RealTimeSignalProcessor):
             else:
                 handle_m2m_changed.apply_async(
                     (instance.app_name, instance.model_name, instance.id, action), queue='indexing', permanent=False)
+
+    def handle_delete(self, sender, instance, **kwargs):
+        """Deletes the row's documents once the delete commits (SearchDocumentDeletes), not at once inside it"""
+        if is_refusing() or instance.__class__ not in registry.get_models() or not DEDConfig.autosync_enabled():
+            return
+        if get(settings, 'TEST_MODE', False):
+            super().handle_delete(sender, instance, **kwargs)
+        else:
+            SearchDocumentDeletes.add(instance)

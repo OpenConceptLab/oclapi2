@@ -15,7 +15,7 @@ from django.core.management import call_command, CommandError
 from django.http import QueryDict
 from django.test import override_settings, tag
 from django.test.utils import CaptureQueriesContext
-from django.db import OperationalError, connection, transaction
+from django.db import OperationalError, IntegrityError, connection, transaction
 from django.db.models import F
 from django.utils import timezone
 from mock import patch, Mock, call, PropertyMock
@@ -179,6 +179,38 @@ class CollectionTest(OCLTestCase):
                 self.assertRaises(ConnectionError), self.captureOnCommitCallbacks(execute=True):
             head.delete(force=True)
         batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [in_head.id]})
+
+    @patch('core.common.models.batch_index_resources')
+    def test_deleting_an_expansion_indexes_its_former_members_again(self, batch_index_resources_mock):
+        """Their documents would keep the deleted expansion's name and URL."""
+        source = OrganizationSourceFactory()
+        concept, kept = ConceptFactory(parent=source), ConceptFactory(parent=source)
+        mapping = MappingFactory(parent=source)
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        expansion.concepts.add(concept, concept.get_latest_version())
+        expansion.mappings.add(mapping)
+        ExpansionFactory(collection_version=collection).concepts.add(kept)  # the version's other expansion stays
+
+        with self.captureOnCommitCallbacks(execute=True):
+            expansion.delete()
+            batch_index_resources_mock.assert_not_called()  # the rows still belong to it until the delete commits
+
+        self.assertFalse(Expansion.objects.filter(id=expansion.id).exists())
+        self.assertEqual(batch_index_resources_mock.call_args_list, [
+            call('concept', {'id__in': sorted({concept.id, concept.get_latest_version().id})}),
+            call('mapping', {'id__in': [mapping.id]}),
+        ])
+
+        # a rolled back delete reindexes nothing
+        batch_index_resources_mock.reset_mock()
+        expansion = ExpansionFactory(collection_version=collection)
+        expansion.concepts.add(concept)
+        with self.captureOnCommitCallbacks(execute=True), self.assertRaises(IntegrityError), transaction.atomic():
+            expansion.delete()
+            raise IntegrityError()
+        self.assertTrue(Expansion.objects.filter(id=expansion.id).exists())
+        batch_index_resources_mock.assert_not_called()
 
     @patch('core.common.models.delete_s3_objects', Mock())
     @patch('core.common.models.batch_index_resources')

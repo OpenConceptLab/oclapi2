@@ -362,8 +362,7 @@ class OrganizationImporter(BaseResourceImporter):
                     return None
                 org.updated_by = self.user
                 org.save(update_fields=['updated_by'])
-                delete_organization(org.id)
-                return DELETED
+                return FAILED if delete_organization(org.id) is False else DELETED
             return PERMISSION_DENIED
         return NOT_FOUND
 
