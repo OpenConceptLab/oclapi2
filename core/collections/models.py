@@ -1857,7 +1857,7 @@ class CascadeReleases:
         release = self.release
         if not release or release.repository_key != resource.parent.repository_key:
             return None
-        return release.version if self.walked_in_release or self.holds(resource) else None
+        return encode_string(release.version, safe='') if self.walked_in_release or self.holds(resource) else None
 
     def holds(self, resource):
         members = self.release.mappings if isinstance(resource, Mapping) else self.release.concepts
@@ -3362,15 +3362,16 @@ class CollectionReference(models.Model):
         self._fetched = True
 
     def get_related_uris(self):
-        # fetching applies the transform, which rewrites the reference's version and expression: put them back, so the
-        # reference is generated later as named (versionless, if it was)
+        # fetching applies the transform, which rewrites the version and expression of a reference that names no
+        # version: put them back, so it is generated later as named (versionless)
         named = self.version, self.resource_version, self.expression
         try:
             self.fetch_concepts()
             return [*set(self._concepts.values_list('uri', flat=True)),
                     *set(self._mappings.values_list('uri', flat=True))]
         finally:
-            self.version, self.resource_version, self.expression = named
+            if not named[0]:
+                self.version, self.resource_version, self.expression = named
 
     @property
     def translation(self):

@@ -2580,6 +2580,17 @@ class CollectionReferenceTest(OCLTestCase):
 
         self.assertIsNone(releases.name_for(held))
 
+    def test_generate_references_encodes_a_release_name_as_a_version_is_read(self):
+        source, release, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+        release.version = 'v1+build'
+        release.save()
+
+        for transform in ('extensional', 'resourceVersions'):
+            with self.subTest(transform=transform):
+                references = self.cascade_and_transform(source, concept, transform)
+
+                self.assertEqual({ref.version for ref in references}, {'v1%2Bbuild'})
+
     def test_generate_references_versionless_transform_names_the_release_not_a_newer_unreleased_version(self):
         source, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
         draft = OrganizationSourceFactory(

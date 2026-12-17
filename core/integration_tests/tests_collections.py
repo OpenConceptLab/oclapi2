@@ -10,7 +10,7 @@ from moto import mock_aws
 from celery_once import AlreadyQueued
 from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import connection, IntegrityError
+from django.db import connection, IntegrityError, models
 from django.test import override_settings, tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
@@ -2778,6 +2778,35 @@ class CollectionReferencesPreviewTest(OCLAPITestCase):
                 }
             ]
         )
+
+    def test_post_expression_with_cascade_to_concepts_and_transform_previews_each_resource_once_in_the_release(self):
+        source = OrganizationSourceFactory()
+        concept = ConceptFactory(parent=source)
+        child = ConceptFactory(parent=source)
+        MappingFactory(parent=source, from_concept=concept.get_latest_version(), to_concept=child.get_latest_version())
+        release = OrganizationSourceFactory(
+            organization=source.organization, mnemonic=source.mnemonic, version='v1', released=True)
+        release.concepts.add(concept.get_latest_version(), child.get_latest_version())
+        release.mappings.add(*Mapping.objects.filter(parent=source).exclude(id=models.F('versioned_object_id')))
+        errors = Concept.create_new_version_for(  # HEAD moves on: the child changed since the release
+            child.clone(), {'names': [{'locale': 'en', 'name': 'edited'}]}, child.created_by,
+            create_parent_version=False)
+        self.assertFalse(errors)
+
+        response = self.client.post(
+            self.collection.uri + 'references/preview/?cascade=sourceToConcepts&transformReferences=extensional',
+            {'data': {'concepts': [concept.uri]}}, HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            sorted(ref['reference'] for ref in response.data),
+            sorted([concept.uri, child.uri, Mapping.objects.get(
+                parent=source, id=models.F('versioned_object_id')).uri]))
+        by_reference = {ref['reference']: ref for ref in response.data}
+        # the release's row of the child, which HEAD has since edited
+        self.assertEqual(
+            [str(row['uuid']) for row in by_reference[child.uri]['concepts']],
+            [str(release.concepts.get(versioned_object_id=child.id).id)])
 
     def test_post_expression_with_cascade_to_concepts(self):
         def normalized(refs):  # concept order within a reference is not guaranteed
