@@ -1876,8 +1876,7 @@ class CascadeReleases:
         rows = list(members.filter(**{f'{self.key}__in': resources.values(self.key)}).values_list(self.key, 'mnemonic'))
         if self.held is not None:
             self.held = {key for key, _ in rows}
-        if not self.reference.is_static_transform:
-            self.codes.update(dict(rows))
+        self.codes.update(rows)
 
     def name_for(self, resource):
         """The version the resource is pinned to"""
