@@ -5137,7 +5137,7 @@ class MetadataToConceptsListViewTest(CapacityRedisMockMixin, OCLAPITestCase):
             reranker_mock.return_value.rerank.side_effect = lambda hits, **_: [
                 {**hit, 'search_rerank_score': 0.5} for hit in hits]
             response = self.match(
-                {'rows': [{'name': 'Malaria Fever'}, {'synonyms': 'Malaria'}]}, query='?limit=10&reranker=true')
+                {'rows': [{'name': 'Malaria Fever'}, {'id': 'malaria-match'}]}, query='?limit=10&reranker=true')
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
