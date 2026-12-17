@@ -709,7 +709,7 @@ class AbstractSourceVersionsDiffView(BaseAPIView, TaskMixin):
         """How many rows of each section a changelog keeps, when it's asked as a summary: ?summary=<rows>"""
         try:
             return max(int(self.request.query_params.get('summary') or self.request.data.get('summary') or 0), 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return 0
 
     def get_format_type(self):

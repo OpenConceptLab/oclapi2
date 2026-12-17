@@ -3190,6 +3190,19 @@ class SourceVersionsChangelogOutputViewTest(OCLAPITestCase):
                     perform_task.call_args.args[1],
                     (data['source_v1'].uri, data['source_v2'].uri, True, 4, 'json') + extra_args)
 
+    def test_a_summary_too_big_to_be_a_number_is_no_summary(self):
+        data = self._build_changelog_output_fixture()
+        token = data['source'].created_by.get_token()
+        body = '{"version1": "%s", "version2": "%s", "summary": 1e999}' % (  # pylint: disable=consider-using-f-string
+            data['source_v1'].uri, data['source_v2'].uri)
+
+        response = self.client.post(
+            '/sources/$changelog/?inline=true', body, content_type='application/json',
+            HTTP_AUTHORIZATION=f'Token {token}')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn('summary', response.data['meta'])
+
     def test_a_summary_is_not_asked_of_markdown_output(self):
         data = self._build_changelog_output_fixture()
         token = data['source'].created_by.get_token()
