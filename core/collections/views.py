@@ -1741,10 +1741,11 @@ class AbstractCollectionVersionsDiffView(BaseAPIView, TaskMixin):
     def post(self, _, **kwargs):  # pylint: disable=unused-argument
         version1, version2 = self.get_objects()
         format_type = self.get_format_type() if self.changelog else 'json'
-        result = self.perform_task(
-            collection_version_compare,
-            (version1.uri, version2.uri, self.changelog, self.get_verbosity(), format_type, False, self.get_summary())
-        )
+        task_args = (version1.uri, version2.uri, self.changelog, self.get_verbosity(), format_type)
+        summary = self.get_summary()
+        if summary:  # only then, so a worker that is older than this still takes an ordinary call
+            task_args += (False, summary)
+        result = self.perform_task(collection_version_compare, task_args)
 
         if isinstance(result, Response):
             return result

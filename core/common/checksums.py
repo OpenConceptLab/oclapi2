@@ -1068,7 +1068,7 @@ class VersionCompareMixin:
             cls, uri1, uri2, is_changelog, verbosity, format_type=JSON_FORMAT, summary=None):
         """`summary`: for a JSON changelog, how many rows of each section to keep (see summarize_changelog)"""
         result = cls._run_diff(uri1, uri2, is_changelog, verbosity, format_type)
-        if summary and is_changelog and format_type == cls.JSON_FORMAT:
+        if summary and is_changelog and format_type != cls.MD_FORMAT:
             return summarize_changelog(result, summary)
         return result
 
