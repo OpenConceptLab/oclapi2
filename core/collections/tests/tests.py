@@ -2647,21 +2647,38 @@ class CollectionReferenceTest(OCLTestCase):
                     ('structured', {'method': SOURCE_TO_CONCEPTS, 'cascade_levels': '*', 'return_map_types': '*'}))
         for transform in ('extensional', 'resourceVersions'):
             for label, cascade in cascades:
-                for as_expression in (True, False):
-                    with self.subTest(transform=transform, cascade=label, as_expression=as_expression):
+                for key in ('expressions', 'concepts', 'expression'):
+                    with self.subTest(transform=transform, cascade=label, sent_as=key):
                         _, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
                         head = OrganizationCollectionFactory(version='HEAD')
-                        data = {'expressions': [concept.uri], 'exclude': True} if as_expression else {
-                            'concepts': [concept.uri], 'exclude': True}
+                        data = {key: concept.uri if key == 'expression' else [concept.uri], 'exclude': True}
 
                         _, errors = head.add_expressions(data, head.created_by, cascade, transform)
 
                         self.assertEqual(errors, {})
                         references = head.references.all()
-                        self.assertTrue(references.exists())
                         self.assertEqual(references.filter(include=True).count(), 0)
                         self.assertEqual(references.filter(include=False).count(), {
                             'string': 3, 'mappings string': 2, 'structured': 1}[label])
+
+    def test_an_exclusion_with_a_cascade_and_a_transform_keeps_its_own_code_with_its_own_resource(self):
+        """A resource the cascade reaches that was made first doesn't take the place of the one the exclusion names"""
+        for transform in ('extensional', 'resourceVersions'):
+            with self.subTest(transform=transform):
+                source = OrganizationSourceFactory()
+                target = ConceptFactory(parent=source, mnemonic='bbb')
+                named = ConceptFactory(parent=source, mnemonic='aaa')
+                MappingFactory(parent=source, from_concept=named, to_concept=target, map_type='SAME-AS')
+                head = OrganizationCollectionFactory(version='HEAD')
+
+                _, errors = head.add_expressions(
+                    {'expressions': [named.uri], 'exclude': True}, head.created_by, SOURCE_TO_CONCEPTS, transform)
+
+                self.assertEqual(errors, {})
+                concept_references = head.references.filter(reference_type='concepts')
+                self.assertEqual(sorted(concept_references.values_list('code', flat=True)), ['aaa', 'bbb'])
+                for reference in concept_references:
+                    self.assertIn(f'/concepts/{reference.code}/', reference.expression)
 
     def test_generate_references_the_version_a_reference_names_is_the_one_named(self):
         source, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()

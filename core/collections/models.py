@@ -2192,7 +2192,8 @@ class CollectionReference(models.Model):
     def _update_by_transform_to_latest_version(self, queryset, klass):
         queryset = self.transform_to_latest_version(queryset, klass)
         if self.code:
-            resource = queryset.first()
+            # a cascade also reaches other resources: the one the reference names is the one it is rewritten to
+            resource = queryset.filter(mnemonic=self.code).first() or queryset.first()
             if resource:
                 self.version = get(resource.latest_source_version, 'version')
                 self.resource_version = None

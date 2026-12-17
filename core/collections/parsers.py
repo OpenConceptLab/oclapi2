@@ -193,6 +193,7 @@ class CollectionReferenceExpandedStructureParser(CollectionReferenceAbstractPars
             if not code and not system and not system_version and not valueset and 'expression' in expression:
                 parser = CollectionReferenceExpressionStringParser(
                     expression['expression'], self.transform, self.cascade, self.user, evaluation=self.evaluation)
+                parser.include = self.get_include_value(expression)
                 parser.parse()
                 parser.to_reference_structure()
                 self.references += parser.references
