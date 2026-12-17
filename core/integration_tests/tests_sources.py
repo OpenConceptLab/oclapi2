@@ -3145,6 +3145,42 @@ class SourceVersionsChangelogOutputViewTest(OCLAPITestCase):
                 retired_mapping = response.data['mappings']['changed_retired']['mapping-retired']
                 self.assertEqual(retired_mapping['external_id'], data['mapping_retired_v2'].external_id)
 
+    def test_a_summary_keeps_the_counts_and_the_first_rows_without_changing_what_is_saved(self):
+        data = self._build_changelog_output_fixture()
+        token = data['source'].created_by.get_token()
+
+        def post(query):
+            return self.client.post(
+                f'/sources/$changelog/?inline=true&verbosity=4{query}',
+                {'version1': data['source_v1'].uri, 'version2': data['source_v2'].uri},
+                HTTP_AUTHORIZATION=f'Token {token}', format='json')
+
+        full = post('').data
+        summary = post('&summary=1').data
+
+        self.assertNotIn('summary', full['meta'])
+        counts = summary['meta']['summary']
+        self.assertEqual(counts['limit'], 1)
+        for resource in ('concepts', 'mappings'):
+            self.assertEqual(
+                counts[resource], {section: len(rows) for section, rows in full[resource].items()})
+            for section, rows in summary[resource].items():
+                self.assertEqual(list(rows), list(full[resource][section])[:1])
+        self.assertEqual(post('').data, full)  # the summary was cut from the saved changelog, not saved over it
+        self.assertEqual(post('&summary=not-a-number').data, full)
+        self.assertEqual(post('&summary=0').data, full)
+
+    def test_a_summary_is_not_asked_of_markdown_output(self):
+        data = self._build_changelog_output_fixture()
+        token = data['source'].created_by.get_token()
+
+        response = self.client.post(
+            '/sources/$changelog/?inline=true&output=markdown&summary=1',
+            {'version1': data['source_v1'].uri, 'version2': data['source_v2'].uri},
+            HTTP_AUTHORIZATION=f'Token {token}', format='json')
+
+        self.assertEqual(set(response.data.keys()), {'markdown'})
+
     def test_markdown_output_for_all_verbosity_levels(self):
         data = self._build_changelog_output_fixture()
         token = data['source'].created_by.get_token()

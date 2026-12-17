@@ -1476,20 +1476,21 @@ def rerun_indexing_job():
 
 
 @app.task(base=QueueOnceCustomTask)
-def source_version_compare(version1_uri, version2_uri, is_changelog, verbosity, format_type='json', save_both=False):
+def source_version_compare(  # pylint: disable=too-many-arguments
+        version1_uri, version2_uri, is_changelog, verbosity, format_type='json', save_both=False, summary=None):
     from core.sources.models import Source
     if save_both:
         return 1 if Source.save_changelog_and_comparison(version1_uri, version2_uri) else 0
-    return Source.run_diff(version1_uri, version2_uri, is_changelog, verbosity, format_type)
+    return Source.run_diff(version1_uri, version2_uri, is_changelog, verbosity, format_type, summary)
 
 
 @app.task(base=QueueOnceCustomTask)
 def collection_version_compare(
-        version1_uri, version2_uri, is_changelog, verbosity, format_type='json', save_both=False):
+        version1_uri, version2_uri, is_changelog, verbosity, format_type='json', save_both=False, summary=None):
     from core.collections.models import Collection
     if save_both:
         return 1 if Collection.save_changelog_and_comparison(version1_uri, version2_uri) else 0
-    return Collection.run_diff(version1_uri, version2_uri, is_changelog, verbosity, format_type)
+    return Collection.run_diff(version1_uri, version2_uri, is_changelog, verbosity, format_type, summary)
 
 
 @app.task(base=QueueOnceCustomTask)
