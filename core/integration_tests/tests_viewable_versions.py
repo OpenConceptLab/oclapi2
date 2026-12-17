@@ -2,8 +2,10 @@ import uuid
 from datetime import timedelta
 from unittest.mock import patch
 
+from django.contrib.auth.models import AnonymousUser
+from django.core.cache import cache
 from django.db import connection
-from django.test import tag
+from django.test import tag, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
@@ -529,6 +531,34 @@ class VerifiedSearchTest(ViewableVersionsMixin, OCLAPITestCase):
         for user, first in [(self.outsider, 'official'), (self.member, 'plain')]:  # the member's is release 2
             with self.subTest(user=user):
                 self.assertEqual(self.get(f'{self.org.uri}sources/?q={token}', user).data[0]['id'], first)
+
+
+@override_settings(CACHES={'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'}})
+class AnonymousVerifiedOverridesCacheTest(ViewableVersionsMixin, OCLAPITestCase):
+    """The overrides every anonymous search shares are read once, and again after a version is saved or deleted."""
+    def test_kept_until_a_version_is_saved_or_deleted(self):
+        cache.clear()
+        anonymous = AnonymousUser()
+        release = self.source.versions.get(version='1')  # public, older than the private 2 the index follows
+        Source.objects.filter(id=release.id).update(verification=VALID)
+        self.assertEqual(Source.get_verified_overrides_for(anonymous), ([self.source.id], []))
+        with self.assertNumQueries(0):
+            self.assertEqual(Source.get_verified_overrides_for(anonymous), ([self.source.id], []))
+        with CaptureQueriesContext(connection) as queries:  # someone signed in isn't served the anonymous answer
+            Source.get_verified_overrides_for(self.outsider)
+        self.assertTrue(queries.captured_queries)
+
+        release.refresh_from_db()
+        release.verification = None
+        with self.captureOnCommitCallbacks(execute=True):
+            release.save()
+        self.assertEqual(Source.get_verified_overrides_for(anonymous), ([], []))
+
+        Source.objects.filter(id=release.id).update(verification=VALID)  # no save: the kept answer stays
+        self.assertEqual(Source.get_verified_overrides_for(anonymous), ([], []))
+        with self.captureOnCommitCallbacks(execute=True), patch('core.common.models.delete_s3_objects'):
+            self.source.versions.get(version='3').delete(force=True)
+        self.assertEqual(Source.get_verified_overrides_for(anonymous), ([self.source.id], []))
 
 
 @tag('es')

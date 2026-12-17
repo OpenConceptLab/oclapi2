@@ -2,6 +2,7 @@ import logging
 import re
 import threading
 import time
+import uuid
 from contextlib import nullcontext
 from urllib.parse import quote
 
@@ -985,6 +986,9 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
 
     def save(self, *args, force_insert=False, force_update=False, using=None, update_fields=None):
         tracks_changes = hasattr(self, 'get_dirty_fields')  # sources and collections
+        if self.released or (tracks_changes and not self._state.adding and self.VERIFIED_OVERRIDES_FIELDS & set(
+                self.get_dirty_fields())):  # pylint: disable=no-member
+            transaction.on_commit(self.forget_anonymous_verified_overrides, robust=True)
         if not force_insert and not self._state.adding and self.pk is not None and tracks_changes and (
                 'last_child_removal_at' not in self.get_dirty_fields()):  # pylint: disable=no-member
             # written by its own update unless this instance set it, so a save from an older copy can't undo a mark
@@ -1204,6 +1208,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         self.relink_url_registry_entries(registry_entry_ids, canonical_urls - {None, ''})
         if head:  # its verified flag in search follows its latest release, which this one may have been
             transaction.on_commit(head.index, robust=True)
+        transaction.on_commit(self.forget_anonymous_verified_overrides, robust=True)
 
     def queue_children_reindex(self, concept_ids, mapping_ids, user=None):
         """
@@ -1530,6 +1535,53 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         """
         if get(user, 'is_staff'):
             return None
+        if not get(user, 'is_authenticated'):  # the same for every anonymous requester, so read once and kept
+            key = cls.get_anonymous_verified_overrides_key()
+            overrides = cls.read_verified_overrides_cache(lambda: cache.get(key)) if key else None
+            if overrides is None:
+                overrides = cls.query_verified_overrides(user)
+                if key:
+                    cls.read_verified_overrides_cache(
+                        lambda: cache.set(key, overrides, timeout=cls.VERIFIED_OVERRIDES_TIMEOUT))
+            return overrides
+        return cls.query_verified_overrides(user)
+
+    # the anonymous answer of get_verified_overrides_for is kept under a generation that any version's save or delete
+    # drops, so an answer still being computed during a change lands on a key nobody reads (as RepoCache's summaries)
+    VERIFIED_OVERRIDES_GENERATION_KEY = 'verified_overrides:generation'
+    VERIFIED_OVERRIDES_TIMEOUT = 60 * 60  # a change that bypasses save (a bulk update) shows within this
+    VERIFIED_OVERRIDES_FIELDS = {'released', 'public_access', 'verification', 'retired', 'is_active'}  # what it reads
+
+    @classmethod
+    def get_anonymous_verified_overrides_key(cls):
+        """None when the cache doesn't answer. The generation is read before the overrides are computed."""
+        def read():
+            generation = cache.get(cls.VERIFIED_OVERRIDES_GENERATION_KEY)
+            if generation is None:
+                cache.add(cls.VERIFIED_OVERRIDES_GENERATION_KEY, uuid.uuid4().hex,
+                          timeout=cls.VERIFIED_OVERRIDES_TIMEOUT)
+                generation = cache.get(cls.VERIFIED_OVERRIDES_GENERATION_KEY)  # another request's, if it was first
+            return generation
+        generation = cls.read_verified_overrides_cache(read)
+        return f'verified_overrides:{cls.OBJECT_TYPE}:anonymous:{generation}' if generation else None
+
+    @staticmethod
+    def forget_anonymous_verified_overrides():
+        ConceptContainerModel.read_verified_overrides_cache(
+            lambda: cache.delete(ConceptContainerModel.VERIFIED_OVERRIDES_GENERATION_KEY))
+
+    @staticmethod
+    def read_verified_overrides_cache(call):
+        """The search goes on without the cache when it doesn't answer"""
+        try:
+            return call()
+        except Exception:  # pylint: disable=broad-except
+            logger.warning('Could not use the verified overrides cache', exc_info=True)
+            return None
+
+    @classmethod
+    def query_verified_overrides(cls, user):
+        """get_verified_overrides_for's answer, from the database, for a requester who isn't staff"""
         # A version shares its mnemonic and owner with its HEAD. One of organization_id and user_id is NULL, and
         # NULL never equals, so the OR matches on the owner that is set.
         releases = cls.objects.filter(
