@@ -297,7 +297,8 @@ class TransformTest(VersionAnswersTestCase):
     def test_without_the_rules(self):
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
         self.give(**FORCED)
-        self.assertEqual({code for code, _ in self.add_transformed()}, {'code1', 'code2', 'code3'})  # as at HEAD
+        # the version it names, 1.2.0, where code2 isn't (its mapping is in 1.0.0 only)
+        self.assertEqual({code for code, _ in self.add_transformed()}, {'code1', 'code3'})
 
 
 class ConversionPreviewTest(VersionAnswersTestCase):
