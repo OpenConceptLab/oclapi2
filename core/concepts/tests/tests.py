@@ -536,6 +536,12 @@ class LocalizedTextTest(OCLTestCase):
 
 
 class ConceptTest(OCLTestCase):
+    def setUp(self):
+        super().setUp()
+        no_endpoint = override_settings(RERANKER_SERVICE_URL='', RERANKER_SERVICE_TOKEN='')  # tests pick their own
+        no_endpoint.enable()
+        self.addCleanup(no_endpoint.disable)
+
     def test_concept(self):
         self.assertEqual(Concept().concept, '')
         self.assertEqual(Concept(mnemonic='foobar').concept, 'foobar')
@@ -859,6 +865,50 @@ class ConceptTest(OCLTestCase):
             [{'query': 'a', 'texts': ['A', 'B'], 'truncate': True, 'raw_scores': False},
              {'query': 'a', 'texts': ['C'], 'truncate': True, 'raw_scores': False}])
         self.assertEqual({request['authorization'] for request in received}, {'Bearer secret'})
+
+    @patch.object(RerankScoreCache, 'get_many', return_value={})
+    @patch.object(RerankScoreCache, 'set_many')
+    @patch.object(Reranker, '_get_encoder_state')
+    def test_reranker_rejects_a_malformed_endpoint_answer(self, get_encoder_state_mock, set_many_mock, _):
+        get_encoder_state_mock.return_value = {'encoder': None, 'predict_lock': threading.Lock()}
+        for answer in [
+                {'scores': [0.5, 0.5]},
+                [{'index': 0, 'score': 0.5}],
+                [{'index': 0, 'score': 0.5}, {'index': -1, 'score': 0.5}],
+                [{'index': 0, 'score': 0.5}, {'index': 0, 'score': 0.5}],
+                [{'index': 0, 'score': 0.5}, {'index': 2, 'score': 0.5}],
+                [{'index': 0, 'score': 0.5}, {'index': 1.0, 'score': 0.5}],
+                [{'index': 0, 'score': 0.5}, {'index': True, 'score': 0.5}],
+                [{'index': 0, 'score': 0.5}, {'index': 1, 'score': float('inf')}],
+                [{'index': 0, 'score': 0.5}, {'index': 1, 'score': float('nan')}],
+                [{'index': 0, 'score': 0.5}, {'index': 1, 'score': '0.5'}],
+                [{'index': 0, 'score': 0.5}, {'index': 1, 'score': True}],
+                [{'index': 0, 'score': 0.5}, {'index': 1}],
+                [{'index': 0, 'score': 0.5}, 'B'],
+        ]:
+            with self.subTest(answer=answer):
+                url, received = self._start_rerank_endpoint(
+                    lambda handler, _, answer=answer: self._respond(handler, answer))
+                with self._endpoint_settings(
+                        url, RERANKER_SCORE_CACHE_SECONDS=600, RERANKER_SERVICE_BATCH_SIZE=2), \
+                        self.assertRaises(RerankerUnavailable):
+                    Reranker().rerank(hits=[{'name': 'A'}, {'name': 'B'}, {'name': 'C'}, {'name': 'D'}], txt='a')
+                self.assertEqual(len(received), 1)  # the bad first batch stops the second being sent
+                set_many_mock.assert_not_called()
+
+    @patch.object(Reranker, '_get_encoder_state')
+    def test_reranker_with_an_empty_model_name_uses_the_endpoint(self, get_encoder_state_mock):
+        get_encoder_state_mock.return_value = {'encoder': None, 'predict_lock': threading.Lock()}
+        url, received = self._start_rerank_endpoint(self._score_texts_by({'A': 0.9}))
+
+        with self._endpoint_settings(url):
+            reranker = Reranker(model_name='')
+            scores = reranker._predict_scores(  # pylint: disable=protected-access
+                hits=[{'name': 'A'}], txt='a', name_key='name', source_attr=None, should_convert_source_to_dict=True)
+
+        self.assertIsNone(reranker.model_name)
+        self.assertEqual(scores, [0.9])
+        self.assertEqual(len(received), 1)
 
     @patch.object(Reranker, '_get_encoder_state')
     def test_reranker_is_unavailable_when_endpoint_fails_and_no_model_is_loaded(self, get_encoder_state_mock):

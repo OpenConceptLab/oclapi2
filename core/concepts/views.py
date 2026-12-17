@@ -1171,8 +1171,8 @@ class MetadataToConceptsListView(CapacityLimitMixin, BaseAPIView):
             es_search = CustomESSearch(search[start:end], ConceptDocument)
             name = row.get('name') or row.get('Name') if reranker else None
             es_search.to_queryset(False, True, False, name, encoder_model, rerank_budget=rerank_budget)
-            row_reranker = reranker and es_search.reranked
-            self.rerank_skipped = self.rerank_skipped or (reranker and not es_search.reranked)
+            row_reranker = bool(name) and es_search.reranked  # a row without a name isn't reranked
+            self.rerank_skipped = self.rerank_skipped or (bool(name) and not es_search.reranked)
             if visible_repo_criteria:  # as the database has them now, so a stale index document can't show
                 es_search.queryset = self.get_viewable_hits(es_search.queryset)
             print(f"[{cid}] ES Search (including reranker={reranker}) executed in {time.time() - start_time} seconds")

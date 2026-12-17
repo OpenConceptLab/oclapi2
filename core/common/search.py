@@ -4,6 +4,7 @@ import gc
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -611,7 +612,7 @@ class Reranker:
     SERVICE_ERRORS = (aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError, IndexError, RerankBudgetSpent)
 
     def __init__(self, model_name=None, budget=None):
-        self.model_name = model_name
+        self.model_name = model_name or None
         self.budget = budget or RerankBudget()
         self.encoder_state = self._get_encoder_state(self.model_name)
         self.encoder = self.encoder_state['encoder']
@@ -707,14 +708,21 @@ class Reranker:
             answers = asyncio.run(self._fetch_from_service(txt, batches, remaining))
         finally:
             self.budget.spend(time.monotonic() - started_at)
-        scores = []
-        for batch, answer in zip(batches, answers):
-            batch_scores = [None] * len(batch)
-            for item in answer:
-                batch_scores[item['index']] = float(item['score'])
-            scores.extend(batch_scores)
-        if None in scores:
+        return [score for answer in answers for score in answer]
+
+    @staticmethod
+    def _read_batch_scores(answer, size):
+        """A batch's scores in the order of its texts, or ValueError unless each text has one finite score."""
+        if not isinstance(answer, list) or len(answer) != size:
             raise ValueError('The rerank endpoint did not score every text.')
+        scores = [None] * size
+        for item in answer:
+            index, score = get(item, 'index'), get(item, 'score')
+            if type(index) is not int or not 0 <= index < size or scores[index] is not None:  # pylint: disable=unidiomatic-typecheck
+                raise ValueError('The rerank endpoint answered with an invalid index.')
+            if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
+                raise ValueError('The rerank endpoint answered with an invalid score.')
+            scores[index] = float(score)
         return scores
 
     async def _fetch_from_service(self, txt, batches, timeout):
@@ -728,7 +736,7 @@ class Reranker:
                             json={'query': txt, 'texts': batch, 'truncate': True, 'raw_scores': False}
                     ) as response:
                         response.raise_for_status()
-                        answers.append(await response.json(content_type=None))
+                        answers.append(self._read_batch_scores(await response.json(content_type=None), len(batch)))
                 return answers
 
     @staticmethod
