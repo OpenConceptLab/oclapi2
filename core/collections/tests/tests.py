@@ -2842,7 +2842,7 @@ class CollectionReferenceTest(OCLTestCase):
 
     def test_a_string_cascade_with_a_transform_saves_one_reference_to_a_renamed_mapping(self):
         """Not also the one the HEAD address names, which a build would read as another mapping (the old id)"""
-        source, _, concept, _, _, revision = self.release_holding_a_renamed_mapping()
+        _, _, concept, _, _, revision = self.release_holding_a_renamed_mapping()
         for locked in (False, True):
             with self.subTest(locked=locked):
                 head = OrganizationCollectionFactory(version='HEAD')
