@@ -711,38 +711,44 @@ class CollectionReferencesPreview(CollectionBaseView):
             raise Http400()
         return data, cascade, transform
 
+    def generate_references(self, collection):
+        data, cascade, transform = self.get_data()
+        generated = []
+        for reference in collection.parse_expressions(
+                data, self.request.user, cascade, transform, collection=collection):
+            reference.expression = reference.build_expression()
+            generated += reference.generate_references()
+        return generated
+
     def get_preview(self):
         from core.concepts.serializers import ConceptListSerializer
         from core.mappings.serializers import MappingListSerializer
 
         collection = self.get_object()
-        data, cascade, transform = self.get_data()
         label_context = {'user': self.request.user}  # whose source versions the concepts and mappings name
         results = []
-        for reference in collection.parse_expressions(
-                data, self.request.user, cascade, transform, collection=collection):
-            reference.expression = reference.build_expression()
-            for ref in CollectionReference.dedupe_by_expression(reference.generate_references()):
-                ref.collection = collection
-                ref.evaluate()
-                concepts = ref._concepts  # pylint: disable=protected-access
-                mappings = ref._mappings  # pylint: disable=protected-access
-                has_concepts = concepts.exists() if concepts is not None else False
-                has_mappings = mappings.exists() if mappings is not None else False
-                results.append(
-                    {
-                        'reference': ref.expression,
-                        'concepts': ConceptListSerializer(
-                            concepts.order_by('mnemonic')[:25], many=True, context=label_context
-                        ).data if has_concepts else [],
-                        'mappings': MappingListSerializer(
-                            mappings.order_by('mnemonic')[:25], many=True, context=label_context
-                        ).data if has_mappings else [],
-                        'concepts_count': concepts.count() if has_concepts else 0,
-                        'mappings_count': mappings.count() if has_mappings else 0,
-                        'exclude': not ref.include
-                    }
-                )
+        # as add_references saves them: one reference for each expression, the last of them
+        for ref in CollectionReference.dedupe_by_expression(self.generate_references(collection)):
+            ref.collection = collection
+            ref.evaluate()
+            concepts = ref._concepts  # pylint: disable=protected-access
+            mappings = ref._mappings  # pylint: disable=protected-access
+            has_concepts = concepts.exists() if concepts is not None else False
+            has_mappings = mappings.exists() if mappings is not None else False
+            results.append(
+                {
+                    'reference': ref.expression,
+                    'concepts': ConceptListSerializer(
+                        concepts.order_by('mnemonic')[:25], many=True, context=label_context
+                    ).data if has_concepts else [],
+                    'mappings': MappingListSerializer(
+                        mappings.order_by('mnemonic')[:25], many=True, context=label_context
+                    ).data if has_mappings else [],
+                    'concepts_count': concepts.count() if has_concepts else 0,
+                    'mappings_count': mappings.count() if has_mappings else 0,
+                    'exclude': not ref.include
+                }
+            )
         return Response(results)
 
     def post(self, request, **kwargs):  # pylint: disable=unused-argument

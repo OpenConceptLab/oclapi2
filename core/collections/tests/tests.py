@@ -16,6 +16,7 @@ from django.http import QueryDict
 from django.test import override_settings, tag
 from django.test.utils import CaptureQueriesContext
 from django.db import OperationalError, connection, transaction
+from django.db.models import F
 from django.utils import timezone
 from mock import patch, Mock, call, PropertyMock
 from mock.mock import ANY
@@ -23,7 +24,8 @@ from pydash import find
 from rest_framework import status
 from rest_framework.response import Response
 
-from core.collections.constants import SOURCE_TO_CONCEPTS, TRANSFORM_TO_RESOURCE_VERSIONS, TRANSFORM_TO_EXTENSIONAL, \
+from core.collections.constants import SOURCE_TO_CONCEPTS, SOURCE_MAPPINGS, TRANSFORM_TO_RESOURCE_VERSIONS, \
+    TRANSFORM_TO_EXTENSIONAL, \
     EXPANSION_LOCKED_REPO_VERSION_TOGGLE, RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE, REFERENCE_FOUND_NOTHING, \
     REFERENCE_SEARCH_OPTIONS_TOGGLE, EXPANSION_FHIR_RULES_TOGGLE, \
     REFERENCE_VERSION_NOT_HELD, REFERENCE_EXCLUDED_BY_PARAMETERS, VERSION_EXPANSION_LOCK, VERSION_EXPANSION_LATEST, \
@@ -32,7 +34,7 @@ from core.collections.constants import SOURCE_TO_CONCEPTS, TRANSFORM_TO_RESOURCE
 from core.collections.dry_runs import ExpansionDryRun
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.documents import CollectionDocument
-from core.collections.models import CollectionReference, Collection, Expansion
+from core.collections.models import CollectionReference, Collection, Expansion, CascadeReleases
 from core.collections.models import ExpansionParameters, ExpansionSystemParameter, default_expansion_parameters
 from core.collections.parsers import CollectionReferenceExpressionStringParser, \
     CollectionReferenceSourceAllExpressionParser, CollectionReferenceOldStyleToExpandedStructureParser, \
@@ -2430,32 +2432,252 @@ class CollectionReferenceTest(OCLTestCase):
 
         repo_version, resource_version = (
             reference._CollectionReference__get_repo_and_resource_version(  # pylint: disable=protected-access
-                concept, True, False
+                concept, True, releases=CascadeReleases(reference)
             )
         )
 
         self.assertEqual(repo_version, 'HEAD')
         self.assertEqual(resource_version, concept.version)
 
-    def test_generate_references_extensional_transform_with_non_head_repo_version(self):
+    @staticmethod
+    def source_whose_head_moved_on_since_its_release(released=True):
+        """A source with a concept, its child and the mapping between them, released as v1 (when `released`), after
+        which HEAD moved on: a new version of the concept, in no release"""
         source = OrganizationSourceFactory()
-        # Not released, so an unpinned system reference still resolves to HEAD (avoids the
-        # should_transform_to_versioned() mutation of self.version inside get_concepts()).
-        source_v1 = OrganizationSourceFactory(
+        concept = ConceptFactory(parent=source)
+        child = ConceptFactory(parent=source)
+        mapping = MappingFactory(parent=source, from_concept=concept, to_concept=child, map_type='SAME-AS')
+        release = OrganizationSourceFactory(
+            organization=source.organization, mnemonic=source.mnemonic, version='v1', released=released)
+        release.concepts.add(concept.get_latest_version(), child.get_latest_version())
+        release.mappings.add(mapping.get_latest_version())
+        errors = Concept.create_new_version_for(
+            concept.clone(), {'names': [{'locale': 'en', 'name': 'edited'}]}, concept.created_by,
+            create_parent_version=False)
+        assert not errors, errors
+        return source, release, concept, child, mapping
+
+    @staticmethod
+    def cascade_and_transform(source, concept, transform, **kwargs):
+        return CollectionReference(
+            system=source.uri, code=concept.mnemonic, created_by=source.created_by,
+            cascade={'method': 'sourcetoconcepts'}, transform=transform, **kwargs).generate_references()
+
+    def test_generate_references_versionless_extensional_transform_names_the_latest_release(self):
+        source, _, concept, child, mapping = self.source_whose_head_moved_on_since_its_release()
+
+        references = self.cascade_and_transform(source, concept, 'extensional')
+
+        self.assertEqual(
+            sorted((ref.expression, ref.version, ref.resource_version) for ref in references),
+            sorted([(concept.uri, 'v1', None), (child.uri, 'v1', None), (mapping.uri, 'v1', None)]))
+
+    def test_generate_references_versionless_static_transform_names_the_latest_release_and_its_resource_versions(self):
+        source, release, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+
+        references = self.cascade_and_transform(source, concept, 'resourceVersions')
+
+        self.assertEqual(
+            sorted((ref.expression, ref.version, ref.resource_version) for ref in references),
+            sorted((row.uri, 'v1', None) for row in [*release.concepts.all(), *release.mappings.all()]))
+        # the concept version the release holds, not HEAD's newer one
+        self.assertNotIn(Concept.objects.filter(versioned_object_id=concept.id).latest('id').uri,
+                         [ref.expression for ref in references])
+
+    def test_added_versionless_cascade_with_a_transform_is_expanded_in_the_release_it_names(self):
+        """From the add to a version's expansion: the saved references name the release, and the version built from
+        them expands in that release, not in HEAD, which has moved on"""
+        for transform in ('extensional', 'resourceVersions'):
+            with self.subTest(transform=transform):
+                source, release, concept, child, mapping = self.source_whose_head_moved_on_since_its_release()
+                head = OrganizationCollectionFactory(version='HEAD')
+                head_expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+                head.expansion_uri = head_expansion.uri
+                head.save()
+                reference = CollectionReference(
+                    system=source.uri, code=concept.mnemonic, created_by=head.created_by,
+                    cascade={'method': 'sourcetoconcepts'}, transform=transform)
+
+                added, errors = head.add_references([reference], head.created_by)
+
+                self.assertEqual(errors, {})
+                self.assertEqual({ref.version for ref in added}, {'v1'})
+                self.assertEqual(len(added), 3)  # the concept, its child and the mapping between them
+
+                version1 = OrganizationCollectionFactory.build(
+                    name='version1', version='v1', mnemonic=head.mnemonic, organization=head.organization)
+                Collection.persist_new_version(version1, head.created_by)
+                version1.refresh_from_db()
+                expansion = version1.expansion
+
+                self.assertEqual(
+                    sorted(expansion.concepts.values_list('versioned_object_id', flat=True)),
+                    sorted([concept.id, child.id]))
+                self.assertEqual(
+                    sorted(expansion.concepts.values_list('id', flat=True)),
+                    sorted(release.concepts.values_list('id', flat=True)))  # the release's rows, not HEAD's newer one
+                self.assertEqual(
+                    list(expansion.mappings.values_list('versioned_object_id', flat=True)), [mapping.id])
+                self.assertEqual({ref.version for ref in version1.references.all()}, {'v1'})
+
+    def test_expressions_added_with_a_string_cascade_and_a_transform_name_the_release_and_expand_in_it(self):
+        """The API's way in: a concept URL with cascade and transformReferences as parameters"""
+        for transform, cascade in (('extensional', SOURCE_TO_CONCEPTS), ('resourceVersions', SOURCE_TO_CONCEPTS),
+                                   ('extensional', SOURCE_MAPPINGS)):
+            with self.subTest(transform=transform, cascade=cascade):
+                _, release, concept, child, _ = self.source_whose_head_moved_on_since_its_release()
+                head = OrganizationCollectionFactory(version='HEAD')
+                head_expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+                head.expansion_uri = head_expansion.uri
+                head.save()
+
+                _, errors = head.add_expressions({'expressions': [concept.uri]}, head.created_by, cascade, transform)
+
+                self.assertEqual(errors, {})
+                self.assertEqual({ref.version for ref in head.references.all()}, {'v1'})
+                self.assertEqual(
+                    sorted(head_expansion.concepts.values_list('id', flat=True)),
+                    sorted(release.concepts.filter(versioned_object_id__in=[
+                        concept.id, *([child.id] if cascade == SOURCE_TO_CONCEPTS else [])
+                    ]).values_list('id', flat=True)))
+
+    def test_generate_references_the_version_a_reference_names_is_the_one_named(self):
+        source, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+        later = OrganizationSourceFactory(
+            organization=source.organization, mnemonic=source.mnemonic, version='v2', released=True)
+        later.concepts.add(*Concept.objects.filter(parent=source).exclude(id=F('versioned_object_id')))
+        for system, version in ((source.uri, 'v1'), (f'{source.uri}|v1', None), (f'{source.uri}v1/', None)):
+            for transform in ('extensional', 'resourceVersions'):
+                with self.subTest(system=system, version=version, transform=transform):
+                    references = CollectionReference(
+                        system=system, version=version, code=concept.mnemonic, created_by=source.created_by,
+                        cascade={'method': 'sourcetoconcepts'}, transform=transform).generate_references()
+
+                    self.assertEqual(len(references), 3)
+                    self.assertEqual({ref.version for ref in references}, {'v1'})
+
+    def test_expressions_naming_a_version_added_with_a_string_cascade_and_a_transform_are_expanded_in_it(self):
+        """What a pinned add sends: the concept's URL within the version"""
+        for transform in ('extensional', 'resourceVersions'):
+            with self.subTest(transform=transform):
+                source, release, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+                later = OrganizationSourceFactory(
+                    organization=source.organization, mnemonic=source.mnemonic, version='v2', released=True)
+                later.concepts.add(*Concept.objects.filter(parent=source).exclude(id=F('versioned_object_id')))
+                head = OrganizationCollectionFactory(version='HEAD')
+                head_expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+                head.expansion_uri = head_expansion.uri
+                head.save()
+
+                _, errors = head.add_expressions(
+                    {'expressions': [f'{source.uri}v1/concepts/{concept.mnemonic}/']}, head.created_by,
+                    SOURCE_TO_CONCEPTS, transform)
+
+                self.assertEqual(errors, {})
+                self.assertEqual({ref.version for ref in head.references.all()}, {'v1'})
+                self.assertEqual(
+                    sorted(head_expansion.concepts.values_list('id', flat=True)),
+                    sorted(release.concepts.values_list('id', flat=True)))
+
+    def test_exclusions_added_with_a_string_cascade_and_a_transform_are_saved_as_the_transform_leaves_them(self):
+        """An exclusion splits out nothing: it isn't restored to what it was sent as, and is saved as on master"""
+        for transform, version, is_pinned in (('extensional', 'HEAD', False), ('resourceVersions', 'v1', True)):
+            with self.subTest(transform=transform):
+                _, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+                head = OrganizationCollectionFactory(version='HEAD')
+
+                head.add_expressions(
+                    {'exclude': True, 'expressions': [concept.uri]}, head.created_by, SOURCE_TO_CONCEPTS, transform)
+
+                excluded = head.references.get(reference_type='concepts', code=concept.mnemonic)
+                self.assertFalse(excluded.include)
+                self.assertEqual(excluded.version, version)
+                self.assertEqual(excluded.expression != concept.uri, is_pinned)  # a resource version in the expression
+
+    def test_generate_references_pins_a_resource_a_cascade_walked_in_head_to_head(self):
+        """With a source_version override the walk isn't in the release: what it reached there may be in no release"""
+        source, _, _, concept, _ = self.source_whose_head_moved_on_since_its_release()  # the concept HEAD didn't edit
+        added = ConceptFactory(parent=source)  # after the release
+        MappingFactory(parent=source, from_concept=concept, to_concept=added, map_type='SAME-AS')
+
+        references = CollectionReference(
+            system=source.uri, code=concept.mnemonic, created_by=source.created_by, transform='extensional',
+            cascade={'method': 'sourcetoconcepts', 'source_version': 'HEAD'}).generate_references()
+
+        versions = {ref.expression: ref.version for ref in references if ref.reference_type == 'concepts'}
+        self.assertEqual(versions[concept.uri], 'v1')
+        self.assertEqual(versions[added.uri], 'HEAD')
+
+    def test_cascade_releases_pin_a_resource_of_another_repository_to_head(self):
+        source, _, _, _, _ = self.source_whose_head_moved_on_since_its_release()
+        other = OrganizationSourceFactory()
+        held = ConceptFactory(parent=other)
+        OrganizationSourceFactory(
+            organization=other.organization, mnemonic=other.mnemonic, version='r1', released=True
+        ).concepts.add(held.get_latest_version())
+
+        releases = CascadeReleases(CollectionReference(system=source.uri, created_by=source.created_by))
+
+        self.assertEqual(releases.name_for(held), HEAD)
+
+    def test_generate_references_encodes_a_release_name_as_a_version_is_read(self):
+        source, release, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+        release.version = 'v1+build'
+        release.save()
+
+        for transform in ('extensional', 'resourceVersions'):
+            with self.subTest(transform=transform):
+                references = self.cascade_and_transform(source, concept, transform)
+
+                self.assertEqual({ref.version for ref in references}, {'v1%2Bbuild'})
+
+    def test_generate_references_versionless_transform_names_the_release_not_a_newer_unreleased_version(self):
+        source, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+        draft = OrganizationSourceFactory(
+            organization=source.organization, mnemonic=source.mnemonic, version='draft', released=False)
+        draft.concepts.add(*Concept.objects.filter(parent=source).exclude(id=F('versioned_object_id')))
+
+        for transform in ('extensional', 'resourceVersions'):
+            with self.subTest(transform=transform):
+                references = self.cascade_and_transform(source, concept, transform)
+
+                self.assertEqual({ref.version for ref in references}, {'v1'})
+
+    def test_generate_references_versionless_transform_without_a_release_names_head(self):
+        source, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release(released=False)
+
+        extensional = self.cascade_and_transform(source, concept, 'extensional')
+        static = self.cascade_and_transform(source, concept, 'resourceVersions')
+
+        self.assertEqual({(ref.version, ref.resource_version) for ref in extensional}, {('HEAD', None)})
+        self.assertEqual({ref.version for ref in static}, {'HEAD'})
+        self.assertTrue(all(ref.resource_version for ref in static))
+        self.assertTrue(all(ref.resource_version in ref.expression for ref in static))
+
+    def test_generate_references_versionless_transform_under_a_lock_names_the_locked_version(self):
+        source, release, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+        later = OrganizationSourceFactory(
+            organization=source.organization, mnemonic=source.mnemonic, version='v2', released=True)
+        later.concepts.add(*Concept.objects.filter(parent=source).exclude(id=F('versioned_object_id')))
+
+        with patch.object(CollectionReference, 'get_locked_system_versions', return_value=[release]):
+            references = self.cascade_and_transform(source, concept, 'extensional')
+
+        self.assertEqual({ref.version for ref in references}, {'v1'})
+
+    def test_generate_references_extensional_transform_with_an_unreleased_version_names_head(self):
+        """An unreleased version holding the resource isn't what an unversioned reference resolves to"""
+        source = OrganizationSourceFactory()
+        draft = OrganizationSourceFactory(
             organization=source.organization, mnemonic=source.mnemonic, version='v1')
         concept = ConceptFactory(parent=source)
-        concept.sources.add(source_v1)
+        concept.sources.add(draft)
 
-        reference = CollectionReference(
-            system=source.uri, code=concept.mnemonic, created_by=source.created_by,
-            cascade={'method': 'sourcetoconcepts'}, transform='extensional'
-        )
-
-        references = reference.generate_references()
+        references = self.cascade_and_transform(source, concept, 'extensional')
 
         concept_refs = [ref for ref in references if ref.reference_type == 'concepts']
         self.assertEqual(len(concept_refs), 1)
-        self.assertEqual(concept_refs[0].version, 'v1')
+        self.assertEqual(concept_refs[0].version, 'HEAD')
         self.assertIsNone(concept_refs[0].resource_version)
 
     def test_get_concept_cascade_params_async_removes_max_results(self):
