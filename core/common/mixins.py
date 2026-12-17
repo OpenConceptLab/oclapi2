@@ -228,17 +228,21 @@ class ListWithHeadersMixin(ListModelMixin):
         """
         A cached page as this requester sees it: the latest_source_version of each concept and mapping on it, embedded
         ones too (EMBEDDED_RESOURCE_FIELDS), names only a version the requester can view, so it's read again for them,
-        in one query. One whose kind or uuid isn't known names none.
+        in one query. One whose kind or uuid isn't known names none. A concept's verified_source_version too, in one
+        more query when some concept on the page is verified (`verified` itself is the same for every requester).
         """
         from core.concepts.models import Concept
         from core.mappings.models import Mapping
         models_by_kind = {Concept.OBJECT_TYPE: Concept, Mapping.OBJECT_TYPE: Mapping}
         labelled = {}
+        verified = []
 
         def collect(items):
             for item in items if isinstance(items, list) else [items]:
                 if not isinstance(item, dict):
                     continue
+                if 'verified_source_version' in item and item.get('type') == Concept.OBJECT_TYPE:
+                    verified.append(item)
                 if 'latest_source_version' in item:
                     kind = item.get('type') if item.get('type') in models_by_kind else None
                     labelled.setdefault(kind, []).append(item)
@@ -251,7 +255,20 @@ class ListWithHeadersMixin(ListModelMixin):
         for kind, items in labelled.items():
             for item in items:
                 item['latest_source_version'] = names.get((kind, to_int(item.get('uuid'), None)))
+        self.label_verified_source_versions(verified)
         return data
+
+    def label_verified_source_versions(self, items):
+        """Each cached concept's verified_source_version, as get_verified_source_version reads it for this requester"""
+        from core.concepts.models import Concept
+        rows = {row_id: Concept(id=row_id) for row_id in {
+            to_int(item.get('uuid'), None) for item in items if item.get('verified')} - {None}}
+        if rows:
+            Concept.load_verified(list(rows.values()), self.request.user)
+        for item in items:
+            row = rows.get(to_int(item.get('uuid'), None)) if item.get('verified') else None
+            item['verified_source_version'] = (
+                row._verified_release_name if row else None)  # pylint: disable=protected-access
 
     def list(self, request, *args, **kwargs):
         """

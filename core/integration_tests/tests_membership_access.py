@@ -15,6 +15,7 @@ from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
 from core.integration_tests.tests_access_control import AccessTestMixin, SourceVersionReadAccessMixin
+from core.integration_tests.tests_repo_verification import VALID
 from core.mappings.documents import MappingDocument
 from core.mappings.models import Mapping
 from core.mappings.tests.factories import MappingFactory
@@ -313,6 +314,21 @@ class ReleaseLabelCacheTest(PublicReleaseMixin, OCLAPITestCase):
         self.assertIn('v1', self.labels(url))
         Source.objects.filter(id=self.release.id).update(public_access=ACCESS_TYPE_NONE)
         self.assertNotIn('v1', self.labels(url))
+
+    def test_a_cached_page_names_the_verified_release_only_to_those_who_can_view_it(self):
+        """The private v1, verified: its name goes to the member, never to an anonymous request, whoever came first"""
+        Source.objects.filter(id=self.release.id).update(verification=VALID)
+        url = self.public_release.uri + 'concepts/'
+        for first, second in [(self.member, None), (None, self.member)]:
+            cache.clear()
+            for user in (first, second):
+                with self.subTest(first=first, user=user):
+                    response = self.request('get', url, user)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertTrue(response.data)
+                    self.assertEqual(
+                        {(item['verified'], item['verified_source_version']) for item in response.data},
+                        {(True, 'v1' if user else None)})
 
     def test_a_cached_page_s_labels_are_read_again_in_one_query(self):
         """Mappings and the concepts they embed alike."""
