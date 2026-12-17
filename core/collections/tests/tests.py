@@ -2524,7 +2524,7 @@ class CollectionReferenceTest(OCLTestCase):
             list(version1.expansion.mappings.values_list('id', flat=True)), [revision.id])
 
     def test_extensional_cascade_names_a_mapping_by_its_id_when_the_release_holds_the_same_row(self):
-        source, release, concept, _, mapping = self.source_whose_head_moved_on_since_its_release()
+        source, _, concept, _, mapping = self.source_whose_head_moved_on_since_its_release()
 
         references = self.cascade_and_transform(source, concept, 'extensional')
 
