@@ -100,6 +100,7 @@ FRAGMENTS = [
     ('VALUESET_VALUE_MISMATCH_DEFAULT', {'system': SIMPLE, 'version': '1.0.0', 'used': '0.1.0'},
      [SIMPLE, '0.1.0', '1.0.0']),
     ('VALUESET_VERSION_CHECK', {'system': VERSION, 'version': '1.2.0', 'check': '1.0.x'}, ['1.2.0', VERSION, '1.0.x']),
+    ('OCL_VS_EXP_VERSION_CHECK', {'system': VERSION, 'version': '1.2.0'}, ['1.2.0', VERSION]),
     ('VS_EXP_IMPORT_UNK_PINNED', {'value_set': 'http://hl7.org/fhir/test/ValueSet/vs-version', 'version': '3.0.0'},
      ['3.0.0']),
     ('Coding_has_no_code', {}, ['no code']),
