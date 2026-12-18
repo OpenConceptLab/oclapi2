@@ -648,6 +648,31 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual((hidden.status_code, hidden.data), (missing.status_code, missing.data))
         self.assertEqual(hidden.status_code, 422, hidden.data)
 
+    def test_an_imported_value_set_whose_own_parameters_name_a_version_the_caller_is_not_shown(self):
+        """Its stored expansion's system-version, not the request's, names a private release: evaluated again, what it
+        selects there leaves no trace, as in stored $expand"""
+        head = self.v1.head
+        hidden = source(head.organization, head.mnemonic, 'v9', released=True, canonical_url=SIMPLE,
+                        public_access=ACCESS_TYPE_NONE)
+        row = ConceptFactory(parent=hidden, mnemonic='hidden1', public_access=ACCESS_TYPE_NONE)
+        hidden.concepts.set([row])
+        url = self.stored_importing(
+            'pins-private', [{'expression': SIMPLE, 'system': SIMPLE, 'code': 'hidden1'},
+                             {'expression': f'{SIMPLE}|v1', 'system': SIMPLE, 'version': 'v1', 'code': 'code1'}],
+            members=[self.v1_rows['code1'], row], evaluated=[hidden], explicit=[self.v1])
+        expansion = Expansion.objects.get(mnemonic='autoexpand-pins-private')
+        expansion.parameters = {**expansion.parameters, 'system-version': f'{SIMPLE}|v9'}
+        expansion.save()
+        stored = self.post('$expand', [{'name': 'url', 'valueUri': url}])
+        self.assertEqual(stored.status_code, 200, stored.data)
+        collection(self.hl7, 'read-too')
+        expansion.evaluated_collection_versions.add(collection(self.hl7, 'read-too', 'v1', released=True))
+        response = self.expand_importing(url)
+        self.assertEqual(response.status_code, 200, response.data)
+        for answer in (stored, response):
+            self.assertEqual([item['code'] for item in answer.data['expansion']['contains']], ['code1'])
+            self.assertNotIn('v9', str(answer.data))
+
     def test_an_imported_value_set_evaluated_again_fails_a_version_check(self):
         """Its reference names v1, which check-system-version doesn't: the version error a carried include gets"""
         url = self.stored_importing(
