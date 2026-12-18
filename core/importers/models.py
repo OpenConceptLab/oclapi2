@@ -997,13 +997,14 @@ class ConceptImporter(BaseResourceImporter):
             mnemonic = encode_string(mnemonic, safe='')
         self.queryset = Concept.objects.filter(
             parent__uri=parent_uri, mnemonic=mnemonic, id=F('versioned_object_id')
-        ).order_by('-is_active', 'id')  # the concept the hierarchy step resolves the id to
+        ).order_by(*Concept.RESOLVE_ORDER)  # the concept the hierarchy step resolves the id to
         return self.queryset
 
     def get_twins_error(self):
         """
         The line's failure when more than one live concept in its source has its id: it can't tell which to write. A
-        retired or dropped duplicate leaves it to the lowest id of the active ones, as the hierarchy step resolves it.
+        retired or dropped duplicate leaves it to the live one (Concept.RESOLVE_ORDER), as the hierarchy step resolves
+        it.
         """
         # iterated, not counted: the rows are already read, as get_queryset keeps them
         if sum(concept.is_active and not concept.retired for concept in self.get_queryset()) > 1:
@@ -1121,8 +1122,8 @@ class MappingImporter(BaseResourceImporter):
         # (and fetch just that) instead of retaining full Concept instances for the chunk's lifetime.
         cache = self.cache.setdefault('concept_versioned_id_by_uri', {})
         if uri not in cache:
-            cache[uri] = Concept.objects.filter(id=F('versioned_object_id'), uri=uri).values_list(
-                'versioned_object_id', flat=True).first()
+            cache[uri] = Concept.objects.filter(id=F('versioned_object_id'), uri=uri).order_by(
+                *Concept.RESOLVE_ORDER).values_list('versioned_object_id', flat=True).first()
         return cache[uri]
 
     def get_queryset(self):

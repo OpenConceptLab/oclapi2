@@ -818,7 +818,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         get_latest_version picks it.
         """
         return list(queryset.filter(is_latest_version=True).order_by(
-            'versioned_object_id', '-created_at', '-id'
+            'versioned_object_id', *Concept.LATEST_ROW_ORDER
         ).distinct('versioned_object_id').values_list('id', flat=True))
 
     def index_concepts_verified(self, was_verified, user=None):

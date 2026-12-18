@@ -663,6 +663,8 @@ def process_hierarchy_for_new_concept(concept_id, initial_version_id, parent_con
 
     # all or nothing, so a retry starts from what the failed attempt found
     with transaction.atomic():
+        if create_parent_version:  # read the parents once they're locked, or a sibling's version of one is lost
+            Concept.lock_hierarchy_concepts(parent_concept_uris)
         parent_concepts = Concept.get_hierarchy_concepts(parent_concept_uris)
         concept._parent_concepts = parent_concepts  # pylint: disable=protected-access
         concept.set_parent_concepts_from_uris(create_parent_version=create_parent_version)

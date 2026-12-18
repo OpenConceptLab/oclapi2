@@ -3332,6 +3332,43 @@ class ResourceImporterModelsTest(OCLTestCase):
         self.assertEqual(concept.versions.count(), 2)
         self.assertEqual(twin.versions.count(), 1)
 
+    def test_concept_importer_writes_the_live_twin_when_the_lower_id_one_is_retired(self):
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='RetiredLowerTwinOrg'))
+        lower = ConceptFactory(parent=source, mnemonic='twin')
+        higher = ConceptFactory(parent=source, mnemonic='twin', version='twin')
+        Concept.objects.filter(id=lower.id).update(retired=True)  # the user retires the lower-id duplicate
+        Concept.objects.filter(id=higher.id).update(uri=lower.uri)
+        line = {
+            'id': 'twin', 'concept_class': 'Misc', 'datatype': 'Text', 'retired': False,
+            'owner_type': 'Organization', 'owner': source.organization.mnemonic, 'source': source.mnemonic,
+            'names': [{'name': 'twin', 'locale': 'en', 'locale_preferred': True, 'name_type': 'Fully Specified'}]}
+        admin = UserProfile.objects.get(username='ocladmin')
+
+        self.assertEqual(ConceptImporter(dict(line), admin, True).run(), UPDATED)
+        self.assertEqual(ConceptImporter({**line, 'datatype': 'Numeric'}, admin, True).run(), UPDATED)
+
+        self.assertEqual((higher.versions.count(), lower.versions.count()), (3, 1))
+        self.assertTrue(Concept.objects.get(id=lower.id).retired)
+        self.assertEqual(Concept.get_versioned_objects_by_uri([lower.uri]), {lower.uri: (higher.id, source.id)})
+        self.assertEqual(list(Concept.get_hierarchy_concepts([lower.uri])), [higher])
+
+    def test_mapping_line_links_the_concept_a_concept_line_writes(self):
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='MappingTwinOrg'))
+        dropped = ConceptFactory(parent=source, mnemonic='twin')
+        kept = ConceptFactory(parent=source, mnemonic='twin', version='twin')
+        Concept.objects.filter(id=kept.id).update(uri=dropped.uri)
+        Concept.objects.filter(id=dropped.id).update(is_active=False)
+        target = ConceptFactory(parent=source, mnemonic='target')
+        line = {
+            'map_type': 'Same As', 'from_concept_url': dropped.uri, 'to_concept_url': target.uri,
+            'owner_type': 'Organization', 'owner': source.organization.mnemonic, 'source': source.mnemonic}
+        admin = UserProfile.objects.get(username='ocladmin')
+
+        self.assertEqual(MappingImporter(dict(line), admin, True).run(), CREATED)
+        mapping = Mapping.objects.get(parent=source, id=F('versioned_object_id'))
+        self.assertEqual(mapping.from_concept.versioned_object_id, kept.id)
+        self.assertTrue(MappingImporter(dict(line), admin, True).exists())  # its update finds the same mapping
+
     def test_concept_importer_keeps_a_concepts_own_parents_when_a_retired_twin_has_others(self):
         source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='ConceptTwinParentsOrg'))
         parent, twins_parent = (ConceptFactory(parent=source, mnemonic=mnemonic) for mnemonic in ('P1', 'P2'))
@@ -3390,7 +3427,7 @@ class ResourceImporterModelsTest(OCLTestCase):
             {'id': 'c1', 'owner_type': 'Organization', 'owner': source.organization.mnemonic,
              'source': source.mnemonic}, UserProfile.objects.get(username='ocladmin'), True)
 
-        self.assertEqual(importer.get_queryset().query.order_by, ('-is_active', 'id'))
+        self.assertEqual(importer.get_queryset().query.order_by, ('-is_active', 'retired', 'id'))
         self.assertEqual(list(importer.get_queryset()), [concept])
 
     def test_mapping_importer_clean_invalid_returns_false(self):

@@ -743,6 +743,7 @@ class VersionedModel(BaseResourceModel):
     released = models.BooleanField(default=False, blank=True, null=True)
     retired = models.BooleanField(default=False)
     is_latest_version = models.BooleanField(default=True)
+    LATEST_ROW_ORDER = ('-is_active', '-created_at', '-id')  # of rows flagged latest, where a race left more than one
     name = models.TextField()
     full_name = models.TextField(null=True, blank=True)
     default_locale = models.TextField(default=DEFAULT_LOCALE, blank=True)
@@ -818,7 +819,7 @@ class VersionedModel(BaseResourceModel):
         return cls.objects.filter(**{cls.mnemonic_attr: mnemonic, **filters}, version=version).first()
 
     def get_latest_version(self):
-        return self.active_versions.filter(is_latest_version=True).order_by('-created_at').first()
+        return self.active_versions.filter(is_latest_version=True).order_by(*self.LATEST_ROW_ORDER).first()
 
     def get_last_version(self):
         return self.active_versions.order_by('-created_at').first()
