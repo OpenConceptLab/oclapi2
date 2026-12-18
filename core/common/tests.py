@@ -2740,7 +2740,7 @@ class TaskTest(OCLTestCase):
         delete_mock.side_effect = Exception('boom')
         org = OrganizationFactory()
 
-        self.assertIsNone(delete_organization(org.id))
+        self.assertFalse(delete_organization(org.id))
 
     def test_delete_source_not_found(self):
         self.assertIsNone(delete_source(999999999))

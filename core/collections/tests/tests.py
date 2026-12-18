@@ -206,10 +206,11 @@ class CollectionTest(OCLTestCase):
         batch_index_resources_mock.reset_mock()
         expansion = ExpansionFactory(collection_version=collection)
         expansion.concepts.add(concept)
+        expansion_id = expansion.id  # the delete clears it on the instance, rolled back or not
         with self.captureOnCommitCallbacks(execute=True), self.assertRaises(IntegrityError), transaction.atomic():
             expansion.delete()
             raise IntegrityError()
-        self.assertTrue(Expansion.objects.filter(id=expansion.id).exists())
+        self.assertTrue(Expansion.objects.filter(id=expansion_id).exists())
         batch_index_resources_mock.assert_not_called()
 
     @patch('core.common.models.delete_s3_objects', Mock())
