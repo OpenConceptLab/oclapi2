@@ -643,6 +643,31 @@ class LoaderTest(WorkspaceTestMixin, OCLTestCase):
         resources[1]['compose']['inactive'] = False
         self.assertEqual(self.members(*resources), {(url, '1', 'a')})
 
+    def test_compose_inactive_is_the_loaded_value_sets_own_rule_and_active_only_stays_the_requests(self):
+        url = f'{TEST}/CodeSystem/c'
+        system = code_system(url, ['a', {'code': 'b', 'property': [{'code': 'inactive', 'valueBoolean': True}]}],
+                             version='1')
+        for inactive, members in ((False, {'a'}), (True, {'a', 'b'}), (None, {'a', 'b'})):
+            with self.subTest(inactive=inactive):
+                resource = value_set(f'{TEST}/ValueSet/v', {'system': url})
+                if inactive is not None:
+                    resource['compose']['inactive'] = inactive
+                with self.workspace(system, resource).open() as workspace:
+                    expansion = workspace.expand(self.target(workspace, f'{TEST}/ValueSet/v'))
+                    self.assertIs(expansion.collection_version.include_retired, inactive)
+                    self.assertFalse(expansion.parameters.get('activeOnly'))
+                    self.assertEqual({code for _, _, code in workspace.members(expansion)}, members)
+
+    def test_compose_inactive_false_reaches_what_the_value_set_imports(self):
+        url = f'{TEST}/CodeSystem/c'
+        system = code_system(url, ['a', {'code': 'b', 'property': [{'code': 'inactive', 'valueBoolean': True}]}],
+                             version='1')
+        imported = value_set(f'{TEST}/ValueSet/imported', {'system': url})
+        importer = value_set(f'{TEST}/ValueSet/importer', {'valueSet': [f'{TEST}/ValueSet/imported']})
+        importer['compose']['inactive'] = False
+        self.assertEqual(self.members(system, imported, importer), {(url, '1', 'a')})
+        self.assertEqual(self.members(system, imported), {(url, '1', 'a'), (url, '1', 'b')})
+
     def test_a_supplement_is_never_loaded_as_a_code_system(self):
         url = f'{TEST}/CodeSystem/c'
         supplement = code_system(url, ['a'], version='1', content='supplement', supplements=url)

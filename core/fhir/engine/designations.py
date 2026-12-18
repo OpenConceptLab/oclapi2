@@ -70,6 +70,13 @@ def is_display_use(designation):
     return use in DISPLAY_USES
 
 
+def designation_status(extensions):
+    """A value set's designation's status, from its extensions: its standards-status code, else active"""
+    status = next((extension.get('valueCode') for extension in extensions
+                   if isinstance(extension, dict) and extension.get('url') == STANDARDS_STATUS), None)
+    return status if isinstance(status, str) and status else 'active'
+
+
 class Designations:
     """A concept's designations, the value set's own for it after the code system's."""
 
@@ -84,10 +91,9 @@ class Designations:
                                             False))
         for item in own.get('designation') or []:
             extensions = item.get('extension') or []
-            status = next((extension.get('valueCode') for extension in extensions
-                           if extension.get('url') == STANDARDS_STATUS), None) or 'active'
-            self.all.append(api.Designation(False, status, item.get('language') or value_set_language,
-                                            item.get('use'), item.get('value'), extensions, False))
+            self.all.append(api.Designation(False, designation_status(extensions),
+                                            item.get('language') or value_set_language, item.get('use'),
+                                            item.get('value'), extensions, False))
 
     def active(self):
         return [item for item in self.all if item.value and item.status not in INACTIVE]

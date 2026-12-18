@@ -10,8 +10,7 @@ from unittest.mock import patch
 from django.test import override_settings
 
 from core.common.tests import OCLTestCase
-from core.fhir.engine import expand, operations, validate
-from core.fhir.engine.context import TxContext
+from core.fhir.engine import expand, operations, supplemented, validate
 from core.fhir.engine.ig_fixtures import (
     deprecated_cs, deprecating_vs, draft_cs, fragment_cs, fragment_vs, overload_1, overload_2, overload_all,
     overload_all_merged, search_all, search_cs, search_filter, simple_active, simple_all, simple_enumerated,
@@ -194,6 +193,72 @@ class DefinitionErrorsTest(OCLTestCase):
         with patch.object(Workspace, 'build', side_effect=AssertionError('evaluated')):
             issue = self.refusal({'property': 'concept', 'op': 'is-a'})
         self.assertEqual(issue.message_id, 'UNABLE_TO_HANDLE_SYSTEM_FILTER_WITH_NO_VALUE')
+
+
+class OneComposeCheckTest(OCLTestCase):
+    """A carried value set's definition is checked by OCL's own compose check (core.value_sets.compose), the one a
+    ValueSet write refuses with, and reported with the IG's issues"""
+    MODIFIER = [{'url': 'http://example.org/fhir/StructureDefinition/unknown', 'valueBoolean': True}]
+
+    @staticmethod
+    def refusal(compose):
+        inline = {'resourceType': 'ValueSet', 'url': 'http://example.org/fhir/ValueSet/checked', 'status': 'active',
+                  'compose': compose}
+        with patch.object(Workspace, 'build', side_effect=AssertionError('evaluated')):
+            try:
+                run([('valueSet', inline)], [simple_full()])
+            except Issue as issue:
+                return issue
+        raise AssertionError('not refused')
+
+    def test_a_modifier_extension_anywhere_in_the_compose_is_refused_where_it_is(self):
+        include = {'system': SIMPLE_URL, 'concept': [{'code': 'code1'}]}
+        for compose, where in (
+                ({'modifierExtension': self.MODIFIER, 'include': [include]}, 'ValueSet.compose'),
+                ({'include': [{**include, 'modifierExtension': self.MODIFIER}]}, 'ValueSet.compose.include[0]'),
+                ({'include': [{**include, 'concept': [{'code': 'code1', 'modifierExtension': self.MODIFIER}]}]},
+                 'ValueSet.compose.include[0].concept[0]'),
+                ({'include': [{**include, 'concept': [{'code': 'code1', 'designation': [
+                    {'value': 'One', 'modifierExtension': self.MODIFIER}]}]}]},
+                 'ValueSet.compose.include[0].concept[0].designation[0]'),
+                ({'include': [{'system': SIMPLE_URL, 'filter': [
+                    {'property': 'concept', 'op': 'is-a', 'value': 'code1', 'modifierExtension': self.MODIFIER}]}]},
+                 'ValueSet.compose.include[0].filter[0]')):
+            with self.subTest(where=where):
+                issue = self.refusal(compose)
+                self.assertEqual((issue.message_id, issue.tx_issue_type, issue.expression),
+                                 ('VALUESET_MODIFIER_EXTENSION_UNKNOWN', 'vs-invalid', [where]))
+                self.assertIn(self.MODIFIER[0]['url'], issue.message)
+
+    def test_codes_and_filters_in_one_include_are_refused_as_a_write_refuses_them(self):
+        issue = self.refusal({'include': [{'system': SIMPLE_URL, 'concept': [{'code': 'code1'}], 'filter': [
+            {'property': 'concept', 'op': 'is-a', 'value': 'code1'}]}]})
+        self.assertEqual((issue.tx_issue_type, issue.expression), ('vs-invalid', ['ValueSet.compose.include[0]']))
+        self.assertEqual(issue.message, "The value set's definition can't be used as written: "
+                                        "ValueSet.compose.include[0]: it lists codes or has filters, not both.")
+
+    def test_no_code_system_is_reported_before_a_modifier_extension_and_a_modifier_before_a_missing_value(self):
+        issue = self.refusal({'include': [{'valueSet': ['http://example.org/fhir/ValueSet/other'], 'filter': [
+            {'property': 'concept', 'op': 'is-a', 'modifierExtension': self.MODIFIER}]}]})
+        self.assertEqual(issue.expression, ['ValueSet.compose.include[0]'])
+        self.assertIn('names no code system', issue.message)
+        issue = self.refusal({'include': [{'system': SIMPLE_URL, 'filter': [
+            {'property': 'concept', 'op': 'is-a'}, {'property': 'concept', 'op': 'is-a', 'value': 'code1',
+                                                    'modifierExtension': self.MODIFIER}]}]})
+        self.assertEqual((issue.message_id, issue.expression),
+                         ('VALUESET_MODIFIER_EXTENSION_UNKNOWN', ['ValueSet.compose.include[0].filter[1]']))
+        issue = self.refusal({'include': [{'system': SIMPLE_URL, 'concept': [{'code': ' '}], 'filter': [
+            {'property': 'concept', 'op': 'is-a', 'value': 'code1', 'modifierExtension': self.MODIFIER}]}]})
+        self.assertEqual((issue.message_id, issue.expression),  # not the listed code with no code it also has
+                         ('VALUESET_MODIFIER_EXTENSION_UNKNOWN', ['ValueSet.compose.include[0].filter[0]']))
+        issue = self.refusal({'include': [{'system': SIMPLE_URL, 'concept': [{'code': ' '}], 'filter': [
+            {'property': 'concept', 'op': 'is-a'}]}]})  # a listed code with no code too
+        self.assertEqual((issue.message_id, issue.expression),
+                         ('UNABLE_TO_HANDLE_SYSTEM_FILTER_WITH_NO_VALUE', ['ValueSet.compose.include[0].filter[0]']))
+        issue = self.refusal({'include': [{'valueSet': ['http://example.org/fhir/ValueSet/other'], 'concept': [
+            {'code': ' '}]}]})  # a listed code with no code too
+        self.assertEqual(issue.expression, ['ValueSet.compose.include[0]'])
+        self.assertIn('names no code system', issue.message)
 
 
 class SizeTest(OCLTestCase):
@@ -602,7 +667,7 @@ class NarrowingTest(OCLTestCase):
         answer = run([('valueSet', inline)], [chain])
         self.assertEqual(len(answer['expansion']['contains']), 80)
 
-    def test_a_global_supplement_of_an_excluded_release_is_refused(self):
+    def test_a_global_supplement_of_an_excluded_release_does_not_change_the_codes(self):
         supplement = {'resourceType': 'CodeSystem', 'url': 'http://example.org/CodeSystem/overload-de',
                       'version': '1', 'status': 'active', 'content': 'supplement',
                       'supplements': 'http://hl7.org/fhir/test/CodeSystem/overload|1.0.0',
@@ -611,9 +676,9 @@ class NarrowingTest(OCLTestCase):
         inline = {'resourceType': 'ValueSet', 'status': 'active', 'compose': {
             'include': [{'system': 'http://hl7.org/fhir/test/CodeSystem/overload', 'version': '2.0.0'}],
             'exclude': [{'system': 'http://hl7.org/fhir/test/CodeSystem/overload', 'version': '1.0.0'}]}}
-        with self.assertRaises(Issue) as raised:
-            run([('valueSet', inline)], [overload_1(), overload_2(), supplement])
-        self.assertEqual(raised.exception.code, 'not-supported')
+        without = run([('valueSet', inline)], [overload_1(), overload_2()])
+        answer = run([('valueSet', inline)], [overload_1(), overload_2(), supplement])
+        self.assertEqual(answer['expansion']['contains'], without['expansion']['contains'])
 
 
 # these prove counts, not speed: a generous time limit keeps a busy machine from making them too-costly, while a value
@@ -640,17 +705,23 @@ class SharedImportsTest(OCLTestCase):
 
     def test_each_value_set_is_checked_and_listed_once(self):
         resources, top = self.resources()
+        pack = {'resourceType': 'CodeSystem', 'url': 'http://example.org/fhir/CodeSystem/simple-de', 'version': '1',
+                'status': 'active', 'content': 'supplement', 'supplements': SIMPLE_URL, 'extension': [
+                    {'url': 'http://hl7.org/fhir/StructureDefinition/codesystem-supplement-global',
+                     'valueBoolean': True}],
+                'concept': [{'code': 'code1', 'designation': [{'language': 'de', 'value': 'Eins'}]}]}
         checked = []
-        original = TxContext.refuse_supplements
+        original = supplemented.check_import
 
-        def counted(context, value_set=None, systems=()):
-            checked.append(getattr(value_set, 'url', None))
-            return original(context, value_set, systems)
+        def counted(workspace, definition, *args):
+            checked.append(definition.url)
+            return original(workspace, definition, *args)
 
-        with patch.object(TxContext, 'refuse_supplements', counted):
-            answer = run([('url', top)], resources)
+        with patch.object(supplemented, 'check_import', counted):  # each value set's supplements, checked
+            answer = run([('url', top)], [*resources, pack])
         self.assertEqual(sorted(codes(answer['expansion']['contains'])),
                          ['code1', 'code2', 'code2a', 'code2aI', 'code2aII', 'code2b', 'code3'])
+        self.assertEqual(len(checked), 26)  # the top one, and the 25 it imports
         self.assertEqual(len(checked), len(set(checked)))  # each value set once
         self.assertEqual(len(parameter(answer, 'used-valueset')), 25)  # 0, and a and b on each of 12 levels
 

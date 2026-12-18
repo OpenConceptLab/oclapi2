@@ -8,16 +8,24 @@ search index writes or tasks.
   release by creation, is the newest carried version, as the version rules have it. A carried CodeSystem with no
   version is a source version with a workspace label, not released: a version named, or a wildcard, never matches it,
   and it's the default only when no named version is carried (Workspace.version_of).
+- Its reserved code spaces (codesystem-reservedCodeSpace: a pattern, and a default display) on each version
+  (Source.reserved_code_spaces).
 - Its concepts: each code a concept (its HEAD row, then one row in each version that has it, linked to that version
   only), its display a preferred name and its designations other names (use as the name type, an inactive one
   retired), its definition a description; its properties in extras, read as the HL7 Terminology Ecosystem IG reads
   them (CodeSystemReading); inactive codes retired; nesting, and the parent and child properties, as parent links
   between the version's own rows (several parents allowed).
+- A CodeSystem supplement becomes a supplement Source the same way, found only by what it supplements, never as a code
+  system (core.sources.supplements): its concepts hold what they say and no more (no concept class, datatype or status
+  worked out), a concept may have no name, and a name with no language, in a supplement that gives none, has none
+  (ANY_LANGUAGE): valid in any language.
 - A ValueSet canonical becomes a Collection: a HEAD, and one version per carried version, created in version order.
   Its compose becomes references through OCL's own parser, without a transform: an include that names no version stays
   unversioned, so the expansion's version rules apply; excludes are references with include false. A contained value
   set an include or exclude names by #id is loaded as its own collection under a workspace-only canonical, so it's
-  found only from its container (siblings included).
+  found only from its container (siblings included). The supplements it declares (valueset-supplement) are its
+  declared_supplements, and its compose.inactive its include_retired: its own rule on inactive codes wherever it's
+  evaluated, imports included, which leaves the request's activeOnly as given.
 - The carried resource stays beside each loaded version (Workspace.carried_resource): what OCL's model doesn't hold
   (a listed code's display and designations, a designation's use system, extensions) is read from it.
 - Everything is owned by an organization of the workspace's own and is private, created by the super admin: only the
@@ -34,17 +42,22 @@ from django.conf import settings
 from django.db import connection
 from django.utils import timezone
 
+from core.code_systems.constants import SUPPLEMENT_TYPE_EXTENSION, SUPPLEMENT_GLOBAL_EXTENSION
 from core.collections.models import Collection, CollectionReference
 from core.common.utils import version_order_key
 from core.collections.parsers import CollectionReferenceParser
 from core.common.constants import ACCESS_TYPE_NONE, HEAD
+from core.concepts.constants import ANY_LANGUAGE
 from core.concepts.models import Concept, ConceptName, ConceptDescription, HierarchicalConcepts
 from core.fhir.resolve import as_stored
 from core.orgs.models import Organization
+from core.sources.constants import CONTENT_TYPE_SUPPLEMENT
 from core.sources.models import Source
+from core.value_sets.constants import VALUESET_SUPPLEMENT_EXTENSION
 
 STANDARD = 'http://hl7.org/fhir/concept-properties#'
 STANDARDS_STATUS = 'http://hl7.org/fhir/StructureDefinition/structuredefinition-standards-status'
+RESERVED_CODE_SPACE = 'http://hl7.org/fhir/StructureDefinition/codesystem-reservedCodeSpace'
 INACTIVE = frozenset(('inactive', 'retired', 'withdrawn'))
 DERIVED = ('inactive', 'status')  # standard properties every concept has a value of, worked out (CodeSystemReading)
 CONTAINED_PREFIX = 'urn:ocl:workspace:contained:'
@@ -52,6 +65,7 @@ CONTAINED_PREFIX = 'urn:ocl:workspace:contained:'
 VERSIONLESS = '~none'
 MAX_STORED = 255  # the most characters of a code or version OCL stores
 MAX_CANONICAL = 200  # the most characters of a canonical URL OCL stores
+MAX_SUPPLEMENTS = 300  # the most characters of the canonical (and |version) a supplement source names
 CHECK_EVERY = 200  # concepts read between deadline checks
 
 
@@ -95,6 +109,42 @@ def stored_canonical(entry):
     return f'{url}|{fits(as_stored(version), "version")}' if separator and version else entry
 
 
+def reserved_code_spaces(data):
+    """A CodeSystem's reserved code spaces as a source keeps them (core.sources.reserved_codes): one {pattern, display}
+    each codesystem-reservedCodeSpace extension with a reservedCodeSpace string, its default-display string or ''."""
+    spaces = []
+    for extension in data.get('extension') or []:
+        if not isinstance(extension, dict) or extension.get('url') != RESERVED_CODE_SPACE:
+            continue
+        nested = extension.get('extension') if isinstance(extension.get('extension'), list) else []
+        parts = {part['url']: part.get('valueString') for part in nested
+                 if isinstance(part, dict) and isinstance(part.get('url'), str)}
+        pattern, display = parts.get('reservedCodeSpace'), parts.get('default-display')
+        if isinstance(pattern, str) and pattern:
+            spaces.append({'pattern': pattern, 'display': display if isinstance(display, str) else ''})
+    return spaces
+
+
+def extension_value(resource, url, key):
+    """The first value (its `key`, valueCode say) of a resource's extension `url`, as given; None without one"""
+    extensions = resource.get('extension') if isinstance(resource.get('extension'), list) else []
+    return next((item.get(key) for item in extensions if isinstance(item, dict) and item.get('url') == url), None)
+
+
+def declared_supplements(resource):
+    """The supplements a carried ValueSet declares (valueset-supplement), as given"""
+    extensions = resource.get('extension') if isinstance(resource.get('extension'), list) else []
+    return [item['valueCanonical'] for item in extensions if isinstance(item, dict) and item.get(
+        'url') == VALUESET_SUPPLEMENT_EXTENSION and isinstance(item.get('valueCanonical'), str)]
+
+
+def include_retired(resource):
+    """A carried ValueSet's own rule on inactive codes (compose.inactive) as OCL keeps it (Collection.include_retired):
+    false leaves them out wherever it's evaluated, whatever the request's activeOnly; None when it gives none"""
+    compose = resource.get('compose') if isinstance(resource.get('compose'), dict) else {}
+    return compose.get('inactive') if isinstance(compose.get('inactive'), bool) else None
+
+
 def storage_label(version):
     """The source or collection version label a carried version is stored under."""
     return version if version and version != HEAD and not version.startswith('~') else VERSIONLESS + (
@@ -116,8 +166,10 @@ class CodeSystemReading:
       code that stands for them. Each such code is declared on the source (declared()), so a filter reads it.
     """
 
-    def __init__(self, data, check_deadline=lambda: None):
+    def __init__(self, data, check_deadline=lambda: None, derive=True):
         self.data, self.check_deadline = data, check_deadline
+        # whether its concepts' extras hold the status worked out; a supplement's hold only their own
+        self.derive = derive
         properties = data.get('property') or []
         self.declared = {item['code']: item for item in properties if isinstance(item.get('code'), str)}
         self.concepts, self.parents, self.standard_codes, self.extras_of = {}, {}, {}, {}
@@ -205,6 +257,8 @@ class CodeSystemReading:
             if standard and standard != code and standard not in self.declared:
                 add(standard, value)
         extras = {code: values[0] if len(values) == 1 else values for code, values in extras.items()}
+        if not self.derive:
+            return extras
         status = self.status(item)
         for standard in DERIVED:
             value = status in INACTIVE if standard == 'inactive' else status
@@ -224,7 +278,10 @@ class CodeSystemReading:
         return declared + [{'code': code} for code in sorted(extras_keys - known)]
 
     def own_column(self, item, code):
-        """A concept's concept class or datatype, as a FHIR CodeSystem write stores it; '' when it gives none."""
+        """A concept's concept class or datatype, as a FHIR CodeSystem write stores it; '' when it gives none, and
+        always in a supplement, whose concepts have the code system's own."""
+        if not self.derive:
+            return ''
         return next((value_text(value_of(prop)) for prop in item.get('property') or []
                      if prop.get('code') == code and value_text(value_of(prop))), '')
 
@@ -317,25 +374,41 @@ class Loader:
         return head, {row.version: row for row in versions}
 
     @staticmethod
-    def source_fields(data, reading):
+    def source_fields(data, reading, supplement=False):
+        """A version's own fields. A supplement's names what it supplements, its type and whether it's global; its
+        language is none (ANY_LANGUAGE) when it gives none, so its names with no language are valid in any language"""
         language = data.get('language') if isinstance(data.get('language'), str) else None
+        fields = {}
+        if supplement:
+            supplements = data.get('supplements') if isinstance(data.get('supplements'), str) else None
+            if supplements and len(supplements) > MAX_SUPPLEMENTS:
+                raise WorkspaceUnsupported(f'The supplement names {supplements[:40]}..., longer than OCL stores.')
+            fields = {
+                'content_type': CONTENT_TYPE_SUPPLEMENT, 'supplements': supplements,
+                'supplement_type': extension_value(data, SUPPLEMENT_TYPE_EXTENSION, 'valueCode'),
+                'supplement_global': extension_value(data, SUPPLEMENT_GLOBAL_EXTENSION, 'valueBoolean'),
+                'default_locale': language or ANY_LANGUAGE}
         return {
             'default_locale': language or settings.DEFAULT_LOCALE, 'case_sensitive': data.get('caseSensitive'),
             'content_type': data.get('content'), 'version_needed': data.get('versionNeeded'),
             'hierarchy_meaning': data.get('hierarchyMeaning'), 'compositional': data.get('compositional'),
             'filters': list(data.get('filter') or []), 'full_name': data.get('title') or data.get('name'),
-            'properties': reading.declared_properties(),
+            'properties': reading.declared_properties(), 'reserved_code_spaces': reserved_code_spaces(data), **fields,
         }
 
     # --- code systems ---
-    def load_code_system(self, url, resources):
-        """A Source for a CodeSystem canonical and its carried versions: (HEAD, {id(resource): source version})."""
-        readings = {id(resource): CodeSystemReading(resource.data, self.check_deadline) for resource in resources}
+    def load_code_system(self, url, resources, supplement=False):
+        """A Source for a CodeSystem canonical and its carried versions: (HEAD, {id(resource): source version}). A
+        supplement's is a supplement source: its concepts hold only what they say (no concept class, datatype or
+        status worked out), and may have no name."""
+        readings = {id(resource): CodeSystemReading(resource.data, self.check_deadline, derive=not supplement)
+                    for resource in resources}
         for reading in readings.values():  # before anything is written
             for code in reading.concepts:
                 fits(code, 'code')
         head, versions = self.repository_rows(
-            Source, url, resources, 'cs', lambda resource: self.source_fields(resource.data, readings[id(resource)]))
+            Source, url, resources, 'sp' if supplement else 'cs',
+            lambda resource: self.source_fields(resource.data, readings[id(resource)], supplement))
         loaded = {}  # source version id: its reading, each version once
         for resource in self.in_version_order(resources)[0]:
             version = versions[id(resource)]
@@ -366,7 +439,8 @@ class Loader:
         codes = list(reading.concepts)
         ids = self.allocate_ids(Concept, len(codes))
         rows, names, descriptions = [], [], []
-        locale = version.default_locale or settings.DEFAULT_LOCALE
+        # a supplement's may be none (ANY_LANGUAGE); a code system's is OCL's default when it gives none
+        locale = version.default_locale if version.is_supplement else version.default_locale or settings.DEFAULT_LOCALE
         for index, (concept_id, code) in enumerate(zip(ids, codes)):
             if index % CHECK_EVERY == 0:
                 self.check_deadline()
@@ -420,7 +494,8 @@ class Loader:
         """
         head, versions = self.repository_rows(Collection, url, resources, 'vs', lambda resource: {
             'collection_type': 'ValueSet', 'autoexpand': False, 'autoexpand_head': False,
-            'full_name': resource.text('title') or resource.text('name')})
+            'full_name': resource.text('title') or resource.text('name'),
+            'declared_supplements': declared_supplements(resource), 'include_retired': include_retired(resource)})
         references, loaded = [], set()
         for resource in self.in_version_order(resources)[0]:
             version = versions[id(resource)]

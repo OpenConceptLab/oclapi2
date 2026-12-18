@@ -267,6 +267,7 @@ def expansion_value_set(resource, answer):
         'parameter': [parameter(*item) for item in answer['parameters']] + [
             parameter('used-codesystem', 'valueUri', system) for system in answer['used']],
         'contains': [present((
+            ('extension', member.get('extension')),
             ('system', member['system']), ('version', member['version']), ('code', member['code']),
             ('display', member['display']), ('inactive', member['inactive']),
             ('designation', [present(designation.items()) for designation in member['designations'] or []]),

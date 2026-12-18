@@ -7,8 +7,9 @@ answers core.fhir gives.
         ...  # rendering reads the workspace's rows, so it happens here too
 
 - It holds the request's carried resources (context.resources), its resolver, the version parameters it names
-  (system-version, force-system-version, check-system-version, default-valueset-version) and the time it has left
-  (context.deadline), and stays open while the caller evaluates and renders. While open, it's context.workspace.
+  (system-version, force-system-version, check-system-version, default-valueset-version), the supplements it names
+  (useSupplement) and the time it has left (context.deadline), and stays open while the caller evaluates and renders.
+  While open, it's context.workspace.
 - Its failures: turned off (WorkspaceOff), something it can't evaluate (WorkspaceUnsupported) or no evaluation opening
   now (EvaluationUnavailable) is not-supported (422); out of time (EvaluationTooCostly) is too-costly; a value set that
   imports itself (WorkspaceInvalid) is vs-invalid, as the engine words it (VALUESET_CIRCULAR_REFERENCE).
@@ -38,7 +39,7 @@ def time_left(context):
 def request_workspace(context, parameters, resolver):
     """The request's Workspace, open (and context.workspace) while the caller uses it; its failures as FHIR answers."""
     workspace = Workspace(context.resources, resolver, seconds=time_left(context),
-                          parameters=version_parameters(parameters))
+                          parameters=version_parameters(parameters), supplements=context.params.use_supplements)
     try:
         with workspace.open():
             context.workspace = workspace
