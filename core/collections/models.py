@@ -4289,6 +4289,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 ref.names_wildcard_version for ref in [*include_refs, *exclude_refs])) else []
         kept_valueset_locks = None
         falls_back = self.system_versions_that_fall_back  # read before a rebuild clears what it's read from
+        # nor, in the value sets it imports, one that left a reference there unresolved when it was last built
+        falls_back_in_imports = falls_back - {
+            entry.get('parameter') for entry in self.unresolved_repo_versions or []
+            if entry.get('via') and entry.get('type') == 'reference.system'}
         if force_reevaluate and is_adding_all:
             if self.built_with == VERSION_EXPANSION_LOCK:
                 # value set locks have no parameter, so a lock-built expansion keeps those it was created with
@@ -4414,8 +4418,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 return None
             if imports is None:
                 imports = ValueSetImports(
-                    build_evaluation, self.collection_version, self.parameters, evaluates=should_reevaluate) if \
-                    build_evaluation.fhir_rules else False
+                    build_evaluation, self.collection_version, self.parameters, evaluates=should_reevaluate,
+                    falls_back=falls_back_in_imports) if build_evaluation.fhir_rules else False
             return imports or None
 
         def get_ref_system_version(ref):
@@ -4892,6 +4896,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             spec, version.version)), None)
         return f"{url}|{encode_string(version.version, safe='')}" if version else entry  # read back decoded
 
+    _falls_back = None  # build_at_request_time's
+
     @property
     def unresolved_by_parameters(self):
         """The unresolved entries of its own references (not of those in value sets they import) whose version a
@@ -4906,7 +4912,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         don't resolve, under FHIR's rules too, as their version was deleted since. All but those that left one
         unresolved when it was last built (or HEAD's was, when it was created): they named a version that never existed,
         and still give it what HEAD has. Not read from deleted_locked_repo_versions, which a rebuild clears.
+        An import evaluated again is given them, as its importer's entries aren't its lock (falls_back_in).
         """
+        if self._falls_back is not None:
+            return self._falls_back
         if self.built_with != VERSION_EXPANSION_LOCK:
             return set()
         return set(ExpansionParameters.entries_of(ExpansionParameters.get_system_version(self.parameters))) - {
@@ -5501,13 +5510,14 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 'SELECT pg_advisory_xact_lock_shared(hashtextextended(%s, 0))', [f'Expansion.persist.{expansion_id}'])
 
     @classmethod
-    def build_at_request_time(cls, collection_version, evaluation, parameters=None, locks_of=None):
+    def build_at_request_time(  # pylint: disable=too-many-arguments
+            cls, collection_version, evaluation, parameters=None, locks_of=None, falls_back=None):
         """A new expansion of the collection version, built now under the evaluation, which must be open at request
         time (ExpansionEvaluation.at_request_time): unindexed, with no write-back, health marks or tasks, in what the
         evaluation's caller can view, and gone once the evaluation closes. Refused for a version the evaluation may
         not build (ExpansionEvaluation.can_build), which its caller should have answered as not found. `locks_of`: an
         expansion whose locks it starts from, as its own (what it chose for references naming no version, and how it
-        was built)"""
+        was built). `falls_back`: its system_versions_that_fall_back, when its parameters aren't all that expansion's"""
         if not evaluation.is_request_time:
             raise ValueError('An expansion is built at request time only under an evaluation open at request time')
         if not evaluation.can_build(collection_version):
@@ -5518,6 +5528,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             built_with=locks_of.built_with if locks_of else None,
             # which of its system-version entries fall back (system_versions_that_fall_back)
             unresolved_repo_versions=locks_of.unresolved_by_parameters if locks_of else [])
+        expansion._falls_back = falls_back
         expansion.clean()
         expansion.save()
         if locks_of:
@@ -6592,13 +6603,15 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
     The value sets one expansion's references import, as it reads them under FHIR's rules (as above).
     `collection_version` is the version being evaluated; `parameters`, the expansion's parameters (their version
     parameters resolving in its namespace). With `evaluates` False it only checks for loops, and reads each import's
-    default expansion as it is. `root`: the one this answers for, as the imports of one of its imports.
+    default expansion as it is. `root`: the one this answers for, as the imports of one of its imports. `falls_back`:
+    the expansion's system_versions_that_fall_back.
     """
 
     def __init__(  # pylint: disable=too-many-arguments
-            self, evaluation, collection_version, parameters, evaluates=True, root=None, chain=None):
+            self, evaluation, collection_version, parameters, evaluates=True, root=None, chain=None, falls_back=()):
         self.evaluation, self.collection_version, self.evaluates = evaluation, collection_version, evaluates
         self.parameters = ExpansionParameters.version_parameters(parameters)
+        self.falls_back = falls_back
         self.root = root or self
         # the versions being evaluated, outermost first: an import leading back to one loops
         self.chain = tuple(chain) if chain else (*evaluation.import_chain, collection_version.id)
@@ -6657,6 +6670,20 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
                 own.pop(name, None)
         return own
 
+    def falls_back_in(self, version):
+        """The system-version entries an imported version is evaluated under (parameters_for) that fall back
+        (Expansion.system_versions_that_fall_back): its own lock's, and this expansion's that do here, however the
+        imported one was built, so a lock's reach every value set below it. Not one this expansion gives as a parameter:
+        naming no version that exists, it leaves a reference unresolved"""
+        stored = self.default_expansion(version)
+        own = stored.system_versions_that_fall_back if stored else set()
+        namespace = self.namespace_of(version)
+        inherited = {}
+        for entry in self.parameters[SYSTEM_VERSION]:  # the first counts where two read alike there, as in the rules
+            inherited.setdefault(self.in_namespace(SYSTEM_VERSION, entry, namespace), entry in self.falls_back)
+        return {entry for entry in own if inherited.get(entry, True)} | {
+            entry for entry, falls_back in inherited.items() if entry and falls_back}
+
     def in_namespace(self, name, entry, namespace):
         """An entry as it names its repository in `namespace`: as given, or, where it would name another repository
         there (each owner's URL registry resolves canonicals its own way), by the OCL path of the one it names here.
@@ -6697,7 +6724,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         if version.id not in self._inner:
             self._inner[version.id] = ValueSetImports(
                 self.evaluation, version, self.parameters_for(version), root=self.root,
-                chain=(*self.chain, version.id))
+                chain=(*self.chain, version.id), falls_back=self.falls_back_in(version))
         return self._inner[version.id]
 
     # --- loops ---
@@ -6943,19 +6970,21 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
     def evaluate(self, version):
         """The imported version's references evaluated again, in an expansion that isn't kept (the module says how)"""
         stored = self.default_expansion(version)
-        parameters = self.parameters_for(version)
+        parameters, falls_back = self.parameters_for(version), self.falls_back_in(version)
         if self.evaluation.is_request_time:
             # what it holds, narrowed to the codes its evaluation is (ExpansionEvaluation.narrowed_to)
-            key = (version.id, json.dumps(parameters, sort_keys=True, default=str), self.evaluation.narrowing)
+            key = (version.id, json.dumps(parameters, sort_keys=True, default=str), frozenset(falls_back),
+                   self.evaluation.narrowing)
             if key not in self.evaluation.imports:  # not again for another expansion of this evaluation
                 with self.evaluation.importing((*self.chain, version.id)):
                     self.evaluation.imports[key] = Expansion.build_at_request_time(
-                        version, self.evaluation, parameters, locks_of=stored)
+                        version, self.evaluation, parameters, locks_of=stored, falls_back=falls_back)
             return self.evaluation.imports[key]
         # nothing it evaluates is kept, and it's evaluated as the stored build is, as its collection's owner
         with self.evaluation.at_request_time(for_caller=False), self.evaluation.importing((*self.chain, version.id)):
             return EvaluatedImport(
-                Expansion.build_at_request_time(version, self.evaluation, parameters, locks_of=stored))
+                Expansion.build_at_request_time(
+                    version, self.evaluation, parameters, locks_of=stored, falls_back=falls_back))
 
     def is_own_rule(self, entry, parameter):
         """Whether `parameter` is this expansion's rule for the repository an entry names, not only its text"""
@@ -6969,10 +6998,20 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         rules_found = [rules_of.find(*keys) for rules_of in named]
         return any(rule and rule.entry == parameter for rule in rules_found)
 
+    def checks(self, entry):
+        """Whether a failed version check is this expansion's own, for the repository the entry's reference used"""
+        from core.sources.models import Source
+        if not self.rules:
+            return False
+        # the version it used may be another repository's with the same canonical URL
+        used = Source.objects.filter(id=entry.get('version_id')).first()
+        rules = [self.rules.check.find(*keys) for keys in (
+            self.keys_of(Source, entry.get('system'), entry.get('namespace')), [used.repository_key if used else None])]
+        return any(rule and rule.spec == entry.get('check') for rule in rules)
+
     def entries_of(self, reference):
         """What evaluating a reference's imports again found that this expansion's version parameters caused (a failed
         version check, a parameter naming no version that exists), marked with the value set it came through"""
-        from core.sources.models import Source
         given = {entry for entries in self.parameters.values() for entry in entries}
         originals = self.root.originals
         found = []
@@ -6983,10 +7022,7 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
                 if entry.get('type') not in PROPAGATED_TYPES:
                     continue
                 if entry.get('type') == VERSION_CHECK_FAILED_TYPE:
-                    # this expansion's own check, for the repository the entry's reference used
-                    rule = self.rules.check.find(*self.keys_of(Source, entry.get('system'), entry.get('namespace'))) \
-                        if self.rules else None
-                    if not rule or rule.spec != entry.get('check'):
+                    if not self.checks(entry):
                         continue
                     propagated = entry
                 else:

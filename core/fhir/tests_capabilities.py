@@ -851,16 +851,15 @@ class RecordingParameters:
 class ExpansionParametersTest(SimpleTestCase):
     def test_the_inputs_listed_are_those_expand_reads_or_satisfies(self):
         """expansion.parameter is expand's contract: every input its Inputs reads, but those it refuses or takes only
-        when false. Six of the IG's twelve need the request-scoped engine (OpenConceptLab/ocl_online#452)."""
+        when false, and those the request-scoped engine reads for a request that carries terminology resources; with
+        them, all twelve of the IG's."""
         parameters = RecordingParameters()
         expand.Inputs(parameters)
-        self.assertEqual(parameters.asked - set(expand.NOT_SUPPORTED) - set(expand.ONLY_FALSE),
-                         set(expand.PARAMETERS) - set(expand.SELECTORS))
+        stored = parameters.asked - set(expand.NOT_SUPPORTED) - set(expand.ONLY_FALSE)
+        self.assertEqual(stored | set(expand.ENGINE_READ), set(expand.PARAMETERS) - set(expand.SELECTORS))
         self.assertEqual(list(expand.PARAMETERS), sorted(expand.PARAMETERS))
         self.assertTrue({'url', 'valueSetVersion'} <= set(expand.PARAMETERS))  # read by value_set_version
-        self.assertEqual(sorted(set(IG_EXPANSION_PARAMETERS) - set(expand.PARAMETERS)), [
-            'check-system-version', 'force-system-version', 'includeDefinition', 'property', 'system-version',
-            'tx-resource'])
+        self.assertEqual(sorted(set(IG_EXPANSION_PARAMETERS) - set(expand.PARAMETERS)), [])
 
 
 class TerminologyCapabilitiesWithoutRegistryTest(TerminologyCapabilitiesCases, OCLTestCase):

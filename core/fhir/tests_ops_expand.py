@@ -11,6 +11,7 @@ import random
 import re
 from itertools import compress, product
 from threading import Thread
+from types import SimpleNamespace
 from urllib.parse import quote
 
 from django.db import connection, transaction
@@ -27,6 +28,7 @@ from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase, OCLAPITransactionTestCase
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
+from core.fhir.engine.operations import timed_answer
 from core.fhir.ops.expand import Expander
 from core.fhir.outcomes import MESSAGE_ID_EXTENSION, TX_ISSUE_TYPE_SYSTEM
 from core.fhir.resolve import FhirResolver, ROWS_CHECKED
@@ -813,8 +815,7 @@ class ExpandCases(OpsCorpusMixin):
             response = self.expand(**({'url': FEVERS} if expression != 'url' else {}), **params)
             self.assert_outcome(response, 400, 'invalid', 'invalid-data')
             self.assertEqual(response.data['issue'][0]['expression'], [expression], params)
-        for parameter in ({'name': 'valueSet', 'resource': {'resourceType': 'ValueSet', 'status': 'active'}},
-                          {'name': 'context', 'valueUri': 'http://example.org/context'}):
+        for parameter in ({'name': 'context', 'valueUri': 'http://example.org/context'},):
             response = self.post_expand([{'name': 'url', 'valueUri': FEVERS}, parameter])
             self.assert_outcome(response, 400, 'not-supported', 'not-supported')
             self.assertEqual(response.data['issue'][0]['expression'], [parameter['name']])
@@ -1282,3 +1283,5 @@ class ExpandSharedMemoryTest(OCLAPITransactionTestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual((seen, setting()), (['off'], 'on'))
         self.assertEqual(within_search_timeout(setting), 'on')  # a search's, or another operation's
+        # a request that carries content reads stored expansions as $expand does
+        self.assertEqual(timed_answer(lambda *_: setting(), None, SimpleNamespace(deadline=None)), 'off')
