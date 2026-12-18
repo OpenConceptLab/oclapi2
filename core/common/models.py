@@ -137,7 +137,8 @@ class BatchIndexRun:
                 for error in ex.errors)
         if isinstance(ex, ApiError):
             return ex.status_code in ES_TRANSIENT_STATUSES or cls.is_rejected(ex)
-        return isinstance(ex, BatchIndexingError) and (ex.rejected or ex.transient)
+        # a run's own verdict: one that ES rejected for now may also hold a document it won't take
+        return isinstance(ex, BatchIndexingError) and ex.transient
 
     @staticmethod
     def bulk(doc, actions, parallel=True, **kwargs):

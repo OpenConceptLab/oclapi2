@@ -26,6 +26,7 @@ from django.http import QueryDict
 from django.test import override_settings, tag
 from django.test.utils import CaptureQueriesContext
 from elasticsearch.helpers import streaming_bulk
+from kombu.exceptions import OperationalError as KombuOperationalError
 from kombu.transport.redis import Channel as RedisChannel
 import ijson
 from ijson import JSONError
@@ -2400,6 +2401,29 @@ class BulkImportInlineTest(OCLTestCase):
         self.assertFalse(Mapping.objects.filter(parent=source, _index=False).exists())
         self.assertEqual(  # left to the off-peak job
             set(DeferredImportIndex.objects.values_list('resource', flat=True)), {'concept', 'mapping'})
+
+    @patch('core.importers.models.ImportIndexer.CHUNK_SIZE', 1)
+    @patch('core.importers.models.ImportIndexer.get_mapped_concept_ids', Mock(return_value={7}))
+    @patch('core.importers.models.index_concepts_mapped_codes')
+    @patch('core.importers.models.batch_index_resources')
+    def test_a_chunk_the_broker_refuses_doesn_t_stop_the_others(self, batch_index_resources_mock, mapped_codes_mock):
+        batch_index_resources_mock.name = 'core.common.tasks.batch_index_resources'
+        batch_index_resources_mock.apply_async.side_effect = [KombuOperationalError('broker down'), None, None]
+        mapped_codes_mock.name = 'core.common.tasks.index_concepts_mapped_codes'
+        mapped_codes_mock.apply_async.side_effect = KombuOperationalError('broker down')
+        indexer = ImportIndexer()
+        indexer.ids = {'concept': {1, 2}, 'mapping': {3}}
+
+        with self.assertRaises(KombuOperationalError):
+            indexer.finish()
+
+        self.assertEqual(queued_index_resources(batch_index_resources_mock), ['concept', 'concept', 'mapping'])
+        mapped_codes_mock.apply_async.assert_called_once()
+        failed = Task.objects.filter(state=FAILURE, summary__transient=True)
+        self.assertEqual(
+            sorted((task.name, json.dumps(task.args)) for task in failed),
+            [('core.common.tasks.batch_index_resources', json.dumps(['concept', {'id__in': [1]}, True, False])),
+             ('core.common.tasks.index_concepts_mapped_codes', json.dumps([[7]]))])
 
     @patch('core.importers.models.ImportIndexer.CHUNK_SIZE', 3)
     @patch('core.importers.models.batch_index_resources')

@@ -992,7 +992,8 @@ def index_in_parts(*parts):
         return summary
     if all(isinstance(ex, BatchIndexingError) for ex in failures):
         raise BatchIndexingError(
-            '; '.join(str(ex) for ex in failures), summary, any(ex.rejected for ex in failures)) from failures[0]
+            '; '.join(str(ex) for ex in failures), summary, any(ex.rejected for ex in failures),
+            transient=all(ex.transient for ex in failures)) from failures[0]
     raise next(ex for ex in failures if not isinstance(ex, BatchIndexingError))
 
 

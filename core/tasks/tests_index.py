@@ -1,7 +1,7 @@
 from unittest.mock import patch, Mock
 
 from celery.exceptions import Reject, Retry
-from celery.states import FAILURE, PENDING, REJECTED, SUCCESS
+from celery.states import FAILURE, PENDING, REJECTED, STARTED, SUCCESS
 from django.db import transaction
 from django.test import override_settings
 from django.utils import timezone
@@ -11,7 +11,7 @@ from kombu.exceptions import OperationalError
 
 from core.common.exceptions import BatchIndexingError
 from core.common.models import BatchIndexRun, CelerySignalProcessor
-from core.common.tasks import handle_save, redrive_failed_index_tasks
+from core.common.tasks import handle_save, redrive_failed_index_tasks, index_in_parts
 from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
@@ -34,7 +34,7 @@ class TransientIndexErrorTest(OCLTestCase):
                 ESConnectionError('down'), api_error(503), api_error(429),
                 BulkIndexError('x', [{'index': {'status': 429}}, {'index': {'status': 503}}]),
                 BulkIndexError('x', [{'update': {'status': 400, 'error': {'type': 'cluster_block_exception'}}}]),
-                BatchIndexingError('x', rejected=True), BatchIndexingError('x', transient=True)):
+                BatchIndexingError('x', transient=True)):
             with self.subTest(error=repr(error)):
                 self.assertTrue(BatchIndexRun.is_transient(error))
 
@@ -43,7 +43,7 @@ class TransientIndexErrorTest(OCLTestCase):
                 ValueError('bad'), api_error(400),
                 BulkIndexError('x', [{'index': {'status': 400, 'error': {'type': 'mapper_parsing_exception'}}}]),
                 BulkIndexError('x', [{'index': {'status': 429}}, {'index': {'status': 400}}]),
-                BatchIndexingError('x')):
+                BatchIndexingError('x'), BatchIndexingError('x', rejected=True)):
             with self.subTest(error=repr(error)):
                 self.assertFalse(BatchIndexRun.is_transient(error))
 
@@ -59,6 +59,28 @@ class TransientIndexErrorTest(OCLTestCase):
         with self.assertRaises(BatchIndexingError) as ex:
             run.finish()
         self.assertFalse(ex.exception.transient)
+
+    @patch('core.common.models.ERRBIT_LOGGER', Mock())
+    def test_a_rejected_run_that_holds_a_document_es_won_t_take_is_not_transient(self):
+        run = BatchIndexRun('ConceptDocument')
+        run.attempt(0, [1, 2], Mock(side_effect=BulkIndexError('x', [
+            {'index': {'status': 429}},
+            {'index': {'status': 400, 'error': {'type': 'mapper_parsing_exception'}}}])))
+        with self.assertRaises(BatchIndexingError) as ex:
+            run.finish()
+
+        self.assertTrue(ex.exception.rejected)  # still no heavier fallback
+        self.assertFalse(BatchIndexRun.is_transient(ex.exception))
+
+    def test_parts_are_transient_only_if_every_failed_one_is(self):
+        def failing(transient):
+            return Mock(side_effect=BatchIndexingError('x', {'failed_docs': 1}, rejected=True, transient=transient))
+
+        for transients, expected in (((True, True), True), ((True, False), False)):
+            with self.subTest(transients=transients):
+                with self.assertRaises(BatchIndexingError) as ex:
+                    index_in_parts(*map(failing, transients))
+                self.assertEqual(BatchIndexRun.is_transient(ex.exception), expected)
 
 
 class IndexTaskTest(OCLTestCase):
@@ -180,13 +202,13 @@ class FailedIndexTasksTest(OCLTestCase):
 
         self.assertEqual(list(Task.failed_index_tasks().values_list('id', flat=True)), ['batch', 'save', 'short-name'])
 
-    @patch('core.tasks.models.Task.rerun')
-    def test_redrive_sends_them_again_up_to_a_limit(self, rerun):
+    @patch('core.tasks.models.Task.redrive_index', return_value=True)
+    def test_redrive_sends_them_again_up_to_a_limit(self, redrive_index):
         self.failed('first', minutes_ago=60)
         self.failed('second', minutes_ago=30)
 
         self.assertEqual(Task.redrive_failed_index_tasks(1), 1)
-        rerun.assert_called_once_with()
+        redrive_index.assert_called_once_with()
 
     @patch('core.tasks.models.Task.clear_celery_once_lock', Mock())
     def test_a_redrive_the_broker_refuses_stays_failed(self):
@@ -210,6 +232,43 @@ class FailedIndexTasksTest(OCLTestCase):
             args=['concept', {'id__in': [1]}], kwargs={}, queue='indexing', task_id='first', persist_args=True)
         task = Task.objects.get(id='first')
         self.assertEqual((task.state, task.retry, task.summary), (PENDING, 1, None))
+
+    @override_settings(INDEX_TASK_REDRIVE_AFTER_MINUTES=10, INDEX_TASK_REDRIVE_HOURS=24)
+    @patch('core.tasks.models.Task.clear_celery_once_lock', Mock())
+    def test_a_sweep_stopped_before_the_broker_took_it_leaves_it_to_a_later_one(self):
+        self.failed('first')
+
+        with patch('core.common.tasks.batch_index_resources.apply_async', side_effect=SystemExit), \
+                self.assertRaises(SystemExit):
+            Task.redrive_failed_index_tasks(5)
+
+        task = Task.objects.get(id='first')
+        self.assertEqual((task.state, task.retry, task.summary['transient']), (FAILURE, 1, True))
+        self.assertFalse(Task.failed_index_tasks().exists())  # just claimed
+        Task.objects.filter(id='first').update(finished_at=timezone.now() - timezone.timedelta(minutes=11))
+        self.assertEqual(list(Task.failed_index_tasks().values_list('id', flat=True)), ['first'])
+
+    @patch('core.tasks.models.Task.clear_celery_once_lock', Mock())
+    def test_a_redriven_run_that_began_before_it_was_marked_keeps_its_state(self):
+        self.failed('first')
+
+        def start(**kwargs):
+            Task.objects.filter(id=kwargs['task_id']).update(state=STARTED)
+
+        with patch('core.common.tasks.batch_index_resources.apply_async', side_effect=start):
+            self.assertEqual(Task.redrive_failed_index_tasks(5), 1)
+
+        self.assertEqual(Task.objects.get(id='first').state, STARTED)
+
+    @patch('core.tasks.models.Task.clear_celery_once_lock', Mock())
+    def test_a_write_another_sweep_claimed_isn_t_sent_twice(self):
+        task = self.failed('first')
+        Task.objects.filter(id='first').update(finished_at=timezone.now())
+
+        with patch('core.common.tasks.batch_index_resources.apply_async') as apply_async:
+            self.assertFalse(task.redrive_index())
+
+        apply_async.assert_not_called()
 
     @patch('core.tasks.models.Task.redrive_failed_index_tasks', return_value=1)
     @patch('core.common.tasks.get_live_indexing_task_ids', return_value=set())

@@ -1393,13 +1393,19 @@ class ImportIndexer:
         if not self.index:
             DeferredImportIndex.record(self)
             return
-        for resource in ('concept', 'mapping'):
-            for chunk in chunks(sorted(self.ids[resource]), self.CHUNK_SIZE):
-                Task.send_index(
-                    batch_index_resources, (resource, {'id__in': chunk}, True, False), priority=BULK_INDEXING_PRIORITY)
-        for chunk in chunks(sorted(self.get_mapped_concept_ids() - self.ids['concept']), self.CHUNK_SIZE):
-            index_concepts_mapped_codes.apply_async(
-                (chunk,), queue='indexing', permanent=False, priority=BULK_INDEXING_PRIORITY)
+        sends = [
+            *((batch_index_resources, (resource, {'id__in': chunk}, True, False))
+              for resource in ('concept', 'mapping') for chunk in chunks(sorted(self.ids[resource]), self.CHUNK_SIZE)),
+            *((index_concepts_mapped_codes, (chunk,))
+              for chunk in chunks(sorted(self.get_mapped_concept_ids() - self.ids['concept']), self.CHUNK_SIZE))]
+        failures = []
+        for job, args in sends:  # each one the broker refuses is recorded for the sweep, then the first is raised
+            try:
+                Task.send_index(job, args, priority=BULK_INDEXING_PRIORITY)
+            except Exception as ex:  # pylint: disable=broad-except
+                failures.append(ex)
+        if failures:
+            raise failures[0]
 
     @property
     def deferred_superseded_ids(self):

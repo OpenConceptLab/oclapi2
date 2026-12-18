@@ -59,7 +59,7 @@ class Task(models.Model):
     # the search index writes a failure is recorded for, to be sent again (redrive_failed_index_tasks)
     REDRIVEN_INDEX_TASK_NAMES = (
         'core.common.tasks.handle_save', 'core.common.tasks.handle_m2m_changed',
-        'core.common.tasks.batch_index_resources')
+        'core.common.tasks.batch_index_resources', 'core.common.tasks.index_concepts_mapped_codes')
     RERUN_RESTORED_FIELDS = (
         'state', 'result', 'summary', 'error_message', 'traceback', 'retry', 'started_at', 'finished_at', 'children')
 
@@ -391,12 +391,31 @@ class Task(models.Model):
         sent = 0
         for task in cls.failed_index_tasks()[:limit]:
             try:
-                task.rerun()
-                sent += 1
+                sent += task.redrive_index()
             except Exception as ex:  # pylint: disable=broad-except
                 logger.error('Could not send again the failed search index write %s (%s): %s', task.id, task.name, ex)
-                cls.record_index_failure(task.name, task.id, task.args, ex, task.retry)  # rerun left it PENDING
+                cls.record_index_failure(task.name, task.id, task.args, ex, task.retry)
         return sent
+
+    def redrive_index(self):
+        """
+        Sends this failed search index write again under its id; returns whether it did. It's claimed first while it
+        stays FAILURE, so a sweep that stops before the broker takes it leaves it for a later sweep, and marked PENDING
+        once sent, unless its run has begun by then. False if another sweep claimed it.
+        """
+        celery_task = app.tasks.get(self.name)
+        if not celery_task:
+            raise ValueError(f'Task {self.name} is not registered.')
+        claimed_at = timezone.now()
+        if not Task.objects.filter(id=self.id, state=FAILURE, finished_at=self.finished_at).update(
+                finished_at=claimed_at, retry=models.F('retry') + 1):
+            return False
+        self.clear_celery_once_lock()
+        celery_task.apply_async(
+            args=self.args or (), kwargs=self.kwargs or {}, queue=self.queue_name, task_id=self.id, persist_args=True)
+        Task.objects.filter(id=self.id, state=FAILURE, finished_at=claimed_at).update(
+            state=PENDING, summary=None, result=None, error_message=None, traceback=None, finished_at=None)
+        return True
 
     @classmethod
     def generate_user_task_id(cls, username, queue):
