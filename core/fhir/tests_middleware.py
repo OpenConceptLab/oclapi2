@@ -255,7 +255,7 @@ class ProductionRequestOffFhirPathsTest(SimpleTestCase):
     def test_a_malformed_content_type_off_a_fhir_path_fails_as_in_django(self):
         for path in ('/orgs/CIEL/sources/', '/user/sources/CodeSystem/'):
             for request_class in (WSGIRequest, application.request_class):
-                with self.assertRaisesMessage(LookupError, 'unknown encoding: bad'):
+                with self.assertRaisesMessage(ValueError, "Invalid encoding 'bad'"):
                     request_class(self.environ(path, "application/json; foo*=bad''%41"))
 
     def test_a_non_text_charset_off_a_fhir_path_is_kept_as_in_django(self):

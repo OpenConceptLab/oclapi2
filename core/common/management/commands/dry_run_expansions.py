@@ -218,6 +218,6 @@ class Command(BaseCommand):
             if label in report:
                 run = report[label]
                 self.stdout.write(
-                    f"  toggles {label}: built_with={run['built_with']}, against HEAD {run['versus_head']}, "
+                    f"  toggles {label}: parameters={run['parameters']}, against HEAD {run['versus_head']}, "
                     f"HEAD concepts whose newest version isn't in its source version: "
                     f"{run['newest_not_in_source_versions']}")

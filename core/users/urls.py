@@ -18,7 +18,6 @@ urlpatterns = [
     path('logout/', views.OIDCLogoutView.as_view(), name='user-logout'),
     path('signup/', views.UserSignup.as_view(), name='user-signup'),
     path('<str:user>/', views.UserDetailView.as_view(), name='userprofile-detail'),
-    path('<str:user>/sso-migrate/', views.SSOMigrateView.as_view(), name='userprofile-sso-migrate'),
     path('<str:user>/tasks/', task_views.UserTaskListView.as_view(), name='user-tasks-list'),
     path(
         '<str:user>/verify/<str:verification_token>/',
