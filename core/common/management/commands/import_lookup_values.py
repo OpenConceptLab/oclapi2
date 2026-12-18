@@ -1,13 +1,19 @@
 import json
+import logging
 import os
 
 from django.core.management import BaseCommand
+from django.db.models import Q
 
 from core.common.constants import HEAD
+from core.common.utils import map_type_key
 from core.concepts.models import Concept
+from core.mappings.models import Mapping
 from core.orgs.models import Organization
 from core.sources.models import Source
 from core.users.models import UserProfile
+
+logger = logging.getLogger('oclapi')
 
 
 class Command(BaseCommand):
@@ -56,6 +62,9 @@ class Command(BaseCommand):
         for conf in importer_confs:
             source = conf['source']
             self.create_concepts(source, conf['file'], ocladmin)
+        self.create_mappings(
+            sources['MapTypes'], os.path.join(current_path, "../../../lookup_fixtures/maptype_relationships.json"),
+            ocladmin)
 
         self.create_concepts(
             iso_source, os.path.join(current_path, "../../../lookup_fixtures/iso_639_1_locales.json"), ocladmin
@@ -111,6 +120,28 @@ class Command(BaseCommand):
             Source.persist_new(source, user, **kwargs)
 
         return source
+
+    @staticmethod
+    def create_mappings(source, file, user):
+        """The file's mappings from the source's concepts, one a line, each made unless the source has ever had it."""
+        created = []
+        with open(file, 'r') as lines:
+            for line in lines:
+                data = json.loads(line)
+                from_code = data['from_concept_code']
+                had = Mapping.objects.filter(
+                    Q(to_source_url=data['to_source_url']) | Q(to_source__canonical_url=data['to_source_url']),
+                    parent=source, from_source_url=source.uri, from_concept_code=from_code,
+                    to_concept_code=data['to_concept_code']).values_list('map_type', flat=True)
+                if any(map_type_key(map_type) == map_type_key(data['map_type']) for map_type in had):
+                    continue
+                mapping = Mapping.persist_new(
+                    {**data, 'parent': source, 'from_concept_url': f'{source.uri}concepts/{from_code}/'}, user)
+                if mapping.errors:
+                    logger.warning('Lookup mapping %s %s not made: %s', source.uri, from_code, mapping.errors)
+                    continue
+                created.append(mapping)
+        return created
 
     @staticmethod
     def create_concepts(source, file, user):
