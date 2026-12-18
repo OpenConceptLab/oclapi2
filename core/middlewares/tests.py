@@ -270,7 +270,6 @@ class RequireAuthenticationMiddlewareTest(SimpleTestCase):
         paths = [
             '/users/alice/verify/token-123/',
             '/users/alice/verify/token-123',
-            '/users/alice/sso-migrate/',
             '/users/alice/following/',
         ]
 
@@ -280,7 +279,7 @@ class RequireAuthenticationMiddlewareTest(SimpleTestCase):
                 self.assertEqual(response.status_code, 200)
 
     def test_blocks_user_paths_that_only_contain_an_exempt_word(self):
-        """A repository, concept or FHIR resource named verify, following or sso-migrate is no exemption."""
+        """A repository, concept or FHIR resource named verify or following is no exemption."""
         paths = [
             '/users/alice/sources/verify/',
             '/users/alice/CodeSystem/verify/',

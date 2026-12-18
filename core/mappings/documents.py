@@ -3,7 +3,7 @@ from django_elasticsearch_dsl import Document, fields
 from django_elasticsearch_dsl.registries import registry
 from pydash import get
 
-from core.common.utils import jsonify_safe, flatten_extras
+from core.common.utils import jsonify_safe, flatten_extras, decode_string
 from core.mappings.models import Mapping
 
 
@@ -33,6 +33,8 @@ class MappingDocument(Document):
     map_type = fields.KeywordField(attr='map_type', normalizer="lowercase")
     from_concept = fields.ListField(fields.TextField())
     to_concept = fields.ListField(fields.TextField())
+    from_concept_code = fields.KeywordField(normalizer='lowercase')
+    to_concept_code = fields.KeywordField(normalizer='lowercase')
     from_concept_owner = fields.KeywordField(attr='from_source_owner')
     to_concept_owner = fields.KeywordField(attr='to_source_owner')
     from_concept_owner_type = fields.KeywordField(attr='from_source_owner_type')
@@ -108,6 +110,22 @@ class MappingDocument(Document):
     @staticmethod
     def prepare_to_concept(instance):
         return [instance.get_to_concept_code(), instance.get_to_concept_name()]
+
+    @staticmethod
+    def get_code_filter_value(code):
+        """
+        A code as the code filters match it: as the API returns it (decoded; the normalizer lowercases it), and ''
+        for no code, so that the field exists once a doc is indexed or filled.
+        """
+        return decode_string(code) if code else ''
+
+    @classmethod
+    def prepare_from_concept_code(cls, instance):
+        return cls.get_code_filter_value(instance.from_concept_code)
+
+    @classmethod
+    def prepare_to_concept_code(cls, instance):
+        return cls.get_code_filter_value(instance.get_to_concept_code())
 
     @staticmethod
     def prepare_source_version(instance):

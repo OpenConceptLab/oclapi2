@@ -2211,10 +2211,11 @@ class SourceVersionSearchAccessTest(SourceVersionReadAccessMixin, OCLAPITestCase
         other_concept = ConceptFactory(parent=self.source, names=[ConceptNameFactory.build(name=self.name + 'b')])
         self.add_to_version(other_concept, self.release)
         self.index()
-        public_release = OrganizationSourceFactory(
-            organization=self.org, mnemonic=self.source.mnemonic, version='v2', released=True,
-            public_access=ACCESS_TYPE_VIEW)
-        self.add_to_version(other_concept, public_release)
+        with override_settings(ES_SYNC=False):  # the index hasn't caught up with v2 yet
+            public_release = OrganizationSourceFactory(
+                organization=self.org, mnemonic=self.source.mnemonic, version='v2', released=True,
+                public_access=ACCESS_TYPE_VIEW)
+            self.add_to_version(other_concept, public_release)
 
         # the index still marks v1's members as the latest release's, and doesn't know v2's yet
         for user in [None, self.outsider]:
