@@ -6359,9 +6359,10 @@ class ExpansionTest(OCLTestCase):
         exclude_mapping_ref.evaluate()
         exclude_mapping_ref.save()
 
-        expansion.add_references(
-            collection.references.all(), index=True, is_adding_all=False, force_reevaluate=True
-        )
+        with self.captureOnCommitCallbacks(execute=True):  # the excluded members are indexed once committed
+            expansion.add_references(
+                collection.references.all(), index=True, is_adding_all=False, force_reevaluate=True
+            )
 
         self.assertTrue(batch_index_mock.apply_async.called)
         self.assertEqual(expansion.concepts.count(), 0)
