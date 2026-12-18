@@ -14,7 +14,7 @@ from core.collections.models import Expansion, Collection
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.importers.models import BulkImportParallelRunner
 from core.common.tasks import fail_lost_tasks, report_stuck_work, was_silent_before, export_source, \
-    import_finisher
+    import_finisher, bulk_import_parts_inline
 from core.common.tests import OCLTestCase
 from core.common.utils import get_queue_task_names
 from core.sources.models import Source
@@ -609,6 +609,9 @@ class ParallelImportPartsTest(OCLTestCase):
             sorted(signature.options['task_id'] for signature in group_mock.call_args[0][0]),
             sorted(recorded['children']))
         self.assertTrue(self.parent.children_still_playing().exists())
+        self.assertEqual(
+            set(Task.objects.filter(id__in=recorded['children']).values_list('name', flat=True)),
+            {bulk_import_parts_inline.name})
 
     def test_parts_not_sent_are_forgotten(self):
         with patch('core.importers.models.group') as group_mock, self.assertRaises(ConnectionError):

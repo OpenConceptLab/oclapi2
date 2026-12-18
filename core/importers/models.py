@@ -2393,9 +2393,11 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
         self.groups.append(group_result)
         self.tasks += group_result.results
 
+    PART_TASK_NAME = 'core.common.tasks.bulk_import_parts_inline'
+
     def record_parts(self, part_ids):
         Task.objects.bulk_create([
-            Task(id=part_id, name=bulk_import_parts_inline.name, state=PENDING, queue='concurrent',
+            Task(id=part_id, name=self.PART_TASK_NAME, state=PENDING, queue='concurrent',
                  created_by_id=self.task.created_by_id)
             for part_id in part_ids
         ])
