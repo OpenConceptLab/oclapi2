@@ -6788,6 +6788,19 @@ class SameIDFromSeveralSourcesComparisonTest(OCLAPITestCase):
             self.assertEqual(changed[self.concept_b.uri]['source'], self.source_b.uri)
             self.assertEqual(changed[self.concept_b.uri]['concept_class'], 'Other')
 
+    def test_a_summary_of_a_collection_version_s_changelog_keeps_the_counts_and_the_first_rows(self):
+        self.newer.concepts.add(
+            self.concept_a, *[ConceptFactory(parent=self.source_a, mnemonic=f'extra{i}') for i in range(3)])
+
+        self.set_checksums()
+        full = self.post('$changelog', True)
+        summary = self.post('$changelog', True, summary=2)
+
+        self.assertEqual(len(full['concepts']['new']), 3)
+        self.assertEqual(list(summary['concepts']['new']), sorted(full['concepts']['new'])[:2])
+        self.assertEqual(summary['meta']['summary']['limit'], 2)
+        self.assertEqual(summary['meta']['summary']['concepts']['new'], 3)
+
     def test_a_member_that_one_source_retires_is_retired(self):
         self.newer.concepts.add(self.concept_a, self.make_changed(self.concept_b, retired=True))
 

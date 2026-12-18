@@ -2515,6 +2515,11 @@ class CollectionReferenceTest(OCLTestCase):
         self.assertEqual(
             sorted((ref.reference_type, ref.code) for ref in added),
             sorted([('concepts', concept.mnemonic), ('concepts', child.mnemonic), ('mappings', 'renamed')]))
+        self.assertEqual(  # the address names the release's revision, as the code does
+            {ref.expression for ref in added if ref.reference_type == 'mappings'},
+            {mapping.uri.replace(f'/{mapping.mnemonic}/', '/renamed/')})
+        self.assertEqual(
+            {ref.expression for ref in added if ref.reference_type == 'concepts'}, {concept.uri, child.uri})
         version1 = OrganizationCollectionFactory.build(
             name='version1', version='v1', mnemonic=head.mnemonic, organization=head.organization)
         Collection.persist_new_version(version1, head.created_by)
@@ -2579,7 +2584,7 @@ class CollectionReferenceTest(OCLTestCase):
                 self.assertEqual(added, [])
                 self.assertEqual(len(errors), 3)  # the concept, its child and the mapping, each refused
                 for error in errors.values():
-                    self.assertIn('over 255 characters once escaped', str(error))
+                    self.assertIn('over 255 characters (once escaped) and can\'t be saved', str(error))
                 self.assertEqual(head.references.count(), 0)
 
     def test_added_versionless_cascade_with_a_transform_is_expanded_in_the_release_it_names(self):
@@ -2638,6 +2643,62 @@ class CollectionReferenceTest(OCLTestCase):
                     sorted(release.concepts.filter(versioned_object_id__in=[
                         concept.id, *([child.id] if cascade == SOURCE_TO_CONCEPTS else [])
                     ]).values_list('id', flat=True)))
+
+    def test_an_exclusion_with_a_cascade_and_a_transform_saves_only_exclusions(self):
+        """Whatever an exclusion cascades to is excluded too, never added: by the string cascade parameter and by the
+        structured one, with either transform, however the expression is sent"""
+        cascades = (('string', SOURCE_TO_CONCEPTS), ('mappings string', SOURCE_MAPPINGS),
+                    ('structured', {'method': SOURCE_TO_CONCEPTS, 'cascade_levels': '*', 'return_map_types': '*'}))
+        for transform in ('extensional', 'resourceVersions'):
+            for label, cascade in cascades:
+                for key in ('expressions', 'expression'):
+                    with self.subTest(transform=transform, cascade=label, sent_as=key):
+                        _, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+                        head = OrganizationCollectionFactory(version='HEAD')
+                        data = {key: concept.uri if key == 'expression' else [concept.uri], 'exclude': True}
+
+                        _, errors = head.add_expressions(data, head.created_by, cascade, transform)
+
+                        self.assertEqual(errors, {})
+                        references = head.references.all()
+                        self.assertEqual(references.filter(include=True).count(), 0)
+                        self.assertEqual(references.filter(include=False).count(), {
+                            'string': 3, 'mappings string': 2, 'structured': 1}[label])
+
+    def test_an_exclusion_of_all_a_sources_mappings_with_a_concept_saves_only_exclusions(self):
+        for transform in ('extensional', 'resourceVersions'):
+            with self.subTest(transform=transform):
+                source, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+                head = OrganizationCollectionFactory(version='HEAD')
+
+                _, errors = head.add_expressions(
+                    {'uri': source.uri, 'mappings': '*', 'concepts': [concept.uri], 'exclude': True},
+                    head.created_by, SOURCE_TO_CONCEPTS, transform)
+
+                self.assertEqual(errors, {})
+                self.assertTrue(head.references.exists())
+                self.assertFalse(head.references.filter(include=True).exists())
+
+    def test_an_exclusion_with_a_cascade_and_a_transform_removes_what_the_same_inclusion_added(self):
+        for transform, cascade in (('extensional', SOURCE_TO_CONCEPTS), ('resourceVersions', SOURCE_TO_CONCEPTS),
+                                   ('extensional', SOURCE_MAPPINGS)):
+            with self.subTest(transform=transform, cascade=cascade):
+                _, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+                head = OrganizationCollectionFactory(version='HEAD')
+                head_expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+                head.expansion_uri = head_expansion.uri
+                head.save()
+
+                _, errors = head.add_expressions({'expressions': [concept.uri]}, head.created_by, cascade, transform)
+                self.assertEqual(errors, {})
+                self.assertTrue(head_expansion.concepts.exists())
+
+                _, errors = head.add_expressions(
+                    {'expressions': [concept.uri], 'exclude': True}, head.created_by, cascade, transform)
+
+                self.assertEqual(errors, {})
+                self.assertFalse(head_expansion.concepts.exists())
+                self.assertFalse(head_expansion.mappings.exists())
 
     def test_generate_references_the_version_a_reference_names_is_the_one_named(self):
         source, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
@@ -2762,6 +2823,130 @@ class CollectionReferenceTest(OCLTestCase):
             references = self.cascade_and_transform(source, concept, 'extensional')
 
         self.assertEqual({ref.version for ref in references}, {'v1'})
+
+    @staticmethod
+    def release_holding_a_renamed_mapping(release_name='v1'):
+        """A source whose mapping was updated with a new id: its HEAD row keeps the old id, the release (named
+        `release_name`) holds the revision with the new one"""
+        source = OrganizationSourceFactory()
+        concept = ConceptFactory(parent=source)
+        child = ConceptFactory(parent=source)
+        mapping = MappingFactory(parent=source, from_concept=concept, to_concept=child, map_type='SAME-AS')
+        errors = Mapping.create_new_version_for(
+            mapping.clone(), {'mnemonic': 'renamed', 'map_type': 'NARROWER-THAN'}, mapping.created_by)
+        assert not errors, errors
+        revision = Mapping.objects.get(versioned_object_id=mapping.id, mnemonic='renamed')
+        release = OrganizationSourceFactory(
+            organization=source.organization, mnemonic=source.mnemonic, version=release_name, released=True)
+        release.concepts.add(concept.get_latest_version(), child.get_latest_version())
+        release.mappings.add(revision)
+        return source, release, concept, child, mapping, revision
+
+    def test_added_extensional_cascade_under_a_lock_names_the_locked_releases_own_mapping_id(self):
+        source, release, concept, child, mapping, revision = self.release_holding_a_renamed_mapping()
+        head = ExpansionTest.locked_auto_expansion(release)
+        reference = CollectionReference(
+            system=source.uri, code=concept.mnemonic, created_by=head.created_by,
+            cascade={'method': 'sourcetoconcepts'}, transform='extensional')
+
+        added, errors = head.add_references([reference], head.created_by)
+
+        self.assertEqual(errors, {})
+        self.assertEqual({ref.version for ref in added}, {'v1'})
+        self.assertEqual(
+            sorted((ref.reference_type, ref.code) for ref in added),
+            sorted([('concepts', concept.mnemonic), ('concepts', child.mnemonic), ('mappings', 'renamed')]))
+        self.assertEqual(
+            {ref.expression for ref in added if ref.reference_type == 'mappings'},
+            {mapping.uri.replace(f'/{mapping.mnemonic}/', '/renamed/')})
+        self.assertEqual(
+            list(Expansion.objects.get(uri=head.expansion_uri).mappings.values_list('id', flat=True)),
+            [revision.id])
+
+    def test_generate_references_names_the_locked_release_as_an_unlocked_one_is_stored(self):
+        for name, stored in (('v1+rc', 'v1%2Brc'), ('v1.0-é', 'v1.0-é'), ('v1|rc', 'v1%7Crc')):
+            with self.subTest(release=name):
+                source, release, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+                release.version = name
+                release.save()
+
+                with patch.object(CollectionReference, 'get_locked_system_versions', return_value=[release]):
+                    references = self.cascade_and_transform(source, concept, 'extensional')
+
+                self.assertEqual(len(references), 3)
+                self.assertEqual({ref.version for ref in references}, {stored})
+
+    def test_added_cascade_under_a_lock_on_a_release_name_that_does_not_fit_once_escaped_is_refused(self):
+        source, release, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+        release.version = 'é' * 43 + '+'
+        release.save()
+        for auto_expand in (True, False):
+            with self.subTest(auto_expand=auto_expand):
+                head = ExpansionTest.locked_auto_expansion(release)
+                head.autoexpand_head = auto_expand
+                head.save()
+                reference = CollectionReference(
+                    system=source.uri, code=concept.mnemonic, created_by=head.created_by,
+                    cascade={'method': 'sourcetoconcepts'}, transform='extensional')
+
+                added, errors = head.add_references([reference], head.created_by)
+
+                self.assertEqual(added, [])
+                self.assertEqual(len(errors), 3)
+                self.assertEqual(head.references.count(), 0)
+
+    def test_a_string_cascade_with_a_transform_saves_one_reference_to_a_renamed_mapping(self):
+        """Not also the one the HEAD address names, which a build would read as another mapping (the old id)"""
+        _, _, concept, _, _, revision = self.release_holding_a_renamed_mapping()
+        for locked in (False, True):
+            with self.subTest(locked=locked):
+                head = OrganizationCollectionFactory(version='HEAD')
+                head_expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+                head.expansion_uri = head_expansion.uri
+                head.save()
+                if locked:
+                    head_expansion.evaluated_source_versions.add(revision.sources.get(version='v1'))
+
+                _, errors = head.add_expressions(
+                    {'expressions': [concept.uri]}, head.created_by, SOURCE_TO_CONCEPTS, 'extensional')
+
+                self.assertEqual(errors, {})
+                self.assertEqual(
+                    sorted(head.references.filter(reference_type='mappings').values_list('code', 'version')),
+                    [('renamed', 'v1')])
+                self.assertEqual(list(head_expansion.mappings.values_list('id', flat=True)), [revision.id])
+                head.references.all().delete()
+                head_expansion.mappings.clear()
+                head_expansion.concepts.clear()
+
+    def test_cascade_releases_read_a_concepts_id_and_a_mappings_apart(self):
+        releases = CascadeReleases(CollectionReference())
+        releases.release_name = 'v1'
+        releases.key = 'versioned_object_id'
+        releases.codes['concepts'][7] = 'concept-in-v1'
+        resource = Mapping(mnemonic='head-id', versioned_object_id=7)
+
+        self.assertEqual(releases.code_for(resource, 'v1', 'mappings'), 'head-id')
+        self.assertEqual(releases.code_for(resource, 'v1', 'concepts'), 'concept-in-v1')
+
+    def test_generate_references_under_a_lock_on_a_long_multibyte_release_stores_it_as_it_is(self):
+        source, release, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+        release.version = 'é' * 43  # 258 characters percent-encoded, 43 as it is
+        release.save()
+
+        with patch.object(CollectionReference, 'get_locked_system_versions', return_value=[release]):
+            references = self.cascade_and_transform(source, concept, 'extensional')
+
+        self.assertEqual({ref.version for ref in references}, {'é' * 43})
+
+    def test_generate_references_under_a_lock_on_head_names_head(self):
+        source, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
+        head_version = Source.objects.get(uri=source.uri)
+
+        with patch.object(CollectionReference, 'get_locked_system_versions', return_value=[head_version]):
+            references = self.cascade_and_transform(source, concept, 'extensional')
+
+        self.assertEqual({ref.version for ref in references}, {'HEAD'})
 
     def test_generate_references_extensional_transform_with_an_unreleased_version_names_head(self):
         """An unreleased version holding the resource isn't what an unversioned reference resolves to"""

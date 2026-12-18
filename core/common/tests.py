@@ -42,7 +42,7 @@ from core.collections.models import CollectionReference, Expansion
 from core.collections.tests.factories import ExpansionFactory, OrganizationCollectionFactory, \
     UserCollectionFactory
 from core.common.cache import RefusingWrites
-from core.common.checksums import VersionCompareMixin, ChecksumDiff, COMPARE_RULES
+from core.common.checksums import VersionCompareMixin, ChecksumDiff, COMPARE_RULES, summarize_changelog
 from core.common.constants import HEAD
 from core.common.es import ESScript
 from core.common.exceptions import BatchIndexingError, DeactivatedAccountLoginRefused
@@ -3368,6 +3368,54 @@ class AddedTranslationCompareTest(OCLTestCase):
             Source.run_diff(self.version1.uri, self.version2.uri, True, 2))
         saved.refresh_from_db()
         self.assertEqual(saved.extras, {'kept': 1, 'rules': COMPARE_RULES})
+
+
+class SummarizeChangelogTest(OCLTestCase):
+    @staticmethod
+    def rows(count, **extra):
+        return {f'c{i}': {'id': f'c{i}', **extra} for i in range(count)}
+
+    def test_keeps_the_first_rows_of_each_section_and_counts_them_all(self):
+        log = {
+            'meta': {'version1': {'uri': '/v1/'}},
+            'concepts': {'new': dict(reversed(self.rows(5).items())), 'changed_major': self.rows(2)},
+            'mappings': {'new': self.rows(4), 'removed': {}},
+        }
+
+        result = summarize_changelog(log, 3)
+
+        self.assertEqual(list(result['concepts']['new']), ['c0', 'c1', 'c2'])  # c10 would come after c9
+        self.assertEqual(list(result['concepts']['changed_major']), ['c0', 'c1'])
+        self.assertEqual(list(result['mappings']['new']), ['c0', 'c1', 'c2'])
+        self.assertEqual(result['mappings']['removed'], {})
+        self.assertEqual(result['meta'], {'version1': {'uri': '/v1/'}, 'summary': {
+            'limit': 3,
+            'concepts': {'new': 5, 'changed_major': 2},
+            'mappings': {'new': 4, 'removed': 0},
+        }})
+        self.assertEqual(len(log['concepts']['new']), 5)  # what it was given, which may be saved, is left whole
+
+    def test_orders_shorter_ids_first(self):
+        new = {label: {'id': label} for label in ('10', '9', '100', '2')}
+        log = {'meta': {}, 'concepts': {'new': new}, 'mappings': {}}
+
+        self.assertEqual(list(summarize_changelog(log, 3)['concepts']['new']), ['2', '9', '10'])
+
+    def test_cuts_a_concept_s_own_mapping_changes_and_says_how_many_it_had(self):
+        mappings = {'new': [{'id': f'm{i}'} for i in range(5)], 'removed': [{'id': 'm9'}]}
+        log = {'meta': {}, 'concepts': {'changed_major': {'c0': {'id': 'c0', 'mappings': mappings}}}, 'mappings': {}}
+
+        row = summarize_changelog(log, 2)['concepts']['changed_major']['c0']
+
+        self.assertEqual(row['mappings'], {'new': [{'id': 'm0'}, {'id': 'm1'}], 'removed': [{'id': 'm9'}]})
+        self.assertEqual(row['mapping_counts'], {'new': 5, 'removed': 1})
+        self.assertEqual(len(mappings['new']), 5)
+
+    def test_leaves_a_concept_whose_mapping_changes_fit_as_they_are(self):
+        row = {'id': 'c0', 'mappings': {'new': [{'id': 'm0'}]}}
+        log = {'meta': {}, 'concepts': {'new': {'c0': row}}, 'mappings': {}}
+
+        self.assertEqual(summarize_changelog(log, 2)['concepts']['new']['c0'], row)
 
 
 class RetiredMemberCompareTest(OCLTestCase):

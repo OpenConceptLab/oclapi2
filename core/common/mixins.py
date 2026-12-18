@@ -1543,6 +1543,8 @@ class SourceChildMixin(ChecksumModel):
                 if version:
                     version.index()
             self.index()
+            if self.versioned_object_id:  # update_versioned_object saved HEAD's row while indexing was paused
+                self.versioned_object.index()
 
     def lock_versioned_object(self):
         """
