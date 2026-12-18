@@ -131,9 +131,9 @@ class CapabilityStatementTest(OCLTestCase):
                         operation['definition'], f"{OPERATION_DEFINITION}{resource['type']}-{operation['name']}")
             self.assertEqual(statement['rest'][0]['operation'], [
                 {'name': 'versions', 'definition': f'{OPERATION_DEFINITION}CapabilityStatement-versions'}])
-        self.assertTrue({('CodeSystem', 'lookup'), ('CodeSystem', 'validate-code'), ('ValueSet', 'validate-code'),
-                         ('ConceptMap', 'translate')} <= listed_operations(self.statement()))
-        self.assertNotIn(('CodeSystem', 'subsumes'), listed_operations(self.statement()))
+        self.assertTrue({('CodeSystem', 'lookup'), ('CodeSystem', 'subsumes'), ('CodeSystem', 'validate-code'),
+                         ('ValueSet', 'validate-code'), ('ConceptMap', 'translate')} <=
+                        listed_operations(self.statement()))
 
     def test_system_operations_are_the_routed_ones(self):
         routed = [name for name in R4_SYSTEM_OPERATIONS if is_operation_view(f'/fhir/${name}')]

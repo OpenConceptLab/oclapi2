@@ -1,8 +1,10 @@
 """
 The FHIR R4 wire form of the version-neutral (R5-shaped) answers core.fhir.ops build, as R4 Parameters resources.
 
-- $lookup: R4's outputs in R4's order (name, version, display, designation, property), with code, system and abstract
-  after display, as FHIRsmith and the terminology ecosystem IG return them. inactive is a property.
+- $lookup: R4's outputs in R4's order (name, version, display, designation, property), with code, system, abstract and
+  definition after display, as the terminology ecosystem IG's test cases expect them. inactive is a property; a
+  parent's or child's display is its description.
+- $subsumes: the outcome.
 - $validate-code: result first, then message, display, code, system, version, inactive, the unknown system, and the
   issues as an OperationOutcome.
 - $translate: result, message, and each match's equivalence (a ConceptMap relationship as R4's equivalence), concept
@@ -149,6 +151,14 @@ def versions_parameters(answer):
                        ('default', 'valueCode', answer['default'])])
 
 
+def property_part(value):
+    """A concept property value ({code, value[x], description}) as $lookup's property parts."""
+    value_type = next(key for key in value if key.startswith('value'))
+    return part_parameter('property', [
+        ('code', 'valueCode', value['code']), ('value', value_type, value[value_type]),
+        ('description', 'valueString', value.get('description'))])
+
+
 def lookup_parameters(answer):
     """$lookup's answer (core.fhir.ops.lookup) as R4 Parameters."""
     return parameters([
@@ -158,12 +168,18 @@ def lookup_parameters(answer):
         ('code', 'valueCode', answer['code']),
         ('system', 'valueUri', answer['system']),
         ('abstract', 'valueBoolean', answer['abstract']),
+        ('definition', 'valueString', answer['definition']),
         *(part_parameter('designation', [
             ('language', 'valueCode', designation['language']),
             ('use', 'valueCoding', designation['use']),
             ('value', 'valueString', designation['value'])]) for designation in answer['designations']),
-        part_parameter('property', [('code', 'valueCode', 'inactive'), ('value', 'valueBoolean', answer['inactive'])]),
+        *(property_part(value) for value in answer['properties']),
     ])
+
+
+def subsumes_parameters(answer):
+    """$subsumes' answer (core.fhir.ops.subsumes) as R4 Parameters: the outcome."""
+    return parameters([('outcome', 'valueCode', answer['outcome'])])
 
 
 def validate_code_parameters(answer):

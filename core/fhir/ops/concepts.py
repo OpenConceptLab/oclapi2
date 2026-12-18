@@ -131,6 +131,20 @@ def find_concept(version, code):
         'names').order_by('id').first()
 
 
+def locate_concept(version, code):
+    """
+    find_concept, and in a code system version that says it isn't case-sensitive, the code in upper or in lower case
+    when it isn't found as written: index lookups only, never a scan of the version.
+    """
+    concept = find_concept(version, code)
+    if concept is None and version.case_sensitive is False:
+        for variant in [variant for variant in dict.fromkeys([code.upper(), code.lower()]) if variant != code]:
+            concept = find_concept(version, variant)
+            if concept:
+                break
+    return concept
+
+
 def display_of(concept, language=None):
     """
     The concept's display: with a language, its preferred name in that language (either spelling, any case), newest

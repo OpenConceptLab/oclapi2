@@ -76,8 +76,13 @@ class CodeSystemsTest(OCLAPITestCase):
             }, {
                 'code': 'inactive',
                 'description': 'True if the concept is not considered active.',
-                'type': 'Coding',
-                'uri': 'http://hl7.org/fhir/concept-properties'
+                'type': 'boolean',
+                'uri': 'http://hl7.org/fhir/concept-properties#inactive'
+            }, {
+                'code': 'status',
+                'description': "The concept's status: active, or retired.",
+                'type': 'code',
+                'uri': 'http://hl7.org/fhir/concept-properties#status'
             }
         ])
 
@@ -215,9 +220,14 @@ class CodeSystemsTest(OCLAPITestCase):
                                  'type': 'string'
                              }, {
                                  'code': 'inactive',
-                                 'uri': 'http://hl7.org/fhir/concept-properties',
+                                 'uri': 'http://hl7.org/fhir/concept-properties#inactive',
                                  'description': 'True if the concept is not considered active.',
-                                 'type': 'Coding'
+                                 'type': 'boolean'
+                             }, {
+                                 'code': 'status',
+                                 'uri': 'http://hl7.org/fhir/concept-properties#status',
+                                 'description': "The concept's status: active, or retired.",
+                                 'type': 'code'
                              }],
                 'meta': {
                     'versionId': ANY,

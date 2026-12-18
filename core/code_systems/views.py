@@ -5,6 +5,7 @@ from core.common.constants import HEAD
 from core.fhir.adapters import r4
 from core.fhir.mixins import FhirOperationView, FhirReadMixin, FhirSearchMixin, FhirViewMixin
 from core.fhir.ops.lookup import lookup
+from core.fhir.ops.subsumes import subsumes
 from core.fhir.ops.validate_code import validate_code_system
 from core.sources.views import SourceListView, SourceRetrieveUpdateDestroyView
 
@@ -27,6 +28,13 @@ class CodeSystemLookupView(FhirOperationView):
     instance = 'source'
     operation = staticmethod(lookup)
     adapter = staticmethod(r4.lookup_parameters)
+
+
+class CodeSystemSubsumesView(FhirOperationView):
+    """CodeSystem/$subsumes and CodeSystem/{id}/$subsumes: core.fhir.ops.subsumes."""
+    instance = 'source'
+    operation = staticmethod(subsumes)
+    adapter = staticmethod(r4.subsumes_parameters)
 
 
 class CodeSystemValidateCodeView(FhirOperationView):
