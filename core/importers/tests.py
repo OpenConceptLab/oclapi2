@@ -6775,9 +6775,11 @@ class ImporterTest(OCLTestCase):
         self.assertIsNotNone(Task.claim_import_targets(other.id, [source.uri]))
         seed_children_to_new_version.push_request(id=copy.id)
         try:
-            seed_children_to_new_version.run('source', Source.objects.get(uri=f'{source.uri}v1/').id, False)
+            with patch('core.sources.models.Source.index_children') as index_mock:
+                seed_children_to_new_version.run('source', Source.objects.get(uri=f'{source.uri}v1/').id, False)
         finally:
             seed_children_to_new_version.pop_request()
+        index_mock.assert_called_once()  # the copy ran to its end
         self.assertIsNone(Task.claim_import_targets(other.id, [source.uri]))
 
     def test_a_seed_and_source_lines_claim_the_sources_they_write(self):

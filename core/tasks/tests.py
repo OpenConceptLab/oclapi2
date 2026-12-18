@@ -215,14 +215,16 @@ class TaskTest(OCLTestCase):
     @patch.object(Task, 'celery_result', new_callable=PropertyMock, return_value=Mock(state=FAILURE))
     @patch.object(Task, 'clear_celery_once_lock', Mock())
     @patch.object(Task, 'children_still_playing', Mock(return_value=[]))
+    @patch('core.importers.importer.result_from_tuple')
     @patch('core.importers.importer.AsyncResult')
-    def test_revoke_cancels_the_subtasks_of_a_seed_whose_own_task_failed(self, async_result_mock, _):
+    def test_revoke_cancels_the_subtasks_of_a_seed_whose_own_task_failed(self, async_result_mock, final_mock, _):
         task = Task(id='failed-seed-id', name=Task.IMPORT_IN_SUBTASKS_TASK_NAME, state=FAILURE, result=json.dumps({
             'import_task': [['final-task-id', None], None], 'subtask_ids': ['part-1', 'part-2']}))
         task.save()
 
         task.revoke()
 
+        final_mock.return_value.revoke.assert_called_once()
         self.assertEqual(
             [call.args for call in async_result_mock.call_args_list], [('part-1', ), ('part-2', )])
         async_result_mock.return_value.revoke.assert_called_with(terminate=True, signal='SIGKILL')
