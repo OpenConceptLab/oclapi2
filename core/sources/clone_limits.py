@@ -1,7 +1,7 @@
 """
-Launch guardrails for $clone (OpenConceptLab/ocl_online#230): a per-call budget from the caller's groups
-(`clone.resources_per_call`; 0 = unlimited, -1 = blocked, no row = the `preview` value), and one clone at a
-time for limited users - a clone runs inside a web worker and can hold it for minutes.
+Launch guardrails for $clone (OpenConceptLab/ocl_online#230): a per-call budget from the capability policy, by default
+from the caller's groups (`clone.resources_per_call`; 0 = unlimited, -1 = blocked, no row = the `preview` value), and
+one clone at a time for limited users - a clone runs inside a web worker and can hold it for minutes.
 """
 import logging
 from contextlib import contextmanager
@@ -23,9 +23,12 @@ class CloneGuardrailError(APIException):
         self.status_code = status_code
 
 
-def get_clone_budget(user):
-    """Concepts + mappings one $clone call may create: None = unlimited. Raises CloneGuardrailError if blocked."""
-    limit = user.get_capability_limit(CLONE_RESOURCES_PER_CALL_CAPABILITY_ID)
+def get_clone_budget(user, owner):
+    """
+    Concepts + mappings one $clone call may create in a source of `owner`'s, which `user` may edit: None = unlimited.
+    Raises CloneGuardrailError if blocked.
+    """
+    limit = user.get_capability_limit(CLONE_RESOURCES_PER_CALL_CAPABILITY_ID, owner=owner)
     if limit is None or limit < 0:
         raise CloneGuardrailError({
             'detail': 'You do not have access to clone concepts.',

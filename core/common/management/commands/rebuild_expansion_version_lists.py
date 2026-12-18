@@ -6,6 +6,7 @@ from django.db import transaction
 
 from core.collections.models import Collection, Expansion
 from core.collections.version_lists import RULE, ExpansionVersionLists
+from core.common.utils import one_snapshot
 
 
 # printed even when 0, so a dry run after --apply can show that nothing is left to change
@@ -31,10 +32,16 @@ class Command(BaseCommand):
         parser.add_argument('--limit', type=int, help='--all: stop after this many expansions')
         parser.add_argument('--output', help='Append each changed expansion\'s report, and each failure, as JSON lines')
         parser.add_argument('--verbose-unchanged', action='store_true', help='Also report unchanged expansions')
+        parser.add_argument(
+            '--only-changed-in', action='append', metavar='REPORT',
+            help='--all: only expansions a report (--output of an earlier run) lists as changed or failed; each is '
+                 'still rebuilt and checked before anything is written. Repeat it for several reports')
 
     def handle(self, *args, **options):
         if bool(options['uris']) == options['all']:
             raise CommandError('Pass expansion or collection version URIs, or --all')
+        if options['only_changed_in'] and not options['all']:
+            raise CommandError('--only-changed-in goes with --all')
         self.options = options
         self.totals = Counter({key: 0 for key in ZERO_TOTALS})
         mode = 'APPLY' if options['apply'] else 'DRY RUN'
@@ -60,12 +67,29 @@ class Command(BaseCommand):
                 is_active=True, collection_version__is_active=True, id__gt=self.options['start_after_id'])
             if self.options['skip_released']:
                 expansions = expansions.exclude(collection_version__released=True)
+            if self.options['only_changed_in']:
+                expansions = expansions.filter(id__in=self.get_reported_ids(self.options['only_changed_in']))
             ids = expansions.order_by('id').values_list('id', flat=True)
             return list(ids[:self.options['limit']] if self.options['limit'] else ids)
         expansions = [self.get_expansion(uri) for uri in self.options['uris']]
         return [
             expansion.id for expansion in expansions
             if not (self.options['skip_released'] and expansion.collection_version.released)]
+
+    @staticmethod
+    def get_reported_ids(paths):
+        """The ids of the expansions reports list as changed or failed"""
+        ids = set()
+        for path in paths:
+            with open(path, encoding='utf-8') as file:
+                for number, line in enumerate(file, 1):
+                    try:
+                        report = json.loads(line) if line.strip() else {}
+                    except json.JSONDecodeError as error:
+                        raise CommandError(f'{path}:{number}: not a report line') from error
+                    if report.get('changed') or report.get('error'):
+                        ids.add(report['id'])
+        return ids
 
     @staticmethod
     def get_expansion(uri):
@@ -79,7 +103,8 @@ class Command(BaseCommand):
 
     def rebuild(self, expansion_id):
         try:
-            with transaction.atomic():
+            # a dry run reads one snapshot, as the rebuild reads each lookup once; apply checks it before writing
+            with transaction.atomic() if self.options['apply'] else one_snapshot():
                 # apply locks the expansion and its collection version, so a release committed meanwhile waits and is
                 # then skipped; a dry run takes no lock
                 expansions = Expansion.objects.select_related('collection_version').select_for_update(

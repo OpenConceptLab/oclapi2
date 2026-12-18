@@ -24,7 +24,8 @@ from core.bundles.serializers import BundleSerializer
 from core.collections.documents import CollectionDocument
 from core.common import ERRBIT_LOGGER
 from core.common.constants import (
-    HEAD, LATEST, INCLUDE_INVERSE_MAPPINGS_PARAM, INCLUDE_RETIRED_PARAM, ACCESS_TYPE_NONE, LIST_DEFAULT_LIMIT)
+    HEAD, LATEST, INCLUDE_INVERSE_MAPPINGS_PARAM, INCLUDE_RETIRED_PARAM, ACCESS_TYPE_NONE, LIST_DEFAULT_LIMIT, ALL,
+    OWNER_URL_PARAM, RELEASED_PARAM, ANY_CONCEPT_VERSION_PARAM, SEARCH_PARAM)
 from core.common.exceptions import Http400, Http403, Http409
 from core.common.mixins import ListWithHeadersMixin, ConceptDictionaryMixin
 from core.capabilities.constants import MAPPER_MATCH_OPERATIONS_CAPABILITY_ID, WRITE_ACTION_EDIT
@@ -41,14 +42,15 @@ from core.common.swagger_parameters import (
     compress_header, include_source_versions_param, include_collection_versions_param, cascade_method_param,
     cascade_map_types_param, cascade_exclude_map_types_param, cascade_hierarchy_param, cascade_mappings_param,
     cascade_levels_param, cascade_direction_param, cascade_view_hierarchy, return_map_types_param,
-    omit_if_exists_in_param, equivalency_map_types_param, search_from_latest_repo_header,
+    omit_if_exists_in_param, equivalency_map_types_param, search_from_latest_repo_header, owner_url_param,
+    any_concept_version_param, membership_released_param,
     match_semantic_param, match_best_match_param, match_num_candidates_param, match_k_nearest_param,
     match_brief_param, match_encoder_model_param, match_reranker_param, match_offset_param)
 from core.common.tasks import delete_concept, make_hierarchy
 from core.common.throttling import ThrottleUtil
 from core.common.utils import (generate_temp_version, get_truthy_values, to_int,
                                drop_version, get_falsy_values, parse_id, get_event_metadata, split_canonical,
-                               is_canonical_uri, to_snake_case)
+                               is_canonical_uri, to_snake_case, parse_boolean_query_param)
 from core.common.views import SourceChildCommonBaseView, SourceChildExtrasView, \
     SourceChildExtraRetrieveUpdateDestroyView, BaseAPIView
 from core.concepts.constants import (
@@ -88,7 +90,7 @@ class ConceptBaseView(SourceChildCommonBaseView):
 
     def get_queryset(self):
         return self.keep_to_viewable_query_versions(Concept.get_base_queryset(
-            self.params, self.get_viewable_query_collection_versions()))
+            self.params, self.get_viewable_query_collection_versions(), self.request.user))
 
     def set_parent_resource(self, __pop=True):
         parent_resource = None
@@ -191,7 +193,7 @@ class ConceptHierarchyMixin:
         else:
             filters = {'user__username': self.request.user.username if self.user_is_self else self.kwargs.get('user')}
         if version == LATEST:
-            return Source.find_latest_released_version_by({**filters, 'mnemonic': source})
+            return Source.find_latest_release_for({**filters, 'mnemonic': source}, self.request.user)
         return Source.get_version(source, version, filters)
 
     def get_serializer_context(self):
@@ -258,9 +260,9 @@ class ConceptListView(ConceptHierarchyMixin, ConceptBaseView, ListWithHeadersMix
                 through_qs = Concept.sources.through.objects.filter(source_id=parent.id)
                 filters = Concept.get_filters_for_criterion(
                     {k: v for k, v in self.params.items() if k not in ['is_latest']}, 'concept')
-                exclude_retired = 'concept__retired' in filters  # filters will have it false to exclude
-                self.total_count = through_qs.filter(
-                    concept__retired=False, concept__is_active=True).count() if exclude_retired else through_qs.count()
+                only_parent_less = self.request.query_params.get('onlyParentLess', False) in TRUTHY
+                self.total_count = self.count_repo_version_members(
+                    through_qs, filters, 'concept', None if only_parent_less else parent.active_concepts)
                 queryset = Concept.objects.filter(
                     id__in=through_qs.filter(
                         **filters, concept__is_active=True
@@ -366,7 +368,10 @@ class ConceptSummaryView(ConceptBaseView, RetrieveAPIView):
 
 
 class ConceptCollectionMembershipView(ConceptBaseView, ListWithHeadersMixin):
-    document_model = CollectionDocument
+    is_searchable = False  # its list is the membership query, which q narrows (get_queryset)
+    facet_class = None  # a concept search's facets aren't this list's
+    document_model = CollectionDocument  # an empty typed CSV export takes its columns from it
+    default_qs_sort_attr = ['-created_at', '-id']  # newest first, and stable across pages
 
     def get_serializer_class(self):
         from core.collections.serializers import CollectionVersionListSerializer
@@ -374,8 +379,8 @@ class ConceptCollectionMembershipView(ConceptBaseView, ListWithHeadersMixin):
 
     def get_object(self, queryset=None):
         queryset = self.keep_to_viewable_query_versions(Concept.get_base_queryset(
-            self.params, self.get_viewable_query_collection_versions()))
-        if 'concept_version' not in self.kwargs:
+            self.params, self.get_viewable_query_collection_versions(), self.request.user))
+        if 'concept_version' not in self.kwargs and 'version' not in self.kwargs:  # a repo version holds its own row
             queryset = queryset.filter(id=F('versioned_object_id'))
         instance = queryset.first()
 
@@ -386,16 +391,40 @@ class ConceptCollectionMembershipView(ConceptBaseView, ListWithHeadersMixin):
 
         return instance
 
+    def get_owner_filters(self, instance):
+        """ownerUrl's owner (`*`: every owner), else the concept's source's owner."""
+        owner_url = self.request.query_params.get(OWNER_URL_PARAM)
+        if not owner_url:
+            return {'organization_id': instance.parent.organization_id, 'user_id': instance.parent.user_id}
+        if owner_url == ALL:
+            return {}
+        parts = compact(owner_url.split('/'))
+        if len(parts) != 2 or parts[0] not in ('orgs', 'users'):
+            raise Http400(f'{OWNER_URL_PARAM} must be an owner URL, such as /orgs/CIEL/, or {ALL} for every owner.')
+        return {'organization__mnemonic': parts[1]} if parts[0] == 'orgs' else {'user__username': parts[1]}
+
     def get_queryset(self):
         instance = self.get_object()
+        params = self.request.query_params
+        queryset = instance.get_collection_versions_holding(
+            self.request.user, self.get_owner_filters(instance),
+            released=parse_boolean_query_param(self.request, RELEASED_PARAM),
+            any_version=params.get(ANY_CONCEPT_VERSION_PARAM) in get_truthy_values(), annotate=not params.get('csv'))
+        search = params.get(SEARCH_PARAM)
+        if search:
+            queryset = queryset.filter(
+                DjangoQ(mnemonic__icontains=search) | DjangoQ(name__icontains=search) |
+                DjangoQ(organization__mnemonic__icontains=search) | DjangoQ(user__username__icontains=search))
+        return queryset
 
+    def serialize_list(self, results, paginator=None):
         from core.collections.models import Collection
-        expansions = Concept.filter_by_viewable_collection_version(instance.expansion_set.filter(
-            collection_version__organization_id=instance.parent.organization_id,
-            collection_version__user_id=instance.parent.user_id
-        ), self.request.user)
-        return Collection.objects.filter(id__in=expansions.values_list('collection_version_id', flat=True))
+        results = list(results)
+        if not self.request.query_params.get('csv'):  # a CSV export's rows are values(), not versions
+            Collection.load_previous_version_uris(results, self.request.user)
+        return super().serialize_list(results, paginator)
 
+    @swagger_auto_schema(manual_parameters=[owner_url_param, membership_released_param, any_concept_version_param])
     def get(self, request, *args, **kwargs):
         return self.list(request, *args, **kwargs)
 
@@ -494,10 +523,12 @@ class ConceptRetrieveUpdateDestroyView(ConceptHierarchyMixin, ConceptBaseView, R
         parent = concept.parent
         from core.collections.models import Expansion
         # a raw delete takes the membership rows without the model's delete, so expansions holding them go first
-        after_delete = Expansion.mark_health_not_current_for_members(
-            'concepts', list(concepts.values_list('id', flat=True)))
+        concept_ids = list(concepts.values_list('id', flat=True))
+        after_delete = Expansion.mark_health_not_current_for_members('concepts', concept_ids)
+        recount = Concept.recount_source_versions_after_delete(concept_ids)
         result = concepts.delete()
         after_delete()
+        recount()
         parent.update_concepts_count()
         return Response(result, status=status.HTTP_204_NO_CONTENT)
 
@@ -628,7 +659,7 @@ class ConceptCloneView(ConceptCascadeView):
         """
         clone_to_source = self.get_clone_to_source()
         self.set_cascade_repo()
-        budget = get_clone_budget(request.user)
+        budget = get_clone_budget(request.user, clone_to_source.parent)
         parameters = dict(request.data.get('parameters') or {})
         parameters.pop('resource_budget', None)
         try:

@@ -2,7 +2,7 @@ from mock import patch, Mock
 
 from core.collections.health import UNHEALTHY
 from core.collections.models import Expansion
-from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
+from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, parameters_from_head
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tasks import seed_children_to_new_version
 from core.common.tests import OCLTestCase
@@ -106,7 +106,8 @@ class DeletedLockTest(OCLTestCase):
         health = Expansion.objects.get(id=self.expansion.id).update_health()
         return next(reason for reason in health['reasons'] if reason['code'] == 'locked_version_deleted')
 
-    def test_health_counts_but_does_not_name_another_owners_private_version(self):
+    def test_health_keeps_a_private_version_apart(self):
+        """Who reads it decides whether it's named (tests_expansion_health_names.py)."""
         private = OrganizationSourceFactory(public_access=ACCESS_TYPE_NONE)
         private_release = OrganizationSourceFactory(
             mnemonic=private.mnemonic, organization=private.organization, version='v1', released=True,
@@ -116,19 +117,9 @@ class DeletedLockTest(OCLTestCase):
         private_release.delete()
         self.v1.delete()
 
-        self.assertEqual(
-            self.deleted_lock_reason(), {'code': 'locked_version_deleted', 'count': 2, 'versions': [self.v1.uri]})
-
-    def test_health_names_the_collection_owners_own_private_version(self):
-        own = OrganizationSourceFactory(organization=self.collection.organization, public_access=ACCESS_TYPE_NONE)
-        own_release = OrganizationSourceFactory(
-            mnemonic=own.mnemonic, organization=own.organization, version='v1', released=True,
-            public_access=ACCESS_TYPE_NONE)
-        self.expansion.evaluated_source_versions.add(own_release)
-
-        own_release.delete()
-
-        self.assertEqual(self.deleted_lock_reason()['versions'], [own_release.uri])
+        self.assertEqual(self.deleted_lock_reason(), {
+            'code': 'locked_version_deleted', 'count': 2, 'versions': [self.v1.uri],
+            'private_versions': [private_release.uri]})
 
     def test_health_counts_a_version_recorded_twice_once(self):
         self.expansion.evaluated_source_versions.add(self.v1)
@@ -183,18 +174,17 @@ class DeletedLockTest(OCLTestCase):
         self.assertEqual(self.recorded(self.expansion), [])
 
     @patch('core.common.tasks.export_collection')
-    def test_a_version_created_with_lock_keeps_heads_record_and_latest_does_not(self, _):
+    def test_a_version_created_with_parameters_from_head_reports_heads_deleted_lock_as_unresolved(self, _):
         self.expansion.evaluated_source_versions.add(self.v1)
         self.v1.delete()
-        locked = OrganizationCollectionFactory(
+        version = OrganizationCollectionFactory(
             organization=self.collection.organization, mnemonic=self.collection.mnemonic, version='v1')
-        latest = OrganizationCollectionFactory(
-            organization=self.collection.organization, mnemonic=self.collection.mnemonic, version='v2')
 
-        seed_children_to_new_version('collection', locked.id, False, expansion='lock')  # pylint: disable=no-value-for-parameter
-        seed_children_to_new_version('collection', latest.id, False, expansion='latest')  # pylint: disable=no-value-for-parameter
+        seed_children_to_new_version('collection', version.id, False, expansion=parameters_from_head(version))  # pylint: disable=no-value-for-parameter
 
-        locked.refresh_from_db()
-        latest.refresh_from_db()
-        self.assertEqual([entry['url'] for entry in self.recorded(locked.expansion)], [self.v1.uri])
-        self.assertEqual(self.recorded(latest.expansion), [])
+        version.refresh_from_db()
+        entry = f'{self.source.uri}|v1'
+        self.assertEqual(version.expansion.parameters, {'system-version': entry})
+        unresolved = {'url': entry, 'type': Expansion.SYSTEM_VERSION_UNRESOLVED_TYPE}
+        self.assertIn(unresolved, version.expansion.unresolved_repo_versions)
+        self.assertEqual(self.recorded(version.expansion), [])

@@ -4,22 +4,34 @@ from rest_framework import serializers
 from rest_framework.fields import SerializerMethodField
 
 from core.common.constants import INCLUDE_SUMMARY
+from core.common.serializers import get_requester_context
 from core.pins.models import Pin
 
 
-def build_resource_data(obj):
+def with_latest_release(repo, data, user):
+    """
+    A pinned repository's latest released version `user` can view and whether it's verified: a pin's card names the
+    version Verified applies to (ocl_issues#3028)
+    """
+    latest = repo.get_latest_viewable_release(user) if repo.is_head else None
+    return {**data, 'latest_released_version': latest.version if latest else None,
+            'verified': bool(latest and latest.verification)}
+
+
+def build_resource_data(obj, context):
     resource = obj.resource
     if not resource:
         return None
     resource_type = resource.resource_type.lower()
+    repo_context = {'request': {'query_params': {INCLUDE_SUMMARY: True}}, **get_requester_context(context)}
     if resource_type == 'source':
         from core.sources.serializers import SourceDetailSerializer
-        return SourceDetailSerializer(
-            resource, context={'request': {'query_params': {INCLUDE_SUMMARY: True}}}).data
+        return with_latest_release(
+            resource, SourceDetailSerializer(resource, context=repo_context).data, repo_context['user'])
     if resource_type == 'collection':
         from core.collections.serializers import CollectionDetailSerializer
-        return CollectionDetailSerializer(
-            resource, context={'request': {'query_params': {INCLUDE_SUMMARY: True}}}).data
+        return with_latest_release(
+            resource, CollectionDetailSerializer(resource, context=repo_context).data, repo_context['user'])
     if resource_type == 'organization':
         from core.orgs.serializers import OrganizationDetailSerializer
         return OrganizationDetailSerializer(resource).data
@@ -41,9 +53,8 @@ class PinUpdateSerializer(serializers.ModelSerializer):
         instance.to(validated_data.get('order', instance.order))
         return instance
 
-    @staticmethod
-    def get_resource(obj):
-        return build_resource_data(obj)
+    def get_resource(self, obj):
+        return build_resource_data(obj, self.context)
 
 
 class PinSerializer(serializers.ModelSerializer):
@@ -84,6 +95,5 @@ class PinSerializer(serializers.ModelSerializer):
 
         return item
 
-    @staticmethod
-    def get_resource(obj):
-        return build_resource_data(obj)
+    def get_resource(self, obj):
+        return build_resource_data(obj, self.context)

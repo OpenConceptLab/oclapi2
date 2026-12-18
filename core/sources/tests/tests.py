@@ -1623,6 +1623,44 @@ class SourceTest(OCLTestCase):
         resolved, _ = Source.resolve_reference_expression('/orgs/org/sources/source/')
         self.assertEqual(resolved.id, head.id)
 
+    def test_resolve_reference_expression_of_a_version_with_two_pipes_or_a_nul(self):
+        org = OrganizationFactory(mnemonic='org')
+        OrganizationSourceFactory(mnemonic='source', organization=org, canonical_url='https://source.org.com')
+        OrganizationSourceFactory(
+            mnemonic='source', organization=org, canonical_url='https://source.org.com', version='v1', released=True)
+        piped = OrganizationSourceFactory(
+            mnemonic='source', organization=org, canonical_url='https://source.org.com', version='v1|v2',
+            released=True)
+
+        # a | in a version is written %7C in a url, and a version given apart is as it is
+        for url, version in (
+                ('/orgs/org/sources/source/|v1%7Cv2', None), ('https://source.org.com|v1%7Cv2', None),
+                ('/orgs/org/sources/source/', 'v1|v2'), ('https://source.org.com', 'v1|v2')):
+            with self.subTest(url=url, version=version):
+                resolved, _ = Source.resolve_reference_expression(url, namespace='/orgs/org/', version=version)
+                self.assertEqual(resolved.id, piped.id)
+
+        for url, version in (
+                ('/orgs/org/sources/source/|v1|v2', None), ('https://source.org.com|v1|v2', None),
+                ('/orgs/org/sources/source/|%00', None), ('/orgs/org/sources/source/', 'v1%00'),
+                ('https://source.org.com|%00', None), ('/orgs/org/sources/source/v1/', '%00')):
+            with self.subTest(url=url, version=version):
+                resolved, _ = Source.resolve_reference_expression(url, version=version)
+                self.assertIsNone(resolved.id)
+                resolved, _ = Source.resolve_reference_expression(url, namespace='/orgs/org/', version=version)
+                self.assertIsNone(resolved.id)
+
+        # a url is compared as written: an escape in it isn't a NUL in a version
+        OrganizationSourceFactory(mnemonic='escaped', organization=org, canonical_url='https://x.org/cs%00')
+        escaped_v1 = OrganizationSourceFactory(
+            mnemonic='escaped', organization=org, canonical_url='https://x.org/cs%00', version='v1', released=True)
+        for url, version, expected in (
+                ('https://x.org/cs%00|v1', None, escaped_v1), ('https://x.org/cs%00', 'v1', escaped_v1),
+                ('/orgs/org/sources/escaped/|v1', None, escaped_v1), ('https://x.org/cs%00|%00', None, None)):
+            with self.subTest(url=url, version=version):
+                resolved, _ = Source.resolve_reference_expression(url, namespace='/orgs/org/', version=version)
+                self.assertEqual(resolved.id, expected.id if expected else None)
+
     def test_resolve_reference_expression_relative_url_of_a_retired_head_of_an_owner_named_like_a_resource(self):
         owner = OrganizationFactory(mnemonic='sources')
         OrganizationSourceFactory(mnemonic='source', organization=owner, retired=True)
@@ -2988,7 +3026,8 @@ class TasksTest(OCLTestCase):
         self.assertEqual(source_v1.concepts.count(), 0)
         self.assertEqual(source_v1.mappings.count(), 0)
 
-        seed_children_to_new_version('source', source_v1.id)  # pylint: disable=no-value-for-parameter
+        with self.captureOnCommitCallbacks(execute=True):
+            seed_children_to_new_version('source', source_v1.id)  # pylint: disable=no-value-for-parameter
 
         self.assertEqual(source_v1.concepts.count(), 1)
         self.assertEqual(source_v1.mappings.count(), 1)
@@ -3019,7 +3058,8 @@ class TasksTest(OCLTestCase):
         self.assertEqual(source_v1.concepts.count(), 0)
         self.assertEqual(source_v1.mappings.count(), 0)
 
-        seed_children_to_new_version('source', source_v1.id)  # pylint: disable=no-value-for-parameter
+        with self.captureOnCommitCallbacks(execute=True):
+            seed_children_to_new_version('source', source_v1.id)  # pylint: disable=no-value-for-parameter
 
         self.assertEqual(source_v1.concepts.count(), 1)
         self.assertEqual(source_v1.mappings.count(), 1)
@@ -3059,7 +3099,8 @@ class TasksTest(OCLTestCase):
         self.assertEqual(source_v2.concepts.count(), 0)
         self.assertEqual(source_v2.mappings.count(), 0)
 
-        seed_children_to_new_version('source', source_v2.id)  # pylint: disable=no-value-for-parameter
+        with self.captureOnCommitCallbacks(execute=True):
+            seed_children_to_new_version('source', source_v2.id)  # pylint: disable=no-value-for-parameter
 
         self.assertEqual(source_v2.concepts.count(), 1)
         self.assertEqual(source_v2.mappings.count(), 1)
@@ -3204,7 +3245,7 @@ class TasksTest(OCLTestCase):
         index_source_concepts(source.id, {'is_in_latest_source_version': False})
         batch_index_mock.assert_called_once_with(
             source_concepts_mock, ConceptDocument,
-            partial_doc={'is_in_latest_source_version': False},
+            partial_doc={'is_in_latest_source_version': False, 'verified': False},
             single_batch=False,
             parallel=True
         )
@@ -3227,7 +3268,7 @@ class TasksTest(OCLTestCase):
             [
                 call(
                     source_concepts_mock, ConceptDocument,
-                    partial_doc={'is_in_latest_source_version': False},
+                    partial_doc={'is_in_latest_source_version': False, 'verified': False},
                     single_batch=False,
                     parallel=True
                 ),
@@ -3945,6 +3986,20 @@ class SourceAccessCascadeVersionCreatedMeanwhileTest(SourceAccessCascadeMixin, O
         self.assertIn(response.status_code, (200, 202), response.data)
         self.assertEqual(errors, {})
         self.assertTrue(Concept.objects.filter(versioned_object_id=concept.id, comment='meanwhile').exists())
+        self.assertEqual(self.committed_access(), [{ACCESS_TYPE_NONE}] * 3)
+
+
+class SourceAccessCascadeVersionTakenBackMeanwhileTest(SourceAccessCascadeMixin, OCLAPITransactionTestCase):
+    def test_a_mapping_version_taken_back_while_the_cascade_runs(self):
+        mapping = Mapping.objects.get(parent_id=self.source.id, id=F('versioned_object_id'))
+        version = mapping.clone()
+        version.map_type = 'meanwhile'
+        self.assertEqual(version.save_as_new_version(self.user), {})
+
+        response, _ = self.run_edit_with_a_write_during_its_cascade(ACCESS_TYPE_NONE, version.take_back)
+
+        self.assertIn(response.status_code, (200, 202), response.data)
+        self.assertFalse(Mapping.objects.filter(parent_id=self.source.id, map_type='meanwhile').exists())
         self.assertEqual(self.committed_access(), [{ACCESS_TYPE_NONE}] * 3)
 
 

@@ -583,6 +583,27 @@ class CodeSystemTest(OCLTestCase):
 
     @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
     @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
+    def test_put_code_system_keeps_the_version_algorithm_head_declares(self):
+        Source.objects.filter(mnemonic=self.user_source.mnemonic, user=self.user, version='HEAD').update(
+            version_algorithm='semver')
+
+        response = self.client.put(
+            f'/users/{self.user.mnemonic}/CodeSystem/{self.user_source.mnemonic}/',
+            HTTP_AUTHORIZATION='Token ' + self.user_token,
+            data={
+                'url': 'http://localhost/url', 'title': 'test', 'language': 'en', 'version': '2.0', 'name': 'test',
+                'id': self.user_source.mnemonic, 'status': 'draft', 'content': 'fragment'
+            },
+            format='json'
+        )
+
+        self.assertEqual(response.status_code, 200)
+        versions = Source.objects.filter(mnemonic=self.user_source.mnemonic, user=self.user)
+        self.assertEqual(versions.get(version='HEAD').version_algorithm, 'semver')
+        self.assertEqual(versions.get(version='2.0').version_algorithm, 'semver')
+
+    @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
+    @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
     def test_put_code_system_with_all_new_concepts(self):
         response = self.client.put(
             f'/users/{self.user.mnemonic}/CodeSystem/{self.user_source.mnemonic}/',

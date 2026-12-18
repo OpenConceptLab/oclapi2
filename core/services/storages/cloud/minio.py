@@ -157,11 +157,11 @@ class MinIO(CloudStorageServiceInterface):
 
     def public_url_for(self, file_path):
         """
-        Generates a public URL to access the file.
+        Generates a public URL to access the file, on MINIO_EXTERNAL_ENDPOINT if it's set.
         """
         try:
             # Public URL for MinIO generally follows this format
-            url = f"http://{self.endpoint}/{self.bucket_name}/{file_path}"
+            url = f"http://{self.external_endpoint}/{self.bucket_name}/{file_path}"
             if settings.ENV != 'development':
                 url = url.replace('http://', 'https://')
             return url

@@ -2,7 +2,6 @@ import re
 
 HEAD = 'HEAD'
 TEMP = '--TEMP--'
-SERIALIZATION_RETRY_ATTEMPTS = 20
 TEMP_PREFIX = f"{TEMP}-"
 
 
@@ -44,6 +43,8 @@ LAST_LOGIN_BEFORE_PARAM = 'lastLoginBefore'
 DATE_JOINED_SINCE_PARAM = 'dateJoinedSince'
 DATE_JOINED_BEFORE_PARAM = 'dateJoinedBefore'
 RELEASED_PARAM = 'released'
+OWNER_URL_PARAM = 'ownerUrl'
+ANY_CONCEPT_VERSION_PARAM = 'anyConceptVersion'
 PROCESSING_PARAM = 'processing'
 ISO_639_1 = 'ISO 639-1'
 NA = 'n/a'
@@ -162,6 +163,8 @@ CANONICAL_URL_REQUEST_PARAM = 'canonicalUrl'
 SAME_STANDARD_CHECKSUM_ERROR = 'No changes detected. Standard checksum is same as last version.'
 # Docs per bulk request when (re)indexing or syncing a repo's resources (batch_index_full, sync_concept_vectors)
 INDEX_BATCH_SIZE = 500
+# Redis priority of an import's bulk indexing on the indexing queue: its workers take every message without one first
+BULK_INDEXING_PRIORITY = 9
 
 VERIFICATION_FIELDS = {'verified_at', 'process', 'hash'}
 VERIFICATION_VERIFIED_AT_REGEX = r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?' \
@@ -172,3 +175,14 @@ VERIFICATION_INVALID = 'Must have exactly verified_at (ISO 8601 date-time with s
                        'process (1 to 64 letters, digits, . and -) and hash (sha256: and 64 lowercase hex characters).'
 VERIFICATION_ONLY_ON_VERSION = 'Can only be set on an existing repository version, not on HEAD.'
 VERSION_EXPORT_EXCLUDED_FIELDS = {'verification', 'expansion_health'}
+
+# version strings (core.common.utils: is_version_wildcard, version_order_key): the segments that make a version a
+# wildcard, and the forms the version algorithms read
+WILDCARDS = frozenset(('x', 'X', '*'))
+SEMVER = re.compile(r'^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)'
+                    r'(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$')
+DATE = re.compile(r'^\d{4}(-\d{2}(-\d{2})?)?$')
+INTEGER = re.compile(r'^-?\d+$')
+
+# above this many, SourceChildMixin.ids_of compares versioned objects in Python, not in one IN
+MAX_ROOTS_IN_QUERY = 1000

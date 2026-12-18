@@ -1,13 +1,20 @@
+import logging
+import time
+import uuid
 from itertools import chain
 
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
+from django.core.cache import cache
 from django.db import models
+from django_redis import get_redis_connection
 
 from core.collections.models import Collection
 from core.common.constants import SUPER_ADMIN_USER_ID, LIST_DEFAULT_LIMIT
 from core.common.utils import get_export_service, to_int
 from core.sources.models import Source
+
+logger = logging.getLogger('oclapi')
 
 
 class CountableRepoList(list):
@@ -52,6 +59,94 @@ class Repository:
             chain(windowed_sources, windowed_collections), key=lambda repo: repo.updated_at, reverse=True
         )
         return CountableRepoList(merged), total_count
+
+
+class RepoCache:
+    """
+    Where a repository version's summary is kept, of its concepts or mappings: those its `prefix`, the version's cached
+    lists' key, is for. The key holds two generations, the version's and the search index's, read before the summary is
+    computed. Whatever makes it wrong removes one, so a copy still being computed lands on a key nobody reads. Nothing
+    is saved while what it reads is changing. Every call here survives a cache that doesn't answer.
+    """
+    INDEX_GENERATION_KEY = 'repo_cache:index_generation'
+    REFILLS_KEY = 'repo_cache:index_refills'  # a sorted set: each refill, by when saving may start again
+    TIMEOUT = 60 * 60 * 24  # 1 day, as the lists'
+    GENERATION_TIMEOUT = TIMEOUT * 7
+    REFILL_TIMEOUT = 60 * 60 * 24  # a refill that died is given up on after this
+    SETTLE_TIMEOUT = 10  # longer than the search index takes to show a write (1s refresh interval)
+
+    def __init__(self, prefix):
+        self.prefix = prefix
+        self.generation_key = f'{prefix}summary:generation'  # under the prefix, so clearing the lists removes it
+        self.settling_key = f'repo_cache:summary_settling:{prefix}'  # not under it, so that doesn't end the wait
+
+    def get_key(self):
+        """None when the summary can't be saved: the cache doesn't answer, or what the summary reads is changing"""
+        try:
+            generations = [self._get_generation(key) for key in (self.generation_key, self.INDEX_GENERATION_KEY)]
+            if not all(generations) or self._is_changing():  # read last: a change starting after it drops a generation
+                return None
+        except Exception:  # pylint: disable=broad-except
+            logger.warning('Could not read the repo cache', exc_info=True)
+            return None
+        return f'{self.prefix}summary:{":".join(generations)}'
+
+    @staticmethod
+    def get(key):
+        try:
+            return cache.get(key) if key else None
+        except Exception:  # pylint: disable=broad-except
+            logger.warning('Could not read the repo cache', exc_info=True)
+            return None
+
+    @classmethod
+    def save(cls, key, summary):
+        if key:
+            cls._write(lambda: cache.set(key, summary, timeout=cls.TIMEOUT))
+
+    def forget(self):
+        """Drops the summary, and saves none until the search index shows what changed"""
+        self._write(lambda: cache.set(self.settling_key, True, timeout=self.SETTLE_TIMEOUT))
+        self._write(lambda: cache.delete(self.generation_key))
+
+    @classmethod
+    def start_index_refill(cls, refill):
+        """Drops every summary, and saves none until end_index_refill(refill)"""
+        cls._hold_saving(refill, cls.REFILL_TIMEOUT)
+
+    @classmethod
+    def end_index_refill(cls, refill):
+        cls._hold_saving(refill, cls.SETTLE_TIMEOUT)
+
+    @classmethod
+    def _hold_saving(cls, refill, timeout):
+        """A refill writes only its own entry, so refills that overlap can't change each other's"""
+        def hold():
+            connection = get_redis_connection('default')
+            connection.zadd(cls.REFILLS_KEY, {refill: time.time() + timeout})
+            connection.expire(cls.REFILLS_KEY, cls.REFILL_TIMEOUT)
+        cls._write(hold)
+        cls._write(lambda: cache.delete(cls.INDEX_GENERATION_KEY))
+
+    def _is_changing(self):
+        if cache.get(self.settling_key):
+            return True
+        return get_redis_connection('default').zcount(self.REFILLS_KEY, time.time(), '+inf') > 0
+
+    @classmethod
+    def _get_generation(cls, key):
+        generation = cache.get(key)
+        if generation is None:
+            cache.add(key, uuid.uuid4().hex, timeout=cls.GENERATION_TIMEOUT)
+            generation = cache.get(key)  # another request's, if it was first
+        return generation
+
+    @staticmethod
+    def _write(write):
+        try:
+            write()
+        except Exception:  # pylint: disable=broad-except
+            logger.warning('Could not write to the repo cache', exc_info=True)
 
 
 class RepoExternalExport(models.Model):

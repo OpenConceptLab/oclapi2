@@ -91,6 +91,75 @@ class ReposListViewTest(OCLAPITestCase):
         self.assertEqual(len(response.data), 1)
 
 
+@tag('es')
+class ReposExactMatchSearchTest(OCLAPITestCase):
+    """A search ranks an exact id, then an exact name, then an owner of that name too, above partial matches."""
+    def setUp(self):
+        super().setUp()
+        CollectionDocument._index.delete()  # pylint: disable=protected-access
+        SourceDocument._index.delete()  # pylint: disable=protected-access
+        CollectionDocument.init()
+        SourceDocument.init()
+
+        ciel = OrganizationFactory(mnemonic='CIEL')
+        self.user = user = UserProfileFactory(username='ciel-fan')
+        OrganizationSourceFactory(
+            organization=ciel, mnemonic='CIEL', name='CIEL', canonical_url='https://CIELterminology.org')
+        OrganizationCollectionFactory(
+            organization=OrganizationFactory(mnemonic='medx'), mnemonic='CIEL', name='CIEL',
+            canonical_url='https://medx.org/CIEL')
+        OrganizationSourceFactory(
+            organization=OrganizationFactory(mnemonic='sehatapp'), mnemonic='CIEL', name='CIEL Dictionary')
+        UserSourceFactory(user=user, mnemonic='ciel-dict', name='CIEL')
+        UserCollectionFactory(
+            user=user, mnemonic='CIEL-Test', name='CIEL Test', canonical_url='https://ciel.org/CIEL-Test/CIEL')
+        UserSourceFactory(user=user, mnemonic='ciel-copy', name='CIEL copy')
+        OrganizationCollectionFactory(organization=ciel, mnemonic='starter-set', name='CIEL Starter Set')
+
+        SourceDocument().update(Source.objects.all())
+        CollectionDocument().update(Collection.objects.all())
+
+    def get_ranked(self, url, **params):
+        response = self.client.get(url, params)
+        self.assertEqual(response.status_code, 200)
+        return [f"{repo['owner']}/{repo['short_code']}" for repo in response.data]
+
+    def test_repos_search_ranks_exact_matches_first(self):
+        for query in ['CIEL', 'ciel']:
+            ranked = self.get_ranked('/repos/', q=query)
+
+            self.assertEqual(ranked[:4], ['CIEL/CIEL', 'medx/CIEL', 'sehatapp/CIEL', 'ciel-fan/ciel-dict'])
+            self.assertCountEqual(ranked[4:], ['ciel-fan/CIEL-Test', 'ciel-fan/ciel-copy', 'CIEL/starter-set'])
+
+        self.assertEqual(self.get_ranked('/repos/', q='CIEL Dictionary')[0], 'sehatapp/CIEL')
+        self.assertEqual(
+            self.get_ranked('/repos/', q='CIEL', sortDesc='_score,name')[:4],
+            ['CIEL/CIEL', 'medx/CIEL', 'sehatapp/CIEL', 'ciel-fan/ciel-dict'])
+
+    def test_a_name_with_an_apostrophe(self):
+        SourceDocument().update([
+            UserSourceFactory(user=self.user, mnemonic='womens-health', name="Women's Health"),
+            UserSourceFactory(user=self.user, mnemonic='whr', name='Womens Health Registry'),
+        ])
+
+        self.assertEqual(self.get_ranked('/repos/', q="Women's Health")[0], 'ciel-fan/womens-health')
+
+    def test_sources_and_collections_search_rank_exact_matches_first(self):
+        ranked = self.get_ranked('/sources/', q='CIEL')
+        self.assertEqual(ranked, ['CIEL/CIEL', 'sehatapp/CIEL', 'ciel-fan/ciel-dict', 'ciel-fan/ciel-copy'])
+
+        ranked = self.get_ranked('/collections/', q='CIEL')
+        self.assertEqual(ranked[0], 'medx/CIEL')
+        self.assertCountEqual(ranked[1:], ['ciel-fan/CIEL-Test', 'CIEL/starter-set'])
+
+    def test_another_sort_still_applies(self):
+        ranked = self.get_ranked('/repos/', q='CIEL', sortAsc='id')
+
+        self.assertCountEqual(ranked[:3], ['CIEL/CIEL', 'medx/CIEL', 'sehatapp/CIEL'])
+        self.assertEqual(
+            ranked[3:], ['ciel-fan/ciel-copy', 'ciel-fan/ciel-dict', 'ciel-fan/CIEL-Test', 'CIEL/starter-set'])
+
+
 class RepoExternalExportTest(OCLTestCase):
     def test_uri(self):
         source_v1 = UserSourceFactory(version='v1', mnemonic='source1')
@@ -597,6 +666,29 @@ class ReposListViewLatestReleasedVersionTest(OCLAPITestCase):
         self.assertEqual(len(response.data), 1)
         self.assertIsNone(response.data[0]['latest_released_version'])
 
+    def test_org_repos_verified_follows_the_latest_released_version(self):
+        org = OrganizationFactory(mnemonic='vrf-org')
+        source = OrganizationSourceFactory(organization=org, mnemonic='vrf-source')
+        OrganizationSourceFactory(
+            mnemonic=source.mnemonic, organization=org, version='v1', released=True,
+            verification={'verified_at': '2026-11-20T00:00:00Z', 'process': 'ocl-verification-v1', 'hash': 'sha256:0f'})
+        collection = OrganizationCollectionFactory(organization=org, mnemonic='vrf-collection')
+        OrganizationCollectionFactory(mnemonic=collection.mnemonic, organization=org, version='v1', released=True)
+
+        response = self.client.get(org.uri + 'repos/')
+
+        self.assertEqual(response.status_code, 200)
+        for data in response.data:
+            self.assertFalse('verified' in data)
+
+        response = self.client.get(org.uri + 'repos/?includeLatestReleasedVersion=true')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            {data['id']: data['verified'] for data in response.data},
+            {'vrf-source': True, 'vrf-collection': False}
+        )
+
     def test_user_repos_include_latest_released_version(self):
         user = UserProfileFactory(username='lrv-user')
         source = UserSourceFactory(user=user, mnemonic='lrv-user-source')
@@ -611,6 +703,42 @@ class ReposListViewLatestReleasedVersionTest(OCLAPITestCase):
             {data['id']: data['latest_released_version'] for data in response.data},
             {'lrv-user-source': 'v1', 'lrv-user-collection': None}
         )
+
+
+class RepoListsPublicAccessTest(OCLAPITestCase):  # OpenConceptLab/ocl_online#886
+    def assert_lists(self, owner_uri, expected, **headers):
+        def get(url):
+            response = self.client.get(url, **headers)
+            self.assertEqual(response.status_code, 200)
+            return response.data
+
+        for path in ['sources', 'collections', 'repos']:
+            of_path = {url: access for url, access in expected.items() if path in ('repos', url.split('/')[3])}
+            for url in [f'{owner_uri}{path}/', f'/{path}/', f'{owner_uri}{path}/?brief=true', f'/{path}/?brief=true']:
+                listed = {repo['url']: repo['public_access'] for repo in get(url)}
+                self.assertEqual(listed, of_path, url)
+        for url, access in expected.items():
+            self.assertEqual(get(url)['public_access'], access)
+
+    def assert_owner_sees_access(self, owner_uri, source_factory, collection_factory, token, **owner):
+        public = [factory(public_access='View', **owner).uri for factory in (source_factory, collection_factory)]
+        private = [factory(public_access='None', **owner).uri for factory in (source_factory, collection_factory)]
+
+        self.assert_lists(
+            owner_uri, {**dict.fromkeys(public, 'View'), **dict.fromkeys(private, 'None')},
+            HTTP_AUTHORIZATION='Token ' + token)
+        self.assert_lists(owner_uri, dict.fromkeys(public, 'View'))
+
+    def test_user_repos(self):
+        user = UserProfileFactory()
+        self.assert_owner_sees_access(user.uri, UserSourceFactory, UserCollectionFactory, user.get_token(), user=user)
+
+    def test_org_repos(self):
+        org = OrganizationFactory()
+        member = UserProfileFactory()
+        org.members.add(member)
+        self.assert_owner_sees_access(
+            org.uri, OrganizationSourceFactory, OrganizationCollectionFactory, member.get_token(), organization=org)
 
 
 class OrganizationRepoListViewDbFirstTest(OCLAPITestCase):

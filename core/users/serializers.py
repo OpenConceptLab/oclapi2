@@ -329,7 +329,8 @@ class UserDetailSerializer(
             from core.pins.models import Pin
             from core.pins.serializers import PinSerializer
             return PinSerializer(
-                Pin.get_visible_to(obj.pins.prefetch_related('resource').all(), request), many=True).data
+                Pin.get_visible_to(obj.pins.prefetch_related('resource').all(), request), many=True,
+                context=self.context).data
 
         return None
 

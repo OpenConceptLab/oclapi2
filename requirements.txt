@@ -1,4 +1,4 @@
-Django==5.2.17
+Django==5.2.20
 psycopg2==2.9.11
 gunicorn==22.0.0 #production server
 whitenoise==6.5.0 #serving swagger static files
@@ -17,7 +17,7 @@ factory_boy==3.3.0
 # Celery
 celery[redis]==5.4.0
 celery_once==3.0.1
-git+https://github.com/snyaggarwal/flower # use until https://github.com/mher/flower/issues/1231 issue is resolved
+flower==2.2.0
 redis==5.2.1
 django-redis==5.4.0 # needed for redis sentinel support
 kombu==5.4.2
@@ -49,6 +49,7 @@ pydantic==2.10.6
 minio==7.2.9
 sentence-transformers==5.4.0
 elastic-transport==8.17
+google-re2==1.1.20251105 # reference regex filters (core.collections.filters): linear time, so no pattern can hang
 litellm==1.84.0
 strawberry-graphql==0.315.7
 strawberry-graphql-django==0.80.0

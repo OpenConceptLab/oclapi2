@@ -1,3 +1,4 @@
+import base64
 import threading
 import time
 
@@ -16,9 +17,11 @@ from core.collections.tests.factories import OrganizationCollectionFactory, User
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, RETIRED_ACCESS_TYPE_EDIT, ROLE_ADMIN, \
     ROLE_MEMBER
 from core.common.tests import OCLAPITestCase, OCLAPITransactionTestCase
+from core.common.utils import get_export_service
 from core.events.models import Event
 from core.collections.models import Collection
 from core.map_projects.models import MapProject
+from core.orgs.constants import BANNER_INVALID, BANNER_TOO_LARGE
 from core.orgs.models import Organization
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.documents import SourceDocument
@@ -1074,7 +1077,345 @@ class OrganizationLogoViewTest(OCLAPITestCase):
         self.organization.refresh_from_db()
         self.assertEqual(self.organization.logo_url.replace('https://', 'http://'), expected_logo_url)
         self.assertEqual(self.organization.logo_path, 'orgs/org-1/logo.png')
+        self.assertEqual(self.organization.updated_by, self.user)
         upload_base64_mock.assert_called_once_with('base64-data', 'orgs/org-1/logo.png', False, True)
+
+    def delete(self):
+        return self.client.delete(self.organization.uri + 'logo/', HTTP_AUTHORIZATION='Token ' + self.token)
+
+    def set_logo_path(self, logo_path):
+        self.organization.logo_path = logo_path
+        self.organization.save()
+
+    @patch('core.services.storages.cloud.aws.S3.remove')
+    def test_delete_204_removes_file(self, remove_mock):
+        self.set_logo_path('orgs/org-1/logo.png')
+
+        self.assertEqual(self.delete().status_code, 204)
+
+        self.organization.refresh_from_db()
+        self.assertIsNone(self.organization.logo_path)
+        self.assertEqual(self.organization.updated_by, self.user)
+        remove_mock.assert_called_once_with('orgs/org-1/logo.png')
+
+    @patch('core.services.storages.cloud.aws.S3.remove')
+    def test_delete_204_keeps_file_not_at_logo_key(self, remove_mock):
+        for logo_path in [
+                'orgs/org-10/logo.png', 'users/someone/logo.png', 'orgs/org-1/banner/0123abcd.png',
+                'orgs/org-1/sources/source1/logo.png', 'orgs/org-1/other.png',
+        ]:
+            self.set_logo_path(logo_path)
+
+            self.assertEqual(self.delete().status_code, 204)
+
+            self.organization.refresh_from_db()
+            self.assertIsNone(self.organization.logo_path)
+        remove_mock.assert_not_called()
+
+    @patch('core.services.storages.cloud.aws.S3.remove')
+    def test_delete_204_without_logo(self, remove_mock):
+        self.assertEqual(self.delete().status_code, 204)
+
+        self.organization.refresh_from_db()
+        self.assertIsNone(self.organization.logo_path)
+        remove_mock.assert_not_called()
+
+    @patch('core.services.storages.cloud.aws.S3.remove', side_effect=Exception('storage is down'))
+    def test_delete_204_when_file_cannot_be_deleted(self, remove_mock):
+        self.set_logo_path('orgs/org-1/logo.png')
+
+        self.assertEqual(self.delete().status_code, 204)
+
+        self.organization.refresh_from_db()
+        self.assertIsNone(self.organization.logo_path)
+        remove_mock.assert_called_once_with('orgs/org-1/logo.png')
+
+
+
+class OrganizationLogoConcurrencyTest(OCLAPITransactionTestCase):
+    """A logo upload that overlaps a logo delete waits for it, so the delete can't remove the new file."""
+
+    def test_upload_during_delete_keeps_the_new_logo(self):
+        admin = UserProfileFactory(username='admin')
+        org = OrganizationFactory(mnemonic='logo-org', created_by=admin, updated_by=admin)
+        org.set_member_role(admin, ROLE_ADMIN)
+        org.logo_path = 'orgs/logo-org/logo.png'
+        org.save()
+        token = admin.get_token()
+        delete_is_removing = threading.Event()
+        calls = []
+
+        def remove(key):
+            calls.append(('remove', key))
+            delete_is_removing.set()
+            time.sleep(1)  # the upload starts and waits for the lock
+            calls.append(('removed', key))
+
+        def upload_base64(data, name, *args):  # pylint: disable=unused-argument
+            calls.append(('upload', name))
+            return name
+
+        statuses = {}
+
+        def send(method, data=None):
+            try:
+                statuses[method] = getattr(APIClient(), method)(
+                    '/orgs/logo-org/logo/', data, format='json', HTTP_AUTHORIZATION='Token ' + token).status_code
+            finally:
+                connection.close()
+
+        def upload_once_delete_is_removing():
+            delete_is_removing.wait(timeout=5)
+            send('post', {'base64': 'base64-data'})
+
+        with patch('core.services.storages.cloud.aws.S3.remove', side_effect=remove), \
+                patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=upload_base64):
+            threads = [threading.Thread(target=send, args=('delete', )),
+                       threading.Thread(target=upload_once_delete_is_removing)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+        self.assertEqual(statuses, {'delete': 204, 'post': 200})
+        self.assertEqual(calls, [
+            ('remove', 'orgs/logo-org/logo.png'),
+            ('removed', 'orgs/logo-org/logo.png'),
+            ('upload', 'orgs/logo-org/logo.png'),
+        ])
+        org.refresh_from_db()
+        self.assertEqual(org.logo_path, 'orgs/logo-org/logo.png')
+
+def to_data_url(content, data_type='image/png'):
+    return f'data:{data_type};base64,{base64.b64encode(content).decode()}'
+
+
+class OrganizationBannerViewTest(OCLAPITestCase):
+    PNG = b'\x89PNG\r\n\x1a\n'
+    IMAGE = to_data_url(PNG)
+    FILE = 'a' * 32 + '.png'
+
+    def setUp(self):
+        super().setUp()
+        self.organization = OrganizationFactory(
+            mnemonic='org-1', overview={'background': {'color': '#fff'}, 'foo': 'bar'}, text='About')
+        self.user = UserProfileFactory()
+        self.organization.set_member_role(self.user, ROLE_ADMIN)
+        self.token = self.user.get_token()
+
+    def post(self, payload, token=None):
+        headers = {'HTTP_AUTHORIZATION': 'Token ' + (token or self.token)} if token != '' else {}
+        return self.client.post(self.organization.uri + 'banner/', payload, format='json', **headers)
+
+    @patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=lambda data, name, *_: name)
+    def test_post_200(self, upload_base64_mock):
+        response = self.post({'base64': self.IMAGE})
+
+        self.assertEqual(response.status_code, 200)
+        upload_base64_mock.assert_called_once_with(self.IMAGE, ANY, False, True)
+        key = upload_base64_mock.call_args[0][1]
+        self.assertRegex(key, r'^orgs/org-1/banner/[0-9a-f]{32}\.png$')
+        self.organization.refresh_from_db()
+        self.assertEqual(response.data['overview'], self.organization.overview)
+        self.assertEqual(self.organization.overview, {
+            'background': {'color': '#fff', 'image': get_export_service().public_url_for(key)}, 'foo': 'bar'})
+        self.assertEqual(self.organization.text, 'About')
+        self.assertEqual(self.organization.updated_by, self.user)
+
+    @patch('core.services.storages.cloud.aws.S3.remove')
+    @patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=lambda data, name, *_: name)
+    def test_post_200_gives_each_upload_a_new_name_and_deletes_the_replaced_file(self, upload_mock, remove_mock):
+        self.assertEqual(self.post({'base64': self.IMAGE, 'name': 'banner.png'}).status_code, 200)
+        remove_mock.assert_not_called()
+        self.assertEqual(self.post({'base64': self.IMAGE, 'name': 'banner.png'}).status_code, 200)
+
+        first, second = [call[0][1] for call in upload_mock.call_args_list]
+        self.assertNotEqual(first, second)
+        remove_mock.assert_called_once_with(first)
+        self.organization.refresh_from_db()
+        self.assertTrue(self.organization.overview['background']['image'].endswith(second))
+
+    @patch('core.services.storages.cloud.aws.S3.remove')
+    @patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=lambda data, name, *_: name)
+    def test_post_200_deletes_no_file_the_organization_did_not_upload(self, _, remove_mock):
+        service = get_export_service()
+        for previous in (
+                f'https://example.com/orgs/org-1/banner/{self.FILE}', ['not-an-address'],
+                service.public_url_for(f'orgs/org-2/banner/{self.FILE}'),
+                service.public_url_for(f'orgs/org-1/banner/../../org-2/banner/{self.FILE}'),
+                service.public_url_for('orgs/org-1/banner/../logo.png'),
+                service.public_url_for(f'orgs/org-1/banner/{self.FILE}\n')):
+            with self.subTest(previous=previous):
+                self.organization.set_banner_image(previous)
+                self.assertEqual(self.post({'base64': self.IMAGE}).status_code, 200)
+
+        remove_mock.assert_not_called()
+
+    @patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=lambda data, name, *_: name)
+    def test_post_200_each_image_type(self, upload_base64_mock):
+        for data_type, content, extension in (
+                ('image/png', self.PNG, 'png'), ('image/jpeg', b'\xff\xd8\xff\xe0', 'jpg'),
+                ('image/gif', b'GIF87a', 'gif'), ('image/gif', b'GIF89a', 'gif')):
+            with self.subTest(content=content), patch('core.services.storages.cloud.aws.S3.remove'):
+                self.assertEqual(self.post({'base64': to_data_url(content, data_type)}).status_code, 200)
+                self.assertTrue(upload_base64_mock.call_args[0][1].endswith(f'.{extension}'))
+
+    @patch('core.services.storages.cloud.aws.S3.upload_base64')
+    def test_post_400(self, upload_base64_mock):
+        for data in (
+                None, '', 1, ['a'], {'a': 'b'}, 'not-a-data-url', 'data:image/png;base64,', 'data:image/png;base64,a',
+                'data:image/png;base64,é', self.IMAGE + ';base64,aGVsbG8=', to_data_url(b'<html></html>'),
+                to_data_url(self.PNG, 'image/jpeg'), to_data_url(b'<svg></svg>', 'image/svg+xml')):
+            with self.subTest(data=data):
+                response = self.post({'base64': data})
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data, {'base64': [BANNER_INVALID]})
+        for body in ({}, [], [self.IMAGE], self.IMAGE, 1):
+            with self.subTest(body=body):
+                self.assertEqual(self.post(body).status_code, 400)
+
+        upload_base64_mock.assert_not_called()
+
+    @patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=lambda data, name, *_: name)
+    def test_post_400_too_large(self, upload_base64_mock):
+        largest = self.PNG.ljust(2 * 1024 * 1024, b'.')
+
+        response = self.post({'base64': to_data_url(largest + b'.')})
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data, {'base64': ['The image is too large. The limit is 2 MB.']})
+        upload_base64_mock.assert_not_called()
+        self.assertEqual(self.post({'base64': to_data_url(largest)}).status_code, 200)
+
+    def test_the_size_is_decided_before_decoding(self):
+        limit = 2 * 1024 * 1024
+        for size in (limit - 2, limit - 1, limit):
+            self.assertIsNone(Organization.validate_banner_data(to_data_url(self.PNG.ljust(size, b'.'))))
+        too_large = [to_data_url(self.PNG.ljust(size, b'.')) for size in (limit + 1, limit + 2, limit + 3)]
+        with patch('core.orgs.models.base64.b64decode') as decode_mock:
+            for data in too_large:
+                self.assertEqual(Organization.validate_banner_data(data), BANNER_TOO_LARGE)
+        decode_mock.assert_not_called()
+
+    def test_post_403(self):
+        response = self.post({'base64': self.IMAGE}, UserProfileFactory().get_token())
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_post_403_member(self):
+        member = UserProfileFactory()
+        self.organization.set_member_role(member, ROLE_MEMBER)
+
+        response = self.post({'base64': self.IMAGE}, member.get_token())
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_post_401(self):
+        response = self.post({'base64': self.IMAGE}, '')
+
+        self.assertEqual(response.status_code, 401)
+
+    @patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=lambda data, name, *_: name)
+    def test_post_200_staff(self, _):
+        superuser = UserProfile.objects.get(is_superuser=True)
+
+        response = self.post({'base64': self.IMAGE}, superuser.get_token())
+
+        self.assertEqual(response.status_code, 200)
+
+    @patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=lambda data, name, *_: name)
+    def test_post_200_whatever_the_overview_holds(self, _):
+        for overview in ({}, [], 'text', {'background': None}, {'background': 'blue'}):
+            with self.subTest(overview=overview):
+                self.organization.overview = overview
+                self.organization.save()
+
+                response = self.post({'base64': self.IMAGE})
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(list(response.data['overview']), ['background'])
+                self.assertEqual(list(response.data['overview']['background']), ['image'])
+
+    @patch('core.services.storages.cloud.aws.S3.remove')
+    def test_delete_204(self, remove_mock):
+        self.organization.set_banner_image(get_export_service().public_url_for(f'orgs/org-1/banner/{self.FILE}'))
+
+        response = self.client.delete(
+            self.organization.uri + 'banner/',
+            HTTP_AUTHORIZATION='Token ' + self.token,
+            format='json'
+        )
+
+        self.assertEqual(response.status_code, 204)
+        self.organization.refresh_from_db()
+        self.assertEqual(self.organization.overview, {'background': {'color': '#fff'}, 'foo': 'bar'})
+        remove_mock.assert_called_once_with(f'orgs/org-1/banner/{self.FILE}')
+
+    @patch('core.services.storages.cloud.aws.S3.remove', side_effect=Exception('storage is down'))
+    @patch('core.services.storages.cloud.aws.S3.upload_base64', side_effect=lambda data, name, *_: name)
+    def test_a_file_that_cannot_be_deleted_does_not_fail_the_request(self, _, remove_mock):
+        self.post({'base64': self.IMAGE})
+
+        with self.assertLogs('oclapi', level='WARNING'):
+            self.assertEqual(self.post({'base64': self.IMAGE}).status_code, 200)
+            response = self.client.delete(
+                self.organization.uri + 'banner/', HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+        self.assertEqual(response.status_code, 204)
+        self.assertEqual(remove_mock.call_count, 2)
+        self.organization.refresh_from_db()
+        self.assertEqual(self.organization.overview, {'background': {'color': '#fff'}, 'foo': 'bar'})
+
+    @patch('core.orgs.models.get_export_service', side_effect=Exception('storage is down'))
+    def test_a_banner_can_be_removed_while_storage_is_down(self, _):
+        self.organization.set_banner_image(f'http://foo/{self.FILE}')
+
+        with self.assertLogs('oclapi', level='WARNING'):
+            response = self.client.delete(
+                self.organization.uri + 'banner/', HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+        self.assertEqual(response.status_code, 204)
+        self.organization.refresh_from_db()
+        self.assertEqual(self.organization.overview, {'background': {'color': '#fff'}, 'foo': 'bar'})
+
+    def test_delete_204_without_a_banner_changes_nothing(self):
+        for overview in (
+                {}, [], {'background': None}, {'background': 'blue', 'foo': 'bar'}, {'background': {'image': ''}}):
+            with self.subTest(overview=overview):
+                self.organization.overview = overview
+                self.organization.save()
+
+                response = self.client.delete(
+                    self.organization.uri + 'banner/', HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+
+                self.assertEqual(response.status_code, 204)
+                self.organization.refresh_from_db()
+                self.assertEqual(self.organization.overview, overview)
+
+    def test_delete_204_only_image(self):
+        self.organization.overview = {}
+        self.organization.save()
+        self.organization.set_banner_image('http://foo/bar.png')
+
+        response = self.client.delete(
+            self.organization.uri + 'banner/',
+            HTTP_AUTHORIZATION='Token ' + self.token,
+            format='json'
+        )
+
+        self.assertEqual(response.status_code, 204)
+        self.organization.refresh_from_db()
+        self.assertEqual(self.organization.overview, {})
+
+    def test_delete_403(self):
+        response = self.client.delete(
+            self.organization.uri + 'banner/',
+            HTTP_AUTHORIZATION='Token ' + UserProfileFactory().get_token(),
+            format='json'
+        )
+
+        self.assertEqual(response.status_code, 403)
 
 
 class OrganizationOverviewViewTest(OCLAPITestCase):

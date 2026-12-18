@@ -7,6 +7,7 @@ from rest_framework.fields import CharField, DateField, SerializerMethodField, C
 
 from core.code_systems.serializers import CodeSystemConceptSerializer, TextField
 from core.collections.models import Collection, CollectionReference
+from core.collections.evaluation import ExpansionEvaluation
 from core.collections.parsers import CollectionReferenceParser
 from core.collections.serializers import CollectionCreateOrUpdateSerializer
 from core.common.constants import HEAD
@@ -82,13 +83,14 @@ class ComposeValueSetField(serializers.Field):
 
     def to_internal_value(self, data):
         references = []
+        evaluation = ExpansionEvaluation()  # one default for all of them, so OCL's toggle is read once
         for include in data.get('include', []):
             include.update({'transform': 'resourceversions'})
-            references += self.transform_to_ref(include)
+            references += self.transform_to_ref(include, evaluation)
         for exclude in data.get('exclude', []):
             exclude.update({'transform': 'resourceversions'})
             exclude.update({'include': False})
-            references += self.transform_to_ref(exclude)
+            references += self.transform_to_ref(exclude, evaluation)
         if references:
             res = {'references': references}
             if 'lockedDate' in data:
@@ -97,8 +99,8 @@ class ComposeValueSetField(serializers.Field):
         return {}
 
     @staticmethod
-    def transform_to_ref(include):
-        parser = CollectionReferenceParser(expression=include)
+    def transform_to_ref(include, evaluation=None):
+        parser = CollectionReferenceParser(expression=include, evaluation=evaluation)
         parser.parse()
         parser.to_reference_structure()
         refs = parser.to_objects()

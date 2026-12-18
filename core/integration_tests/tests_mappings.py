@@ -1,6 +1,12 @@
+from io import StringIO
+from urllib.parse import quote
+from uuid import uuid4
+
 from django.core.cache import cache
+from django.core.management import call_command
 from django.db.models import F
 from django.test import override_settings, tag
+from elasticsearch_dsl.connections import connections
 from rest_framework.exceptions import ErrorDetail
 
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
@@ -880,6 +886,111 @@ class MappingRetrieveUpdateDestroyViewTest(OCLAPITestCase):
         self.assertFalse(Mapping.objects.filter(id=self.mapping.id).exists())
 
 
+class MappingSavedNameTest(OCLAPITestCase):
+    """The name saved on a mapping for a concept is that concept's: it goes when that end becomes another one's."""
+    def setUp(self):
+        super().setUp()
+        self.user = UserProfileFactory()
+        self.source, self.other_source = [UserSourceFactory(user=self.user) for _ in range(2)]
+        self.from_concept, self.concept, self.other_concept = [
+            ConceptFactory(parent=source) for source in (self.source, self.other_source, self.source)]
+        response = self.send('post', self.source.mappings_url, {
+            'map_type': 'SAME-AS', 'from_concept_url': self.from_concept.uri, 'to_concept_url': self.concept.uri,
+            'from_concept_name': 'From label', 'to_concept_name': 'Label'})
+        self.assertEqual(response.status_code, 201, response.data)
+        self.mapping = Mapping.objects.get(uri=response.data['url'])
+
+    def send(self, method, url, data):
+        return getattr(self.client, method)(url, data, HTTP_AUTHORIZATION=f'Token {self.user.get_token()}')
+
+    def update(self, **data):
+        response = self.send('put', self.mapping.uri, {'update_comment': 'Changed', **data})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['from_concept_name'], 'From label')
+        return response.data['to_concept_name']
+
+    def test_an_update_that_moves_the_mapping_drops_it(self):
+        for data, name in [
+                ({'map_type': 'BROADER-THAN'}, 'Label'),
+                ({'map_type': 'SAME-AS', 'to_concept_url': self.concept.uri}, 'Label'),
+                ({'map_type': 'NARROWER-THAN', 'to_source_url': self.other_source.uri,
+                  'to_concept_code': self.concept.mnemonic}, 'Label'),
+                ({'to_concept_url': self.other_concept.uri}, None),
+                ({'to_concept_url': self.concept.uri, 'to_concept_name': 'New label'}, 'New label'),
+                ({'to_concept_code': 'X'}, None),
+                ({'to_concept_url': f'{self.other_source.uri}concepts/Y/', 'to_concept_name': 'Of Y'}, 'Of Y'),
+                ({'to_concept_url': f'{self.source.uri}concepts/Y/'}, None)]:
+            with self.subTest(data=data):
+                self.assertEqual(self.update(**data), name)
+        self.assertEqual(
+            list(self.mapping.versions.order_by('id').values_list('to_concept_name', flat=True))[:4], ['Label'] * 4)
+
+    def test_a_mapping_whose_saved_source_url_is_another_or_missing(self):
+        """As a clone's was, and some old mappings' are: the linked concepts decide."""
+        same_code = ConceptFactory(parent=self.source, mnemonic=self.concept.mnemonic)
+        for url, concept, name in [
+                ('/orgs/origin/sources/S/', self.concept, 'Label'), (None, self.concept, 'Label'),
+                (None, same_code, None)]:
+            with self.subTest(url=url, concept=concept.uri):
+                Mapping.objects.filter(id=self.mapping.id).update(
+                    to_source_url=url, to_concept=self.concept, to_concept_name='Label')
+                self.assertEqual(self.update(to_concept_url=concept.uri, external_id=f'{url} {concept.id}'), name)
+
+    def test_concepts_ocl_does_not_have(self):
+        url = '/orgs/elsewhere/sources/S'
+        self.assertEqual(self.update(to_source_url=f'{url}/v1/', to_concept_code='A+', to_concept_name='Of A'), 'Of A')
+        for index, (source_url, code) in enumerate([(url, 'A+'), (f'{url}/', 'A%2B'), (f'{url}/v1', 'A+')]):
+            with self.subTest(source_url=source_url, code=code):  # other spellings of the same
+                self.assertEqual(
+                    self.update(to_source_url=source_url, to_concept_code=code, external_id=str(index)), 'Of A')
+        self.assertIsNone(self.update(to_source_url=f'{url}2', to_concept_code='A+'))
+
+    def test_spellings_of_a_code(self):
+        url = '/orgs/elsewhere/sources/S/'
+        for stored, sent, name in [
+                ('A+', 'A+', 'Of A'), ('A+', 'A%2B', 'Of A'), ('A%2B', 'A+', 'Of A'),
+                ('A+B', 'A B', 'Of A'), ('A%20B', 'A B', 'Of A'), ('A+', 'A', None), ('A+B', 'AB', None)]:
+            with self.subTest(stored=stored, sent=sent):
+                Mapping.objects.filter(id=self.mapping.id).update(
+                    to_concept=None, to_concept_code=stored, to_concept_name='Of A', to_source_url=url)
+                self.assertEqual(self.update(
+                    to_source_url=url, to_concept_code=sent, external_id=f'{stored} {sent}'), name)
+
+    def test_two_concepts_whose_codes_read_the_same(self):
+        concepts = [ConceptFactory(parent=self.source, mnemonic=mnemonic) for mnemonic in ('A%2fB', 'A%2FB')]
+        self.assertEqual(self.update(to_concept_url=concepts[0].uri, to_concept_name='First'), 'First')
+        self.assertIsNone(self.update(to_concept_url=concepts[1].uri, map_type='NARROWER-THAN'))
+
+    def test_from_one_ocl_does_not_have_to_one_it_has_with_the_same_code(self):
+        url, code = '/orgs/elsewhere/sources/S/', self.concept.mnemonic
+        self.assertEqual(self.update(to_source_url=url, to_concept_code=code, to_concept_name='Elsewhere'), 'Elsewhere')
+        self.assertIsNone(self.update(to_source_url=url, to_concept_url=self.concept.uri))
+        self.assertEqual(self.update(to_concept_url=self.concept.uri, to_concept_name='Label'), 'Label')
+        Mapping.objects.filter(id=self.mapping.id).update(to_source_url=None)
+        self.assertIsNone(self.update(to_concept_url=f'{url}concepts/{code}/'))
+
+    def test_a_source_that_s_in_ocl_since(self):
+        url = 'https://terms.org'
+        self.assertEqual(self.update(to_source_url=url, to_concept_code='A', to_concept_name='Of A'), 'Of A')
+        source = UserSourceFactory(user=self.user, canonical_url=url)
+        GlobalURLRegistryFactory(url=url, namespace=self.user.uri)
+        concept = ConceptFactory(parent=source, mnemonic='A')
+        self.assertEqual(self.update(to_concept_url=concept.uri), 'Of A')
+
+    def test_the_other_end(self):
+        response = self.send('put', self.mapping.uri, {
+            'from_concept_url': self.other_concept.uri, 'update_comment': 'Changed'})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual((response.data['from_concept_name'], response.data['to_concept_name']), (None, 'Label'))
+
+    def test_a_new_mapping_has_the_name_it_was_sent(self):
+        response = self.send('post', self.source.mappings_url, {
+            'map_type': 'NARROWER-THAN', 'from_concept_url': self.from_concept.uri,
+            'to_concept_url': self.concept.uri, 'to_concept_code': 'X', 'to_concept_name': 'As sent'})
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['to_concept_name'], 'As sent')
+
+
 class MappingVersionsViewTest(OCLAPITestCase):
     def setUp(self):
         super().setUp()
@@ -1252,3 +1363,140 @@ class MappingListQueryCountTest(SourceChildListQueryCountMixin, OCLAPITestCase):
         for mapping in mappings:
             mapping.set_checksums()  # a GET calculates and saves missing checksums, one row at a time
         self.set_released_versions(mappings)
+
+
+@tag('es')
+class MappingConceptCodeFilterTest(OCLAPITestCase):
+    """to_concept / from_concept filters match the whole code, in any case, and never a word of the name."""
+
+    def setUp(self):
+        super().setUp()
+        # a source of its own per test: docs of earlier tests stay in the index
+        self.source = OrganizationSourceFactory(mnemonic=f'CodeFilter{uuid4().hex[:12]}')
+        self.from_concept = ConceptFactory(parent=self.source, mnemonic='140987')
+        self.codes = ['BA00.Z', '2345-7', '8500/3', 'E11.9', '1234']
+        for code in self.codes:
+            MappingFactory(
+                parent=self.source, from_concept=self.from_concept, from_source=self.source,
+                from_concept_code='140987', to_concept=None, to_concept_code=code,
+                to_concept_name='Essential hypertension', to_source_url='/orgs/WHO/sources/ICD-11-WHO/')
+        MappingDocument().update(Mapping.objects.filter(parent=self.source))
+
+    def get_to_codes(self, query):
+        response = self.client.get(self.source.mappings_url + query)
+        self.assertEqual(response.status_code, 200)
+        return sorted(data['to_concept_code'] for data in response.data)
+
+    def test_to_concept_matches_whole_code_in_any_case(self):
+        for code in self.codes:
+            self.assertEqual(self.get_to_codes(f'?to_concept={code}'), [code])
+            self.assertEqual(self.get_to_codes(f'?to_concept={code.lower()}'), [code])
+
+    def test_to_concept_does_not_match_part_of_code_or_name(self):
+        self.assertEqual(self.get_to_codes('?to_concept=BA00'), [])
+        self.assertEqual(self.get_to_codes('?to_concept=hypertension'), [])
+
+    def test_to_concept_multiple_negated_and_prefix(self):
+        self.assertEqual(self.get_to_codes('?to_concept=ba00.z,8500/3'), ['8500/3', 'BA00.Z'])
+        self.assertEqual(self.get_to_codes('?to_concept=!BA00.Z'), ['1234', '2345-7', '8500/3', 'E11.9'])
+        self.assertEqual(self.get_to_codes('?to_concept=ba00*'), ['BA00.Z'])
+
+    def test_from_concept(self):
+        self.assertEqual(len(self.get_to_codes('?from_concept=140987')), 5)
+        self.assertEqual(self.get_to_codes('?from_concept=hypertension'), [])
+
+    def test_code_created_through_api_matches_as_returned(self):
+        user = UserProfile.objects.filter(is_superuser=True).first()
+        # the API stores codes URL-encoded and returns them decoded: input 'QA%252FB' reads 'QA%2FB'
+        returned = {
+            '6C44/Z': '6C44/Z', 'XA&B': 'XA&B', 'QA/B': 'QA/B', 'QA%252FB': 'QA%2FB', 'CAFÉ': 'CAFÉ', 'ΟΣ': 'ΟΣ'}
+        for code, returned_code in returned.items():
+            response = self.client.post(
+                self.source.mappings_url,
+                {'map_type': 'same as', 'from_concept_url': self.from_concept.uri, 'to_concept_code': code,
+                 'to_source_url': '/orgs/WHO/sources/ICD-11-WHO/'},
+                HTTP_AUTHORIZATION='Token ' + user.get_token(), format='json')
+            self.assertEqual(response.status_code, 201)
+            self.assertEqual(response.data['to_concept_code'], returned_code)
+
+        for code in returned.values():
+            self.assertEqual(self.get_to_codes(f'?to_concept={quote(code)}'), [code])  # copied as returned
+        for code in ['6c44/z', 'xa&b', 'qa/b', 'qa%2fb', 'café', 'οσ']:
+            self.assertEqual(len(self.get_to_codes(f'?to_concept={quote(code)}')), 1, code)
+        self.assertEqual(self.get_to_codes(f'?to_concept={quote("QA%")}*'), ['QA%2FB'])  # a literal % prefix
+        self.assertEqual(self.get_to_codes(f'?to_concept={quote("qa/")}*'), ['QA/B'])
+
+    def test_unfilled_docs_fall_back_until_filled(self):
+        es = connections.get_connection()
+        es.indices.refresh(index='mappings')
+        es.update_by_query(
+            index='mappings', query={'term': {'source': self.source.mnemonic.lower()}}, refresh=True,
+            script={'source': "ctx._source.remove('to_concept_code'); ctx._source.remove('from_concept_code')"})
+
+        self.assertEqual(self.get_to_codes('?to_concept=1234'), ['1234'])  # matched as before
+        self.assertEqual(self.get_to_codes('?to_concept=BA00.Z'), [])
+
+        call_command('mapping_concept_code_fields', fill=True, source=[self.source.uri], stdout=StringIO())
+
+        self.assertEqual(self.get_to_codes('?to_concept=BA00.Z'), ['BA00.Z'])
+        self.assertEqual(self.get_to_codes('?to_concept=ba00.z'), ['BA00.Z'])
+        self.assertEqual(self.get_to_codes('?to_concept=8500/3'), ['8500/3'])
+        self.assertEqual(len(self.get_to_codes('?from_concept=140987')), 5)
+
+    def test_fill_stays_in_source_namespace_and_marks_docs_without_code(self):
+        user_source = UserSourceFactory(
+            mnemonic=self.source.mnemonic, user=UserProfileFactory(username=self.source.parent.mnemonic))
+        user_concept = ConceptFactory(parent=user_source, mnemonic='1')
+        user_mapping = MappingFactory(
+            parent=user_source, from_concept=user_concept, from_source=user_source, from_concept_code='1',
+            to_concept=None, to_concept_code='BA00.Z', to_source_url='/orgs/WHO/sources/ICD-11-WHO/')
+        no_code = MappingFactory(
+            parent=self.source, from_concept=self.from_concept, from_source=self.source, from_concept_code='140987',
+            to_concept=None, to_concept_code=None, to_concept_name='Essential hypertension',
+            to_source_url='/orgs/WHO/sources/ICD-11-WHO/')
+        MappingDocument().update(Mapping.objects.filter(id__in=[user_mapping.id, no_code.id]))
+        es = connections.get_connection()
+        es.indices.refresh(index='mappings')
+        es.update_by_query(
+            index='mappings', query={'term': {'source': self.source.mnemonic.lower()}}, refresh=True,
+            script={'source': "ctx._source.remove('to_concept_code'); ctx._source.remove('from_concept_code')"})
+
+        def unfilled(mapping_id):
+            return es.count(index='mappings', query={'bool': {
+                'filter': [{'term': {'_id': str(mapping_id)}}],
+                'must_not': [{'exists': {'field': 'to_concept_code'}}]}})['count']
+
+        out = StringIO()
+        call_command('mapping_concept_code_fields', fill=True, source=[self.source.uri], stdout=out)
+
+        self.assertRegex(
+            out.getvalue(), r'[1-9]\d* docs filled in .*, 0 changed meanwhile, 0 failures, 0 of other sources')
+        self.assertEqual(unfilled(user_mapping.id), 1)  # the user's source of the same names is left alone
+        self.assertEqual(unfilled(no_code.id), 0)
+        self.assertEqual(self.get_to_codes('?to_concept=hypertension'), [])
+
+        out = StringIO()
+        call_command('mapping_concept_code_fields', fill=True, source=[self.source.uri], stdout=out)
+        self.assertIn(' 0 docs filled', out.getvalue())
+
+    def test_fill_leaves_source_whose_name_differs_only_in_case(self):
+        other = OrganizationSourceFactory(mnemonic=self.source.mnemonic.lower(), organization=self.source.parent)
+        other_concept = ConceptFactory(parent=other, mnemonic='1')
+        other_mapping = MappingFactory(
+            parent=other, from_concept=other_concept, from_source=other, from_concept_code='1',
+            to_concept=None, to_concept_code='BA00.Z', to_source_url='/orgs/WHO/sources/ICD-11-WHO/')
+        MappingDocument().update(Mapping.objects.filter(id=other_mapping.id))
+        es = connections.get_connection()
+        es.indices.refresh(index='mappings')
+        es.update_by_query(
+            index='mappings', query={'term': {'source': self.source.mnemonic.lower()}}, refresh=True,
+            script={'source': "ctx._source.remove('to_concept_code'); ctx._source.remove('from_concept_code')"})
+
+        out = StringIO()
+        call_command('mapping_concept_code_fields', fill=True, source=[self.source.uri], stdout=out)
+
+        self.assertRegex(out.getvalue(), r'0 failures, [1-9]\d* of other sources left as is')
+        self.assertEqual(es.count(index='mappings', query={'bool': {
+            'filter': [{'term': {'_id': str(other_mapping.id)}}],
+            'must_not': [{'exists': {'field': 'to_concept_code'}}]}})['count'], 1)
+        self.assertEqual(self.get_to_codes('?to_concept=BA00.Z'), ['BA00.Z'])

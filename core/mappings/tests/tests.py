@@ -1,10 +1,10 @@
 from io import StringIO
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 from uuid import UUID
 
 import factory
 from django.core.exceptions import ValidationError
-from django.core.management import call_command
+from django.core.management import call_command, CommandError
 
 from core.common.constants import HEAD, OPENMRS_VALIDATION_SCHEMA
 from core.common.tests import OCLTestCase
@@ -157,6 +157,26 @@ class MappingTest(OCLTestCase):
             Mapping(parent=Source(user=user), uri='/users/user/sources/source/mappings/m1/').owner_type,
             'User'
         )
+
+    def test_persist_new_never_takes_the_id_of_a_row(self):
+        other = MappingFactory().versioned_object
+        source = OrganizationSourceFactory()
+        concept = ConceptFactory(parent=source)
+        rows = Mapping.objects.filter(versioned_object_id=other.id).order_by('id')
+        other_rows = list(rows.values())
+        self.assertEqual(len(other_rows), 2)
+
+        for key in ('id', 'pk'):
+            for map_type in (None, f'Same As {key}'):
+                with self.subTest(key=key, is_valid=bool(map_type)):
+                    mapping = Mapping.persist_new({
+                        key: other.id, 'map_type': map_type, 'parent_id': source.id,
+                        'from_concept_url': concept.uri, 'to_concept_url': concept.uri,
+                    }, source.created_by)
+
+                    self.assertEqual(bool(mapping.errors), not map_type)
+                    self.assertNotEqual(mapping.id, other.id)
+                    self.assertEqual(list(rows.values()), other_rows)
 
     def test_persist_new(self):
         source = OrganizationSourceFactory(version=HEAD)
@@ -449,7 +469,7 @@ class MappingTest(OCLTestCase):
         }, source.created_by)
         rows = Mapping.objects.filter(versioned_object_id=mapping.id)
 
-        for action in ('edit', 'retire'):
+        for action in ('edit', 'retire', 'unretire'):
             rows.update(_index=False)  # as bulk imports leave them
             mapping.refresh_from_db()
             prev_latest = mapping.get_latest_version()
@@ -461,7 +481,7 @@ class MappingTest(OCLTestCase):
                     new_version.extras = {'foo': 'bar'}
                     self.assertEqual(new_version.save_as_new_version(mapping.created_by), {})
                 else:
-                    self.assertEqual(mapping.retire(mapping.created_by), {})
+                    self.assertEqual(getattr(mapping, action)(mapping.created_by), {})
 
             prev_latest.refresh_from_db()
             latest = mapping.get_latest_version()
@@ -470,9 +490,9 @@ class MappingTest(OCLTestCase):
             self.assertTrue(prev_latest._index)
             self.assertFalse(prev_latest.is_latest_version)
             self.assertEqual(
-                {call.args[0].id for call in index_mock.call_args_list}, {latest.id, prev_latest.id})
+                {call.args[0].id for call in index_mock.call_args_list}, {latest.id, prev_latest.id, mapping.id})
 
-        self.assertTrue(mapping.get_latest_version().retired)
+        self.assertFalse(mapping.get_latest_version().retired)
 
     def test_get_serializer_class(self):
         self.assertEqual(Mapping.get_serializer_class(), MappingListSerializer)
@@ -552,3 +572,162 @@ class OpenMRSMappingValidatorTest(OCLTestCase):
             parent=source, to_concept=concept1, from_concept=concept2, map_type='Q-AND-A', external_id='1'*36)
         mapping.populate_fields_from_relations({})
         mapping.clean()
+
+
+class MappingConceptCodeFilterQueryTest(OCLTestCase):
+    @staticmethod
+    def get_criterion(params):
+        from rest_framework.request import Request  # pylint: disable=import-outside-toplevel
+        from rest_framework.test import APIRequestFactory  # pylint: disable=import-outside-toplevel
+        from core.mappings.views import MappingListView  # pylint: disable=import-outside-toplevel
+        view = MappingListView()
+        view.request = Request(APIRequestFactory().get('/mappings/'))
+        view.kwargs = {}
+        return view.get_faceted_criterion(params=params).to_dict()
+
+    @staticmethod
+    def with_fallback(code_queries, old_query, code_field):
+        return {'bool': {'should': [{'bool': {'should': [
+            *code_queries,
+            {'bool': {'must': [old_query], 'must_not': [{'exists': {'field': code_field}}]}}
+        ]}}]}}
+
+    def test_filter_queries_lowercased_code_keyword_falling_back_on_unfilled_docs(self):
+        self.assertEqual(
+            self.get_criterion({'to_concept': 'BA00.Z'}),
+            self.with_fallback(
+                [{'term': {'to_concept_code': 'BA00.Z'}}], {'term': {'to_concept': 'BA00.Z'}}, 'to_concept_code')
+        )
+        self.assertEqual(  # as the API returns it, which the field holds
+            self.get_criterion({'from_concept': '8500/3'}),
+            self.with_fallback(
+                [{'term': {'from_concept_code': '8500/3'}}], {'term': {'from_concept': '8500/3'}}, 'from_concept_code')
+        )
+        self.assertEqual(  # a literal escape in the code returned stays literal
+            self.get_criterion({'to_concept': 'QA%2FB'}),
+            self.with_fallback(
+                [{'term': {'to_concept_code': 'QA%2FB'}}], {'term': {'to_concept': 'QA%2FB'}}, 'to_concept_code')
+        )
+        self.assertEqual(  # as given: ES lowercases it as it lowercased the code (Python would make ΟΣ 'ος')
+            self.get_criterion({'to_concept': 'ΟΣ'}),
+            self.with_fallback([{'term': {'to_concept_code': 'ΟΣ'}}], {'term': {'to_concept': 'ΟΣ'}}, 'to_concept_code')
+        )
+        self.assertEqual(
+            self.get_criterion({'to_concept': 'QA%*'}),
+            self.with_fallback(
+                [{'regexp': {'to_concept_code': {'value': 'QA%.*'}}}], {'regexp': {'to_concept': {'value': 'QA%.*'}}},
+                'to_concept_code')
+        )
+
+    def test_other_filters_unchanged(self):
+        self.assertEqual(
+            self.get_criterion({'map_type': 'SAME-AS'}),
+            {'bool': {'should': [{'term': {'map_type': 'SAME-AS'}}]}}
+        )
+
+    def test_document_holds_codes_as_the_api_returns_them(self):
+        self.assertEqual(MappingDocument.get_code_filter_value('CAF%C3%89'), 'CAFÉ')
+        self.assertEqual(MappingDocument.get_code_filter_value('QA%252FB'), 'QA%2FB')
+        self.assertEqual(MappingDocument.get_code_filter_value('8500/3'), '8500/3')
+        self.assertEqual(MappingDocument.get_code_filter_value(None), '')
+
+
+class MappingConceptCodeFieldsCommandTest(OCLTestCase):
+    command = 'core.mappings.management.commands.mapping_concept_code_fields'
+    expected = {
+        'from_concept_code': {'type': 'keyword', 'normalizer': 'lowercase'},
+        'to_concept_code': {'type': 'keyword', 'normalizer': 'lowercase'},
+    }
+
+    @staticmethod
+    def hit(_id, to_concept, owner='CIEL', source='CIEL', owner_type='Organization'):
+        return {
+            '_index': 'mappings-1', '_id': _id, '_seq_no': 7, '_primary_term': 1,
+            '_source': {'from_concept': ['140987', 'Hypertension'], 'to_concept': to_concept,
+                        'owner_type': owner_type, 'owner': owner, 'source': source}
+        }
+
+    def call(self, es, properties=None, hits=(), results=None, **options):  # pylint: disable=too-many-arguments
+        es.indices.get_mapping.return_value = {
+            'mappings-index': {'mappings': {'properties': self.expected if properties is None else properties}}}
+        written = []
+
+        def bulk(_es, actions, **kwargs):
+            written.append(kwargs)
+            written.extend(actions)
+            return results if results is not None else [(True, {}) for _ in written[1:]]
+
+        out = StringIO()
+        with patch(f'{self.command}.connections') as connections, \
+                patch(f'{self.command}.scan', return_value=iter(hits)) as scan, \
+                patch(f'{self.command}.parallel_bulk', side_effect=bulk):
+            connections.get_connection.return_value = es
+            call_command('mapping_concept_code_fields', stdout=out, stderr=StringIO(), **options)
+        return out.getvalue(), scan, written
+
+    def test_adds_and_checks_the_fields(self):
+        es = Mock()
+        out, scan, _ = self.call(es)
+        es.indices.put_mapping.assert_called_once_with(index='mappings', properties=self.expected)
+        scan.assert_not_called()
+        self.assertIn('mappings: to_concept_code ok', out)
+
+    def test_check_changes_nothing_and_reports_a_missing_field(self):
+        es = Mock()
+        with self.assertRaisesRegex(CommandError, 'from_concept_code is missing'):
+            self.call(es, properties={}, check=True)
+        es.indices.put_mapping.assert_not_called()
+
+    def test_fill_writes_codes_as_the_api_returns_them(self):
+        es = Mock()
+        out, scan, written = self.call(es, fill=True, batch_size=500, threads=2, hits=[
+            self.hit('1', ['CAF%C3%89', 'Cafe']), self.hit('2', [None, 'Essential hypertension'])])
+
+        query = scan.call_args.kwargs['query']['query']
+        self.assertEqual(query['bool']['minimum_should_match'], 1)
+        self.assertNotIn('filter', query['bool'])
+        self.assertEqual((scan.call_args.kwargs['size'], scan.call_args.kwargs['seq_no_primary_term']), (500, True))
+        self.assertEqual(written[0]['thread_count'], 2)
+        self.assertEqual(written[1:], [
+            {'_op_type': 'update', '_index': 'mappings-1', '_id': '1', 'if_seq_no': 7, 'if_primary_term': 1,
+             'doc': {'from_concept_code': '140987', 'to_concept_code': 'CAFÉ'}},
+            {'_op_type': 'update', '_index': 'mappings-1', '_id': '2', 'if_seq_no': 7, 'if_primary_term': 1,
+             'doc': {'from_concept_code': '140987', 'to_concept_code': ''}},
+        ])
+        es.indices.refresh.assert_called_once_with(index='mappings')
+        self.assertIn('mappings: 2 docs filled', out)
+
+    def test_fill_narrowed_to_a_source_keeps_its_case(self):
+        source = OrganizationSourceFactory(mnemonic='CIEL', organization=OrganizationFactory(mnemonic='CIEL'))
+        es = Mock()
+        out, scan, written = self.call(es, fill=True, source=[source.uri], hits=[
+            self.hit('1', ['A', 'a']), self.hit('2', ['B', 'b'], source='ciel')])
+
+        self.assertEqual(scan.call_args.kwargs['query']['query']['bool']['filter'][0]['bool']['should'], [
+            {'bool': {'filter': [
+                {'term': {'owner_type': 'Organization'}}, {'term': {'owner': 'ciel'}}, {'term': {'source': 'ciel'}}
+            ]}}])
+        self.assertEqual([action['_id'] for action in written[1:]], ['1'])
+        self.assertIn('1 docs filled', out)
+        self.assertIn('1 of other sources left as is', out)
+
+    def test_fill_counts_docs_changed_meanwhile(self):
+        out, _, _ = self.call(Mock(), fill=True, hits=[self.hit('1', ['A', 'a'])], results=[
+            (True, {}), (False, {'update': {'status': 409}})])
+        self.assertIn('1 docs filled', out)
+        self.assertIn('1 changed meanwhile, 0 failures', out)
+
+    def test_fill_fails_when_a_write_fails(self):
+        with self.assertRaisesRegex(CommandError, '1 docs were not filled'):
+            self.call(Mock(), fill=True, hits=[self.hit('1', ['A', 'a'])], results=[
+                (True, {}), (False, {'update': {'status': 400}})])
+
+    def test_bad_options(self):
+        with self.assertRaisesRegex(CommandError, 'add --fill'):
+            call_command('mapping_concept_code_fields', source=['/orgs/CIEL/sources/CIEL/'], stdout=StringIO())
+        with self.assertRaisesRegex(CommandError, 'leave out --fill'):
+            call_command('mapping_concept_code_fields', check=True, fill=True, stdout=StringIO())
+        with self.assertRaisesRegex(CommandError, '1 or more'):
+            call_command('mapping_concept_code_fields', fill=True, threads=0, stdout=StringIO())
+        with self.assertRaisesRegex(CommandError, 'no such source'):
+            self.call(Mock(), fill=True, source=['/orgs/None/sources/None/'])

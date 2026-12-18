@@ -13,7 +13,7 @@ from core.common.constants import DEFAULT_ACCESS_TYPE, NAMESPACE_REGEX, HEAD, \
     INCLUDE_SUMMARY, INCLUDE_CLIENT_CONFIGS, INCLUDE_HIERARCHY_ROOT, INCLUDE_STATES, INCLUDE_TASKS, \
     INCLUDE_EXTERNAL_EXPORTS, INCLUDE_LATEST_RELEASED_VERSION, VERSION_EXPORT_EXCLUDED_FIELDS
 from core.common.serializers import AbstractRepoResourcesSerializer, AbstractResourceSerializer, PublicAccessField, \
-    RepoVerificationSerializerMixin, get_requester_context
+    RepoVerificationSerializerMixin, RequesterVersionsMixin, get_requester_context
 from core.common.utils import get_truthy_values
 from core.orgs.models import Organization
 from core.settings import DEFAULT_LOCALE
@@ -29,7 +29,8 @@ class SourceMinimalSerializer(AbstractResourceSerializer):
 
     class Meta:
         model = Source
-        fields = AbstractResourceSerializer.Meta.fields + ('id', 'url', 'type', 'name', 'description')
+        fields = AbstractResourceSerializer.Meta.fields + (
+            'id', 'url', 'type', 'name', 'description', 'public_access')
 
 
 class SourceVersionMinimalSerializer(ModelSerializer):
@@ -43,7 +44,7 @@ class SourceVersionMinimalSerializer(ModelSerializer):
         fields = ('id', 'version_url', 'type', 'short_code', 'released', 'description', 'name', 'version')
 
 
-class SourceListSerializer(AbstractResourceSerializer):
+class SourceListSerializer(RequesterVersionsMixin, AbstractResourceSerializer):
     type = CharField(source='resource_type')
     short_code = CharField(source='mnemonic')
     owner = CharField(source='parent_resource')
@@ -53,12 +54,14 @@ class SourceListSerializer(AbstractResourceSerializer):
     summary = SerializerMethodField()
     checksums = SerializerMethodField()
     latest_released_version = SerializerMethodField()
+    verified = SerializerMethodField()
 
     class Meta:
         model = Source
         fields = AbstractResourceSerializer.Meta.fields + (
             'short_code', 'name', 'url', 'owner', 'owner_type', 'owner_url', 'version', 'created_at', 'id',
-            'source_type', 'updated_at', 'canonical_url', 'summary', 'type', 'checksums', 'latest_released_version'
+            'source_type', 'updated_at', 'canonical_url', 'summary', 'type', 'checksums', 'latest_released_version',
+            'public_access', 'verified'
         )
 
     def __init__(self, *args, **kwargs):
@@ -74,6 +77,7 @@ class SourceListSerializer(AbstractResourceSerializer):
                 self.fields.pop('summary', None)
             if not self.include_latest_released_version:
                 self.fields.pop('latest_released_version', None)
+                self.fields.pop('verified', None)
         except:  # pylint: disable=bare-except
             pass
 
@@ -83,7 +87,7 @@ class SourceListSerializer(AbstractResourceSerializer):
         summary = None
 
         if self.include_summary:
-            summary = SourceSummarySerializer(obj).data
+            summary = SourceSummarySerializer(obj, context=self.context).data
 
         return summary
 
@@ -92,13 +96,8 @@ class SourceListSerializer(AbstractResourceSerializer):
     def get_checksums(obj):
         return obj.get_all_checksums()
 
-    def get_latest_released_version(self, obj):
-        return get(obj.get_latest_released_version(), 'version') if (
-                self.include_latest_released_version and obj.is_head
-        ) else None
 
-
-class SourceVersionListSerializer(ModelSerializer):
+class SourceVersionListSerializer(RequesterVersionsMixin, ModelSerializer):
     type = CharField(source='resource_version_type')
     short_code = CharField(source='mnemonic')
     owner = CharField(source='parent_resource')
@@ -107,7 +106,7 @@ class SourceVersionListSerializer(ModelSerializer):
     id = CharField(source='version')
     version_url = CharField(source='uri')
     url = CharField(source='versioned_object_url')
-    previous_version_url = CharField(source='prev_version_uri')
+    previous_version_url = SerializerMethodField()
     checksums = SerializerMethodField()
     external_exports = SerializerMethodField()
 
@@ -218,7 +217,9 @@ class SourceCreateOrUpdateSerializer(RepoVerificationSerializerMixin, ModelSeria
         return source
 
     def update(self, instance, validated_data):
+        was_verified = bool(instance.verification)
         if self.persist_verification_only(instance, validated_data):
+            instance.index_concepts_verified(was_verified, self.context['request'].user)
             return instance
 
         original_schema = instance.custom_validation_schema
@@ -229,6 +230,8 @@ class SourceCreateOrUpdateSerializer(RepoVerificationSerializerMixin, ModelSeria
         # read before a concurrent change
         errors = Source.persist_changes(source, user, original_schema, keep_access=keep_access)
         self._errors.update(errors)
+        if not errors:
+            source.index_concepts_verified(was_verified, user)
         return source
 
 
@@ -309,8 +312,8 @@ class SourceCreateSerializer(SourceCreateOrUpdateSerializer):
         return source
 
 
-class SourceSummarySerializer(ModelSerializer):
-    versions = IntegerField(source='num_versions')
+class SourceSummarySerializer(RequesterVersionsMixin, ModelSerializer):
+    versions = SerializerMethodField()
 
     class Meta:
         model = Source
@@ -331,7 +334,7 @@ class SourceSummaryDetailSerializer(SourceSummarySerializer):
 class AbstractSourceSummaryVerboseSerializer(ModelSerializer):
     concepts = JSONField(source='concepts_distribution')
     mappings = JSONField(source='mappings_distribution')
-    versions = JSONField(source='versions_distribution')
+    versions = SerializerMethodField()
     uuid = CharField(source='id')
 
     class Meta:
@@ -339,6 +342,9 @@ class AbstractSourceSummaryVerboseSerializer(ModelSerializer):
         fields = (
             'id', 'uuid', 'concepts', 'mappings', 'versions', 'default_locale', 'supported_locales'
         )
+
+    def get_versions(self, obj):
+        return obj.get_viewable_version_counts(self.context['request'].user)
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -481,7 +487,7 @@ class SourceDetailSerializer(SourceCreateOrUpdateSerializer, AbstractRepoResourc
         summary = None
 
         if self.include_summary:
-            summary = SourceSummarySerializer(obj).data
+            summary = SourceSummarySerializer(obj, context=self.context).data
 
         return summary
 
@@ -504,7 +510,8 @@ class SourceDetailSerializer(SourceCreateOrUpdateSerializer, AbstractRepoResourc
         return ret
 
 
-class SourceVersionDetailSerializer(SourceCreateOrUpdateSerializer, AbstractRepoResourcesSerializer):
+class SourceVersionDetailSerializer(
+        RequesterVersionsMixin, SourceCreateOrUpdateSerializer, AbstractRepoResourcesSerializer):
     type = CharField(source='resource_version_type')
     uuid = CharField(source='id')
     id = CharField(source='version')
@@ -521,7 +528,7 @@ class SourceVersionDetailSerializer(SourceCreateOrUpdateSerializer, AbstractRepo
     released = BooleanField(default=False)
     version_url = CharField(source='uri')
     url = CharField(source='versioned_object_url')
-    previous_version_url = CharField(source='prev_version_uri')
+    previous_version_url = SerializerMethodField()
     summary = SerializerMethodField()
     states = SerializerMethodField()
     tasks = SerializerMethodField()
@@ -613,6 +620,8 @@ class SourceVersionDetailSerializer(SourceCreateOrUpdateSerializer, AbstractRepo
 
 class SourceVersionExportSerializer(SourceVersionDetailSerializer):
     source = JSONField(source='snapshot')
+    # a file is a finished snapshot, though the export's own task is still tracked while it writes
+    is_processing = SerializerMethodField()
 
     class Meta:
         model = Source
@@ -621,3 +630,7 @@ class SourceVersionExportSerializer(SourceVersionDetailSerializer):
               if field not in VERSION_EXPORT_EXCLUDED_FIELDS),
             'source'
         )
+
+    @staticmethod
+    def get_is_processing(_):
+        return False

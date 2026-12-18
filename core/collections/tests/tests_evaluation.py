@@ -1,10 +1,12 @@
 import json
 import time
 from contextlib import nullcontext
+from io import StringIO
 
 from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied
+from django.core.management import call_command
 from django.db import connection, transaction, IntegrityError
 from django.db.models import F
 from django.test import override_settings
@@ -15,23 +17,26 @@ from mock import patch, PropertyMock, Mock
 from psycopg2 import sql as psycopg2_sql
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, REFERENCE_FOUND_NOTHING, \
-    REFERENCE_EXCLUDED_BY_PARAMETERS
+    REFERENCE_EXCLUDED_BY_PARAMETERS, RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE
 from core.collections.evaluation import ExpansionEvaluation, EvaluationTooCostly, EvaluationUnavailable, \
-    LINK_SEQUENCE_TABLES, link_sequence_usage, STATEMENT_TIMEOUT_MARGIN
+    LINK_SEQUENCE_TABLES, link_sequence_usage, STATEMENT_TIMEOUT_MARGIN, CodeReferenceBatch
 from core.collections.models import CollectionReference, Expansion, Collection, ExpansionTextFilterParameter
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
-from core.common.tasks import delete_s3_objects
+from core.common.tasks import delete_s3_objects, seed_children_to_new_version
 from core.common.tests import OCLTestCase, OCLAPITestCase
 from core.common.tests_side_effects import REFUSING_LOCMEM
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
 from core.mappings.tests.factories import MappingFactory
+from core.orgs.constants import ORG_OBJECT_TYPE
+from core.orgs.tests.factories import OrganizationFactory
 from core.side_effects import SideEffectRefused, current_deadline
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.toggles.models import Toggle
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
+from core.users.constants import USER_OBJECT_TYPE
 from core.users.tests.factories import UserProfileFactory
 
 CANONICAL = 'http://example.org/cs/acme'
@@ -73,6 +78,19 @@ class ExpansionEvaluationTest(OCLTestCase):
             self.assertTrue(evaluation.fhir_rules)
             self.assertTrue(evaluation.fhir_rules)
         toggle_get.assert_called_once_with(EXPANSION_FHIR_RULES_TOGGLE)
+
+    def test_the_toggle_ships_off_in_every_environment(self):
+        toggle = Toggle.objects.get(name=EXPANSION_FHIR_RULES_TOGGLE)  # as core/fixtures/toggles.json has it
+        self.assertTrue(toggle.is_active)
+        self.assertEqual([
+            env for env in ('dev', 'qa', 'demo', 'staging', 'who_staging', 'production') if getattr(toggle, env)], [])
+        self.assertFalse(ExpansionEvaluation().fhir_rules)
+
+    def test_a_dry_run_can_turn_the_toggle_on(self):
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        out = StringIO()
+        call_command('dry_run_expansions', expansion.uri, '--toggle', EXPANSION_FHIR_RULES_TOGGLE, stdout=out)
+        self.assertIn(f'{expansion.uri} (', out.getvalue())  # its report; a failure reads "<uri>: failed"
 
     def test_split_version(self):
         split = ExpansionEvaluation.split_version
@@ -489,11 +507,11 @@ class RequestTimeVisibilityTest(OCLTestCase):
             public_access=ACCESS_TYPE_NONE)
         self.v1_row = concept.get_latest_version()
         self.v1_row.sources.add(self.v1)
-        self.collection = OrganizationCollectionFactory()  # public, its references made by a member
+        # public, in the private source's organization, its references with no creator
+        self.collection = OrganizationCollectionFactory(organization=self.private.organization)
         for kwargs in ({'code': 'p'}, {'code': 'p', 'cascade': 'sourcetoconcepts'}):
             CollectionReference(
-                collection=self.collection, system=self.private.uri, expression=self.private.uri,
-                created_by=self.member, **kwargs).save()
+                collection=self.collection, system=self.private.uri, expression=self.private.uri, **kwargs).save()
 
     def build(self, caller=None, parameters=None):
         """(members, the ids of the versions it recorded) of a request-time build for the caller"""
@@ -515,7 +533,7 @@ class RequestTimeVisibilityTest(OCLTestCase):
         self.assertEqual(self.build()[0], set())
         self.assertNotEqual(self.build(self.member)[0], set())
 
-    def test_a_stored_build_still_reads_as_each_reference_s_creator(self):
+    def test_a_stored_build_still_reads_as_the_collection_s_owner(self):
         expansion = ExpansionFactory(collection_version=self.collection, parameters={'system-version': self.v1.uri})
         expansion.seed_children(index=False)
         self.assertEqual(set(expansion.concepts.values_list('id', flat=True)), {self.v1_row.id})
@@ -544,19 +562,20 @@ class RequestTimeVisibilityTest(OCLTestCase):
         members, versions = self.build()
         self.assertEqual((members, versions & {private_v2.id}), (set(), set()))
 
-    def test_opened_for_no_caller_it_views_as_each_reference_s_creator(self):
+    def test_opened_for_no_caller_it_views_as_the_collection_s_owner(self):
         """Opened only so that nothing is kept (for_caller False), as an expansion built outside a request may: each
-        reference finds what its creator can view, nothing is hidden, and a collection no caller could view is built"""
+        reference finds what its collection's owner can view, whoever created it, nothing is hidden, and a collection
+        no caller could view is built"""
         parameters = {'system-version': self.v1.uri}
         private_collection = OrganizationCollectionFactory(public_access=ACCESS_TYPE_NONE)
         other_row = ConceptFactory(parent=self.private, mnemonic='q').get_latest_version()
         other_row.sources.add(self.v1)
-        CollectionReference(  # by someone who can't view the private source: each creator is asked apart
+        CollectionReference(  # by someone who can't view the private source: the owner is asked, not them
             collection=self.collection, system=self.private.uri, expression=self.private.uri, code='q',
             created_by=UserProfileFactory()).save()
         with ExpansionEvaluation().at_request_time(seconds=30, for_caller=False) as evaluation:
             expansion = Expansion.build_at_request_time(self.collection, evaluation, parameters)
-            self.assertEqual(set(expansion.concepts.values_list('id', flat=True)), {self.v1_row.id})
+            self.assertEqual(set(expansion.concepts.values_list('id', flat=True)), {self.v1_row.id, other_row.id})
             self.assertIn(self.v1, expansion.explicit_source_versions.all() | expansion.evaluated_source_versions.all())
             Expansion.build_at_request_time(private_collection, evaluation)
         self.assertFalse(evaluation.answers_caller)
@@ -613,6 +632,259 @@ class RequestTimeVisibilityTest(OCLTestCase):
         self.assertEqual(Concept.objects.filter(id__in=members).get().mnemonic, 'p')
         with ExpansionEvaluation().at_request_time(seconds=30) as evaluation, self.assertRaises(PermissionDenied):
             Expansion.build_at_request_time(own_collection, evaluation)
+
+
+class OwnerEvaluatesReferencesTest(OCLTestCase):
+    """Outside a request, what a reference finds is what its collection's owner, an organization or a user, can view,
+    whoever created the reference"""
+
+    def setUp(self):
+        super().setUp()
+        Toggle.objects.update_or_create(
+            name=RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE, defaults={'dev': True, 'is_active': True})
+        Toggle.objects.filter(name=EXPANSION_FHIR_RULES_TOGGLE).delete()
+        self.organization = OrganizationFactory(public_access=ACCESS_TYPE_NONE)
+        self.source = OrganizationSourceFactory(organization=self.organization, public_access=ACCESS_TYPE_NONE)
+        self.a = ConceptFactory(parent=self.source, mnemonic='a').get_latest_version()
+        self.b = ConceptFactory(parent=self.source, mnemonic='b').get_latest_version()
+        self.other = OrganizationSourceFactory(public_access=ACCESS_TYPE_NONE)  # another organization's
+        self.x = ConceptFactory(parent=self.other, mnemonic='x').get_latest_version()
+        self.other_member = UserProfileFactory()
+        self.other.organization.members.add(self.other_member)
+
+    @staticmethod
+    def reference(collection, source, concept_version=None, **kwargs):
+        """A reference to a code of the source; to its concept version, with a version as its own (resource_version)"""
+        version = {'resource_version': concept_version.version} if concept_version else {}
+        code = concept_version.mnemonic if concept_version else kwargs.pop('code', None)
+        reference = CollectionReference(
+            collection=collection, system=source.uri, code=code,
+            expression=concept_version.uri if concept_version else source.uri, **version, **kwargs)
+        reference.save()
+        return reference
+
+    @staticmethod
+    def build(collection, default=False, **kwargs):
+        """(its members' codes, its unresolved entries) once a stored expansion, its collection's default one or not,
+        is built"""
+        expansion = ExpansionFactory(collection_version=collection, **kwargs)
+        if default:
+            collection.expansion_uri = expansion.uri
+            collection.save()
+        expansion.seed_children(index=False)
+        expansion.refresh_from_db()
+        return set(expansion.concepts.values_list('mnemonic', flat=True)), expansion.unresolved_repo_versions or []
+
+    def test_a_public_collection_in_a_private_organization_resolves_its_private_source_without_creators(self):
+        collection = OrganizationCollectionFactory(organization=self.organization)
+        self.reference(collection, self.source, code='a')
+        self.reference(collection, self.source, self.b)
+        self.assertFalse(collection.references.filter(created_by__isnull=False).exists())
+        self.assertEqual(self.build(collection), ({'a', 'b'}, []))
+
+    def test_an_unversioned_reference_into_another_owner_s_private_source_finds_nothing(self):
+        """Though its creator can view the source"""
+        collection = OrganizationCollectionFactory(organization=self.organization)
+        references = [
+            self.reference(collection, self.other, code='x', created_by=self.other_member),
+            self.reference(collection, self.other, created_by=self.other_member),  # the whole source
+            self.reference(collection, self.source, code='a', created_by=self.other_member)]
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=True):
+            self.assertEqual(self.build(collection, default=True)[0], {'a'})
+        # written back: not resolved, as a reference evaluated in no source version it can view
+        x_code, whole, a_code = CollectionReference.objects.filter(
+            id__in=[reference.id for reference in references]).order_by('id')
+        for reference in (x_code, whole):
+            self.assertIsNone(reference.last_resolved_at, reference.expression)
+            self.assertFalse(reference.concepts.exists(), reference.expression)
+        self.assertGreater(a_code.last_resolved_at, references[2].last_resolved_at)
+        self.assertEqual(set(a_code.concepts.values_list('mnemonic', flat=True)), {'a'})
+
+    def test_a_versioned_reference_into_another_owner_s_private_source_keeps_its_members_as_unresolved(self):
+        """What it found when its creator, who can view the source, added it stays, listed as unresolved"""
+        collection = OrganizationCollectionFactory(organization=self.organization)
+        reference = self.reference(collection, self.other, self.x, created_by=self.other_member)
+        reference.concepts.add(self.x)
+        self.assertEqual(self.build(collection), ({'x'}, [reference.to_unresolved_resource_version()]))
+
+    def test_a_named_system_it_can_t_view_selects_nothing_from_its_value_sets(self):
+        """A reference to the other organization's source and a value set holding concepts of several sources: as the
+        other organization's, the two's intersection; as this one's, nothing, never the value set's members alone"""
+        public = OrganizationSourceFactory()
+        p = ConceptFactory(parent=public, mnemonic='p')
+        value_set = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=value_set)
+        expansion.concepts.add(p, self.x.versioned_object)
+        value_set.expansion_uri = expansion.uri
+        value_set.save()
+        for owner, members in ((self.organization, set()), (self.other.organization, {'x'})):
+            with self.subTest(owner=owner.mnemonic):
+                collection = OrganizationCollectionFactory(organization=owner)
+                self.reference(collection, self.other, valueset=[value_set.uri], created_by=self.other_member)
+                self.assertEqual(self.build(collection)[0], members)
+
+    @patch('core.collections.models.batch_index_resources')
+    @patch('core.common.tasks.export_collection')
+    def test_a_release_auto_expanded_evaluates_its_references_as_its_owner_not_head_s_saved_results(self, *_):
+        """A release copies HEAD's references with what each found when it was evaluated as its creator, but its
+        autoexpand-* expansion evaluates them again, as its owner, whatever the lock toggle: what's saved but not
+        named isn't read"""
+        head = OrganizationCollectionFactory(organization=self.organization, autoexpand=True)
+        self.reference(head, self.source, code='a')  # its missing creator found nothing
+        self.reference(head, self.other, code='x', created_by=self.other_member).concepts.add(self.x)
+        public = OrganizationSourceFactory()
+        ConceptFactory(parent=public, mnemonic='p')
+        saved = ConceptFactory(parent=public, mnemonic='q')  # what's saved, though not what it names
+        self.reference(head, public, code='p').concepts.add(saved)
+        release = OrganizationCollectionFactory(
+            organization=self.organization, mnemonic=head.mnemonic, version='v1', autoexpand=True)
+
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
+            seed_children_to_new_version('collection', release.id, False)  # pylint: disable=no-value-for-parameter
+
+        release.refresh_from_db()
+        self.assertTrue(release.expansion.is_auto_generated)
+        self.assertEqual(set(release.expansion.concepts.values_list('mnemonic', flat=True)), {'a', 'p'})
+
+    def test_an_auto_generated_expansion_evaluates_a_value_set_only_reference_again_as_its_owner(self):
+        """With lock and FHIR's rules off, a reference to a private value set of the same organization, with no
+        creator: its saved results (none) are its creator's, so it's evaluated against its value set, as get_concepts
+        evaluates it"""
+        value_set = OrganizationCollectionFactory(organization=self.organization, public_access=ACCESS_TYPE_NONE)
+        expansion = ExpansionFactory(collection_version=value_set)
+        expansion.concepts.add(self.a.versioned_object)
+        value_set.expansion_uri = expansion.uri
+        value_set.save()
+        collection = OrganizationCollectionFactory(organization=self.organization)
+        reference = CollectionReference(collection=collection, expression=value_set.uri, valueset=[value_set.uri])
+        reference.save()
+        self.assertEqual(set(reference.get_concepts()[0].values_list('mnemonic', flat=True)), {'a'})
+
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
+            self.assertEqual(self.build(collection, mnemonic='autoexpand-HEAD')[0], {'a'})
+
+    def test_an_auto_generated_expansion_evaluates_a_cascade_again_when_its_walk_version_is_viewed_otherwise(self):
+        """A public source whose release v1, the cascade's walk version, holding c, is private to its organization:
+        its member created the reference, and what it saved (c, and d reached in v1) is read only where the
+        collection's owner views v1 as they do. Elsewhere it's evaluated again, as its owner, who walks nothing"""
+        public = OrganizationSourceFactory(organization=self.other.organization)
+        ConceptFactory(parent=public, mnemonic='c').sources.add(OrganizationSourceFactory(
+            mnemonic=public.mnemonic, organization=public.organization, version='v1', public_access=ACCESS_TYPE_NONE))
+        d = ConceptFactory(parent=public, mnemonic='d')
+        cascade = {'method': 'sourcetoconcepts', 'source_version': 'v1'}
+        for owner, members in ((self.other.organization, {'c', 'd'}), (self.organization, {'c'})):
+            with self.subTest(owner=owner.mnemonic):
+                collection = OrganizationCollectionFactory(organization=owner)
+                reference = self.reference(
+                    collection, public, code='c', cascade=cascade, created_by=self.other_member)
+                reference.concepts.add(Concept.objects.get(parent=public, mnemonic='c', id=F('versioned_object_id')), d)
+                with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
+                    self.assertEqual(self.build(collection, mnemonic='autoexpand-HEAD')[0], members)
+
+    def test_a_cascade_from_a_named_system_checks_only_a_release_holding_its_concept(self):
+        """The named system's release v1 is private to its organization and doesn't hold c, the concept the cascade
+        starts from, so the cascade never walks it: the saved members (c, d) are read, though only the creator views
+        v1"""
+        public = OrganizationSourceFactory(organization=self.other.organization)
+        ConceptFactory(parent=public, mnemonic='c')
+        d = ConceptFactory(parent=public, mnemonic='d')
+        OrganizationSourceFactory(
+            mnemonic=public.mnemonic, organization=public.organization, version='v1', public_access=ACCESS_TYPE_NONE)
+        collection = OrganizationCollectionFactory(organization=self.organization)
+        reference = self.reference(
+            collection, public, code='c', cascade={'method': 'sourcetoconcepts', 'source_version': 'v1'},
+            created_by=self.other_member)
+        reference.concepts.add(Concept.objects.get(parent=public, mnemonic='c', id=F('versioned_object_id')), d)
+
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
+            self.assertEqual(self.build(collection, mnemonic='autoexpand-HEAD')[0], {'c', 'd'})
+
+    def test_a_value_set_only_cascade_is_evaluated_again_only_when_its_walk_version_is_viewed_otherwise(self):
+        """A cascade from a public value set's members, walked in v1, a release of the public source holding them.
+        What its creator, a member of the source's organization, saved (c, and d reached in v1) is read while the
+        collection's owner views v1 as they do. Once v1 is private to that organization, it's evaluated again, as its
+        owner, who walks nothing"""
+        public = OrganizationSourceFactory(organization=self.other.organization)
+        c = ConceptFactory(parent=public, mnemonic='c')
+        d = ConceptFactory(parent=public, mnemonic='d')
+        release = OrganizationSourceFactory(mnemonic=public.mnemonic, organization=public.organization, version='v1')
+        c.sources.add(release)
+        value_set = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=value_set)
+        expansion.concepts.add(c)
+        value_set.expansion_uri = expansion.uri
+        value_set.save()
+        for access, members in ((ACCESS_TYPE_VIEW, {'c', 'd'}), (ACCESS_TYPE_NONE, {'c'})):
+            with self.subTest(access=access):
+                Source.objects.filter(id=release.id).update(public_access=access)
+                collection = OrganizationCollectionFactory(organization=self.organization)
+                reference = CollectionReference(
+                    collection=collection, expression=value_set.uri, valueset=[value_set.uri],
+                    cascade={'method': 'sourcetoconcepts', 'source_version': 'v1'}, created_by=self.other_member)
+                reference.save()
+                reference.concepts.add(c, d)
+                with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
+                    self.assertEqual(self.build(collection, mnemonic='autoexpand-HEAD')[0], members)
+
+    def test_a_cascade_checks_the_walk_versions_of_the_concepts_it_starts_from(self):
+        """A cascade from one code of a public value set, c, walked in v1 of c's public source, which both its creator
+        and the collection's owner view: its saved members (c, and d reached in v1) are read, though another concept of
+        the value set, which the reference doesn't select, is held by a v1 only the creator views"""
+        public = OrganizationSourceFactory(organization=self.other.organization)
+        c = ConceptFactory(parent=public, mnemonic='c')
+        d = ConceptFactory(parent=public, mnemonic='d')
+        c.sources.add(OrganizationSourceFactory(
+            mnemonic=public.mnemonic, organization=public.organization, version='v1'))
+        unselected = OrganizationSourceFactory(organization=self.other.organization)
+        e = ConceptFactory(parent=unselected, mnemonic='e')
+        e.sources.add(OrganizationSourceFactory(
+            mnemonic=unselected.mnemonic, organization=unselected.organization, version='v1',
+            public_access=ACCESS_TYPE_NONE))
+        value_set = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=value_set)
+        expansion.concepts.add(c, e)
+        value_set.expansion_uri = expansion.uri
+        value_set.save()
+        collection = OrganizationCollectionFactory(organization=self.organization)
+        reference = CollectionReference(
+            collection=collection, expression=value_set.uri, valueset=[value_set.uri], code='c',
+            cascade={'method': 'sourcetoconcepts', 'source_version': 'v1'}, created_by=self.other_member)
+        reference.save()
+        reference.concepts.add(c, d)
+
+        with patch.object(CollectionReference, 'is_expansion_locked_repo_version_on', return_value=False):
+            self.assertEqual(self.build(collection, mnemonic='autoexpand-HEAD')[0], {'c', 'd'})
+
+    def test_a_user_s_collection_resolves_what_the_user_can_view(self):
+        user = UserProfileFactory()
+        self.organization.members.add(user)
+        collection = UserCollectionFactory(user=user)
+        self.reference(collection, self.source, code='a')
+        self.reference(collection, self.other, code='x', created_by=self.other_member)
+        self.assertEqual(self.build(collection)[0], {'a'})
+
+        self.organization.members.remove(user)
+        self.assertEqual(self.build(collection)[0], set())
+
+    def test_a_reference_in_no_collection_yet_is_evaluated_as_its_creator(self):
+        reference = CollectionReference(system=self.other.uri, code='x')
+        self.assertEqual((reference.evaluator, reference.evaluator_key), (None, None))
+        reference.created_by = self.other_member
+        self.assertEqual(reference.evaluator, self.other_member)
+        self.assertEqual(reference.evaluator_key, (USER_OBJECT_TYPE, self.other_member.id))
+        self.assertEqual(set(reference.get_concepts()[0].values_list('mnemonic', flat=True)), {'x'})
+
+        reference.collection = OrganizationCollectionFactory(organization=self.organization)
+        self.assertEqual(reference.evaluator, self.organization)
+        self.assertEqual(reference.evaluator_key, (ORG_OBJECT_TYPE, self.organization.id))
+
+    def test_an_organization_views_public_versions_and_its_own(self):
+        public = OrganizationSourceFactory()
+        self.assertTrue(self.source.can_be_viewed_by(self.organization))
+        self.assertTrue(public.can_be_viewed_by(self.organization))
+        self.assertFalse(self.other.can_be_viewed_by(self.organization))
+        self.assertTrue(self.other.can_be_viewed_by(self.other_member))
+        self.assertFalse(self.other.can_be_viewed_by(None))
 
 
 class EvaluationRulesPerRequestTest(OCLAPITestCase):
@@ -846,6 +1118,66 @@ class CodeReferenceBatchTest(OCLTestCase):
         self.assertEqual(one_by_one, [])
         self.assertTrue(snapshot['indexed_excluded'])
 
+    def test_code_references_ask_for_the_rules_once(self):
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection, mnemonic='e1')
+
+        def add(code):
+            CollectionReference(
+                collection=collection, expression=self.source.uri, system=self.source.uri, code=code, version='v1',
+                created_by=self.user).save()
+
+        def build():
+            """(how often the build reads OCL's toggle for FHIR's rules, how many queries it runs, its codes)"""
+            with patch.object(Toggle, 'get', wraps=Toggle.get) as toggle_get, \
+                    CaptureQueriesContext(connection) as queries:
+                expansion.add_references(
+                    collection.references.all(), index=False, is_adding_all=True, force_reevaluate=True)
+            reads = [call.args[0] for call in toggle_get.call_args_list].count(EXPANSION_FHIR_RULES_TOGGLE)
+            return reads, len(queries), set(expansion.concepts.values_list('mnemonic', flat=True))
+
+        add('a')
+        add('b')
+        build()  # later builds clear what the one before found
+        reads, queries, codes = build()
+        self.assertEqual((reads, codes), (1, {'a', 'b'}))  # to record which rules it was built under
+        Source.objects.filter(id=self.v1.id).update(case_sensitive=False)
+        self.assertEqual(build(), (1, queries, {'a', 'b'}))  # every code matches exactly: nothing more is asked
+        add('A')
+        reads, _, codes = build()
+        self.assertEqual((reads, codes), (1, {'a', 'b'}))  # the rules are off: no match ignoring case
+
+    def test_a_source_that_is_not_case_sensitive_is_searched_ignoring_case_once(self):
+        Source.objects.filter(id=self.v1.id).update(case_sensitive=False)
+        collection = OrganizationCollectionFactory()
+        # the cascade between them, which finds nothing in v1: two runs of code references
+        for kwargs in ({'code': 'A'}, {'code': 'c', 'cascade': 'sourcetoconcepts'}, {'code': 'B'}, {'code': 'D'}):
+            CollectionReference(
+                collection=collection, expression=self.source.uri, system=self.source.uri, version='v1',
+                created_by=self.user, **kwargs).save()
+        expansion = ExpansionFactory(collection_version=collection, mnemonic='e1')
+        with CaptureQueriesContext(connection) as queries:
+            expansion.add_references(
+                list(collection.references.order_by('id')), index=False, is_adding_all=True, force_reevaluate=True,
+                evaluation=ExpansionEvaluation(fhir_rules=True))
+        self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'a', 'b', 'd'})
+        folded = [query for query in queries.captured_queries if 'LOWER("concepts"."mnemonic")' in query['sql']]
+        self.assertEqual(len(folded), 1, folded)
+
+    def test_without_the_rules_no_source_is_asked_whether_it_is_case_sensitive(self):
+        collection = OrganizationCollectionFactory()
+        for version in ('v1', 'v2'):
+            CollectionReference(
+                collection=collection, expression=self.source.uri, system=self.source.uri, version=version,
+                code='nothing', created_by=self.user).save()
+        Source.objects.filter(id=self.source.id).update(case_sensitive=False)  # the releases say nothing: HEAD does
+        expansion = ExpansionFactory(collection_version=collection, mnemonic='e1')
+        with patch('core.collections.filters.codes_ignore_case', return_value=True) as asked:
+            expansion.add_references(
+                collection.references.all(), index=False, is_adding_all=True, force_reevaluate=True,
+                evaluation=ExpansionEvaluation(fhir_rules=False))
+        self.assertEqual(asked.call_count, 0)
+
     def test_each_version_is_searched_only_for_its_own_source_s_codes(self):
         other = OrganizationSourceFactory()
         ConceptFactory(parent=other, mnemonic='o')
@@ -860,7 +1192,7 @@ class CodeReferenceBatchTest(OCLTestCase):
         self.assertIn(Concept.objects.get(parent=other, mnemonic='o', id=F('versioned_object_id')).id,
                       snapshot['concepts'])
 
-    def test_a_stored_build_reads_a_creator_once_for_ten_or_forty_of_their_code_references(self):
+    def test_a_stored_build_reads_its_owner_once_for_ten_or_forty_code_references(self):
         source = OrganizationSourceFactory()
         counts = []
         for count in (10, 40):
@@ -874,7 +1206,8 @@ class CodeReferenceBatchTest(OCLTestCase):
             with CaptureQueriesContext(connection) as queries:
                 expansion.seed_children(index=False)
             self.assertEqual(expansion.concepts.count(), count)
-            counts.append(len([query for query in queries.captured_queries if '"users_userprofile"' in query['sql']]))
+            counts.append(len([query for query in queries.captured_queries if any(
+                table in query['sql'] for table in ('"users_userprofile"', '"orgs_organization"'))]))
         self.assertEqual(counts[0], counts[1])
 
     def test_a_request_time_build_runs_as_many_queries_for_ten_or_forty_code_references_to_a_release(self):
@@ -986,3 +1319,137 @@ class LinkSequenceCheckTest(OCLTestCase):
                 self.assertRaisesMessage(EvaluationUnavailable, 'concepts_sources'):
             with ExpansionEvaluation().at_request_time(seconds=30):
                 raise AssertionError('never opened')
+
+
+class NarrowedEvaluationTest(OCLTestCase):
+    """An evaluation narrowed to some codes: each reference selects only its concepts with those codes"""
+
+    def setUp(self):
+        super().setUp()
+        self.source = OrganizationSourceFactory()
+        for code, concept_class in (('c1', 'Drug'), ('c2', 'Drug'), ('c3', 'Test'), ('c4', 'Drug')):
+            ConceptFactory(parent=self.source, mnemonic=code, concept_class=concept_class)
+        self.collection = OrganizationCollectionFactory()
+
+    def reference(self, **kwargs):
+        CollectionReference(
+            collection=self.collection, system=self.source.uri, expression=self.source.uri, **kwargs).save()
+
+    def members(self, codes=None, fhir_rules=True):
+        with ExpansionEvaluation(fhir_rules=fhir_rules).at_request_time(seconds=30) as evaluation:
+            with evaluation.narrowed_to(codes):
+                expansion = Expansion.build_at_request_time(self.collection, evaluation)
+                found = set(expansion.concepts.values_list('mnemonic', flat=True))
+            self.assertIsNone(evaluation.codes)
+        return found
+
+    def test_a_whole_source_and_a_filter_select_only_the_codes_asked_about(self):
+        self.reference()
+        self.assertEqual(self.members(), {'c1', 'c2', 'c3', 'c4'})
+        self.assertEqual(self.members({'c3', 'missing'}), {'c3'})
+        self.collection.references.all().delete()
+        self.reference(filter=[{'property': 'concept_class', 'op': '=', 'value': 'Drug'}])
+        self.assertEqual(self.members(), {'c1', 'c2', 'c4'})
+        self.assertEqual(self.members({'c2', 'c3'}), {'c2'})
+
+    def test_exclusions_and_code_references_apply_as_without_narrowing(self):
+        self.reference()
+        self.reference(code='c2', include=False)
+        self.reference(filter=[{'property': 'concept_class', 'op': '=', 'value': 'Test'}], include=False)
+        self.assertEqual(self.members(), {'c1', 'c4'})
+        self.assertEqual(self.members({'c1', 'c2', 'c3'}), {'c1'})
+        self.collection.references.all().delete()
+        for code in ('c3', 'c4'):
+            self.reference(code=code)
+        self.assertEqual(self.members(), {'c3', 'c4'})
+        self.assertEqual(self.members({'c4'}), {'c4'})  # a reference to another code selects nothing
+        self.assertEqual(self.members({'C4'}), {'c4'})  # kept in any case: the caller matches the case it means
+        self.assertEqual(self.members({'c1'}), set())
+
+    def test_codes_ignore_case_where_the_rules_and_the_source_say_so(self):
+        self.reference()
+        self.assertEqual(self.members({'C1'}), set())
+        Source.objects.filter(id=self.source.id).update(case_sensitive=False)
+        self.assertEqual(self.members({'C1'}), {'c1'})
+        self.assertEqual(self.members({'C1'}, fhir_rules=False), set())
+
+    def test_a_reference_to_value_sets_alone_is_narrowed_ignoring_case(self):
+        """Its concepts may come from several sources, so no source says how to compare codes: the narrowing keeps
+        any case, and what it's narrowed for matches exactly"""
+        concept = Concept.objects.get(parent=self.source, mnemonic='c1', id=F('versioned_object_id'))
+        other = OrganizationCollectionFactory(organization=self.source.organization)
+        release = OrganizationCollectionFactory(
+            mnemonic=other.mnemonic, organization=other.organization, version='v1', released=True)
+        expansion = ExpansionFactory(collection_version=release, mnemonic='e1')
+        release.expansion_uri = expansion.uri
+        release.save()
+        expansion.concepts.add(concept)
+        CollectionReference(collection=self.collection, expression=release.uri, valueset=[release.uri]).save()
+        self.assertEqual(self.members({'C1'}), {'c1'})
+        self.assertEqual(self.members({'c2'}), set())
+
+    def test_a_cascade_starts_from_all_it_selects_and_what_it_reaches_is_narrowed(self):
+        """A reference to c1 that cascades to the concept its mapping reaches (c2): narrowed to c2, it still starts from
+        c1, and what it reaches is narrowed"""
+        c1, c2 = (Concept.objects.get(parent=self.source, mnemonic=code, id=F('versioned_object_id')) for code in
+                  ('c1', 'c2'))
+        MappingFactory(from_concept=c1, to_concept=c2, parent=self.source)
+        self.reference(code='c1', cascade='sourcetoconcepts')
+        self.assertEqual(self.members(), {'c1', 'c2'})
+        self.assertEqual(self.members({'c2'}), {'c2'})
+        self.assertEqual(self.members({'c1'}), {'c1'})
+
+    def test_a_pinned_concept_version_narrowed_away_selects_nothing_and_is_not_unresolved(self):
+        """Narrowed away, a reference to a concept version selects nothing, as it would were its selection narrowed:
+        not a version its source doesn't hold, whose saved concepts would be read instead"""
+        Toggle.objects.update_or_create(
+            name=RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE, defaults={'dev': True, 'is_active': True})
+        c1 = Concept.objects.get(parent=self.source, mnemonic='c1', id=F('versioned_object_id'))
+        self.reference(code='c1', resource_version=c1.get_latest_version().version)
+        for codes, members in (({'c2'}, set()), ({'c1'}, {'c1'}), (None, {'c1'})):
+            with self.subTest(codes=codes):
+                with ExpansionEvaluation(fhir_rules=True).at_request_time(seconds=30) as evaluation:
+                    with evaluation.narrowed_to(codes):
+                        expansion = Expansion.build_at_request_time(self.collection, evaluation)
+                        self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), members)
+                        self.assertEqual(expansion.unresolved_repo_versions or [], [])
+
+    def test_a_pinned_concept_version_in_another_case_is_not_narrowed_away(self):
+        """Narrowed to C1 in a case-sensitive source, a reference to a version of c1 is kept, in any case, for the
+        caller to match the case it means: not recorded as a version its source doesn't hold"""
+        Toggle.objects.update_or_create(
+            name=RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE, defaults={'dev': True, 'is_active': True})
+        c1 = Concept.objects.get(parent=self.source, mnemonic='c1', id=F('versioned_object_id'))
+        self.reference(code='c1', resource_version=c1.get_latest_version().version)
+        with ExpansionEvaluation(fhir_rules=True).at_request_time(seconds=30) as evaluation:
+            with evaluation.narrowed_to({'C1'}):
+                expansion = Expansion.build_at_request_time(self.collection, evaluation)
+                self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'c1'})
+                self.assertEqual(expansion.unresolved_repo_versions or [], [])
+
+    def test_an_exclusion_is_narrowed_in_any_case(self):
+        """HEAD ignores case and its release v1 doesn't: the whole of v1 excluded removes c1 from HEAD's members, and
+        still does narrowed to C1, which HEAD's include keeps"""
+        Source.objects.filter(id=self.source.id).update(case_sensitive=False)
+        release = OrganizationSourceFactory(
+            mnemonic=self.source.mnemonic, organization=self.source.organization, version='v1', case_sensitive=True)
+        Concept.objects.get(parent=self.source, mnemonic='c1', id=F('versioned_object_id')).get_latest_version() \
+            .sources.add(release)
+        self.reference()
+        self.reference(version='v1', include=False)
+        self.assertEqual(self.members(), {'c2', 'c3', 'c4'})
+        self.assertEqual(self.members({'C1'}), set())
+
+    def test_a_batch_evaluated_again_under_another_narrowing_finds_only_what_it_keeps(self):
+        """Evaluated narrowed to c2, then to c1, a batch gives the reference to c2 nothing the second time, though its
+        first search found the concept"""
+        evaluation = ExpansionEvaluation(fhir_rules=True)
+        reference = CollectionReference(
+            collection=self.collection, system=self.source.uri, expression=self.source.uri, code='c2')
+        reference.set_evaluation(evaluation)
+        batch = CodeReferenceBatch([reference], evaluation=evaluation)
+        batch.add(reference, [self.source])
+        with evaluation.narrowed_to({'c2'}):
+            self.assertEqual(len(batch.evaluate()[0][2]), 1)
+        with evaluation.narrowed_to({'c1'}):
+            self.assertEqual(batch.evaluate()[0][2], set())

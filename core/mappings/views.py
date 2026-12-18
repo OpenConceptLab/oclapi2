@@ -41,7 +41,7 @@ class MappingBaseView(SourceChildCommonBaseView):
 
     def get_queryset(self):
         return self.keep_to_viewable_query_versions(Mapping.get_base_queryset(
-            self.params, self.get_viewable_query_collection_versions()))
+            self.params, self.get_viewable_query_collection_versions(), self.request.user))
 
 
 class MappingListView(MappingBaseView, ListWithHeadersMixin, CreateModelMixin):
@@ -98,9 +98,8 @@ class MappingListView(MappingBaseView, ListWithHeadersMixin, CreateModelMixin):
                 through_qs = Mapping.sources.through.objects.filter(source_id=parent.id)
                 filters = Mapping.get_filters_for_criterion(
                     {k: v for k, v in self.params.items() if k not in ['is_latest']}, 'mapping')
-                exclude_retired = 'mapping__retired' in filters  # filters will have it false to exclude
-                self.total_count = through_qs.filter(
-                    mapping__retired=False, mapping__is_active=True).count() if exclude_retired else through_qs.count()
+                self.total_count = self.count_repo_version_members(
+                    through_qs, filters, 'mapping', parent.active_mappings)
                 queryset = Mapping.objects.filter(
                     id__in=through_qs.filter(
                         **filters, mapping__is_active=True
@@ -258,7 +257,7 @@ class MappingCollectionMembershipView(MappingBaseView, ListWithHeadersMixin):
 
     def get_object(self, queryset=None):
         queryset = self.keep_to_viewable_query_versions(Mapping.get_base_queryset(
-            self.params, self.get_viewable_query_collection_versions()))
+            self.params, self.get_viewable_query_collection_versions(), self.request.user))
         if 'mapping_version' not in self.kwargs:
             queryset = queryset.filter(id=F('versioned_object_id'))
         instance = queryset.first()

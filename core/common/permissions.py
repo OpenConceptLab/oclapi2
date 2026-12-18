@@ -175,12 +175,14 @@ class HasMapperCapability(BasePermission):
     denied_message = 'You do not have access to the Mapper.'
 
     def has_permission(self, request, view):
-        user = request.user
-        # is_staff is exempted the same way get_capability_limit() exempts it from every
-        # numeric cap ("the deliberate exception") - otherwise a staff account gets
-        # unlimited quota at the meter but a 403 at this gate, unable to reach the
-        # endpoint it has budget for.
-        if user and user.is_authenticated and (user.is_staff or user.has_perm(self.capability_name)):
+        return self.is_allowed(request.user)
+
+    def is_allowed(self, user, owner=None):
+        """The capability policy decides for `owner`, whose map project it is; with none, the user's own permission."""
+        if user and user.is_authenticated and (
+                get_capability_policy().has_permission(user, self.capability_name, owner) if owner else
+                user.has_own_permission(self.capability_name)
+        ):
             return True
         self.message = {'detail': self.denied_message, 'error_code': self.error_code}
         return False
@@ -195,26 +197,26 @@ class CanUseCustomMapperAlgorithms(HasMapperCapability):
     Gate is conditional on the payload, not blanket-required: a request with no
     custom algorithm entry in `algorithms` is always allowed, regardless of
     whether the user holds mapper.custom_algorithms. Only a request that
-    actually asks for a custom algorithm is checked against the permission.
+    actually asks for a custom algorithm is checked against the permission,
+    for the project's owner: the parent a new project is created under
+    (HasMapProjectParentOwnership, listed first, resolves it), or the owner of
+    the project changed, once the view has it.
     """
     capability_name = MAPPER_CUSTOM_ALGORITHMS_PERMISSION
     error_code = 'mapper_custom_algorithms_denied'
     denied_message = 'Externally hosted algorithms are not available in preview.'
 
-    @staticmethod
-    def _has_custom_algorithm(algorithms):
-        if isinstance(algorithms, str):
-            import json
-            try:
-                algorithms = json.loads(algorithms)
-            except ValueError:
-                return False
-        return bool(algorithms) and any(isinstance(a, dict) and a.get('type') == 'custom' for a in algorithms)
-
     def has_permission(self, request, view):
-        if not self._has_custom_algorithm(request.data.get('algorithms')):
+        from core.map_projects.models import MapProject
+        if request.method != 'POST' or not MapProject.has_custom_algorithm(request.data.get('algorithms')):
             return True
-        return super().has_permission(request, view)
+        return self.is_allowed(request.user, owner=view.parent_resource)
+
+    def has_object_permission(self, request, view, obj):
+        from core.map_projects.models import MapProject
+        if not MapProject.has_custom_algorithm(request.data.get('algorithms')):
+            return True
+        return self.is_allowed(request.user, owner=obj.parent)
 
 
 class CanCreateOrgMapProjects(HasMapperCapability):
@@ -223,6 +225,7 @@ class CanCreateOrgMapProjects(HasMapperCapability):
     included under both `<org>/map-projects/` and `<user>/map-projects/` (see
     core/map_projects/urls.py); the presence of the `org` URL kwarg is what makes
     a request org-scoped; a user-scoped request is always allowed through here.
+    HasMapProjectParentOwnership, listed first, resolves the organization.
     """
     capability_name = MAPPER_ORG_PROJECTS_PERMISSION
     error_code = 'mapper_org_projects_denied'
@@ -231,7 +234,7 @@ class CanCreateOrgMapProjects(HasMapperCapability):
     def has_permission(self, request, view):
         if 'org' not in view.kwargs:
             return True
-        return super().has_permission(request, view)
+        return self.is_allowed(request.user, owner=view.parent_resource)
 
 
 class HasMapProjectParentOwnership(BasePermission):
@@ -276,4 +279,6 @@ def check_map_project_capacity(user, policy, owner):
         return
     used = policy.get_usage(user, MAPPER_PROJECTS_CAPABILITY_ID, owner=owner)['used']
     if limit is None or used >= limit:
-        raise MapProjectCapacityExceeded(limit, used)
+        refusal = MapProjectCapacityExceeded(limit, used)
+        refusal.detail = policy.complete_refusal(user, MAPPER_PROJECTS_CAPABILITY_ID, refusal.detail, owner=owner)
+        raise refusal

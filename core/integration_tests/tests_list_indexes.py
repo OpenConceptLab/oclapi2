@@ -16,7 +16,10 @@ MIGRATIONS = (
     'core.concepts.migrations.0094_concepts_id_incl_expand_cols',
     'core.mappings.migrations.0063_mappings_head_parent_to_source',
     'core.mappings.migrations.0064_mappings_id_incl_to_source',
+    'core.mappings.migrations.0067_mappings_head_parent_retired',
+    'core.mappings.migrations.0068_mappings_retired',
 )
+SIZE_READING_MIGRATIONS = MIGRATIONS[-2:]  # these read a table's rows and size
 
 
 class ListCoveringIndexTest(TestCase):
@@ -62,6 +65,18 @@ class ListCoveringIndexTest(TestCase):
                 cursor.execute('select indexdef from pg_indexes where indexname = %s', [index])
                 self.assertTrue(cursor.fetchone()[0].endswith(f'USING btree {columns}'))
 
+    def test_retired_indexes_hold_only_retired_mappings(self):
+        with connection.cursor() as cursor:
+            for index, columns in (
+                    ('mappings_head_parent_retired',
+                     '(parent_id) WHERE (retired AND is_active AND (id = versioned_object_id))'),
+                    ('mappings_retired', '(id) WHERE retired'),
+            ):
+                cursor.execute('select indexdef from pg_indexes where indexname = %s', [index])
+                definition = cursor.fetchone()
+                self.assertIsNotNone(definition, index)
+                self.assertTrue(definition[0].endswith(f'USING btree {columns}'), definition[0])
+
 
 class ListCoveringIndexMigrationTest(SimpleTestCase):
     """The migrations never build on a production-sized table, and never accept an invalid index."""
@@ -80,8 +95,15 @@ class ListCoveringIndexMigrationTest(SimpleTestCase):
 
     def test_refuses_to_build_on_a_large_table(self):
         for module in MIGRATIONS:
-            error, statements = self.run_migration(module, (False,), (10_000_000,))
+            large = (10_000_000, 1) if module in SIZE_READING_MIGRATIONS else (10_000_000,)
+            error, statements = self.run_migration(module, (False,), large)
             self.assertIn('by hand before deploying', error)
+            self.assertFalse([sql for sql in statements if 'create index' in sql])
+
+    def test_refuses_to_build_on_a_large_table_never_analyzed(self):
+        for module in SIZE_READING_MIGRATIONS:
+            error, statements = self.run_migration(module, (False,), (-1, 10 * 1024 ** 3))
+            self.assertIn('was never analyzed', error)
             self.assertFalse([sql for sql in statements if 'create index' in sql])
 
     def test_uses_an_index_built_by_hand(self):
@@ -97,6 +119,7 @@ class ListCoveringIndexMigrationTest(SimpleTestCase):
 
     def test_never_drops_an_index_going_forward(self):
         for module in MIGRATIONS:
-            for answers in (((False,), (1_000,), (True,)), ((True,), (True,)), ((True,), (False,))):
+            small = (1_000, 1) if module in SIZE_READING_MIGRATIONS else (1_000,)
+            for answers in (((False,), small, (True,)), ((True,), (True,)), ((True,), (False,))):
                 _, statements = self.run_migration(module, *answers)
                 self.assertFalse([sql for sql in statements if 'drop index' in sql])
