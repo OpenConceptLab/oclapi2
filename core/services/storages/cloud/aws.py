@@ -3,7 +3,7 @@ import re
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import ClientError, NoCredentialsError, WaiterError
+from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError, WaiterError
 from django.conf import settings
 from django.core.files.base import ContentFile
 from django.utils.http import content_disposition_header
@@ -85,9 +85,10 @@ class S3(CloudStorageServiceInterface):
         return True
 
     def last_modified(self, key):
+        # BotoCoreError covers transport failures (connection, timeouts) and missing credentials
         try:
             return self.__resource().Object(settings.AWS_STORAGE_BUCKET_NAME, key).last_modified
-        except (WaiterError, ClientError, NoCredentialsError):
+        except (BotoCoreError, ClientError):
             return None
 
     def has_path(self, prefix='/', delimiter='/', key_pattern=None):

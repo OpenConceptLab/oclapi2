@@ -6,6 +6,7 @@ import time
 import zipfile
 
 import boto3
+from botocore.exceptions import EndpointConnectionError
 from moto import mock_aws
 
 from celery.states import FAILURE, REVOKED, SUCCESS
@@ -1262,6 +1263,29 @@ class SourceVersionExportViewTest(OCLAPITestCase):
             f'INFO:oclapi:Export users/username/sources/source1/v1.{self.v1_updated_at}.zip downloads as '
             'users_username_sources_source1_v1_2026-12-07_150405.zip',
             logs.output
+        )
+
+    @patch('core.services.storages.cloud.aws.S3.url_for')
+    @patch('core.services.storages.cloud.aws.S3.exists')
+    def test_get_302_head_when_export_time_cant_be_read(self, s3_exists_mock, s3_url_for_mock):
+        s3_exists_mock.return_value = True
+        s3_url_for_mock.return_value = 'https://signed.example/head.zip'
+        s3_object = Mock()
+        type(s3_object).last_modified = PropertyMock(side_effect=EndpointConnectionError(endpoint_url='https://s3'))
+
+        with patch('core.services.storages.cloud.aws.S3._S3__resource',
+                   Mock(return_value=Mock(Object=Mock(return_value=s3_object)))):
+            response = self.client.get(
+                self.source.uri + 'HEAD/export/',
+                HTTP_AUTHORIZATION='Token ' + self.token,
+                format='json'
+            )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response['Location'], 'https://signed.example/head.zip')
+        s3_url_for_mock.assert_called_once_with(
+            f"users/username/sources/source1/HEAD.{self.HEAD_updated_at}.zip",
+            filename="users_username_sources_source1_HEAD.zip"
         )
 
     @patch('core.services.storages.cloud.aws.S3.last_modified', Mock(return_value=EXPORTED_AT))

@@ -3,12 +3,12 @@ import io
 import os
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock, patch, mock_open, ANY, MagicMock
+from unittest.mock import Mock, patch, mock_open, ANY, MagicMock, PropertyMock
 from urllib.parse import parse_qs
 
 import boto3
 from azure.storage.blob import BlobPrefix
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError
 from django.core.files.base import ContentFile
 from django.test import TestCase
 from django.utils import timezone
@@ -85,6 +85,18 @@ class S3Test(TestCase):
 
         self.assertEqual(s3.last_modified('some/path'), _conn.Object('oclapi2-dev', 'some/path').last_modified)
         self.assertIsNotNone(s3.last_modified('some/path').tzinfo)
+
+    def test_last_modified_is_none_when_storage_cant_be_reached(self):
+        for error in (EndpointConnectionError(endpoint_url='https://s3.example'),
+                      ConnectTimeoutError(endpoint_url='https://s3.example'),
+                      ReadTimeoutError(endpoint_url='https://s3.example')):
+            with self.subTest(error=type(error).__name__):
+                s3_object = Mock()
+                type(s3_object).last_modified = PropertyMock(side_effect=error)
+                s3 = S3()
+                s3._S3__resource = Mock(return_value=Mock(Object=Mock(return_value=s3_object)))  # pylint: disable=protected-access
+
+                self.assertIsNone(s3.last_modified('some/path'))
 
     def test_upload_public(self):
         conn_mock = Mock(upload_fileobj=Mock(return_value='success'))
