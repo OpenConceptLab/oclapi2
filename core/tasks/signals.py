@@ -21,7 +21,8 @@ def on_task_process_lost(sender=None, task_id=None, exception=None, args=None, k
     """
     The worker's main process sends this when the process running a task is lost, as on running out of memory, so the
     task's own handlers never ran. An import fails, rather than staying STARTED. A once-lock that process would have
-    released is released, so the same task can be sent again. A lost export is queued again, once.
+    released is released, so the same task can be sent again, unless tasks it queued still run, when it lapses. A lost
+    export is queued again, once.
     """
     if not isinstance(exception, WorkerLostError):
         return
@@ -30,9 +31,11 @@ def on_task_process_lost(sender=None, task_id=None, exception=None, args=None, k
     from core.tasks.models import Task
     if getattr(sender, 'name', None) == bulk_import_new.name:
         Task.fail_lost_import(task_id, exception)
-    if isinstance(sender, QueueOnce) and not sender.unlock_before_run():
-        sender.once_backend.clear_lock(sender.get_key(args, kwargs))
     task = Task.objects.filter(id=task_id).first() if task_id else None
+    # kept while tasks it queued, as a parallel import's parts, still run: a duplicate would run alongside them
+    if isinstance(sender, QueueOnce) and not sender.unlock_before_run() and not (
+            task and task.children_still_playing().exists()):
+        sender.once_backend.clear_lock(sender.get_key(args, kwargs))
     if task and task.is_export:
         task.release_processing_marks()
         if not task.retry:

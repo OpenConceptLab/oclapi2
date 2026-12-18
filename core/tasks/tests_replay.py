@@ -19,9 +19,38 @@ from core.tasks.models import Task, AsyncTask, stamp_enqueued_at
 HOUR = 60 * 60
 
 
-def pipeline_mock(previous=None, error=None):
-    pipeline = Mock(execute=Mock(return_value=[previous, True], side_effect=error))
-    return Mock(pipeline=Mock(return_value=pipeline)), pipeline
+class FakeRedis:
+    """Enough of Redis for mark_started: set (nx, ex), get and a pipeline of them"""
+    def __init__(self, error=None):
+        self.values, self.expiries, self.error = {}, {}, error
+
+    def set(self, key, value, nx=False, ex=None):
+        if self.error:
+            raise self.error
+        if nx and key in self.values:
+            return None
+        self.values[key], self.expiries[key] = str(value).encode(), ex
+        return True
+
+    def get(self, key):
+        return self.values.get(key)
+
+    def pipeline(self):
+        return FakePipeline(self)
+
+
+class FakePipeline:
+    def __init__(self, redis):
+        self.redis, self.calls = redis, []
+
+    def set(self, *args, **kwargs):
+        self.calls.append((self.redis.set, args, kwargs))
+
+    def get(self, *args):
+        self.calls.append((self.redis.get, args, {}))
+
+    def execute(self):
+        return [call(*args, **kwargs) for call, args, kwargs in self.calls]
 
 
 class StampEnqueuedAtTest(OCLTestCase):
@@ -61,39 +90,59 @@ class DueAtTest(OCLTestCase):
 
 
 class MarkStartedTest(OCLTestCase):
-    def mark_started(self, redis):
-        seed_children_to_new_version.push_request(id='task-id', **{ENQUEUED_AT_HEADER: 1000.5})
+    def setUp(self):
+        super().setUp()
+        self.redis = FakeRedis()
+
+    def mark_started(self, enqueued_at):
+        seed_children_to_new_version.push_request(id='task-id', **{ENQUEUED_AT_HEADER: enqueued_at})
         try:
-            with patch('core.tasks.models.get_redis_connection', return_value=redis):
+            with patch('core.tasks.models.get_redis_connection', return_value=self.redis):
                 return seed_children_to_new_version.mark_started('task-id')
         finally:
             seed_children_to_new_version.pop_request()
 
-    def test_a_first_start_is_marked(self):
-        redis, pipeline = pipeline_mock()
+    def test_a_first_start_is_marked_for_its_message(self):
+        self.assertEqual(self.mark_started(1000.5), (False, False))
 
-        self.assertFalse(self.mark_started(redis))
-
-        pipeline.set.assert_called_once_with(
-            'task_started:task-id', '1000.5', ex=settings.CELERY_BROKER_TRANSPORT_OPTIONS['visibility_timeout'] + 86400)
+        mark_seconds = settings.CELERY_BROKER_TRANSPORT_OPTIONS['visibility_timeout'] + 86400
+        self.assertEqual(self.redis.values, {
+            'task_started:task-id:1000.5': b'1', 'task_latest_start:task-id': b'1000.5'})
+        self.assertEqual(set(self.redis.expiries.values()), {mark_seconds})
 
     def test_the_same_message_started_before(self):
-        self.assertTrue(self.mark_started(pipeline_mock(b'1000.5')[0]))
+        self.mark_started(1000.5)
 
-    def test_a_rerun_under_the_same_id_is_a_new_message(self):
-        self.assertFalse(self.mark_started(pipeline_mock(b'900.25')[0]))
+        self.assertEqual(self.mark_started(1000.5), (True, False))
 
-    def test_not_a_replay_when_redis_fails(self):
-        self.assertFalse(self.mark_started(pipeline_mock(error=ConnectionError('down'))[0]))
+    def test_the_original_delivered_again_after_a_rerun_under_its_id_started(self):
+        self.mark_started(1000.5)
+        self.assertEqual(self.mark_started(2000.25), (False, False))  # Task.rerun, sent again with a new stamp
+
+        self.assertEqual(self.mark_started(1000.5), (True, True))
+        self.assertEqual(self.mark_started(2000.25), (True, False))
+        self.assertEqual(self.redis.values['task_latest_start:task-id'], b'2000.25')
+
+    def test_an_older_message_first_started_after_a_newer_one(self):
+        self.mark_started(2000.25)
+
+        self.assertEqual(self.mark_started(1000.5), (False, True))
+        self.assertEqual(self.redis.values['task_latest_start:task-id'], b'2000.25')
+
+    def test_neither_when_redis_fails(self):
+        self.redis.error = ConnectionError('down')
+
+        self.assertEqual(self.mark_started(1000.5), (False, False))
 
 
 @override_settings(TASK_LATE_START_SECONDS=HOUR, TASK_REPLAY_MAX_AGE_SECONDS=HOUR)
 @patch('core.tasks.models.ERRBIT_LOGGER')
 class CheckStartTest(OCLTestCase):
-    def check_start(self, task, late_by, started_before=False, task_id='task-id'):
+    def check_start(  # pylint: disable=too-many-arguments
+            self, task, late_by, started_before=False, task_id='task-id', superseded=False):
         task.push_request(id=task_id, **{ENQUEUED_AT_HEADER: time.time() - late_by})
         try:
-            with patch.object(AsyncTask, 'mark_started', return_value=started_before) as mark_mock:
+            with patch.object(AsyncTask, 'mark_started', return_value=(started_before, superseded)) as mark_mock:
                 task.check_start(task_id)
                 return mark_mock
         finally:
@@ -149,9 +198,12 @@ class CheckStartTest(OCLTestCase):
         with self.assertLogs('oclapi', level='WARNING'):
             self.check_start(bulk_import_new, 72 * HOUR)
 
-    def test_a_replay_of_a_task_that_ended_is_ignored_and_its_row_kept(self, errbit_mock):
+    @patch('core.tasks.models.app')
+    def test_a_replay_of_a_task_that_ended_is_ignored_its_row_kept_and_its_result_restored(self, app_mock, errbit_mock):
         for state in (SUCCESS, FAILURE, REVOKED):
-            Task.objects.create(id=f'ended-{state}', state=state, error_message='boom' if state == FAILURE else None)
+            Task.objects.create(
+                id=f'ended-{state}', state=state, error_message='boom' if state == FAILURE else None,
+                result='[{"processed": 1}]' if state == SUCCESS else None)
             for late_by in (60, 72 * HOUR):  # however late
                 with self.assertLogs('oclapi', level='WARNING'), self.assertRaises(Ignore):
                     self.check_start(
@@ -161,6 +213,34 @@ class CheckStartTest(OCLTestCase):
             self.assertEqual(task.state, state)
             self.assertEqual(task.error_message, 'boom' if state == FAILURE else None)
         errbit_mock.log.assert_not_called()
+        # Celery set each result STARTED for the delivery it ignored: it reads as the row ended again
+        app_mock.backend.mark_as_done.assert_called_with('ended-SUCCESS', [{'processed': 1}])
+        self.assertEqual(app_mock.backend.mark_as_done.call_count, 2)
+        self.assertEqual(app_mock.backend.mark_as_failure.call_args[0][0], 'ended-FAILURE')
+        self.assertEqual(str(app_mock.backend.mark_as_failure.call_args[0][1]), 'boom')
+        app_mock.backend.mark_as_revoked.assert_called_with('ended-REVOKED', 'revoked')
+
+    @patch('core.tasks.models.app')
+    def test_a_message_sent_before_a_rerun_that_started_is_ignored(self, app_mock, errbit_mock):
+        Task.objects.create(id='rerun-id', state=STARTED)
+
+        with self.assertLogs('oclapi', level='WARNING') as logs, self.assertRaises(Ignore):
+            self.check_start(seed_children_to_new_version, 72 * HOUR, True, 'rerun-id', superseded=True)
+
+        self.assertIn('after a rerun of it started', logs.output[-1])
+        self.assertEqual(Task.objects.get(id='rerun-id').state, STARTED)  # the rerun's
+        app_mock.backend.mark_as_done.assert_not_called()
+        app_mock.backend.mark_as_failure.assert_not_called()
+        errbit_mock.log.assert_not_called()
+
+    @patch('core.tasks.models.app')
+    def test_a_message_sent_before_a_rerun_that_ended_restores_the_rerun_s_result(self, app_mock, _):
+        Task.objects.create(id='rerun-id', state=SUCCESS, result='{"done": true}')
+
+        with self.assertLogs('oclapi', level='WARNING'), self.assertRaises(Ignore):
+            self.check_start(seed_children_to_new_version, 60, True, 'rerun-id', superseded=True)
+
+        app_mock.backend.mark_as_done.assert_called_once_with('rerun-id', {'done': True})
 
     def test_a_replay_already_failed_as_lost_is_left_to_be_ignored(self, errbit_mock):
         Task.objects.create(id='lost-id', state=FAILURE, error_message='Lost: its worker (w) stopped before ...')
@@ -178,7 +258,7 @@ class StaleReplayTaskRowTest(OCLTestCase):
         Task.objects.create(id='seed-id', name='core.common.tasks.seed_children_to_new_version', state=STARTED)
         seed_children_to_new_version.push_request(id='seed-id', **{ENQUEUED_AT_HEADER: time.time() - 72 * HOUR})
         try:
-            with patch.object(AsyncTask, 'mark_started', return_value=True), \
+            with patch.object(AsyncTask, 'mark_started', return_value=(True, False)), \
                     patch('core.tasks.models.Task.before_start') as row_start_mock, \
                     self.assertLogs('oclapi', level='WARNING'), \
                     self.assertRaises(StaleReplayRefused) as context:
@@ -197,7 +277,7 @@ class StaleReplayTaskRowTest(OCLTestCase):
         Task.objects.create(id='seed-id', name='core.common.tasks.seed_children_to_new_version', state=PENDING)
         seed_children_to_new_version.push_request(id='seed-id', **{ENQUEUED_AT_HEADER: time.time()})
         try:
-            with patch.object(AsyncTask, 'mark_started', return_value=False):
+            with patch.object(AsyncTask, 'mark_started', return_value=(False, False)):
                 seed_children_to_new_version.before_start('seed-id', [], {})
         finally:
             seed_children_to_new_version.pop_request()

@@ -2397,9 +2397,8 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
 
     def record_parts(self, part_ids):
         Task.objects.bulk_create([
-            Task(id=part_id, name=self.PART_TASK_NAME, state=PENDING, queue='concurrent',
-                 created_by_id=self.task.created_by_id)
-            for part_id in part_ids
+            # internal, as a part's row was before: not the importer's to list or cancel
+            Task(id=part_id, name=self.PART_TASK_NAME, state=PENDING, queue='concurrent') for part_id in part_ids
         ])
         self.task.children = list(set((self.task.children or []) + part_ids))
         self.task.save()

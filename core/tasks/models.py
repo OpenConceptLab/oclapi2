@@ -435,6 +435,21 @@ class Task(models.Model):
         meta = app.backend.get_task_meta(self.id) or {}
         return meta.get('status'), meta.get('worker') or get(meta, 'result.hostname')
 
+    def store_ended_result(self):
+        """Its result reads as its row ended, where a delivery of it since, which didn't run, set it STARTED"""
+        if self.was_lost:
+            self.store_lost_result()
+            return
+        try:
+            if self.state == SUCCESS:
+                app.backend.mark_as_done(self.id, self.result_all)
+            elif self.state == FAILURE:
+                app.backend.mark_as_failure(self.id, Exception(self.error_message or 'Failed'))
+            elif self.state == REVOKED:
+                app.backend.mark_as_revoked(self.id, 'revoked')
+        except Exception as ex:  # pylint: disable=broad-exception-caught
+            logger.warning('Could not store the result of the ended task %s: %s', self.id, ex)
+
     def store_lost_result(self):
         """Its result reads failed, so is_processing counts it as ended wherever it's marked"""
         try:
@@ -561,7 +576,8 @@ class AsyncTask(CeleryTask):  # pylint: disable=abstract-method
     # isn't run again once it's TASK_REPLAY_MAX_AGE_SECONDS past due, as when the broker redelivers it after its worker
     # was killed. Set in the task decorator.
     refuse_stale_replay = False
-    STARTED_MARK_KEY = 'task_started:{}'
+    STARTED_MARK_KEY = 'task_started:{}:{}'  # a message's: its task id, and the stamp it was sent with
+    LATEST_START_KEY = 'task_latest_start:{}'  # the stamp of the latest message started under a task id
 
     def on_failure(self, exc, task_id, args, kwargs, einfo):  # pylint: disable=too-many-arguments
         super().on_failure(exc, task_id, args, kwargs, einfo)
@@ -601,52 +617,68 @@ class AsyncTask(CeleryTask):  # pylint: disable=abstract-method
     def check_start(self, task_id):
         """
         Logs a start over TASK_LATE_START_SECONDS past due, for an alarm. For a task that refuses stale replays, a
-        message that started before is ignored if its task ended, and refused if it's stale; one already failed as lost
-        is left to Task.before_start, which ignores it.
+        message is ignored if a rerun of its task started since, or if it started before and its task ended; else it's
+        refused if it started before and is stale. One already failed as lost is left to Task.before_start, which
+        ignores it.
         """
         due_at = self.get_due_at()
         if due_at is None:
             return
         delay = time.time() - due_at
-        is_replay = self.refuse_stale_replay and self.mark_started(task_id)
+        is_replay, is_superseded = self.mark_started(task_id) if self.refuse_stale_replay else (False, False)
         self.request.is_replay = is_replay  # for the task to read
         if delay > settings.TASK_LATE_START_SECONDS:
             logger.warning(
                 '%s %s (%s) started %d s after it was due%s', LATE_TASK_PREFIX, task_id, self.name, delay,
                 ', and had started before' if is_replay else '')
-        if not is_replay:
+        if not (is_replay or is_superseded):
             return
-        state, error_message = Task.objects.filter(id=task_id).values_list('state', 'error_message').first() or (
-            None, None)
-        if state in Task.FINISHED_STATES:
-            if (error_message or '').startswith(LOST_TASK_PREFIX):
+        task = Task.objects.filter(id=task_id).first()
+        if is_superseded:
+            # sent before a rerun under its id, which started since: the task and its row are the rerun's now
+            logger.warning('%s (%s) delivered after a rerun of it started: ignored', task_id, self.name)
+            self.ignore(task)
+        if task and task.state in Task.FINISHED_STATES:
+            if task.was_lost:
                 return
             # it ended, and only its acknowledgement was lost: it isn't run again, and its row is kept
             logger.warning('%s (%s) delivered again after it ended: ignored', task_id, self.name)
-            raise Ignore()
+            self.ignore(task)
         if delay > settings.TASK_REPLAY_MAX_AGE_SECONDS:
             exception = StaleReplayRefused(STALE_REPLAY_MESSAGE.format(int(delay // 60)))
             logger.warning('%s (%s) refused: %s', task_id, self.name, exception)
             ERRBIT_LOGGER.log(exception)
             raise exception
 
+    @staticmethod
+    def ignore(task):
+        """Not run, and its row left as it is. Its result, which Celery set STARTED for this delivery, reads as its row
+        ended, if it did"""
+        if task and task.state in Task.FINISHED_STATES:
+            task.store_ended_result()
+        raise Ignore()
+
     def mark_started(self, task_id):
         """
-        Records that this message started, and says whether it had before: a message delivered again keeps the stamp it
-        was sent with, which a rerun under the same id doesn't. False if that can't be told.
+        Records that this message started. Says whether it had before, and whether a message sent after it under the
+        same id, as Task.rerun sends, started since. Both False if that can't be told.
         """
-        enqueued_at = str(getattr(self.request, ENQUEUED_AT_HEADER, None))
+        stamp = float(getattr(self.request, ENQUEUED_AT_HEADER))
+        seconds = self.get_started_mark_seconds()
+        latest_key = self.LATEST_START_KEY.format(task_id)
         try:
-            pipeline = get_redis_connection('default').pipeline()
-            pipeline.get(self.STARTED_MARK_KEY.format(task_id))
-            pipeline.set(self.STARTED_MARK_KEY.format(task_id), enqueued_at, ex=self.get_started_mark_seconds())
-            previous, _ = pipeline.execute()
+            client = get_redis_connection('default')
+            pipeline = client.pipeline()
+            pipeline.set(self.STARTED_MARK_KEY.format(task_id, stamp), 1, nx=True, ex=seconds)
+            pipeline.get(latest_key)
+            is_first, latest = pipeline.execute()
+            latest = None if latest is None else float(latest)
+            if latest is None or latest < stamp:
+                client.set(latest_key, stamp, ex=seconds)
         except Exception as ex:  # pylint: disable=broad-exception-caught
             logger.warning('Could not mark task %s started: %s', task_id, ex)
-            return False
-        if isinstance(previous, bytes):
-            previous = previous.decode()
-        return previous == enqueued_at
+            return False, False
+        return not is_first, latest is not None and latest > stamp
 
     @staticmethod
     def get_started_mark_seconds():

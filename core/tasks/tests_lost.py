@@ -14,7 +14,8 @@ from core.collections.models import Expansion, Collection
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.importers.models import BulkImportParallelRunner
 from core.common.tasks import fail_lost_tasks, report_stuck_work, was_silent_before, export_source, \
-    import_finisher, bulk_import_parts_inline
+    import_finisher, bulk_import_parts_inline, bulk_import_parallel_inline
+from core.common.constants import SUPER_ADMIN_USER_ID
 from core.common.tests import OCLTestCase
 from core.common.utils import get_queue_task_names
 from core.sources.models import Source
@@ -324,9 +325,10 @@ class LostProcessTest(OCLTestCase):
         Source.objects.filter(id=self.version.id).update(_background_process_ids=[self.task.id])
         self.lost = WorkerLostError('Worker exited prematurely: signal 9 (SIGKILL) Job: 1.')
 
-    def lose(self, exception=None, sender=export_source):
+    def lose(self, exception=None, sender=export_source, args=None):
         task_failure.send(
-            sender=sender, task_id=self.task.id, exception=exception or self.lost, args=[self.version.id], kwargs={})
+            sender=sender, task_id=self.task.id, exception=exception or self.lost, args=args or [self.version.id],
+            kwargs={})
 
     def test_a_lost_export_frees_its_lock_and_version_and_is_queued_again(self, apply_async_mock, once_backend_mock):
         self.lose()
@@ -351,6 +353,25 @@ class LostProcessTest(OCLTestCase):
 
         once_backend_mock.return_value.clear_lock.assert_not_called()
         apply_async_mock.assert_not_called()
+
+    def test_a_task_whose_children_still_run_keeps_its_lock(self, _, once_backend_mock):
+        Task.objects.create(id='part-id', name='core.common.tasks.bulk_import_parts_inline', state=PENDING)
+        Task.objects.filter(id=self.task.id).update(
+            name='core.common.tasks.bulk_import_parallel_inline', children=['part-id'])
+
+        self.lose(sender=bulk_import_parallel_inline, args=['[]', 'ocladmin', True])
+
+        once_backend_mock.return_value.clear_lock.assert_not_called()
+
+    def test_a_task_whose_children_ended_frees_its_lock(self, _, once_backend_mock):
+        Task.objects.create(id='part-id', name='core.common.tasks.bulk_import_parts_inline', state=SUCCESS)
+        Task.objects.filter(id=self.task.id).update(
+            name='core.common.tasks.bulk_import_parallel_inline', children=['part-id'])
+
+        self.lose(sender=bulk_import_parallel_inline, args=['[]', 'ocladmin', True])
+
+        once_backend_mock.return_value.clear_lock.assert_called_once_with(
+            bulk_import_parallel_inline.get_key(['[]', 'ocladmin', True], {}))
 
     def test_a_task_without_a_once_lock_frees_none(self, apply_async_mock, once_backend_mock):
         Task.objects.filter(id=self.task.id).update(name='core.common.tasks.import_finisher')
@@ -612,6 +633,10 @@ class ParallelImportPartsTest(OCLTestCase):
         self.assertEqual(
             set(Task.objects.filter(id__in=recorded['children']).values_list('name', flat=True)),
             {bulk_import_parts_inline.name})
+        # internal, as before: not the importer's to list or cancel
+        self.assertEqual(
+            set(Task.objects.filter(id__in=recorded['children']).values_list('created_by_id', flat=True)),
+            {SUPER_ADMIN_USER_ID})
 
     def test_parts_not_sent_are_forgotten(self):
         with patch('core.importers.models.group') as group_mock, self.assertRaises(ConnectionError):
