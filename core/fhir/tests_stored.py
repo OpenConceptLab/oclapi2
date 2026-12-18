@@ -675,6 +675,20 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual([item['code'] for item in stored.data['expansion']['contains']], ['code1'])
         self.assertNotIn('v9', str([stored.data, self.expand_importing(url).data]))
 
+    def test_an_imported_value_set_evaluated_again_under_a_missing_version_of_a_repository_that_shares_its_url(self):
+        """Its reference's version is one only another repository of the same canonical URL holds, whose path
+        force-system-version names, at a version that doesn't exist: stored $expand's 422 still"""
+        copy = source(self.moh, 'copy', canonical_url=SIMPLE)
+        copied = source(self.moh, 'copy', 'v7', released=True, canonical_url=SIMPLE)
+        row = ConceptFactory(parent=copied, mnemonic='copied1')
+        copied.concepts.set([row])
+        url = self.stored_importing(
+            'uses-copy', [{'expression': f'{SIMPLE}|v7', 'system': SIMPLE, 'version': 'v7', 'code': 'copied1'}],
+            members=[row], explicit=[copied])
+        response = self.expand_importing(url, {'name': 'force-system-version', 'valueCanonical': f'{copy.uri}|v9'})
+        self.assertEqual(response.status_code, 422, response.data)
+        self.assertIn('not-found', str(response.data))
+
     def test_an_imported_value_set_evaluated_again_fails_a_version_check(self):
         """Its reference names v1, which check-system-version doesn't: the version error a carried include gets"""
         url = self.stored_importing(
