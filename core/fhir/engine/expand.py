@@ -62,6 +62,7 @@ from functools import cached_property, cmp_to_key
 
 from core.collections.constants import DEFAULT_VALUESET_VERSION, UNRESOLVED_FILTER_TYPE, VERSION_CHECK_FAILED_TYPE
 from core.collections.models import Collection
+from core.common.utils import split_canonical
 from core.fhir.engine import messages
 from core.fhir.engine.api import CONCEPT_PROPERTIES
 from core.fhir.engine.context import StoredRepository
@@ -155,6 +156,22 @@ def canonical_of(part):
     return f'{part.system}|{version}' if version else part.system
 
 
+def asked_for(original, imports):
+    """The request's version parameter entry (one of its importer's `imports`) that an unresolved entry, as evaluated,
+    says named no version that exists, as the request gave it; None when none did"""
+    parameter = imports.originals.get(original.get('parameter'), original.get('parameter'))
+    is_value_set = original.get('type') == 'reference.valueset'
+    return parameter if any(parameter in entries for name, entries in imports.parameters.items()
+                            if (name == DEFAULT_VALUESET_VERSION) == is_value_set) else None
+
+
+def as_asked(entry, original, imports):
+    """An unresolved entry naming the version that couldn't be found: the request's, where its parameter decided it
+    (asked_for), not the one the reference names"""
+    parameter = asked_for(original, imports)
+    return {**entry, 'version': split_canonical(parameter)[1] or entry.get('version')} if parameter else entry
+
+
 def is_genuine(entry, original, recorded, imports):
     """
     Whether what a stored import evaluated again for the request couldn't resolve (an entry, as its caller may read it,
@@ -169,11 +186,8 @@ def is_genuine(entry, original, recorded, imports):
     def key(item):
         return item.get('type'), item.get('url'), item.get('version')
 
-    parameter = imports.originals.get(original.get('parameter'), original.get('parameter'))
-    is_asked = any(parameter in entries for name, entries in imports.parameters.items()
-                   if (name == DEFAULT_VALUESET_VERSION) == (entry.get('type') == 'reference.valueset'))
     return bool(entry.get('url')) and bool(
-        is_asked or entry.get('type') == VERSION_CHECK_FAILED_TYPE or
+        asked_for(original, imports) or entry.get('type') == VERSION_CHECK_FAILED_TYPE or
         key(entry) in {key(item) for item in recorded or []})
 
 
@@ -378,11 +392,15 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
             entries = zip(expansion.get_unresolved_repo_versions_for(resolver.user),
                           expansion.unresolved_repo_versions)  # as the caller may read each, and as recorded
             entry = first_shown(stored, imported.row, resolver, (
-                (entry, original) for entry, original in entries if is_genuine(entry, original, recorded, imports)))
+                (as_asked(entry, original, imports), original) for entry, original in entries
+                if is_genuine(entry, original, recorded, imports)))
             if entry is None:
                 return
             if entry.get('type') == VERSION_CHECK_FAILED_TYPE and all(
                     entry.get(key) for key in ('system', 'version', 'check')):  # unless hidden from the caller
+                if not imports.checks(entry):  # the stored expansion's own, which the caller may not be shown
+                    raise messages.issue('error', 'exception', 'version-error', 'OCL_VS_EXP_VERSION_CHECK',
+                                         version=entry.get('version'), system=entry.get('system'))
                 raise messages.issue('error', 'exception', 'version-error', 'VALUESET_VERSION_CHECK',
                                      version=entry.get('version'), system=entry.get('system'), check=entry.get('check'))
             raise unresolved(entry, imported.row)
