@@ -4,6 +4,7 @@ import threading
 import time
 import uuid
 from contextlib import nullcontext
+from datetime import timezone as dt_timezone
 from urllib.parse import quote
 
 from celery.result import AsyncResult
@@ -2215,25 +2216,29 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
     def get_export_download_name(self, export_path):
         """
         Name a client saves the export under, set on the signed URL:
-        [owner-type]_[owner]_[repo-type]_[repo]_[repo-version]_[expansion]_[lastUpdated].zip
-        lastUpdated is read from the storage key, so the name matches the export's content. A key without one
-        right after this version's prefix gets no name (None), and the download keeps its storage name. Characters
-        that aren't safe in a filename become '-'.
+        [owner-type]_[owner]_[repo-type]_[repo]_[repo-version]_[expansion]_[exportedAt].zip
+        exportedAt is when the export was written to storage (UTC), not the content's last change the key carries,
+        and is left out when storage can't say. A key without a timestamp right after this version's prefix isn't
+        this version's export: it gets no name (None), and the download keeps its storage name. Characters that
+        aren't safe in a filename become '-'.
         """
         # current (2026-09-30_123456) or legacy (20260930123456) key timestamp
-        match = re.fullmatch(
+        is_own_key = re.fullmatch(
             re.escape(self.get_version_export_path(suffix=None)) + EXPORT_KEY_TIMESTAMP_PATTERN, export_path
         ) or re.fullmatch(
             re.escape(self.get_legacy_version_export_path(suffix=None)) + EXPORT_KEY_TIMESTAMP_PATTERN, export_path)
-        if not match:
+        if not is_own_key:
             return None
 
         parts = (get(self, 'expansion_uri') or self.uri).strip('/').split('/')
         # the uri percent-encodes the version, HEAD's uri has none and an expansion uri follows it with 'expansions',
         # so the version comes from the model
         parts[4:6] = [self.version]
-        year, month, day, time_of_day = match.groups()
-        parts.append(f'{year}-{month}-{day}_{time_of_day}')
+        exported_at = get_export_service().last_modified(export_path)
+        if exported_at:
+            if timezone.is_aware(exported_at):
+                exported_at = exported_at.astimezone(dt_timezone.utc)
+            parts.append(exported_at.strftime('%Y-%m-%d_%H%M%S'))
         return '_'.join(re.sub(r'[^A-Za-z0-9._@-]+', '-', part) for part in parts) + '.zip'
 
     def has_export(self):

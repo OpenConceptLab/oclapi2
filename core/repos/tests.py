@@ -199,6 +199,14 @@ class RepoExternalExportTest(OCLTestCase):
 
 
 class RepoExportDownloadNameTest(OCLTestCase):
+    EXPORTED_AT = datetime.datetime(2026, 12, 7, 15, 4, 5, tzinfo=datetime.timezone.utc)
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch('core.services.storages.cloud.aws.S3.last_modified', return_value=self.EXPORTED_AT)
+        self.last_modified_mock = patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_org_source_version(self):
         source_v1 = OrganizationSourceFactory(
             organization=OrganizationFactory(mnemonic='PIH'), mnemonic='PIH', version='1.8.24')
@@ -206,7 +214,28 @@ class RepoExportDownloadNameTest(OCLTestCase):
 
         self.assertEqual(export_path, 'orgs/PIH/sources/PIH/1.8.24.2026-09-30_123456.zip')
         self.assertEqual(
-            source_v1.get_export_download_name(export_path), 'orgs_PIH_sources_PIH_1.8.24_2026-09-30_123456.zip')
+            source_v1.get_export_download_name(export_path), 'orgs_PIH_sources_PIH_1.8.24_2026-12-07_150405.zip')
+        self.last_modified_mock.assert_called_once_with(export_path)
+
+    def test_export_time_in_utc(self):
+        source_v1 = OrganizationSourceFactory(
+            organization=OrganizationFactory(mnemonic='PIH'), mnemonic='PIH', version='1.8.24')
+        export_path = source_v1.get_version_export_path(suffix='2026-09-30_123456.zip')
+        self.last_modified_mock.return_value = datetime.datetime(
+            2026, 12, 7, 20, 34, 5, tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
+
+        self.assertEqual(
+            source_v1.get_export_download_name(export_path), 'orgs_PIH_sources_PIH_1.8.24_2026-12-07_150405.zip')
+
+    def test_no_export_time_leaves_the_date_out(self):
+        source_v1 = OrganizationSourceFactory(
+            organization=OrganizationFactory(mnemonic='PIH'), mnemonic='PIH', version='1.8.24')
+        self.last_modified_mock.return_value = None
+
+        self.assertEqual(
+            source_v1.get_export_download_name('orgs/PIH/sources/PIH/1.8.24.2026-09-30_123456.zip'),
+            'orgs_PIH_sources_PIH_1.8.24.zip'
+        )
 
     def test_user_collection_version_with_expansion(self):
         collection_v1 = UserCollectionFactory(
@@ -218,16 +247,15 @@ class RepoExportDownloadNameTest(OCLTestCase):
 
         self.assertEqual(
             collection_v1.get_export_download_name(export_path),
-            'users_jdoe_collections_Concepts_1.0_autoexpand-1.0_2026-09-30_123456.zip'
+            'users_jdoe_collections_Concepts_1.0_autoexpand-1.0_2026-12-07_150405.zip'
         )
 
     def test_source_head(self):
         source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='PIH'), mnemonic='PIH')
-        last_update = source.last_child_update.strftime('%Y-%m-%d_%H%M%S')
 
         self.assertEqual(
             source.get_export_download_name(source.version_export_path),
-            f'orgs_PIH_sources_PIH_HEAD_{last_update}.zip'
+            'orgs_PIH_sources_PIH_HEAD_2026-12-07_150405.zip'
         )
 
     def test_collection_head_with_expansion(self):
@@ -236,20 +264,19 @@ class RepoExportDownloadNameTest(OCLTestCase):
         expansion = ExpansionFactory(collection_version=collection, mnemonic='autoexpand-HEAD')
         collection.expansion_uri = expansion.uri
         collection.save()
-        last_update = collection.last_child_update.strftime('%Y-%m-%d_%H%M%S')
 
         self.assertEqual(
             collection.get_export_download_name(collection.version_export_path),
-            f'orgs_PIH_collections_PIHEMR_Concepts_HEAD_autoexpand-HEAD_{last_update}.zip'
+            'orgs_PIH_collections_PIHEMR_Concepts_HEAD_autoexpand-HEAD_2026-12-07_150405.zip'
         )
 
-    def test_legacy_key_timestamp(self):
+    def test_legacy_key(self):
         source_v1 = OrganizationSourceFactory(
             organization=OrganizationFactory(mnemonic='CIEL'), mnemonic='CIEL', version='v2016-08-22')
 
         self.assertEqual(
             source_v1.get_export_download_name('orgs/CIEL/CIEL_CIEL_v2016-08-22.20150516122820.zip'),
-            'orgs_CIEL_sources_CIEL_v2016-08-22_2015-05-16_122820.zip'
+            'orgs_CIEL_sources_CIEL_v2016-08-22_2026-12-07_150405.zip'
         )
 
     def test_key_without_timestamp_gets_no_name(self):
@@ -257,6 +284,7 @@ class RepoExportDownloadNameTest(OCLTestCase):
             organization=OrganizationFactory(mnemonic='PIH'), mnemonic='PIH', version='1.8.24')
 
         self.assertIsNone(source_v1.get_export_download_name('orgs/PIH/sources/PIH/1.8.24.zip'))
+        self.last_modified_mock.assert_not_called()
 
     def test_date_like_version(self):
         source_v1 = OrganizationSourceFactory(
@@ -264,7 +292,7 @@ class RepoExportDownloadNameTest(OCLTestCase):
 
         self.assertEqual(
             source_v1.get_export_download_name('orgs/PIH/sources/PIH/1.20260930123456.2026-10-01_090000.zip'),
-            'orgs_PIH_sources_PIH_1.20260930123456_2026-10-01_090000.zip'
+            'orgs_PIH_sources_PIH_1.20260930123456_2026-12-07_150405.zip'
         )
         self.assertIsNone(source_v1.get_export_download_name('orgs/PIH/sources/PIH/1.20260930123456.zip'))
         self.assertIsNone(source_v1.get_export_download_name('orgs/PIH/sources/PIH/1.20260930123456.1.zip'))
@@ -286,7 +314,7 @@ class RepoExportDownloadNameTest(OCLTestCase):
 
         self.assertEqual(
             collection_v1.get_export_download_name(export_path),
-            'orgs_expansions_collections_expansions_1.0_expansions_2026-09-30_123456.zip'
+            'orgs_expansions_collections_expansions_1.0_expansions_2026-12-07_150405.zip'
         )
 
     def test_unsafe_version_characters_become_hyphens(self):
@@ -296,7 +324,7 @@ class RepoExportDownloadNameTest(OCLTestCase):
 
         self.assertEqual(
             source_v1.get_export_download_name(export_path),
-            'orgs_PIH_sources_PIH_1.0-beta-draft-x-100-_2026-09-30_123456.zip'
+            'orgs_PIH_sources_PIH_1.0-beta-draft-x-100-_2026-12-07_150405.zip'
         )
 
 

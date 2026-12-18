@@ -84,6 +84,12 @@ class S3(CloudStorageServiceInterface):
 
         return True
 
+    def last_modified(self, key):
+        try:
+            return self.__resource().Object(settings.AWS_STORAGE_BUCKET_NAME, key).last_modified
+        except (WaiterError, ClientError, NoCredentialsError):
+            return None
+
     def has_path(self, prefix='/', delimiter='/', key_pattern=None):
         return len(self.__filter_keys(self.__fetch_keys(prefix, delimiter), key_pattern)) > 0
 

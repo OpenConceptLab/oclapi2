@@ -74,6 +74,18 @@ class S3Test(TestCase):
 
         self.assertTrue(s3.exists('some/path'))
 
+    @mock_aws
+    def test_last_modified(self):
+        _conn = boto3.resource('s3', region_name='us-east-1')
+        _conn.create_bucket(Bucket='oclapi2-dev')
+        s3 = S3()
+        self.assertIsNone(s3.last_modified('some/path'))
+
+        s3.upload('some/path', io.BytesIO('content'.encode()))
+
+        self.assertEqual(s3.last_modified('some/path'), _conn.Object('oclapi2-dev', 'some/path').last_modified)
+        self.assertIsNotNone(s3.last_modified('some/path').tzinfo)
+
     def test_upload_public(self):
         conn_mock = Mock(upload_fileobj=Mock(return_value='success'))
 
@@ -437,6 +449,22 @@ class BlobStorageTest(TestCase):
         )
 
     @patch('core.services.storages.cloud.azure.BlobServiceClient')
+    def test_last_modified(self, blob_service_client):
+        last_modified = timezone.now()
+        client_mock = Mock()
+        client_mock.get_blob_properties.side_effect = [Mock(last_modified=last_modified), Exception()]
+        container_client_mock = Mock(get_blob_client=Mock(return_value=client_mock))
+        container_mock = Mock(get_container_client=Mock(return_value=container_client_mock))
+        blob_service_client.from_connection_string = Mock(return_value=container_mock)
+
+        blob_storage = BlobStorage()
+
+        self.assertEqual(blob_storage.last_modified('some/path/file.zip'), last_modified)
+        self.assertIsNone(blob_storage.last_modified('foo.json'))
+        self.assertEqual(
+            container_client_mock.get_blob_client.mock_calls, [call(blob='some/path/file.zip'), call(blob='foo.json')])
+
+    @patch('core.services.storages.cloud.azure.BlobServiceClient')
     def test_exists(self, blob_service_client):
         client_mock = Mock()
         client_mock.get_blob_properties.side_effect = [{'name': 'blah', 'last_modified': 'blah'}, Exception()]
@@ -723,6 +751,18 @@ class MinIOTest(TestCase):
             MinIO().upload('key.csv', io.BytesIO(b'x'))
 
         self.assertIn('Could not upload key.csv to MinIO', str(ctx.exception))
+
+    @patch("core.services.storages.cloud.minio.Minio")
+    def test_last_modified(self, mock_minio_client):
+        last_modified = timezone.now()
+        mock_client = mock_minio_client.return_value
+        mock_client.stat_object.side_effect = [
+            Mock(last_modified=last_modified), S3Error('NoSuchKey', 'Not found', 'foo.zip', 'req', 'host', Mock())]
+        client = MinIO()
+
+        self.assertEqual(client.last_modified('test-file.zip'), last_modified)
+        self.assertIsNone(client.last_modified('foo.zip'))
+        mock_client.stat_object.assert_any_call(bucket_name='bucket', object_name='test-file.zip')
 
     @patch("core.services.storages.cloud.minio.Minio")
     def test_url_for(self, mock_minio_client):
