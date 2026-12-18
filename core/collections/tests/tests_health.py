@@ -18,7 +18,8 @@ from core.collections.health import (
 from core.collections.constants import EXPANSION_HEALTH_RECHECK_WINDOW_SECONDS
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.models import Collection, CollectionReference, Expansion
-from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
+from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory, \
+    parameters_from_head
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, HEAD
 from core.common.tasks import seed_children_to_new_version, recheck_expansion_health, compute_expansion_health
 from core.common.tests import OCLTestCase, OCLAPITestCase
@@ -1999,6 +2000,40 @@ class ExpansionHealthVisibilityTest(OCLAPITestCase):
                 self.assertEqual(diff.get(private_v1.url), private_v2.url if can_view else None)
                 self.assertEqual(diff.get(shown_v1.url), hidden_v2.url if can_view else None)
 
+    def test_resolved_repo_updates_read_past_an_unreadable_system_version_entry(self):
+        head = OrganizationSourceFactory(canonical_url='https://example.org/fhir/CodeSystem/x')
+        v1, v2 = [
+            OrganizationSourceFactory(
+                mnemonic=head.mnemonic, organization=head.organization, version=version, released=True,
+                canonical_url=head.canonical_url) for version in ('v1', 'v2')]
+        self.expansion.evaluated_source_versions.add(v1)
+        for entry in (
+                f'{head.canonical_url}|1.0|2.0', f'{head.uri}|v1|v2', '||', f'{head.uri}|%00',
+                f'{head.canonical_url}|v1%00'):
+            with self.subTest(entry=entry):
+                Expansion.objects.filter(id=self.expansion.id).update(parameters={'system-version': entry})
+                self.expansion.refresh_from_db()
+                diff = self.get(self.expansion.uri + 'resolved-repo-updates/', self.member)
+                self.assertEqual(diff.get(v1.url), v2.url)
+
+    def test_resolved_repo_updates_move_a_version_named_with_a_raw_second_pipe(self):
+        head = OrganizationSourceFactory(
+            canonical_url='https://example.org/fhir/CodeSystem/piped', organization=self.collection.organization)
+        piped, latest = [
+            OrganizationSourceFactory(
+                mnemonic=head.mnemonic, organization=head.organization, version=version, released=True,
+                canonical_url=head.canonical_url) for version in ('v1|v2', 'v3')]
+        self.expansion.evaluated_source_versions.add(piped)
+        # create refuses the raw form, so a stored one doesn't pin the version; %7C does
+        for entry, moves in (
+                (f'{head.uri}|v1|v2', True), (f'{head.canonical_url}|v1|v2', True), (f'{head.uri}|v1%7Cv2', False),
+                (f'{head.canonical_url}|v1%7Cv2', False)):
+            with self.subTest(entry=entry):
+                Expansion.objects.filter(id=self.expansion.id).update(parameters={'system-version': entry})
+                self.expansion.refresh_from_db()
+                diff = self.get(self.expansion.uri + 'resolved-repo-updates/', self.member)
+                self.assertEqual(diff.get(piped.url), latest.url if moves else None)
+
     @staticmethod
     def reason_count(health, code='value_set_without_expansion'):
         return next((reason['count'] for reason in health['reasons'] if reason['code'] == code), 0)
@@ -2103,12 +2138,12 @@ class ExpansionHealthOwnerOrgReleaseTest(OCLAPITestCase):
 
     @patch('core.common.models.delete_s3_objects', Mock())
     @patch('core.common.tasks.export_collection')
-    def test_a_locked_seed_names_a_private_release_in_its_parameters_only_to_readers_who_can_view_it(self, _):
+    def test_parameters_from_head_name_a_private_release_only_to_readers_who_can_view_it(self, _):
         self.org.members.add(self.owner)
         self.expansion.evaluated_source_versions.add(self.release)
         collection_v1 = UserCollectionFactory(
             user=self.owner, mnemonic=self.collection.mnemonic, version='v1', released=True)
-        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+        collection_v1.cascade_children_to_expansion(expansion_data=parameters_from_head(collection_v1), index=False)
         expansion = collection_v1.expansions.get()
         entry = f'{self.release.versioned_object_url}|{self.release.version}'
         self.assertIn(entry, expansion.parameters['system-version'])
@@ -2146,6 +2181,14 @@ class ExpansionHealthOwnerOrgReleaseTest(OCLAPITestCase):
             f'{source_uri}|v1', f'{value_set.uri}|v1', self.release.uri, f'{canonical}|v1', value_set_release.uri]
 
         self.assert_parameters_shown(self.expansion, self.collection, private, [public.uri])
+
+        # the version a wildcard reference keeps (wildcard-system-version), as the only parameter naming it
+        parameters = self.expansion.parameters
+        Expansion.objects.filter(id=self.expansion.id).update(
+            parameters={'wildcard-system-version': f'{canonical}|v1,{public.uri}'})
+        self.expansion.refresh_from_db()
+        self.assert_parameters_shown(self.expansion, self.collection, [f'{canonical}|v1'], [public.uri])
+        Expansion.objects.filter(id=self.expansion.id).update(parameters=parameters)
 
         # gone, its entries no longer resolve: still named only to whom may know it
         self.release.delete()

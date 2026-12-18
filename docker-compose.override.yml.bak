@@ -58,6 +58,7 @@ services:
       - celery_bulk_import_2_3
       - celery_bulk_import_root
     environment:
+      - ENVIRONMENT=development
       - DEBUG=${DEBUG-TRUE}
       - EXPORT_SERVICE=core.services.storages.cloud.minio.MinIO
       - MINIO_ENDPOINT=rustfs:9000
@@ -67,6 +68,8 @@ services:
       - MINIO_BUCKET_NAME=${MINIO_BUCKET_NAME-oclapi2-dev}
       - MINIO_SECURE=${MINIO_SECURE-false}
   celery_beat:
+    environment:
+      - ENVIRONMENT=development
     build: .
     volumes:
       - .:/code:z
@@ -76,6 +79,8 @@ services:
       - celery
       - api
   celery_indexing:
+    environment:
+      - ENVIRONMENT=development
     build: .
     volumes:
       - .:/code:z
@@ -86,6 +91,7 @@ services:
       - .:/code:z
     restart: "no"
     environment:
+      - ENVIRONMENT=development
       - DEBUG=${DEBUG-TRUE}
   celery_bulk_import_0_1:
     build: .
@@ -93,6 +99,7 @@ services:
       - .:/code:z
     restart: "no"
     environment:
+      - ENVIRONMENT=development
       - DEBUG=${DEBUG-TRUE}
   celery_bulk_import_2_3:
     build: .
@@ -100,6 +107,7 @@ services:
       - .:/code:z
     restart: "no"
     environment:
+      - ENVIRONMENT=development
       - DEBUG=${DEBUG-TRUE}
   celery_bulk_import_root:
     build: .
@@ -107,8 +115,11 @@ services:
       - .:/code:z
     restart: "no"
     environment:
+      - ENVIRONMENT=development
       - DEBUG=${DEBUG-TRUE}
   flower:
+    environment:
+      - ENVIRONMENT=development
     build: .
     volumes:
       - .:/code:z
