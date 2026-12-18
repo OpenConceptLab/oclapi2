@@ -170,9 +170,8 @@ def is_genuine(entry, original, recorded, imports):
         return item.get('type'), item.get('url'), item.get('version')
 
     parameter = imports.originals.get(original.get('parameter'), original.get('parameter'))
-    is_asked = any(parameter in entries for entries in imports.parameters.values())
     return bool(entry.get('url')) and bool(
-        is_asked or entry.get('type') == VERSION_CHECK_FAILED_TYPE or
+        imports.is_own_rule(original, parameter) or entry.get('type') == VERSION_CHECK_FAILED_TYPE or
         key(entry) in {key(item) for item in recorded or []})
 
 
