@@ -5,6 +5,7 @@ import zlib
 
 from django.core.exceptions import BadRequest, SuspiciousOperation
 from django.http import HttpResponse
+from django.utils.http import parse_header_parameters
 from rest_framework.exceptions import NotAcceptable, UnsupportedMediaType
 from rest_framework.negotiation import DefaultContentNegotiation
 from rest_framework.parsers import BaseParser, FormParser, JSONParser, MultiPartParser
@@ -28,6 +29,8 @@ def normalize_media_type(media_range):
 def parse_media_type(media_type):
     """Treat undecodable MIME parameters as a bad request, including unknown RFC 2231 encodings."""
     try:
+        # DRF's _MediaType swallows Django's ValueError, so parse with Django first to see it.
+        parse_header_parameters(media_type)
         return _MediaType(media_type)
     except (LookupError, ValueError) as exc:
         raise BadRequest('The media type parameters could not be parsed.') from exc

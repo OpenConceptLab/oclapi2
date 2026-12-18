@@ -198,8 +198,8 @@ class RequireAuthenticationMiddleware(BaseMiddleware):
     # /fhir, which Django redirects to /fhir/); the rest of the FHIR API needs a token like any other path
     # (OpenConceptLab/ocl_online#795)
     fhir_capability_paths = {'/fhir', '/fhir/', '/fhir/metadata', '/fhir/metadata/'}
-    # a user's email verification (also without its slash, for Django's redirect), SSO migration and following list
-    exempt_user_paths = re.compile(r'/users/[^/]+/(?:verify/[^/]+/?|sso-migrate/|following/)')
+    # a user's email verification (also without its slash, for Django's redirect) and following list
+    exempt_user_paths = re.compile(r'/users/[^/]+/(?:verify/[^/]+/?|following/)')
     forbidden_response = {
         'detail': 'Authentication required. Anonymous API access is disabled.',
         'upgrade_url': 'https://openconceptlab.org/pricing',

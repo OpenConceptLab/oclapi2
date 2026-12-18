@@ -1,4 +1,3 @@
-import base64
 import logging
 import time
 from urllib.parse import quote, urlencode
@@ -29,7 +28,6 @@ class OpenIDAuthService(AbstractAuthService):
     _service_token_expires_at = 0
     ADMIN_TIMEOUT = 15
     PAGE_SIZE = 200
-    OIDP_ADMIN_TOKEN_URL = settings.OIDC_SERVER_INTERNAL_URL + '/realms/master/protocol/openid-connect/token'
 
     @staticmethod
     def build_url(endpoint, params, code_challenge=None, code_challenge_method=None):
@@ -96,54 +94,6 @@ class OpenIDAuthService(AbstractAuthService):
         )
 
     @staticmethod
-    def credential_representation_from_hash(hash_, temporary=False):
-        algorithm, hashIterations, salt, hashedSaltedValue = hash_.split('$')
-
-        return {
-            'type': 'password',
-            'hashedSaltedValue': hashedSaltedValue,
-            'algorithm': algorithm.replace('_', '-'),
-            'hashIterations': int(hashIterations),
-            'salt': base64.b64encode(salt.encode()).decode('ascii').strip(),
-            'temporary': temporary
-        }
-
-    @classmethod
-    def add_user(cls, user, username, password):
-        response = requests.post(
-            cls.USERS_URL,
-            json={
-                'enabled': True,
-                'emailVerified': user.verified,
-                'firstName': user.first_name,
-                'lastName': user.last_name,
-                'email': user.email,
-                'username': user.username,
-                'credentials': [cls.credential_representation_from_hash(hash_=user.password)]
-            },
-            verify=False,
-            headers=OpenIDAuthService.get_admin_headers(username=username, password=password)
-        )
-        if response.status_code == 201:
-            return True
-
-        return response.json()
-
-    @staticmethod
-    def get_admin_token(username, password):
-        response = requests.post(
-            OpenIDAuthService.OIDP_ADMIN_TOKEN_URL,
-            data={
-                'grant_type': 'password',
-                'username': username,
-                'password': password,
-                'client_id': 'admin-cli'
-            },
-            verify=False,
-        )
-        return response.json().get('access_token')
-
-    @staticmethod
     def exchange_code_for_token(code, redirect_uri, client_id, client_secret=None, code_verifier=None):
         data = {
             'grant_type': 'authorization_code',
@@ -157,10 +107,6 @@ class OpenIDAuthService(AbstractAuthService):
             data['code_verifier'] = code_verifier
         response = requests.post(settings.OIDC_OP_TOKEN_ENDPOINT, data=data)
         return response.json()
-
-    @staticmethod
-    def get_admin_headers(**kwargs):
-        return {'Authorization': f'Bearer {OpenIDAuthService.get_admin_token(**kwargs)}'}
 
     @staticmethod
     def is_admin_configured():
