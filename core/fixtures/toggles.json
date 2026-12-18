@@ -88,7 +88,7 @@
       "dev": true,
       "qa": true,
       "staging": true,
-      "production": false
+      "production": true
     }
   },
   {
@@ -115,6 +115,20 @@
       "qa": false,
       "demo": false,
       "staging": false,
+      "who_staging": false,
+      "production": false
+    }
+  },
+  {
+    "pk": 16,
+    "model": "toggles.toggle",
+    "fields": {
+      "is_active": true,
+      "name": "EXPANSION_MARKS_TOGGLE",
+      "dev": true,
+      "qa": true,
+      "demo": false,
+      "staging": true,
       "who_staging": false,
       "production": false
     }

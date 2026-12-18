@@ -425,6 +425,7 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         source.version = HEAD
         source.released = False  # HEAD must never be released
         source.custom_validation_schema = source_head.custom_validation_schema
+        source.version_algorithm = source_head.version_algorithm  # an R4 CodeSystem has no versionAlgorithm to write
 
         # a FHIR resource carries no access: the update never makes a private HEAD viewable, but a private release's
         # access goes onto a viewable HEAD with its other values, which asks make_private (ocl_online#698)

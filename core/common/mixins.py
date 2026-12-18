@@ -22,7 +22,7 @@ from pydash import compact, get
 from rest_framework import status
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.mixins import ListModelMixin, CreateModelMixin
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import IsAuthenticated, SAFE_METHODS
 from rest_framework.response import Response
 
 from core.common.constants import HEAD, ACCESS_TYPE_NONE, INCLUDE_FACETS, \
@@ -30,7 +30,7 @@ from core.common.constants import HEAD, ACCESS_TYPE_NONE, INCLUDE_FACETS, \
     SEARCH_STATS_ONLY, INCLUDE_SEARCH_STATS, UPDATED_BY_USERNAME_PARAM, CHECKSUM_STANDARD_HEADER, \
     CHECKSUM_SMART_HEADER, SEARCH_LATEST_REPO_VERSION, SAME_STANDARD_CHECKSUM_ERROR, ACCESS_TYPE_VIEW, \
     INCLUDE_PARENT_CONCEPTS, INCLUDE_CHILD_CONCEPTS, INCLUDE_PARENT_CONCEPT_URLS, INCLUDE_CHILD_CONCEPT_URLS, \
-    INCLUDE_HIERARCHY_PATH, INCLUDE_SUMMARY, INDEX_BATCH_SIZE
+    INCLUDE_HIERARCHY_PATH, INCLUDE_SUMMARY, INDEX_BATCH_SIZE, MAX_ROOTS_IN_QUERY
 from core.common.es import ESScript
 from core.common.permissions import HasPrivateAccess, HasOwnership, CanViewConceptDictionary, \
     CanViewConceptDictionaryVersion, CanEditConceptDictionary
@@ -173,7 +173,8 @@ class ListWithHeadersMixin(ListModelMixin):
     def head(self, request, **kwargs):  # pylint: disable=unused-argument
         queryset = self.filter_queryset()
         res = Response()
-        res['num_found'] = get(self, 'total_count') or queryset.count()
+        total_count = get(self, 'total_count')
+        res['num_found'] = total_count or (len(queryset) if isinstance(queryset, list) else queryset.count())
         return res
 
     def __get_cached_data_if_any(self, request):
@@ -211,9 +212,10 @@ class ListWithHeadersMixin(ListModelMixin):
         """
         A source version's member count for its list. Unfiltered, the version's stored count, so the list doesn't count
         through the join; with any filter, or before the version is counted, through the join, as the list filters it.
+        A stored 0 is counted through the join too: a wrong 0 would otherwise end the list after its first page.
         """
         retired = f'{prefix}__retired'
-        if stored_count is not None and filters == {retired: False}:
+        if stored_count and filters == {retired: False}:
             return stored_count
         if retired in filters:  # filters will have it false to exclude
             return through_qs.filter(**{retired: False, f'{prefix}__is_active': True}).count()
@@ -226,17 +228,21 @@ class ListWithHeadersMixin(ListModelMixin):
         """
         A cached page as this requester sees it: the latest_source_version of each concept and mapping on it, embedded
         ones too (EMBEDDED_RESOURCE_FIELDS), names only a version the requester can view, so it's read again for them,
-        in one query. One whose kind or uuid isn't known names none.
+        in one query. One whose kind or uuid isn't known names none. A concept's verified_source_version too, in one
+        more query when some concept on the page is verified (`verified` itself is the same for every requester).
         """
         from core.concepts.models import Concept
         from core.mappings.models import Mapping
         models_by_kind = {Concept.OBJECT_TYPE: Concept, Mapping.OBJECT_TYPE: Mapping}
         labelled = {}
+        verified = []
 
         def collect(items):
             for item in items if isinstance(items, list) else [items]:
                 if not isinstance(item, dict):
                     continue
+                if 'verified_source_version' in item and item.get('type') == Concept.OBJECT_TYPE:
+                    verified.append(item)
                 if 'latest_source_version' in item:
                     kind = item.get('type') if item.get('type') in models_by_kind else None
                     labelled.setdefault(kind, []).append(item)
@@ -249,7 +255,20 @@ class ListWithHeadersMixin(ListModelMixin):
         for kind, items in labelled.items():
             for item in items:
                 item['latest_source_version'] = names.get((kind, to_int(item.get('uuid'), None)))
+        self.label_verified_source_versions(verified)
         return data
+
+    def label_verified_source_versions(self, items):
+        """Each cached concept's verified_source_version, as get_verified_source_version reads it for this requester"""
+        from core.concepts.models import Concept
+        rows = {row_id: Concept(id=row_id) for row_id in {
+            to_int(item.get('uuid'), None) for item in items if item.get('verified')} - {None}}
+        if rows:
+            Concept.load_verified(list(rows.values()), self.request.user)
+        for item in items:
+            row = rows.get(to_int(item.get('uuid'), None)) if item.get('verified') else None
+            item['verified_source_version'] = (
+                row._verified_release_name if row else None)  # pylint: disable=protected-access
 
     def list(self, request, *args, **kwargs):
         """
@@ -784,6 +803,8 @@ class SourceChildMixin(ChecksumModel):
             cls.load_source_versions(instances, user)
         if 'collection_versions' in fields:
             cls.load_collection_versions(instances, user)
+        if fields & {'verified', 'verified_source_version'}:
+            cls.load_verified(instances, user)
 
         reads_latest_source_version = fields & set(cls.LATEST_SOURCE_VERSION_FIELDS)
         if collection:  # there latest_source_version shows the collection's resolved version instead
@@ -832,6 +853,29 @@ class SourceChildMixin(ChecksumModel):
             uris.setdefault(row_id, set()).add(uri)
         for instance in instances:
             instance._collection_versions = sorted(uris.get(instance.id, ()))  # pylint: disable=protected-access
+
+    @classmethod
+    def load_verified(cls, instances, user=None):
+        """
+        Sets each row's _in_verified_release, whether the newest release holding it has a verification record, and
+        _verified_release_name, that release's name if it has one and the user can view it, from one query for the
+        page: is_verified_in_list only checks the rows that have a record.
+        """
+        key = f'{cls._meta.model_name}_id'
+        criteria = cls.get_viewable_source_version_criteria(user)
+        releases = {row_id: (verification, version, is_viewed) for row_id, verification, version, is_viewed in (
+            cls.sources.through.objects.filter(
+                **{f'{key}__in': [instance.id for instance in instances]},
+                source__is_active=True, source__released=True, source__retired=False
+            ).annotate(_viewable=models.Value(True) if criteria is None else models.ExpressionWrapper(
+                criteria, output_field=models.BooleanField())
+            ).order_by(key, '-source__created_at').distinct(key).values_list(
+                key, 'source__verification', 'source__version', '_viewable'))}
+        for instance in instances:
+            verification, version, is_viewed = releases.get(instance.id, (None, None, False))
+            instance._in_verified_release = bool(verification)  # pylint: disable=protected-access
+            instance._verified_release_name = (  # pylint: disable=protected-access
+                version if verification and is_viewed else None)
 
     @classmethod
     def load_latest_source_versions(cls, instances, user=None):
@@ -1002,10 +1046,33 @@ class SourceChildMixin(ChecksumModel):
             uri += str(self.version) + '/'
         return uri
 
-    @property
+    @cached_property
     def is_in_latest_source_version(self):
         version = self._cached_latest_source_version
         return self.sources.filter(version=version.version).exists() if version else False
+
+    @property
+    def is_verified_in_list(self):
+        """
+        is_verified on a list page, where load_verified has read whether the newest release holding each row has a
+        verification record: a row without one isn't verified, with no query; only the others are checked.
+        """
+        return getattr(self, '_in_verified_release', True) and self.is_verified
+
+    def get_verified_source_version(self, user):
+        """The name of the verified release this row is in (is_verified_in_list), if the user can view it, or None."""
+        if not self.is_verified_in_list:
+            return None
+        if hasattr(self, '_verified_release_name'):  # loaded for the whole page by load_list_fields
+            return self._verified_release_name
+        release = self._cached_latest_source_version
+        return release.version if release.has_view_access(user) else None
+
+    @property
+    def is_verified(self):
+        """In its source's latest release, and that release has a verification record (ocl_issues#3027)"""
+        version = self._cached_latest_source_version
+        return bool(version and version.verification) and self.is_in_latest_source_version
 
     @property
     def latest_source_version(self):
@@ -1267,11 +1334,11 @@ class SourceChildMixin(ChecksumModel):
             kwargs['version'] = None
         return kwargs
 
-    def retire(self, user, comment=None, reason=None, index=True):
+    def retire(self, user, comment=None, reason=None, index=True, counted=True):  # pylint: disable=too-many-arguments
         if self.versioned_object.retired:
             return {'__all__': self.ALREADY_RETIRED}
 
-        return self.__update_retire(True, user, comment or self.WAS_RETIRED, reason, index)
+        return self.__update_retire(True, user, comment or self.WAS_RETIRED, reason, index, counted)
 
     def unretire(self, user, comment=None):
         if not self.versioned_object.retired:
@@ -1279,10 +1346,13 @@ class SourceChildMixin(ChecksumModel):
 
         return self.__update_retire(False, user, comment or self.WAS_UNRETIRED)
 
-    def __update_retire(self, retired, user, comment, reason=None, index=True):  # pylint: disable=too-many-arguments
+    def __update_retire(  # pylint: disable=too-many-arguments
+            self, retired, user, comment, reason=None, index=True, counted=True
+    ):
         latest_version = self.get_latest_version() or self.get_last_version()
         new_version = latest_version.clone()
         new_version._index = index  # pylint: disable=protected-access
+        new_version._counted = counted  # pylint: disable=protected-access
         new_version.retired = retired
         new_version.comment = comment
         if reason is not None:
@@ -1354,6 +1424,22 @@ class SourceChildMixin(ChecksumModel):
             filters['parent__user__username'] = kwargs.get('user')
 
         return filters
+
+    @staticmethod
+    def find_container_latest_release(owner_filters, source, collection, requester=None):
+        """
+        The release `latest` names of this source or collection: the newest `requester` (a request's user) can view, or
+        with none given, the newest.
+        """
+        if source:
+            from core.sources.models import Source as Repo
+        elif collection:
+            from core.collections.models import Collection as Repo
+        else:
+            return None
+        filters = {**owner_filters, 'mnemonic': source or collection}
+        return Repo.find_latest_release_for(filters, requester) if requester else (
+            Repo.find_latest_released_version_by(filters))
 
     @classmethod
     def get_filter_by_container_criterion(  # pylint: disable=too-many-arguments
@@ -1457,15 +1543,21 @@ class SourceChildMixin(ChecksumModel):
                 if version:
                     version.index()
             self.index()
+            if self.versioned_object_id:  # update_versioned_object saved HEAD's row while indexing was paused
+                self.versioned_object.index()
 
     def lock_versioned_object(self):
-        """Holds the versioned object's row until the transaction ends, so new versions of it run one at a time."""
-        if self.versioned_object_id:
-            list(self.__class__.objects.select_for_update().filter(id=self.versioned_object_id).only('id'))
+        """
+        Holds the versioned object's row until the transaction ends, so new versions of it run one at a time. Returns
+        the row, with its external ID, if there's one.
+        """
+        return get(list(self.__class__.objects.select_for_update().filter(
+            id=self.versioned_object_id).only('id', 'external_id')), 0)
 
     def keep_source_access_on_commit(self):
         """Once this row commits, takes any access an open edit of its source sets: that edit's cascade can't reach a
-        row inserted after the cascade began. It runs after the commit, so it waits holding no lock of the caller's."""
+        row inserted after the cascade began. It runs after the commit, so it waits holding no lock of the caller's.
+        Call it after the row's last full save, which would write the access it was loaded with."""
         transaction.on_commit(self._take_committed_source_access, robust=True)
 
     def _take_committed_source_access(self):
@@ -1474,22 +1566,50 @@ class SourceChildMixin(ChecksumModel):
             with connection.cursor() as cursor:
                 cursor.execute('SELECT public_access FROM sources WHERE id = %s FOR SHARE', [self.parent_id])
                 row = cursor.fetchone()
-            if not row or not self.__class__.objects.filter(id=self.id).exclude(
-                    public_access=row[0]).update(public_access=row[0]):
+            if not row:
                 return
+            is_updated = self.__class__.objects.filter(id=self.id).exclude(
+                public_access=row[0]).update(public_access=row[0])
         self.public_access = row[0]
-        if self.should_index:
+        if is_updated and self.should_index:
             self.index()
 
     def _lock_and_get_latest_versions(self):
         """
         Locks the versioned object so concurrent new versions of it run one at a time, then returns its versions flagged
-        latest, highest id first (only one unless an earlier race left more), or [None] when there are none.
+        latest, highest id first (only one unless an earlier race left more), or [None] when there are none. Keeps what
+        take_back goes back to.
         """
-        self.lock_versioned_object()
-        return list(
+        versioned_object = self.lock_versioned_object()
+        latest_versions = list(
             self.versions.exclude(id=self.id).filter(is_latest_version=True).order_by('-id')
         ) or [None]
+        self.replaced = get(latest_versions[0], 'id'), get(versioned_object, 'external_id')
+        return latest_versions
+
+    def take_back(self):
+        """
+        Deletes this version, saved by an update that then failed. The version it replaced is the latest again and HEAD
+        is as it was, unless another update has made a newer version since.
+        """
+        replaced_id, external_id = self.replaced
+        with transaction.atomic():
+            # the source first, as an edit of its access takes them: the delete updates the source too
+            list(self.parent.__class__.objects.select_for_update(no_key=True).filter(id=self.parent_id).only('id'))
+            self.lock_versioned_object()
+            # it's gone when its own update failed too
+            replaced = self.versions.filter(id=replaced_id).first() or self.versions.filter(
+                id__lt=self.id).order_by('-id').first()
+            if not replaced:
+                return
+            is_latest = self.versions.filter(id=self.id, is_latest_version=True).exists()
+            self.remove_locales()
+            self.delete()
+            if is_latest:
+                # update_versioned_object keeps HEAD's external ID when the version has none
+                self.__class__.objects.filter(id=self.versioned_object_id).update(external_id=external_id)
+                replaced.mark_latest_version(True, replaced.parent)
+                replaced.update_versioned_object()
 
     def remove_locales(self):
         pass
@@ -1514,6 +1634,7 @@ class SourceChildMixin(ChecksumModel):
         self.version = self.version or generate_temp_version()
         parent = self.parent
         persisted = False
+        paused = False  # ends once, on whichever path gets there first
         prev_latest = None
         stale_latest_versions = []
         is_concept = self.__class__.__name__ == 'Concept'
@@ -1522,6 +1643,7 @@ class SourceChildMixin(ChecksumModel):
                 prev_latest, *stale_latest_versions = self._lock_and_get_latest_versions()
                 self.validate_locales_limit(get(self, 'cloned_names'), get(self, 'cloned_descriptions'))
                 cls.pause_indexing()
+                paused = True
                 self.is_latest_version = True
                 self.save(**kwargs)
 
@@ -1558,12 +1680,14 @@ class SourceChildMixin(ChecksumModel):
                         self._process_latest_version_hierarchy(prev_latest, parent_concept_uris, create_parent_version)
                     persisted = True
                     cls.resume_indexing()
+                    paused = False
 
                 transaction.on_commit(lambda: self._index_on_new_version_creation(prev_latest, stale_latest_versions))
         except ValidationError as err:
             errors.update(get(err, 'message_dict') or get(err, 'error_dict') or {})
         finally:
-            cls.resume_indexing()
+            if paused:
+                cls.resume_indexing()
             if not persisted:
                 # The rollback has already restored prev_latest; re-marking it here could undo a newer writer's demote.
                 if self.id:
@@ -1574,21 +1698,29 @@ class SourceChildMixin(ChecksumModel):
 
         return errors
 
+    @classmethod
+    def ids_of(cls, resources, roots):
+        """The ids of the concepts or mappings (a queryset) whose versioned object is one of these. Many are compared
+        here: sent with the queries of each reference a build evaluates, they took minutes"""
+        if len(roots) <= MAX_ROOTS_IN_QUERY:
+            return list(resources.filter(versioned_object_id__in=roots).values_list('id', flat=True))
+        return [resource_id for resource_id, root in resources.values_list('id', 'versioned_object_id')
+                if root in roots]
 
-class ConceptContainerExportMixin:
-    permission_classes = (CanViewConceptDictionaryVersion, IsAuthenticated)
 
-    @staticmethod
-    def is_head_export_permitted(user, version):
-        """Allow HEAD exports for repo admins, not just staff users."""
-        return user.is_staff or user.is_superuser or user.is_admin_for(version)
-
+class RepoExportVersionMixin:
+    """
+    The version a URL under its export/ is of: the one it names, else the latest, or for a read by someone who can't
+    view that one, the newest they can.
+    """
     def get_object(self):
-        queryset = self.get_queryset()
-        if 'version' not in self.kwargs:
-            queryset = queryset.filter(is_latest_version=True)
-
-        instance = queryset.first()
+        versions = self.get_queryset()
+        if 'version' in self.kwargs:
+            instance = versions.first()
+        else:
+            instance = versions.filter(is_latest_version=True).first()
+            if instance and self.request.method in SAFE_METHODS and not instance.has_view_access(self.request.user):
+                instance = self.model.get_newest_version(versions, self.request.user) or instance
 
         if not instance:
             raise Http404()
@@ -1597,12 +1729,21 @@ class ConceptContainerExportMixin:
 
         return instance
 
+
+class ConceptContainerExportMixin(RepoExportVersionMixin):
+    permission_classes = (CanViewConceptDictionaryVersion, IsAuthenticated)
+
+    @staticmethod
+    def can_manage_export(user, version):
+        """Staff and the repo's owners and members may export HEAD, rebuild an export or remove it."""
+        return user.is_staff or user.is_superuser or user.is_admin_for(version)
+
     def get(self, request, *args, **kwargs):  # pylint: disable=unused-argument
         version = self.get_object()
         logger.debug(
             'Export requested for %s version %s', self.entity.lower(), version.version
         )
-        if version.is_head and not self.is_head_export_permitted(request.user, version):
+        if version.is_head and not self.can_manage_export(request.user, version):
             return Response(status=status.HTTP_405_METHOD_NOT_ALLOWED)
 
         if version.is_exporting:
@@ -1630,7 +1771,7 @@ class ConceptContainerExportMixin:
     def post(self, request, *args, **kwargs):  # pylint: disable=unused-argument
         version = self.get_object()
 
-        if version.is_head and not self.is_head_export_permitted(request.user, version):
+        if version.is_head and not self.can_manage_export(request.user, version):
             return Response(status=status.HTTP_405_METHOD_NOT_ALLOWED)
 
         logger.debug('%s Export requested for version %s (post)', self.entity, version.version)
@@ -1638,11 +1779,12 @@ class ConceptContainerExportMixin:
         if version.is_exporting:
             return Response(status=status.HTTP_208_ALREADY_REPORTED)
 
-        force_export = request.query_params.get('force', False) in TRUTHY
+        force_export = request.query_params.get('force', False) in TRUTHY and self.can_manage_export(
+            request.user, version)
 
         if force_export or not version.has_export():
-            status_code = self.handle_export_version()
-            return Response(status=status_code)
+            queued = version.queue_export(request.user)
+            return Response(status=status.HTTP_202_ACCEPTED if queued else status.HTTP_409_CONFLICT)
 
         no_redirect = request.query_params.get('noRedirect', False) in TRUTHY
         if no_redirect:
@@ -1656,12 +1798,10 @@ class ConceptContainerExportMixin:
         user = request.user
         version = self.get_object()
 
-        if version.is_head and not self.is_head_export_permitted(user, version):
+        if version.is_head and not self.can_manage_export(user, version):
             return Response(status=status.HTTP_405_METHOD_NOT_ALLOWED)
 
-        permitted = user.is_staff or user.is_superuser or user.is_admin_for(version)
-
-        if not permitted:
+        if not self.can_manage_export(user, version):
             return HttpResponseForbidden()
 
         if version.has_export():
@@ -1708,18 +1848,54 @@ class ConceptContainerProcessingMixin:
         return Response(status=status.HTTP_200_OK)
 
 
+class RepoLatestVersionMixin:
+    """
+    `latest` of a source or collection: the newest released version the requester can view. List this mixin before the
+    base view.
+    """
+    def get_object(self, queryset=None):  # pylint: disable=unused-argument
+        versions = self.get_queryset()
+        release = self.model.get_newest_version(  # a write is to the newest, or refused
+            versions, self.request.user, released=True, viewable_only=self.request.method in SAFE_METHODS)
+        # with none, a repository the requester can't view is refused, as it is elsewhere
+        viewed = release or get(versions.first(), 'head')
+        if viewed:
+            self.check_object_permissions(self.request, viewed)
+        if not release:
+            raise Http404()
+        return release
+
+
 class RepoVersionListMixin:
     """
-    GET and HEAD on a source's or collection's versions list. List this mixin before ListWithHeadersMixin in the class
-    bases, so its HEAD runs first.
+    GET and HEAD on a source's or collection's versions list, which holds the versions the requester can view. List
+    this mixin before ListWithHeadersMixin in the class bases, so its HEAD runs first.
     """
+    def get_repo_versions(self):
+        """Every version of the repositories the URL names."""
+        return super().get_queryset()
+
+    def get_queryset(self):
+        return self.model.get_viewable(self.get_repo_versions(), self.request.user)
+
+    def get_head(self):
+        head = get(self.get_repo_versions().first(), 'head')
+        if head:
+            self.check_object_permissions(self.request, head)
+        return head
+
+    def serialize_list(self, results, paginator=None):
+        results = list(results)
+        self.model.load_previous_version_uris(results, self.request.user)
+        return super().serialize_list(results, paginator)
+
     def check_repos_permissions(self):
         """
         The list answers only to those who can view every repository among its versions, as the owner and repository
         segments of the URL can each name several, separated by commas. A repository is checked through its HEAD, or
         version by version when it has no HEAD.
         """
-        queryset = self.get_queryset()
+        queryset = self.get_repo_versions()
         repo_fields = ('organization_id', 'user_id', 'mnemonic')
         for version in queryset.order_by(*repo_fields).distinct(*repo_fields):
             head = version.head

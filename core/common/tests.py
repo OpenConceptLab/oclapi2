@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
 import unittest
 import uuid
@@ -17,7 +18,9 @@ import factory
 from celery_once import AlreadyQueued
 from colour_runner.django_runner import ColourRunnerMixin
 from django.conf import settings
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.contrib.auth.models import AnonymousUser, Group
+from django.core import mail
 from django.core.cache.backends.dummy import DummyCache
 from django.core.files.base import File
 from django.core.management import call_command, CommandError
@@ -39,11 +42,11 @@ from core.collections.models import CollectionReference, Expansion
 from core.collections.tests.factories import ExpansionFactory, OrganizationCollectionFactory, \
     UserCollectionFactory
 from core.common.cache import RefusingWrites
-from core.common.checksums import VersionCompareMixin, ChecksumDiff
+from core.common.checksums import VersionCompareMixin, ChecksumDiff, COMPARE_RULES, summarize_changelog
 from core.common.constants import HEAD
 from core.common.es import ESScript
 from core.common.exceptions import BatchIndexingError, DeactivatedAccountLoginRefused
-from core.common.models import BaseModel
+from core.common.models import BaseModel, INDEXING_SETTINGS
 from core.common.tasks import delete_s3_objects, bulk_import_parallel_inline, resources_report, calculate_checksums, \
     delete_organization, delete_source, delete_collection, add_references, handle_m2m_changed, handle_pre_delete, \
     populate_indexes, rebuild_indexes, bulk_import_subtask_empty, import_finisher, \
@@ -76,7 +79,8 @@ from core.common.utils import (
     get_resource_class_from_resource_uri, encode_string,
     to_parent_kwargs_from_uri, reverse_resource, reverse_resource_version, write_export_file, queue_bulk_import,
     get_bulk_import_celery_once_lock_key, generic_sort, get_embeddings, encode_texts, get_lm_model, cap_page_size,
-    write_csv_to_s3, write_rows_to_csv, cd_temp)
+    write_csv_to_s3, write_rows_to_csv, cd_temp, canonical_url_to_url_and_version, split_canonical,
+    is_unreadable_canonical)
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.mappings.models import Mapping
@@ -154,6 +158,7 @@ class SetupTestEnvironment:
         # No redis service available on CI; use a no-op cache so cache reads/writes are harmless no-ops
         # instead of raising connection errors. Its writes are refused at request time, as the deployed cache's are.
         settings.CACHES = {'default': {'BACKEND': 'core.common.tests.RefusingDummyCache'}}
+        settings.RERANKER_SCORE_CACHE_SECONDS = 0
 
 
 class RefusingDummyCache(RefusingWrites, DummyCache):
@@ -680,6 +685,32 @@ class UtilsTest(OCLTestCase):
         self.assertTrue(is_versioned_uri("/orgs/org/collections/coll/coll-version/concepts/concept/1.24/"))
         self.assertTrue(is_versioned_uri("/users/user/collections/coll/coll-version/concepts/concept/1.23/"))
         self.assertTrue(is_versioned_uri("/users/user/collections/coll/concepts/concept/1.23/"))
+
+    def test_canonical_url_to_url_and_version(self):
+        for split in (canonical_url_to_url_and_version, split_canonical):
+            self.assertEqual(split('https://example.org/cs'), ('https://example.org/cs', None))
+            self.assertEqual(split('https://example.org/cs|1.0'), ('https://example.org/cs', '1.0'))
+            self.assertEqual(split('https://example.org/cs|'), ('https://example.org/cs', ''))
+            # a second | stays in the version, which then names none
+            self.assertEqual(split('https://example.org/cs|1.0|2.0'), ('https://example.org/cs', '1.0|2.0'))
+            self.assertEqual(split('||'), ('', '|'))
+
+    def test_is_unreadable_canonical(self):
+        for value, unreadable in (
+                ('https://example.org/cs', False), ('https://example.org/cs|1.0', False),
+                ('/orgs/O/sources/S/|v1%7Cv2', False), ('https://example.org/cs%00', False),
+                ('https://example.org/cs%00|1.0', False), ('https://example.org/cs|1.0|2.0', True), ('||', True),
+                ('https://example.org/cs|%00', True), ('https://example.org/cs|1.0%00', True),
+                ('https://example.org/cs%00|%00', True), ('https://example.org/cs\x00|1.0', True)):
+            with self.subTest(value=value):
+                self.assertEqual(is_unreadable_canonical(value), unreadable)
+
+        # a reader comparing a version as written: only a second | or a literal NUL
+        for value, unreadable in (
+                ('https://example.org/cs|%00', False), ('https://example.org/cs|v1%00', False),
+                ('https://example.org/cs|v1|v2', True), ('https://example.org/cs|v1\x00', True)):
+            with self.subTest(value=value):
+                self.assertEqual(is_unreadable_canonical(value, decodes_version=False), unreadable)
 
     def test_separate_version(self):
         self.assertEqual(
@@ -1714,6 +1745,95 @@ class HeadExportSnapshotTransactionTest(OCLAPITransactionTestCase):
 
 @tag('es')
 class BaseModelTest(OCLTestCase):
+    @staticmethod
+    def get_indexing_settings():
+        return {name: getattr(settings, name) for name in INDEXING_SETTINGS}
+
+    @override_settings(ES_SYNC=True, ELASTICSEARCH_DSL_AUTOSYNC=True, ELASTICSEARCH_DSL_AUTO_REFRESH=True)
+    def test_resume_indexing_puts_back_what_pause_found(self):
+        Concept.pause_indexing()
+        Mapping.pause_indexing()  # nested: keeps what the first one found
+        self.assertEqual(set(self.get_indexing_settings().values()), {False})
+
+        Mapping.resume_indexing()  # the outer pause is still open
+        self.assertEqual(set(self.get_indexing_settings().values()), {False})
+
+        Concept.resume_indexing()
+        self.assertEqual(set(self.get_indexing_settings().values()), {True})
+
+        Mapping.resume_indexing()  # nothing paused: no change
+        self.assertEqual(set(self.get_indexing_settings().values()), {True})
+
+    @override_settings(ES_SYNC=True, ELASTICSEARCH_DSL_AUTOSYNC=True, ELASTICSEARCH_DSL_AUTO_REFRESH=True)
+    def test_overlapping_pauses_across_threads(self):
+        errors, barrier = [], threading.Barrier(8)
+
+        def pause_and_resume():
+            try:
+                barrier.wait()
+                for _ in range(200):
+                    Concept.pause_indexing()
+                    Concept.resume_indexing()
+            except Exception as ex:  # pylint: disable=broad-except
+                errors.append(ex)
+
+        threads = [threading.Thread(target=pause_and_resume) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(set(self.get_indexing_settings().values()), {True})
+
+    @override_settings(ES_SYNC=False, ELASTICSEARCH_DSL_AUTOSYNC=False, ELASTICSEARCH_DSL_AUTO_REFRESH=True)
+    def test_resume_indexing_leaves_indexing_off_when_it_was(self):
+        Concept.pause_indexing()
+        Concept.resume_indexing()
+
+        self.assertEqual(self.get_indexing_settings(), {
+            'ES_SYNC': False, 'ELASTICSEARCH_DSL_AUTOSYNC': False, 'ELASTICSEARCH_DSL_AUTO_REFRESH': True})
+
+    @staticmethod
+    def get_mapping_clone():
+        mapping = MappingFactory()
+        cloned_mapping = mapping.clone(mapping.created_by)
+        cloned_mapping.extras = {'foo': 'bar'}
+        return mapping, cloned_mapping
+
+    def test_save_as_new_version_leaves_indexing_as_it_found_it(self):
+        before = self.get_indexing_settings()
+        mapping, cloned_mapping = self.get_mapping_clone()
+
+        self.assertEqual(cloned_mapping.save_as_new_version(mapping.created_by), {})
+        self.assertEqual(self.get_indexing_settings(), before)
+
+    def test_save_as_new_version_inside_a_pause_leaves_it_open(self):
+        before = self.get_indexing_settings()
+        mapping, cloned_mapping = self.get_mapping_clone()
+
+        Concept.pause_indexing()
+        try:
+            self.assertEqual(cloned_mapping.save_as_new_version(mapping.created_by), {})
+            self.assertEqual(set(self.get_indexing_settings().values()), {False})
+        finally:
+            Concept.resume_indexing()
+        self.assertEqual(self.get_indexing_settings(), before)
+
+    def test_save_as_new_version_failing_before_its_pause_leaves_an_open_one(self):
+        before = self.get_indexing_settings()
+        mapping, cloned_mapping = self.get_mapping_clone()
+
+        Concept.pause_indexing()
+        try:
+            with patch.object(
+                    Mapping, '_lock_and_get_latest_versions', side_effect=DjangoValidationError({'foo': ['bar']})):
+                self.assertEqual(cloned_mapping.save_as_new_version(mapping.created_by), {'foo': ['bar']})
+            self.assertEqual(set(self.get_indexing_settings().values()), {False})
+        finally:
+            Concept.resume_indexing()
+        self.assertEqual(self.get_indexing_settings(), before)
+
     def test_is_public_access(self):
         for value in ('View', 'view', 'Edit', 'EDIT'):
             self.assertTrue(BaseModel.is_public_access(value), value)
@@ -2075,9 +2195,18 @@ class BaseModelTest(OCLTestCase):
                         queryset, document,
                         partial_doc={'_append_source_version': 'v1', 'is_in_latest_source_version': True}
                     )
-        append_mock.assert_called_once_with(queryset, document, 'v1', True, False, True)
+        append_mock.assert_called_once_with(queryset, document, 'v1', True, False, True, None)
         partial_mock.assert_not_called()
         full_mock.assert_not_called()
+
+    def test_batch_index_routes_the_verified_flag_of_a_partial_doc_to_the_scripted_append(self):
+        queryset, document = Mock(), Mock()
+        with patch.object(BaseModel, 'batch_index_source_version_append') as append_mock:
+            BaseModel.batch_index(
+                queryset, document,
+                partial_doc={'_append_source_version': 'v1', 'is_in_latest_source_version': True, 'verified': True}
+            )
+        append_mock.assert_called_once_with(queryset, document, 'v1', True, False, True, True)
 
     def test_batch_index_routes_flag_only_partial_doc_to_scripted_append(self):
         queryset, document = Mock(), Mock()
@@ -2085,7 +2214,7 @@ class BaseModelTest(OCLTestCase):
             with patch.object(BaseModel, 'batch_index_partial') as partial_mock:
                 with patch.object(BaseModel, 'batch_index_full') as full_mock:
                     BaseModel.batch_index(queryset, document, partial_doc={'is_in_latest_source_version': True})
-        append_mock.assert_called_once_with(queryset, document, None, True, False, True)
+        append_mock.assert_called_once_with(queryset, document, None, True, False, True, None)
         partial_mock.assert_not_called()
         full_mock.assert_not_called()
 
@@ -2726,62 +2855,59 @@ class TaskTest(OCLTestCase):
         )
 
         importer_mock.assert_called_once_with(
-            ANY, 'some/path', 'ocladmin', 'Organization', 'org1', 'npm', False, False)
+            ANY, 'some/path', 'ocladmin', 'Organization', 'org1', 'npm', False, False, True)
+
+    @patch('core.importers.importer.Importer')
+    def test_bulk_import_new_passes_update_if_exists(self, importer_mock):
+        bulk_import_new(  # pylint: disable=no-value-for-parameter
+            'some/path', 'ocladmin', 'Organization', 'org1', 'npm', None, update_if_exists=False
+        )
+
+        importer_mock.assert_called_once_with(
+            ANY, 'some/path', 'ocladmin', 'Organization', 'org1', 'npm', None, False, False)
 
     @patch('core.importers.importer.ImporterSubtask')
     def test_bulk_import_subtask_passes_index(self, subtask_mock):
         bulk_import_subtask('some/path', 'ocladmin', 'Organization', 'org1', 'Concept', ['f1.json'], False)
 
         subtask_mock.assert_called_once_with(
-            'some/path', 'ocladmin', 'Organization', 'org1', 'Concept', ['f1.json'], False, False, False, None, None)
+            'some/path', 'ocladmin', 'Organization', 'org1', 'Concept', ['f1.json'], False, False, False, None, None,
+            True)
+
+    @patch('core.importers.importer.ImporterSubtask')
+    def test_bulk_import_subtask_passes_update_if_exists(self, subtask_mock):
+        bulk_import_subtask(
+            'some/path', 'ocladmin', 'Organization', 'org1', 'Concept', ['f1.json'], True, update_if_exists=False)
+
+        subtask_mock.assert_called_once_with(
+            'some/path', 'ocladmin', 'Organization', 'org1', 'Concept', ['f1.json'], True, False, False, None, None,
+            False)
 
     @patch('core.common.tasks.chord')
     def test_bulk_import_queue(self, chord_mock):
-        chord_instance_mock = Mock()
-        chord_mock.return_value = chord_instance_mock
-        task_queue = [['task1'], ['task2']]
+        finisher = import_finisher.si('import-task-id').set(task_id='final-task-id')
 
-        bulk_import_queue(task_queue)
+        bulk_import_queue([['task1'], ['task2'], finisher])
 
         chord_mock.assert_called_once_with(['task1'], ANY)
-        chord_instance_mock.apply_async.assert_called_once_with(queue='concurrent')
+        chord_mock.return_value.apply_async.assert_called_once_with(queue='concurrent')
+        next_queue = chord_mock.call_args[0][1]
+        self.assertEqual(next_queue.args, ([['task2'], finisher], ))
+        self.assertEqual(next_queue.options['link_error'], [finisher])  # it ends an import whose group failed
+
+    @patch('core.common.tasks.chord')
+    def test_bulk_import_queue_ends_with_the_finisher(self, chord_mock):
+        finisher = import_finisher.si('import-task-id').set(task_id='final-task-id')
+
+        with patch.object(import_finisher, 'apply_async') as apply_async_mock:
+            bulk_import_queue([dict(finisher)])
+
+        chord_mock.assert_not_called()
+        self.assertEqual(apply_async_mock.call_args[0][0], ('import-task-id', ))
+        self.assertEqual(apply_async_mock.call_args[1]['task_id'], 'final-task-id')
 
     def test_bulk_import_subtask_empty(self):
         self.assertEqual(bulk_import_subtask_empty(), [])
-
-    def test_import_finisher_no_task(self):
-        result = import_finisher('does-not-exist')
-        self.assertIn('time_finished', result)
-
-    def test_import_finisher_task_without_result(self):
-        from core.tasks.models import Task
-        task = Task.objects.create(id=str(uuid.uuid4()), name='some-task')
-
-        result = import_finisher(task.id)
-
-        self.assertIn('time_finished', result)
-
-    @patch('core.importers.importer.ImportTask.import_task_from_json')
-    def test_import_finisher_with_valid_import_task(self, import_task_from_json_mock):
-        from core.tasks.models import Task
-        import_task_mock = Mock()
-        import_task_mock.model_dump.return_value = {'final_summary': 'done'}
-        import_task_from_json_mock.return_value = import_task_mock
-        task = Task.objects.create(id=str(uuid.uuid4()), name='some-task', result=json.dumps({'foo': 'bar'}))
-
-        result = import_finisher(task.id)
-
-        self.assertEqual(result, {'final_summary': 'done'})
-
-    @patch('core.importers.importer.ImportTask.import_task_from_json')
-    def test_import_finisher_import_task_none_falls_back(self, import_task_from_json_mock):
-        from core.tasks.models import Task
-        import_task_from_json_mock.return_value = None
-        task = Task.objects.create(id=str(uuid.uuid4()), name='some-task', result=json.dumps({'foo': 'bar'}))
-
-        result = import_finisher(task.id)
-
-        self.assertIsNotNone(result)
 
     def test_process_hierarchy_for_new_parent_concept_version(self):
         parent_concept = ConceptFactory()
@@ -3174,6 +3300,303 @@ class TaskTest(OCLTestCase):
         changelog = Source.save_changelog_and_comparison(source1.uri, source2.uri)
 
         self.assertIn('R63.6', changelog.changelog['concepts']['new'])
+
+
+class AddedTranslationCompareTest(OCLTestCase):
+    """A concept that only gained names in locales it had no name in is a minor change; other smart changes are major"""
+    EN = ('en', 'Hemoglobin', 'FULLY_SPECIFIED')
+    EN_RENAMED = ('en', 'Haemoglobin', 'FULLY_SPECIFIED')
+    RU = ('ru', 'Гемоглобин', 'FULLY_SPECIFIED')
+    RU_SHORT = ('ru', 'Hb', 'SHORT')
+    CASES = (  # id, its names in version 1, its names and other changes in version 2
+        ('translated', [EN], [EN, RU], {}),
+        ('translated-and-extras', [EN], [EN, RU], {'extras': {'reviewed': True}}),  # each change alone is minor
+        ('renamed', [EN], [EN_RENAMED], {}),
+        ('named-in-a-locale-it-had', [EN, RU_SHORT], [EN, RU_SHORT, RU], {}),
+        ('renamed-and-translated', [EN], [EN_RENAMED, RU], {}),
+        ('reclassed-and-translated', [EN], [EN, RU], {'concept_class': 'Finding'}),
+        ('datatype', [EN], [EN], {'datatype': 'Numeric'}),
+    )
+    MINOR = ['translated', 'translated-and-extras']
+    MAJOR = ['datatype', 'named-in-a-locale-it-had', 'reclassed-and-translated', 'renamed', 'renamed-and-translated']
+
+    def setUp(self):
+        super().setUp()
+        source = OrganizationSourceFactory()
+        self.version1, self.version2 = [
+            OrganizationSourceFactory(organization=source.organization, mnemonic=source.mnemonic, version=version)
+            for version in ('v1', 'v2')]
+        collection = OrganizationCollectionFactory()
+        self.expansion1, self.expansion2 = [ExpansionFactory(collection_version=collection) for _ in range(2)]
+        for mnemonic, names1, names2, changes in self.CASES:
+            concept1 = ConceptFactory(parent=source, mnemonic=mnemonic)
+            self.add(concept1, names1, self.version1, self.expansion1)
+            self.add(
+                ConceptFactory(
+                    parent=source, mnemonic=mnemonic, version='v2', versioned_object=concept1,
+                    is_latest_version=False, **changes),
+                names2, self.version2, self.expansion2)
+
+    @staticmethod
+    def add(concept, names, *containers):
+        for locale, name, name_type in names:
+            ConceptNameFactory(concept=concept, locale=locale, name=name, type=name_type)
+        concept.set_checksums()
+        for container in containers:
+            container.concepts.add(concept)
+
+    def assert_classified(self, compare, changelog):
+        self.assertEqual(sorted(compare['concepts']['changed_minor']['mnemonic']), self.MINOR)
+        self.assertEqual(sorted(compare['concepts']['changed_major']['mnemonic']), self.MAJOR)
+        self.assertEqual(sorted(changelog['concepts']['changed_minor']), self.MINOR)
+        self.assertEqual(sorted(changelog['concepts']['changed_major']), self.MAJOR)
+
+    def test_expansions(self):
+        self.assert_classified(
+            Expansion.compare(self.expansion1, self.expansion2, 2),
+            Expansion.changelog(self.expansion1, self.expansion2, 2))
+
+    def test_a_comparison_saved_by_older_rules_is_made_again(self):
+        from core.repos.models import VersionChangelog
+        saved = Source.save_changelog_and_comparison(self.version1.uri, self.version2.uri)
+        self.assertEqual(saved.extras['rules'], COMPARE_RULES)
+        VersionChangelog.objects.filter(id=saved.id).update(
+            changelog={'stale': True}, comparison={'stale': True}, extras={'kept': 1})
+
+        self.assert_classified(
+            Source.run_diff(self.version1.uri, self.version2.uri, False, 2),
+            Source.run_diff(self.version1.uri, self.version2.uri, True, 2))
+        saved.refresh_from_db()
+        self.assertEqual(saved.extras, {'kept': 1, 'rules': COMPARE_RULES})
+
+
+class SummarizeChangelogTest(OCLTestCase):
+    @staticmethod
+    def rows(count, **extra):
+        return {f'c{i}': {'id': f'c{i}', **extra} for i in range(count)}
+
+    def test_keeps_the_first_rows_of_each_section_and_counts_them_all(self):
+        log = {
+            'meta': {'version1': {'uri': '/v1/'}},
+            'concepts': {'new': dict(reversed(self.rows(5).items())), 'changed_major': self.rows(2)},
+            'mappings': {'new': self.rows(4), 'removed': {}},
+        }
+
+        result = summarize_changelog(log, 3)
+
+        self.assertEqual(list(result['concepts']['new']), ['c0', 'c1', 'c2'])  # c10 would come after c9
+        self.assertEqual(list(result['concepts']['changed_major']), ['c0', 'c1'])
+        self.assertEqual(list(result['mappings']['new']), ['c0', 'c1', 'c2'])
+        self.assertEqual(result['mappings']['removed'], {})
+        self.assertEqual(result['meta'], {'version1': {'uri': '/v1/'}, 'summary': {
+            'limit': 3,
+            'concepts': {'new': 5, 'changed_major': 2},
+            'mappings': {'new': 4, 'removed': 0},
+        }})
+        self.assertEqual(len(log['concepts']['new']), 5)  # what it was given, which may be saved, is left whole
+
+    def test_orders_shorter_ids_first(self):
+        new = {label: {'id': label} for label in ('10', '9', '100', '2')}
+        log = {'meta': {}, 'concepts': {'new': new}, 'mappings': {}}
+
+        self.assertEqual(list(summarize_changelog(log, 3)['concepts']['new']), ['2', '9', '10'])
+
+    def test_cuts_a_concept_s_own_mapping_changes_and_says_how_many_it_had(self):
+        mappings = {'new': [{'id': f'm{i}'} for i in range(5)], 'removed': [{'id': 'm9'}]}
+        log = {'meta': {}, 'concepts': {'changed_major': {'c0': {'id': 'c0', 'mappings': mappings}}}, 'mappings': {}}
+
+        row = summarize_changelog(log, 2)['concepts']['changed_major']['c0']
+
+        self.assertEqual(row['mappings'], {'new': [{'id': 'm0'}, {'id': 'm1'}], 'removed': [{'id': 'm9'}]})
+        self.assertEqual(row['mapping_counts'], {'new': 5, 'removed': 1})
+        self.assertEqual(len(mappings['new']), 5)
+
+    def test_leaves_a_concept_whose_mapping_changes_fit_as_they_are(self):
+        row = {'id': 'c0', 'mappings': {'new': [{'id': 'm0'}]}}
+        log = {'meta': {}, 'concepts': {'new': {'c0': row}}, 'mappings': {}}
+
+        self.assertEqual(summarize_changelog(log, 2)['concepts']['new']['c0'], row)
+
+
+class RetiredMemberCompareTest(OCLTestCase):
+    """A member is matched with its other side, active or retired there, and lands in exactly one category"""
+    CASES = (  # id, what it is in version 1 and in version 2 (None: not a member), whether its definition changed
+        ('kept', 'active', 'active', False),
+        ('added', None, 'active', False),
+        ('dropped', 'active', None, False),
+        ('retired', 'active', 'retired', False),
+        ('unretired', 'retired', 'active', False),
+        ('enters-retired', None, 'retired', False),
+        ('retired-then-dropped', 'retired', None, False),
+        ('stays-retired', 'retired', 'retired', False),
+        ('changed-while-retired', 'retired', 'retired', True),
+    )
+    CHANGES = {'concepts': {'concept_class': 'Finding'}, 'mappings': {'map_type': 'NARROWER-THAN'}}
+    CATEGORIES = {
+        'new': ['added', 'enters-retired'],
+        'removed': ['dropped', 'retired-then-dropped'],
+        'changed_retired': ['retired'],
+        'changed_unretired': ['unretired'],
+        'changed_major': ['changed-while-retired'],
+        'changed_minor': [],
+    }
+    SAME = ['kept', 'stays-retired']
+    MARKED_RETIRED = {  # a changelog row says retired when the revision it shows is retired
+        'new': ['enters-retired'],
+        'removed': ['retired-then-dropped'],
+        'changed_retired': ['retired'],
+        'changed_unretired': [],
+        'changed_major': ['changed-while-retired'],
+        'changed_minor': [],
+    }
+
+    def setUp(self):
+        super().setUp()
+        source = OrganizationSourceFactory()
+        self.version1, self.version2 = [
+            OrganizationSourceFactory(organization=source.organization, mnemonic=source.mnemonic, version=version)
+            for version in ('v1', 'v2')]
+        collection = OrganizationCollectionFactory()
+        self.expansion1, self.expansion2 = [ExpansionFactory(collection_version=collection) for _ in range(2)]
+        for resource, make in (('concepts', ConceptFactory), ('mappings', MappingFactory)):
+            for mnemonic, state1, state2, changed in self.CASES:
+                revision1 = state1 and make(parent=source, mnemonic=mnemonic, retired=state1 == 'retired')
+                revision2 = revision1 if state2 == state1 and not changed else state2 and make(
+                    parent=source, mnemonic=mnemonic, retired=state2 == 'retired',
+                    **(self.CHANGES[resource] if changed else {}), **self.next_revision_of(revision1))
+                for revision, containers in (
+                        (revision1, (self.version1, self.expansion1)), (revision2, (self.version2, self.expansion2))):
+                    if revision:
+                        revision.set_checksums()
+                        for container in containers:
+                            getattr(container, resource).add(revision)
+
+    @staticmethod
+    def next_revision_of(revision):
+        if not revision:
+            return {}
+        kwargs = {'version': 'v2', 'versioned_object': revision, 'is_latest_version': False}
+        if isinstance(revision, Mapping):
+            kwargs.update(from_concept=revision.from_concept, to_concept=revision.to_concept)
+        return kwargs
+
+    @staticmethod
+    def ids(value):
+        return sorted(value['mnemonic']) if isinstance(value, dict) else []
+
+    def assert_classified(self, compare, changelog):
+        for resource in ('concepts', 'mappings'):
+            with self.subTest(resource=resource):
+                result = compare[resource]
+                self.assertEqual({key: self.ids(result.get(key)) for key in self.CATEGORIES}, self.CATEGORIES)
+                self.assertEqual(sorted(self.ids(result['same_major']) + self.ids(result['same_minor'])), self.SAME)
+                self.assertEqual((result['changed_total'], result['same_total']), (3, 2))
+
+                rows = changelog[resource]
+                self.assertEqual({key: sorted(rows.get(key, {})) for key in self.CATEGORIES}, self.CATEGORIES)
+                self.assertEqual(
+                    {key: sorted(_id for _id, row in rows.get(key, {}).items() if row.get('retired'))
+                     for key in self.CATEGORIES},
+                    self.MARKED_RETIRED)
+                self.assertEqual(
+                    changelog['meta']['diff'][resource],
+                    {**{key: len(ids) for key, ids in self.CATEGORIES.items()}, 'changed_total': 3})
+
+    def test_repo_versions(self):
+        self.assert_classified(
+            Source.compare(self.version1, self.version2, 3), Source.changelog(self.version1, self.version2, 2))
+
+    def test_expansions(self):
+        self.assert_classified(
+            Expansion.compare(self.expansion1, self.expansion2, 3),
+            Expansion.changelog(self.expansion1, self.expansion2, 2))
+
+    def test_an_unretired_row_has_its_older_revisions_details(self):
+        changelog = Source.changelog(self.version1, self.version2, 4)
+        self.assertIn('prev_names', changelog['concepts']['changed_unretired']['unretired'])
+        self.assertEqual(changelog['mappings']['changed_unretired']['unretired']['prev_map_type'], 'SAME-AS')
+
+    def test_a_retired_concept_whose_mappings_alone_changed_is_marked_retired(self):
+        concept = self.version1.concepts.get(mnemonic='stays-retired')
+        mapping = MappingFactory(parent=concept.parent, from_concept=concept, mnemonic='from-retired')
+        changed = MappingFactory(
+            parent=concept.parent, from_concept=concept, to_concept=mapping.to_concept, mnemonic='from-retired',
+            map_type='NARROWER-THAN', version='v2', versioned_object=mapping, is_latest_version=False)
+        for revision, version in ((mapping, self.version1), (changed, self.version2)):
+            revision.set_checksums()
+            version.mappings.add(revision)
+
+        row = Source.changelog(self.version1, self.version2, 2)['concepts']['changed_mappings_only']['stays-retired']
+
+        self.assertTrue(row['retired'])
+        self.assertEqual([m['id'] for m in row['mappings']['changed_major']], ['from-retired'])
+
+    def test_a_removed_mapping_deleted_since_its_versions_map_was_saved_is_listed_by_id(self):
+        Source.changelog(self.version1, self.version2, 2)  # saves both versions' checksum maps
+        Mapping.objects.filter(mnemonic='retired-then-dropped').delete()
+
+        changelog = Source.changelog(self.version1, self.version2, 2)
+
+        self.assertEqual(
+            changelog['mappings']['removed']['retired-then-dropped'], {'id': 'retired-then-dropped', 'retired': True})
+
+    def test_a_removed_concept_deleted_since_its_versions_map_was_saved_still_says_retired(self):
+        Source.changelog(self.version1, self.version2, 2)  # saves both versions' checksum maps
+        Concept.objects.filter(mnemonic='retired-then-dropped').delete()
+
+        row = Source.changelog(self.version1, self.version2, 2)['concepts']['removed']['retired-then-dropped']
+
+        self.assertTrue(row['retired'])
+
+    def test_versions_of_two_sources_take_members_of_the_version_a_row_is_from(self):
+        mirror = OrganizationSourceFactory()
+        mirror_version = OrganizationSourceFactory(
+            organization=mirror.organization, mnemonic=mirror.mnemonic, version='v2')
+        diff = Source.get_diff(self.version1, mirror_version, 'concepts', 2)
+        source_id = self.version1.head.id
+
+        self.assertEqual(
+            [diff.get_label(_id, 'kept', key) for _id in (source_id, mirror.id) for key in ('removed', 'new')],
+            ['kept', None, None, 'kept'])
+
+    def test_across_two_sources_a_mapping_goes_under_a_concept_of_the_version_it_is_from(self):
+        mirror = OrganizationSourceFactory()
+        mirror_version = OrganizationSourceFactory(
+            organization=mirror.organization, mnemonic=mirror.mnemonic, version='v2')
+        concept = self.version1.concepts.get(mnemonic='kept')
+        twin = ConceptFactory(parent=mirror, mnemonic='kept')  # the same concept in the mirror
+        for _concept in (concept, twin):
+            ConceptNameFactory(concept=_concept, locale='en', name='Kept', type='FULLY_SPECIFIED')
+            _concept.set_checksums()
+        mirror_version.concepts.add(twin)
+        removed = MappingFactory(parent=concept.parent, from_concept=concept, mnemonic='from-kept')
+        added = MappingFactory(parent=mirror, from_concept=concept, mnemonic='from-the-other-kept')
+        for mapping, version in ((removed, self.version1), (added, mirror_version)):
+            mapping.set_checksums()
+            version.mappings.add(mapping)
+
+        changelog = Source.changelog(self.version1, mirror_version, 2)
+
+        row = changelog['concepts']['changed_mappings_only']['kept']
+        self.assertEqual((row['display_name'], list(row['mappings'])), ('Kept', ['removed']))
+        self.assertEqual([m['id'] for m in row['mappings']['removed']], ['from-kept'])
+        self.assertEqual(list(changelog['mappings']['new']), ['from-the-other-kept'])
+
+    def test_a_mapping_from_another_sources_concept_with_a_members_id_is_not_put_under_that_member(self):
+        concept = self.version1.concepts.get(mnemonic='stays-retired')
+        other = ConceptFactory(mnemonic='stays-retired')  # in another source
+        mapping = MappingFactory(parent=concept.parent, from_concept=other, mnemonic='from-other')
+        changed = MappingFactory(
+            parent=concept.parent, from_concept=other, to_concept=mapping.to_concept, mnemonic='from-other',
+            map_type='NARROWER-THAN', version='v2', versioned_object=mapping, is_latest_version=False)
+        for revision, version in ((mapping, self.version1), (changed, self.version2)):
+            revision.set_checksums()
+            version.mappings.add(revision)
+
+        changelog = Source.changelog(self.version1, self.version2, 2)
+
+        self.assertNotIn('changed_mappings_only', changelog['concepts'])
+        self.assertIn('from-other', changelog['mappings']['changed_major'])
 
 
 class URIValidatorTest(OCLTestCase):
@@ -3759,6 +4182,56 @@ class ChecksumViewTest(OCLAPITestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data, 'checksum')
+
+
+class FeedbackViewTest(OCLAPITestCase):
+    def assert_sent_only_to_community(self):
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].recipients(), [settings.COMMUNITY_EMAIL])
+
+    def test_post_400_without_description_and_url(self):
+        response = self.client.post('/feedback/', {'email': 'guest@example.com'}, format='json')
+
+        self.assertEqual(response.status_code, 400)
+        # the request logger emails a 4xx to the admins
+        recipients = [recipient for message in mail.outbox for recipient in message.recipients()]
+        self.assertNotIn(settings.COMMUNITY_EMAIL, recipients)
+        self.assertNotIn('guest@example.com', recipients)
+
+    def test_post_signed_out(self):
+        response = self.client.post(
+            '/feedback/',
+            {'description': 'Nice', 'url': '/orgs/OCL/', 'name': 'Guest Name', 'email': 'guest@example.com'},
+            format='json'
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assert_sent_only_to_community()
+        self.assertEqual(
+            mail.outbox[0].body,
+            'Nice\n\nURL: /orgs/OCL/\n\nReported By: Guest Name\n\nReply To: guest@example.com'
+        )
+
+    def test_post_signed_out_without_name_and_email(self):
+        response = self.client.post('/feedback/', {'description': 'Nice'}, format='json')
+
+        self.assertEqual(response.status_code, 200)
+        self.assert_sent_only_to_community()
+        self.assertEqual(mail.outbox[0].body, 'Nice\n\nReported By: Guest')
+
+    def test_post_signed_in(self):
+        user = UserProfileFactory(username='reporter', email='reporter@example.com')
+
+        response = self.client.post(
+            '/feedback/',
+            {'description': 'Nice', 'name': 'Other', 'email': 'other@example.com'},
+            HTTP_AUTHORIZATION=f'Token {user.get_token()}',
+            format='json'
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assert_sent_only_to_community()
+        self.assertEqual(mail.outbox[0].body, 'Nice\n\nReported By: reporter\n\nReply To: reporter@example.com')
 
 
 @patch.dict('rest_framework.throttling.UserRateThrottle.THROTTLE_RATES', {

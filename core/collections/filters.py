@@ -30,7 +30,7 @@ from django.db.models.lookups import In, Exact
 
 from core.collections.evaluation import EvaluationTooCostly
 from core.common.constants import ALL
-from core.common.utils import decode_string
+from core.common.utils import fhir_spelling
 from core.concepts.models import Concept, ConceptName, ConceptDescription
 
 OP_EQUAL = '='
@@ -79,12 +79,6 @@ def compile_regex(pattern):
     except re2.error as error:
         detail = error.args[0] if error.args else error
         raise FilterRegexError(detail.decode() if isinstance(detail, bytes) else str(detail)) from error
-
-
-def fhir_spelling(code):
-    """A stored code as FHIR spells it, decoded as core.fhir.ops.concepts.fhir_code decodes it (percent-encoding only:
-    a + stays a +)"""
-    return decode_string(code, plus=False)
 
 
 def stored_forms(code, ignore_case=False):

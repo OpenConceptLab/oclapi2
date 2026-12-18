@@ -278,6 +278,27 @@ class MapProject(BaseModel):
         return new_data
 
     @staticmethod
+    def has_custom_algorithm(algorithms):
+        """
+        Whether `algorithms` asks for a custom algorithm, in a list, JSON text or either within the other: an update
+        reads JSON text twice, in the view and in the serializer (format_request_data), so text in a list in text is
+        saved too.
+        """
+        values = [algorithms]
+        while values:
+            value = values.pop()
+            if isinstance(value, str):
+                try:
+                    values.append(json.loads(value))
+                except (ValueError, RecursionError):
+                    continue
+            elif isinstance(value, list):
+                values.extend(value)
+            elif isinstance(value, dict) and value.get('type') == 'custom':
+                return True
+        return False
+
+    @staticmethod
     def format_json(new_data, field):
         if field in new_data and isinstance(new_data[field], str):
             try:
@@ -501,6 +522,16 @@ class AutomatchRun(BaseModel):
 
     def calculate_uri(self):
         return f"/auto-match-runs/{self.id or generate_temp_version()}/"
+
+    @property
+    def max_rerun_rows(self):
+        """Most rows a re-run of this run may declare: the fewest rows of any run up its parent chain."""
+        rows, run, seen = self.intended_rows, self.parent_run, {self.id}
+        while run and run.id not in seen:
+            rows = min(rows, run.intended_rows)
+            seen.add(run.id)
+            run = run.parent_run
+        return rows
 
     # A run the client never closed, e.g. its tab closed before the create
     # response arrived. The Mapper PATCHes a run only when it ends, so this must

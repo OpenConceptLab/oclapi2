@@ -6,6 +6,8 @@ code, wrong display, inactive, not in the value set); value set membership from 
 expansion; a value set that doesn't resolve is a 422 OperationOutcome; whatever the caller isn't shown answers as
 missing; a fixed number of queries. OpenConceptLab/ocl_online#451.
 """
+import re
+
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 
@@ -251,7 +253,7 @@ class ValidateCodeCases(OpsCorpusMixin):
         missing one: CodeSystem url and version, ValueSet url and valueSetVersion, and the system and systemVersion of
         a code outside a value set; at /fhir/ and at an owner base for a non-member (adversarial A.1).
         """
-        collection(self.acme, 'fevers', 'v2', released=True, canonical_url=FEVERS, public_access='None')
+        collection(self.acme, 'fevers', 'v2', released=True, canonical_url=FEVERS, public_access=ACCESS_TYPE_NONE)
         cs_path, vs_path = '/orgs/HL7/CodeSystem/newest/v2/', '/orgs/Acme/ValueSet/fevers/v2/'
         requests = [
             ('CodeSystem', {'url': cs_path, 'version': 'v1', 'code': 'N1'}),
@@ -416,6 +418,28 @@ class ValidateCodeCases(OpsCorpusMixin):
         self.hiv.save()
         self.assertEqual(hidden.content, self.validate_in(url=FEVERS, system=HIV, code='P1').content)
         self.assertIn('x-unknown-system', self.answer(hidden))
+
+    def test_a_row_only_a_release_the_caller_is_not_shown_holds_answers_as_a_missing_code(self):
+        """The value set's only row of a code is held only by a release of a public code system the caller isn't
+        shown (another release they are shown holds another row of it): the code answers as one the value set doesn't
+        have, that row's content unread"""
+        hidden = source(self.ciel_org, 'CIEL', 'v3', released=True, canonical_url=CIEL, public_access=ACCESS_TYPE_NONE)
+        public = ConceptFactory(parent=self.ciel, mnemonic='117054', sources=[self.ciel_v2],
+                                names=[name('Public display', preferred=True)])
+        row = ConceptFactory(parent=self.ciel, mnemonic='117054', version='r3', versioned_object=public,
+                             names=[name('Release-only display', preferred=True)])
+        row.sources.set([hidden])
+
+        def answered():  # the answer, and the statements run, ids aside
+            with CaptureQueriesContext(connection) as context:
+                content = self.validate_in(url=FEVERS, system=CIEL, code='117054').content
+            return content, [re.sub(r'\b\d+\b', 'N', query['sql']) for query in context.captured_queries]
+
+        missing = answered()
+        self.fevers_v1.expansion.concepts.add(row)
+        self.assertEqual(answered(), missing)
+        self.assertTrue(self.answer(self.validate_in(
+            base='/orgs/Acme', user=self.admin, url=FEVERS, system=CIEL, code='117054'))['result'])
 
     def test_a_value_set_that_does_not_resolve_is_a_422(self):
         response = self.validate_in(url='http://example.org/no-such-value-set', system=CIEL, code='117053')

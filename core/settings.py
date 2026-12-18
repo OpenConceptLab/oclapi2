@@ -13,6 +13,7 @@ https://docs.djangoproject.com/en/3.0/ref/settings/
 import os
 
 from corsheaders.defaults import default_headers
+from django.core.exceptions import ImproperlyConfigured
 from kombu import Queue, Exchange
 from redis.backoff import ExponentialBackoff
 from redis.exceptions import ConnectionError  # pylint: disable=redefined-builtin
@@ -34,23 +35,46 @@ API_INTERNAL_BASE_URL = os.environ.get('API_INTERNAL_BASE_URL', 'http://api:8000
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/3.0/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = '=q1%fd62$x!35xzzlc3lix3g!s&!2%-1d@5a=rm!n4lu74&6)p'
-
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.environ.get('DEBUG') == 'TRUE'
 ENV = os.environ.get('ENVIRONMENT', 'development')
+# Unset means development here; the container start scripts refuse to run without ENVIRONMENT
+IS_DEV_ENV = not ENV or ENV in ['ci', 'dev', 'development']
+
+
+def get_secret_from_env(name, dev_default, is_dev_env):
+    """Return the named secret. Development falls back to the public default; elsewhere an unset or default
+    value returns None."""
+    value = os.environ.get(name, '').strip()
+    if is_dev_env:
+        return value or dev_default
+    return value if value and value != dev_default else None
+
+
+# Public values, for development and CI only
+DEV_SECRET_KEY = '=q1%fd62$x!35xzzlc3lix3g!s&!2%-1d@5a=rm!n4lu74&6)p'
+DEV_API_SUPERUSER_PASSWORD = 'Root123'
+DEV_API_SUPERUSER_TOKEN = '891b4b17feab99f3ff7e5b5d04ccc5da7aa96da6'
+
+SECRET_KEY = get_secret_from_env('SECRET_KEY', DEV_SECRET_KEY, IS_DEV_ENV)
+if not SECRET_KEY:
+    raise ImproperlyConfigured(
+        'SECRET_KEY must be set to a unique random value unless ENVIRONMENT is development, dev or ci.')
 # Request and response bodies, and GraphQL query text, reach the logs only in development with DEBUG on, so a
 # deployment that leaves ENVIRONMENT unset doesn't log them.
 LOG_REQUEST_BODIES = DEBUG and ENV == 'development'
 
 ES_SYNC = True
 
-if not ENV or ENV in ['ci', 'dev', 'development']:
+if IS_DEV_ENV:
     ENABLE_THROTTLING = False
     ES_SYNC = False
 else:
     ENABLE_THROTTLING = os.environ.get('ENABLE_THROTTLING', False) in ['true', 'True', 'TRUE', True]
+
+# When set, ES_SYNC overrides the environment's default, e.g. for Celery workers
+if os.environ.get('ES_SYNC', '').strip():
+    ES_SYNC = os.environ['ES_SYNC'].strip().lower() == 'true'
 
 
 def get_set_from_env(name):
@@ -432,8 +456,9 @@ EXPORT_SERVICE = os.environ.get('EXPORT_SERVICE', 'core.services.storages.cloud.
 HIGHLIGHTED_EVENTS_FROM_USERNAME = os.environ.get('HIGHLIGHTED_EVENTS_FROM_USERNAME', 'ocladmin')
 
 DISABLE_VALIDATION = os.environ.get('DISABLE_VALIDATION', False)
-API_SUPERUSER_PASSWORD = os.environ.get('API_SUPERUSER_PASSWORD', 'Root123')  # password for ocladmin superuser
-API_SUPERUSER_TOKEN = os.environ.get('API_SUPERUSER_TOKEN', '891b4b17feab99f3ff7e5b5d04ccc5da7aa96da6')
+# ocladmin's password and API token; setup_superuser refuses to run when either is None
+API_SUPERUSER_PASSWORD = get_secret_from_env('API_SUPERUSER_PASSWORD', DEV_API_SUPERUSER_PASSWORD, IS_DEV_ENV)
+API_SUPERUSER_TOKEN = get_secret_from_env('API_SUPERUSER_TOKEN', DEV_API_SUPERUSER_TOKEN, IS_DEV_ENV)
 
 # Redis
 REDIS_CONNECTION_OPTIONS = {
@@ -581,6 +606,27 @@ CELERY_ONCE = {
         'settings': {}
 }
 CELERYBEAT_HEALTHCHECK_KEY = 'celery_beat_healthcheck'
+# A task started this long ago that no live worker holds is lost (fail_lost_tasks); an expansion this long processing
+# with no build left to run is failed
+LOST_TASK_GRACE_SECONDS = int(os.environ.get('LOST_TASK_GRACE_SECONDS', 15 * 60))
+# How long the worker that started such a task gets to answer a ping before it counts as gone
+LOST_TASK_PING_TIMEOUT_SECONDS = int(os.environ.get('LOST_TASK_PING_TIMEOUT_SECONDS', 30))
+LOST_TASK_BATCH_SIZE = int(os.environ.get('LOST_TASK_BATCH_SIZE', 50))
+# A build task naming no expansion, as queued before builds named theirs, counts as a build of any for this long
+UNNAMED_BUILD_MAX_AGE_SECONDS = int(os.environ.get('UNNAMED_BUILD_MAX_AGE_SECONDS', 24 * 60 * 60))
+# How long a collection export waits for its default expansion to build before it fails
+EXPORT_EXPANSION_WAIT_SECONDS = int(os.environ.get('EXPORT_EXPANSION_WAIT_SECONDS', 2 * 60 * 60))
+# Expansions processing and export tasks running longer than this are reported as stuck (report_stuck_work)
+STUCK_WORK_SECONDS = int(os.environ.get('STUCK_WORK_SECONDS', 60 * 60))
+# A task that starts this long after it was due is logged as late (LATE_TASK_PREFIX), so a log metric can alarm on it
+TASK_LATE_START_SECONDS = int(os.environ.get('TASK_LATE_START_SECONDS', 60 * 60))
+# A task unsafe to repeat late (refuse_stale_replay) isn't run again from a message that already started this long
+# after it was due, as when the broker redelivers it once its worker was killed
+TASK_REPLAY_MAX_AGE_SECONDS = int(os.environ.get('TASK_REPLAY_MAX_AGE_SECONDS', 60 * 60))
+# How long an export's or an import's once-lock holds off a duplicate: past its run, queue wait included. A lost
+# task's lock is freed sooner (fail_lost_tasks)
+EXPORT_ONCE_TIMEOUT_SECONDS = int(os.environ.get('EXPORT_ONCE_TIMEOUT_SECONDS', 6 * 60 * 60))
+IMPORT_ONCE_TIMEOUT_SECONDS = int(os.environ.get('IMPORT_ONCE_TIMEOUT_SECONDS', 24 * 60 * 60))
 ELASTICSEARCH_DSL_PARALLEL = True
 ELASTICSEARCH_DSL_AUTO_REFRESH = True
 ELASTICSEARCH_DSL_AUTOSYNC = True
@@ -711,6 +757,15 @@ NO_LM = os.environ.get('NO_LM') == 'TRUE'
 NO_ENCODER = os.environ.get('NO_ENCODER') == 'TRUE'
 RERANKER_CUSTOM_ENCODER_CACHE_SIZE = int(os.environ.get('RERANKER_CUSTOM_ENCODER_CACHE_SIZE', 1))
 RERANKER_CUSTOM_ENCODER_CACHE_TTL = int(os.environ.get('RERANKER_CUSTOM_ENCODER_CACHE_TTL', 60 * 5))
+# Synonyms scored per candidate besides its name, the closest in spelling to the query
+RERANKER_MAX_SYNONYMS = int(os.environ.get('RERANKER_MAX_SYNONYMS', 2))
+# How long a rerank score for a query, model and text stays in Redis; 0 is off
+RERANKER_SCORE_CACHE_SECONDS = int(os.environ.get('RERANKER_SCORE_CACHE_SECONDS', 7 * 24 * 60 * 60))
+# The score cache must never slow reranking: its Redis timeout, and how long a process skips Redis after an error
+RERANKER_SCORE_CACHE_TIMEOUT_SECONDS = float(os.environ.get('RERANKER_SCORE_CACHE_TIMEOUT_SECONDS', 0.2))
+RERANKER_SCORE_CACHE_RETRY_SECONDS = int(os.environ.get('RERANKER_SCORE_CACHE_RETRY_SECONDS', 30))
+# Torch threads per process; unset keeps torch's default (all cores), which oversubscribes with several workers
+TORCH_NUM_THREADS = int(os.environ.get('TORCH_NUM_THREADS', 0))
 RERANKER_SIGMOID_MODEL_PREFIXES = [
     value.strip() for value in os.environ.get('RERANKER_SIGMOID_MODEL_PREFIXES', 'Qwen/').split(',')
     if value.strip()
@@ -724,12 +779,18 @@ LM_ENCODE_BATCH_SIZE = int(os.environ.get('LM_ENCODE_BATCH_SIZE', 64))
 # A version's vector sync runs once more this long after it (OpenConceptLab/ocl_online#247), once any doc prepared from
 # the flags as they were before has long been written
 VECTOR_SYNC_RECHECK_SECONDS = int(os.environ.get('VECTOR_SYNC_RECHECK_SECONDS', 600))
+# a vector sync runs in chunks of this many concept rows, each its own indexing task of a few minutes at most
+VECTOR_SYNC_CHUNK_SIZE = int(os.environ.get('VECTOR_SYNC_CHUNK_SIZE', 2000))
+VECTOR_SYNC_WAIT_SECONDS = int(os.environ.get('VECTOR_SYNC_WAIT_SECONDS', 60))  # while another sync of the version runs
 # No language model in this environment: it's never loaded, and embeddings are None (get_embeddings, encode_texts).
 # Not so with NO_LM, which only skips loading it at startup: a process that needs it still loads it (get_lm_model).
 LM_DISABLED = ENV in ['ci', 'demo']
 LM = None
 if not LM_DISABLED and not NO_LM:
     from sentence_transformers import SentenceTransformer, CrossEncoder
+    if TORCH_NUM_THREADS:
+        import torch
+        torch.set_num_threads(TORCH_NUM_THREADS)
     LM = SentenceTransformer(LM_MODEL_NAME)
     if not NO_ENCODER:
         ENCODER_MODEL_NAME = "BAAI/bge-reranker-v2-m3"

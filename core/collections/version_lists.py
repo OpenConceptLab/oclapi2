@@ -1,13 +1,15 @@
 from collections import Counter
 
 from django.db import transaction
-from django.db.models import Count, Exists, Max, OuterRef, Q, Sum
+from django.db.models import Count, Exists, Max, OuterRef, Sum
 from django.utils.functional import cached_property
+from pydash import get
 
 from core.collections.models import (
     Collection, CollectionReference, Expansion, ExpansionParameters, ReferencedConcept, ReferencedMapping)
 from core.common.constants import HEAD
 from core.common.utils import drop_version
+from core.concepts.models import Concept
 
 EXPLICIT_SOURCES = 'explicit_source_versions'
 EVALUATED_SOURCES = 'evaluated_source_versions'
@@ -51,6 +53,12 @@ class ExpansionVersionLists:
         self._expansion_ids = {}
         self._visible = {}
         self._visible_filters = {}
+        # what the rebuild reads of references and members, looked up once: later passes ask again
+        self._resource_version_holders = {}
+        self._member_counts = {}
+        self._held_members = {}
+        self._latest_counts = {}
+        self._reads = []
         self.heads_last = set()
         self.versionless = {}
         self.built_from = None
@@ -78,26 +86,17 @@ class ExpansionVersionLists:
         return self._heads[key]
 
     def get_visible_filter(self, klass):
-        """klass's repo versions the collection's owner can view: publicly viewable ones (their HEAD public too) and
-        the owner's own. The lists are shown to anyone who can view the expansion, so none may name another's
-        private one"""
+        """klass's repo versions the collection's owner can view, as its builds do. A reader is shown only the ones
+        they can view themselves"""
         if klass not in self._visible_filters:
-            version = self.expansion.collection_version
-            owner = Q(organization_id=version.organization_id) if version.organization_id else Q(
-                user_id=version.user_id)
-            self._visible_filters[klass] = klass.get_viewable_versions_criteria(None) | owner
+            self._visible_filters[klass] = self.expansion.collection_version.get_owner_viewable_versions_criteria(klass)
         return self._visible_filters[klass]
 
     def is_visible(self, repo_version):
-        """The same rule for one version, once per version, as is_publicly_viewable reads its HEAD"""
+        """The same rule for one version, read once per version"""
         key = (type(repo_version).__name__, repo_version.id)
         if key not in self._visible:
-            version = self.expansion.collection_version
-            if version.organization_id:
-                owned = repo_version.organization_id == version.organization_id
-            else:
-                owned = repo_version.user_id == version.user_id
-            self._visible[key] = owned or repo_version.is_publicly_viewable
+            self._visible[key] = self.expansion.collection_version.owner_can_view(repo_version)
         return self._visible[key]
 
     def closest_then_head(self, source_version):
@@ -224,6 +223,17 @@ class ExpansionVersionLists:
             'members': self.get_member_summary(),
         }
 
+    def read(self, query, *args):
+        """A lookup of references' members, kept with what it found so apply can ask again (reads_changed)"""
+        found = query(*args)
+        self._reads.append((query, args, found))
+        return found
+
+    def reads_changed(self):
+        """Whether a lookup the rebuild made of its references' members finds something else now: a source edit
+        changes it without touching the expansion. Only apply asks, and only of what this rebuild read"""
+        return any(query(*args) != found for query, args, found in self._reads)
+
     @staticmethod
     def get_ids(lists):
         return {relation: {version.id for version in (
@@ -317,9 +327,32 @@ class ExpansionVersionLists:
     def is_explicit(reference):
         return not reference.is_versionless_expression
 
+    def get_resource_version_holders(self, reference, version):
+        """The versions holding the reference's resource version, newest first, looked up at once for every
+        resource-versioned reference resolving to the same version, as adding them does"""
+        if version.id not in self._resource_version_holders:
+            from core.sources.models import Source
+            references = [
+                other for other in self.references
+                if other.system and other.can_resolve_to_repo_version_with_resource_version and
+                get(self.resolve(Source, other.system, other.resolution_namespace, other.version), 'id') == version.id]
+            holders = CollectionReference.get_repo_versions_holding_resource_versions(references, version)
+            self._resource_version_holders[version.id] = (version, references, holders)
+        return self._resource_version_holders[version.id][2].get(reference.resource_version_key, [])
+
+    def resource_version_holders_changed(self):
+        """Whether the versions holding a pinned resource version changed since the rebuild looked them up: a pin is
+        looked up by its code and version, so with no members of its own the members' summary doesn't cover it"""
+        def to_ids(holders):
+            return {key: [holder.id for holder in versions] for key, versions in holders.items()}
+        lookup = CollectionReference.get_repo_versions_holding_resource_versions
+        return any(
+            to_ids(lookup(references, version)) != to_ids(holders)
+            for version, references, holders in self._resource_version_holders.values())
+
     def add_resource_versioned_system_version(self, reference, version):
         repo_uri = drop_version(version.uri)
-        holders = list(reference.get_repo_versions_with_resource_version(version))
+        holders = self.get_resource_version_holders(reference, version)
         recorded_ids = {
             recorded.id for recorded in self.recorded_versions_of((EXPLICIT_SOURCES, EVALUATED_SOURCES), repo_uri)}
         locked = self.recorded_versions_of((EVALUATED_SOURCES,), repo_uri)
@@ -342,7 +375,31 @@ class ExpansionVersionLists:
         return rows
 
     def count_members(self, reference_ids, include, parent_id=None, version_ids=None):
-        """Per reference, its members; with version_ids, per (reference, version) those that version holds"""
+        """Per reference, its members; with version_ids, per (reference, version) those that version holds. Each
+        reference is counted once per rebuild, in every version of the repo: passes and rounds ask of other ones"""
+        by_version = version_ids is not None
+        if by_version and not parent_id:
+            return self.read(self.query_member_counts, list(reference_ids), include, parent_id, list(version_ids))
+        cache = self._member_counts.setdefault((include, parent_id, by_version), {})
+        missing = [reference_id for reference_id in reference_ids if reference_id not in cache]
+        if missing:
+            for reference_id in missing:
+                cache[reference_id] = {} if by_version else 0
+            for key, total in self.read(
+                    self.query_member_counts, missing, include, parent_id, by_version or None).items():
+                if by_version:
+                    cache[key[0]][key[1]] = total
+                else:
+                    cache[key] = total
+        if not by_version:
+            return Counter({reference_id: cache[reference_id] for reference_id in reference_ids if cache[reference_id]})
+        wanted = set(version_ids)
+        return Counter({
+            (reference_id, version_id): total for reference_id in reference_ids
+            for version_id, total in cache[reference_id].items() if version_id in wanted})
+
+    def query_member_counts(self, reference_ids, include, parent_id=None, version_ids=None):
+        """count_members from the database. version_ids True: per (reference, version) in every version"""
         counts = Counter()
         for through, field in ((ReferencedConcept, 'concept'), (ReferencedMapping, 'mapping')):
             rows = self.member_rows(through, field, reference_ids, include)
@@ -350,7 +407,8 @@ class ExpansionVersionLists:
                 rows = rows.filter(**{f'{field}__parent_id': parent_id})
             group = ['reference_id']
             if version_ids is not None:
-                rows = rows.filter(**{f'{field}__sources__id__in': version_ids})
+                if version_ids is not True:
+                    rows = rows.filter(**{f'{field}__sources__id__in': version_ids})
                 group.append(f'{field}__sources__id')
             for *key, total in rows.values(*group).annotate(
                     total=Count(f'{field}_id', distinct=True)).values_list(*group, 'total'):
@@ -358,13 +416,22 @@ class ExpansionVersionLists:
         return counts
 
     def count_latest_versions(self, reference_ids, include, parent_id, version_ids):
-        """Per version, how many of the references' members that are HEAD's own rows it holds the latest version of"""
+        """Per version, how many of the references' members that are HEAD's own rows it holds the latest version of,
+        counted once per rebuild in every version"""
+        key = (tuple(reference_ids), include, parent_id)
+        if key not in self._latest_counts:
+            self._latest_counts[key] = self.read(self.query_latest_counts, list(reference_ids), include, parent_id)
+        wanted = set(version_ids)
+        return Counter({
+            version_id: total for version_id, total in self._latest_counts[key].items() if version_id in wanted})
+
+    def query_latest_counts(self, reference_ids, include, parent_id):
+        """count_latest_versions from the database, per version in every version"""
         counts = Counter()
         for through, field in ((ReferencedConcept, 'concept'), (ReferencedMapping, 'mapping')):
             latest = f'{field}__versions_set'
             for version_id, total in self.member_rows(through, field, reference_ids, include).filter(**{
                     f'{field}__parent_id': parent_id, f'{latest}__is_latest_version': True,
-                    f'{latest}__sources__id__in': version_ids
             }).values(f'{latest}__sources__id').annotate(total=Count('id')).values_list(
                     f'{latest}__sources__id', 'total'):
                 counts[version_id] += total
@@ -415,11 +482,19 @@ class ExpansionVersionLists:
         return pending, picks
 
     def get_held_members(self, reference, include, parent_id, versions):
-        """Per version, the reference's members it holds"""
+        """Per version, the reference's members it holds, read once per rebuild in every version"""
+        key = (reference.id, include, parent_id)
+        if key not in self._held_members:
+            self._held_members[key] = self.read(self.query_held_members, reference.id, include, parent_id)
+        held = self._held_members[key]
+        return {version.id: held[version.id] for version in versions if version.id in held}
+
+    def query_held_members(self, reference_id, include, parent_id):
+        """get_held_members from the database, per version in every version"""
         held = {}
         for through, field in ((ReferencedConcept, 'concept'), (ReferencedMapping, 'mapping')):
-            rows = self.member_rows(through, field, [reference.id], include).filter(**{
-                f'{field}__parent_id': parent_id, f'{field}__sources__id__in': [version.id for version in versions]})
+            rows = self.member_rows(through, field, [reference_id], include).filter(
+                **{f'{field}__parent_id': parent_id})
             for member_id, version_id in rows.values_list(f'{field}_id', f'{field}__sources__id'):
                 held.setdefault(version_id, set()).add((field, member_id))
         return held
@@ -671,7 +746,6 @@ class ExpansionVersionLists:
 
     def get_pinned_holders(self, before, after):
         """Per concept member, the live releases holding it that either set of lists pins"""
-        from core.concepts.models import Concept
         pinned = set().union(*(
             lists[relation] for lists in (before, after) for relation in (EXPLICIT_SOURCES, EVALUATED_SOURCES)))
         member_ids = self.expansion.concepts.through.objects.filter(expansion_id=self.expansion.id).values('concept_id')
@@ -692,7 +766,6 @@ class ExpansionVersionLists:
 
     def count_unpinned_changes(self, unpinned):
         """Of the members pinned on one side only, those whose newest live release isn't the pinned one"""
-        from core.concepts.models import Concept
         if not unpinned:
             return 0
         newest = dict(Concept.sources.through.objects.filter(
@@ -701,9 +774,11 @@ class ExpansionVersionLists:
         return sum(1 for concept_id, source_id in unpinned.items() if newest.get(concept_id) != source_id)
 
     def apply(self):
-        """Writes the rebuilt lists; nothing, if its lists, references or members changed since build"""
+        """Writes the rebuilt lists; nothing, if its lists, references, members, their repo versions or the versions
+        holding its pins changed since build"""
         with transaction.atomic():
-            if self.get_state() != self.built_from:
+            if self.get_state() != self.built_from or self.resource_version_holders_changed() or \
+                    self.reads_changed():
                 raise RuntimeError(f'{self.expansion.uri} changed since it was rebuilt; nothing was written')
             for relation in self.RELATIONS:
                 getattr(self.expansion, relation).set(list(self.after[relation]))

@@ -20,8 +20,10 @@ from rest_framework.request import Request
 from rest_framework.test import APIRequestFactory
 
 from core.bundles.models import Bundle
+from core.capabilities.constants import CLONE_RESOURCES_PER_CALL_CAPABILITY_ID
 from core.capabilities.exceptions import CapabilityExceeded
 from core.capabilities.policy import GroupLimitPolicy
+from core.capabilities.tests.tests import OwnerRecordingPolicy
 from core.capacity.config import clear_cache, save_config
 from core.capacity.constants import HEADER_DECISION
 from core.capacity.limiter import RedisLanes
@@ -884,6 +886,37 @@ class ConceptRetrieveUpdateDestroyViewTest(OCLAPITestCase):
             initial_active_mappings_count
         )
 
+    def test_put_400_with_mappings_leaves_the_others_as_they_were(self):
+        concept = ConceptFactory(parent=self.source)
+        mapping = MappingFactory(
+            parent=self.source, from_concept=concept, to_concept=ConceptFactory(parent=self.source)).versioned_object
+        self.source.update_mappings_count()
+
+        def state():
+            self.source.refresh_from_db()
+            return [
+                list(rows.order_by('id').values_list('id', 'is_latest_version', 'retired'))
+                for rows in (Concept.objects.filter(versioned_object_id=concept.id), self.source.mappings_set)
+            ], self.source.active_mappings
+
+        before = state()
+        new = {'to_concept_url': '/orgs/a/sources/b/concepts/c/', 'map_type': 'Same As'}
+        retired = {'id': mapping.mnemonic, 'action': '__delete'}
+        for mappings in (
+                [new, retired, {'action': '__delete'}], [retired, new, {'action': '__delete'}],
+                [new, retired, 'text'], [new, retired, ['text']]
+        ):
+            with self.subTest(mappings=mappings):
+                response = self.client.put(
+                    concept.uri,
+                    {**self.concept_payload, 'mappings': mappings},
+                    HTTP_AUTHORIZATION='Token ' + self.token,
+                    format='json'
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn('mappings', response.data)
+                self.assertEqual(state(), before)
+
     def test_put_200_openmrs_schema(self):  # pylint: disable=too-many-statements
         self.create_lookup_concept_classes()
         source = OrganizationSourceFactory(custom_validation_schema=OPENMRS_VALIDATION_SCHEMA)
@@ -1678,7 +1711,8 @@ class ConceptRetrieveUpdateDestroyViewTest(OCLAPITestCase):
                     'owner', 'owner_type', 'owner_url', 'display_name', 'display_locale', 'version', 'update_comment',
                     'locale', 'version_created_by', 'version_created_on', 'is_latest_version', 'latest_source_version',
                     'versions_url', 'version_url', 'type', 'versioned_object_id',
-                    'version_updated_on', 'version_updated_by', 'checksums', 'property', 'retire_reason'])
+                    'version_updated_on', 'version_updated_by', 'checksums', 'property', 'retire_reason', 'verified',
+                    'verified_source_version'])
         )
 
         response = self.client.get(
@@ -4945,6 +4979,18 @@ class ConceptCollectionMembershipFiltersTest(OCLAPITestCase):
             [data['previous_version_url'] for data in response.data if data['id'] == 'v2'],
             ['/orgs/MemberOrg/collections/coll/v1/'])
 
+    def test_the_previous_version_named_is_one_the_reader_can_view(self):
+        self.make_version([], self.org, 'coll', version=HEAD, released=False)
+        self.make_version([self.concept], self.org, 'coll', version='v1')
+        self.make_version([self.concept], self.org, 'coll', version='v2', public_access=ACCESS_TYPE_NONE)
+        self.make_version([self.concept], self.org, 'coll', version='v3')
+
+        response = self.client.get(self.concept.uri + 'collection-versions/')
+
+        self.assertEqual(
+            [data['previous_version_url'] for data in response.data if data['id'] == 'v3'],
+            ['/orgs/MemberOrg/collections/coll/v1/'])
+
     def test_the_list_s_queries_do_not_grow_with_its_rows(self):
         def count_queries(size):
             for index in range(size):
@@ -5009,6 +5055,17 @@ class ConceptCloneViewTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.data['error_code'], 'clone_resources_per_call_limit_reached')
         self.assertEqual(response.data['limit'], 100)
+
+    @override_settings(CAPABILITY_POLICY='core.capabilities.tests.tests.OwnerRecordingPolicy')
+    @patch('core.concepts.views.Bundle.clone', side_effect=CloneLimitExceeded(100, 101))
+    def test_post_budget_is_for_the_owner_of_the_source_cloned_to(self, _bundle_clone_mock):
+        OwnerRecordingPolicy.calls = []
+        self.client.post(
+            self.concept.uri + '$clone/', {'source_uri': self.clone_to_source.uri},
+            HTTP_AUTHORIZATION=f"Token {self.token}", format='json')
+        self.assertEqual(
+            OwnerRecordingPolicy.owners('get_limit', CLONE_RESOURCES_PER_CALL_CAPABILITY_ID),
+            [self.clone_to_source.organization])
 
     @patch('core.concepts.views.Bundle.clone')
     def test_post_ignores_budget_sent_in_parameters(self, bundle_clone_mock):

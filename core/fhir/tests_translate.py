@@ -627,6 +627,26 @@ class TranslateScopeTest(TranslateCorpusMixin, OCLTestCase):
                                           source=MIXED_VS))
         self.assertEqual(self.matches(parameters), [f'{CIEL}|113275|wider'])
 
+    def test_a_scope_holds_no_row_only_a_release_the_caller_is_not_shown_holds(self):
+        """
+        A public value set's row of a public code system's concept that only a release the caller isn't shown holds says
+        nothing: the code answers word for word, and with the same statements, as one the value set doesn't hold,
+        forward and reverse, as ValueSet $validate-code answers it.
+        """
+        hidden = source(self.ciel, 'CIEL', 'v9', released=True, canonical_url=CIEL, public_access=ACCESS_TYPE_NONE)
+        public = ConceptFactory(parent=self.ciel_source, mnemonic='999999', sources=[self.ciel_v2])
+        row = ConceptFactory(parent=self.ciel_source, mnemonic='999999', version='r9', versioned_object=public)
+        row.sources.set([hidden])
+        expansion = Collection.objects.get(canonical_url=CIEL_VS, version='v1').expansion
+        for user in (None, self.outsider, self.admin):
+            for params in ({'source': CIEL_VS}, {'target': CIEL_VS, 'reverse': 'true'}):
+                absent = self.capture(system=CIEL, code='999999', user=user, **params)
+                expansion.concepts.add(row)
+                held = self.capture(system=CIEL, code='999999', user=user, **params)
+                expansion.concepts.remove(row)
+                self.assertEqual(held, absent, (user, params))
+                self.assertFalse(self.result(held[0]), (user, params))
+
     def test_a_code_system_scope_is_its_repository_whatever_names_it(self):
         """
         A code system scope is the code's own system when it names the same repository the caller is shown: by its

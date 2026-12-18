@@ -90,7 +90,7 @@ class ConceptBaseView(SourceChildCommonBaseView):
 
     def get_queryset(self):
         return self.keep_to_viewable_query_versions(Concept.get_base_queryset(
-            self.params, self.get_viewable_query_collection_versions()))
+            self.params, self.get_viewable_query_collection_versions(), self.request.user))
 
     def set_parent_resource(self, __pop=True):
         parent_resource = None
@@ -193,7 +193,7 @@ class ConceptHierarchyMixin:
         else:
             filters = {'user__username': self.request.user.username if self.user_is_self else self.kwargs.get('user')}
         if version == LATEST:
-            return Source.find_latest_released_version_by({**filters, 'mnemonic': source})
+            return Source.find_latest_release_for({**filters, 'mnemonic': source}, self.request.user)
         return Source.get_version(source, version, filters)
 
     def get_serializer_context(self):
@@ -379,7 +379,7 @@ class ConceptCollectionMembershipView(ConceptBaseView, ListWithHeadersMixin):
 
     def get_object(self, queryset=None):
         queryset = self.keep_to_viewable_query_versions(Concept.get_base_queryset(
-            self.params, self.get_viewable_query_collection_versions()))
+            self.params, self.get_viewable_query_collection_versions(), self.request.user))
         if 'concept_version' not in self.kwargs and 'version' not in self.kwargs:  # a repo version holds its own row
             queryset = queryset.filter(id=F('versioned_object_id'))
         instance = queryset.first()
@@ -416,6 +416,13 @@ class ConceptCollectionMembershipView(ConceptBaseView, ListWithHeadersMixin):
                 DjangoQ(mnemonic__icontains=search) | DjangoQ(name__icontains=search) |
                 DjangoQ(organization__mnemonic__icontains=search) | DjangoQ(user__username__icontains=search))
         return queryset
+
+    def serialize_list(self, results, paginator=None):
+        from core.collections.models import Collection
+        results = list(results)
+        if not self.request.query_params.get('csv'):  # a CSV export's rows are values(), not versions
+            Collection.load_previous_version_uris(results, self.request.user)
+        return super().serialize_list(results, paginator)
 
     @swagger_auto_schema(manual_parameters=[owner_url_param, membership_released_param, any_concept_version_param])
     def get(self, request, *args, **kwargs):
@@ -652,7 +659,7 @@ class ConceptCloneView(ConceptCascadeView):
         """
         clone_to_source = self.get_clone_to_source()
         self.set_cascade_repo()
-        budget = get_clone_budget(request.user)
+        budget = get_clone_budget(request.user, clone_to_source.parent)
         parameters = dict(request.data.get('parameters') or {})
         parameters.pop('resource_budget', None)
         try:

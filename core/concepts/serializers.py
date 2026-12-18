@@ -3,7 +3,7 @@ from django.db.models.manager import BaseManager
 from drf_yasg.utils import swagger_serializer_method
 from pydash import get, compact
 from rest_framework.fields import CharField, DateTimeField, BooleanField, URLField, JSONField, SerializerMethodField, \
-    UUIDField, ListField, ReadOnlyField, DictField
+    ListField, IntegerField, ReadOnlyField, DictField
 from rest_framework.serializers import ModelSerializer, ListSerializer
 
 from core.common.constants import INCLUDE_INVERSE_MAPPINGS_PARAM, INCLUDE_MAPPINGS_PARAM, INCLUDE_EXTRAS_PARAM, \
@@ -422,6 +422,9 @@ class ConceptListSerializer(ConceptAbstractSerializer):
     version_updated_by = DateTimeField(source='updated_by.username', read_only=True)
     latest_source_version = SerializerMethodField()
     property = JSONField(source='summary_properties', read_only=True)
+    # in its source's latest release, which has a verification record: the search index's verified (ocl_issues#3027)
+    verified = BooleanField(source='is_verified_in_list', read_only=True)
+    verified_source_version = SerializerMethodField()
 
     class Meta:
         model = Concept
@@ -431,8 +434,11 @@ class ConceptListSerializer(ConceptAbstractSerializer):
             'owner', 'owner_type', 'owner_url', 'display_name', 'display_locale', 'version', 'update_comment',
             'locale', 'version_created_by', 'version_created_on', 'mappings', 'is_latest_version', 'versions_url',
             'version_url', 'extras', 'type', 'versioned_object_id', 'version_updated_on', 'version_updated_by',
-            'latest_source_version', 'property', 'retire_reason'
+            'latest_source_version', 'property', 'retire_reason', 'verified', 'verified_source_version'
         )
+
+    def get_verified_source_version(self, obj):
+        return obj.get_verified_source_version(self.get_requester())
 
 
 class ConceptVersionListSerializer(CollectionVersionsMixin, ConceptListSerializer):
@@ -571,7 +577,7 @@ class ConceptDetailSerializer(ConceptAbstractSerializer):
     type = CharField(source='versioned_resource_type', read_only=True)
     id = EncodedDecodedCharField(source='mnemonic', required=False)
     source = CharField(source='parent_resource', read_only=True)
-    parent_id = UUIDField(write_only=True, required=False)
+    parent_id = IntegerField(write_only=True, required=False)
     owner = CharField(source='owner_name', read_only=True)
     created_on = DateTimeField(source='created_at', read_only=True)
     updated_on = DateTimeField(source='updated_at', read_only=True)

@@ -5,6 +5,12 @@ NO_CONTENT_TO_IMPORT = 'No content to import'
 INVALID_SEED_FROM_IMPORT = "'seed_from_import' must be 'true' or 'false'."
 SEED_FROM_IMPORT_IMPORT_TYPE = 'seed_from_import is not supported for npm imports.'
 SEED_FROM_IMPORT_ENDPOINT = 'seed_from_import is not supported by this endpoint.'
+IMPORT_TYPE_OCL_LINES = \
+    'With import_type, OCL lines can only seed a version (seed_from_import=true). Leave import_type out to import them.'
+IMPORT_TYPE_DELETE_LINE = 'An import with import_type cannot delete. Leave import_type out to import this line.'
+IMPORT_TYPE_LINE_TYPE = \
+    "With import_type, write each line's type as the API names it, such as Concept or Source Version."
+IMPORT_STOPPED_WHILE_PREPARED = 'The import stopped while it was being prepared, due to: {}'
 # The off-peak indexing of what large imports deferred (OpenConceptLab/ocl_online#268, DeferredImportIndex.run)
 DEFERRED_INDEX_LOCK_KEY = 'deferred_import_indexing'
 DEFERRED_INDEX_LOCK_SECONDS = 60 * 60  # renewed before each batch, so a runner that dies frees the lock within this
@@ -14,3 +20,4 @@ DEFERRED_INDEX_REJECTED_RETRY_SECONDS = 20 * 60  # a row whose writes Elasticsea
 DEFERRED_INDEX_FLAGS_SECONDS = 10 * 60  # how often a run in the window updates the latest flags between rows
 DEFERRED_INDEX_RUN_SECONDS = 5 * 60  # how long a run indexes before it queues the next, so other indexing gets in
 DEFERRED_INDEX_BEAT_SECONDS = 10 * 60  # between runs from beat, as core/celery.py schedules them
+DEFERRED_INDEX_QUEUED_SECONDS = 6 * 60 * 60  # longest a queued run keeps beat's next ones out, if it's lost

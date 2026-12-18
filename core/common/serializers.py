@@ -307,6 +307,28 @@ def get_requester_context(context):
     return {'user': get(context, 'request.user') or get(context, 'user')}
 
 
+class RequesterVersionsMixin:
+    """What a source or collection says about its repository's versions: of those the requester can view only."""
+    def get_requester(self):
+        return get_requester_context(self.context)['user']
+
+    def get_previous_version_url(self, obj):
+        return obj.get_previous_version_uri(self.get_requester())
+
+    def get_latest_released_version(self, obj):
+        return get(obj.get_latest_viewable_release(self.get_requester()), 'version') if (
+            self.include_latest_released_version and obj.is_head) else None
+
+    def get_verified(self, obj):
+        """Whether the version latest_released_version names has a verification record."""
+        if not (self.include_latest_released_version and obj.is_head):
+            return None
+        return bool(get(obj.get_latest_viewable_release(self.get_requester()), 'verification'))
+
+    def get_versions(self, obj):
+        return obj.get_viewable_versions(self.get_requester()).count()
+
+
 class SourceVersionFieldMixin:
     """
     The source versions a concept or mapping is in, those the requester can view only. source_versions: their URIs.
