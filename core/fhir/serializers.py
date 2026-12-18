@@ -1,7 +1,9 @@
 """Shared fields and resource representations for FHIR repository serializers."""
+import re
+
 from django.db import transaction
 from django.utils import timezone
-from rest_framework.fields import CharField
+from rest_framework.fields import CharField, DateTimeField
 
 from core.common.constants import HEAD
 
@@ -24,6 +26,18 @@ class TitleField(CharField):
     def get_attribute(self, instance):
         full_name = instance.full_name
         return full_name if full_name and full_name.strip() else instance.name
+
+
+class FhirDateTimeField(DateTimeField):
+    """
+    A FHIR dateTime written to a date and time. A year (2020) or a year and month (2020-02), which FHIR allows, is read
+    as its first day.
+    """
+
+    def to_internal_value(self, value):
+        if isinstance(value, str) and re.fullmatch(r'\d{4}(-\d{2})?', value):
+            value = (value + '-01-01')[:10]
+        return super().to_internal_value(value)
 
 
 class FhirRepositorySerializerMixin:

@@ -183,7 +183,7 @@ class FhirProtocolTest(OCLTestCase):
         self.released_source()
 
         response = self.client.get(f'/fhir/CodeSystem/?url={RELEASED}')
-        self.assertIn('revisionDate', response.data['entry'][0]['resource'])
+        self.assertIn('date', response.data['entry'][0]['resource'])
 
         response = self.client.get(f'/fhir/CodeSystem/?url={RELEASED}&_format=xml')
         self.assertEqual(response.status_code, 200)

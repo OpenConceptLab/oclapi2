@@ -1,6 +1,7 @@
 import json
 
 from django.conf import settings
+from django.http import QueryDict
 from django.test import override_settings
 from django.utils import timezone
 from fhir.resources.R4B.codesystem import CodeSystem
@@ -174,6 +175,71 @@ class CodeSystemTest(OCLTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['id'], self.org_source.mnemonic)
         self.assertEqual(response.data['version'], 'v2')
+
+    def test_the_release_date_is_fhir_s_date(self):
+        """A CodeSystem's date is its revision_date, as FHIR's `date`, as ValueSet and ConceptMap give it"""
+        Source.objects.filter(id=self.org_source_v2.id).update(revision_date='2020-01-02T03:04:05Z')
+
+        read = self.client.get(f'/orgs/{self.org.mnemonic}/CodeSystem/{self.org_source.mnemonic}/').data
+        entry = self.client.get(f'/fhir/CodeSystem/?url={SYSTEM}').data['entry'][0]['resource']
+
+        for resource in (read, entry):
+            self.assertEqual(resource['date'], '2020-01-02T03:04:05Z')
+            self.assertNotIn('revisionDate', resource)
+
+    @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
+    @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
+    def test_a_write_takes_the_date_as_date_or_as_revision_date(self):
+        """`revisionDate`, OCL's name before FHIR's `date`, is still read on create and update; `date` wins"""
+        url = f'/users/{self.user.mnemonic}/CodeSystem/'
+        for version, (method, mnemonic, dates) in enumerate((
+                ('post', 'dated', {'date': '2020-01-02T03:04:05Z'}),
+                ('post', 'revision_dated', {'revisionDate': '2020-01-02T03:04:05Z'}),
+                ('post', 'both', {'date': '2020-01-02T03:04:05Z', 'revisionDate': '1999-01-01T00:00:00Z'}),
+                ('put', self.user_source.mnemonic, {'date': '2020-01-02T03:04:05Z'}),
+                ('put', self.user_source.mnemonic, {'revisionDate': '2020-01-02T03:04:05Z'})), start=10):
+            with self.subTest(method, dates=dates):
+                Source.objects.filter(user=self.user, mnemonic=mnemonic).update(revision_date=None)
+                response = getattr(self.client, method)(
+                    url + (f'{mnemonic}/' if method == 'put' else ''),
+                    {'resourceType': 'CodeSystem', 'id': mnemonic, 'version': str(version), 'name': mnemonic,
+                     'status': 'active', 'content': 'fragment', **dates},
+                    HTTP_AUTHORIZATION='Token ' + self.user_token, format='json')
+
+                self.assertEqual(response.status_code, 201 if method == 'post' else 200, response.content)
+                self.assertEqual(response.data['date'], '2020-01-02T03:04:05Z')
+                self.assertNotIn('revisionDate', response.data)
+                self.assertEqual(
+                    [source.revision_date.isoformat() for source in Source.objects.filter(
+                        user=self.user, mnemonic=mnemonic, version__in=['HEAD', str(version)])],
+                    ['2020-01-02T03:04:05+00:00'] * 2)
+
+    def test_a_blank_revision_date_in_a_form_is_left_out(self):
+        form = QueryDict(
+            'id=formed&name=formed&version=1&status=active&content=fragment&revisionDate=', mutable=True)
+        serializer = CodeSystemDetailSerializer(data=form)
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertNotIn('revision_date', serializer.validated_data)
+        for value in ('', None):  # in JSON it's a date, so refused
+            serializer = CodeSystemDetailSerializer(data={**form.dict(), 'revisionDate': value})
+            self.assertFalse(serializer.is_valid())
+            self.assertEqual(list(serializer.errors), ['revisionDate'])
+
+    @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
+    @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
+    def test_a_date_fhir_allows_without_a_day_or_time_is_read_as_its_first_day(self):
+        for given, stored in (('2020', '2020-01-01'), ('2020-02', '2020-02-01'), ('2020-02-03', '2020-02-03')):
+            with self.subTest(given):
+                mnemonic = f'dated_{given}'.replace('-', '_')
+                response = self.client.post(
+                    f'/users/{self.user.mnemonic}/CodeSystem/',
+                    {'resourceType': 'CodeSystem', 'id': mnemonic, 'version': '9', 'name': mnemonic,
+                     'status': 'active', 'content': 'fragment', 'date': given},
+                    HTTP_AUTHORIZATION='Token ' + self.user_token, format='json')
+
+                self.assertEqual(response.status_code, 201, response.content)
+                self.assertEqual(response.data['date'], f'{stored}T00:00:00Z')
 
     def test_languages_are_bcp_47_tags_in_fhir_only(self):
         """

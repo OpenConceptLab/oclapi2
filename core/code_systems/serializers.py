@@ -4,6 +4,7 @@ from collections import OrderedDict
 
 from pydash import get
 from rest_framework import serializers
+from rest_framework.utils import html
 from rest_framework.fields import CharField, BooleanField, SerializerMethodField, ChoiceField, \
     DateTimeField
 
@@ -16,7 +17,7 @@ from core.common.serializers import ReadSerializerMixin, StatusField, Identifier
 from core.concepts.models import Concept, ConceptName, in_order
 from core.concepts.serializers import ConceptDetailSerializer
 from core.fhir import search as fhir_search
-from core.fhir.serializers import CanonicalUrlField, FhirRepositorySerializerMixin, TitleField
+from core.fhir.serializers import CanonicalUrlField, FhirDateTimeField, FhirRepositorySerializerMixin, TitleField
 from core.sources.constants import CONTENT_TYPE_SUPPLEMENT
 from core.sources.models import Source
 from core.sources.serializers import SourceCreateOrUpdateSerializer
@@ -270,7 +271,7 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
     versionNeeded = BooleanField(source='version_needed', required=False)
     collectionReference = CharField(source='collection_reference', required=False)
     hierarchyMeaning = CharField(source='hierarchy_meaning', required=False)
-    revisionDate = DateTimeField(source='revision_date', required=False)
+    date = FhirDateTimeField(source='revision_date', required=False)
     text = TextField(required=False)
 
     class Meta:
@@ -278,7 +279,7 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         fields = ('resourceType', 'extension', 'url', 'title', 'status', 'id', 'language', 'count', 'content',
                   'supplements', 'property', 'meta',
                   'version', 'identifier', 'contact', 'jurisdiction', 'name', 'description', 'publisher', 'purpose',
-                  'copyright', 'revisionDate', 'experimental', 'caseSensitive', 'compositional', 'versionNeeded',
+                  'copyright', 'date', 'experimental', 'caseSensitive', 'compositional', 'versionNeeded',
                   'collectionReference', 'hierarchyMeaning', 'concept', 'text', 'filters')
 
     @staticmethod
@@ -288,13 +289,21 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
     def to_internal_value(self, data):
         """
         Its concepts are written as the code system says (CodeSystemConceptField): whether it's a supplement, and its
-        language. An update that doesn't say keeps HEAD's, which it saves onto (update_head).
+        language. An update that doesn't say keeps HEAD's, which it saves onto (update_head). Its date is FHIR's `date`;
+        `revisionDate`, the name OCL used before, is still read when `date` isn't given.
         """
         head = get(self.instance, 'head')
         self.context.update(
             supplement=get(data, 'content', get(head, 'content_type')) == CONTENT_TYPE_SUPPLEMENT,
             language=get(data, 'language') or get(head, 'default_locale') or settings.DEFAULT_LOCALE)
-        return super().to_internal_value(data)
+        validated_data = super().to_internal_value(data)
+        legacy = data.get('revisionDate')
+        if 'revisionDate' in data and 'date' not in data and not (legacy == '' and html.is_html_input(data)):
+            try:  # a blank form field is left out, as DRF leaves out a blank optional form field
+                validated_data['revision_date'] = self.fields['date'].run_validation(legacy)
+            except serializers.ValidationError as error:
+                raise serializers.ValidationError({'revisionDate': error.detail}) from error
+        return validated_data
 
     def get_total_count(self, obj):
         """A read's concept count; a search's summary has none (it only checks the limit)."""

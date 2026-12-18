@@ -264,7 +264,7 @@ class CodeSystemsTest(OCLAPITestCase):
                 'description': 'This code system consists of Present on Admission (POA) indicators which are assigned to the principal and secondary diagnoses (as defined in Section II of the Official Guidelines for Coding and Reporting) and the external cause of injury codes to indicate the presence or absence of the diagnosis at the time of inpatient admission.',  # pylint: disable=line-too-long
                 'publisher': 'Centers for Medicare & Medicaid Services',
                 'copyright': 'The POA Indicator Codes are in the public domain and are free to use without restriction.',  # pylint: disable=line-too-long
-                'revisionDate': ANY,
+                'date': ANY,
                 'experimental': False,
                 'caseSensitive': True,
                 'compositional': False,

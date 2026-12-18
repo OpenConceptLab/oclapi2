@@ -85,7 +85,6 @@ class FhirUpdateOntoHeadTest(OCLAPITestCase):
         version is dated when the resource gives no date, as saving a released repository dates it; HEAD has that date.
         """
         for resource_type, _, kind, extra in self.resource_types():
-            date = 'revisionDate' if resource_type == 'CodeSystem' else 'date'
             for status, released in (('active', True), ('draft', False)):
                 with self.subTest(resource_type, status=status):
                     mnemonic = f'{resource_type}-{status}'.lower()
@@ -94,7 +93,7 @@ class FhirUpdateOntoHeadTest(OCLAPITestCase):
                         'name': mnemonic, 'url': f'http://example.org/fhir/{mnemonic}', **extra})
 
                     self.assertEqual(response.status_code, 201, response.content)
-                    self.assertEqual([response.data['status'], date in response.data], [status, released])
+                    self.assertEqual([response.data['status'], 'date' in response.data], [status, released])
                     head = self.created_head(kind, mnemonic)
                     version = head.versions.get(version='1')
                     self.assertEqual([head.released, version.released], [False, released])
@@ -108,7 +107,7 @@ class FhirUpdateOntoHeadTest(OCLAPITestCase):
                 response = self.request('post', f'{self.org.uri}{resource_type}/', {
                     'resourceType': resource_type, 'id': mnemonic, 'version': '1', 'status': 'active',
                     'name': mnemonic, 'url': f'http://example.org/fhir/{mnemonic}',
-                    'revisionDate' if resource_type == 'CodeSystem' else 'date': '2020-01-02T03:04:05Z', **extra})
+                    'date': '2020-01-02T03:04:05Z', **extra})
 
                 self.assertEqual(response.status_code, 201, response.content)
                 head = self.created_head(kind, mnemonic)
