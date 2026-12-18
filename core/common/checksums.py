@@ -1,3 +1,4 @@
+import heapq
 import logging
 import time
 from collections import ChainMap
@@ -872,6 +873,37 @@ class ChecksumChangelog:
         }
 
 
+def summarize_changelog(result, limit):
+    """
+    A changelog cut to the first `limit` rows of each section, for callers that can't take every changed member (a
+    large release's changelog is tens of megabytes). The rows kept are the first by id, shorter ids first (the order
+    a saved changelog's JSON comes back in, so a changelog just computed and a saved one give the same rows).
+    `meta.summary` keeps how many each section had, and a concept row whose own mapping changes were cut says how many
+    it had in `mapping_counts`.
+    """
+    counts = {}
+    summary = {}
+    for resource in ('concepts', 'mappings'):
+        counts[resource] = {}
+        summary[resource] = {}
+        for section, rows in (result.get(resource) or {}).items():
+            counts[resource][section] = len(rows)
+            first = heapq.nsmallest(limit, rows, key=lambda label: (len(label), label))
+            summary[resource][section] = {label: _summarize_changelog_row(rows[label], limit) for label in first}
+    return {**result, **summary, 'meta': {**result.get('meta', {}), 'summary': {'limit': limit, **counts}}}
+
+
+def _summarize_changelog_row(row, limit):
+    nested = row.get('mappings')
+    if not isinstance(nested, dict) or all(len(mappings) <= limit for mappings in nested.values()):
+        return row
+    return {
+        **row,
+        'mappings': {category: mappings[:limit] for category, mappings in nested.items()},
+        'mapping_counts': {category: len(mappings) for category, mappings in nested.items()},
+    }
+
+
 class VersionCompareMixin:
     MD_FORMAT = 'markdown'
     JSON_FORMAT = 'json'
@@ -1033,7 +1065,15 @@ class VersionCompareMixin:
 
     @classmethod
     def run_diff(  # pylint: disable=too-many-arguments
-            cls, uri1, uri2, is_changelog, verbosity, format_type=JSON_FORMAT):
+            cls, uri1, uri2, is_changelog, verbosity, format_type=JSON_FORMAT, summary=None):
+        """`summary`: for a JSON changelog, how many rows of each section to keep (see summarize_changelog)"""
+        result = cls._run_diff(uri1, uri2, is_changelog, verbosity, format_type)
+        if summary and is_changelog and format_type != cls.MD_FORMAT:
+            return summarize_changelog(result, summary)
+        return result
+
+    @classmethod
+    def _run_diff(cls, uri1, uri2, is_changelog, verbosity, format_type):  # pylint: disable=too-many-arguments
         version1, version2 = cls._get_versions(uri1, uri2)
 
         if not cls.PERSIST_CHANGELOG:

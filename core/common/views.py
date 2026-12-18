@@ -71,6 +71,7 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
     facet_class = None
     total_count = 0
     _latest_release_scopes = None  # exclude_hidden_latest_releases's, read once per request
+    _verified_overrides = None  # get_verified_criterion's, read once per request
     _member_owners = None  # get_member_owners's, read once per request
     # a fuzzy search's targets, which only the concept list sets: without them it keeps to the URL's scope
     _source_versions = None
@@ -476,9 +477,9 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
                 return Q('term', **{f"properties.{property_code}.keyword": clean_val})
 
             clean_val = val.strip('\"').strip('\'')
-            if attr == 'retired':  # indexed as 'true'/'false'; other spellings read as the retired rule reads them
+            if attr in ('retired', 'verified'):  # indexed as 'true'/'false'; other spellings are read as for retired
                 clean_val = 'true' if clean_val in TRUTHY else 'false' if clean_val in FALSY else clean_val
-            return Q('term', **{attr: clean_val})
+            return self.get_filter_field_criterion(attr, clean_val, self.get_term_criterion)
 
         def get_query(attr, val):
             """
@@ -496,7 +497,9 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
                 queries = []
                 for _val in vals:
                     clean_val = _val.strip('\"').strip('\'').rstrip('*')
-                    queries.append(Q('regexp', **{regexp_field: {'value': f"{re.escape(clean_val)}.*"}}))
+                    queries.append(self.get_filter_field_criterion(
+                        regexp_field, clean_val,
+                        lambda field, value: Q('regexp', **{field: {'value': f"{re.escape(value)}.*"}})))
             else:
                 queries = [
                     get_query_criteria(attr, _val) for _val in vals
@@ -626,6 +629,24 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
                     field, False) or merged_filters.get(field.replace('_text.keyword', ''))
                 faceted_filters[field] = query_value.split(',') if split else query_value
         return faceted_filters
+
+    def get_filter_field(self, attr):
+        """The lowercase-normalized keyword field a filter on attr queries in place of attr, if es_fields names one."""
+        return get(self, f'es_fields.{attr}.filter_field') if isinstance(attr, str) and '.' not in attr else None
+
+    def get_filter_field_criterion(self, attr, value, build):
+        """
+        build(attr, value), or when es_fields names a filter field for attr, build() on it with the value as given
+        (the field holds the value as the API returns it; ES lowercases both with the field's normalizer), falling
+        back to build(attr, value) on a doc indexed before that field was (so lacking it).
+        """
+        filter_field = self.get_filter_field(attr)
+        if not filter_field:
+            return build(attr, value)
+        return Q('bool', should=[
+            build(filter_field, value),
+            Q('bool', must=[build(attr, value)], must_not=[Q('exists', field=filter_field)])
+        ])
 
     def get_faceted_fields(self):
         es_fields = get(self, 'es_fields', {})
@@ -851,7 +872,54 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         self.keep_collection_facets_viewable(facets, search)
         self.keep_source_version_facet_viewable(facets, search)
         self.keep_repo_facets_viewable(facets, search)
+        self.keep_verified_facet_viewable(facets, search)
         return facets
+
+    def get_term_criterion(self, attr, value):
+        """A term filter. Verified is read as the requester sees it; unverified is a document without the flag too."""
+        if attr == 'verified' and value in ('true', 'false'):
+            verified = self.get_verified_criterion()
+            return verified if value == 'true' else ~verified
+        return Q('term', **{attr: value})
+
+    def get_verified_criterion(self):
+        """
+        Verified, as the requester sees it. The index flags a repository by its newest release, and a list by the
+        newest release the requester can view, so the repositories that differ for them are matched by id instead
+        (get_verified_overrides_for): hits, counts, the facet and the rank alike. Other documents as indexed.
+        """
+        criterion = Q('term', verified='true')
+        if not (self.is_concept_container_document_model() or self.is_repo_document_model()):
+            return criterion
+        if self._verified_overrides is None:
+            from core.collections.models import Collection
+            from core.sources.models import Source
+            self._verified_overrides = {
+                model.OBJECT_TYPE: model.get_verified_overrides_for(self.request.user) or ([], [])
+                for model in (Source, Collection)}
+        only_theirs = None
+        for repo_type, (verified, unverified) in self._verified_overrides.items():
+            if unverified:
+                criterion &= ~(Q('term', repo_type=repo_type) & Q('ids', values=unverified))
+            if verified:
+                theirs = Q('term', repo_type=repo_type) & Q('ids', values=verified)
+                only_theirs = theirs if only_theirs is None else only_theirs | theirs
+        return criterion if only_theirs is None else criterion | only_theirs
+
+    def keep_verified_facet_viewable(self, facets, search=None):
+        """
+        The verified facet counts repositories as the index flags them. Where some differ for the requester, it counts
+        them as get_verified_criterion matches them, in one more request. `search`: get_facets_search's.
+        """
+        if not facets.get('verified'):
+            return
+        verified = self.get_verified_criterion()
+        if not any(ids for overrides in (self._verified_overrides or {}).values() for ids in overrides):
+            return
+        selected = {name: is_selected for name, _, is_selected in facets['verified']}
+        counts = self.count_facet_matches({'true': verified, 'false': ~verified}, search)
+        facets['verified'] = self.sort_facet_buckets(
+            [(name, count, selected.get(name, False)) for name, count in counts.items()])
 
     def keep_collection_facets_viewable(self, facets, search=None):
         """
@@ -1424,7 +1492,10 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
             results = results.extra(min_score=score)
 
         if sort:
-            results = results.sort(*self._get_sort_attribute())
+            sort_attrs = self._get_sort_attribute()
+            if self.get_search_string() and self.is_sorted_by_score_only(sort_attrs):  # same rule as the exact search
+                results = self.apply_repo_rescore(results)
+            results = results.sort(*sort_attrs)
 
         if self.request.query_params.get(INCLUDE_SEARCH_META_PARAM) in get_truthy_values():
             results = results.highlight(
@@ -1511,15 +1582,11 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         results = self.__apply_scope_filters(results)
 
         sort_attrs = self._get_sort_attribute()
-        if has_search_string and self.is_concept_document() and (
-                not sort_attrs or (
-                    '_score' in get(sort_attrs, '0', {}) and
-                    get(sort_attrs, '0._score.order') == 'desc'
-                )
-        ):
+        is_ranked_by_score = has_search_string and self.is_sorted_by_score_only(sort_attrs)
+        if is_ranked_by_score and self.is_concept_document():
             search_str = self.get_search_string(lower=False)
             results = results.extra(
-                rescore={
+                rescore=[{
                   "window_size": 400,
                   "query": {
                     "score_mode": "total",
@@ -1545,13 +1612,53 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
                       }
                     }
                   }
-                }
+                }, self.get_verified_concept_rescore()]
             )
+        if sort and is_ranked_by_score:
+            results = self.apply_repo_rescore(results)
         if fields and highlight and self.request.query_params.get(INCLUDE_SEARCH_META_PARAM) in get_truthy_values():
             results = results.highlight(*self.clean_fields_for_highlight(fields))
         results = self.scope_map_codes(
             results.source(excludes=['_synonyms_embeddings', '_embeddings']), self.map_codes_release)
         return results.sort(*sort_attrs) if sort else results
+
+    @staticmethod
+    def is_sorted_by_score_only(sort_attrs):
+        """ES accepts a rescore only when the whole sort is the descending score, so another sort entry rules it out"""
+        return len(sort_attrs) == 1 and get(sort_attrs, '0._score.order') == 'desc'
+
+    def apply_repo_rescore(self, results):
+        """Ranks the verified repositories first (ocl_issues#3027); a no-op for any other document"""
+        if self.is_concept_container_document_model() or self.is_repo_document_model():
+            return results.extra(rescore=self.get_repo_rescore())
+        return results
+
+    @staticmethod
+    def get_verified_concept_rescore():
+        """
+        A moderate boost for concepts in a verified release (ocl_issues#3027): enough to lift one above copies of the
+        same code, not above a better match elsewhere. Multiplied after the exact name boost, so it keeps that order.
+        """
+        return {
+            'window_size': 400,
+            'query': {
+                'score_mode': 'multiply',
+                'rescore_query': {'constant_score': {'filter': {'term': {'verified': 'true'}}, 'boost': 1.25}}
+            }
+        }
+
+    def get_repo_rescore(self):
+        """
+        Lifts the verified repositories above the other matches: the boost sits above any text score and below the
+        points of an exact id or name (get_repo_exact_match_criterion), which stay first.
+        """
+        return {
+            'window_size': 1000,
+            'query': {
+                'rescore_query': {
+                    'constant_score': {'filter': self.get_verified_criterion().to_dict(), 'boost': 10_000}}
+            }
+        }
 
     def get_mandatory_words_criteria(self):
         criterion = None
@@ -1673,6 +1780,8 @@ class BaseAPIView(generics.GenericAPIView, PathWalkerMixin):
         return False
 
     def should_perform_es_search(self):
+        if not self.is_searchable:  # its list, its pages and its search stats come from its own queryset
+            return False
         sort_field, _ = self.get_sort_and_desc()
         return (
                 bool(self.get_search_string()) or
