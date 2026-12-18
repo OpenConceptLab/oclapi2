@@ -144,7 +144,7 @@ class ExpansionDryRun:
                 raise ValueError(errors)
             expansion = Collection.objects.get(id=version.id).expansion
             return expansion, {
-                'built_with': expansion.built_with,
+                'parameters': expansion.parameters,
                 'newest_not_in_source_versions': self.count_newest_not_in_source_versions(head.expansion, expansion),
             }
 
@@ -154,7 +154,7 @@ class ExpansionDryRun:
         for label in ('off', 'on'):
             run = runs[label]
             report[label] = {
-                'built_with': run['built_with'],
+                'parameters': run['parameters'],
                 'newest_not_in_source_versions': run['newest_not_in_source_versions'],
                 'evaluated_source_versions': run['snapshot']['evaluated_source_versions'],
                 'versus_head': {
