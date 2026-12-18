@@ -145,6 +145,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     custom_resources_linked_source = models.TextField(blank=True)
     immutable = models.BooleanField(null=True, blank=True, default=None)
     locked_date = models.DateTimeField(null=True, blank=True)
+    # whether its members include retired concepts (FHIR's compose.inactive): False leaves them out wherever it's
+    # evaluated, whatever an expansion's activeOnly says (ExpansionParameters); None or True keeps OCL's default
+    include_retired = models.BooleanField(null=True, blank=True, default=None)
     # the code system supplements it declares (url or url|version), applied wherever it's evaluated under FHIR's rules
     # (ExpansionEvaluation.supplements_for): FHIR's valueset-supplement extension. Not in the API's serializers yet
     declared_supplements = ArrayField(models.TextField(), default=list, null=True, blank=True)
@@ -198,6 +201,7 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         self.custom_resources_linked_source = head.custom_resources_linked_source
         self.immutable = head.immutable
         self.locked_date = head.locked_date
+        self.include_retired = head.include_retired
         self.declared_supplements = list(head.declared_supplements or [])
 
     @property
@@ -240,7 +244,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         self.update_children_counts()
         Expansion.queue_reference_results_refresh(self.id)
 
-    def validate(self, reference):
+    def validate(self, reference, by_clause=False):
+        """by_clause: a reference already there with its expression is the same one only if it's the same clause too
+        (CollectionReference.clause_key), as add_references(by_clause=True) keeps them apart"""
         max_length = CollectionReference._meta.get_field('version').max_length  # pylint: disable=protected-access
         if len(reference.version or '') > max_length:  # checked here too: without auto-expand nothing else would
             return {reference.expression: {'errors': [{'description': VERSION_TOO_LONG.format(max_length)}]}}
@@ -252,6 +258,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
 
         if reference.expression:
             same_refs = self.references.filter(expression=reference.expression, include=reference.include)
+            if by_clause:
+                same_refs = same_refs.filter(valueset=reference.valueset) if reference.valueset else same_refs.filter(
+                    models.Q(valueset__isnull=True) | models.Q(valueset=[]))
             if same_refs.exists():
                 errors = {
                     reference.expression: {
@@ -384,7 +393,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             return None
         return [REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT.format(self.name, ', '.join(looping))]
 
-    def add_references(self, references, user=None, _async=False):
+    def add_references(self, references, user=None, _async=False, by_clause=False):  # pylint: disable=too-many-locals
+        """by_clause: references that differ only in including or excluding, or in the value sets they intersect with,
+        are kept apart, not deduplicated by their expression, which doesn't say either (a FHIR compose's clauses)"""
         errors = {}
         unapplied_errors = {}
         added_references = []
@@ -402,13 +413,13 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 # a cascade-and-transform reference whose value set can't be applied generates nothing: say why
                 unapplied_errors[reference.expression] = [self.get_unapplied_valueset_message(reference)]
             total_references += generated
-        total_references = CollectionReference.dedupe_by_expression(total_references)
+        total_references = CollectionReference.dedupe_by_expression(total_references, by_clause)
         for reference in total_references:
             reference.collection = self
             reference.created_by = user
             reference._async = _async  # pylint: disable=protected-access
             try:
-                reference_errors = self.validate(reference) or self.get_import_loop_errors(reference)
+                reference_errors = self.validate(reference, by_clause) or self.get_import_loop_errors(reference)
                 if reference_errors:
                     errors[reference.expression] = reference_errors
                     continue
@@ -1718,7 +1729,10 @@ class ImportedValueSet:
 
     def held_at(self, version, candidates):
         """The candidates (concepts in `version`) it holds there, and those it holds by code (held_by_code). One that
-        leads back to a value set being evaluated again holds there only its own members in that version"""
+        leads back to a value set being evaluated again holds there only its own members in that version. Its own rule
+        on retired concepts (Collection.include_retired) leaves retired candidates out, as its build does"""
+        if ExpansionParameters.leaves_retired_out(self.collection_version):
+            candidates = ExpansionParameters({}, True, retired_left_out=True).apply(candidates)
         replaying = self.member_versions.replaying
         if self.collection_version.id in replaying:
             held = Concept.versioned_object_q([self.members_at(version)])
@@ -1952,6 +1966,8 @@ class CollectionReference(models.Model):
     # FHIR specs
     filter = models.JSONField(null=True, blank=True)
     display = models.TextField(null=True, blank=True)
+    # what a value set lists with its code besides the display: FHIR's designation and extension of include.concept
+    concept_details = models.JSONField(null=True, blank=True)
     namespace = models.TextField(null=True, blank=True)
     code = models.CharField(null=True, blank=True, max_length=255)
     system = models.TextField(null=True, blank=True)
@@ -2009,6 +2025,7 @@ class CollectionReference(models.Model):
             created_by=self.created_by,
             filter=self.filter,
             display=self.display,
+            concept_details=self.concept_details,
             namespace=self.namespace,
             code=self.code,
             system=self.system,
@@ -2223,8 +2240,16 @@ class CollectionReference(models.Model):
         return queryset
 
     @staticmethod
-    def dedupe_by_expression(references):
-        return list({reference.expression: reference for reference in references}.values())
+    def dedupe_by_expression(references, by_clause=False):
+        """One of each expression; by_clause, one of each clause_key"""
+        key = CollectionReference.clause_key if by_clause else (lambda reference: reference.expression)
+        return list({key(reference): reference for reference in references}.values())
+
+    @staticmethod
+    def clause_key(reference):
+        """What tells a FHIR compose's clauses apart besides their expression: including or excluding, and the value
+        sets they intersect with"""
+        return reference.expression, reference.include, tuple(reference.valueset or ())
 
     def __get_repo_and_resource_version(
             self, resource, is_intensional, locked_version=None, releases=None):
@@ -3969,8 +3994,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         )
 
     def apply_parameters(self, queryset, is_concept_queryset):
-        parameters = ExpansionParameters(self.parameters, is_concept_queryset)
-        return parameters.apply(queryset)
+        """Its parameters, and its collection version's own rule on retired concepts (Collection.include_retired)"""
+        return ExpansionParameters.of_version(self.parameters, is_concept_queryset, self.collection_version).apply(
+            queryset)
 
     def index_concepts(self, concept_ids=None):
         should_run = len(concept_ids) > 0 if concept_ids is not None else self.concepts.exists()
@@ -6486,7 +6512,9 @@ class EvaluatedImport:
         return Expansion.get_system_version_namespace(owner_url)
 
     def apply_parameters(self, queryset, is_concept_queryset):
-        return ExpansionParameters(self.parameters, is_concept_queryset).apply(queryset)
+        """As Expansion.apply_parameters: its parameters and the imported version's own rule on retired concepts"""
+        return ExpansionParameters.of_version(self.parameters, is_concept_queryset, self.collection_version).apply(
+            queryset)
 
     @property
     def concepts(self):
@@ -6990,12 +7018,28 @@ class ExpansionParameters:
     # those given beside parameters_from that override what it gives entry by entry (CRMI's manifest overrides)
     ENTRY_MERGED = (INCLUDE_SYSTEM, FORCE_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION)
 
-    def __init__(self, parameters, is_concept_queryset=True):
+    def __init__(self, parameters, is_concept_queryset=True, retired_left_out=False):
+        """
+        retired_left_out: the collection version's own rule (Collection.include_retired False) leaves retired concepts
+        out as activeOnly does, while the parameters keep the activeOnly they were given
+        """
         self.parameters = parameters or {}
         self.parameter_classes = {}
         self.before_filters = {}
         self.is_concept_queryset = is_concept_queryset
         self.to_parameter_classes()
+        if retired_left_out:
+            self.parameter_classes[self.ACTIVE] = ExpansionActiveParameter(value=True)
+
+    @classmethod
+    def of_version(cls, parameters, is_concept_queryset, collection_version):
+        """An expansion's parameters, with its collection version's own rule on retired concepts"""
+        return cls(parameters, is_concept_queryset, cls.leaves_retired_out(collection_version))
+
+    @staticmethod
+    def leaves_retired_out(collection_version):
+        """Whether a collection version's own rule leaves retired concepts out of what it's evaluated to"""
+        return get(collection_version, 'include_retired') is False
 
     @property
     def reads_members(self):

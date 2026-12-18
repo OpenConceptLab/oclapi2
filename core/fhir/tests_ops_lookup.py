@@ -10,6 +10,7 @@ import json
 
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from core.collections.tests.factories import ExpansionFactory
@@ -183,6 +184,21 @@ class LookupCases(OpsCorpusMixin):
             {'language': 'en', 'use': {'code': 'Fully-Specified'}, 'value': 'Infectious enteritis'},
             {'language': 'es', 'use': {'code': 'Fully-Specified'}, 'value': 'enteritis infecciosa'},
         ])
+
+    def test_designations_are_in_the_order_written(self):
+        """In $lookup and $expand, whichever of the concept's names was saved last: its row moves in its table."""
+        def listed():
+            looked_up = [part['valueString'] for designation in self.by_name(
+                self.lookup(system=CIEL, code='117053'))['designations'] for part in designation['part']
+                         if part['name'] == 'value']
+            member = self.get('$expand', resource='ValueSet', url=FEVERS, includeDesignations='true', count='1').data[
+                'expansion']['contains'][0]
+            return looked_up, [designation['value'] for designation in member['designation']]
+        written = ['Infectious enteritis', 'Entérite infectieuse', 'enteritis infecciosa',
+                   'Enteritis of infectious origin']
+        self.assertEqual(listed(), (written, written))
+        self.infectious.names.filter(name='enteritis infecciosa').update(created_at=timezone.now())
+        self.assertEqual(listed(), (written, written))
 
     def test_answers_the_version_it_resolved(self):
         """The version named, else the newest release; never the repository's latest when another was named."""
