@@ -2173,6 +2173,16 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
             lines += get(result, 'json.created') or []
         return lines
 
+    def get_twin_refused_lines(self):
+        """The lines the parts' tasks refused as naming more than one live concept (get_twins_error)."""
+        lines = []
+        for task in self.tasks:
+            result = task.result if isinstance(task.result, dict) else None
+            lines += [line for line in get(result, 'json.failed') or [] if any(
+                str(error).startswith(CONCEPT_IMPORT_ID_MATCHES_MANY.split('{', maxsplit=1)[0])
+                for error in get(line, 'errors.__all__') or [])]
+        return lines
+
     def reconcile_hierarchy(self):
         # an import-seeded version's hierarchy is rebuilt only by its commit, inside the version's transaction
         if self.isolated_version or self.hierarchy_reconciliation_done or not self.concept_hierarchy_map:
@@ -2180,6 +2190,9 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
         hierarchy_map = self.concept_hierarchy_map
         if not self.update_if_exists:  # only a row that created its concept gives it links, not a skipped duplicate
             hierarchy_map = Concept.get_import_hierarchy_map(self.get_created_lines())
+        else:  # a line refused for its twins writes nothing, its links included
+            refused = Concept.get_import_hierarchy_map(self.get_twin_refused_lines())
+            hierarchy_map = {uri: parents for uri, parents in hierarchy_map.items() if uri not in refused}
         if hierarchy_map:
             user = UserProfile.objects.filter(username=self.username).first()
             Concept.reconcile_import_hierarchy(hierarchy_map, user)

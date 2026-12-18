@@ -3989,6 +3989,50 @@ class ConceptHierarchyRetryTest(OCLTestCase):
 
         self.assertEqual(parent.versions.count(), 3)
 
+    def edit_parents(self, concept, parent_concept_urls):
+        """A new version of the concept with these parents, its hierarchy task held back: returns the task's args."""
+        latest = concept.get_latest_version()
+        new_version = latest.clone()
+        new_version.external_id = f'edit-{concept.versions.count()}'  # not a duplicate of the version before
+        with patch('core.concepts.models.process_hierarchy_for_concept_version') as task_mock:
+            Concept.create_new_version_for(new_version, {
+                'names': [name.to_dict() for name in latest.names.all()], 'parent_concept_urls': parent_concept_urls
+            }, concept.created_by)
+        return task_mock.call_args.args
+
+    def test_an_older_versions_task_run_late_leaves_the_concepts_parents(self):
+        parents = [self.persist(f'parent{index}') for index in range(3)]
+        child = self.persist('child', [parents[0].uri])
+        older, newer = self.edit_parents(child, [parents[1].uri]), self.edit_parents(child, [parents[2].uri])
+
+        process_hierarchy_for_concept_version(*newer)
+        process_hierarchy_for_concept_version(*older)
+
+        self.assertEqual(list(child.parent_concepts.values_list('versioned_object_id', flat=True)), [parents[2].id])
+        self.assertEqual(child.get_latest_version().parent_concept_urls, [parents[2].uri])
+
+    def test_two_children_that_drop_their_only_parent_leave_it(self):
+        parent = self.persist('parent')
+        children = [self.persist(f'child{index}', [parent.uri]) for index in range(2)]
+        tasks = [self.edit_parents(child, []) for child in children]
+
+        for args in tasks:
+            process_hierarchy_for_concept_version(*args)
+
+        self.assertEqual(parent.get_latest_version().child_concept_urls, [])
+        for child in children:
+            self.assertEqual(child.get_latest_version().parent_concept_urls, [])
+            self.assertFalse(child.parent_concepts.exists())
+
+    def test_a_seeds_hierarchy_links_no_dropped_parent(self):
+        dropped, kept = self.persist('dropped'), self.persist('kept')
+        child = self.persist('child')
+        Concept.objects.filter(id=dropped.id).update(is_active=False)  # as drop_unseen_children leaves it
+
+        Concept.reconcile_import_hierarchy({child.uri: [dropped.uri, kept.uri]}, None, replace_head=True)
+
+        self.assertEqual(child.get_latest_version().parent_concept_urls, [kept.uri])
+
     def test_hierarchy_concepts_of_a_version_url_are_its_own_concept(self):
         parent = self.persist('parent')
         twin = ConceptFactory(parent=self.source, mnemonic='parent', version='twin')

@@ -773,6 +773,11 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
             self.parent_concepts.set([parent.get_latest_version() for parent in parent_concepts])
             self._parent_concepts = None
 
+    def lock_if_latest(self):
+        """Locks this version's concept, and returns whether this is still its latest version."""
+        Concept.objects.select_for_update(no_key=True).filter(id=self.versioned_object_id).values_list('id').first()
+        return Concept.objects.filter(id=self.id, is_latest_version=True).exists()
+
     def add_children(self, uris):
         """Links the latest version of each of these concepts to this row, as its children."""
         concept_ids = [concept_id for concept_id, _ in Concept.get_versioned_objects_by_uri(uris).values()]
@@ -1584,15 +1589,17 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         list(cls.get_hierarchy_concepts(uris).select_for_update(no_key=True).values_list('id', flat=True))
 
     @classmethod
-    def get_versioned_objects_by_uri(cls, uris):
+    def get_versioned_objects_by_uri(cls, uris, active_only=False):
         """
         uri -> (versioned object id, source id). A URL more than one versioned object has resolves as RESOLVE_ORDER
-        says, to the row the importers write to, so an import's hierarchy links the concepts it wrote.
+        says, to the row the importers write to, so an import's hierarchy links the concepts it wrote. active_only:
+        not to a concept a seed dropped, which the importers would write to again.
         """
         resolved = {}
+        active = {'is_active': True} if active_only else {}
         for batch in chunks(sorted(uris), 5000):
             for uri, concept_id, source_id in cls.objects.filter(
-                    uri__in=batch, id=F('versioned_object_id')
+                    uri__in=batch, id=F('versioned_object_id'), **active
             ).order_by(*cls.RESOLVE_ORDER).values_list('uri', 'id', 'parent_id'):
                 resolved.setdefault(uri, (concept_id, source_id))
         return resolved
@@ -2142,18 +2149,19 @@ class ImportHierarchy:
         uri -> (concept id, source id) of each parent URL: the concept a URL names, or the concept of the exact version
         it names. seeded_uris: a seed's concept URLs. A version of one of them that several concepts share a URL with
         resolves to the one get_versioned_objects_by_uri resolves the URL to: the one the seed writes, which keeps the
-        code. A version that doesn't exist resolves to nothing.
+        code. A version that doesn't exist resolves to nothing, and a concept's URL to an active concept only: a dropped
+        one is linked again once a line writes it back.
         """
         versioned_uris = {uri for uri in uris if drop_version(uri) != uri}
         versionless_uris = set(uris) - versioned_uris
-        resolved = Concept.get_versioned_objects_by_uri(versionless_uris) if versionless_uris else {}
+        resolved = Concept.get_versioned_objects_by_uri(versionless_uris, True) if versionless_uris else {}
         named_versions = {}
         for batch in chunks(sorted(versioned_uris), cls.CHUNK_SIZE):
             for uri, versioned_object_id, source_id in Concept.objects.filter(uri__in=batch).values_list(
                     'uri', 'versioned_object_id', 'parent_id'):
                 named_versions[uri] = (versioned_object_id, source_id)
         seeded = {drop_version(uri) for uri in named_versions} & (seeded_uris or set())
-        heads = Concept.get_versioned_objects_by_uri(seeded) if seeded else {}
+        heads = Concept.get_versioned_objects_by_uri(seeded, True) if seeded else {}
         for uri, row in named_versions.items():
             resolved[uri] = heads.get(drop_version(uri), row)
         return resolved

@@ -4419,6 +4419,25 @@ class BulkImportParallelRunnerTest(OCLTestCase):
 
         self.assertEqual(list(concept.parent_concepts.values_list('mnemonic', flat=True)), ['ParentA'])
 
+    def test_reconcile_hierarchy_links_no_line_refused_for_its_twins(self):
+        org = OrganizationFactory(mnemonic='TwinRefusedOrg')
+        source = OrganizationSourceFactory(organization=org, mnemonic='TwinRefused', version='HEAD')
+        parent = ConceptFactory(parent=source, mnemonic='Parent')
+        rows = [{
+            'type': 'Concept', 'id': mnemonic, 'owner': org.mnemonic, 'owner_type': 'Organization',
+            'source': source.mnemonic, 'parent_concept_urls': [parent.uri]} for mnemonic in ('Twin', 'Single')]
+        runner = BulkImportParallelRunner('\n'.join(json.dumps(row) for row in rows), 'ocladmin', True)
+        twins = [ConceptFactory(parent=source, mnemonic='Twin', version=version) for version in ('a', 'b')]
+        Concept.objects.filter(id=twins[1].id).update(uri=twins[0].uri)
+        single = ConceptFactory(parent=source, mnemonic='Single')
+        refused = {**rows[0], 'errors': {'__all__': [CONCEPT_IMPORT_ID_MATCHES_MANY.format('Twin')]}}
+        runner.tasks = [Mock(result={'json': {'failed': [refused], 'updated': [rows[1]]}})]
+
+        runner.reconcile_hierarchy()
+
+        self.assertFalse(HierarchicalConcepts.objects.filter(child__versioned_object_id__in=[t.id for t in twins]))
+        self.assertEqual(list(single.parent_concepts.values_list('mnemonic', flat=True)), ['Parent'])
+
     # ── run() hierarchy reconciliation ───────────────────────────────────────
 
     @patch('core.importers.models.post_import_update_resource_counts.apply_async', Mock())
