@@ -1,7 +1,8 @@
 import time
 from unittest.mock import patch, Mock
 
-from celery.states import FAILURE, PENDING, STARTED
+from celery.exceptions import Ignore
+from celery.states import FAILURE, PENDING, STARTED, SUCCESS, REVOKED
 from django.conf import settings
 from django.test import override_settings
 
@@ -145,6 +146,19 @@ class CheckStartTest(OCLTestCase):
     def test_a_late_first_start_runs(self, _):
         with self.assertLogs('oclapi', level='WARNING'):
             self.check_start(bulk_import_new, 72 * HOUR)
+
+    def test_a_replay_of_a_task_that_ended_is_ignored_and_its_row_kept(self, errbit_mock):
+        for state in (SUCCESS, FAILURE, REVOKED):
+            Task.objects.create(id=f'ended-{state}', state=state, error_message='boom' if state == FAILURE else None)
+            for late_by in (60, 72 * HOUR):  # however late
+                with self.assertLogs('oclapi', level='WARNING'), self.assertRaises(Ignore):
+                    self.check_start(
+                        seed_children_to_new_version, late_by, started_before=True, task_id=f'ended-{state}')
+
+            task = Task.objects.get(id=f'ended-{state}')
+            self.assertEqual(task.state, state)
+            self.assertEqual(task.error_message, 'boom' if state == FAILURE else None)
+        errbit_mock.log.assert_not_called()
 
     def test_a_replay_already_failed_as_lost_is_left_to_be_ignored(self, errbit_mock):
         Task.objects.create(id='lost-id', state=FAILURE, error_message='Lost: its worker (w) stopped before ...')

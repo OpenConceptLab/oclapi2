@@ -17,14 +17,23 @@ def on_task_done(sender=None, headers=None, body=None, **kwargs):  # pylint: dis
 
 
 @task_failure.connect
-def on_import_worker_lost(sender=None, task_id=None, exception=None, args=None, kwargs=None, **_):
+def on_task_process_lost(sender=None, task_id=None, exception=None, args=None, kwargs=None, **_):
     """
-    The worker's main process sends this when the process running an import's own task is lost, as Task.on_failure,
-    which runs in that process, can't record it: the import then fails, rather than staying STARTED. Its lock, which
-    that process would have released, is released too, so the same import can be sent again.
+    The worker's main process sends this when the process running a task is lost, as on running out of memory, so the
+    task's own handlers never ran. An import fails, rather than staying STARTED. A once-lock that process would have
+    released is released, so the same task can be sent again. A lost export is queued again, once.
     """
+    if not isinstance(exception, WorkerLostError):
+        return
+    from celery_once import QueueOnce
     from core.common.tasks import bulk_import_new
     from core.tasks.models import Task
-    if isinstance(exception, WorkerLostError) and getattr(sender, 'name', None) == bulk_import_new.name:
+    if getattr(sender, 'name', None) == bulk_import_new.name:
         Task.fail_lost_import(task_id, exception)
-        bulk_import_new.once_backend.clear_lock(bulk_import_new.get_key(args, kwargs))
+    if isinstance(sender, QueueOnce) and not sender.unlock_before_run():
+        sender.once_backend.clear_lock(sender.get_key(args, kwargs))
+    task = Task.objects.filter(id=task_id).first() if task_id else None
+    if task and task.is_export:
+        task.release_processing_marks()
+        if not task.retry:
+            task.queue_lost_export_again()

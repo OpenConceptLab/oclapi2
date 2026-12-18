@@ -20,6 +20,7 @@ from django.db.models import Exists, OuterRef
 from django.template.loader import render_to_string
 from django.utils import timezone
 from django_elasticsearch_dsl.registries import registry
+from django_redis import get_redis_connection
 from pydash import get, compact
 
 from core.celery import app
@@ -1475,15 +1476,34 @@ def is_worker_alive(worker):
     return bool(app.control.ping(destination=[worker], timeout=settings.LOST_TASK_PING_TIMEOUT_SECONDS))
 
 
+SILENT_WORKER_KEY = 'silent_worker:{}'
+SILENT_WORKER_MARK_SECONDS = 25 * 60  # past the next fail_lost_tasks run, 15 min on, not the one after
+
+
+def was_silent_before(worker):
+    """Marks the worker as missing a ping in this sweep, and says whether it did in the one before; False if unknown"""
+    key = SILENT_WORKER_KEY.format(worker)
+    try:
+        pipeline = get_redis_connection('default').pipeline()
+        pipeline.exists(key)
+        pipeline.set(key, 1, ex=SILENT_WORKER_MARK_SECONDS)
+        was_silent, _ = pipeline.execute()
+    except Exception as ex:  # pylint: disable=broad-except
+        logger.warning('Could not mark worker %s silent: %s', worker, ex)
+        return False
+    return bool(was_silent)
+
+
 def is_no_longer_held(owner, answered, alive):
     """
     Whether there's proof that no worker runs a task no answering worker listed: its owner, the worker its result
-    names, said what it runs, or doesn't answer a long ping. Anything less, such as a reply missed, proves nothing.
+    names, said what it runs, or missed a long ping in this sweep and the one before. One that's draining after a stop,
+    or lost the broker a while, can miss one and still run it. Anything less, such as a reply missed, proves nothing.
     """
     if owner in answered:
         return True
     if owner not in alive:
-        alive[owner] = is_worker_alive(owner)
+        alive[owner] = is_worker_alive(owner) or not was_silent_before(owner)
     return not alive[owner]
 
 

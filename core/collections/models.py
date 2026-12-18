@@ -6140,13 +6140,19 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         if expansions.exclude(health_is_current=False).update(health_is_current=False):
             self.queue_health_recompute(self.id)
 
-    def record_build_failed(self):
-        """Its build failed: it's no longer processing, so it can be re-evaluated, and it says it may be partial"""
+    def record_build_failed(self, **unchanged):
+        """
+        Its build failed: it's no longer processing, so it can be re-evaluated, and it says it may be partial.
+        unchanged: what the row must still hold, or it's left as it is. Whether it was recorded.
+        """
+        build_failed_at = timezone.now()
+        if not Expansion.objects.filter(id=self.id, **unchanged).update(
+                is_processing=False, build_failed_at=build_failed_at, build_queued_at=None):
+            return False
         self.is_processing = False
-        self.build_failed_at = timezone.now()
+        self.build_failed_at = build_failed_at
         self.build_queued_at = None
-        Expansion.objects.filter(id=self.id).update(
-            is_processing=False, build_failed_at=self.build_failed_at, build_queued_at=None)
+        return True
 
     @classmethod
     def fail_abandoned_builds(cls):
@@ -6158,9 +6164,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         failed = []
         for expansion in cls.objects.filter(is_processing=True, updated_at__lt=since).select_related(
                 'collection_version'):
-            if not expansion.has_build_to_run():
+            # only as read: a build that ended, or a re-evaluation that began, since then is left as it is
+            if not expansion.has_build_to_run() and expansion.record_build_failed(
+                    is_processing=True, updated_at=expansion.updated_at):
                 logger.warning('Expansion %s was processing with no build left to run: failed', expansion.uri)
-                expansion.record_build_failed()
                 failed.append(expansion.id)
         return failed
 

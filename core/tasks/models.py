@@ -5,9 +5,10 @@ import traceback
 import uuid
 from datetime import datetime, timezone as dt_timezone
 
+from billiard.einfo import ExceptionWithTraceback
 from billiard.exceptions import WorkerLostError
 from celery import Task as CeleryTask
-from celery.exceptions import Ignore
+from celery.exceptions import Ignore, Reject, Retry
 from celery.result import AsyncResult
 from celery.states import PENDING, ALL_STATES, FAILURE, RETRY, SUCCESS, REJECTED, REVOKED, STARTED
 from celery.signals import task_revoked, before_task_publish
@@ -534,7 +535,17 @@ class Task(models.Model):
 class WorkerRequest(Request):
     def on_failure(self, exc_info, send_failed_event=True, return_ok=False):
         super().on_failure(exc_info, send_failed_event=send_failed_event, return_ok=return_ok)
-        Task.on_failure(exc_info.exception, self.task_id, self.args, self.kwargs, exc_info)
+        if self.is_failure(exc_info.exception):
+            Task.on_failure(exc_info.exception, self.task_id, self.args, self.kwargs, exc_info)
+
+    def is_failure(self, exception):
+        """Not a task ignored, rejected, retried or sent again: those leave its row as it is"""
+        if isinstance(exception, ExceptionWithTraceback):
+            exception = exception.exc
+        if isinstance(exception, (Ignore, Reject, Retry)):
+            return False
+        return not (
+            isinstance(exception, WorkerLostError) and self.task.acks_late and self.task.reject_on_worker_lost)
 
 
 @before_task_publish.connect
@@ -589,8 +600,9 @@ class AsyncTask(CeleryTask):  # pylint: disable=abstract-method
 
     def check_start(self, task_id):
         """
-        Logs a start over TASK_LATE_START_SECONDS past due, for an alarm. Refuses a stale replay, for a task that
-        refuses them; one already failed as lost is left to Task.before_start, which ignores it.
+        Logs a start over TASK_LATE_START_SECONDS past due, for an alarm. For a task that refuses stale replays, a
+        message that started before is ignored if its task ended, and refused if it's stale; one already failed as lost
+        is left to Task.before_start, which ignores it.
         """
         due_at = self.get_due_at()
         if due_at is None:
@@ -601,8 +613,17 @@ class AsyncTask(CeleryTask):  # pylint: disable=abstract-method
             logger.warning(
                 '%s %s (%s) started %d s after it was due%s', LATE_TASK_PREFIX, task_id, self.name, delay,
                 ', and had started before' if is_replay else '')
-        if is_replay and delay > settings.TASK_REPLAY_MAX_AGE_SECONDS and not Task.objects.filter(
-                id=task_id, state=FAILURE, error_message__startswith=LOST_TASK_PREFIX).exists():
+        if not is_replay:
+            return
+        state, error_message = Task.objects.filter(id=task_id).values_list('state', 'error_message').first() or (
+            None, None)
+        if state in Task.FINISHED_STATES:
+            if (error_message or '').startswith(LOST_TASK_PREFIX):
+                return
+            # it ended, and only its acknowledgement was lost: it isn't run again, and its row is kept
+            logger.warning('%s (%s) delivered again after it ended: ignored', task_id, self.name)
+            raise Ignore()
+        if delay > settings.TASK_REPLAY_MAX_AGE_SECONDS:
             exception = StaleReplayRefused(STALE_REPLAY_MESSAGE.format(int(delay // 60)))
             logger.warning('%s (%s) refused: %s', task_id, self.name, exception)
             ERRBIT_LOGGER.log(exception)

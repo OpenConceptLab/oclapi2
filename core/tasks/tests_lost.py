@@ -1,7 +1,10 @@
 from io import StringIO
-from unittest.mock import patch, Mock
+from unittest.mock import patch, Mock, PropertyMock
 
-from celery.exceptions import Ignore
+from billiard.einfo import ExceptionWithTraceback
+from billiard.exceptions import WorkerLostError
+from celery.exceptions import Ignore, Reject, Retry
+from celery.signals import task_failure
 from celery.states import STARTED, FAILURE, SUCCESS, PENDING
 from django.core.management import call_command
 from django.test import override_settings
@@ -9,12 +12,14 @@ from django.utils import timezone
 
 from core.collections.models import Expansion, Collection
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
-from core.common.tasks import fail_lost_tasks, report_stuck_work
+from core.importers.models import BulkImportParallelRunner
+from core.common.tasks import fail_lost_tasks, report_stuck_work, was_silent_before, export_source, \
+    import_finisher
 from core.common.tests import OCLTestCase
 from core.common.utils import get_queue_task_names
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
-from core.tasks.models import Task
+from core.tasks.models import Task, WorkerRequest
 from core.tasks.utils import get_stuck_work_lines
 from core.users.tests.factories import UserProfileFactory
 
@@ -40,6 +45,7 @@ def inspector_mock(active=None, active_queues=None):
 
 
 @patch('core.common.models.celery_app', Mock(backend=Mock(get_many=Mock(return_value=[]))))
+@patch('core.common.tasks.was_silent_before', Mock(return_value=True))
 @patch('core.tasks.models.Task.store_lost_result')
 @patch('core.tasks.models.Task.clear_celery_once_lock')
 @patch('core.common.tasks.export_source.apply_async')
@@ -205,6 +211,13 @@ class FailLostTasksTest(OCLTestCase):
 
         self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
 
+    def test_skips_a_task_whose_owner_misses_its_first_ping(self, app_mock, *_):
+        with patch('core.common.tasks.was_silent_before', return_value=False) as silent_mock:
+            self.sweep(app_mock)
+
+        silent_mock.assert_called_once_with(DEAD_WORKER)
+        self.assertEqual(Task.objects.get(id=self.task.id).state, STARTED)
+
     def test_pings_each_missing_worker_once(self, app_mock, *_):
         self.lost_task('other-task-id', 'core.common.tasks.add_references')
 
@@ -277,6 +290,95 @@ class FailLostTasksTest(OCLTestCase):
         expansion.refresh_from_db()
         self.assertFalse(expansion.is_processing)
         self.assertIsNotNone(expansion.build_failed_at)
+
+
+class WasSilentBeforeTest(OCLTestCase):
+    @staticmethod
+    def was_silent_before(exists=0, error=None):
+        pipeline = Mock(execute=Mock(return_value=[exists, True], side_effect=error))
+        with patch('core.common.tasks.get_redis_connection', return_value=Mock(pipeline=Mock(return_value=pipeline))):
+            return was_silent_before(DEAD_WORKER), pipeline
+
+    def test_a_first_missed_ping_is_marked_and_not_enough(self):
+        was_silent, pipeline = self.was_silent_before()
+
+        self.assertFalse(was_silent)
+        pipeline.set.assert_called_once_with(f'silent_worker:{DEAD_WORKER}', 1, ex=25 * 60)
+
+    def test_one_missed_in_the_sweep_before_too(self):
+        self.assertTrue(self.was_silent_before(exists=1)[0])
+
+    def test_not_silent_when_redis_fails(self):
+        self.assertFalse(self.was_silent_before(error=ConnectionError('down'))[0])
+
+
+@patch('core.tasks.models.QueueOnce.once_backend', new_callable=PropertyMock)
+@patch('core.common.tasks.export_source.apply_async')
+class LostProcessTest(OCLTestCase):
+    """A task's own process lost, as on running out of memory, while its worker lives on"""
+    def setUp(self):
+        super().setUp()
+        self.version = OrganizationSourceFactory(version='v1')
+        self.task = Task.objects.create(
+            id='export-id', name='core.common.tasks.export_source', args=[self.version.id], state=STARTED)
+        Source.objects.filter(id=self.version.id).update(_background_process_ids=[self.task.id])
+        self.lost = WorkerLostError('Worker exited prematurely: signal 9 (SIGKILL) Job: 1.')
+
+    def lose(self, exception=None, sender=export_source):
+        task_failure.send(
+            sender=sender, task_id=self.task.id, exception=exception or self.lost, args=[self.version.id], kwargs={})
+
+    def test_a_lost_export_frees_its_lock_and_version_and_is_queued_again(self, apply_async_mock, once_backend_mock):
+        self.lose()
+
+        once_backend_mock.return_value.clear_lock.assert_called_once_with(export_source.get_key([self.version.id], {}))
+        self.assertEqual(Source.objects.get(id=self.version.id)._background_process_ids, [])  # pylint: disable=protected-access
+        requeued = Task.objects.exclude(id=self.task.id).get(name__iendswith='export_source')
+        self.assertEqual(requeued.retry, 1)
+        apply_async_mock.assert_called_once_with(
+            (self.version.id,), queue='default', task_id=requeued.id, persist_args=True)
+
+    def test_a_lost_export_is_queued_again_only_once(self, apply_async_mock, once_backend_mock):
+        Task.objects.filter(id=self.task.id).update(retry=1)
+
+        self.lose()
+
+        once_backend_mock.return_value.clear_lock.assert_called_once()
+        apply_async_mock.assert_not_called()
+
+    def test_any_other_failure_is_left_to_the_task(self, apply_async_mock, once_backend_mock):
+        self.lose(exception=ValueError('boom'))
+
+        once_backend_mock.return_value.clear_lock.assert_not_called()
+        apply_async_mock.assert_not_called()
+
+    def test_a_task_without_a_once_lock_frees_none(self, apply_async_mock, once_backend_mock):
+        Task.objects.filter(id=self.task.id).update(name='core.common.tasks.import_finisher')
+
+        self.lose(sender=import_finisher)
+
+        once_backend_mock.return_value.clear_lock.assert_not_called()
+        apply_async_mock.assert_not_called()
+
+
+class WorkerRequestFailureTest(OCLTestCase):
+    @staticmethod
+    def is_failure(exception, acks_late=True, reject_on_worker_lost=False):
+        request = Mock(task=Mock(acks_late=acks_late, reject_on_worker_lost=reject_on_worker_lost))
+        return WorkerRequest.is_failure(request, exception)
+
+    def test_an_ignored_rejected_or_retried_task_keeps_its_row(self):
+        for exception in (Ignore(), Reject(), Retry()):
+            self.assertFalse(self.is_failure(exception), exception)
+            self.assertFalse(self.is_failure(Mock(spec=ExceptionWithTraceback, exc=exception)), exception)
+
+    def test_a_lost_task_sent_again_keeps_its_row(self):
+        self.assertFalse(self.is_failure(WorkerLostError('lost'), reject_on_worker_lost=True))
+
+    def test_a_failure_is_recorded(self):
+        self.assertTrue(self.is_failure(ValueError('boom')))
+        self.assertTrue(self.is_failure(WorkerLostError('lost')))
+        self.assertTrue(self.is_failure(WorkerLostError('lost'), acks_late=False, reject_on_worker_lost=True))
 
 
 class LostTaskRowTest(OCLTestCase):
@@ -404,6 +506,25 @@ class AbandonedExpansionBuildTest(OCLTestCase):
             celery_app_mock.backend.get_many.return_value = []
             self.assert_still_processing()
 
+    def test_keeps_one_whose_build_ended_while_it_was_checked(self):
+        def build_ends():
+            Expansion.objects.filter(id=self.expansion.id).update(is_processing=False)
+            return False
+
+        with patch.object(Expansion, 'has_build_to_run', side_effect=build_ends):
+            self.assertEqual(Expansion.fail_abandoned_builds(), [])
+
+        self.expansion.refresh_from_db()
+        self.assertIsNone(self.expansion.build_failed_at)
+
+    def test_keeps_one_re_evaluated_while_it_was_checked(self):
+        def re_evaluated():
+            Expansion.objects.filter(id=self.expansion.id).update(updated_at=timezone.now())
+            return False
+
+        with patch.object(Expansion, 'has_build_to_run', side_effect=re_evaluated):
+            self.assert_still_processing()
+
     def test_keeps_one_within_the_grace_period(self):
         Expansion.objects.filter(id=self.expansion.id).update(updated_at=timezone.now())
 
@@ -452,3 +573,47 @@ class StuckWorkReportTest(OCLTestCase):
         stdout = StringIO()
         call_command('report_stuck_work', stdout=stdout)
         self.assertEqual(stdout.getvalue().strip(), 'Nothing stuck.')
+
+
+class ParallelImportPartsTest(OCLTestCase):
+    def setUp(self):
+        super().setUp()
+        self.parent = Task.objects.create(id='parent-id', name='core.common.tasks.bulk_import_parallel_inline',
+                                          state=STARTED)
+        self.runner = BulkImportParallelRunner.__new__(BulkImportParallelRunner)
+        self.runner.task = self.parent
+        self.runner.username = 'ocladmin'
+        self.runner.update_if_exists = True
+        self.runner.index = True
+        self.runner.isolated_version = False
+        self.runner.parallel = 2
+        self.runner.groups = []
+        self.runner.tasks = []
+        self.lines = [{'type': 'Organization', 'id': f'org{i}'} for i in range(4)]
+
+    def test_parts_are_recorded_as_children_before_they_are_sent(self):
+        recorded = {}
+
+        def apply_async(**_):
+            recorded['children'] = Task.objects.get(id='parent-id').children
+            recorded['states'] = set(Task.objects.filter(id__in=recorded['children']).values_list('state', flat=True))
+            return Mock(results=[Mock(task_id=child) for child in recorded['children']])
+
+        with patch('core.importers.models.group') as group_mock:
+            group_mock.return_value.apply_async.side_effect = apply_async
+            self.runner.queue_tasks(self.lines, False)
+
+        self.assertEqual(len(recorded['children']), 2)
+        self.assertEqual(recorded['states'], {PENDING})
+        self.assertEqual(
+            sorted(signature.options['task_id'] for signature in group_mock.call_args[0][0]),
+            sorted(recorded['children']))
+        self.assertTrue(self.parent.children_still_playing().exists())
+
+    def test_parts_not_sent_are_forgotten(self):
+        with patch('core.importers.models.group') as group_mock, self.assertRaises(ConnectionError):
+            group_mock.return_value.apply_async.side_effect = ConnectionError('broker down')
+            self.runner.queue_tasks(self.lines, False)
+
+        self.assertEqual(Task.objects.get(id='parent-id').children, [])
+        self.assertEqual(Task.objects.filter(name__iendswith='bulk_import_parts_inline').count(), 0)
