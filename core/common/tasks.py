@@ -6,7 +6,7 @@ from json import JSONDecodeError
 
 from billiard.exceptions import WorkerLostError
 from celery import chord, current_task, signature
-from celery.states import REVOKED, STARTED
+from celery.states import REVOKED, STARTED, READY_STATES
 from celery.utils.log import get_task_logger
 from dateutil.relativedelta import relativedelta
 from django.apps import apps
@@ -20,12 +20,13 @@ from django.db.models import Exists, OuterRef
 from django.template.loader import render_to_string
 from django.utils import timezone
 from django_elasticsearch_dsl.registries import registry
+from django_redis import get_redis_connection
 from pydash import get, compact
 
 from core.celery import app
 from core.common import ERRBIT_LOGGER
 from core.common.constants import CONFIRM_EMAIL_ADDRESS_MAIL_SUBJECT, PASSWORD_RESET_MAIL_SUBJECT
-from core.common.exceptions import BatchIndexingError
+from core.common.exceptions import BatchIndexingError, StaleReplayRefused
 from core.common.utils import write_export_file, web_url, get_resource_class_from_resource_name, get_export_service, \
     get_date_range_label
 from core.concepts.embeddings import sync_concept_vectors
@@ -34,6 +35,8 @@ from core.reports.models import ResourceUsageReport
 from core.sources.constants import SEED_MEMBERS_WRITTEN
 from core.side_effects import refuse
 from core.tasks.models import QueueOnceCustomTask, OneQueuedCopyTask, Task, HandOffTask
+from core.tasks.constants import UNMARKED_BUILD_REPLAY_MESSAGE
+from core.tasks.utils import get_stuck_work_lines, STUCK_WORK_PREFIX
 
 logger = get_task_logger(__name__)
 
@@ -112,7 +115,11 @@ def delete_collection(collection_id):
         return False
 
 
-@app.task(base=QueueOnceCustomTask, bind=True)
+EXPORT_ONCE = {'timeout': settings.EXPORT_ONCE_TIMEOUT_SECONDS}
+IMPORT_ONCE = {'timeout': settings.IMPORT_ONCE_TIMEOUT_SECONDS}
+
+
+@app.task(base=QueueOnceCustomTask, bind=True, once=EXPORT_ONCE)
 def export_source(self, version_id):
     start_time = time.time()
     from core.sources.models import Source
@@ -140,7 +147,7 @@ def export_source(self, version_id):
         version.remove_processing(self.request.id)
 
 
-@app.task(base=QueueOnceCustomTask, bind=True)
+@app.task(base=QueueOnceCustomTask, bind=True, once=EXPORT_ONCE)
 def export_collection(self, version_id):
     start_time = time.time()
     from core.collections.models import Collection
@@ -296,13 +303,14 @@ def __run_search_index_command(command, app_names=None):
             index._name = name  # pylint: disable=protected-access
 
 
-@app.task(base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0})
+@app.task(base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0}, once=IMPORT_ONCE, refuse_stale_replay=True)
 def bulk_import(to_import, username, update_if_exists):
     from core.importers.models import BulkImport
     return BulkImport(content=to_import, username=username, update_if_exists=update_if_exists).run()
 
 
-@app.task(base=QueueOnceCustomTask, bind=True, retry_kwargs={'max_retries': 0})
+@app.task(
+    base=QueueOnceCustomTask, bind=True, retry_kwargs={'max_retries': 0}, once=IMPORT_ONCE, refuse_stale_replay=True)
 def bulk_import_parallel_inline(  # pylint: disable=too-many-arguments
         self, to_import, username, update_if_exists, threads=5, index=None, isolated_version=False):
     from core.importers.models import BulkImportParallelRunner
@@ -318,7 +326,8 @@ def bulk_import_parallel_inline(  # pylint: disable=too-many-arguments
     return importer.run()
 
 
-@app.task(bind=True, base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0})
+@app.task(
+    bind=True, base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0}, once=IMPORT_ONCE, refuse_stale_replay=True)
 def bulk_import_inline(  # pylint: disable=too-many-arguments
         self, to_import, username, update_if_exists, index=None, isolated_version=False):
     from core.importers.models import BulkImportInline
@@ -328,7 +337,8 @@ def bulk_import_inline(  # pylint: disable=too-many-arguments
 
 
 # pylint: disable=too-many-arguments
-@app.task(bind=True, base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0})
+@app.task(
+    bind=True, base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0}, once=IMPORT_ONCE, refuse_stale_replay=True)
 def bulk_import_new(  # pylint: disable=too-many-arguments
         self, path, username, owner_type, owner, import_type='default', index=None, isolated_version=False,
         update_if_exists=True):
@@ -339,7 +349,7 @@ def bulk_import_new(  # pylint: disable=too-many-arguments
 
 
 # pylint: disable=too-many-arguments
-@app.task(retry_kwargs={'max_retries': 0}, compression='gzip')
+@app.task(retry_kwargs={'max_retries': 0}, compression='gzip', refuse_stale_replay=True)
 def bulk_import_subtask(  # pylint: disable=too-many-arguments
         path, username, owner_type, owner, resource_type, files, index=True, isolated=False, isolated_version=False,
         previous_subtask_ids=None, import_task_id=None, update_if_exists=True):
@@ -349,7 +359,7 @@ def bulk_import_subtask(  # pylint: disable=too-many-arguments
         previous_subtask_ids, import_task_id, update_if_exists).run()
 
 
-@app.task(retry_kwargs={'max_retries': 0}, compression='gzip')
+@app.task(retry_kwargs={'max_retries': 0}, compression='gzip', refuse_stale_replay=True)
 def bulk_import_queue(task_queue):
     """
     Schedules an import's next group of subtasks and, after the last group, import_finisher, the end of the queue. That
@@ -382,7 +392,7 @@ def import_finisher(self, task_id):
         import_task.finish(task)
 
 
-@app.task(bind=True, retry_kwargs={'max_retries': 0})
+@app.task(bind=True, retry_kwargs={'max_retries': 0}, refuse_stale_replay=True)
 def bulk_import_parts_inline(self, input_list, username, update_if_exists, index=True, isolated=False):  # pylint: disable=too-many-arguments
     from core.importers.models import BulkImportInline
     return BulkImportInline(
@@ -432,7 +442,7 @@ def send_user_reset_password_email(user_id):
     return mail if get(settings, 'TEST_MODE', False) else res
 
 
-@app.task(bind=True)
+@app.task(bind=True, refuse_stale_replay=True)
 def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False, expansion=None):  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches,too-many-statements
     changelog_task = None
     autoexpand = True
@@ -524,13 +534,16 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
             instance.remove_processing(task_id)
 
 
-@app.task
+@app.task(refuse_stale_replay=True)
 def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False):
     from core.collections.models import Expansion
     # queued before a new expansion commits: read once that's ended, and marked started as before_start couldn't
     Expansion.wait_until_committed(expansion_id)
     Task.mark_started(seed_children_to_expansion.request.id)
     expansion = Expansion.objects.filter(id=expansion_id).first()
+    if expansion and seed_children_to_expansion.request.get('is_replay') and not expansion.is_processing:
+        # its build was given up on meanwhile, so the API's checks before sending it, as for an export, are gone
+        raise StaleReplayRefused(UNMARKED_BUILD_REPLAY_MESSAGE)
     if expansion:
         was_default = expansion.is_default
         try:
@@ -1421,28 +1434,131 @@ def expire_stale_auto_match_runs():
     AutomatchRun.expire_stale()
 
 
+def get_live_workers():
+    """Each worker that answers, with the names of the queues it consumes: answering is itself the proof of life"""
+    inspector = app.control.inspect(timeout=INDEXING_JOB_INSPECT_TIMEOUT)
+    return {
+        worker: {queue.get('name') for queue in queues or []}
+        for worker, queues in (inspector.active_queues() or {}).items()
+    }
+
+
 def get_live_indexing_task_ids():
     """
     Task ids currently held by the indexing workers -- executing, prefetched or scheduled.
     Returns None when no indexing worker answers, i.e. liveness could not be established at all.
     """
-    inspector = app.control.inspect(timeout=INDEXING_JOB_INSPECT_TIMEOUT)
-    workers = [
-        worker for worker, queues in (inspector.active_queues() or {}).items()
-        if any(queue.get('name') == INDEXING_QUEUE for queue in queues or [])
-    ]
-    if not workers:  # answering active_queues is itself the proof of life
+    workers = [worker for worker, queues in get_live_workers().items() if INDEXING_QUEUE in queues]
+    if not workers:
         return None
+    return get_held_task_ids(workers)
 
-    inspector = app.control.inspect(destination=workers, timeout=INDEXING_JOB_INSPECT_TIMEOUT)
+
+def get_held_task_ids(workers):
+    """Task ids these workers hold -- executing, prefetched or scheduled"""
+    return get_worker_holdings(workers)[0]
+
+
+def get_worker_holdings(workers):
+    """
+    The task ids these workers hold -- executing, prefetched or scheduled -- and the workers that said which tasks
+    they're executing: only those say for sure that they aren't running one
+    """
+    inspector = app.control.inspect(destination=list(workers), timeout=INDEXING_JOB_INSPECT_TIMEOUT)
+    active = inspector.active() or {}
     task_ids = set()
-    for reply in (inspector.active(), inspector.reserved(), inspector.scheduled()):
+    for reply in (active, inspector.reserved(), inspector.scheduled()):
         for tasks in (reply or {}).values():
             for entry in tasks or []:
                 task_id = entry.get('id') or get(entry, 'request.id')  # scheduled nests under request
                 if task_id:
                     task_ids.add(task_id)
-    return task_ids
+    return task_ids, set(active)
+
+
+def is_worker_alive(worker):
+    """Whether the worker answers a ping given LOST_TASK_PING_TIMEOUT_SECONDS: a busy one may miss inspect's timeout"""
+    return bool(app.control.ping(destination=[worker], timeout=settings.LOST_TASK_PING_TIMEOUT_SECONDS))
+
+
+SILENT_WORKER_KEY = 'silent_worker:{}'
+SILENT_WORKER_MARK_SECONDS = 25 * 60  # past the next fail_lost_tasks run, 15 min on, not the one after
+
+
+def was_silent_before(worker):
+    """Marks the worker as missing a ping in this sweep, and says whether it did in the one before; False if unknown"""
+    key = SILENT_WORKER_KEY.format(worker)
+    try:
+        pipeline = get_redis_connection('default').pipeline()
+        pipeline.exists(key)
+        pipeline.set(key, 1, ex=SILENT_WORKER_MARK_SECONDS)
+        was_silent, _ = pipeline.execute()
+    except Exception as ex:  # pylint: disable=broad-except
+        logger.warning('Could not mark worker %s silent: %s', worker, ex)
+        return False
+    return bool(was_silent)
+
+
+def is_no_longer_held(owner, answered, alive):
+    """
+    Whether there's proof that no worker runs a task no answering worker listed: its owner, the worker its result
+    names, said what it runs, or missed a long ping in this sweep and the one before. One that's draining after a stop,
+    or lost the broker a while, can miss one and still run it. Anything less, such as a reply missed, proves nothing.
+    """
+    if owner in answered:
+        return True
+    if owner not in alive:
+        alive[owner] = is_worker_alive(owner) or not was_silent_before(owner)
+    return not alive[owner]
+
+
+@app.task(ignore_result=True)
+def fail_lost_tasks():
+    """
+    Fails the tasks, other than indexing jobs (rerun_indexing_job), left STARTED by a worker that died mid-task: no
+    answering worker holds them, and their owner is gone (is_no_longer_held). One with no owner on record is only
+    reported. Then fails expansions that no build will end.
+    """
+    workers = get_live_workers()
+    if workers:
+        held_task_ids, answered = get_worker_holdings(workers)
+        alive = {}
+        failed = 0
+        #  No .iterator(): a server-side cursor doesn't survive pgbouncer's transaction pooling.
+        for task in Task.get_lost_candidates(held_task_ids, INDEXING_QUEUE):
+            if failed >= settings.LOST_TASK_BATCH_SIZE:
+                break
+            if task.children_still_playing().exists():
+                continue
+            state, owner = task.get_result_state()
+            if state in READY_STATES:  # it ended; only its row missed it
+                continue
+            if not owner:
+                # a worker that missed every reply may run it: reported, never failed
+                logger.warning(
+                    '%s task %s (%s) STARTED at %s, held by no answering worker, has no worker on record',
+                    STUCK_WORK_PREFIX, task.id, task.name, task.started_at.isoformat())
+                continue
+            if not is_no_longer_held(owner, answered, alive):
+                continue
+            try:
+                if task.fail_as_lost(owner):
+                    failed += 1
+                    logger.warning('fail_lost_tasks: %s (%s) on %s was lost', task.id, task.name, owner)
+            except Exception as ex:  # pylint: disable=broad-except
+                logger.error('fail_lost_tasks: failed to end %s: %s', task.id, ex)
+    else:
+        logger.warning('fail_lost_tasks: no worker answered, skipping the task sweep')
+
+    from core.collections.models import Expansion
+    Expansion.fail_abandoned_builds()
+
+
+@app.task(ignore_result=True)
+def report_stuck_work():
+    """Logs the expansions processing and export tasks running for over STUCK_WORK_SECONDS, a line each"""
+    for line in get_stuck_work_lines():
+        logger.warning(line)
 
 
 @app.task(ignore_result=True)

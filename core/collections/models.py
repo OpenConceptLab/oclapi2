@@ -37,7 +37,7 @@ from core.collections.constants import (
     REFERENCE_SEARCH_OPTIONS_TOGGLE, SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION,
     DEFAULT_VALUESET_VERSION, PARAMETERS, VERSIONS_MATCH, WILDCARD_SYSTEM_VERSION,
     MEMBERSHIP_BATCH_SIZE, PROPAGATED_TYPES,
-    RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD, EXPANSION_MNEMONIC_TAKEN,
+    RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD, EXPANSION_MNEMONIC_TAKEN, EXPANSION_WAIT_TIMED_OUT,
     EXPANSION_MNEMONIC_RESERVED, EXPANSION_BUILD_QUEUED_IN_TRANSACTION_TOGGLE,
     EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT, EXPANSION_PARAMETERS_FROM_VERSION_WITHOUT_DEFAULT,
     EXPANSION_PARAMETERS_FROM_NOT_FOUND, EXPANSION_PARAMETERS_FROM_PROCESSING, EXPANSION_PARAMETERS_FROM_FAILED)
@@ -72,6 +72,7 @@ from core.concepts.constants import LOCALES_FULLY_SPECIFIED
 from core.concepts.models import Concept
 from core.mappings.models import Mapping
 from core.orgs.constants import ORG_OBJECT_TYPE
+from core.tasks.constants import SEED_EXPANSION_TASK_NAME
 from core.tasks.models import Task
 from core.toggles.models import Toggle
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
@@ -5168,8 +5169,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             self.unresolved_repo_versions = kept
 
     def wait_until_processed(self):  # pragma: no cover
+        """Raises TimeoutError, which fails its export, if it's still processing after EXPORT_EXPANSION_WAIT_SECONDS"""
+        deadline = time.monotonic() + settings.EXPORT_EXPANSION_WAIT_SECONDS
         processing = self.is_processing
         while processing:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(EXPANSION_WAIT_TIMED_OUT.format(self.uri, settings.EXPORT_EXPANSION_WAIT_SECONDS))
             print("Expansion is still processing, sleeping for 5 secs...")
             time.sleep(5)
             try:
@@ -5236,10 +5241,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     expansion_uri=expansion.uri)
                 expansion.collection_version.refresh_from_db(fields=['expansion_uri'])
 
-            task = Task.new(queue='indexing', username=expansion.created_by, name=seed_children_to_expansion.__name__)
             # force_reevaluate only when set: the task's args stay as older code queues and reads them
             args = (expansion.id, index, True) if force_reevaluate else (expansion.id, index)
             if not builds_now:
+                # its args name the expansion, so has_build_to_run tells it from others' builds. A synchronous build
+                # has none, which would stay PENDING
+                task = Task.new(
+                    queue='indexing', username=expansion.created_by, name=seed_children_to_expansion.__name__,
+                    args=list(args))
+
                 def queue_build():
                     seed_children_to_expansion.apply_async(
                         args, queue=task.queue, task_id=task.id, persist_args=True)
@@ -6210,13 +6220,56 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         if expansions.exclude(health_is_current=False).update(health_is_current=False):
             self.queue_health_recompute(self.id)
 
-    def record_build_failed(self):
-        """Its build failed: it's no longer processing, so it can be re-evaluated, and it says it may be partial"""
+    def record_build_failed(self, **unchanged):
+        """
+        Its build failed: it's no longer processing, so it can be re-evaluated, and it says it may be partial.
+        unchanged: what the row must still hold, or it's left as it is. Whether it was recorded.
+        """
+        build_failed_at = timezone.now()
+        if not Expansion.objects.filter(id=self.id, **unchanged).update(
+                is_processing=False, build_failed_at=build_failed_at, build_queued_at=None):
+            return False
         self.is_processing = False
-        self.build_failed_at = timezone.now()
+        self.build_failed_at = build_failed_at
         self.build_queued_at = None
-        Expansion.objects.filter(id=self.id).update(
-            is_processing=False, build_failed_at=self.build_failed_at, build_queued_at=None)
+        return True
+
+    @classmethod
+    def fail_abandoned_builds(cls):
+        """
+        Fails the expansions processing past the grace period that no build will end: none is queued or running for
+        them, and their version, whose seed may build one, isn't processing. Else they'd stay processing for good.
+        """
+        since = timezone.now() - timezone.timedelta(seconds=settings.LOST_TASK_GRACE_SECONDS)
+        failed = []
+        for expansion in cls.objects.filter(is_processing=True, updated_at__lt=since).select_related(
+                'collection_version'):
+            # only as read: a build that ended, or a re-evaluation that began, since then is left as it is
+            if not expansion.has_build_to_run() and expansion.record_build_failed(
+                    is_processing=True, updated_at=expansion.updated_at):
+                logger.warning('Expansion %s was processing with no build left to run: failed', expansion.uri)
+                failed.append(expansion.id)
+        return failed
+
+    def has_build_to_run(self):
+        """
+        A build of it is queued or running: a build task naming it, or a recent one naming none (queued before builds
+        named their expansion), which may be its own
+        """
+        if self.collection_version.is_processing:
+            return True
+        builds = Task.objects.filter(
+            name__iendswith=SEED_EXPANSION_TASK_NAME, state__in=Task.UNFINISHED_STATES)
+        unnamed_since = max(
+            self.created_at, timezone.now() - timezone.timedelta(seconds=settings.UNNAMED_BUILD_MAX_AGE_SECONDS))
+        return builds.filter(
+            models.Q(args__contains=[self.id]) | models.Q(args__isnull=True, created_at__gte=unnamed_since)).exists()
+
+    @classmethod
+    def get_stuck(cls):
+        """Processing, and not updated for over STUCK_WORK_SECONDS"""
+        return cls.objects.filter(
+            is_processing=True, updated_at__lt=timezone.now() - timezone.timedelta(seconds=settings.STUCK_WORK_SECONDS))
 
     def clear_build_failed(self):
         if Expansion.objects.filter(id=self.id, build_failed_at__isnull=False).update(build_failed_at=None):

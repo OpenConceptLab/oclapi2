@@ -1228,7 +1228,9 @@ class CollectionVersionExpansionReEvaluateView(CollectionVersionExpansionBaseVie
             expansions.update(is_processing=False)
             return Response({'detail': 'Collection version is being exported'}, status=status.HTTP_409_CONFLICT)
 
-        result = self.perform_task(seed_children_to_expansion, (obj.id, True, True), queue='indexing')
+        # its args name the expansion, so a check for a build of it still to run finds this one
+        result = self.perform_task(
+            seed_children_to_expansion, (obj.id, True, True), queue='indexing', persist_args=True)
 
         if isinstance(result, Response):
             return result
