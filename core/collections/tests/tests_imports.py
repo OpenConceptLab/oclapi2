@@ -416,7 +416,6 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
             self.assertEqual(set(expansion.concepts.values_list('mnemonic', flat=True)), {'code2'})
 
 
-
 class NarrowedCascadeTest(ImportsTestMixin, OCLTestCase):
     def test_a_cascade_through_an_import_evaluated_again_starts_from_all_it_holds(self):
         """The import, stale, is evaluated again under system-version 1.2.0, where it holds code1. The reference selects

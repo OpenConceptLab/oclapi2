@@ -12,6 +12,9 @@ LOOKUP_TOO_COSTLY = ('The properties asked for would take too long to answer. As
 SUBSUMPTION_TOO_COSTLY = ('The subsumption test would take too long to answer: the codes have more ancestors than '
                           'this server walks.')
 
+# OCL's toggle for evaluating the terminology resources a request carries (core.fhir.workspace): absent or off, the
+# FHIR operations answer not-supported for them
+FHIR_WORKSPACE_TOGGLE = 'FHIR_WORKSPACE_TOGGLE'
 FHIR_VERSION = '4.0'  # the fhirVersion MIME parameter, and what $versions answers
 FHIR_RELEASE = '4.0.1'  # CapabilityStatement.fhirVersion
 ACCEPTED_FHIR_VERSIONS = (FHIR_VERSION, FHIR_RELEASE)
