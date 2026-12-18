@@ -690,6 +690,16 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertIn('not-found', str(response.data))
         response = self.expand_importing(url, {'name': 'check-system-version', 'valueCanonical': f'{copy.uri}|v8'})
         self.assertIn("asks for 'v8'", str(response.data))  # the request's own check
+        # forced from the first repository to the copy, a reference is still checked as the first one's
+        url = self.stored_importing('uses-v1', [
+            {'expression': f'{SIMPLE}|v1', 'system': SIMPLE, 'version': 'v1', 'code': 'code1'}],
+            members=[self.v1_rows['code1']], explicit=[self.v1])
+        response = self.expand_importing(
+            url, {'name': 'force-system-version', 'valueCanonical': f'{copy.uri}|v7'},
+            {'name': 'force-system-version', 'valueCanonical': f'{SIMPLE}|v7'},
+            {'name': 'check-system-version', 'valueCanonical': f'{copy.uri}|v8'},
+            {'name': 'check-system-version', 'valueCanonical': f'{self.v1.head.uri}|v2'})
+        self.assertIn("asks for 'v2'", str(response.data))
 
     def private_release(self, version):
         """A private release of the public code system, with its v1 code1"""
