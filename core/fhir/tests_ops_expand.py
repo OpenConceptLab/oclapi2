@@ -157,16 +157,47 @@ class ExpandCases(OpsCorpusMixin):
         self.assertEqual(expansion['parameter'], [{'name': 'count', 'valueInteger': 0}, *used(*USED)])
 
     def test_count_is_at_most_1000(self):
-        with CaptureQueriesContext(connection) as context:
-            expansion = self.expansion(self.expand(url=FEVERS, count='5000'))
+        expansion = self.expansion(self.expand(url=FEVERS, count='5000'))
         self.assertEqual(expansion['parameter'][0], {'name': 'count', 'valueInteger': 1000})
         self.assertEqual(len(expansion['contains']), 3)
+        for params in ({'count': '5000'}, {}):  # a page of the rows' ids: at most the cap, with or without count
+            with override_settings(FHIR_EXPAND_MAX_COUNT=2), patch.object(
+                    Expander, 'page', autospec=True, side_effect=Expander.page) as page:
+                expansion = self.expansion(self.expand(url=FEVERS, **params))
+            self.assertEqual((len(page.call_args.args[1]), len(expansion['contains'])), (2, 2), params)
+        with CaptureQueriesContext(connection) as context:  # activeOnly: the page is chosen in its statement
+            expansion = self.expansion(self.expand(url=FEVERS, count='5000', activeOnly='true'))
+        self.assertEqual(len(expansion['contains']), 2)
         pages = [query['sql'] for query in context.captured_queries if re.search(r'\bLIMIT 1000\b', query['sql'])]
         self.assertEqual(len(pages), 1)
         self.assertTrue(pages[0].startswith('SELECT') and 'FROM "concepts"' in pages[0])
         with CaptureQueriesContext(connection) as context:
-            self.expand(url=FEVERS)  # without count: a page of 1000 too, not echoed
+            self.expand(url=FEVERS, activeOnly='true')  # without count: a page of 1000 too, not echoed
         self.assertEqual(len([query for query in context.captured_queries if 'LIMIT 1000' in query['sql']]), 1)
+
+    def test_with_no_filter_or_active_only_the_total_and_page_are_of_the_rows_used_reads(self):
+        """The expansion is walked once (Expander.rows): no statement counts its rows or chooses the page. With
+        activeOnly or a filter, which keep fewer rows, they're read apart, as before"""
+        def answered(**params):
+            with CaptureQueriesContext(connection) as context:
+                expansion = self.expansion(self.expand(url=FEVERS, **params))
+            counted = [query['sql'] for query in context.captured_queries
+                       if query['sql'].startswith('SELECT COUNT(*)') and 'FROM "concepts"' in query['sql']]
+            paged = [query['sql'] for query in context.captured_queries if re.search(r'\bOFFSET\b', query['sql'])]
+            return expansion, counted, paged
+        codes = [row.mnemonic for row in sorted((self.infectious, self.retired, self.batch), key=lambda row: row.id)]
+        for offset, count in product(range(5), range(4)):
+            with self.subTest(offset=offset, count=count):
+                expansion, counted, paged = answered(offset=str(offset), count=str(count))
+                self.assertEqual(expansion['total'], 3)
+                self.assertEqual([member['code'] for member in expansion.get('contains', [])],
+                                 codes[offset:offset + count])
+                self.assertEqual((counted, paged), ([], []))
+        expansion, counted, paged = answered(activeOnly='true', offset='1', count='1')
+        self.assertEqual((expansion['total'], len(counted), len(paged)), (2, 1, 1))
+        self.assertEqual(expansion['contains'], [BATCH])
+        expansion, counted, paged = answered(filter='infect')
+        self.assertEqual((expansion['total'], expansion['contains'], counted), (1, [INFECTIOUS], []))
 
     def test_active_only_leaves_retired_members_out(self):
         expansion = self.expansion(self.expand(url=FEVERS, activeOnly='true'))
@@ -243,6 +274,32 @@ class ExpandCases(OpsCorpusMixin):
         expansion.evaluated_source_versions.clear()
         self.assertEqual([member['version'] for member in self.expansion(self.expand(url=PINNED))['contains']],
                          ['v2', 'v1'])  # the newest release holding it
+
+    def test_an_expansion_s_releases_read_at_once_are_those_each_member_is_shown_with(self):
+        """Expander.direct_releases, all of an expansion's rows in one statement, picks for each what release() does:
+        the explicit pin, then one evaluated, then the newest, of the live releases the caller is shown"""
+        expansion = self.fevers_v1.expansion
+        newest = Concept.objects.filter(parent=self.newest_private, mnemonic='N1').first()  # public v1, private v2
+        expansion.concepts.add(self.older, newest)
+        found = set()
+        for explicit, evaluated in (((), ()), ((self.ciel_v1,), ()), ((), (self.ciel_v1,)),
+                                    ((self.ciel_v1,), (self.ciel_v2,)), ((self.ciel_v2,), (self.ciel_v1,)),
+                                    ((self.ciel_v1, self.ciel_v2), ()), ((), (self.ciel_v1, self.ciel_v2)),
+                                    ((self.newest_private_v2, self.ciel_v1), (self.ciel_v1, self.hiv_v1))):
+            expansion.explicit_source_versions.set(explicit)
+            expansion.evaluated_source_versions.set(evaluated)
+            for base, user in (({}, None), ({}, self.outsider), ({'org': 'MOH'}, self.moh_member),
+                               ({'org': 'Acme'}, self.admin)):
+                expander = Expander.__new__(Expander)
+                expander.expansion, expander.resolver = expansion, FhirResolver(base, user)
+                shown = expander.shown_rows()
+                each = dict(shown.annotate(release=expander.release()).values_list('id', 'release'))
+                at_once = expander.direct_releases(set(each))
+                self.assertEqual(at_once, {member: release for member, release in each.items() if release}, (
+                    explicit, evaluated, base, user))
+                found |= {(member, release['version']) for member, release in at_once.items()}
+        self.assertTrue({(self.infectious.id, 'v1'), (self.infectious.id, 'v2'), (newest.id, 'v1'),
+                         (newest.id, 'v2'), (self.private_code.id, 'v1')} <= found, found)  # each pick was met
 
     def test_a_version_is_only_a_release_the_caller_is_shown_never_head(self):
         drafts = OrganizationFactory(mnemonic='Drafts')
@@ -507,6 +564,20 @@ class ExpandCases(OpsCorpusMixin):
         with self.subTest(selected='the only row'):
             self.assert_same_when_missing(select([(own, hidden)]), select([]))
 
+    def test_a_deleted_row_a_live_release_holds_changes_no_answer_and_no_statement(self):
+        """Its links are read with the expansion's (Expander.direct_releases), and passed over: the expansion answers
+        as it does when no live release holds it"""
+        expansion = self.fevers_v1.expansion
+        deleted = ConceptFactory(parent=self.ciel, mnemonic='gone', sources=[self.ciel], is_active=False)
+        requests = [('GET', '/fhir/ValueSet/$expand', {'url': FEVERS, **params}, [
+            ('anonymous', None), ('outsider', self.outsider)]) for params in ({}, {'count': '0'})]
+        expansion.concepts.set([deleted])  # the only row: no row shown has a release
+
+        def held_by(*versions):
+            deleted.sources.set(versions)
+            return self.sent(requests)
+        self.assert_same_when_missing(held_by(self.ciel, self.ciel_v2), held_by(self.ciel))
+
     def test_a_release_retired_while_a_request_is_answered_is_still_reported(self):
         """In an expansion that keeps versions apart, the total, the page and used-codesystem are of one reading"""
         expansion, used_by = self.fevers_v1.expansion, Expander.used
@@ -643,13 +714,16 @@ class ExpandCases(OpsCorpusMixin):
         """A statement over a whole expansion can read tens of thousands of rows. A condition the planner can't turn
         into a join (a SubPlan) is checked row by row, and keeps the statement out of parallel workers"""
         with patch('core.fhir.resolve.ROWS_CHECKED', 0), CaptureQueriesContext(connection) as context:
-            self.expansion(self.expand(url=FEVERS, count='0'))
+            self.expansion(self.expand(url=FEVERS, count='0', activeOnly='true'))  # the total in a statement of its own
         rows = ' FROM "concepts" INNER JOIN'
-        total, systems_used = (query['sql'][query['sql'].index(rows):] for query in context.captured_queries
+        total, systems_used = (f"SELECT 1{query['sql'][query['sql'].index(rows):]}"
+                               for query in context.captured_queries
                                if rows in query['sql'] and 'collection_expansions_concepts' in query['sql'])
+        releases, = (query['sql'] for query in context.captured_queries  # Expander.direct_releases
+                     if ' FROM "concepts_sources" INNER JOIN' in query['sql'])
         with connection.cursor() as cursor:
-            for found in (total, systems_used):
-                cursor.execute(f'EXPLAIN SELECT 1{found}')
+            for found in (total, systems_used, releases):
+                cursor.execute(f'EXPLAIN {found}')
                 self.assertNotIn('SubPlan', '\n'.join(line for line, in cursor.fetchall()), found)
 
     def test_all_members_are_read_when_their_tables_are_recorded_as_empty(self):
@@ -1060,14 +1134,15 @@ class ExpandCases(OpsCorpusMixin):
         resolution = 6 if self.registry else 4  # with whether the expansion is a large one (shown_members)
         for text, count, offset, total in (('infect', '0', '0', 1), ('infect', '2', '1', 1),
                                             ('missing', '1000', '0', 0)):
-            with self.assertNumQueries(resolution + 3):
+            with self.assertNumQueries(resolution + 4):
                 expansion = self.expansion(self.expand(url=FEVERS, filter=text, count=count, offset=offset))
             self.assertEqual((expansion['total'], expansion['offset']), (total, int(offset)))
             self.assertNotIn('contains', expansion)
 
     def test_a_fixed_number_of_queries(self):
-        """Resolution, the stored expansion, whether it's a large one (FhirResolver.shown_members), the total,
-        used-codesystem, one page and its names: whatever the size of the expansion, and with count=0 no page."""
+        """Resolution, the stored expansion, whether it's a large one (FhirResolver.shown_members), used-codesystem
+        (the rows and their releases: Expander.rows), the total where activeOnly or a filter keeps fewer rows, one page
+        and its names: whatever the size of the expansion, and with count=0 no page."""
         # the toggle, the repository, its release (+ the registry's two), and the expansion's rows, up to a limit
         resolution = 6 if self.registry else 4
         with self.assertNumQueries(resolution + 5):
@@ -1078,14 +1153,17 @@ class ExpandCases(OpsCorpusMixin):
                 names=[name(f'Extra {number}', preferred=True)]))
         self.fevers_v1.expansion.concepts.add(ConceptFactory(  # a word after an encoded character: same statements
             parent=self.ciel, mnemonic=quote('QX–ZZ9'), sources=[self.ciel_v2], names=[name('Range', preferred=True)]))
-        for params in ({}, {'count': '10', 'offset': '20', 'filter': 'extra', 'activeOnly': 'true'},
-                       {'displayLanguage': 'fr', 'includeDesignations': 'true'}, {'filter': 'zz9 range'}):
-            with self.assertNumQueries(resolution + 5):
+        for params, total in (({}, 0), ({'count': '10', 'offset': '20', 'filter': 'extra', 'activeOnly': 'true'}, 1),
+                              ({'displayLanguage': 'fr', 'includeDesignations': 'true'}, 0),
+                              ({'filter': 'zz9 range'}, 1), ({'activeOnly': 'true'}, 1)):
+            with self.assertNumQueries(resolution + 5 + total):
                 self.assertEqual(self.expand(url=FEVERS, **params).status_code, 200)
         with self.assertNumQueries(resolution + 3):
             self.expand(url=FEVERS, count='0')
-        with self.assertNumQueries(resolution + 4):  # an empty page: no names to read
+        with self.assertNumQueries(resolution + 3):  # an empty page: no page or names to read
             self.expand(url=FEVERS, offset='100')
+        with self.assertNumQueries(resolution + 5):  # one chosen in its statement: no names to read
+            self.expand(url=FEVERS, offset='100', activeOnly='true')
 
 
 class ExpandWithoutRegistryTest(ExpandCases, OCLTestCase):

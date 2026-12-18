@@ -1047,12 +1047,17 @@ class CollectionVersionRetrieveUpdateDestroyView(CollectionBaseView, RetrieveAPI
 
 
 class ExpansionsCSVMixin:
-    @staticmethod
-    def get_csv_columns():
-        """{field attname: its column}, as a values() export named them: a field's verbose name, an FK's attname"""
+    # fields the API doesn't show, so the CSV doesn't list them either
+    CSV_LEFT_OUT = ('supplements_used', 'reserved_codes')
+
+    @classmethod
+    def get_csv_columns(cls):
+        """{field attname: its column}, as a values() export named them: a field's verbose name, an FK's attname; but
+        those the API doesn't show (CSV_LEFT_OUT)"""
         return {
             field.attname: field.verbose_name if field.attname == field.name else field.attname
-            for field in Expansion._meta.concrete_fields}  # pylint: disable=protected-access
+            for field in Expansion._meta.concrete_fields  # pylint: disable=protected-access
+            if field.name not in cls.CSV_LEFT_OUT}
 
     def get_csv_headers(self):
         return list(self.get_csv_columns().values())

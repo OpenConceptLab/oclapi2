@@ -123,6 +123,14 @@ class AbstractLocalizedText(ChecksumModel):
         return self.type in LOCALES_SEARCH_INDEX_TERM
 
 
+def in_order(locales):
+    """
+    A concept's names or descriptions as written, by id. Read without an order they come in the table's, which changes
+    when one is written again. From those a list prefetched, if it did.
+    """
+    return sorted(locales.all(), key=lambda locale: locale.id)
+
+
 class ConceptDescription(AbstractLocalizedText):
     concept = models.ForeignKey('concepts.Concept', on_delete=models.CASCADE, related_name='descriptions')
 
