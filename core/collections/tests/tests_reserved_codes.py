@@ -427,6 +427,19 @@ class ReservedEditsTest(ReservedMembersMixin, OCLTestCase):
         self.remove(code='XB')
         self.assertEqual(self.reserved(), [])
 
+    def test_an_expansion_with_its_own_parameters_built_without_the_rules(self):
+        """Nor has one whose edits evaluate their references, as a default with other parameters does"""
+        Expansion.objects.filter(id=self.expansion.id).update(
+            parameters={**self.expansion.parameters, 'activeOnly': True}, is_automatic=None)
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        self.stored_from({'code': 'A1'}, {'code': 'XA'})
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        for fields in ({'code': 'XB'}, {}):
+            self.edit(**fields)
+            self.assertEqual(self.reserved(), [])
+        self.remove(code='XB')
+        self.assertEqual(self.reserved(), [])
+
     def test_a_reference_removed(self):
         """Its code goes, and the others' stay, whether or not the expansion keeps versions apart"""
         for others in ((), ({'code': 'A1', 'version': '1.0'}, {'code': 'A1', 'version': '2.0'})):
