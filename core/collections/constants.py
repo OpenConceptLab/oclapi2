@@ -74,6 +74,7 @@ VERSION_ALREADY_EXISTS = "Collection version '{}' already exist."
 RELEASE_WAITS_FOR_EXPANSION = "This version's expansion is still being built. Release it once the build has " \
     'finished.'
 RELEASE_WAITS_FOR_REBUILD = "This version's expansion failed to build. Rebuild it, then release the version."
+EXPANSION_WAIT_TIMED_OUT = "Its default expansion {} was still being built after {} seconds, so it was not exported."
 EXPANSION_MNEMONIC_TAKEN = "This collection version already has an expansion with mnemonic '{}'."
 EXPANSION_MNEMONIC_RESERVED = "'{}' is the mnemonic of this collection version's automatic expansion. Use another one."
 EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT = "HEAD has no default expansion to take parameters from."
