@@ -591,8 +591,8 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
 
     def is_stored_supplement_without_supplements(self):
         """
-        Whether the stored row with this id is a supplement without supplements. That's the row itself, not where this
-        object was loaded from: a FHIR CodeSystem PUT loads the latest release and saves it over HEAD.
+        Whether the stored row with this id is a supplement without supplements: the row itself, whatever row this
+        object was loaded from.
         """
         return bool(self.id) and Source.objects.filter(
             id=self.id, content_type=CONTENT_TYPE_SUPPLEMENT, supplements__isnull=True).exists()
