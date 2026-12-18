@@ -667,11 +667,13 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual(stored.status_code, 200, stored.data)
         collection(self.hl7, 'read-too')
         expansion.evaluated_collection_versions.add(collection(self.hl7, 'read-too', 'v1', released=True))
-        response = self.expand_importing(url)
-        self.assertEqual(response.status_code, 200, response.data)
-        for answer in (stored, response):
-            self.assertEqual([item['code'] for item in answer.data['expansion']['contains']], ['code1'])
-            self.assertNotIn('v9', str(answer.data))
+        for parameters in ((), [{'name': 'default-valueset-version', 'valueCanonical': f'{SIMPLE}|v9'}]):
+            with self.subTest(parameters):  # one that only reads the same, for value sets, isn't it
+                response = self.expand_importing(url, *parameters)
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertEqual([item['code'] for item in response.data['expansion']['contains']], ['code1'])
+        self.assertEqual([item['code'] for item in stored.data['expansion']['contains']], ['code1'])
+        self.assertNotIn('v9', str([stored.data, self.expand_importing(url).data]))
 
     def test_an_imported_value_set_evaluated_again_fails_a_version_check(self):
         """Its reference names v1, which check-system-version doesn't: the version error a carried include gets"""
