@@ -4291,7 +4291,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         falls_back = self.system_versions_that_fall_back  # read before a rebuild clears what it's read from
         # nor, in the value sets it imports, one that left a reference there unresolved when it was last built
         falls_back_in_imports = falls_back - {
-            entry.get('parameter') for entry in self.unresolved_repo_versions or [] if entry.get('via')}
+            entry.get('parameter') for entry in self.unresolved_repo_versions or []
+            if entry.get('via') and entry.get('type') == 'reference.system'}
         if force_reevaluate and is_adding_all:
             if self.built_with == VERSION_EXPANSION_LOCK:
                 # value set locks have no parameter, so a lock-built expansion keeps those it was created with
