@@ -143,6 +143,8 @@ MESSAGES = {
                                         "version '{used}', which the version parameter '{rule}' requires",
         VALUESET_VERSION_CHECK="Version '{version}' of the code system '{system}' is used, but check-system-version "
                                "asks for '{check}'",
+        OCL_VS_EXP_VERSION_CHECK="Version '{version}' of the code system '{system}' is used, but the parameters of a "
+                                 "value set it imports ask for another version",
     ),
     # --- fhir-clean-validate: $validate-code ---
     **define(
