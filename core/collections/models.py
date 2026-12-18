@@ -3644,18 +3644,22 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         Its concepts and mappings keep its name and URLs in their search documents until they're indexed again, as a
         deleted collection version's do (Collection.delete). Once the delete commits, they are. A version's delete
         cascades to its expansions without this, as Collection.delete reindexes theirs.
+        Its row is locked before its members are read. A member that joins commits its foreign key check under a lock
+        on that row, so it either joined before the read or, once the delete commits, fails to join.
         """
-        concept_ids = set(
-            Expansion.concepts.through.objects.filter(expansion_id=self.id).values_list('concept_id', flat=True))
-        mapping_ids = set(
-            Expansion.mappings.through.objects.filter(expansion_id=self.id).values_list('mapping_id', flat=True))
-        collection_version = self.collection_version
-        user = get(collection_version, 'head.updated_by') or collection_version.updated_by
-        try:
-            return super().delete(*args, **kwargs)
-        finally:  # a rollback drops this
-            transaction.on_commit(
-                lambda: collection_version.queue_children_reindex(concept_ids, mapping_ids, user), robust=True)
+        with transaction.atomic():
+            list(Expansion.objects.select_for_update().filter(id=self.id).values_list('id', flat=True))
+            concept_ids = set(
+                Expansion.concepts.through.objects.filter(expansion_id=self.id).values_list('concept_id', flat=True))
+            mapping_ids = set(
+                Expansion.mappings.through.objects.filter(expansion_id=self.id).values_list('mapping_id', flat=True))
+            collection_version = self.collection_version
+            user = get(collection_version, 'head.updated_by') or collection_version.updated_by
+            try:
+                return super().delete(*args, **kwargs)
+            finally:  # a rollback drops this
+                transaction.on_commit(
+                    lambda: collection_version.queue_children_reindex(concept_ids, mapping_ids, user), robust=True)
     evaluated_source_versions = models.ManyToManyField(
         'sources.Source', related_name='expansions_evaluated_source_versions_set')
     unresolved_repo_versions = ArrayField(models.JSONField(), default=list, null=True, blank=True)

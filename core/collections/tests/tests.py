@@ -10142,3 +10142,56 @@ class ExpansionPinsTest(OCLTestCase):
         version.refresh_from_db()
         self.assertEqual(version.name, 'edited meanwhile')
         self.assertEqual(version.expansion_uri, version.uri + 'expansions/e1/')
+
+
+class ExpansionDeleteConcurrencyTest(OCLAPITransactionTestCase):
+    """A member joining an expansion while it's deleted, on separate connections. One test per class, as a transaction
+    test's flush removes the fixtures."""
+
+    @patch('core.common.models.batch_index_resources')
+    def test_a_member_joining_after_the_delete_reads_members_fails_to_join(self, batch_index_resources_mock):  # pylint: disable=too-many-locals
+        source = OrganizationSourceFactory()
+        member, joining = ConceptFactory(parent=source), ConceptFactory(parent=source)
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        expansion.concepts.add(member)
+        head = Collection.head
+        members_read, delete_may_go_on = threading.Event(), threading.Event()
+        errors = {}
+
+        def head_once_members_are_read(version):  # read by Expansion.delete between its members and its delete
+            members_read.set()
+            delete_may_go_on.wait(30)
+            return head.fget(version)
+
+        def delete():
+            try:
+                Expansion.objects.get(id=expansion.id).delete()
+            finally:
+                connection.close()
+
+        def join():
+            try:
+                with transaction.atomic():
+                    Expansion.concepts.through.objects.create(expansion_id=expansion.id, concept_id=joining.id)
+            except IntegrityError as ex:
+                errors['join'] = ex
+            finally:
+                connection.close()
+
+        with patch.object(Collection, 'head', property(head_once_members_are_read)):
+            deleting = threading.Thread(target=delete, daemon=True)
+            deleting.start()
+            self.assertTrue(members_read.wait(30))
+            joining_thread = threading.Thread(target=join, daemon=True)
+            joining_thread.start()
+            joining_thread.join(timeout=1)
+            self.assertTrue(joining_thread.is_alive())  # it can't commit while the delete holds the expansion's row
+            delete_may_go_on.set()
+            for thread in (deleting, joining_thread):
+                thread.join(timeout=30)
+            self.assertFalse(deleting.is_alive() or joining_thread.is_alive())
+
+        self.assertFalse(Expansion.objects.filter(id=expansion.id).exists())
+        self.assertIsInstance(errors.get('join'), IntegrityError)  # its expansion is gone by then
+        self.assertFalse(Expansion.concepts.through.objects.filter(concept_id=joining.id).exists())
+        batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [member.id]})

@@ -264,20 +264,15 @@ def handle_m2m_changed(app_name, model_name, instance_id, action):
             __handle_pre_delete(instance)
 
 
-@app.task(
-    bind=True, ignore_result=True, autoretry_for=(Exception, WorkerLostError, ), retry_backoff=True,
-    retry_backoff_max=600, max_retries=5, acks_late=True, reject_on_worker_lost=True
-)
-def delete_search_documents(self, app_label, model_name, ids):
-    """Deletes the search documents of deleted rows once their delete has committed (SearchDocumentDeletes). Retried
-    with backoff; the last failure goes to Errbit with the ids"""
-    from core.common.models import SearchDocumentDeletes
-    try:
-        SearchDocumentDeletes.delete(app_label, model_name, ids)
-    except Exception as ex:
-        if self.request.retries >= self.max_retries:
-            SearchDocumentDeletes.report(app_label, model_name, ids, ex)
-        raise
+@app.task(ignore_result=True, base=OneQueuedCopyTask)
+def delete_search_documents():
+    """
+    Deletes the search documents of deleted rows, as their deletes recorded them (SearchDocumentDelete.drain). Queued
+    once a delete commits, and by beat every few minutes for what failed or was never queued. While one copy waits to
+    run, the next ones aren't queued; copies that run at once each skip the rows another holds.
+    """
+    from core.common.models import SearchDocumentDelete
+    return SearchDocumentDelete.drain()
 
 
 @app.task(ignore_result=True)

@@ -2568,86 +2568,132 @@ def on_commit_reaching_write(instance, send):
     connection.on_commit(call, robust=connection.in_atomic_block)
 
 
-class SearchDocumentDeletes:
+class SearchDocumentDelete(models.Model):
     """
-    The search documents of the rows a transaction deletes, deleted once it commits: a rolled back delete keeps its
-    documents, and no document goes while its row is still there. Kept per thread and database, by model, then sent
-    to the indexing queue CHUNK_SIZE ids a task, which retries; a chunk that can't be queued is deleted at once.
-    Whatever still fails goes to Errbit with its ids. One commit hook a transaction: Django runs its hooks in a list
-    it pops from the front, so one a row would make a source's delete quadratic.
+    A deleted row whose search documents are still to be deleted. Written in the delete's own transaction, so a
+    committed delete can't lose its documents' cleanup, even if its process ends right after, and a rolled back one
+    leaves none. drain() deletes the documents and then the rows: queued once the delete commits, and every few
+    minutes by beat for what that missed. A row ES fails stays, counted in attempts, for the next drain.
+    One commit hook a transaction, not one a row: Django pops its hooks from the front of a list.
     """
+    class Meta:
+        db_table = 'search_document_deletes'
+
+    id = models.BigAutoField(primary_key=True)
+    app_label = models.CharField(max_length=100)
+    model_name = models.CharField(max_length=100)
+    resource_id = models.BigIntegerField()
+    attempts = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
     CHUNK_SIZE = 1000
+    MAX_REPORTED_IDS = 20
     _local = threading.local()
 
     @classmethod
-    def get_state(cls, using):
-        """{'ids': {(app_label, model_name): set of ids}, 'hooks': the commit hook list its flush is in, or None}"""
-        if not hasattr(cls._local, 'states'):
-            cls._local.states = {}
-        return cls._local.states.setdefault(using, {'ids': {}, 'hooks': None})
+    def get_queued_hooks(cls):
+        """{database: the commit hook list a drain is queued from}; Django swaps it on commit and rollback"""
+        if not hasattr(cls._local, 'hooks'):
+            cls._local.hooks = {}
+        return cls._local.hooks
 
     @classmethod
     def add(cls, instance):
         using = instance._state.db or 'default'  # pylint: disable=protected-access
-        state = cls.get_state(using)
         meta = instance._meta  # pylint: disable=protected-access
-        state['ids'].setdefault((meta.app_label, meta.model_name), set()).add(instance.pk)
-        # Django swaps the list on commit, rollback and savepoint rollback, so a new one needs its own flush. Left
-        # from a rollback, ids are checked against the database before their documents go
+        cls.objects.using(using).create(app_label=meta.app_label, model_name=meta.model_name, resource_id=instance.pk)
         connection = transaction.get_connection(using)
-        if state['hooks'] is not connection.run_on_commit:
-            state['hooks'] = connection.run_on_commit
-            connection.on_commit(lambda: cls.flush(using), robust=True)
+        hooks = cls.get_queued_hooks()
+        if hooks.get(using) is not connection.run_on_commit:
+            hooks[using] = connection.run_on_commit
+            connection.on_commit(lambda: cls.queue_drain(using), robust=True)
 
     @classmethod
-    def flush(cls, using):
+    def queue_drain(cls, using):
         from core.common.tasks import delete_search_documents
-        state = cls.get_state(using)
-        pending, state['ids'], state['hooks'] = state['ids'], {}, None
-        for (app_label, model_name), ids in pending.items():
-            for chunk in chunks(sorted(ids), cls.CHUNK_SIZE):
-                try:
-                    delete_search_documents.apply_async((app_label, model_name, chunk), queue='indexing')
-                except Exception:  # pylint: disable=broad-except
-                    cls.delete_or_report(app_label, model_name, chunk)
+        cls.get_queued_hooks().pop(using, None)
+        try:
+            delete_search_documents.apply_async(queue='indexing')
+        except Exception as ex:  # pylint: disable=broad-except
+            logger.warning('Could not queue the search document deletes, beat drains them: %s', ex)
 
     @classmethod
-    def delete_or_report(cls, app_label, model_name, ids):
-        try:
-            cls.delete(app_label, model_name, ids)
-        except Exception as ex:  # pylint: disable=broad-except
-            cls.report(app_label, model_name, ids, ex)
+    def drain(cls):
+        """
+        Every pending row, CHUNK_SIZE at a time, each chunk in a transaction that skips rows another drain holds. Rows
+        whose documents are gone (or ES never had) are deleted; the rest count an attempt and go to Errbit. A request
+        ES fails as a whole ends the run. Returns {'deleted': n, 'failed': n}.
+        """
+        summary = {'deleted': 0, 'failed': 0}
+        last_id = 0
+        while True:
+            with transaction.atomic():
+                rows = list(cls.objects.select_for_update(skip_locked=True).filter(
+                    id__gt=last_id).order_by('id')[:cls.CHUNK_SIZE])
+                if not rows:
+                    return summary
+                last_id = rows[-1].id
+                try:
+                    failed, error = cls.delete_documents(rows), None
+                except Exception as ex:  # pylint: disable=broad-except
+                    failed, error = rows, ex
+                failed_ids = {row.id for row in failed}
+                cls.objects.filter(id__in=[row.id for row in rows if row.id not in failed_ids]).delete()
+                if failed:
+                    cls.objects.filter(id__in=failed_ids).update(attempts=F('attempts') + 1)
+                    cls.report(failed, error)
+            summary['deleted'] += len(rows) - len(failed)
+            summary['failed'] += len(failed)
+            if error:
+                return summary
+
+    @classmethod
+    def delete_documents(cls, rows):
+        """Deletes these rows' documents. Returns the rows ES failed for, but not one whose document it didn't have.
+        Raises what fails a request as a whole."""
+        from django.apps import apps
+        by_model = {}
+        for row in rows:
+            by_model.setdefault((row.app_label, row.model_name), {})[row.resource_id] = row
+        failed = []
+        for (app_label, model_name), model_rows in by_model.items():
+            failed_ids = set()
+            for document in registry.get_documents([apps.get_model(app_label, model_name)]):
+                if not document.django.ignore_signals:
+                    failed_ids |= cls.delete_from(document, sorted(model_rows))
+            failed += [model_rows[_id] for _id in sorted(failed_ids) if _id in model_rows]
+        return failed
 
     @staticmethod
-    def report(app_label, model_name, ids, ex):
-        message = (f'Search documents of {len(ids)} deleted {app_label}.{model_name} row(s) could not be deleted, '
-                   f'ids: {ids}: {BatchIndexRun.describe(ex)}')
+    def delete_from(document, ids):
+        """Deletes these documents from its index. Returns the ids ES failed to delete, not one it didn't have"""
+        doc = document()
+        index_name = doc._index._name  # pylint: disable=protected-access
+        try:
+            BatchIndexRun.bulk(
+                doc, ({'_op_type': 'delete', '_index': index_name, '_id': _id} for _id in ids), parallel=False,
+                refresh=doc.django.auto_refresh)
+        except BulkIndexError as ex:
+            failed = set()
+            for error in ex.errors:
+                details = BatchIndexRun.get_error_details(error)
+                if details['status'] == 404:
+                    continue
+                if details['id'] is None:  # can't tell which: every one counts
+                    return set(ids)
+                failed.add(int(details['id']))
+            return failed
+        return set()
+
+    @classmethod
+    def report(cls, rows, error=None):
+        ids = [f'{row.app_label}.{row.model_name}:{row.resource_id}' for row in rows[:cls.MAX_REPORTED_IDS]]
+        message = (f'Search documents of {len(rows)} deleted row(s) could not be deleted, after up to '
+                   f'{max(row.attempts for row in rows) + 1} attempt(s), first {len(ids)}: {ids}')
+        if error:
+            message += f': {BatchIndexRun.describe(error)}'
         logger.error(message)
         ERRBIT_LOGGER.log(BatchIndexingError(message))
-
-    @staticmethod
-    def delete(app_label, model_name, ids):
-        """Deletes the documents of the rows among `ids` that are gone. Raises BulkIndexError for any that ES failed to
-        delete, but not for one it didn't have."""
-        from django.apps import apps
-        model = apps.get_model(app_label, model_name)
-        manager = model._base_manager  # pylint: disable=protected-access
-        kept = set(manager.filter(id__in=ids).values_list('id', flat=True))
-        gone = [_id for _id in ids if _id not in kept]
-        if not gone:
-            return
-        for document in registry.get_documents([model]):
-            if document.django.ignore_signals:
-                continue
-            doc = document()
-            index_name = doc._index._name  # pylint: disable=protected-access
-            actions = ({'_op_type': 'delete', '_index': index_name, '_id': _id} for _id in gone)
-            try:
-                BatchIndexRun.bulk(doc, actions, parallel=False, refresh=doc.django.auto_refresh)
-            except BulkIndexError as ex:
-                errors = [error for error in ex.errors if BatchIndexRun.get_error_details(error)['status'] != 404]
-                if errors:
-                    raise BulkIndexError(f'{len(errors)} document(s) failed to delete.', errors) from ex
 
 
 class CelerySignalProcessor(RealTimeSignalProcessor):
@@ -2675,10 +2721,10 @@ class CelerySignalProcessor(RealTimeSignalProcessor):
                     (instance.app_name, instance.model_name, instance.id, action), queue='indexing', permanent=False)
 
     def handle_delete(self, sender, instance, **kwargs):
-        """Deletes the row's documents once the delete commits (SearchDocumentDeletes), not at once inside it"""
+        """Deletes the row's documents once the delete commits (SearchDocumentDelete), not at once inside it"""
         if is_refusing() or instance.__class__ not in registry.get_models() or not DEDConfig.autosync_enabled():
             return
         if get(settings, 'TEST_MODE', False):
             super().handle_delete(sender, instance, **kwargs)
         else:
-            SearchDocumentDeletes.add(instance)
+            SearchDocumentDelete.add(instance)

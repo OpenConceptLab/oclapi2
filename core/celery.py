@@ -51,6 +51,10 @@ app.conf.CELERYBEAT_SCHEDULE = {
         # dropped if the indexing workers can't start it before the next one is sent, so they don't pile up
         'options': {'expire_seconds': 9 * 60},
     },
+    'delete-search-documents': {  # what a delete's own drain missed: ES failed, or it was never queued
+        'task': 'core.common.tasks.delete_search_documents',
+        'schedule': timedelta(minutes=5),
+    },
     'sync-keycloak-groups': {
         'task': 'core.common.tasks.sync_keycloak_groups',
         'schedule': timedelta(minutes=15),
