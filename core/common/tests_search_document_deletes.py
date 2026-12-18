@@ -79,11 +79,12 @@ class SearchDocumentDeleteTest(OCLTestCase):
     @patch(QUEUE)
     def test_a_rolled_back_delete_records_nothing(self, queue):
         concept = ConceptFactory()
+        concept_ids = rows_of([concept])  # before the delete takes them
 
         with override_settings(**DEPLOYED), self.captureOnCommitCallbacks(execute=True) as callbacks:
             with self.assertRaises(IntegrityError), transaction.atomic():
                 Concept.objects.filter(id=concept.id).delete()
-                self.assertEqual(recorded(), rows_of([concept]))
+                self.assertEqual(recorded(), concept_ids)
                 raise IntegrityError()
 
         self.assertEqual(drain_hooks(callbacks), [])
@@ -165,6 +166,31 @@ class SearchDocumentDeleteTest(OCLTestCase):
             [(1, 1), (2, 1), (3, 0)])
         errbit.log.assert_called_once()
         self.assertIn('ES is down', logs.output[0])
+
+    @patch('core.common.models.ERRBIT_LOGGER')
+    def test_a_failure_of_one_model_or_index_leaves_the_rest_to_drain(self, errbit):
+        record(1, 2, app_label='concepts', model_name='gone')  # a model no longer there: it fails every time
+        record(3)
+        record(7, app_label='mappings', model_name='mapping')
+
+        def fail(ids):
+            if ids == [7]:
+                raise ValueError('mappings index refused it')
+        bulk = Bulk(fail)
+
+        for attempt in (1, 2):  # each run starts over, and still gets past the failing chunk
+            with patch(BULK, side_effect=bulk), patch.object(SearchDocumentDelete, 'CHUNK_SIZE', 2), \
+                    self.assertLogs('oclapi', 'ERROR') as logs:
+                self.assertEqual(
+                    SearchDocumentDelete.drain(), {'deleted': 1 if attempt == 1 else 0, 'failed': 3})
+            self.assertEqual(len(logs.output), 2)  # each failing chunk
+
+        self.assertEqual(
+            list(SearchDocumentDelete.objects.order_by('id').values_list('model_name', 'resource_id', 'attempts')),
+            [('gone', 1, 2), ('gone', 2, 2), ('mapping', 7, 2)])
+        self.assertEqual(bulk.requests[0][:2], ('concepts', [3]))  # the healthy row behind the failing ones
+        self.assertEqual(errbit.log.call_count, 4)
+        self.assertIn('mappings index refused it', str(errbit.log.call_args_list[1][0][0]))
 
     def test_the_task_drains_and_beat_sends_it(self):
         with patch.object(SearchDocumentDelete, 'drain', return_value={'deleted': 1, 'failed': 0}) as drain:

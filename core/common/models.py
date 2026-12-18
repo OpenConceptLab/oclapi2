@@ -2621,8 +2621,9 @@ class SearchDocumentDelete(models.Model):
     def drain(cls):
         """
         Every pending row, CHUNK_SIZE at a time, each chunk in a transaction that skips rows another drain holds. Rows
-        whose documents are gone (or ES never had) are deleted; the rest count an attempt and go to Errbit. A request
-        ES fails as a whole ends the run. Returns {'deleted': n, 'failed': n}.
+        whose documents are gone (or ES never had) are deleted; the rest count an attempt and go to Errbit. A failure of
+        one model or index fails its rows only, so later ones still drain; ES unreachable or rejecting requests ends the
+        run. Returns {'deleted': n, 'failed': n}.
         """
         summary = {'deleted': 0, 'failed': 0}
         last_id = 0
@@ -2633,36 +2634,51 @@ class SearchDocumentDelete(models.Model):
                 if not rows:
                     return summary
                 last_id = rows[-1].id
+                unavailable = None
                 try:
-                    failed, error = cls.delete_documents(rows), None
+                    failed, errors = cls.delete_documents(rows)
                 except Exception as ex:  # pylint: disable=broad-except
-                    failed, error = rows, ex
+                    failed, errors, unavailable = rows, [ex], ex
                 failed_ids = {row.id for row in failed}
                 cls.objects.filter(id__in=[row.id for row in rows if row.id not in failed_ids]).delete()
                 if failed:
                     cls.objects.filter(id__in=failed_ids).update(attempts=F('attempts') + 1)
-                    cls.report(failed, error)
+                    cls.report(failed, errors)
             summary['deleted'] += len(rows) - len(failed)
             summary['failed'] += len(failed)
-            if error:
+            if unavailable:
                 return summary
 
     @classmethod
     def delete_documents(cls, rows):
-        """Deletes these rows' documents. Returns the rows ES failed for, but not one whose document it didn't have.
-        Raises what fails a request as a whole."""
+        """
+        Deletes these rows' documents. Returns the rows ES failed for, but not one whose document it didn't have, and
+        the errors that failed a model's rows as a whole. Raises what shows ES can't take requests now
+        (is_es_unavailable), which no later row would get past either.
+        """
         from django.apps import apps
         by_model = {}
         for row in rows:
             by_model.setdefault((row.app_label, row.model_name), {})[row.resource_id] = row
-        failed = []
+        failed, errors = [], []
         for (app_label, model_name), model_rows in by_model.items():
-            failed_ids = set()
-            for document in registry.get_documents([apps.get_model(app_label, model_name)]):
-                if not document.django.ignore_signals:
-                    failed_ids |= cls.delete_from(document, sorted(model_rows))
+            try:
+                failed_ids = set()
+                for document in registry.get_documents([apps.get_model(app_label, model_name)]):
+                    if not document.django.ignore_signals:
+                        failed_ids |= cls.delete_from(document, sorted(model_rows))
+            except Exception as ex:  # pylint: disable=broad-except
+                if cls.is_es_unavailable(ex):
+                    raise
+                failed_ids = set(model_rows)
+                errors.append(ex)
             failed += [model_rows[_id] for _id in sorted(failed_ids) if _id in model_rows]
-        return failed
+        return failed, errors
+
+    @staticmethod
+    def is_es_unavailable(ex):
+        """ES unreachable, or rejecting requests for now (overloaded, read-only)"""
+        return isinstance(ex, (TransportError, ConnectionError)) or BatchIndexRun.is_rejected(ex)
 
     @staticmethod
     def delete_from(document, ids):
@@ -2686,12 +2702,12 @@ class SearchDocumentDelete(models.Model):
         return set()
 
     @classmethod
-    def report(cls, rows, error=None):
+    def report(cls, rows, errors=()):
         ids = [f'{row.app_label}.{row.model_name}:{row.resource_id}' for row in rows[:cls.MAX_REPORTED_IDS]]
         message = (f'Search documents of {len(rows)} deleted row(s) could not be deleted, after up to '
                    f'{max(row.attempts for row in rows) + 1} attempt(s), first {len(ids)}: {ids}')
-        if error:
-            message += f': {BatchIndexRun.describe(error)}'
+        if errors:
+            message += ': ' + '; '.join(BatchIndexRun.describe(error) for error in errors[:3])
         logger.error(message)
         ERRBIT_LOGGER.log(BatchIndexingError(message))
 
