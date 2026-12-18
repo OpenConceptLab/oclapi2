@@ -157,13 +157,14 @@ def canonical_of(part):
 
 def is_genuine(entry, original, recorded):
     """
-    Whether what a stored import evaluated again for the request couldn't resolve (an entry, as its caller may read
-    it, and the `original`, as evaluated) is what stored $expand would answer so too: what the request's version
-    parameters caused there (a version none names exists, a failed version check), or what its stored expansion
-    `recorded` when it was built. Anything else it alone met is a version the request's caller isn't shown, answered as not found (ExpansionEvaluation.hides), or one
-    gone since: it leaves no trace, as stored $expand shows only what the caller is shown. One whose route the caller
-    can't view (no url left) leaves none either. The parameter is read from the original: OCL leaves it out for a caller
-    who can't view the version it names, and that one must answer as one that doesn't exist.
+    Whether what a stored import evaluated again for the request couldn't resolve (an entry, as its caller may read it,
+    and the `original`, as evaluated) is what stored $expand would answer so too: what the request's version parameters
+    caused there (a version none names exists, a failed version check), or what its stored expansion `recorded` when it
+    was built. Anything else it alone met is a version the request's caller isn't shown, answered as not found
+    (ExpansionEvaluation.hides), or one gone since: it leaves no trace, as stored $expand shows only what the caller is
+    shown. One whose route the caller can't view (no url left) leaves none either. The parameter is read from the
+    original: OCL leaves it out for a caller who can't view the version it names, and that one must answer as one that
+    doesn't exist.
     """
     def key(item):
         return item.get('type'), item.get('url'), item.get('version')
