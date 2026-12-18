@@ -100,11 +100,11 @@ def may_hold(expansion, references):
 
 class ReservedMembers:
     """One build's reserved codes (Expansion.reserved_codes): `from_scratch`, it starts from none, else from what the
-    expansion holds"""
+    expansion holds. `kept`: the build's MemberVersions"""
 
-    def __init__(self, expansion, evaluation, from_scratch=False):
+    def __init__(self, expansion, evaluation, kept, from_scratch=False):
         from core.collections.models import ExpansionParameters
-        self.expansion, self.evaluation = expansion, evaluation
+        self.expansion, self.evaluation, self.kept = expansion, evaluation, kept
         self.entries = [] if from_scratch else list(expansion.reserved_codes or [])
         self.versions_match = ExpansionParameters.versions_match(expansion.parameters)
         self.versions = {}  # source version id: the version, for its entries
@@ -119,8 +119,9 @@ class ReservedMembers:
 
     def reserves(self, version):
         """Whether a version's reserved code spaces count here: it has some that RE2 can run (read first, so a build
-        that meets none never asks the rules), under FHIR's rules"""
-        return bool(code_spaces(version)) and self.evaluation.fhir_rules
+        that meets none never asks the rules), under FHIR's rules, in an expansion built under them: one that wasn't has
+        none until it's rebuilt"""
+        return bool(code_spaces(version)) and self.evaluation.fhir_rules and self.kept.is_built_under
 
     @staticmethod
     def entry(version, code=None):
@@ -214,12 +215,11 @@ class ReservedMembers:
                     if space_of(version, code):
                         self.add(self.entry(version, code))
 
-    def take_saved(self, reference, versions, include, kept):
+    def take_saved(self, reference, versions, include):
         """A reference added to a default expansion that reads what was saved for it, which is concepts alone: what it
-        holds here, as take_codes and take_whole have it. One built without the rules (`kept`: the build's
-        MemberVersions) has none until it's rebuilt"""
-        if not ((any(map(self.reserves, versions)) if include else self.entries and self.evaluation.fhir_rules) and
-                kept.is_built_under):
+        holds here, as take_codes and take_whole have it"""
+        if not (any(map(self.reserves, versions)) if include else
+                self.entries and self.evaluation.fhir_rules and self.kept.is_built_under):
             return
         self.take_whole(reference, versions, include)
         if not reference.is_plain_code_reference:
