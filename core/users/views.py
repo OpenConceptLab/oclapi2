@@ -75,33 +75,6 @@ class OIDCodeExchangeView(APIView):
             OpenIDAuthService.exchange_code_for_token(code, redirect_uri, client_id, client_secret, code_verifier))
 
 
-# This API is only to migrate users from Django to OID, requires OID admin credentials in payload
-class SSOMigrateView(APIView):  # pragma: no cover
-    permission_classes = (AllowAny, )
-
-    def get_throttles(self):
-        return ThrottleUtil.get_throttles_by_user_plan(self.request.user)
-
-    def get_object(self):
-        username = self.kwargs.get('user')
-        user = UserProfile.objects.filter(username=username).first()
-        if not user:
-            raise Http404()
-        return user
-
-    def post(self, request, **kwargs):  # pylint: disable=unused-argument
-        username = request.data.get('username')
-        password = request.data.get('password')
-        if not username or not password:
-            return Response(
-                {'error': 'keycloak admin username/password are required'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        user = self.get_object()
-        result = OpenIDAuthService.add_user(user=user, username=username, password=password)
-        return Response(result)
-
-
 class TokenExchangeView(APIView):
     permission_classes = (IsAuthenticated, )
 

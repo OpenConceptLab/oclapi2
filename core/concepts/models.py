@@ -335,6 +335,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         'updated_by': {'sortable': False, 'filterable': False, 'facet': True},
         'is_latest_version': {'sortable': False, 'filterable': True},
         'is_in_latest_source_version': {'sortable': False, 'filterable': True},
+        'verified': {'sortable': False, 'filterable': True, 'facet': True},
         'concept_class': {
             'sortable': True, 'filterable': True, 'facet': True, 'exact': False,
             'facet_field': 'concept_class_text.keyword'
@@ -1487,6 +1488,43 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
             ).exclude(id=F('versioned_object_id')).order_by('versioned_object_id', '-created_at').distinct(
                 'versioned_object_id').values_list('id', flat=True))
         return ids
+
+    def get_same_content_ids(self):
+        """This concept's rows with its content: itself, and for HEAD or the latest version, both of them."""
+        return Concept.get_level_hierarchy_ids([self])
+
+    def get_collection_versions_holding(  # pylint: disable=too-many-arguments
+            self, user, owner_filters=None, released=None, any_version=False, annotate=True):
+        """
+        The collection versions `user` can view whose default expansion holds this concept's content
+        (get_same_content_ids), or with any_version any row of it. An expansion a version no longer uses isn't its
+        content. owner_filters narrows them to an owner (None: every owner); released keeps released versions, or
+        unreleased ones and HEAD. With annotate, each carries concept_version_url, the uri of the row it holds (one
+        with this content if it holds several, else the newest).
+        """
+        from core.collections.models import Collection, Expansion
+        same_ids = self.get_same_content_ids()
+        held_ids = same_ids
+        if any_version:  # this content's rows, and the other rows still active: a deleted version can't be opened
+            held_ids = list(same_ids | set(Concept.objects.filter(
+                versioned_object_id=self.versioned_object_id, is_active=True).values_list('id', flat=True)))
+        held_rows = Expansion.concepts.through.objects.filter(concept_id__in=held_ids)
+        # from the rows held to their expansions: a join on the expansion's version and uri together is misestimated
+        default_expansion = Expansion.objects.filter(
+            collection_version_id=OuterRef('id'), uri=OuterRef('expansion_uri'),
+            id__in=held_rows.values('expansion_id'))
+        held = held_rows.filter(
+            expansion__collection_version_id=OuterRef('id'), expansion__uri=OuterRef('expansion_uri')
+        ).order_by(
+            models.Case(models.When(concept_id__in=same_ids, then=0), default=1), '-concept_id'
+        ).values('concept__uri')[:1]
+        queryset = Collection.objects.filter(Exists(default_expansion), **(owner_filters or {}))
+        if annotate:  # a CSV export writes values(), which can't carry annotations
+            queryset = queryset.select_related('organization', 'user').annotate(concept_version_url=Subquery(held))
+        if released is not None:
+            is_released = Q(released=True) & ~Q(version=HEAD)
+            queryset = queryset.filter(is_released if released else ~is_released)
+        return Collection.get_viewable(queryset, user)
 
     def get_hierarchy_related_queryset(self, relation):
         """

@@ -319,6 +319,12 @@ class RequesterVersionsMixin:
         return get(obj.get_latest_viewable_release(self.get_requester()), 'version') if (
             self.include_latest_released_version and obj.is_head) else None
 
+    def get_verified(self, obj):
+        """Whether the version latest_released_version names has a verification record."""
+        if not (self.include_latest_released_version and obj.is_head):
+            return None
+        return bool(get(obj.get_latest_viewable_release(self.get_requester()), 'verification'))
+
     def get_versions(self, obj):
         return obj.get_viewable_versions(self.get_requester()).count()
 
