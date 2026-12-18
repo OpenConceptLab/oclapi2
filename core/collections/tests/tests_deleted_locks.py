@@ -2,7 +2,7 @@ from mock import patch, Mock
 
 from core.collections.health import UNHEALTHY
 from core.collections.models import Expansion
-from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
+from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, parameters_from_head
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tasks import seed_children_to_new_version
 from core.common.tests import OCLTestCase
@@ -174,18 +174,17 @@ class DeletedLockTest(OCLTestCase):
         self.assertEqual(self.recorded(self.expansion), [])
 
     @patch('core.common.tasks.export_collection')
-    def test_a_version_created_with_lock_keeps_heads_record_and_latest_does_not(self, _):
+    def test_a_version_created_with_parameters_from_head_reports_heads_deleted_lock_as_unresolved(self, _):
         self.expansion.evaluated_source_versions.add(self.v1)
         self.v1.delete()
-        locked = OrganizationCollectionFactory(
+        version = OrganizationCollectionFactory(
             organization=self.collection.organization, mnemonic=self.collection.mnemonic, version='v1')
-        latest = OrganizationCollectionFactory(
-            organization=self.collection.organization, mnemonic=self.collection.mnemonic, version='v2')
 
-        seed_children_to_new_version('collection', locked.id, False, expansion='lock')  # pylint: disable=no-value-for-parameter
-        seed_children_to_new_version('collection', latest.id, False, expansion='latest')  # pylint: disable=no-value-for-parameter
+        seed_children_to_new_version('collection', version.id, False, expansion=parameters_from_head(version))  # pylint: disable=no-value-for-parameter
 
-        locked.refresh_from_db()
-        latest.refresh_from_db()
-        self.assertEqual([entry['url'] for entry in self.recorded(locked.expansion)], [self.v1.uri])
-        self.assertEqual(self.recorded(latest.expansion), [])
+        version.refresh_from_db()
+        entry = f'{self.source.uri}|v1'
+        self.assertEqual(version.expansion.parameters, {'system-version': entry})
+        unresolved = {'url': entry, 'type': Expansion.SYSTEM_VERSION_UNRESOLVED_TYPE}
+        self.assertIn(unresolved, version.expansion.unresolved_repo_versions)
+        self.assertEqual(self.recorded(version.expansion), [])

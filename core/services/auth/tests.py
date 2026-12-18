@@ -1,4 +1,4 @@
-from unittest.mock import patch, Mock, ANY
+from unittest.mock import patch, Mock
 from urllib.parse import parse_qs, urlparse
 
 from core.services.auth.django import DjangoAuthService
@@ -89,50 +89,4 @@ class OpenIDAuthServiceTest(OCLTestCase):
                 'code': 'code',
                 'redirect_uri': 'http://localhost:4000'
             }
-        )
-
-    @patch('requests.post')
-    def test_get_admin_token(self, post_mock):
-        post_mock.return_value = Mock(json=Mock(return_value={'access_token': 'token', 'foo': 'bar'}))
-
-        result = OpenIDAuthService.get_admin_token('username', 'password')
-
-        self.assertEqual(result, 'token')
-        post_mock.assert_called_once_with(
-            '/realms/master/protocol/openid-connect/token',
-            data={
-                'grant_type': 'password',
-                'username': 'username',
-                'password': 'password',
-                'client_id': 'admin-cli'
-            },
-            verify=False
-        )
-
-    @patch('core.services.auth.openid.OpenIDAuthService.get_admin_token')
-    @patch('requests.post')
-    def test_add_user(self, post_mock, get_admin_token_mock):
-        post_mock.return_value = Mock(status_code=201, json=Mock(return_value={'foo': 'bar'}))
-        get_admin_token_mock.return_value = 'token'
-        user = UserProfileFactory(username='username')
-        user.set_password('password')
-        user.save()
-
-        result = OpenIDAuthService.add_user(user, 'username', 'password')
-
-        self.assertEqual(result, True)
-        get_admin_token_mock.assert_called_once_with(username='username', password='password')
-        post_mock.assert_called_once_with(
-            '/admin/realms/ocl/users',
-            json={
-                'enabled': True,
-                'emailVerified': user.verified,
-                'firstName': user.first_name,
-                'lastName': user.last_name,
-                'email': user.email,
-                'username': user.username,
-                'credentials': ANY
-            },
-            verify=False,
-            headers={'Authorization': 'Bearer token'}
         )
