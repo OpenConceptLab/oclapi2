@@ -50,7 +50,7 @@ import uuid
 from collections import namedtuple
 from functools import cached_property, cmp_to_key
 
-from core.collections.constants import UNRESOLVED_FILTER_TYPE, VERSION_CHECK_FAILED_TYPE
+from core.collections.constants import DEFAULT_VALUESET_VERSION, UNRESOLVED_FILTER_TYPE, VERSION_CHECK_FAILED_TYPE
 from core.collections.models import Collection
 from core.fhir.engine import messages
 from core.fhir.engine.api import CONCEPT_PROPERTIES
@@ -158,8 +158,10 @@ def is_genuine(entry, original, recorded, imports):
         return item.get('type'), item.get('url'), item.get('version')
 
     parameter = imports.originals.get(original.get('parameter'), original.get('parameter'))
+    is_asked = any(parameter in entries for name, entries in imports.parameters.items()
+                   if (name == DEFAULT_VALUESET_VERSION) == (entry.get('type') == 'reference.valueset'))
     return bool(entry.get('url')) and bool(
-        imports.is_own_rule(original, parameter) or entry.get('type') == VERSION_CHECK_FAILED_TYPE or
+        is_asked or entry.get('type') == VERSION_CHECK_FAILED_TYPE or
         key(entry) in {key(item) for item in recorded or []})
 
 
