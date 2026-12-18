@@ -50,6 +50,7 @@ class EditsTestMixin(MemberVersionsTestMixin):
         self.user = UserProfile.objects.get(username='ocladmin')
         # the default expansion as OCL makes it: an add to it reads what was saved for the references
         self.expansion.mnemonic = self.expansion.auto_generated_mnemonic
+        self.expansion.is_automatic = True  # recorded, so the version parameters some tests give keep it so
         self.expansion.save()
         self.collection.expansion_uri = self.expansion.uri
         self.collection.save()
