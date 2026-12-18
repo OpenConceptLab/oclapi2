@@ -4568,7 +4568,7 @@ class ConceptParentsViewTest(OCLAPITestCase):
         self.assertEqual(len(response.data), 2)
         self.assertEqual(
             sorted([data['url'] for data in response.data]),
-            [parent_concept1.uri, parent_concept2.uri]
+            sorted([parent_concept1.uri, parent_concept2.uri])
         )
 
         response = self.client.get(parent_concept1.url + 'parents/')
@@ -4630,7 +4630,7 @@ class ConceptChildrenViewTest(OCLAPITestCase):
         self.assertEqual(len(response.data), 2)
         self.assertEqual(
             sorted([data['url'] for data in response.data]),
-            [child_concept1.uri, child_concept2.uri]
+            sorted([child_concept1.uri, child_concept2.uri])
         )
 
         response = self.client.get(child_concept1.url + 'children/')
