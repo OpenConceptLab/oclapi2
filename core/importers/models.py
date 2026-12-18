@@ -5,6 +5,7 @@ from collections import deque
 from datetime import datetime, timedelta, timezone as dt_timezone
 
 from celery import group
+from celery.states import PENDING
 from celery.utils.log import get_task_logger
 
 from django.conf import settings
@@ -23,7 +24,7 @@ from core.capabilities.writes import BatchWriteRefusals, get_own_write_action, g
 from core.celery import app
 from core.collections.models import Collection
 from core.common import ERRBIT_LOGGER
-from core.common.constants import HEAD, ALL, INDEX_BATCH_SIZE
+from core.common.constants import HEAD, ALL, INDEX_BATCH_SIZE, BULK_INDEXING_PRIORITY
 from core.common.exceptions import Http400
 from core.common.models import BatchIndexRun
 from core.common.tasks import bulk_import_parts_inline, delete_organization, batch_index_resources, \
@@ -1398,9 +1399,11 @@ class ImportIndexer:
         for resource in ('concept', 'mapping'):
             for chunk in chunks(sorted(self.ids[resource]), self.CHUNK_SIZE):
                 batch_index_resources.apply_async(
-                    (resource, {'id__in': chunk}, True, False), queue='indexing', permanent=False)
+                    (resource, {'id__in': chunk}, True, False), queue='indexing', permanent=False,
+                    priority=BULK_INDEXING_PRIORITY)
         for chunk in chunks(sorted(self.get_mapped_concept_ids() - self.ids['concept']), self.CHUNK_SIZE):
-            index_concepts_mapped_codes.apply_async((chunk,), queue='indexing', permanent=False)
+            index_concepts_mapped_codes.apply_async(
+                (chunk,), queue='indexing', permanent=False, priority=BULK_INDEXING_PRIORITY)
 
     @property
     def deferred_superseded_ids(self):
@@ -2374,13 +2377,33 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
         has_delete_action = not is_child and any(line.get('__action') == 'DELETE' for line in part_list)
         chunked_lists = [part_list] if has_delete_action else compact(
             self.chunker_list(part_list, self.parallel, is_child))
+        part_ids = [str(uuid.uuid4()) for _ in chunked_lists]
+        # recorded before they're sent: while they wait, the import still has them to finish (children_still_playing)
+        self.record_parts(part_ids)
         jobs = group(
-            bulk_import_parts_inline.s(_list, self.username, self.update_if_exists, self.index, self.isolated_version)
-            for _list in chunked_lists
+            bulk_import_parts_inline.s(
+                _list, self.username, self.update_if_exists, self.index, self.isolated_version).set(task_id=part_id)
+            for _list, part_id in zip(chunked_lists, part_ids)
         )
-        group_result = jobs.apply_async(queue='concurrent')
+        try:
+            group_result = jobs.apply_async(queue='concurrent')
+        except Exception:
+            self.forget_parts(part_ids)
+            raise
         self.groups.append(group_result)
         self.tasks += group_result.results
-        self.task.children += list({task.task_id for task in self.tasks})
-        self.task.children = list(set(self.task.children))
+
+    PART_TASK_NAME = 'core.common.tasks.bulk_import_parts_inline'
+
+    def record_parts(self, part_ids):
+        Task.objects.bulk_create([
+            # internal, as a part's row was before: not the importer's to list or cancel
+            Task(id=part_id, name=self.PART_TASK_NAME, state=PENDING, queue='concurrent') for part_id in part_ids
+        ])
+        self.task.children = list(set((self.task.children or []) + part_ids))
+        self.task.save()
+
+    def forget_parts(self, part_ids):
+        Task.objects.filter(id__in=part_ids).delete()
+        self.task.children = [child for child in self.task.children if child not in part_ids]
         self.task.save()

@@ -18,7 +18,7 @@ from pydash import get, compact
 
 from core.collections.constants import HEALTH_RELEVANT_VERSION_FIELDS
 from core.common.checksums import VersionCompareMixin
-from core.common.constants import HEAD, LATEST, VERSION_UNCOPYABLE_EXTRAS
+from core.common.constants import HEAD, LATEST, VERSION_UNCOPYABLE_EXTRAS, BULK_INDEXING_PRIORITY
 from core.common.fields import URIField
 from core.common.models import ConceptContainerModel, on_commit_reaching_write
 from core.common.tasks import update_mappings_source, index_source_concepts, index_source_mappings, \
@@ -88,6 +88,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         'external_id': {'sortable': False, 'filterable': True, 'facet': False, 'exact': True},
         'match_algorithm': {'sortable': False, 'filterable': True, 'facet': True, 'exact': False},
         'retired': {'sortable': False, 'filterable': True, 'facet': True},
+        'verified': {'sortable': False, 'filterable': True, 'facet': True},
     }
 
     class Meta:
@@ -415,7 +416,8 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             task = Task.new(queue='indexing', user=self.updated_by, name=index_dropped_source_children.name,
                             args=args)
             try:
-                index_dropped_source_children.apply_async(args, task_id=task.id, queue='indexing', persist_args=True)
+                index_dropped_source_children.apply_async(
+                    args, task_id=task.id, queue='indexing', persist_args=True, priority=BULK_INDEXING_PRIORITY)
             except Exception as ex:  # pylint: disable=broad-except
                 task.state = FAILURE
                 task.finished_at = timezone.now()
@@ -808,6 +810,24 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
 
             if latest_released:
                 latest_released.index_children_async(user, {'is_in_latest_source_version': True})
+
+    def index_concepts_verified(self, was_verified, user=None):
+        """
+        The latest release's concepts carry its verified flag in search (ocl_issues#3027): setting or clearing its
+        record rewrites it, with their release flag (with_verified). Another release's record changes nothing there
+        until it becomes the latest.
+        """
+        if bool(self.verification) != was_verified and not self.is_head and self.is_latest_released:
+            self.index_concepts_async(user or self.updated_by, {'is_in_latest_source_version': True})
+
+    def with_verified(self, partial_doc):
+        """
+        A write of the release flag to concepts with their verified flag beside it: in the latest release, and that
+        release has a record. Read as the write runs, so one queued before a later edit can't bring an older record
+        back (ocl_issues#3027).
+        """
+        flag = get(partial_doc, 'is_in_latest_source_version')
+        return partial_doc if flag is None else {**partial_doc, 'verified': bool(flag and self.verification)}
 
     def seed_concepts(self, index=True):
         head = self.head

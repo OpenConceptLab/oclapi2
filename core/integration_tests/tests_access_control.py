@@ -223,7 +223,8 @@ class OrganizationLogoAccessTest(AccessTestMixin, OCLAPITestCase):
     def test_staff_can_upload(self):
         self.assert_uploaded(self.upload(self.staff))
 
-    def test_delete_clears_logo_only(self):
+    @patch('core.services.storages.cloud.aws.S3.remove')
+    def test_delete_clears_logo_only(self, remove_mock):
         for user, status_code in [(None, 401), (self.outsider, 403), (self.member, 403)]:
             self.org.logo_path = f'orgs/{self.org.mnemonic}/logo.png'
             self.org.save()
@@ -241,6 +242,7 @@ class OrganizationLogoAccessTest(AccessTestMixin, OCLAPITestCase):
             self.assertIsNone(self.org.logo_path)
             self.assertTrue(self.org.is_active)
             self.assertEqual(self.org.updated_by, user)
+        self.assertEqual(remove_mock.call_count, 2)
 
 
 class OrganizationResourceListAccessMixin(AccessTestMixin):
@@ -2209,10 +2211,11 @@ class SourceVersionSearchAccessTest(SourceVersionReadAccessMixin, OCLAPITestCase
         other_concept = ConceptFactory(parent=self.source, names=[ConceptNameFactory.build(name=self.name + 'b')])
         self.add_to_version(other_concept, self.release)
         self.index()
-        public_release = OrganizationSourceFactory(
-            organization=self.org, mnemonic=self.source.mnemonic, version='v2', released=True,
-            public_access=ACCESS_TYPE_VIEW)
-        self.add_to_version(other_concept, public_release)
+        with override_settings(ES_SYNC=False):  # the index hasn't caught up with v2 yet
+            public_release = OrganizationSourceFactory(
+                organization=self.org, mnemonic=self.source.mnemonic, version='v2', released=True,
+                public_access=ACCESS_TYPE_VIEW)
+            self.add_to_version(other_concept, public_release)
 
         # the index still marks v1's members as the latest release's, and doesn't know v2's yet
         for user in [None, self.outsider]:

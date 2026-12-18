@@ -725,16 +725,16 @@ class OwnerEvaluatesReferencesTest(OCLTestCase):
 
     @patch('core.collections.models.batch_index_resources')
     @patch('core.common.tasks.export_collection')
-    def test_a_release_auto_expanded_from_head_s_saved_results_applies_the_owner_rule(self, *_):
-        """A release copies HEAD's references with what each found when it was evaluated as its creator, and its
-        autoexpand-* expansion reads those saved results: one whose creator and owner view what it reaches otherwise
-        is evaluated again, as its owner; the others are read as saved"""
+    def test_a_release_auto_expanded_evaluates_its_references_as_its_owner_not_head_s_saved_results(self, *_):
+        """A release copies HEAD's references with what each found when it was evaluated as its creator, but its
+        autoexpand-* expansion evaluates them again, as its owner, whatever the lock toggle: what's saved but not
+        named isn't read"""
         head = OrganizationCollectionFactory(organization=self.organization, autoexpand=True)
         self.reference(head, self.source, code='a')  # its missing creator found nothing
         self.reference(head, self.other, code='x', created_by=self.other_member).concepts.add(self.x)
         public = OrganizationSourceFactory()
         ConceptFactory(parent=public, mnemonic='p')
-        saved = ConceptFactory(parent=public, mnemonic='q')  # what's saved, though not what it names, is read
+        saved = ConceptFactory(parent=public, mnemonic='q')  # what's saved, though not what it names
         self.reference(head, public, code='p').concepts.add(saved)
         release = OrganizationCollectionFactory(
             organization=self.organization, mnemonic=head.mnemonic, version='v1', autoexpand=True)
@@ -744,7 +744,7 @@ class OwnerEvaluatesReferencesTest(OCLTestCase):
 
         release.refresh_from_db()
         self.assertTrue(release.expansion.is_auto_generated)
-        self.assertEqual(set(release.expansion.concepts.values_list('mnemonic', flat=True)), {'a', 'q'})
+        self.assertEqual(set(release.expansion.concepts.values_list('mnemonic', flat=True)), {'a', 'p'})
 
     def test_an_auto_generated_expansion_evaluates_a_value_set_only_reference_again_as_its_owner(self):
         """With lock and FHIR's rules off, a reference to a private value set of the same organization, with no

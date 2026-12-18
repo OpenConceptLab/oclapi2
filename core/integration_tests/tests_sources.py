@@ -3145,6 +3145,75 @@ class SourceVersionsChangelogOutputViewTest(OCLAPITestCase):
                 retired_mapping = response.data['mappings']['changed_retired']['mapping-retired']
                 self.assertEqual(retired_mapping['external_id'], data['mapping_retired_v2'].external_id)
 
+    def test_a_summary_keeps_the_counts_and_the_first_rows_without_changing_what_is_saved(self):
+        data = self._build_changelog_output_fixture()
+        token = data['source'].created_by.get_token()
+        extra = [ConceptFactory(parent=data['source'], mnemonic=f'extra{i}') for i in range(3)]
+        data['source_v2'].concepts.add(*extra)
+        for concept in extra:
+            concept.set_checksums()
+
+        def post(query):
+            return self.client.post(
+                f'/sources/$changelog/?inline=true&verbosity=4{query}',
+                {'version1': data['source_v1'].uri, 'version2': data['source_v2'].uri},
+                HTTP_AUTHORIZATION=f'Token {token}', format='json')
+
+        summary = post('&summary=1').data  # the first request is the one that saves the changelog
+        full = post('').data
+
+        self.assertNotIn('summary', full['meta'])
+        self.assertEqual(len(full['concepts']['new']), 3)
+        counts = summary['meta']['summary']
+        self.assertEqual(counts['limit'], 1)
+        for resource in ('concepts', 'mappings'):
+            self.assertEqual(
+                counts[resource], {section: len(rows) for section, rows in full[resource].items()})
+            for section, rows in summary[resource].items():
+                self.assertEqual(list(rows), sorted(full[resource][section])[:1])
+        self.assertEqual(list(summary['concepts']['new']), ['extra0'])
+        self.assertEqual(post('&summary=not-a-number').data, full)
+        self.assertEqual(post('&summary=0').data, full)
+        self.assertEqual(post('&summary=1&output=').data['meta']['summary']['limit'], 1)
+
+    def test_a_task_without_a_summary_gets_the_arguments_it_always_did(self):
+        data = self._build_changelog_output_fixture()
+        token = data['source'].created_by.get_token()
+
+        with patch('core.tasks.mixins.TaskMixin.perform_task', return_value={}) as perform_task:
+            for query, extra_args in (('', ()), ('&summary=2', (False, 2))):
+                self.client.post(
+                    f'/sources/$changelog/?inline=true&verbosity=4{query}',
+                    {'version1': data['source_v1'].uri, 'version2': data['source_v2'].uri},
+                    HTTP_AUTHORIZATION=f'Token {token}', format='json')
+                self.assertEqual(
+                    perform_task.call_args.args[1],
+                    (data['source_v1'].uri, data['source_v2'].uri, True, 4, 'json') + extra_args)
+
+    def test_a_summary_too_big_to_be_a_number_is_no_summary(self):
+        data = self._build_changelog_output_fixture()
+        token = data['source'].created_by.get_token()
+        body = '{"version1": "%s", "version2": "%s", "summary": 1e999}' % (  # pylint: disable=consider-using-f-string
+            data['source_v1'].uri, data['source_v2'].uri)
+
+        response = self.client.post(
+            '/sources/$changelog/?inline=true', body, content_type='application/json',
+            HTTP_AUTHORIZATION=f'Token {token}')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn('summary', response.data['meta'])
+
+    def test_a_summary_is_not_asked_of_markdown_output(self):
+        data = self._build_changelog_output_fixture()
+        token = data['source'].created_by.get_token()
+
+        response = self.client.post(
+            '/sources/$changelog/?inline=true&output=markdown&summary=1',
+            {'version1': data['source_v1'].uri, 'version2': data['source_v2'].uri},
+            HTTP_AUTHORIZATION=f'Token {token}', format='json')
+
+        self.assertEqual(set(response.data.keys()), {'markdown'})
+
     def test_markdown_output_for_all_verbosity_levels(self):
         data = self._build_changelog_output_fixture()
         token = data['source'].created_by.get_token()
@@ -3285,6 +3354,7 @@ class SourceVersionsComparisonViewTest(OCLAPITestCase):
                     'total': 1,
                     'mnemonic': ['concept3']
                 },
+                'changed_unretired': 0,
                 'changed_major': {
                     'total': 1,
                     'mnemonic': ['concept2']
@@ -3311,6 +3381,7 @@ class SourceVersionsComparisonViewTest(OCLAPITestCase):
                     'total': 1,
                     'mnemonic': ['mapping3']
                 },
+                'changed_unretired': 0,
                 'changed_major': {
                     'total': 1,
                     'mnemonic': ['mapping2']
@@ -3443,6 +3514,7 @@ class SourceVersionsChangelogViewTest(OCLAPITestCase):
                             'removed': 1,
                             'changed_total': 3,
                             'changed_retired': 1,
+                            'changed_unretired': 0,
                             'changed_major': 1,
                             'changed_minor': 1
                         },
@@ -3451,6 +3523,7 @@ class SourceVersionsChangelogViewTest(OCLAPITestCase):
                             'removed': 1,
                             'changed_total': 4,
                             'changed_retired': 1,
+                            'changed_unretired': 0,
                             'changed_major': 1,
                             'changed_minor': 2
                         }
@@ -3481,10 +3554,15 @@ class SourceVersionsChangelogViewTest(OCLAPITestCase):
                         'concept3': {
                             'id': 'concept3',
                             'display_name': None,
+                            'retired': True,
                             'concept_class': 'Diagnosis',
                             'datatype': 'None',
                             'names': [],
-                            'descriptions': []
+                            'descriptions': [],
+                            'prev_names': [],
+                            'prev_descriptions': [],
+                            'prev_concept_class': 'Diagnosis',
+                            'prev_datatype': 'None',
                         }
                     },
                     'changed_major': {
@@ -3569,7 +3647,11 @@ class SourceVersionsChangelogViewTest(OCLAPITestCase):
                             'to_concept': mapping3.to_concept.mnemonic,
                             'to_source': None,
                             'map_type': 'SAME-AS',
-                            'external_id': None
+                            'retired': True,
+                            'external_id': None,
+                            'prev_to_concept': mapping3.to_concept.mnemonic,
+                            'prev_to_source': None,
+                            'prev_map_type': 'SAME-AS',
                         }
                     },
                     'changed_major': {

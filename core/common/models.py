@@ -1,6 +1,8 @@
 import logging
 import re
+import threading
 import time
+import uuid
 from contextlib import nullcontext
 from urllib.parse import quote
 
@@ -14,8 +16,8 @@ from django.contrib.postgres.fields import ArrayField
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
-from django.db import models, IntegrityError, OperationalError, transaction
-from django.db.models import Value, Q, Count, Func, Exists, OuterRef
+from django.db import models, IntegrityError, transaction
+from django.db.models import Value, Q, Count, Func, Exists, OuterRef, Subquery
 from django.db.models.expressions import CombinedExpression, F
 from django.utils import timezone
 from django.utils.functional import cached_property
@@ -34,10 +36,10 @@ from core.common.tasks import update_collection_active_concepts_count, update_co
 from core.common.utils import reverse_resource, reverse_resource_version, parse_updated_since_param, drop_version, \
     to_parent_uri, is_canonical_uri, get_export_service, from_string_to_date, get_truthy_values, \
     canonical_url_to_url_and_version, get_current_authorized_user, encode_string, decode_string, \
-    normalize_public_access, get_export_key_pattern, EXPORT_KEY_TIMESTAMP_PATTERN
+    normalize_public_access, get_export_key_pattern, EXPORT_KEY_TIMESTAMP_PATTERN, is_unreadable_canonical
 from core.common.utils import to_owner_uri, chunks
 from core.common.utils import is_version_wildcard, version_matches, newest_version
-from core.common.constants import VERSION_UNCOPYABLE_EXTRAS, SERIALIZATION_RETRY_ATTEMPTS, REINDEX_CHUNK_SIZE
+from core.common.constants import VERSION_UNCOPYABLE_EXTRAS, REINDEX_CHUNK_SIZE
 from core.settings import DEFAULT_LOCALE
 from core.side_effects import refuse, is_refusing
 from . import ERRBIT_LOGGER
@@ -217,6 +219,12 @@ class Role(models.Model):
 
     name = models.CharField(max_length=100, unique=True, choices=ROLE_CHOICES)
     description = models.TextField(blank=True, default='')
+
+
+INDEXING_SETTINGS = ('ELASTICSEARCH_DSL_AUTO_REFRESH', 'ELASTICSEARCH_DSL_AUTOSYNC', 'ES_SYNC')
+# the pauses open in this process, and the indexing settings the first found: what the last to end puts back
+_INDEXING_PAUSES = {'count': 0, 'before': {}}
+_INDEXING_PAUSES_LOCK = threading.Lock()
 
 
 class BaseModel(models.Model):
@@ -401,18 +409,32 @@ class BaseModel(models.Model):
 
     @classmethod
     def pause_indexing(cls):
-        cls.toggle_indexing(False)
+        """
+        Turns indexing off until this pause ends with resume_indexing. Pauses nest and may overlap across threads:
+        indexing stays off while any is open, and the last to end puts back the settings the first found.
+        """
+        with _INDEXING_PAUSES_LOCK:
+            if not _INDEXING_PAUSES['count']:
+                _INDEXING_PAUSES['before'] = {name: get(settings, name) for name in INDEXING_SETTINGS}
+            _INDEXING_PAUSES['count'] += 1
+            cls.toggle_indexing(False)
 
     @classmethod
     def resume_indexing(cls):
-        if not get(settings, 'TEST_MODE', False):
-            cls.toggle_indexing(True)   # pragma: no cover
+        """Ends one pause (call it once per pause_indexing); the last open pause puts back the settings."""
+        with _INDEXING_PAUSES_LOCK:
+            if not _INDEXING_PAUSES['count']:
+                return
+            _INDEXING_PAUSES['count'] -= 1
+            if not _INDEXING_PAUSES['count']:
+                for name, value in _INDEXING_PAUSES['before'].items():
+                    setattr(settings, name, value)
+                _INDEXING_PAUSES['before'] = {}
 
     @staticmethod
     def toggle_indexing(state=True):
-        settings.ELASTICSEARCH_DSL_AUTO_REFRESH = state
-        settings.ELASTICSEARCH_DSL_AUTOSYNC = state
-        settings.ES_SYNC = state
+        for name in INDEXING_SETTINGS:
+            setattr(settings, name, state)
 
     @staticmethod
     def get_exact_or_criteria(attr, values, decode=False):
@@ -434,19 +456,24 @@ class BaseModel(models.Model):
         if partial_doc:
             version = partial_doc.get('_append_source_version')
             flag = partial_doc.get('is_in_latest_source_version')
-            flag_only = set(partial_doc) <= {'_append_source_version', 'is_in_latest_source_version'}
+            flag_only = set(partial_doc) <= {'_append_source_version', 'is_in_latest_source_version', 'verified'}
             if version or (flag is not None and flag_only):
                 # Scripted, never upserted: a doc missing from ES is full-indexed, not stubbed with flags only
                 return BaseModel.batch_index_source_version_append(
-                    queryset, document, version, flag, single_batch, bool(parallel)
+                    queryset, document, version, flag, single_batch, bool(parallel), partial_doc.get('verified')
                 )
             return BaseModel.batch_index_partial(queryset, document, single_batch, partial_doc, bool(parallel))
         return BaseModel.batch_index_full(
             single_batch, queryset, document, prefetch, select_related, bool(parallel), refresh)
 
     @staticmethod
+    def document_has_field(document, field):
+        return field in document._doc_type.mapping  # pylint: disable=protected-access
+
+    @staticmethod
     def batch_index_source_version_append(  # pylint: disable=too-many-arguments
-            queryset, document, version=None, is_in_latest_source_version=None, single_batch=False, parallel=True
+            queryset, document, version=None, is_in_latest_source_version=None, single_batch=False, parallel=True,
+            verified=None
     ):
         """
         Partial-update: append `version` (if given) to each resource's `source_version` list, and optionally
@@ -462,6 +489,8 @@ class BaseModel(models.Model):
             params['version'] = version
         if is_in_latest_source_version is not None:
             params['is_in_latest_source_version'] = is_in_latest_source_version
+        if verified is not None and BaseModel.document_has_field(document, 'verified'):  # concepts only
+            params['verified'] = verified
 
         def get_actions(batch_ids):
             for rid in batch_ids:
@@ -658,10 +687,36 @@ class CommonLogoModel(models.Model):
 
         return url
 
+    @property
+    def logo_key(self):
+        """The storage key the logo upload (BaseLogoView) writes to."""
+        return self.uri[1:] + 'logo.png'
+
+    def lock_logo(self):
+        """Locks this object's row till the transaction ends, so logo uploads and deletes run one at a time."""
+        return type(self)._base_manager.select_for_update().values_list('logo_path', flat=True).get(id=self.id)
+
     def upload_base64_logo(self, data, name, updated_by):
-        name = self.uri[1:] + name
-        self.logo_path = get_export_service().upload_base64(data, name, False, True)
-        self.save_only('logo_path', updated_by=updated_by)
+        with transaction.atomic():
+            self.lock_logo()
+            self.logo_path = get_export_service().upload_base64(data, self.uri[1:] + name, False, True)
+            self.save_only('logo_path', updated_by=updated_by)
+
+    def remove_logo(self, updated_by):
+        """
+        Clears the logo, then deletes its file if it's at the key an upload writes to. If the file can't be deleted
+        it stays in storage: by then the object has no logo.
+        """
+        with transaction.atomic():
+            path = self.lock_logo()
+            self.logo_path = None
+            self.save_only('logo_path', updated_by=updated_by)
+            if path != self.logo_key:
+                return
+            try:
+                get_export_service().remove(path)
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.warning('Could not delete the removed logo %s', path, exc_info=True)
 
 
 class BaseResourceModel(BaseModel, CommonLogoModel):
@@ -931,6 +986,9 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
 
     def save(self, *args, force_insert=False, force_update=False, using=None, update_fields=None):
         tracks_changes = hasattr(self, 'get_dirty_fields')  # sources and collections
+        if self.released or (tracks_changes and not self._state.adding and self.VERIFIED_OVERRIDES_FIELDS & set(
+                self.get_dirty_fields())):  # pylint: disable=no-member
+            transaction.on_commit(self.forget_anonymous_verified_overrides, robust=True)
         if not force_insert and not self._state.adding and self.pk is not None and tracks_changes and (
                 'last_child_removal_at' not in self.get_dirty_fields()):  # pylint: disable=no-member
             # written by its own update unless this instance set it, so a save from an older copy can't undo a mark
@@ -1109,8 +1167,10 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             organization_id=self.organization_id, user_id=self.user_id
         ).order_by('-created_at')
 
-    def delete(self, using=None, keep_parents=False, force=False, sync=False):  # pylint: disable=arguments-differ
+    def delete(  # pylint: disable=arguments-differ,too-many-locals
+            self, using=None, keep_parents=False, force=False, sync=False):
         from core.collections.models import Expansion
+        head = self.head if self.released and not self.is_head else None
         other_versions = list(self.versions.exclude(id=self.id)) if self.is_head else []
         deleting = {self.id, *(version.id for version in other_versions)}
         export_paths = self.get_export_paths_to_delete(deleting)
@@ -1146,6 +1206,9 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         self.delete_export_paths(export_paths, sync)
         self.post_delete_actions()
         self.relink_url_registry_entries(registry_entry_ids, canonical_urls - {None, ''})
+        if head:  # its verified flag in search follows its latest release, which this one may have been
+            transaction.on_commit(head.index, robust=True)
+        transaction.on_commit(self.forget_anonymous_verified_overrides, robust=True)
 
     def queue_children_reindex(self, concept_ids, mapping_ids, user=None):
         """
@@ -1276,14 +1339,14 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         """The Celery task that writes its export"""
         raise NotImplementedError
 
-    def queue_export(self, user=None):
+    def queue_export(self, user=None, retry=0):
         """
         Queues a new export of this version, with its id stored on the task so get_export_task finds it. False when one
-        is already queued or being made
+        is already queued or being made. retry: how many exports of it were lost before this one
         """
         from core.tasks.models import Task
         export_task = self.get_export_task_function()
-        task = Task.new(queue='default', user=user, name=export_task.__name__)
+        task = Task.new(queue='default', user=user, name=export_task.__name__, retry=retry)
         try:
             export_task.apply_async((self.id,), queue=task.queue, task_id=task.id, persist_args=True)
             return True
@@ -1461,6 +1524,83 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         return list(cls.objects.filter(
             ~viewable, is_active=True, public_access__in=cls.PUBLIC_ACCESS_VALUES).values_list('id', flat=True))
 
+    @classmethod
+    def get_verified_overrides_for(cls, user):
+        """
+        The repositories (HEAD ids) `user` sees verified otherwise than the index flags them, as (those verified to
+        them only, those unverified to them only). The index flags a repository by its newest release (is_verified),
+        while a list says it of the newest release the requester can view (get_latest_viewable_release): they differ
+        only for a public repository of someone else's with a release that isn't public. None for staff, who can
+        view every version.
+        """
+        if get(user, 'is_staff'):
+            return None
+        if not get(user, 'is_authenticated'):  # the same for every anonymous requester, so read once and kept
+            key = cls.get_anonymous_verified_overrides_key()
+            overrides = cls.read_verified_overrides_cache(lambda: cache.get(key)) if key else None
+            if overrides is None:
+                overrides = cls.query_verified_overrides(user)
+                if key:
+                    cls.read_verified_overrides_cache(
+                        lambda: cache.set(key, overrides, timeout=cls.VERIFIED_OVERRIDES_TIMEOUT))
+            return overrides
+        return cls.query_verified_overrides(user)
+
+    # the anonymous answer of get_verified_overrides_for is kept under a generation that any version's save or delete
+    # drops, so an answer still being computed during a change lands on a key nobody reads (as RepoCache's summaries)
+    VERIFIED_OVERRIDES_GENERATION_KEY = 'verified_overrides:generation'
+    VERIFIED_OVERRIDES_TIMEOUT = 60 * 60  # a change that bypasses save (a bulk update) shows within this
+    VERIFIED_OVERRIDES_FIELDS = {'released', 'public_access', 'verification', 'retired', 'is_active'}  # what it reads
+
+    @classmethod
+    def get_anonymous_verified_overrides_key(cls):
+        """None when the cache doesn't answer. The generation is read before the overrides are computed."""
+        def read():
+            generation = cache.get(cls.VERIFIED_OVERRIDES_GENERATION_KEY)
+            if generation is None:
+                cache.add(cls.VERIFIED_OVERRIDES_GENERATION_KEY, uuid.uuid4().hex,
+                          timeout=cls.VERIFIED_OVERRIDES_TIMEOUT)
+                generation = cache.get(cls.VERIFIED_OVERRIDES_GENERATION_KEY)  # another request's, if it was first
+            return generation
+        generation = cls.read_verified_overrides_cache(read)
+        return f'verified_overrides:{cls.OBJECT_TYPE}:anonymous:{generation}' if generation else None
+
+    @staticmethod
+    def forget_anonymous_verified_overrides():
+        ConceptContainerModel.read_verified_overrides_cache(
+            lambda: cache.delete(ConceptContainerModel.VERIFIED_OVERRIDES_GENERATION_KEY))
+
+    @staticmethod
+    def read_verified_overrides_cache(call):
+        """The search goes on without the cache when it doesn't answer"""
+        try:
+            return call()
+        except Exception:  # pylint: disable=broad-except
+            logger.warning('Could not use the verified overrides cache', exc_info=True)
+            return None
+
+    @classmethod
+    def query_verified_overrides(cls, user):
+        """get_verified_overrides_for's answer, from the database, for a requester who isn't staff"""
+        # A version shares its mnemonic and owner with its HEAD. One of organization_id and user_id is NULL, and
+        # NULL never equals, so the OR matches on the owner that is set.
+        releases = cls.objects.filter(
+            Q(mnemonic=OuterRef('mnemonic')) & (
+                Q(organization_id=OuterRef('organization_id')) | Q(user_id=OuterRef('user_id'))),
+            is_active=True, released=True, retired=False).order_by('-created_at')
+        public = Q(public_access__in=cls.PUBLIC_ACCESS_VALUES)
+        heads = cls.objects.filter(public, Exists(releases.exclude(public)), version=HEAD, is_active=True)
+        if get(user, 'is_authenticated'):
+            heads = heads.exclude(user_id=user.id).exclude(organization_id__in=user.organizations.values('id'))
+        verified, unverified = [], []
+        for head_id, indexed, viewed in heads.annotate(
+                _indexed=Subquery(releases.values('verification')[:1]),
+                _viewed=Subquery(releases.filter(public).values('verification')[:1])
+        ).values_list('id', '_indexed', '_viewed'):
+            if bool(indexed) != bool(viewed):
+                (verified if viewed else unverified).append(head_id)
+        return verified, unverified
+
     def get_viewable_versions(self, user):
         """Its repository's versions that `user` can view."""
         return self.get_viewable(self.versions, user)
@@ -1595,41 +1735,22 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             errors[repo_resource_name.lower()] = 'Version Head not found.'
             return errors
 
-        is_test_mode = get(settings, 'TEST_MODE', False)
-        # a synchronous seed from HEAD runs in this transaction, so it needs this transaction's snapshot
-        is_repeatable_read = sync and not is_test_mode and not transaction.get_connection().in_atomic_block and \
-            bool(obj.get_expansion_choice(expansion))
-        attempts = SERIALIZATION_RETRY_ATTEMPTS if is_repeatable_read else 1
-        for attempt in range(1, attempts + 1):
-            try:
-                cls.persist_new_version_in_transaction(
-                    obj, head, user, sync, is_repeatable_read, expansion, **kwargs)
-                break
-            except OperationalError as ex:
-                if attempt == attempts or not cls.is_serialization_failure(ex):
-                    raise
-                # rolled back, so start again as an unsaved version
-                obj.id = None
-                obj._state.adding = True  # pylint: disable=protected-access
-
+        cls.persist_new_version_in_transaction(obj, head, user, sync, expansion, **kwargs)
         return errors
 
     @classmethod
     def persist_new_version_in_transaction(  # pylint: disable=too-many-arguments
-            cls, obj, head, user, sync, is_repeatable_read, expansion=None, **kwargs):
+            cls, obj, head, user, sync, expansion=None, **kwargs):
+        """`expansion`: what an expansion create is given (Collection.cascade_children_to_expansion), for its seed to
+        make once its references are copied"""
         is_test_mode = get(settings, 'TEST_MODE', False)
         with transaction.atomic():
-            if is_repeatable_read:
-                with transaction.get_connection().cursor() as cursor:
-                    cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
             # Serialize version creation with destructive child operations on the HEAD repository.
             head = cls.objects.select_for_update().get(id=head.id)
             obj.apply_version_metadata_to_head(head)
             obj.update_version_data(head)
             obj.store_blank_access_as_none()  # a HEAD stored blank before blanks were stored as None
             obj.save(**kwargs)
-            # the default is settled while HEAD is locked, so a queued task can't see another HEAD
-            expansion = obj.get_expansion_choice(expansion) or expansion
 
             if obj.id:
                 obj.sibling_versions.update(is_latest_version=False)
@@ -1639,7 +1760,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 seed_children_to_new_version(*task_args, expansion=expansion)
             else:
                 from core.tasks.models import Task
-                # the choice rides on the task record, so a worker on older code still takes the message
+                # the expansion rides on the task record, so a worker on older code still takes the message
                 task = Task.new(
                     queue='default',
                     user=user,
@@ -1662,15 +1783,8 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
 
                 transaction.on_commit(enqueue_seed_task)
 
-    @staticmethod
-    def is_serialization_failure(ex):
-        return getattr(ex.__cause__, 'pgcode', None) == '40001'
-
     def index_resources_for_self_as_latest_released(self, only_update=False):  # pylint: disable=unused-argument
         pass
-
-    def get_expansion_choice(self, expansion=None):  # pylint: disable=unused-argument
-        return None
 
     def store_blank_access_as_none(self):
         """A blank access is private (public_can_view): it's stored as None, the value the lists read as private"""
@@ -1820,6 +1934,11 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
 
         return failed_concept_validations
 
+    @property
+    def is_verified(self):
+        """A version is verified by its own record, a repository (its HEAD) by the one of its latest release."""
+        return bool(get(self.get_latest_released_version() if self.is_head else self, 'verification'))
+
     def update_version_data(self, head):
         self.description = self.description or head.description
         self.name = head.name
@@ -1933,6 +2052,12 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 finished_ids.add(task_id)
         except Exception:  # pylint: disable=broad-except
             finished_ids = set()
+        unresolved_ids = [process_id for process_id in valid_ids if process_id not in finished_ids]
+        if unresolved_ids:
+            # its result expired, or its worker died (fail_lost_tasks): its row says it ended
+            from core.tasks.models import Task
+            finished_ids.update(Task.objects.filter(
+                id__in=unresolved_ids, state__in=Task.FINISHED_STATES).values_list('id', flat=True))
 
         still_processing = False
         for process_id in valid_ids:
@@ -2185,6 +2310,9 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         resolution = resolution or ReferenceResolution()
 
         resolution_url, version, is_canonical = cls.__get_resolution_url(url, version)
+        # a url naming no version as written, or one given apart with a NUL, which no version holds: none is so named
+        if is_unreadable_canonical(url) or '\x00' in decode_string(version or ''):
+            return cls.resolve_repo(None, version, is_canonical, resolution_url, resolution), None
         instance = None
         is_global_namespace = not namespace or namespace == '/'
         criteria = models.Q(is_active=True, retired=False)

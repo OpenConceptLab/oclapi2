@@ -127,8 +127,12 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
         'id_lowercase': {'sortable': True, 'filterable': False, 'exact': False},
         'last_update': {'sortable': True, 'filterable': False, 'facet': False, 'default': 'desc'},
         'updated_by': {'sortable': False, 'filterable': False, 'facet': True},
-        'from_concept': {'sortable': False, 'filterable': True, 'facet': True, 'exact': True},
-        'to_concept': {'sortable': False, 'filterable': True, 'facet': True, 'exact': True},
+        'from_concept': {
+            'sortable': False, 'filterable': True, 'facet': True, 'exact': True, 'filter_field': 'from_concept_code'
+        },
+        'to_concept': {
+            'sortable': False, 'filterable': True, 'facet': True, 'exact': True, 'filter_field': 'to_concept_code'
+        },
         'retired': {'sortable': False, 'filterable': True, 'facet': True},
         'map_type': {'sortable': True, 'filterable': True, 'facet': True, 'exact': False},
         'source': {'sortable': True, 'filterable': True, 'facet': True, 'exact': False},
