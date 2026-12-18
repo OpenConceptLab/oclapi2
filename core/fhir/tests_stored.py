@@ -688,6 +688,8 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
         response = self.expand_importing(url, {'name': 'force-system-version', 'valueCanonical': f'{copy.uri}|v9'})
         self.assertEqual(response.status_code, 422, response.data)
         self.assertIn('not-found', str(response.data))
+        response = self.expand_importing(url, {'name': 'check-system-version', 'valueCanonical': f'{copy.uri}|v8'})
+        self.assertIn("asks for 'v8'", str(response.data))  # the request's own check
 
     def private_release(self, version):
         """A private release of the public code system, with its v1 code1"""
@@ -721,7 +723,7 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
             own = self.expand_importing(url, forced, {
                 'name': 'check-system-version', 'valueCanonical': f'{SIMPLE}|v2'})
             self.assertIn("asks for 'v2'", str(own.data))  # the request's own is named
-        self.assertEqual(*answers)
+        self.assertEqual(answers[0], answers[1])
 
     def test_an_imported_value_set_built_with_lock_evaluated_again_under_a_version_that_does_not_exist(self):
         """system-version names a version OCL doesn't hold, or one the caller isn't shown: the 422, not the version its
@@ -762,9 +764,11 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
         url = self.stored_importing(
             'pins-simple', [{'expression': f'{SIMPLE}|v1', 'system': SIMPLE, 'version': 'v1', 'code': 'code1'}],
             members=[self.v1_rows['code1']], explicit=[self.v1])
-        response = self.expand_importing(url, {'name': 'force-system-version', 'valueCanonical': f'{SIMPLE}|v9'})
-        self.assertEqual(response.status_code, 422, response.data)
-        self.assertIn("version 'v9' could not be found", str(response.data))
+        for version in ('v9', '1.0.0+build'):
+            response = self.expand_importing(
+                url, {'name': 'force-system-version', 'valueCanonical': f'{SIMPLE}|{version}'})
+            self.assertEqual(response.status_code, 422, response.data)
+            self.assertIn(f"version '{version}' could not be found", str(response.data))
 
     def test_an_imported_value_set_evaluated_again_fails_a_version_check(self):
         """Its reference names v1, which check-system-version doesn't: the version error a carried include gets"""
