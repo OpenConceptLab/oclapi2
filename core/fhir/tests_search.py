@@ -59,8 +59,7 @@ def collection(owner, mnemonic, version=HEAD, **kwargs):
 
 def indexing():
     """
-    Saves indexed, for the mappings index ConceptMap system search reads: an earlier test's pause_indexing() can leave
-    indexing off for the rest of a run (resume_indexing does nothing in TEST_MODE).
+    Saves indexed, for the mappings index ConceptMap system search reads.
     """
     return override_settings(ES_SYNC=True, ELASTICSEARCH_DSL_AUTOSYNC=True, ELASTICSEARCH_DSL_AUTO_REFRESH=True)
 

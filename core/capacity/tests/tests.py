@@ -318,6 +318,13 @@ class CapacityHelpersTest(OCLTestCase):
         self.assertEqual((kwargs['socket_timeout'], kwargs['socket_connect_timeout']), (0.25, 0.25))
         self.assertEqual(kwargs['retry']._retries, 0)  # pylint: disable=protected-access
 
+    @override_settings(REDIS_SENTINELS=None, REDIS_HOST='redis-host', REDIS_PORT='6390', REDIS_PASSWORD=None,
+                       CAPACITY_REDIS_TIMEOUT_SECONDS=0.25)
+    def test_build_redis_client_with_its_own_timeout(self):
+        kwargs = build_redis_client(timeout=0.1).connection_pool.connection_kwargs
+
+        self.assertEqual((kwargs['socket_timeout'], kwargs['socket_connect_timeout']), (0.1, 0.1))
+
     @override_settings(
         REDIS_SENTINELS='s1:26379;s2:26379', REDIS_SENTINELS_LIST=[('s1', 26379), ('s2', 26379)],
         REDIS_SENTINELS_MASTER='primary', REDIS_PASSWORD='secret', CAPACITY_REDIS_TIMEOUT_SECONDS=0.25)

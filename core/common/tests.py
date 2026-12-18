@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
 import unittest
 import uuid
@@ -17,6 +18,7 @@ import factory
 from celery_once import AlreadyQueued
 from colour_runner.django_runner import ColourRunnerMixin
 from django.conf import settings
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.contrib.auth.models import AnonymousUser, Group
 from django.core import mail
 from django.core.cache.backends.dummy import DummyCache
@@ -40,11 +42,11 @@ from core.collections.models import CollectionReference, Expansion
 from core.collections.tests.factories import ExpansionFactory, OrganizationCollectionFactory, \
     UserCollectionFactory
 from core.common.cache import RefusingWrites
-from core.common.checksums import VersionCompareMixin, ChecksumDiff, COMPARE_RULES
+from core.common.checksums import VersionCompareMixin, ChecksumDiff, COMPARE_RULES, summarize_changelog
 from core.common.constants import HEAD
 from core.common.es import ESScript
 from core.common.exceptions import BatchIndexingError, DeactivatedAccountLoginRefused
-from core.common.models import BaseModel
+from core.common.models import BaseModel, INDEXING_SETTINGS
 from core.common.tasks import delete_s3_objects, bulk_import_parallel_inline, resources_report, calculate_checksums, \
     delete_organization, delete_source, delete_collection, add_references, handle_m2m_changed, handle_pre_delete, \
     populate_indexes, rebuild_indexes, bulk_import_subtask_empty, import_finisher, \
@@ -77,7 +79,8 @@ from core.common.utils import (
     get_resource_class_from_resource_uri, encode_string,
     to_parent_kwargs_from_uri, reverse_resource, reverse_resource_version, write_export_file, queue_bulk_import,
     get_bulk_import_celery_once_lock_key, generic_sort, get_embeddings, encode_texts, get_lm_model, cap_page_size,
-    write_csv_to_s3, write_rows_to_csv, cd_temp)
+    write_csv_to_s3, write_rows_to_csv, cd_temp, canonical_url_to_url_and_version, split_canonical,
+    is_unreadable_canonical)
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.mappings.models import Mapping
@@ -155,6 +158,7 @@ class SetupTestEnvironment:
         # No redis service available on CI; use a no-op cache so cache reads/writes are harmless no-ops
         # instead of raising connection errors. Its writes are refused at request time, as the deployed cache's are.
         settings.CACHES = {'default': {'BACKEND': 'core.common.tests.RefusingDummyCache'}}
+        settings.RERANKER_SCORE_CACHE_SECONDS = 0
 
 
 class RefusingDummyCache(RefusingWrites, DummyCache):
@@ -687,6 +691,32 @@ class UtilsTest(OCLTestCase):
         self.assertTrue(is_versioned_uri("/orgs/org/collections/coll/coll-version/concepts/concept/1.24/"))
         self.assertTrue(is_versioned_uri("/users/user/collections/coll/coll-version/concepts/concept/1.23/"))
         self.assertTrue(is_versioned_uri("/users/user/collections/coll/concepts/concept/1.23/"))
+
+    def test_canonical_url_to_url_and_version(self):
+        for split in (canonical_url_to_url_and_version, split_canonical):
+            self.assertEqual(split('https://example.org/cs'), ('https://example.org/cs', None))
+            self.assertEqual(split('https://example.org/cs|1.0'), ('https://example.org/cs', '1.0'))
+            self.assertEqual(split('https://example.org/cs|'), ('https://example.org/cs', ''))
+            # a second | stays in the version, which then names none
+            self.assertEqual(split('https://example.org/cs|1.0|2.0'), ('https://example.org/cs', '1.0|2.0'))
+            self.assertEqual(split('||'), ('', '|'))
+
+    def test_is_unreadable_canonical(self):
+        for value, unreadable in (
+                ('https://example.org/cs', False), ('https://example.org/cs|1.0', False),
+                ('/orgs/O/sources/S/|v1%7Cv2', False), ('https://example.org/cs%00', False),
+                ('https://example.org/cs%00|1.0', False), ('https://example.org/cs|1.0|2.0', True), ('||', True),
+                ('https://example.org/cs|%00', True), ('https://example.org/cs|1.0%00', True),
+                ('https://example.org/cs%00|%00', True), ('https://example.org/cs\x00|1.0', True)):
+            with self.subTest(value=value):
+                self.assertEqual(is_unreadable_canonical(value), unreadable)
+
+        # a reader comparing a version as written: only a second | or a literal NUL
+        for value, unreadable in (
+                ('https://example.org/cs|%00', False), ('https://example.org/cs|v1%00', False),
+                ('https://example.org/cs|v1|v2', True), ('https://example.org/cs|v1\x00', True)):
+            with self.subTest(value=value):
+                self.assertEqual(is_unreadable_canonical(value, decodes_version=False), unreadable)
 
     def test_separate_version(self):
         self.assertEqual(
@@ -1721,6 +1751,95 @@ class HeadExportSnapshotTransactionTest(OCLAPITransactionTestCase):
 
 @tag('es')
 class BaseModelTest(OCLTestCase):
+    @staticmethod
+    def get_indexing_settings():
+        return {name: getattr(settings, name) for name in INDEXING_SETTINGS}
+
+    @override_settings(ES_SYNC=True, ELASTICSEARCH_DSL_AUTOSYNC=True, ELASTICSEARCH_DSL_AUTO_REFRESH=True)
+    def test_resume_indexing_puts_back_what_pause_found(self):
+        Concept.pause_indexing()
+        Mapping.pause_indexing()  # nested: keeps what the first one found
+        self.assertEqual(set(self.get_indexing_settings().values()), {False})
+
+        Mapping.resume_indexing()  # the outer pause is still open
+        self.assertEqual(set(self.get_indexing_settings().values()), {False})
+
+        Concept.resume_indexing()
+        self.assertEqual(set(self.get_indexing_settings().values()), {True})
+
+        Mapping.resume_indexing()  # nothing paused: no change
+        self.assertEqual(set(self.get_indexing_settings().values()), {True})
+
+    @override_settings(ES_SYNC=True, ELASTICSEARCH_DSL_AUTOSYNC=True, ELASTICSEARCH_DSL_AUTO_REFRESH=True)
+    def test_overlapping_pauses_across_threads(self):
+        errors, barrier = [], threading.Barrier(8)
+
+        def pause_and_resume():
+            try:
+                barrier.wait()
+                for _ in range(200):
+                    Concept.pause_indexing()
+                    Concept.resume_indexing()
+            except Exception as ex:  # pylint: disable=broad-except
+                errors.append(ex)
+
+        threads = [threading.Thread(target=pause_and_resume) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(set(self.get_indexing_settings().values()), {True})
+
+    @override_settings(ES_SYNC=False, ELASTICSEARCH_DSL_AUTOSYNC=False, ELASTICSEARCH_DSL_AUTO_REFRESH=True)
+    def test_resume_indexing_leaves_indexing_off_when_it_was(self):
+        Concept.pause_indexing()
+        Concept.resume_indexing()
+
+        self.assertEqual(self.get_indexing_settings(), {
+            'ES_SYNC': False, 'ELASTICSEARCH_DSL_AUTOSYNC': False, 'ELASTICSEARCH_DSL_AUTO_REFRESH': True})
+
+    @staticmethod
+    def get_mapping_clone():
+        mapping = MappingFactory()
+        cloned_mapping = mapping.clone(mapping.created_by)
+        cloned_mapping.extras = {'foo': 'bar'}
+        return mapping, cloned_mapping
+
+    def test_save_as_new_version_leaves_indexing_as_it_found_it(self):
+        before = self.get_indexing_settings()
+        mapping, cloned_mapping = self.get_mapping_clone()
+
+        self.assertEqual(cloned_mapping.save_as_new_version(mapping.created_by), {})
+        self.assertEqual(self.get_indexing_settings(), before)
+
+    def test_save_as_new_version_inside_a_pause_leaves_it_open(self):
+        before = self.get_indexing_settings()
+        mapping, cloned_mapping = self.get_mapping_clone()
+
+        Concept.pause_indexing()
+        try:
+            self.assertEqual(cloned_mapping.save_as_new_version(mapping.created_by), {})
+            self.assertEqual(set(self.get_indexing_settings().values()), {False})
+        finally:
+            Concept.resume_indexing()
+        self.assertEqual(self.get_indexing_settings(), before)
+
+    def test_save_as_new_version_failing_before_its_pause_leaves_an_open_one(self):
+        before = self.get_indexing_settings()
+        mapping, cloned_mapping = self.get_mapping_clone()
+
+        Concept.pause_indexing()
+        try:
+            with patch.object(
+                    Mapping, '_lock_and_get_latest_versions', side_effect=DjangoValidationError({'foo': ['bar']})):
+                self.assertEqual(cloned_mapping.save_as_new_version(mapping.created_by), {'foo': ['bar']})
+            self.assertEqual(set(self.get_indexing_settings().values()), {False})
+        finally:
+            Concept.resume_indexing()
+        self.assertEqual(self.get_indexing_settings(), before)
+
     def test_is_public_access(self):
         for value in ('View', 'view', 'Edit', 'EDIT'):
             self.assertTrue(BaseModel.is_public_access(value), value)
@@ -2082,9 +2201,18 @@ class BaseModelTest(OCLTestCase):
                         queryset, document,
                         partial_doc={'_append_source_version': 'v1', 'is_in_latest_source_version': True}
                     )
-        append_mock.assert_called_once_with(queryset, document, 'v1', True, False, True)
+        append_mock.assert_called_once_with(queryset, document, 'v1', True, False, True, None)
         partial_mock.assert_not_called()
         full_mock.assert_not_called()
+
+    def test_batch_index_routes_the_verified_flag_of_a_partial_doc_to_the_scripted_append(self):
+        queryset, document = Mock(), Mock()
+        with patch.object(BaseModel, 'batch_index_source_version_append') as append_mock:
+            BaseModel.batch_index(
+                queryset, document,
+                partial_doc={'_append_source_version': 'v1', 'is_in_latest_source_version': True, 'verified': True}
+            )
+        append_mock.assert_called_once_with(queryset, document, 'v1', True, False, True, True)
 
     def test_batch_index_routes_flag_only_partial_doc_to_scripted_append(self):
         queryset, document = Mock(), Mock()
@@ -2092,7 +2220,7 @@ class BaseModelTest(OCLTestCase):
             with patch.object(BaseModel, 'batch_index_partial') as partial_mock:
                 with patch.object(BaseModel, 'batch_index_full') as full_mock:
                     BaseModel.batch_index(queryset, document, partial_doc={'is_in_latest_source_version': True})
-        append_mock.assert_called_once_with(queryset, document, None, True, False, True)
+        append_mock.assert_called_once_with(queryset, document, None, True, False, True, None)
         partial_mock.assert_not_called()
         full_mock.assert_not_called()
 
@@ -3246,6 +3374,54 @@ class AddedTranslationCompareTest(OCLTestCase):
             Source.run_diff(self.version1.uri, self.version2.uri, True, 2))
         saved.refresh_from_db()
         self.assertEqual(saved.extras, {'kept': 1, 'rules': COMPARE_RULES})
+
+
+class SummarizeChangelogTest(OCLTestCase):
+    @staticmethod
+    def rows(count, **extra):
+        return {f'c{i}': {'id': f'c{i}', **extra} for i in range(count)}
+
+    def test_keeps_the_first_rows_of_each_section_and_counts_them_all(self):
+        log = {
+            'meta': {'version1': {'uri': '/v1/'}},
+            'concepts': {'new': dict(reversed(self.rows(5).items())), 'changed_major': self.rows(2)},
+            'mappings': {'new': self.rows(4), 'removed': {}},
+        }
+
+        result = summarize_changelog(log, 3)
+
+        self.assertEqual(list(result['concepts']['new']), ['c0', 'c1', 'c2'])  # c10 would come after c9
+        self.assertEqual(list(result['concepts']['changed_major']), ['c0', 'c1'])
+        self.assertEqual(list(result['mappings']['new']), ['c0', 'c1', 'c2'])
+        self.assertEqual(result['mappings']['removed'], {})
+        self.assertEqual(result['meta'], {'version1': {'uri': '/v1/'}, 'summary': {
+            'limit': 3,
+            'concepts': {'new': 5, 'changed_major': 2},
+            'mappings': {'new': 4, 'removed': 0},
+        }})
+        self.assertEqual(len(log['concepts']['new']), 5)  # what it was given, which may be saved, is left whole
+
+    def test_orders_shorter_ids_first(self):
+        new = {label: {'id': label} for label in ('10', '9', '100', '2')}
+        log = {'meta': {}, 'concepts': {'new': new}, 'mappings': {}}
+
+        self.assertEqual(list(summarize_changelog(log, 3)['concepts']['new']), ['2', '9', '10'])
+
+    def test_cuts_a_concept_s_own_mapping_changes_and_says_how_many_it_had(self):
+        mappings = {'new': [{'id': f'm{i}'} for i in range(5)], 'removed': [{'id': 'm9'}]}
+        log = {'meta': {}, 'concepts': {'changed_major': {'c0': {'id': 'c0', 'mappings': mappings}}}, 'mappings': {}}
+
+        row = summarize_changelog(log, 2)['concepts']['changed_major']['c0']
+
+        self.assertEqual(row['mappings'], {'new': [{'id': 'm0'}, {'id': 'm1'}], 'removed': [{'id': 'm9'}]})
+        self.assertEqual(row['mapping_counts'], {'new': 5, 'removed': 1})
+        self.assertEqual(len(mappings['new']), 5)
+
+    def test_leaves_a_concept_whose_mapping_changes_fit_as_they_are(self):
+        row = {'id': 'c0', 'mappings': {'new': [{'id': 'm0'}]}}
+        log = {'meta': {}, 'concepts': {'new': {'c0': row}}, 'mappings': {}}
+
+        self.assertEqual(summarize_changelog(log, 2)['concepts']['new']['c0'], row)
 
 
 class RetiredMemberCompareTest(OCLTestCase):

@@ -732,20 +732,23 @@ def separate_version(expression):
 
 
 def canonical_url_to_url_and_version(canonical_url):
-    version = None
-    if '|' in canonical_url:
-        canonical_url, version = canonical_url.split('|')
-
-    return canonical_url, version
+    return split_canonical(canonical_url)
 
 
 def split_canonical(value):
     """
-    A canonical reference's (url, version), like canonical_url_to_url_and_version but for any input: it splits at the
-    first |, so a second one stays in the version for the caller to refuse, and a url without one has None.
+    A canonical reference's (url, version): it splits at the first |, so a second one stays in the version, and a url
+    without one has None.
     """
     url, separator, version = value.partition('|')
     return url, version if separator else None
+
+
+def is_unreadable_canonical(value, decodes_version=True):
+    """Whether a url|version names no version as written: with more than one | (one in a version is written %7C), or a
+    NUL character; for a reader that decodes the version as lookups do (decodes_version), one once it's decoded too"""
+    _, version = split_canonical(value)
+    return value.count('|') > 1 or '\x00' in value or (decodes_version and '\x00' in decode_string(version or ''))
 
 
 def generate_temp_version():
