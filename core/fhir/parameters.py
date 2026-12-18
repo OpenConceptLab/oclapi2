@@ -66,17 +66,23 @@ class FhirParameters:
     value of a name: None when it's absent or empty, a 400 naming the input when it isn't of the type.
     """
 
-    def __init__(self, items=()):
+    def __init__(self, items=(), headers=None):
         self.items = list(items)
+        # the request headers an operation reads (Accept-Language; X-TOO-COSTLY-THRESHOLD, which can only lower the
+        # engine's expansion limit), by name
+        self.headers = headers or {}
 
     @classmethod
     def from_resource(cls, resource):
         return cls((item.get('name'), parameter_value(item)) for item in resource.get('parameter') or [])
 
+    READ_HEADERS = ('Accept-Language', 'X-TOO-COSTLY-THRESHOLD')
+
     @classmethod
     def from_request(cls, request):
         items = cls.body_items(request.data) if request.method in ('POST', 'PUT') else []
-        return cls(items + cls.query_items(request.query_params))
+        headers = {name: request.headers[name] for name in cls.READ_HEADERS if request.headers.get(name)}
+        return cls(items + cls.query_items(request.query_params), headers)
 
     @staticmethod
     def query_items(query):
