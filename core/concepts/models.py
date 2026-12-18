@@ -327,6 +327,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         'updated_by': {'sortable': False, 'filterable': False, 'facet': True},
         'is_latest_version': {'sortable': False, 'filterable': True},
         'is_in_latest_source_version': {'sortable': False, 'filterable': True},
+        'verified': {'sortable': False, 'filterable': True, 'facet': True},
         'concept_class': {
             'sortable': True, 'filterable': True, 'facet': True, 'exact': False,
             'facet_field': 'concept_class_text.keyword'

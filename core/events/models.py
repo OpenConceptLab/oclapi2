@@ -19,7 +19,7 @@ class Event(models.Model):
     object_url = models.CharField(max_length=255)
     referenced_object_url = models.CharField(max_length=255, null=True, blank=True)
     event_type = models.CharField(max_length=255)
-    actor = models.ForeignKey('users.UserProfile', on_delete=models.DO_NOTHING, related_name='actor_events')
+    actor = models.ForeignKey('users.UserProfile', on_delete=models.CASCADE, related_name='actor_events')
     created_at = models.DateTimeField(auto_now_add=True)
     public = models.BooleanField(default=True)  # private events are shown to creator/staff/org members only
     _referenced_object = models.JSONField(null=True, blank=True)

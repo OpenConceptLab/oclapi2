@@ -5,26 +5,45 @@ The new and improved OCL terminology service v2
 
 
 ### Dev Setup
-1. `sysctl -w vm.max_map_count=262144` #required by Elasticsearch
-2. `docker compose up -d`
-3. Go to http://localhost:8000/swagger/ to benefit.
+1. Once, put the [required secrets](#required-secrets) in `.env`
+2. `sysctl -w vm.max_map_count=262144` #required by Elasticsearch
+3. `docker compose up -d`
+4. Go to http://localhost:8000/swagger/ to benefit.
 
 
 ### Dev Setup with KeyCloak (SSO)
-1. `sysctl -w vm.max_map_count=262144` #required by Elasticsearch
-2. `docker compose -f docker-compose.yml -f docker-compose.sso.yml up -d`
-3. Go to http://localhost:8000/swagger/ to benefit.
-4. Go to http://localhost:8080 for keyCloak.
+1. Once, put the [required secrets](#required-secrets) in `.env`
+2. `sysctl -w vm.max_map_count=262144` #required by Elasticsearch
+3. `docker compose -f docker-compose.yml -f docker-compose.sso.yml up -d`
+4. Go to http://localhost:8000/swagger/ to benefit.
+5. Go to http://localhost:8080 for keyCloak.
 
 ### Dev Setup on Apple Silicon / arm64
 The published `openconceptlab/oclapi2` Docker images are amd64-only. On arm64 hosts (Apple M-series Macs, arm64 Linux) they run under Rosetta/QEMU emulation, and under load — especially Celery's post-restart indexing — the emulated cores saturate hard enough to block the API for tens of seconds. Use the local-build override to compile from the local Dockerfile instead:
-1. `sysctl -w vm.max_map_count=262144` #required by Elasticsearch (no-op on Docker Desktop / OrbStack)
-2. `docker compose -f docker-compose.yml -f docker-compose.local.yml up -d`
-3. Go to http://localhost:8000/swagger/ to benefit.
+1. Once, put the [required secrets](#required-secrets) in `.env`
+2. `sysctl -w vm.max_map_count=262144` #required by Elasticsearch (no-op on Docker Desktop / OrbStack)
+3. `docker compose -f docker-compose.yml -f docker-compose.local.yml up -d`
+4. Go to http://localhost:8000/swagger/ to benefit.
 
-If you previously pulled the amd64 image and have it cached, force a one-time rebuild before step 2: `docker compose -f docker-compose.yml -f docker-compose.local.yml build api`.
+If you previously pulled the amd64 image and have it cached, force a one-time rebuild before step 3: `docker compose -f docker-compose.yml -f docker-compose.local.yml build api`.
 
 ### Configuration
+#### Required secrets
+Unless `ENVIRONMENT` is `development`, `dev` or `ci` (`docker-compose.yml` defaults it to `production`), the API refuses to start until these are set to unique values:
+- `SECRET_KEY`: Django's secret key, e.g. `python -c "import secrets; print(secrets.token_urlsafe(50))"`.
+- `API_SUPERUSER_PASSWORD`: the password of the `ocladmin` superuser.
+- `API_SUPERUSER_TOKEN`: the API token of the `ocladmin` superuser, 22 to 40 characters, e.g. `python -c "import secrets; print(secrets.token_hex(20))"`.
+
+`ocladmin`'s password and token are reset from these on every API start. In development they fall back to public defaults. To create them in `.env`:
+```
+cat >> .env <<EOF
+SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(50))")
+API_SUPERUSER_PASSWORD=$(python3 -c "import secrets; print(secrets.token_urlsafe(16))")
+API_SUPERUSER_TOKEN=$(python3 -c "import secrets; print(secrets.token_hex(20))")
+EOF
+```
+Keep `.env` out of version control (it is git-ignored). The API, Celery, beat and Flower start scripts refuse to run when `ENVIRONMENT` is unset, so set it on every container, and give them all the same `SECRET_KEY`. Outside those scripts (`manage.py`, tests) an unset `ENVIRONMENT` means development.
+
 #### Authentication
 OCL API supports authentication using 2 methods. One is Django Auth (integrated into API) and the other is SSO using external service supporting OpenID such as Keycloak, Active Directory, etc.
 
@@ -114,7 +133,7 @@ Run api with:
 In order to import FHIR resources run:
 
 `docker compose run --no-deps --rm -v $(pwd)/../fhir_imports:/fhir api python tools/import.py -f /fhir -t 
-http://api:8000/orgs/test -s 891b4b17feab99f3ff7e5b5d04ccc5da7aa96da6 -c http://api:8000/orgs/test`
+http://api:8000/orgs/test -s <API_SUPERUSER_TOKEN> -c http://api:8000/orgs/test`
 
 For help run:
 

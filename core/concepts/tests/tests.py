@@ -14,13 +14,14 @@ from django.db import IntegrityError, connection, transaction
 from django.test.utils import CaptureQueriesContext
 from django.http import Http404, QueryDict
 from django.test import override_settings, tag
+import redis
 from pydash import omit
 from rest_framework.test import APIClient
 
 from core.collections.models import CollectionReference
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.common.constants import OPENMRS_VALIDATION_SCHEMA, HEAD, ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, LATEST
-from core.common.search import Reranker
+from core.common.search import Reranker, RerankScoreCache
 from core.common.mixins import SourceChildMixin
 from core.common.tasks import process_hierarchy_for_new_concept, process_hierarchy_for_concept_version
 from core.common.tests import OCLTestCase, OCLAPITestCase, OCLAPITransactionTestCase, PREVIEW_GROUP_NAME
@@ -632,6 +633,7 @@ class ConceptTest(OCLTestCase):
 
         self.assertEqual(scores, [Reranker.MISSING_SCORE, Reranker.MISSING_SCORE])
 
+    @override_settings(RERANKER_SCORE_CACHE_SECONDS=0)
     @patch.object(Reranker, '_get_encoder_state')
     def test_reranker_scores_hit_by_best_of_name_and_synonyms(self, get_encoder_state_mock):
         encoder_mock = Mock()
@@ -689,19 +691,121 @@ class ConceptTest(OCLTestCase):
                 'carbagen', source, 'name', 'names'),
             ['Carbamazepine', 'Carbagen'])
 
+    @override_settings(RERANKER_MAX_SYNONYMS=3)
     def test_reranker_candidate_texts_caps_synonyms_by_spelling_similarity(self):
         synonyms = [f'Brand{i}' for i in range(10)] + ['Carbagen']
 
         texts = Reranker._get_candidate_texts(  # pylint: disable=protected-access
             'carbagen', {'name': 'Carbamazepine', 'synonyms': synonyms}, 'name', 'synonyms')
 
-        self.assertEqual(len(texts), 1 + Reranker.MAX_SYNONYMS_TO_SCORE)
+        self.assertEqual(len(texts), 1 + 3)
         self.assertEqual(texts[:2], ['Carbamazepine', 'Carbagen'])
         self.assertEqual(
             Reranker._get_candidate_texts(  # pylint: disable=protected-access
                 'carbagen', {'name': 'Carbamazepine', 'synonyms': synonyms}, 'name', None),
             ['Carbamazepine'])
 
+    @override_settings(RERANKER_SCORE_CACHE_SECONDS=0, RERANKER_MAX_SYNONYMS=2)
+    @patch.object(Reranker, '_get_encoder_state')
+    def test_reranker_scores_each_distinct_text_once(self, get_encoder_state_mock):
+        encoder_mock = Mock()
+        encoder_mock.predict.side_effect = lambda pairs, **_: [0.9 if doc == 'Carbagen' else 0.1 for _, doc in pairs]
+        get_encoder_state_mock.return_value = {'encoder': encoder_mock, 'predict_lock': threading.Lock()}
+
+        scores = Reranker()._predict_scores(  # pylint: disable=protected-access
+            hits=[
+                {'_source': {'name': 'Carbamazepine', 'synonyms': ['Carbagen']}},
+                {'_source': {'name': 'Carbagen', 'synonyms': ['Carbamazepine']}},
+            ],
+            txt='carbagen', name_key='name', source_attr='_source', should_convert_source_to_dict=True,
+            synonyms_key='synonyms',
+        )
+
+        self.assertEqual(scores, [0.9, 0.9])
+        encoder_mock.predict.assert_called_once()
+        self.assertEqual(
+            encoder_mock.predict.call_args[0][0], [('carbagen', 'Carbamazepine'), ('carbagen', 'Carbagen')])
+
+    @override_settings(RERANKER_SCORE_CACHE_SECONDS=600)
+    @patch.object(RerankScoreCache, 'get_client')
+    @patch.object(Reranker, '_get_encoder_state')
+    def test_reranker_scores_only_uncached_texts_and_caches_them(self, get_encoder_state_mock, get_client_mock):
+        RerankScoreCache.unavailable_until = 0.0
+        encoder_mock = Mock()
+        encoder_mock.predict.return_value = [0.3]
+        get_encoder_state_mock.return_value = {'encoder': encoder_mock, 'predict_lock': threading.Lock()}
+        client = get_client_mock.return_value
+        client.mget.return_value = [b'0.8', None]
+        reranker = Reranker()
+        cached_key = reranker._get_score_cache_key('malaria', 'Malaria')  # pylint: disable=protected-access
+        new_key = reranker._get_score_cache_key('malaria', 'Malaria smear')  # pylint: disable=protected-access
+
+        scores = reranker._predict_scores(  # pylint: disable=protected-access
+            hits=[{'_source': {'name': 'Malaria'}}, {'_source': {'name': 'Malaria smear'}}],
+            txt='malaria', name_key='name', source_attr='_source', should_convert_source_to_dict=True,
+        )
+
+        self.assertEqual(scores, [0.8, 0.3])
+        client.mget.assert_called_once_with([cached_key, new_key])
+        encoder_mock.predict.assert_called_once_with([('malaria', 'Malaria smear')])
+        client.pipeline.return_value.set.assert_called_once_with(new_key, '0.3', ex=600)
+        client.pipeline.return_value.execute.assert_called_once_with()
+
+    @override_settings(RERANKER_SCORE_CACHE_SECONDS=600, RERANKER_SCORE_CACHE_RETRY_SECONDS=30)
+    @patch.object(RerankScoreCache, 'get_client')
+    @patch.object(Reranker, '_get_encoder_state')
+    def test_reranker_skips_score_cache_after_redis_fails(self, get_encoder_state_mock, get_client_mock):
+        RerankScoreCache.unavailable_until = 0.0
+        encoder_mock = Mock()
+        encoder_mock.predict.return_value = [0.3]
+        get_encoder_state_mock.return_value = {'encoder': encoder_mock, 'predict_lock': threading.Lock()}
+        client = get_client_mock.return_value
+        client.mget.side_effect = redis.TimeoutError('Timeout reading from socket')
+
+        for _ in range(3):
+            scores = Reranker()._predict_scores(  # pylint: disable=protected-access
+                hits=[{'_source': {'name': 'Malaria'}}],
+                txt='malaria', name_key='name', source_attr='_source', should_convert_source_to_dict=True,
+            )
+            self.assertEqual(scores, [0.3])
+
+        # one failed read, then Redis is skipped: no more reads and no writes, the model scoring every call
+        client.mget.assert_called_once()
+        client.pipeline.assert_not_called()
+        self.assertEqual(encoder_mock.predict.call_count, 3)
+        self.assertFalse(RerankScoreCache.is_enabled())
+        RerankScoreCache.unavailable_until = 0.0
+        self.assertTrue(RerankScoreCache.is_enabled())
+
+    @override_settings(RERANKER_SCORE_CACHE_TIMEOUT_SECONDS=0.2)
+    @patch('core.capacity.limiter.build_redis_client')
+    def test_rerank_score_cache_client_fails_fast(self, build_redis_client_mock):
+        RerankScoreCache.client = None
+
+        self.assertIs(RerankScoreCache.get_client(), build_redis_client_mock.return_value)
+        self.assertIs(RerankScoreCache.get_client(), build_redis_client_mock.return_value)
+        build_redis_client_mock.assert_called_once_with(timeout=0.2)
+        RerankScoreCache.client = None
+
+    def test_reranker_score_cache_key_differs_by_model_query_and_text(self):
+        with patch.object(Reranker, '_get_encoder_state', return_value={'encoder': None, 'predict_lock': None}):
+            default = Reranker()
+            custom = Reranker(model_name='Qwen/Qwen3-Reranker-0.6B')
+        key = default._get_score_cache_key('malaria', 'Malaria')  # pylint: disable=protected-access
+
+        self.assertTrue(key.startswith(Reranker.SCORE_CACHE_KEY_PREFIX))
+        self.assertEqual(key, default._get_score_cache_key('malaria', 'Malaria'))  # pylint: disable=protected-access
+        self.assertNotEqual(key, custom._get_score_cache_key('malaria', 'Malaria'))  # pylint: disable=protected-access
+        self.assertNotEqual(key, default._get_score_cache_key('malaria ', 'Malaria'))  # pylint: disable=protected-access
+        self.assertNotEqual(key, default._get_score_cache_key('malaria', 'Malaria smear'))  # pylint: disable=protected-access
+        self.assertNotEqual(
+            default._get_score_cache_key('a\x00b', 'c'),  # pylint: disable=protected-access
+            default._get_score_cache_key('a', 'b\x00c'))  # pylint: disable=protected-access
+        self.assertNotEqual(
+            default._get_score_cache_key('a", "b', 'c'),  # pylint: disable=protected-access
+            default._get_score_cache_key('a', 'b", "c'))  # pylint: disable=protected-access
+
+    @override_settings(RERANKER_SCORE_CACHE_SECONDS=0)
     @patch.object(Reranker, '_get_encoder_state')
     def test_reranker_uses_sigmoid_activation_for_qwen_models(self, get_encoder_state_mock):
         encoder_mock = Mock()
@@ -722,7 +826,7 @@ class ConceptTest(OCLTestCase):
         self.assertIsNotNone(kwargs['activation_fn'])
         self.assertEqual(kwargs['activation_fn'].__class__.__name__, 'Sigmoid')
 
-    @override_settings(RERANKER_SIGMOID_MODEL_PREFIXES=['myorg/qwen3-reranker-ft'])
+    @override_settings(RERANKER_SIGMOID_MODEL_PREFIXES=['myorg/qwen3-reranker-ft'], RERANKER_SCORE_CACHE_SECONDS=0)
     @patch.object(Reranker, '_get_encoder_state')
     def test_reranker_uses_configured_sigmoid_prefixes(self, get_encoder_state_mock):
         encoder_mock = Mock()
@@ -1819,7 +1923,7 @@ class ConceptTest(OCLTestCase):
         })
         rows = Concept.objects.filter(versioned_object_id=concept.id)
 
-        for action in ('edit', 'retire'):
+        for action in ('edit', 'retire', 'unretire'):
             rows.update(_index=False)  # as bulk imports leave them
             concept.refresh_from_db()
             prev_latest = concept.get_latest_version()
@@ -1831,7 +1935,7 @@ class ConceptTest(OCLTestCase):
                     new_version.datatype = 'foobar'
                     self.assertEqual(new_version.save_as_new_version(concept.created_by), {})
                 else:
-                    self.assertEqual(concept.retire(concept.created_by), {})
+                    self.assertEqual(getattr(concept, action)(concept.created_by), {})
 
             prev_latest.refresh_from_db()
             latest = concept.get_latest_version()
@@ -1840,9 +1944,9 @@ class ConceptTest(OCLTestCase):
             self.assertTrue(prev_latest._index)
             self.assertFalse(prev_latest.is_latest_version)
             self.assertEqual(
-                {call.args[0].id for call in index_mock.call_args_list}, {latest.id, prev_latest.id})
+                {call.args[0].id for call in index_mock.call_args_list}, {latest.id, prev_latest.id, concept.id})
 
-        self.assertTrue(concept.get_latest_version().retired)
+        self.assertFalse(concept.get_latest_version().retired)
 
     def test_concept_access_changes_with_source(self):
         source = OrganizationSourceFactory(version=HEAD, public_access=ACCESS_TYPE_NONE)

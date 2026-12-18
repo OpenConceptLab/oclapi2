@@ -325,8 +325,7 @@ class URLRegistryLinkTest(OCLAPITestCase):
     An entry's cached repository is kept on the write side, since reads no longer write: a repository created after
     its entry links it, and a canonical URL change clears the entries of the old URL and fills those of the new one,
     in the registry API and in the registry's search index. The resolve_url_registry_entries task does it, queued once
-    the change commits. Indexing is switched on here because a test that pauses
-    it leaves it paused (resume_indexing does nothing in TEST_MODE).
+    the change commits. Indexing is switched on here, so saves reach the search index.
     """
     OLD, NEW = 'https://example.org/acme/codes', 'https://example.org/acme/codes-v2'
 

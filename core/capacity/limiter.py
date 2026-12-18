@@ -116,8 +116,9 @@ def get_task_id():
     return settings.CAPACITY_TASK_ID or socket.gethostname()
 
 
-def build_redis_client():
-    timeout = settings.CAPACITY_REDIS_TIMEOUT_SECONDS
+def build_redis_client(timeout=None):
+    """A Redis client that fails fast: short timeouts (CAPACITY_REDIS_TIMEOUT_SECONDS by default), no retries."""
+    timeout = timeout or settings.CAPACITY_REDIS_TIMEOUT_SECONDS
     options = {
         'socket_timeout': timeout, 'socket_connect_timeout': timeout, 'retry': Retry(NoBackoff(), 0),
         'retry_on_timeout': False, 'health_check_interval': 0,
