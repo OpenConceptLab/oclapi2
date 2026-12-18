@@ -20,6 +20,7 @@ from core.collections.models import Collection, ConceptMembership, Expansion
 from core.collections.tests.factories import ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase, OCLAPITransactionTestCase
+from core.concept_maps.constants import MAP_TYPE_EXTENSION
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
 from core.fhir.outcomes import TX_ISSUE_TYPE_SYSTEM
@@ -166,6 +167,12 @@ class TranslateCorpusMixin:
                 found.append(f"{coding['system']}|{coding['code']}|{parts['equivalence']['valueCode']}")
         return sorted(found)
 
+    @staticmethod
+    def map_types(parameters):
+        """Each match's OCL map type (its map-type extension), in order."""
+        return [extension['valueString'] for item in parameters['parameter'] if item['name'] == 'match'
+                for extension in item.get('extension', []) if extension['url'] == MAP_TYPE_EXTENSION]
+
     def result(self, parameters):
         results = self.values(parameters, 'result')
         self.assertEqual(len(results), 1, parameters)
@@ -219,7 +226,7 @@ class TranslateMappingsTest(TranslateCorpusMixin, OCLTestCase):
         parameters = self.answer(self.get(system=CIEL, code='138405'))
         self.assertEqual(parameters['parameter'], [
             {'name': 'result', 'valueBoolean': True},
-            {'name': 'match', 'part': [
+            {'name': 'match', 'extension': [{'url': MAP_TYPE_EXTENSION, 'valueString': 'SAME-AS'}], 'part': [
                 {'name': 'equivalence', 'valueCode': 'equivalent'},
                 {'name': 'concept', 'valueCoding': {'system': ICD10, 'code': 'B20'}},
                 {'name': 'source', 'valueUri': f'{CIEL}|v2'}]}])
@@ -436,11 +443,12 @@ class TranslateMappingsTest(TranslateCorpusMixin, OCLTestCase):
                 ('wider', 'wider', 'narrower'), ('SAME-AS', 'equivalent', 'equivalent'),
                 ('NOT-SAME-AS', 'disjoint', 'disjoint'), ('Q-AND-A', 'relatedto', 'relatedto'))):
             self.mapping(map_type, self.icd, f'W{index}', [self.ciel_v2], from_code=f'way-{index}')
-            self.assertEqual(self.matches(self.answer(self.get(system=CIEL, code=f'way-{index}'))),
-                             [f'{ICD10}|W{index}|{forward}'], map_type)
-            self.assertEqual(self.matches(self.answer(self.get(
-                system=ICD10, code=f'W{index}', targetsystem=CIEL, reverse='true'))),
-                [f'{CIEL}|way-{index}|{backward}'], map_type)
+            parameters = self.answer(self.get(system=CIEL, code=f'way-{index}'))
+            self.assertEqual(self.matches(parameters), [f'{ICD10}|W{index}|{forward}'], map_type)
+            self.assertEqual(self.map_types(parameters), [map_type], map_type)
+            parameters = self.answer(self.get(system=ICD10, code=f'W{index}', targetsystem=CIEL, reverse='true'))
+            self.assertEqual(self.matches(parameters), [f'{CIEL}|way-{index}|{backward}'], map_type)
+            self.assertEqual(self.map_types(parameters), [map_type], map_type)  # the mapping's, as stored
 
     def test_codes_stored_url_encoded_are_translated_as_codes(self):
         """OCL stores a code with reserved characters percent-encoded (ICD-11's ND53.Y&XK70); FHIR has the code."""
@@ -467,6 +475,21 @@ class TranslateMappingsTest(TranslateCorpusMixin, OCLTestCase):
         self.assertTrue(self.result(parameters))
         self.assertEqual(len(self.matches(parameters)), 2)
         self.assertEqual(len(self.values(parameters, 'message')), 1)
+
+
+    def test_a_match_carries_the_map_types_of_its_mappings(self):
+        """
+        Mappings to one code by one relationship are one match, as without map types; it carries each of their map
+        types once, exactly as stored (OpenConceptLab/ocl_issues#2960).
+        """
+        for map_type in ('MAPS TO', 'Q-AND-A', 'Maps To', 'MAPS TO', 'SAME-AS'):
+            self.mapping(map_type, self.icd, 'K1', [self.ciel_v2], from_code='6001')
+        parameters = self.answer(self.get(system=CIEL, code='6001'))
+        self.assertEqual(self.matches(parameters), [f'{ICD10}|K1|equivalent', f'{ICD10}|K1|relatedto'])
+        related = next(item for item in parameters['parameter'] if item['name'] == 'match'
+                       and item['part'][0]['valueCode'] == 'relatedto')
+        self.assertEqual([extension['valueString'] for extension in related['extension']],
+                         ['MAPS TO', 'Q-AND-A', 'Maps To'])
 
 
 class TranslateMappingsWithRegistryTest(TranslateMappingsTest):

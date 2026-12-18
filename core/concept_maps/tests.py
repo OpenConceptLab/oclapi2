@@ -2,13 +2,25 @@ from mock.mock import patch, Mock
 from rest_framework.test import APIClient
 
 from core.common.tests import OCLTestCase
+from core.concept_maps.constants import MAP_TYPE_EXTENSION
 from core.concept_maps.serializers import ConceptMapDetailSerializer
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
+from core.fhir.xml import to_xml
 from core.mappings.tests.factories import MappingFactory
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory, UserSourceFactory
 from core.users.tests.factories import UserProfileFactory
+
+
+def map_type(value):
+    """OCL's map-type extension carrying a map type."""
+    return {'url': MAP_TYPE_EXTENSION, 'valueString': value}
+
+
+def same_as(code):
+    """A group target a SAME-AS mapping reads as."""
+    return {'extension': [map_type('SAME-AS')], 'code': code, 'equivalence': 'equivalent'}
 
 
 class ConceptMapTest(OCLTestCase):
@@ -88,10 +100,9 @@ class ConceptMapTest(OCLTestCase):
                                      'target': self.org_source.canonical_url,
                                      'element': [
                                          {'code': 'concept_B_1',
-                                          'target': [{'code': 'concept_1', 'equivalence': 'equivalent'}]},
+                                          'target': [same_as('concept_1')]},
                                          {'code': 'concept_B_2',  # one element per code, each of its targets
-                                          'target': [{'code': 'concept_2', 'equivalence': 'equivalent'},
-                                                     {'code': 'concept_1', 'equivalence': 'equivalent'}]}]}])
+                                          'target': [same_as('concept_2'), same_as('concept_1')]}]}])
 
     def test_private_can_view(self):
         # the global base shows public repositories only, whoever asks; the owner base shows the owner its own
@@ -717,6 +728,132 @@ class ConceptMapTest(OCLTestCase):
         [element] = resource['group'][0]['element']
         self.assertEqual(element['code'], 'concept_B_1')
         self.assertEqual([target['equivalence'] for target in element['target']], read)
+
+    def post_map_types(self, identifier, targets, content_type=None):
+        """A released ConceptMap of the user's, its one element concept_B_1 with the targets given; the response."""
+        group = [{'source': self.org_source_B_v1.canonical_url, 'target': self.org_source.canonical_url,
+                  'element': [{'code': 'concept_B_1', 'target': targets}]}]
+        resource = {**self.newConceptMap(None, identifier, '1.0', group), 'status': 'active',
+                    'resourceType': 'ConceptMap'}
+        if content_type:  # R4's ConceptMap has one identifier: FHIR XML carries the first of OCL's list
+            resource = to_xml(resource)
+        return self.client.post(
+            f'/users/{self.user.mnemonic}/ConceptMap/', resource, format=None if content_type else 'json',
+            content_type=content_type, HTTP_AUTHORIZATION='Token ' + self.user_token)
+
+    def stored_map_types(self, identifier):
+        version = Source.objects.get(mnemonic=identifier, version='1.0', user=self.user)
+        return list(version.get_mappings_queryset().order_by('id').values_list('map_type', flat=True))
+
+    def translation(self, **params):
+        """$translate at the user's base, with the ConceptMap http://localhost/url: each match whole."""
+        response = self.client.get(f'/users/{self.user.mnemonic}/ConceptMap/$translate',
+                                   {'url': 'http://localhost/url', **params},
+                                   HTTP_AUTHORIZATION='Token ' + self.user_token)
+        self.assertEqual(response.status_code, 200, response.data)
+        return [item for item in response.data['parameter'] if item['name'] == 'match']
+
+    @staticmethod
+    def match(map_type_value, equivalence, system, code):
+        return {'name': 'match', 'extension': [map_type(map_type_value)], 'part': [
+            {'name': 'equivalence', 'valueCode': equivalence},
+            {'name': 'concept', 'valueCoding': {'system': system, 'code': code}},
+            {'name': 'source', 'valueUri': 'http://localhost/url|1.0'}]}
+
+    @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
+    @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
+    def test_the_ocl_map_type_rides_beside_the_equivalence(self):
+        """
+        OpenConceptLab/ocl_issues#2960: a target written with OCL's map-type extension stores that map type, custom
+        ones included; a ConceptMap read and $translate, forward and reverse, give each target and match the map type
+        as stored, beside the same equivalence as without it; read and written back, every map type is kept.
+        """
+        written = [
+            {'extension': [map_type('MAPS TO')], 'code': 'concept_1', 'equivalence': 'relatedto'},
+            {'extension': [map_type('Narrower Than')], 'code': 'concept_2', 'equivalence': 'wider'},
+            {'extension': [map_type('REPLACED BY')], 'code': 'concept_3', 'equivalence': 'inexact'},
+            {'code': 'concept_4', 'equivalence': 'narrower'},  # none: the equivalence's map type, as before
+            {'extension': [map_type('Q-AND-A')], 'code': 'concept_5'},  # no equivalence: the map type alone
+        ]
+        stored = ['MAPS TO', 'Narrower Than', 'REPLACED BY', 'BROADER-THAN', 'Q-AND-A']
+        read = [('MAPS TO', 'relatedto'), ('Narrower Than', 'wider'), ('REPLACED BY', 'relatedto'),
+                ('BROADER-THAN', 'narrower'), ('Q-AND-A', 'relatedto')]
+        response = self.post_map_types('custom', written)
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(self.stored_map_types('custom'), stored)
+
+        resource = self.client.get(f'/users/{self.user.mnemonic}/ConceptMap/custom/',
+                                   HTTP_AUTHORIZATION='Token ' + self.user_token).data
+        [element] = resource['group'][0]['element']
+        self.assertEqual(element['target'], [
+            {'extension': [map_type(value)], 'code': f'concept_{index}', 'equivalence': equivalence}
+            for index, (value, equivalence) in enumerate(read, start=1)])
+
+        source, target = self.org_source_B_v1.canonical_url, self.org_source.canonical_url
+        self.assertEqual(self.translation(system=source, code='concept_B_1'), [
+            self.match(value, equivalence, target, f'concept_{index}')
+            for index, (value, equivalence) in enumerate(read, start=1)])
+        # reverse: the map type as the mapping stores it, while the equivalence reads from the code named
+        for code, value, equivalence in (('concept_1', 'MAPS TO', 'relatedto'),
+                                         ('concept_2', 'Narrower Than', 'narrower'),
+                                         ('concept_4', 'BROADER-THAN', 'wider')):
+            self.assertEqual(self.translation(system=target, code=code, reverse='true'),
+                             [self.match(value, equivalence, source, 'concept_B_1')], code)
+
+        response = self.post_map_types('written-back', element['target'])
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(self.stored_map_types('written-back'), stored)
+
+    @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
+    @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
+    def test_the_ocl_map_type_in_xml(self):
+        """The extension written and read in FHIR XML, on a ConceptMap's targets and a $translate match."""
+        response = self.post_map_types('in-xml', [
+            {'extension': [map_type('MAPS TO')], 'code': 'concept_1', 'equivalence': 'relatedto'}],
+            content_type='application/fhir+xml')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(self.stored_map_types('in-xml'), ['MAPS TO'])
+        extension = f'<extension url="{MAP_TYPE_EXTENSION}"><valueString value="MAPS TO"/></extension>'
+        auth = {'HTTP_AUTHORIZATION': 'Token ' + self.user_token}
+        for path, params in (
+                (f'/users/{self.user.mnemonic}/ConceptMap/in-xml/', {}),
+                (f'/users/{self.user.mnemonic}/ConceptMap/$translate',
+                 {'url': 'http://localhost/url', 'system': self.org_source_B_v1.canonical_url, 'code': 'concept_B_1'})):
+            response = self.client.get(path, {**params, '_format': 'xml'}, **auth)
+            self.assertEqual(response.status_code, 200)
+            content = response.content.decode()
+            self.assertIn(extension, content, path)
+            self.assertIn('<equivalence value="relatedto"/>' if not params else '<valueCode value="relatedto"/>',
+                          content, path)
+
+        # the XML read, written back as a new version: its one identifier and its map type kept
+        content = self.client.get(f'/users/{self.user.mnemonic}/ConceptMap/in-xml/', {'_format': 'xml'},
+                                  **auth).content.decode().replace('<version value="1.0"/>', '<version value="2.0"/>')
+        self.assertIn('<identifier>', content)
+        response = self.client.put(f'/users/{self.user.mnemonic}/ConceptMap/in-xml/', content,
+                                   content_type='application/fhir+xml', **auth)
+        self.assertEqual(response.status_code, 200, response.content)
+        version = Source.objects.get(mnemonic='in-xml', version='2.0', user=self.user)
+        self.assertEqual(list(version.get_mappings_queryset().values_list('map_type', flat=True)), ['MAPS TO'])
+
+    @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
+    @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
+    def test_a_map_type_that_is_not_its_equivalence_is_refused(self):
+        """A map type that reads as another equivalence than the target's, or an extension with none, is a 400."""
+        for index, target in enumerate((
+                {'extension': [map_type('MAPS TO')], 'code': 'concept_1', 'equivalence': 'equivalent'},
+                {'extension': [map_type('SAME-AS')], 'code': 'concept_1', 'equivalence': 'wider'},
+                {'extension': [{'url': MAP_TYPE_EXTENSION}], 'code': 'concept_1', 'equivalence': 'relatedto'},
+                {'extension': [{'url': MAP_TYPE_EXTENSION, 'valueCode': 'MAPS-TO'}], 'code': 'concept_1',
+                 'equivalence': 'relatedto'},
+                {'extension': [map_type(' ')], 'code': 'concept_1', 'equivalence': 'relatedto'},
+                {'extension': [map_type('MAPS TO'), map_type('Q-AND-A')], 'code': 'concept_1',
+                 'equivalence': 'relatedto'},
+                {'extension': True, 'code': 'concept_1', 'equivalence': 'relatedto'},
+                {'extension': [map_type('MAPS\x00TO')], 'code': 'concept_1', 'equivalence': 'relatedto'})):
+            response = self.post_map_types(f'refused-{index}', [target])
+            self.assertEqual(response.status_code, 400, (target, response.data))
+            self.assertFalse(Source.objects.filter(mnemonic=f'refused-{index}').exists(), target)
 
     def test_unable_to_represent_as_fhir(self):
         instance = Source(id='1', uri='/invalid/uri')

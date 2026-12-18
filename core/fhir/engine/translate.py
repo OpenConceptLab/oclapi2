@@ -21,9 +21,10 @@ as_r4() writes it with R4's.
   state one, and with a target system named, its other side is that system. A code is compared with the map's as its
   code system compares codes (ignoring case when it isn't case-sensitive). Its elements for the code give the
   matches, each with its relationship (R4's equivalence read as R5's relationship), its target concept, the source
-  concept, the map entered (originMap, url|version), and the element's and target's comments; an element that says it
-  has no mapping (noMap; R4: a target without a code, unmatched) gives a match with noMap and no concept. With no
-  element for the code, the group's unmapped answers: fixed (its code), use-source-code (R4: provided; the code
+  concept, the map entered (originMap, url|version), and the element's and target's comments, and the target's OCL
+  map type when it carries OCL's map-type extension (MAP_TYPE_EXTENSION), as a stored map's matches do; an element
+  that says it has no mapping (noMap; R4: a target without a code, unmatched) gives a match with noMap and no concept.
+  With no element for the code, the group's unmapped answers: fixed (its code), use-source-code (R4: provided; the code
   itself) or other-map (the translation delegated to that map, whose matches stay the entering map's; used-conceptmap
   names it).
 - A match's Codings carry the versions its group states. A supplement the request, a scope value set (or one it
@@ -39,7 +40,7 @@ from collections import namedtuple
 
 from core.collections.models import Collection
 from core.concept_maps.constants import (
-    EQUIVALENT, NOT_RELATED_TO, RELATED_TO, SOURCE_IS_BROADER, SOURCE_IS_NARROWER)
+    EQUIVALENT, MAP_TYPE_EXTENSION, NOT_RELATED_TO, RELATED_TO, SOURCE_IS_BROADER, SOURCE_IS_NARROWER)
 from core.fhir import outcomes
 from core.fhir.engine import messages
 from core.fhir.engine.context import StoredRepository
@@ -74,7 +75,7 @@ TARGET_SIDE = {'code': ('targetCode', 'targetcode'), 'system': ('targetSystem', 
 MAX_DELEGATION = 10  # other-map hops followed for one code before the chain counts as circular
 
 Concept = namedtuple('Concept', 'system code version display')
-Target = namedtuple('Target', 'code display relationship comment conditional', defaults=(False,))
+Target = namedtuple('Target', 'code display relationship comment conditional map_type', defaults=(False, None))
 Element = namedtuple('Element', 'code display comment no_map targets')
 Unmapped = namedtuple('Unmapped', 'mode code display relationship other_map')
 Group = namedtuple('Group', 'source source_version target target_version elements unmapped')
@@ -87,8 +88,11 @@ def canonical_parts(value):
 
 
 def extension_value(element, url):
-    """The value of an element's first extension with this url, or None."""
-    return next((value for ext in element.get('extension') or [] if isinstance(ext, dict) and ext.get('url') == url
+    """The value of an element's first extension with this url, or None (none for an extension that isn't a list)."""
+    extensions = element.get('extension')
+    if not isinstance(extensions, list):
+        return None
+    return next((value for ext in extensions if isinstance(ext, dict) and ext.get('url') == url
                  for key, value in ext.items() if key.startswith('value')), None)
 
 
@@ -131,7 +135,7 @@ class MapView:
                 targets.append(Target(
                     mapped.get('code'), mapped.get('display'),
                     mapped.get('relationship') or RELATIONSHIPS.get(mapped.get('equivalence')), mapped.get('comment'),
-                    bool(mapped.get('dependsOn'))))
+                    bool(mapped.get('dependsOn')), extension_value(mapped, MAP_TYPE_EXTENSION)))
             elements.append(Element(element.get('code'), element.get('display'),
                                     extension_value(element, ELEMENT_COMMENT), no_map, targets))
         return Group(source, item.get('sourceVersion') or source_version, target,
@@ -254,6 +258,7 @@ class Translation:
     def __init__(self, context, request):
         self.context, self.request = context, request
         self.matches, self.errors, self.used_maps, self.seen, self.matchers = [], [], [], set(), {}
+        self.matched = {}  # each match add() made, by its key, with the map it came from
 
     def applies(self, view, concept):
         """Whether the concept is within the map's scope (the side it is read from): out only when it surely isn't."""
@@ -372,9 +377,11 @@ class Translation:
                                  concept_map=origin.canonical, code=target.code)
         key = (source.system, source.version, source.code, system, group.target_version, target.code,
                target.relationship)
-        if key in self.seen:
+        if key in self.matched:  # the same target again: from the same map, its map type is the match's too
+            origin_map, match = self.matched[key]
+            if origin_map == origin.canonical:
+                self.with_map_type(match, target.map_type)
             return
-        self.seen.add(key)
         parts = [
             {'name': 'relationship', 'valueCode': target.relationship} if target.relationship else None,
             {'name': 'concept', 'valueCoding': as_coding(system, target.code, target.display, group.target_version)},
@@ -385,7 +392,17 @@ class Translation:
             {'name': 'targetComment', 'valueString': target.comment} if target.comment else None,
         ]
         parts.append(self.check_target(system, group.target_version, target.code))
-        self.matches.append({'name': 'match', 'part': [part for part in parts if part]})
+        match = {'name': 'match', 'part': [part for part in parts if part]}
+        self.matched[key] = (origin.canonical, match)
+        self.with_map_type(match, target.map_type)
+        self.matches.append(match)
+
+    @staticmethod
+    def with_map_type(match, map_type):
+        """The match carries the target's OCL map type in OCL's map-type extension, once, as a stored match does."""
+        extension = {'url': MAP_TYPE_EXTENSION, 'valueString': map_type}
+        if isinstance(map_type, str) and map_type.strip() and extension not in match.get('extension', []):
+            match.setdefault('extension', []).append(extension)
 
     def check_target(self, system, version, code):
         """A note part when the target's code system is unknown; an error parameter when it doesn't define the code."""
