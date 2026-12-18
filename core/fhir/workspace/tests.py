@@ -161,6 +161,19 @@ class WorkspaceSwitchAPITest(OCLAPITestCase):
         self.assertEqual(response.status_code, 422)
         self.assertEqual(response.data['issue'][0]['code'], 'not-supported')
 
+    def test_subsumes_with_a_carried_code_system_is_not_supported_while_off(self):
+        body = {'resourceType': 'Parameters', 'parameter': [
+            {'name': 'tx-resource', 'resource': ig_fixtures.act_class_part()},
+            {'name': 'system', 'valueUri': 'http://hl7.org/fhir/tests/CodeSystem/act-class'},
+            {'name': 'codeA', 'valueCode': '_ActClassContainer'}, {'name': 'codeB', 'valueCode': 'ENTRY'}]}
+        self.assertEqual(self.client.post('/fhir/CodeSystem/$subsumes', body, format='json').status_code, 200)
+
+        set_toggle(FHIR_WORKSPACE_TOGGLE, False)
+        response = self.client.post('/fhir/CodeSystem/$subsumes', body, format='json')
+
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.data['issue'][0]['code'], 'not-supported')
+
 
 class WorkspaceDeadlineTest(WorkspaceTestMixin, OCLTestCase):
     def test_loading_past_the_deadline_is_too_costly_and_keeps_nothing(self):

@@ -178,7 +178,7 @@ class CapabilityStatementTest(OCLTestCase):
         self.assertEqual(statement['format'], ['application/fhir+json', 'application/fhir+xml'])
         self.assertIn('date', statement)
 
-    def test_the_features_say_codesystems_passed_are_not_used_and_claim_no_test_cases_version(self):
+    def test_the_features_say_codesystems_passed_are_used_and_claim_no_test_cases_version(self):
         def features(statement):
             return [{item['url']: next(value for key, value in item.items() if key != 'url')
                      for item in extension['extension']} for extension in statement['extension']]
@@ -186,7 +186,7 @@ class CapabilityStatementTest(OCLTestCase):
         for fhir_base in BASES:
             statement = self.statement(fhir_base)
             self.assertEqual({extension['url'] for extension in statement['extension']}, {FEATURE})
-            self.assertEqual(features(statement), [{'definition': CODE_SYSTEM_AS_PARAMETER, 'value': False}])
+            self.assertEqual(features(statement), [{'definition': CODE_SYSTEM_AS_PARAMETER, 'value': True}])
         with patch.object(fhir_capabilities, 'TEST_CASES_VERSION', '1.11.0'), \
                 patch.object(fhir_capabilities, 'CODE_SYSTEM_AS_PARAMETER', True):
             statement = self.statement()

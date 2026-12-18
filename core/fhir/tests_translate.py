@@ -16,7 +16,7 @@ from django.test import tag
 from mock import patch
 from rest_framework.test import APIClient
 
-from core.collections.models import Collection
+from core.collections.models import Collection, ConceptMembership, Expansion
 from core.collections.tests.factories import ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase, OCLAPITransactionTestCase
@@ -646,6 +646,29 @@ class TranslateScopeTest(TranslateCorpusMixin, OCLTestCase):
                 expansion.concepts.remove(row)
                 self.assertEqual(held, absent, (user, params))
                 self.assertFalse(self.result(held[0]), (user, params))
+
+    def test_a_scope_kept_apart_holds_no_member_only_a_release_the_caller_is_not_shown_selected(self):
+        """
+        A public value set that keeps versions apart selected a row only in a release the caller isn't shown, though a
+        release they are shown holds it too: the code answers word for word, and with the same statements, as one the
+        value set doesn't hold, as stored $expand lists no member for it.
+        """
+        hidden = source(self.ciel, 'CIEL', 'v9', released=True, canonical_url=CIEL, public_access=ACCESS_TYPE_NONE)
+        row = ConceptFactory(parent=self.ciel_source, mnemonic='999998', sources=[self.ciel_v2, hidden])
+        expansion = Collection.objects.get(canonical_url=CIEL_VS, version='v1').expansion
+        Expansion.objects.filter(id=expansion.id).update(versions_apart=True)
+        for params in ({'source': CIEL_VS}, {'target': CIEL_VS, 'reverse': 'true'}):
+            absent = self.capture(system=CIEL, code='999998', **params)
+            expansion.concepts.add(row)
+            membership = ConceptMembership.objects.create(expansion=expansion, concept=row, source_version=hidden)
+            held = self.capture(system=CIEL, code='999998', **params)
+            at_head = ConceptMembership.objects.create(
+                expansion=expansion, concept=row, source_version=self.ciel_source)  # HEAD's too: in scope
+            self.assertNotEqual(self.capture(system=CIEL, code='999998', **params)[0], absent[0], params)
+            for created in (at_head, membership):
+                created.delete()
+            expansion.concepts.remove(row)
+            self.assertEqual(held, absent, params)
 
     def test_a_code_system_scope_is_its_repository_whatever_names_it(self):
         """
