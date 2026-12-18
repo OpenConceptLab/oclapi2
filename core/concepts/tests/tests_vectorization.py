@@ -74,7 +74,7 @@ class FakeEncoder:
 class VectorTestMixin:
     """
     Concepts in a source whose docs are written for real, and helpers to read them back from Elasticsearch. Tests
-    index explicitly: an earlier test's pause_indexing() can leave save signals off for the rest of the run.
+    index explicitly, so what they read doesn't depend on save signals.
     """
     def setUp(self):
         super().setUp()

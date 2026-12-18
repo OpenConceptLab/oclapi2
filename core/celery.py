@@ -45,6 +45,14 @@ app.conf.CELERYBEAT_SCHEDULE = {
         'task': 'core.common.tasks.rerun_indexing_job',
         'schedule': timedelta(minutes=15),
     },
+    'fail-lost-tasks': {
+        'task': 'core.common.tasks.fail_lost_tasks',
+        'schedule': timedelta(minutes=15),
+    },
+    'report-stuck-work': {
+        'task': 'core.common.tasks.report_stuck_work',
+        'schedule': timedelta(hours=1),
+    },
     'deferred-import-indexing': {  # does nothing outside IMPORT_INDEX_WINDOW
         'task': 'core.common.tasks.run_deferred_import_indexing',
         'schedule': timedelta(minutes=10),

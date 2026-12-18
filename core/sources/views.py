@@ -705,6 +705,13 @@ class AbstractSourceVersionsDiffView(BaseAPIView, TaskMixin):
         except:  # pylint: disable=bare-except
             return 0
 
+    def get_summary(self):
+        """How many rows of each section a changelog keeps, when it's asked as a summary: ?summary=<rows>"""
+        try:
+            return max(int(self.request.query_params.get('summary') or self.request.data.get('summary') or 0), 0)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
     def get_format_type(self):
         # NOTE: DRF reserves '?format=' for content negotiation, so we use '?output=' instead.
         return self.request.query_params.get('output', 'json')
@@ -712,10 +719,11 @@ class AbstractSourceVersionsDiffView(BaseAPIView, TaskMixin):
     def post(self, _, **kwargs):  # pylint: disable=unused-argument
         version1, version2 = self.get_objects()
         format_type = self.get_format_type() if self.changelog else 'json'
-        result = self.perform_task(
-            source_version_compare,
-            (version1.uri, version2.uri, self.changelog, self.get_verbosity(), format_type)
-        )
+        task_args = (version1.uri, version2.uri, self.changelog, self.get_verbosity(), format_type)
+        summary = self.get_summary()
+        if summary:  # only then, so a worker that is older than this still takes an ordinary call
+            task_args += (False, summary)
+        result = self.perform_task(source_version_compare, task_args)
 
         if isinstance(result, Response):
             return result
