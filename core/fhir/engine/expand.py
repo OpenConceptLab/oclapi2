@@ -62,7 +62,7 @@ from functools import cached_property, cmp_to_key
 
 from core.collections.constants import DEFAULT_VALUESET_VERSION, UNRESOLVED_FILTER_TYPE, VERSION_CHECK_FAILED_TYPE
 from core.collections.models import Collection
-from core.common.utils import split_canonical
+from core.common.utils import decode_string, split_canonical
 from core.fhir.engine import messages
 from core.fhir.engine.api import CONCEPT_PROPERTIES
 from core.fhir.engine.context import StoredRepository
@@ -167,9 +167,12 @@ def asked_for(original, imports):
 
 def as_asked(entry, original, imports):
     """An unresolved entry naming the version that couldn't be found: the request's, where its parameter decided it
-    (asked_for), not the one the reference names"""
-    parameter = asked_for(original, imports)
-    return {**entry, 'version': split_canonical(parameter)[1] or entry.get('version')} if parameter else entry
+    (asked_for), not the one the reference names. A failed check of the stored expansion's own loses the version it
+    asks for, which the caller may not be shown"""
+    if entry.get('type') == VERSION_CHECK_FAILED_TYPE and not imports.checks(original):
+        return {key: value for key, value in entry.items() if key != 'check'}
+    version = split_canonical(asked_for(original, imports) or '')[1]
+    return {**entry, 'version': decode_string(version)} if version else entry  # encoded in OCL's parameters
 
 
 def is_genuine(entry, original, recorded, imports):
@@ -397,8 +400,8 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
             if entry is None:
                 return
             if entry.get('type') == VERSION_CHECK_FAILED_TYPE and all(
-                    entry.get(key) for key in ('system', 'version', 'check')):  # unless hidden from the caller
-                if not imports.checks(entry):  # the stored expansion's own, which the caller may not be shown
+                    entry.get(key) for key in ('system', 'version')):  # unless hidden from the caller
+                if not entry.get('check'):
                     raise messages.issue('error', 'exception', 'version-error', 'OCL_VS_EXP_VERSION_CHECK',
                                          version=entry.get('version'), system=entry.get('system'))
                 raise messages.issue('error', 'exception', 'version-error', 'VALUESET_VERSION_CHECK',

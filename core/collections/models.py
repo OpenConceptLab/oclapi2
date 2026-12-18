@@ -6668,16 +6668,15 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
 
     def falls_back_in(self, version):
         """The system-version entries an imported version is evaluated under (parameters_for) that fall back
-        (Expansion.system_versions_that_fall_back), when its default expansion was built with lock: its own lock's, and
-        this expansion's that do here. Not one this expansion gives as a parameter: naming no version that exists, it
-        leaves a reference unresolved"""
+        (Expansion.system_versions_that_fall_back): its own lock's, and this expansion's that do here, however the
+        imported one was built, so a lock's reach every value set below it. Not one this expansion gives as a parameter:
+        naming no version that exists, it leaves a reference unresolved"""
         stored = self.default_expansion(version)
-        if stored is None or stored.built_with != VERSION_EXPANSION_LOCK:
-            return set()
+        own = stored.system_versions_that_fall_back if stored else set()
         namespace = self.namespace_of(version)
         inherited = {self.in_namespace(SYSTEM_VERSION, entry, namespace): entry in self.falls_back
                      for entry in self.parameters[SYSTEM_VERSION]}
-        return {entry for entry in stored.system_versions_that_fall_back if inherited.get(entry, True)} | {
+        return {entry for entry in own if inherited.get(entry, True)} | {
             entry for entry, falls_back in inherited.items() if entry and falls_back}
 
     def in_namespace(self, name, entry, namespace):
@@ -6997,8 +6996,13 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
     def checks(self, entry):
         """Whether a failed version check is this expansion's own, for the repository the entry's reference used"""
         from core.sources.models import Source
-        rule = self.rules.check.find(*self.keys_of(Source, entry.get('system'), entry.get('namespace'))) \
-            if self.rules else None
+        if not self.rules:
+            return False
+        # the version it used may be another repository's with the same canonical URL
+        used = Source.objects.filter(id=entry.get('version_id')).first()
+        rule = self.rules.check.find(
+            used.repository_key if used else None,
+            *self.keys_of(Source, entry.get('system'), entry.get('namespace')))
         return bool(rule) and rule.spec == entry.get('check')
 
     def entries_of(self, reference):
