@@ -168,5 +168,141 @@ class StoredProviderTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual(release_of(row, 'nope').id, self.simple.id)
 
 
+
+@override_settings(FHIR_TX_TIME_LIMIT_MS=600000)  # no test depends on how loaded the machine is
+class EngineOverStoredTest(HierarchyCorpusMixin, OCLTestCase):
+    """Engine requests that read a stored code system through the provider."""
+
+    def validate(self, parameters, resource='ValueSet', base='/fhir'):
+        return self.client_for().post(f'{base}/{resource}/$validate-code',
+                                      {'resourceType': 'Parameters', 'parameter': parameters}, format='json')
+
+    def answer(self, response):
+        self.assertEqual(response.status_code, 200, response.data)
+        values = {}
+        for parameter in response.data['parameter']:
+            if parameter['name'] == 'issues':
+                values['issues'] = sorted(
+                    f"{item['severity']}|{item['details']['coding'][0]['code']}|{','.join(item.get('expression', []))}"
+                    for item in parameter['resource']['issue'])
+            else:
+                values[parameter['name']] = next(value for key, value in parameter.items() if key != 'name')
+        return values
+
+    def test_a_tx_resource_value_set_over_a_stored_code_system(self):
+        value_set = {'resourceType': 'ValueSet', 'url': VS, 'version': '1', 'status': 'active', 'compose': {
+            'include': [{'system': SIMPLE, 'version': 'v1', 'filter': [
+                {'property': 'concept', 'op': 'is-a', 'value': 'code2a'}]}]}}
+        request = [{'name': 'url', 'valueUri': VS}, {'name': 'tx-resource', 'resource': value_set}]
+        inside = self.answer(self.validate(request + [
+            {'name': 'system', 'valueUri': SIMPLE}, {'name': 'code', 'valueCode': 'multi'}]))
+        self.assertEqual((inside['result'], inside['code'], inside['system'], inside['version'], inside['display']),
+                         (True, 'multi', SIMPLE, 'v1', 'Display multi'))
+        outside = self.answer(self.validate(request + [
+            {'name': 'system', 'valueUri': SIMPLE}, {'name': 'code', 'valueCode': 'code1'}]))
+        self.assertFalse(outside['result'])
+
+    def test_an_engine_expansion_of_a_stored_code_system(self):
+        """Whole, paged, and filtered, as the engine walks a provider."""
+        def expand(include, *more):
+            value_set = {'resourceType': 'ValueSet', 'url': VS, 'version': '1', 'status': 'active',
+                         'compose': {'include': [{'system': SIMPLE, 'version': 'v1', **include}]}}
+            response = self.client_for().post('/fhir/ValueSet/$expand', {'resourceType': 'Parameters', 'parameter': [
+                {'name': 'url', 'valueUri': VS}, {'name': 'tx-resource', 'resource': value_set}, *more]},
+                format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+            return response.data['expansion']
+
+        def flat(contains):
+            for item in contains:
+                yield item['code']
+                yield from flat(item.get('contains', []))
+
+        whole = expand({})
+        self.assertEqual(sorted(flat(whole['contains'])), sorted(self.v1_rows))
+        self.assertEqual(whole['total'], 10)
+        paged = expand({}, {'name': 'count', 'valueInteger': 3}, {'name': 'offset', 'valueInteger': 1})
+        self.assertEqual(len(list(flat(paged['contains']))), 3)
+        filtered = expand({'filter': [{'property': 'concept', 'op': 'is-a', 'value': 'code2a'}]})
+        self.assertEqual(sorted(flat(filtered['contains'])), ['code2a', 'code2aI', 'multi'])
+
+    def test_a_member_of_a_release_without_a_canonical_of_its_own_is_named_by_its_repository_s(self):
+        """As stored $expand names it (core.fhir.ops.concepts.code_system)"""
+        self.v1.__class__.objects.filter(id=self.v1.id).update(canonical_url=None)
+        value_set = {'resourceType': 'ValueSet', 'url': VS, 'version': '1', 'status': 'active',
+                     'compose': {'include': [{'system': SIMPLE, 'version': 'v1', 'concept': [{'code': 'code1'}]}]}}
+        response = self.client_for().post('/fhir/ValueSet/$expand', {'resourceType': 'Parameters', 'parameter': [
+            {'name': 'url', 'valueUri': VS}, {'name': 'tx-resource', 'resource': value_set}]}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual([(item['system'], item['code']) for item in response.data['expansion']['contains']],
+                         [(SIMPLE, 'code1')])
+
+    def test_an_include_and_an_exclude_of_a_stored_code_system(self):
+        """OCL's own references select both, and a regex on its codes applies (core.collections.filters)"""
+        value_set = {'resourceType': 'ValueSet', 'url': VS, 'version': '1', 'status': 'active', 'compose': {
+            'include': [{'system': SIMPLE, 'version': 'v1', 'filter': [
+                {'property': 'concept', 'op': 'is-a', 'value': 'code2a'}]}],
+            'exclude': [{'system': SIMPLE, 'version': 'v1', 'concept': [{'code': 'multi'}]}]}}
+
+        def expanded():
+            response = self.client_for().post('/fhir/ValueSet/$expand', {'resourceType': 'Parameters', 'parameter': [
+                {'name': 'url', 'valueUri': VS}, {'name': 'tx-resource', 'resource': value_set}]}, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+            return sorted(item['code'] for item in response.data['expansion']['contains'])
+        self.assertEqual(expanded(), ['code2a', 'code2aI'])
+        value_set['compose']['include'][0]['filter'] = [{'property': 'concept', 'op': 'regex', 'value': 'code2.*'}]
+        self.assertEqual(expanded(), sorted(code for code in self.v1_rows if code.startswith('code2')))
+
+    def test_a_codeable_concept_of_several_codings_on_a_stored_code_system(self):
+        def validate(*codings, url=SIMPLE):
+            return self.answer(self.validate(
+                [{'name': 'url', 'valueUri': url},
+                 {'name': 'codeableConcept', 'valueCodeableConcept': {'coding': list(codings)}}], 'CodeSystem'))
+
+        good = validate({'system': SIMPLE, 'code': 'code2'}, {'system': SIMPLE, 'code': 'code1'})
+        self.assertEqual((good['result'], good['code'], good['system'], good['version']), (True, 'code2', SIMPLE, 'v2'))
+        self.assertIn('codeableConcept', good)
+        bad = validate({'system': SIMPLE, 'code': 'nope'}, {'system': SIMPLE, 'code': 'code1'})
+        self.assertFalse(bad['result'])
+        self.assertIn('error|invalid-code|CodeableConcept.coding[0].code', bad['issues'])
+        self.assertEqual(bad['code'], 'code1')
+        retired = validate({'system': SIMPLE, 'code': 'code1'}, {'system': SIMPLE, 'code': 'retired'})
+        self.assertTrue(retired['result'])
+
+    def test_a_code_system_named_by_its_ocl_path_with_a_tx_resource_answers_as_the_stored_path(self):
+        """The provider declines it, and the engine hands it back to the stored path."""
+        path = '/orgs/HL7/CodeSystem/simple/'
+        unrelated = {'resourceType': 'CodeSystem', 'url': 'http://example.org/unrelated', 'status': 'active',
+                     'content': 'complete', 'concept': [{'code': 'x'}]}
+        parameters = [{'name': 'url', 'valueUri': path},
+                      {'name': 'coding', 'valueCoding': {'system': path, 'code': 'code2'}}]
+        without = self.validate(parameters, 'CodeSystem')
+        with_tx = self.validate(parameters + [{'name': 'tx-resource', 'resource': unrelated}], 'CodeSystem')
+        self.assertTrue(self.answer(without)['result'])
+        self.assertEqual(self.answer(with_tx), self.answer(without))
+
+    def test_one_coding_and_the_instance_level_keep_the_stored_path(self):
+        single = self.validate([{'name': 'url', 'valueUri': SIMPLE}, {
+            'name': 'codeableConcept', 'valueCodeableConcept': {'coding': [{'system': SIMPLE, 'code': 'code2'}]}}],
+            'CodeSystem')
+        self.assertNotIn('codeableConcept', self.answer(single))
+        several = {'name': 'codeableConcept', 'valueCodeableConcept': {'coding': [
+            {'system': SIMPLE, 'code': 'code2'}, {'system': SIMPLE, 'code': 'code1'}]}}
+        response = self.client_for().post(f'/fhir/CodeSystem/{self.v1.id}/$validate-code',
+                                          {'resourceType': 'Parameters', 'parameter': [several]}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data['issue'][0]['code'], 'not-supported')
+
+    def test_what_the_caller_is_not_shown_is_unknown_to_the_engine(self):
+        answer = self.answer(self.validate([
+            {'name': 'url', 'valueUri': 'http://example.org/fhir/CodeSystem/private'},
+            {'name': 'codeableConcept', 'valueCodeableConcept': {'coding': [
+                {'system': 'http://example.org/fhir/CodeSystem/private', 'code': 'p1'},
+                {'system': 'http://example.org/fhir/CodeSystem/private', 'code': 'p2'}]}}], 'CodeSystem'))
+        self.assertFalse(answer['result'])
+        self.assertTrue(any('|not-found|' in issue for issue in answer['issues']), answer['issues'])
+        self.assertNotIn('display', answer)
+
+
 STORED_VS = 'http://example.org/fhir/ValueSet/stored-two'
 IMPORTING = 'http://example.org/fhir/ValueSet/importing'
