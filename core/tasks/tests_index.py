@@ -11,7 +11,8 @@ from kombu.exceptions import OperationalError
 
 from core.common.exceptions import BatchIndexingError
 from core.common.models import BatchIndexRun, CelerySignalProcessor
-from core.common.tasks import handle_save, redrive_failed_index_tasks, index_in_parts
+from core.common.tasks import handle_save, redrive_failed_index_tasks, index_in_parts, \
+    index_concepts_mapped_codes
 from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
@@ -22,6 +23,7 @@ from core.tasks.models import Task
 
 HANDLE_SAVE = 'core.common.tasks.handle_save'
 BATCH_INDEX = 'core.common.tasks.batch_index_resources'
+MAPPED_CODES = 'core.common.tasks.index_concepts_mapped_codes'
 
 
 def api_error(status):
@@ -146,6 +148,28 @@ class IndexTaskTest(OCLTestCase):
                 self.assertEqual(task.summary, {'transient': transient})
                 self.assertIsNotNone(task.finished_at)
                 self.assertIn(str(error), task.error_message)
+
+    @override_settings(INDEX_TASK_MAX_RETRIES=5)
+    def test_a_sent_again_mapped_codes_refresh_is_retried_and_left_for_the_sweep(self):
+        Task(id='task-id', name=MAPPED_CODES, args=[[1]], queue='indexing', retry=1).save()  # after redrive_index
+        error = ESConnectionError('down')
+        index_concepts_mapped_codes.push_request(id='task-id', retries=0, called_directly=False)
+        try:
+            with patch.object(index_concepts_mapped_codes, 'run', side_effect=error), \
+                    patch.object(index_concepts_mapped_codes, 'retry', Mock(side_effect=Retry())) as retry:
+                with self.assertRaises(Retry):
+                    index_concepts_mapped_codes([1])
+        finally:
+            index_concepts_mapped_codes.pop_request()
+        retry.assert_called_once()
+
+        index_concepts_mapped_codes.on_failure(error, 'task-id', ([1], ), {}, None)  # out of retries
+
+        task = Task.objects.get(id='task-id')
+        self.assertEqual((task.state, task.summary), (FAILURE, {'transient': True}))
+        Task.objects.filter(id='task-id').update(
+            created_at=timezone.now(), finished_at=timezone.now() - timezone.timedelta(minutes=30))
+        self.assertEqual(list(Task.failed_index_tasks().values_list('id', flat=True)), ['task-id'])
 
     def test_a_final_failure_of_a_recorded_task_keeps_its_row(self):
         Task(id='task-id', name=BATCH_INDEX, args=['concept', {'id__in': [1]}], queue='indexing', retry=3).save()

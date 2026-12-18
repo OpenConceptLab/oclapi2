@@ -757,10 +757,7 @@ def get_batch_index_relations(model):
     return {}
 
 
-@app.task(
-    ignore_result=True, autoretry_for=(WorkerLostError, ), retry_kwargs={'max_retries': 2, 'countdown': 2},
-    acks_late=True, reject_on_worker_lost=True
-)
+@app.task(base=IndexTask, ignore_result=True)
 def index_concepts_mapped_codes(concept_ids):
     from core.concepts.models import Concept
     Concept.index_mapped_codes(Concept.objects.filter(id__in=concept_ids))
