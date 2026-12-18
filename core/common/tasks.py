@@ -701,12 +701,14 @@ def process_hierarchy_for_concept_version(
         Concept.lock_hierarchy_concepts([
             *(parent_concept_uris or [] if create_parent_version else []),
             *(uri for uri in old_parents or [] if uri not in (parent_concept_uris or []))])
+        # an older version's task, run late, links only its version: the newer one's task did the rest
+        is_latest = latest_version.lock_if_latest()
         parent_concepts = Concept.get_hierarchy_concepts(parent_concept_uris)
         latest_version._parent_concepts = parent_concepts  # pylint: disable=protected-access
-        latest_version.set_parent_concepts_from_uris(create_parent_version)
+        latest_version.set_parent_concepts_from_uris(create_parent_version and is_latest)
         if not parent_concepts:  # a sibling's task may have linked it to a parent it no longer has
             latest_version.parent_concepts.clear()
-        if latest_version.lock_if_latest():  # an older version's task, run late, leaves the concept's own parents
+        if is_latest:
             latest_version.versioned_object.parent_concepts.set(latest_version.parent_concepts.all())
 
         if prev_version:

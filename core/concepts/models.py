@@ -788,9 +788,10 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
     def is_child_of(self, parent_version):
         """
         Whether this row, or this concept's latest version, is linked to `parent_version` as its child: a sibling's
-        task links the latest versions of the children a parent already has.
+        task links the latest versions of the children a parent already has. Only a parent version saved after this
+        row counts: the save links the parents' versions it found, which a task still versions.
         """
-        return bool(parent_version) and HierarchicalConcepts.objects.filter(
+        return bool(parent_version) and parent_version.id > self.id and HierarchicalConcepts.objects.filter(
             Q(child_id=self.id) | Q(
                 child__versioned_object_id=self.versioned_object_id, child__is_latest_version=True),
             parent_id=parent_version.id).exists()
@@ -1312,6 +1313,9 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
     def _process_latest_version_hierarchy(self, prev_latest, parent_concept_uris=None, create_parent_version=True):
         if get(self, '_isolated'):  # a seeding import links the hierarchy when it commits the version
             return
+        if parent_concept_uris is not None:  # linked now, so an edit saved before the task runs inherits them
+            self.parent_concepts.set(compact(
+                parent.get_latest_version() for parent in Concept.get_hierarchy_concepts(parent_concept_uris)))
         task = process_hierarchy_for_concept_version
         args = (self.id, get(prev_latest, 'id'), parent_concept_uris, create_parent_version)
         if get(settings, 'TEST_MODE', False):

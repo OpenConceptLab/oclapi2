@@ -3989,16 +3989,32 @@ class ConceptHierarchyRetryTest(OCLTestCase):
 
         self.assertEqual(parent.versions.count(), 3)
 
-    def edit_parents(self, concept, parent_concept_urls):
-        """A new version of the concept with these parents, its hierarchy task held back: returns the task's args."""
+    def edit_parents(self, concept, parent_concept_urls=None):
+        """
+        A new version of the concept with these parents, or without any, the ones it inherits, its hierarchy task held
+        back: returns the task's args.
+        """
         latest = concept.get_latest_version()
         new_version = latest.clone()
         new_version.external_id = f'edit-{concept.versions.count()}'  # not a duplicate of the version before
+        data = {'names': [name.to_dict() for name in latest.names.all()]}
+        if parent_concept_urls is not None:
+            data['parent_concept_urls'] = parent_concept_urls
         with patch('core.concepts.models.process_hierarchy_for_concept_version') as task_mock:
-            Concept.create_new_version_for(new_version, {
-                'names': [name.to_dict() for name in latest.names.all()], 'parent_concept_urls': parent_concept_urls
-            }, concept.created_by)
-        return task_mock.call_args.args
+            Concept.create_new_version_for(new_version, data, concept.created_by)
+        return task_mock.call_args.args if task_mock.call_args else None
+
+    def test_an_edit_saved_before_the_last_edits_task_runs_inherits_its_parents(self):
+        parent, new_parent = self.persist('parent'), self.persist('new-parent')
+        child = self.persist('child', [parent.uri])
+        first = self.edit_parents(child, [new_parent.uri])
+
+        second = self.edit_parents(child)
+
+        self.assertEqual(child.get_latest_version().parent_concept_urls, [new_parent.uri])
+        self.assertEqual(second[2], [new_parent.uri])
+        process_hierarchy_for_concept_version(*first)
+        self.assertEqual(set(new_parent.get_latest_version().child_concept_urls), {child.uri})
 
     def test_an_older_versions_task_run_late_leaves_the_concepts_parents(self):
         parents = [self.persist(f'parent{index}') for index in range(3)]
