@@ -4359,7 +4359,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         kept.reevaluating = should_reevaluate
         # under FHIR's rules, the codes in reserved code spaces it holds that no concept defines
         reserved = ReservedMembers(
-            self, build_evaluation, from_scratch=force_reevaluate and is_adding_all or bool(get(only, 'reserved')))
+            self, build_evaluation, kept, from_scratch=force_reevaluate and is_adding_all or bool(get(only, 'reserved')))
         system_versions = ExpansionParameters.get_system_version(self.parameters)
         if should_reevaluate and system_versions:
             namespace = owner_namespace
@@ -4657,7 +4657,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 if index and mappings_updated is not False:
                     index_mappings = [*index_mappings, *mappings_updated.values_list('id', flat=True)]
                 if kept.is_add and not should_reevaluate:
-                    reserved.take_saved(reference, evaluated_in, include=True, kept=kept)
+                    reserved.take_saved(reference, evaluated_in, include=True)
             apply_code_batch(include=True)
 
             for reference in exclude_refs:
@@ -4669,7 +4669,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 if should_reevaluate:
                     reserved.take_whole(reference, evaluated_in, include=False)
                 elif kept.is_add:
-                    reserved.take_saved(reference, evaluated_in, include=False, kept=kept)
+                    reserved.take_saved(reference, evaluated_in, include=False)
                 if kept.on and not reference.is_mapping:
                     concepts_updated = kept.exclude(reference, selection)
                 else:
