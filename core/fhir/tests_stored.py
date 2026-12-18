@@ -634,6 +634,20 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual(response.status_code, 422, response.data)
         self.assertIn('not-found', str(response.data))
 
+    def test_an_imported_value_set_evaluated_again_under_a_version_the_caller_is_not_shown(self):
+        """force-system-version names a private release of its public code system: the same 422 as for a version that
+        doesn't exist, so the answer doesn't tell that there is one"""
+        url = self.stored_importing('uses-simple', [{'expression': SIMPLE, 'system': SIMPLE, 'code': 'code1'}],
+                                    members=[self.v1_rows['code1']], evaluated=[self.v1])
+        forced = {'name': 'force-system-version', 'valueCanonical': f'{SIMPLE}|v9'}
+        missing = self.expand_importing(url, forced)
+        head = self.v1.head
+        source(head.organization, head.mnemonic, 'v9', released=True, canonical_url=SIMPLE,
+               public_access=ACCESS_TYPE_NONE)
+        hidden = self.expand_importing(url, forced)
+        self.assertEqual((hidden.status_code, hidden.data), (missing.status_code, missing.data))
+        self.assertEqual(hidden.status_code, 422, hidden.data)
+
     def test_an_imported_value_set_evaluated_again_fails_a_version_check(self):
         """Its reference names v1, which check-system-version doesn't: the version error a carried include gets"""
         url = self.stored_importing(
