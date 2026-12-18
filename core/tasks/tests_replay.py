@@ -11,7 +11,7 @@ from core.common.tasks import seed_children_to_new_version, export_source, expor
     bulk_import_parts_inline, seed_children_to_expansion
 from core.common.tests import OCLTestCase
 from core.tasks.constants import ENQUEUED_AT_HEADER, LATE_TASK_PREFIX, STALE_REPLAY_PREFIX
-from core.tasks.models import Task, stamp_enqueued_at
+from core.tasks.models import Task, AsyncTask, stamp_enqueued_at
 
 HOUR = 60 * 60
 
@@ -90,7 +90,7 @@ class CheckStartTest(OCLTestCase):
     def check_start(self, task, late_by, started_before=False, task_id='task-id'):
         task.push_request(id=task_id, **{ENQUEUED_AT_HEADER: time.time() - late_by})
         try:
-            with patch.object(type(task), 'mark_started', return_value=started_before) as mark_mock:
+            with patch.object(AsyncTask, 'mark_started', return_value=started_before) as mark_mock:
                 task.check_start(task_id)
                 return mark_mock
         finally:
@@ -120,7 +120,7 @@ class CheckStartTest(OCLTestCase):
     def test_a_message_not_stamped_is_left(self, _):
         seed_children_to_new_version.push_request(id='task-id')
         try:
-            with patch.object(type(seed_children_to_new_version), 'mark_started') as mark_mock:
+            with patch.object(AsyncTask, 'mark_started') as mark_mock:
                 seed_children_to_new_version.check_start('task-id')
         finally:
             seed_children_to_new_version.pop_request()
@@ -162,7 +162,7 @@ class StaleReplayTaskRowTest(OCLTestCase):
         Task.objects.create(id='seed-id', name='core.common.tasks.seed_children_to_new_version', state=STARTED)
         seed_children_to_new_version.push_request(id='seed-id', **{ENQUEUED_AT_HEADER: time.time() - 72 * HOUR})
         try:
-            with patch.object(type(seed_children_to_new_version), 'mark_started', return_value=True), \
+            with patch.object(AsyncTask, 'mark_started', return_value=True), \
                     patch('core.tasks.models.Task.before_start') as row_start_mock, \
                     self.assertLogs('oclapi', level='WARNING'), \
                     self.assertRaises(StaleReplayRefused) as context:
@@ -181,7 +181,7 @@ class StaleReplayTaskRowTest(OCLTestCase):
         Task.objects.create(id='seed-id', name='core.common.tasks.seed_children_to_new_version', state=PENDING)
         seed_children_to_new_version.push_request(id='seed-id', **{ENQUEUED_AT_HEADER: time.time()})
         try:
-            with patch.object(type(seed_children_to_new_version), 'mark_started', return_value=False):
+            with patch.object(AsyncTask, 'mark_started', return_value=False):
                 seed_children_to_new_version.before_start('seed-id', [], {})
         finally:
             seed_children_to_new_version.pop_request()
