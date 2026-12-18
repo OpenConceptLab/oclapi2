@@ -26,7 +26,7 @@ from pydash import get, compact
 from core.celery import app
 from core.common import ERRBIT_LOGGER
 from core.common.constants import CONFIRM_EMAIL_ADDRESS_MAIL_SUBJECT, PASSWORD_RESET_MAIL_SUBJECT
-from core.common.exceptions import BatchIndexingError
+from core.common.exceptions import BatchIndexingError, StaleReplayRefused
 from core.common.utils import write_export_file, web_url, get_resource_class_from_resource_name, get_export_service, \
     get_date_range_label
 from core.concepts.embeddings import sync_concept_vectors
@@ -35,6 +35,7 @@ from core.reports.models import ResourceUsageReport
 from core.sources.constants import SEED_MEMBERS_WRITTEN
 from core.side_effects import refuse
 from core.tasks.models import QueueOnceCustomTask, OneQueuedCopyTask, Task, HandOffTask
+from core.tasks.constants import UNMARKED_BUILD_REPLAY_MESSAGE
 from core.tasks.utils import get_stuck_work_lines, STUCK_WORK_PREFIX
 
 logger = get_task_logger(__name__)
@@ -533,13 +534,16 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
             instance.remove_processing(task_id)
 
 
-@app.task
+@app.task(refuse_stale_replay=True)
 def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False):
     from core.collections.models import Expansion
     # queued before a new expansion commits: read once that's ended, and marked started as before_start couldn't
     Expansion.wait_until_committed(expansion_id)
     Task.mark_started(seed_children_to_expansion.request.id)
     expansion = Expansion.objects.filter(id=expansion_id).first()
+    if expansion and seed_children_to_expansion.request.get('is_replay') and not expansion.is_processing:
+        # its build was given up on meanwhile, so the API's checks before sending it, as for an export, are gone
+        raise StaleReplayRefused(UNMARKED_BUILD_REPLAY_MESSAGE)
     if expansion:
         was_default = expansion.is_default
         try:

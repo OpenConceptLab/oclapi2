@@ -1,11 +1,13 @@
 import time
-from unittest.mock import patch, Mock
+from unittest.mock import patch, Mock, PropertyMock
 
 from celery.exceptions import Ignore
 from celery.states import FAILURE, PENDING, STARTED, SUCCESS, REVOKED
 from django.conf import settings
 from django.test import override_settings
 
+from core.collections.models import Expansion
+from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.common.exceptions import StaleReplayRefused
 from core.common.tasks import seed_children_to_new_version, export_source, export_collection, bulk_import, \
     bulk_import_inline, bulk_import_parallel_inline, bulk_import_new, bulk_import_subtask, bulk_import_queue, \
@@ -206,10 +208,11 @@ class StaleReplayTaskRowTest(OCLTestCase):
 class TaskOptionsTest(OCLTestCase):
     def test_release_and_collection_seeding_and_imports_refuse_stale_replays(self):
         for task in (
-                seed_children_to_new_version, bulk_import, bulk_import_inline, bulk_import_parallel_inline,
-                bulk_import_new, bulk_import_subtask, bulk_import_queue, bulk_import_parts_inline):
+                seed_children_to_new_version, seed_children_to_expansion, bulk_import, bulk_import_inline,
+                bulk_import_parallel_inline, bulk_import_new, bulk_import_subtask, bulk_import_queue,
+                bulk_import_parts_inline):
             self.assertTrue(task.refuse_stale_replay, task.name)
-        for task in (export_source, export_collection, seed_children_to_expansion):
+        for task in (export_source, export_collection):
             self.assertFalse(task.refuse_stale_replay, task.name)
 
     def test_export_and_import_locks_outlast_their_runs(self):
@@ -218,3 +221,64 @@ class TaskOptionsTest(OCLTestCase):
         for task in (bulk_import, bulk_import_inline, bulk_import_parallel_inline, bulk_import_new):
             self.assertEqual(task.once['timeout'], settings.IMPORT_ONCE_TIMEOUT_SECONDS, task.name)
             self.assertFalse(task.once.get('graceful', False), task.name)
+
+
+@patch('core.tasks.models.QueueOnce.once_backend', new_callable=PropertyMock)
+class RefusedReplayLockTest(OCLTestCase):
+    def test_a_refused_replay_leaves_the_lock_a_newer_send_may_hold(self, once_backend_mock):
+        bulk_import_new.after_return(
+            FAILURE, StaleReplayRefused('late'), 'task-id', ['/a.json', 'ocladmin', 'Organization', 'Regen'], {}, None)
+
+        once_backend_mock.return_value.clear_lock.assert_not_called()
+
+    def test_any_other_end_frees_it(self, once_backend_mock):
+        args = ['/a.json', 'ocladmin', 'Organization', 'Regen']
+
+        bulk_import_new.after_return(FAILURE, ValueError('boom'), 'task-id', args, {}, None)
+
+        once_backend_mock.return_value.clear_lock.assert_called_once_with(bulk_import_new.get_key(args, {}))
+
+
+class ExpansionBuildReplayTest(OCLTestCase):
+    def setUp(self):
+        super().setUp()
+        self.expansion = ExpansionFactory(
+            collection_version=OrganizationCollectionFactory(version='v1'), is_processing=True)
+        self.seed_mock = self.start_patch(patch.object(Expansion, 'seed_children', side_effect=RuntimeError('built')))
+        self.delete_export_mock = self.start_patch(patch.object(Expansion, 'delete_version_export'))
+
+    def start_patch(self, patcher):
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def build(self, is_replay):
+        seed_children_to_expansion.push_request(id='build-id', is_replay=is_replay)
+        try:
+            seed_children_to_expansion.run(self.expansion.id, True, True)
+        finally:
+            seed_children_to_expansion.pop_request()
+
+    def test_a_replay_whose_expansion_is_no_longer_being_built_is_refused(self):
+        Expansion.objects.filter(id=self.expansion.id).update(is_processing=False)
+
+        with self.assertRaises(StaleReplayRefused) as context:
+            self.build(is_replay=True)
+
+        self.assertTrue(str(context.exception).startswith(STALE_REPLAY_PREFIX))
+        self.seed_mock.assert_not_called()
+        self.delete_export_mock.assert_not_called()
+        self.assertFalse(Expansion.objects.get(id=self.expansion.id).is_processing)
+
+    def test_a_replay_of_a_build_still_marked_builds(self):
+        with self.assertRaisesMessage(RuntimeError, 'built'):
+            self.build(is_replay=True)
+
+        self.seed_mock.assert_called_once()
+
+    def test_a_first_delivery_builds(self):
+        Expansion.objects.filter(id=self.expansion.id).update(is_processing=False)
+
+        with self.assertRaisesMessage(RuntimeError, 'built'):
+            self.build(is_replay=False)
+
+        self.seed_mock.assert_called_once()

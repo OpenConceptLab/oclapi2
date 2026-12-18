@@ -609,6 +609,7 @@ class AsyncTask(CeleryTask):  # pylint: disable=abstract-method
             return
         delay = time.time() - due_at
         is_replay = self.refuse_stale_replay and self.mark_started(task_id)
+        self.request.is_replay = is_replay  # for the task to read
         if delay > settings.TASK_LATE_START_SECONDS:
             logger.warning(
                 '%s %s (%s) started %d s after it was due%s', LATE_TASK_PREFIX, task_id, self.name, delay,
@@ -757,6 +758,12 @@ class HandOffTask(AsyncTask):  # pylint: disable=abstract-method
 
 
 class QueueOnceCustomTask(QueueOnce, AsyncTask):  # pylint: disable=abstract-method
+    def after_return(self, status, retval, task_id, args, kwargs, einfo):  # pylint: disable=too-many-arguments
+        if isinstance(retval, StaleReplayRefused):
+            # its lock lapsed or was freed long ago, and may now be a newer send's: celery_once frees it by its args
+            return None
+        return super().after_return(status, retval, task_id, args, kwargs, einfo)
+
     def apply_async(self, args=None, kwargs=None, **options):
         if refuse('task', self.name):  # before its once lock is taken
             return None

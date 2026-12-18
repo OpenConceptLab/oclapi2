@@ -12,3 +12,6 @@ STALE_REPLAY_MESSAGE = (
     'Not run again: this task had already started, and was delivered again {} min after it was due, as when its '
     'worker stopped before it ended. Its work may be partly done. Queue it again to run it on the data as it is now.')
 STALE_REPLAY_PREFIX = STALE_REPLAY_MESSAGE.split(':', maxsplit=1)[0] + ':'
+UNMARKED_BUILD_REPLAY_MESSAGE = (
+    'Not run again: this build had already started, and its expansion is no longer being built, so what was checked '
+    'before it was sent no longer holds. Re-evaluate the expansion to build it now.')
