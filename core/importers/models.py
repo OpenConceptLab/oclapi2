@@ -31,7 +31,6 @@ from core.common.tasks import bulk_import_parts_inline, delete_organization, bat
     post_import_update_resource_counts, index_concepts_mapped_codes, get_batch_index_relations, \
     run_deferred_import_indexing
 from core.common.utils import drop_version, is_url_encoded_string, encode_string, decode_string, to_parent_uri, chunks
-from core.importers.constants import IMPORT_TARGET_BUSY
 from core.concepts.models import Concept
 from core.importers.constants import DEFERRED_INDEX_LOCK_KEY, DEFERRED_INDEX_LOCK_SECONDS, \
     DEFERRED_INDEX_MAX_ATTEMPTS, DEFERRED_INDEX_RETRY_SECONDS, DEFERRED_INDEX_FLAGS_SECONDS, \
@@ -95,12 +94,12 @@ class BaseImporter:
         Claims the sources this import writes to for its task (Task.claim_import_targets). Returns why it can't run
         when another import into one of them hasn't finished, else None.
         """
-        uris = sorted(self.get_import_target_uris())
-        other = Task.claim_import_targets(get(self, 'self_task_id'), uris)
-        if other:
-            return IMPORT_TARGET_BUSY.format(', '.join(sorted(set(uris) & set(other.import_targets))), other.id)
+        uris = sorted(Source.get_claimable_uris(self.get_import_target_uris(), self.user))
+        refusal = Task.claim_import_targets(get(self, 'self_task_id'), uris, self.user)
+        if refusal:
+            return refusal
         if self.task and get(self, 'self_task_id'):  # so a later save of the task keeps the claim
-            self.task.import_targets = uris
+            self.task.import_targets = uris or None
         return None
 
     def populate_input_list(self):
@@ -240,7 +239,7 @@ class BaseResourceImporter:
     @staticmethod
     def normalize_code(code):
         """One form of a code for a line key, however it's written: `A B`, `A%20B` and `a+b` are the same."""
-        code = str(code or '')
+        code = '' if code is None else str(code)  # an id of 0 is one
         while (decoded := decode_string(code)) != code:
             code = decoded
         return code.lower()
@@ -2140,8 +2139,12 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
         get_key = None
         if is_child:
             get_key = BulkImportParallelRunner.LINE_KEYS.get(get(seq, '0.type', '').lower())
-            if get_key:
-                sorted_seq = sorted(seq, key=get_key)
+            if get_key:  # each key's lines move up to its first line: others keep their order in the file
+                first, positions = {}, []
+                for index, line in enumerate(seq):
+                    key = get_key(line)
+                    positions.append(first.setdefault(key, index) if key else index)
+                sorted_seq = [seq[index] for index in sorted(range(len(seq)), key=lambda i: (positions[i], i))]
         is_source_child = bool(get_key)
         quotient, remainder = divmod(len(sorted_seq), size)
         result = []

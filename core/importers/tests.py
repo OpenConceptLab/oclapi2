@@ -54,7 +54,7 @@ from core.importers.constants import IMPORT_STOPPED_WHILE_PREPARED, IMPORT_TYPE_
 from core.importers.importer import ImporterSubtask, ImportTask, ImportTaskSummary, Importer, ResourceImporter, \
     ResourceKind
 from core.importers.input_parsers import ImportContentParser
-from core.importers.constants import IMPORT_TARGET_BUSY
+from core.importers.constants import IMPORT_TARGET_BUSY, IMPORT_TARGET_BUSY_UNNAMED, IMPORT_TASK_GONE
 from core.importers.models import BulkImport, BulkImportInline, BulkImportParallelRunner, \
     CREATED, UPDATED, DELETED, PERMISSION_DENIED, UNCHANGED, FAILED, NOT_FOUND, EXISTS, \
     BaseImporter, BaseResourceImporter, OrganizationImporter, SourceImporter, SourceVersionImporter, \
@@ -4099,16 +4099,16 @@ class BulkImportParallelRunnerTest(OCLTestCase):
             {"type": "Concept", "id": "B", "update_comment": "B.2"},
         ]
 
-        # id-less lines sort first, remaining lines keep the "same id in a single chunk" guarantee
+        # lines keep their order in the file, but for an id's later lines, which move up to its first one
         self.assertEqual(
             BulkImportParallelRunner.chunker_list(concepts, 1, True),
             [
                 [
-                    {"type": "Concept", "update_comment": "no-id"},
-                    {"type": "Concept", "id": None, "update_comment": "null-id"},
-                    {"type": "Concept", "id": "A", "update_comment": "A.1"},
                     {"type": "Concept", "id": "B", "update_comment": "B.1"},
                     {"type": "Concept", "id": "B", "update_comment": "B.2"},
+                    {"type": "Concept", "update_comment": "no-id"},
+                    {"type": "Concept", "id": "A", "update_comment": "A.1"},
+                    {"type": "Concept", "id": None, "update_comment": "null-id"},
                 ],
             ]
         )
@@ -4117,13 +4117,13 @@ class BulkImportParallelRunnerTest(OCLTestCase):
         self.assertEqual(
             BulkImportParallelRunner.chunker_list(concepts, 5, True),
             [
-                [{"type": "Concept", "update_comment": "no-id"}],
-                [{"type": "Concept", "id": None, "update_comment": "null-id"}],
-                [{"type": "Concept", "id": "A", "update_comment": "A.1"}],
                 [
                     {"type": "Concept", "id": "B", "update_comment": "B.1"},
                     {"type": "Concept", "id": "B", "update_comment": "B.2"},
                 ],
+                [{"type": "Concept", "update_comment": "no-id"}],
+                [{"type": "Concept", "id": "A", "update_comment": "A.1"}],
+                [{"type": "Concept", "id": None, "update_comment": "null-id"}],
             ]
         )
 
@@ -4208,12 +4208,26 @@ class BulkImportParallelRunnerTest(OCLTestCase):
             BulkImportParallelRunner.chunker_list(concepts, 2, True),
             [
                 [
-                    {"type": "Concept", "id": "1", "update_comment": "1.1"},
                     {"type": "Concept", "id": 2, "update_comment": "2.1"},
                     {"type": "Concept", "id": 2, "update_comment": "2.2"},
                 ],
+                [
+                    {"type": "Concept", "id": "1", "update_comment": "1.1"},
+                ],
             ]
         )
+
+    def test_chunker_list_keeps_lines_of_different_resources_in_file_order(self):
+        def mapping(mnemonic, **fields):
+            return {'type': 'Mapping', 'id': mnemonic, 'map_type': 'SAME-AS', 'from_concept_url': '/orgs/O/sources/S/'
+                    'concepts/C1/', 'to_concept_url': '/orgs/O/sources/S/concepts/C2/', **fields}
+        lines = [mapping('Z', retired=True), mapping('Y'), mapping('X'), mapping('Z', extras={'a': 1}), {
+            'type': 'Mapping', 'map_type': 'SAME-AS'}, mapping('0'), mapping(0)]  # a retire, then its replacement
+
+        self.assertEqual(
+            BulkImportParallelRunner.chunker_list(lines, 1, True),
+            [[lines[0], lines[3], lines[1], lines[2], lines[4], lines[5], lines[6]]])
+        self.assertEqual(ConceptImporter.get_line_key({'id': 0}), '0')
 
     @responses.activate
     def test_import_subtask_single_resource_per_file(self):
@@ -5732,6 +5746,7 @@ class ImportTaskTest(OCLTestCase):
         self.assertEqual(async_result_mock.call_count, 2)
         async_result_mock.assert_has_calls([call('sub-1'), call('sub-2')], any_order=True)
         self.assertEqual(async_result_mock.return_value.revoke.call_count, 2)
+        async_result_mock.return_value.revoke.assert_called_with(terminate=True, signal='SIGKILL')
 
     def test_import_async_result_from_import_task_tuple(self):
         import_task = ImportTask(import_task=(('task-id', None), None))
@@ -5960,7 +5975,8 @@ class ImportTypeTasksTest(OCLTestCase):
 
         self.assertEqual(task.state, SUCCESS)  # its own task ended once it queued its subtasks
         self.assertEqual(task.import_targets, [source_uri])
-        self.assertEqual(Task.claim_import_targets(other.id, [source_uri]), task)
+        self.assertEqual(Task.claim_import_targets(other.id, [source_uri]), IMPORT_TARGET_BUSY_UNNAMED.format(
+            source_uri))
 
         self.finisher()
         task.refresh_from_db()
@@ -5974,7 +5990,9 @@ class ImportTypeTasksTest(OCLTestCase):
         task = Task.new(username='ocladmin', queue='bulk_import_root', name=Task.IMPORT_IN_SUBTASKS_TASK_NAME)
         Task.objects.filter(id=task.id).update(state=STARTED, import_targets=['/orgs/Regen/sources/LOINC/'])
         other = Task.new(username='ocladmin', queue='bulk_import_0')
-        self.assertEqual(Task.claim_import_targets(other.id, ['/orgs/Regen/sources/LOINC/']), task)
+        self.assertEqual(
+            Task.claim_import_targets(other.id, ['/orgs/Regen/sources/LOINC/']),
+            IMPORT_TARGET_BUSY_UNNAMED.format('/orgs/Regen/sources/LOINC/'))
 
         Task.fail_lost_import(task.id, WorkerLostError('lost'))
 
@@ -6010,7 +6028,8 @@ class ImportTypeTasksTest(OCLTestCase):
 
         Task.fail_lost_import(task.id, WorkerLostError('lost'))
 
-        self.assertEqual(Task.claim_import_targets(other.id, [source_uri]), task)
+        self.assertEqual(Task.claim_import_targets(other.id, [source_uri]), IMPORT_TARGET_BUSY_UNNAMED.format(
+            source_uri))
         self.finisher()
         self.assertIsNone(Task.claim_import_targets(other.id, [source_uri]))
 
@@ -6597,6 +6616,62 @@ class ImporterTest(OCLTestCase):
             [[[(file['start_index'], file['end_index']) for file in subtask['files']] for subtask in group]
              for group in tasks],
             [[[(0, 2), (4, 6)], [(2, 4)]], [[(0, 2), (2, 3)]]])
+
+    def test_an_import_claims_only_the_sources_its_user_can_edit(self):
+        user = UserProfileFactory(username='claimer')
+        own = UserSourceFactory(user=user, mnemonic='Own')
+        others = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='NotMine'), mnemonic='S')
+        lines = [{'type': 'Concept', 'id': 'A', 'owner_type': owner_type, 'owner': owner, 'source': source}
+                 for owner_type, owner, source in (('User', 'claimer', 'Own'), ('Organization', 'NotMine', 'S'),
+                                                   ('Organization', 'NotMine', 'New'))]
+        task, other = (Task.new(queue='bulk_import_0', username='ocladmin') for _ in range(2))
+
+        self.assertIsNone(BulkImportInline(lines, user.username, True, self_task_id=task.id).claim_import_targets())
+
+        task.refresh_from_db()
+        self.assertEqual(task.import_targets, sorted([own.uri, '/orgs/NotMine/sources/New/']))
+        self.assertIsNone(Task.claim_import_targets(other.id, [others.uri]))
+
+        admin_task = Task.new(queue='bulk_import_0', username='ocladmin')
+        self.assertEqual(  # the reader didn't start that import: it isn't named
+            BulkImportInline(lines[:1], user.username, True, self_task_id=admin_task.id).claim_import_targets(),
+            IMPORT_TARGET_BUSY_UNNAMED.format(own.uri))
+        self.assertEqual(
+            BulkImportInline(lines[:1], 'ocladmin', True, self_task_id=admin_task.id).claim_import_targets(),
+            IMPORT_TARGET_BUSY.format(own.uri, task.id))
+
+    def test_an_import_whose_task_row_is_gone_claims_nothing(self):
+        task = Task.new(queue='bulk_import_0', username='ocladmin')
+        Task.objects.filter(id=task.id).delete()
+
+        self.assertEqual(Task.claim_import_targets(task.id, ['/orgs/O/sources/S/']), IMPORT_TASK_GONE)
+        self.assertFalse(Task.start_import_subtasks(task.id))
+
+    def test_a_cancelled_import_starts_no_more_subtasks(self):
+        task = Task.new(queue='bulk_import_root', username='ocladmin', name=Task.IMPORT_IN_SUBTASKS_TASK_NAME)
+        Task.objects.filter(id=task.id).update(state=REVOKED, result=json.dumps({'import_task': []}))
+
+        self.assertFalse(Task.start_import_subtasks(task.id))
+
+    def test_a_seed_and_source_lines_claim_the_sources_they_write(self):
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='SeedClaimOrg'), mnemonic='S')
+        version_line = {'type': 'Source Version', 'id': 'v1', 'owner': 'SeedClaimOrg',
+                        'owner_type': 'Organization', 'source': 'S'}
+        seed_task, task = (Task.new(queue='bulk_import_0', username='ocladmin') for _ in range(2))
+        seed = Importer(seed_task.id, 'path', 'ocladmin', 'Organization', 'SeedClaimOrg', isolated_version=True)
+        seed.version_lines = [version_line]
+
+        seed.claim_import_targets()
+
+        seed_task.refresh_from_db()
+        self.assertEqual(seed_task.import_targets, [source.uri])
+        source_line = {'type': 'Source', 'id': 'S', 'owner': 'SeedClaimOrg', 'owner_type': 'Organization',
+                       'name': 'S'}
+        self.assertEqual(Source.get_import_target_uris([source_line, {**source_line, 'owner_type': 1}]), {
+            source.uri, '/orgs/SeedClaimOrg/sources/S/'})
+        self.assertEqual(
+            BulkImportInline([source_line], 'ocladmin', True, self_task_id=task.id).claim_import_targets(),
+            IMPORT_TARGET_BUSY.format(source.uri, seed_task.id))
 
     def test_one_import_per_source_at_a_time(self):
         source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='OneImportOrg'), mnemonic='S')

@@ -499,7 +499,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     @staticmethod
     def get_import_target(line):
         """The source an import line names: (owner kind, owner, source mnemonic), read as the importers read it."""
-        owner_type = (line.get('owner_type', '') or '').lower()
+        owner_type = str(line.get('owner_type') or '').lower()  # a malformed one fails its line, not the import
         return 'user' if owner_type == 'user' else 'org', line.get('owner'), line.get('source')
 
     @staticmethod
@@ -510,11 +510,27 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
 
     @staticmethod
     def get_import_target_uris(lines):
-        """The sources an import's concept, mapping and version lines write to, or copy to a version."""
-        return {
-            Source.get_import_target_uri(Source.get_import_target(line)) for line in lines
-            if isinstance(line, dict) and str(line.get('type', '')).lower() in ('concept', 'mapping', 'source version')
-        }
+        """
+        The sources an import's lines write to: those its concept, mapping and version lines name, and the sources its
+        Source lines make, update or delete, by their id.
+        """
+        uris = set()
+        for line in lines:
+            kind = str(line.get('type', '')).lower() if isinstance(line, dict) else None
+            if kind in ('concept', 'mapping', 'source version'):
+                uris.add(Source.get_import_target_uri(Source.get_import_target(line)))
+            elif kind == 'source' and line.get('id'):
+                uris.add(Source.get_import_target_uri(Source.get_import_target({**line, 'source': line['id']})))
+        return uris
+
+    @classmethod
+    def get_claimable_uris(cls, uris, user):
+        """Of these sources' URLs, those an import by `user` may claim: sources it can edit, and ones not made yet."""
+        uris = set(uris)
+        if not user:
+            return uris
+        return uris - {
+            source.uri for source in cls.objects.filter(uri__in=uris, version=HEAD) if not source.has_edit_access(user)}
 
     @staticmethod
     def validate_import_targets(version_line, targets):

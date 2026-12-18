@@ -1,4 +1,5 @@
 import json
+import threading
 import unittest
 import uuid
 from unittest.mock import patch, Mock, PropertyMock
@@ -8,6 +9,7 @@ from celery.states import PENDING, STARTED, FAILURE, SUCCESS, RETRY, REVOKED
 from celery.worker.request import Request
 from celery_once import AlreadyQueued, QueueOnce
 from django import db
+from django.db import connection
 from django.http import QueryDict
 from django.test import override_settings
 from django.utils import timezone
@@ -15,7 +17,7 @@ from rest_framework.test import APIClient
 
 from core.celery import app
 from core.common.tasks import rerun_indexing_job
-from core.common.tests import OCLTestCase, OCLAPITestCase
+from core.common.tests import OCLTestCase, OCLAPITestCase, OCLAPITransactionTestCase
 from core.tasks.constants import TASK_NOT_COMPLETED
 from core.tasks.mixins import TaskMixin, IndexingTaskMixin
 from core.tasks.models import Task, AsyncTask, WorkerRequest, QueueOnceCustomTask
@@ -1085,3 +1087,31 @@ class SignalsTest(unittest.TestCase):
 
         with self.assertRaises(db.DatabaseError):
             on_task_done()
+
+
+class ImportClaimRaceTest(OCLAPITransactionTestCase):
+    def test_two_claims_at_once_one_wins(self):
+        source = '/orgs/O/sources/S/'
+        for round_number in range(20):
+            task_ids = [Task.objects.create(
+                id=f'race-{round_number}-{i}', name='core.common.tasks.bulk_import_inline', state=STARTED).id
+                        for i in range(2)]
+            barrier, results = threading.Barrier(2), {}
+
+            def claim(task_id):
+                try:
+                    barrier.wait(timeout=5)  # pylint: disable=cell-var-from-loop
+                    results[task_id] = Task.claim_import_targets(task_id, [source])  # pylint: disable=cell-var-from-loop
+                finally:
+                    connection.close()
+
+            threads = [threading.Thread(target=claim, args=(task_id,), daemon=True) for task_id in task_ids]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=20)
+            winners = [task_id for task_id, refusal in results.items() if refusal is None]
+            self.assertEqual(len(winners), 1, results)
+            self.assertEqual(list(Task.objects.filter(id__in=task_ids).exclude(
+                import_targets=None).values_list('id', flat=True)), winners)
+            Task.objects.filter(id__in=task_ids).update(state=SUCCESS)

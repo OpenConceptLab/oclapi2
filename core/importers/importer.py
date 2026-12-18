@@ -38,8 +38,7 @@ from core.sources.constants import ISOLATED_VERSION_NEEDS_ONE_SOURCE_VERSION
 from core.common.tasks import import_finisher
 from core.code_systems.converter import CodeSystemConverter
 from core.common.utils import get_export_service
-from core.importers.constants import IMPORT_TYPE_DELETE_LINE, IMPORT_TYPE_LINE_TYPE, IMPORT_TYPE_OCL_LINES, \
-    IMPORT_TARGET_BUSY
+from core.importers.constants import IMPORT_TYPE_DELETE_LINE, IMPORT_TYPE_LINE_TYPE, IMPORT_TYPE_OCL_LINES
 from core.importers.models import SourceImporter, SourceVersionImporter, ConceptImporter, OrganizationImporter, \
     CollectionImporter, CollectionVersionImporter, MappingImporter, ReferenceImporter, ImportIndexer, CREATED, \
     UPDATED, FAILED, DELETED, NOT_FOUND, PERMISSION_DENIED, UNCHANGED, EXISTS, should_index_import, \
@@ -240,7 +239,7 @@ class ImportTask(BaseModel):
         import_final_task.revoke()
         for task_id in self.subtask_ids:
             child = AsyncResult(task_id)
-            child.revoke()
+            child.revoke(terminate=True, signal='SIGKILL')  # one that runs stops writing, as a legacy import's parts do
 
     @import_async_result.setter
     def import_async_result(self, import_async_result):
@@ -460,12 +459,16 @@ class Importer:
         return import_task.model_dump()
 
     def claim_import_targets(self):
-        """A seed claims its source for this import (Task.claim_import_targets), or the import stops."""
-        uris = sorted(Source.get_import_target_uri(target) for target in self.content_targets)
-        other = Task.claim_import_targets(self.task_id, uris)
-        if other:
-            raise ValidationError(
-                IMPORT_TARGET_BUSY.format(', '.join(sorted(set(uris) & set(other.import_targets))), other.id))
+        """
+        A seed claims its version's source, and those of its lines, for this import (Task.claim_import_targets), or the
+        import stops. Sources its user can't edit aren't claimed: its lines into them fail.
+        """
+        targets = {*self.content_targets, *(Source.get_import_target(line) for line in self.version_lines[:1])}
+        user = UserProfile.objects.filter(username=self.username).first()
+        uris = Source.get_claimable_uris({Source.get_import_target_uri(target) for target in targets}, user)
+        refusal = Task.claim_import_targets(self.task_id, uris, user)
+        if refusal:
+            raise ValidationError(refusal)
 
     @staticmethod
     def get_isolated_version_resource_types(resource_types):

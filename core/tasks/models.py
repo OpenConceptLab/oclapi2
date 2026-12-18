@@ -27,7 +27,8 @@ from core.common.constants import SUPER_ADMIN_USER_ID
 from core.common.errbit import ERRBIT_LOGGER
 from core.common.exceptions import StaleReplayRefused
 from core.common.utils import get_bulk_import_celery_once_lock_key
-from core.importers.constants import IMPORT_STOPPED_WHILE_PREPARED
+from core.importers.constants import IMPORT_STOPPED_WHILE_PREPARED, IMPORT_TARGET_BUSY, IMPORT_TARGET_BUSY_UNNAMED, \
+    IMPORT_TASK_GONE
 from core.side_effects import refuse
 from core.tasks.constants import LOST_TASK_MESSAGE, LOST_TASK_PREFIX, EXPORT_TASK_NAMES, ENQUEUED_AT_HEADER, \
     LATE_TASK_PREFIX, STALE_REPLAY_MESSAGE
@@ -245,11 +246,12 @@ class Task(models.Model):
             import_targets__overlap=uris)
 
     @classmethod
-    def claim_import_targets(cls, task_id, uris):
+    def claim_import_targets(cls, task_id, uris, user=None):
         """
-        Records the sources (uris) the import `task_id` writes to, unless an unfinished import already has one of them:
-        that import's task is returned, and nothing is recorded. A claim ends with its import's task, or for an import
-        in subtasks, when the import ends (release_import_targets). A cancelled import's claim ends at once.
+        Records the sources (uris) the import `task_id` writes to. Returns why it can't, and records nothing, when an
+        unfinished import already has one of them (get_import_busy_message, for `user`) or the task's row is gone.
+        A claim ends with its import's task, or for an import in subtasks, when the import ends
+        (release_import_targets). A cancelled import's claim ends at once.
         """
         uris = sorted(set(uris or []))
         if not task_id or not uris:
@@ -259,9 +261,17 @@ class Task(models.Model):
                 cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended('import_targets', 0))")
             other = cls.get_import_claims(uris).exclude(id=task_id).first()
             if other:
-                return other
-            cls.objects.filter(id=task_id).update(import_targets=uris)
+                return other.get_import_busy_message(uris, user)
+            if not cls.objects.filter(id=task_id).update(import_targets=uris):
+                return IMPORT_TASK_GONE
         return None
+
+    def get_import_busy_message(self, uris, user=None):
+        """Why an import into these sources can't run while this one does: naming this task only to who can see it."""
+        busy = ', '.join(sorted(set(uris) & set(self.import_targets or [])))
+        if user and self.has_access(user):
+            return IMPORT_TARGET_BUSY.format(busy, self.id)
+        return IMPORT_TARGET_BUSY_UNNAMED.format(busy)
 
     @classmethod
     def release_import_targets(cls, task_id):
@@ -273,11 +283,13 @@ class Task(models.Model):
     def start_import_subtasks(cls, task_id):
         """
         Records that the subtasks of the import `task_id` start, and returns whether they may: not once it was given up
-        (drop_unstarted_subtasks), as another import may write to its sources by then.
+        (drop_unstarted_subtasks), cancelled or removed, as another import may write to its sources by then.
         """
         with transaction.atomic():
             task = cls.objects.select_for_update().filter(id=task_id).first()
-            result = task.result_all if task else None
+            if not task or task.state == REVOKED:  # gone or cancelled: its claim has ended
+                return False
+            result = task.result_all
             if not isinstance(result, dict):
                 return True
             if result.get('is_given_up'):
