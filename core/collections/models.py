@@ -4359,7 +4359,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         kept.reevaluating = should_reevaluate
         # under FHIR's rules, the codes in reserved code spaces it holds that no concept defines
         reserved = ReservedMembers(
-            self, build_evaluation, kept, from_scratch=force_reevaluate and is_adding_all or bool(get(only, 'reserved')))
+            self, build_evaluation, kept,
+            from_scratch=force_reevaluate and is_adding_all or bool(get(only, 'reserved')))
         system_versions = ExpansionParameters.get_system_version(self.parameters)
         if should_reevaluate and system_versions:
             namespace = owner_namespace
