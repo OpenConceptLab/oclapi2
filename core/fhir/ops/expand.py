@@ -431,10 +431,12 @@ class Expander:
         """
         {member id: release} of the rows `member_ids` names that a live release the caller is shown holds, as release()
         picks it, for all of them in one statement. Links are read by the expansion, not by the rows shown, which a
-        large expansion takes longer to check; rows not named are passed over.
+        large expansion takes longer to check; rows not named are passed over. The concepts table isn't joined: where
+        Postgres takes the tables for empty, it could read all of it for each link.
         """
+        members = Expansion.concepts.through.objects.filter(expansion_id=self.expansion.id)
         links = Concept.sources.through.objects.filter(
-            concept__expansion_set=self.expansion.id, source_id__in=self.live_releases().values('id'))
+            concept_id__in=members.values('concept_id'), source_id__in=self.live_releases().values('id'))
         newest = [links.filter(source_id__in=versions.through.objects.filter(
             expansion_id=self.expansion.id).values('source_id')) for versions in (
                 Expansion.explicit_source_versions, Expansion.evaluated_source_versions)] + [links]
