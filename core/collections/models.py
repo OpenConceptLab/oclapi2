@@ -4289,6 +4289,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 ref.names_wildcard_version for ref in [*include_refs, *exclude_refs])) else []
         kept_valueset_locks = None
         falls_back = self.system_versions_that_fall_back  # read before a rebuild clears what it's read from
+        # nor, in the value sets it imports, one that left a reference there unresolved when it was last built
+        falls_back_in_imports = falls_back - {
+            entry.get('parameter') for entry in self.unresolved_repo_versions or [] if entry.get('via')}
         if force_reevaluate and is_adding_all:
             if self.built_with == VERSION_EXPANSION_LOCK:
                 # value set locks have no parameter, so a lock-built expansion keeps those it was created with
@@ -4415,7 +4418,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if imports is None:
                 imports = ValueSetImports(
                     build_evaluation, self.collection_version, self.parameters, evaluates=should_reevaluate,
-                    falls_back=falls_back) if build_evaluation.fhir_rules else False
+                    falls_back=falls_back_in_imports) if build_evaluation.fhir_rules else False
             return imports or None
 
         def get_ref_system_version(ref):
@@ -6674,8 +6677,9 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
         stored = self.default_expansion(version)
         own = stored.system_versions_that_fall_back if stored else set()
         namespace = self.namespace_of(version)
-        inherited = {self.in_namespace(SYSTEM_VERSION, entry, namespace): entry in self.falls_back
-                     for entry in self.parameters[SYSTEM_VERSION]}
+        inherited = {}
+        for entry in self.parameters[SYSTEM_VERSION]:  # the first counts where two read alike there, as in the rules
+            inherited.setdefault(self.in_namespace(SYSTEM_VERSION, entry, namespace), entry in self.falls_back)
         return {entry for entry in own if inherited.get(entry, True)} | {
             entry for entry, falls_back in inherited.items() if entry and falls_back}
 
@@ -7000,10 +7004,9 @@ class ValueSetImports:  # pylint: disable=too-many-instance-attributes,too-many-
             return False
         # the version it used may be another repository's with the same canonical URL
         used = Source.objects.filter(id=entry.get('version_id')).first()
-        rule = self.rules.check.find(
-            used.repository_key if used else None,
-            *self.keys_of(Source, entry.get('system'), entry.get('namespace')))
-        return bool(rule) and rule.spec == entry.get('check')
+        rules = [self.rules.check.find(*keys) for keys in (
+            self.keys_of(Source, entry.get('system'), entry.get('namespace')), [used.repository_key if used else None])]
+        return any(rule and rule.spec == entry.get('check') for rule in rules)
 
     def entries_of(self, reference):
         """What evaluating a reference's imports again found that this expansion's version parameters caused (a failed
