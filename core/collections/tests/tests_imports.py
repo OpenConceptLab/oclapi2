@@ -645,10 +645,12 @@ class ReadAsItIsTest(ImportsTestMixin, OCLTestCase):
         self.imported()
         self.import_reference()
         self.expansion.built_with = VERSION_EXPANSION_LOCK
-        self.assertEqual(self.build(on(), **lock), {'code1', 'code2'})
-        self.expansion.unresolved_repo_versions = [{
-            'type': 'reference.system', 'url': CODE_SYSTEM, 'version': None, 'namespace': None,
-            'parameter': lock['system-version'], 'via': VALUE_SET}]
+        missed = {'url': CODE_SYSTEM, 'version': None, 'namespace': None, 'parameter': lock['system-version'],
+                  'via': VALUE_SET}
+        for entries in ([], [{**missed, 'type': 'reference.valueset'}]):  # a value set's parameter may read the same
+            self.expansion.unresolved_repo_versions = entries
+            self.assertEqual(self.build(on(), **lock), {'code1', 'code2'})
+        self.expansion.unresolved_repo_versions = [{**missed, 'type': 'reference.system'}]
         for _ in range(2):  # and the rebuild records it again
             self.assertEqual(self.build(on(), **lock), set())
 
