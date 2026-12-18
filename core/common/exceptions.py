@@ -79,6 +79,10 @@ class SSOUnlinkedAccountRefused(SSOSignInRefused):
         )
 
 
+class StaleReplayRefused(Exception):
+    """A task not run again from a message that had already started, long after it was due (AsyncTask)"""
+
+
 class BatchIndexingError(Exception):
     """
     Raised once a batched ES indexing run has attempted every batch and one or more failed (ocl_online#241).

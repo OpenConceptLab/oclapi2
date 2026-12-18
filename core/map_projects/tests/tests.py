@@ -872,6 +872,17 @@ class AutomatchRunListViewTest(MapProjectAbstractViewTest):
         self.assertEqual(response.status_code, 200)
         self.assertEqual({r['id'] for r in response.data}, {run1.id, run2.id})
 
+    def test_get_verbose_includes_config_snapshot(self):
+        AutomatchRunFactory(map_project=self.project, config_snapshot={'row_ranges': [[0, 9]]})
+
+        response = self.client.get(self.url, HTTP_AUTHORIZATION='Token ' + self.user.get_token())
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn('config_snapshot', response.data[0])
+
+        response = self.client.get(self.url + '?verbose=true', HTTP_AUTHORIZATION='Token ' + self.user.get_token())
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data[0]['config_snapshot'], {'row_ranges': [[0, 9]]})
+
     def test_non_member_cannot_create_or_list(self):
         token = UserProfileFactory().get_token()
         self.assertEqual(
