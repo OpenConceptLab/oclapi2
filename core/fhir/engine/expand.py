@@ -143,22 +143,24 @@ def canonical_of(part):
     return f'{part.system}|{version}' if version else part.system
 
 
-def is_genuine(entry, original, recorded):
+def is_genuine(entry, original, recorded, imports):
     """
     Whether what a stored import evaluated again for the request couldn't resolve (an entry, as its caller may read it,
     and the `original`, as evaluated) is what stored $expand would answer so too: what the request's version parameters
-    caused there (a version none names exists, a failed version check), or what its stored expansion `recorded` when it
-    was built. Anything else it alone met is a version the request's caller isn't shown, answered as not found
-    (ExpansionEvaluation.hides), or one gone since: it leaves no trace, as stored $expand shows only what the caller is
-    shown. One whose route the caller can't view (no url left) leaves none either. The parameter is read from the
-    original: OCL leaves it out for a caller who can't view the version it names, and that one must answer as one that
-    doesn't exist.
+    (those of its importer's `imports`) caused there (a version none names exists, a failed version check), or what its
+    stored expansion `recorded` when it was built. Anything else it alone met is a version the request's caller isn't
+    shown, answered as not found (ExpansionEvaluation.hides), one its stored expansion's own parameters name among them,
+    or one gone since: it leaves no trace, as stored $expand shows only what the caller is shown. One whose route the
+    caller can't view (no url left) leaves none either. The parameter is read from the original: OCL leaves it out for a
+    caller who can't view the version it names, and that one must answer as one that doesn't exist.
     """
     def key(item):
         return item.get('type'), item.get('url'), item.get('version')
 
+    parameter = imports.originals.get(original.get('parameter'), original.get('parameter'))
+    is_asked = any(parameter in entries for entries in imports.parameters.values())
     return bool(entry.get('url')) and bool(
-        original.get('parameter') or entry.get('type') == VERSION_CHECK_FAILED_TYPE or
+        is_asked or entry.get('type') == VERSION_CHECK_FAILED_TYPE or
         key(entry) in {key(item) for item in recorded or []})
 
 
@@ -351,7 +353,7 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
             entries = zip(expansion.get_unresolved_repo_versions_for(resolver.user),
                           expansion.unresolved_repo_versions)  # as the caller may read each, and as recorded
             entry = first_shown(stored, imported.row, resolver, (
-                (entry, original) for entry, original in entries if is_genuine(entry, original, recorded)))
+                (entry, original) for entry, original in entries if is_genuine(entry, original, recorded, imports)))
             if entry is None:
                 return
             if entry.get('type') == VERSION_CHECK_FAILED_TYPE and all(
