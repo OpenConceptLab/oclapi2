@@ -689,6 +689,83 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual(response.status_code, 422, response.data)
         self.assertIn('not-found', str(response.data))
 
+    def private_release(self, version):
+        """A private release of the public code system, with its v1 code1"""
+        head = self.v1.head
+        release_ = source(head.organization, head.mnemonic, version, released=True, canonical_url=SIMPLE,
+                          public_access=ACCESS_TYPE_NONE)
+        release_.concepts.set([self.v1_rows['code1']])
+        return release_
+
+    def test_an_imported_value_set_whose_own_version_check_fails(self):
+        """Its stored expansion's check-system-version, not the request's, names a version: a version error that doesn't
+        say which, as it may be one the caller isn't shown"""
+        answers = []
+        for name, check in (('private', 'v9'), ('missing', 'v8')):
+            evaluated = self.private_release('v9') if name == 'private' else self.v2
+            url = self.stored_importing(f'checks-{name}', [{'expression': SIMPLE, 'system': SIMPLE, 'code': 'code1'}],
+                                        members=[self.v1_rows['code1']], evaluated=[evaluated])
+            expansion = Expansion.objects.get(mnemonic=f'autoexpand-checks-{name}')
+            expansion.parameters = {**expansion.parameters, 'check-system-version': f'{SIMPLE}|{check}'}
+            expansion.save()
+            forced = {'name': 'force-system-version', 'valueCanonical': f'{SIMPLE}|v1'}
+            response = self.expand_importing(url, forced)
+            self.assertEqual(response.status_code, 422, response.data)
+            self.assertIn('OCL_VS_EXP_VERSION_CHECK', str(response.data))
+            self.assertNotIn(check, str(response.data))
+            validated = self.post('$validate-code', [
+                {'name': 'url', 'valueUri': IMPORTING}, {'name': 'tx-resource', 'resource': self.importing(url)},
+                {'name': 'system', 'valueUri': SIMPLE}, {'name': 'code', 'valueCode': 'code1'}, forced])
+            self.assertNotIn(check, str(validated.data))
+            answers.append((response.data, validated.status_code))
+            own = self.expand_importing(url, forced, {
+                'name': 'check-system-version', 'valueCanonical': f'{SIMPLE}|v2'})
+            self.assertIn("asks for 'v2'", str(own.data))  # the request's own is named
+        self.assertEqual(*answers)
+
+    def test_an_imported_value_set_built_with_lock_evaluated_again_under_a_version_that_does_not_exist(self):
+        """system-version names a version OCL doesn't hold, or one the caller isn't shown: the 422, not the version its
+        lock would fall back to"""
+        answers = []
+        for name in ('missing', 'private'):
+            if name == 'private':
+                self.private_release('v9')
+            url = self.stored_importing('locked', [{'expression': SIMPLE, 'system': SIMPLE, 'code': 'code1'}],
+                                        members=[self.v1_rows['code1']], evaluated=[self.v1]) if not answers else url
+            for own in ('v1', 'v9'):  # its lock: one that exists, or the one asked for, deleted since
+                expansion = Expansion.objects.get(mnemonic='autoexpand-locked')
+                expansion.built_with = 'lock'
+                expansion.parameters = {**expansion.parameters, 'system-version': f'{SIMPLE}|{own}'}
+                expansion.save()
+                response = self.expand_importing(url, {'name': 'system-version', 'valueCanonical': f'{SIMPLE}|v9'})
+                self.assertEqual(response.status_code, 422, response.data)
+                self.assertIn("version 'v9' could not be found", str(response.data))
+                answers.append(response.data)
+        self.assertTrue(all(answer == answers[0] for answer in answers))
+
+    def test_an_imported_value_set_built_with_lock_whose_locked_version_is_gone(self):
+        """Evaluated again for another reason, its own lock still falls back to its default"""
+        url = self.stored_importing('locked', [{'expression': SIMPLE, 'system': SIMPLE, 'code': 'code1'}],
+                                    members=[self.v1_rows['code1']], evaluated=[self.v1])
+        expansion = Expansion.objects.get(mnemonic='autoexpand-locked')
+        expansion.built_with = 'lock'
+        expansion.parameters = {**expansion.parameters, 'system-version': f'{SIMPLE}|v9'}
+        expansion.save()
+        collection(self.hl7, 'read-too')
+        expansion.evaluated_collection_versions.add(collection(self.hl7, 'read-too', 'v1', released=True))
+        response = self.expand_importing(url)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual([item['code'] for item in response.data['expansion']['contains']], ['code1'])
+
+    def test_an_imported_value_set_evaluated_again_names_the_version_asked_for(self):
+        """Its reference names v1; what couldn't be found is the version force-system-version gives"""
+        url = self.stored_importing(
+            'pins-simple', [{'expression': f'{SIMPLE}|v1', 'system': SIMPLE, 'version': 'v1', 'code': 'code1'}],
+            members=[self.v1_rows['code1']], explicit=[self.v1])
+        response = self.expand_importing(url, {'name': 'force-system-version', 'valueCanonical': f'{SIMPLE}|v9'})
+        self.assertEqual(response.status_code, 422, response.data)
+        self.assertIn("version 'v9' could not be found", str(response.data))
+
     def test_an_imported_value_set_evaluated_again_fails_a_version_check(self):
         """Its reference names v1, which check-system-version doesn't: the version error a carried include gets"""
         url = self.stored_importing(
