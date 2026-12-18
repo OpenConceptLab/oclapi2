@@ -111,6 +111,7 @@ class CollectionReferenceParser(CollectionReferenceAbstractParser):
                     if uri not in existing_uris and drop_version(uri) not in existing_uris:
                         parser = CollectionReferenceExpressionStringParser(
                             uri, self.transform, evaluation=self.evaluation)
+                        parser.include = collection_reference.include
                         parser.parse()
                         _reference = parser.to_reference_structure()[0]
                         _reference['valueset'] = self.get_formatted_valueset(_reference.get('valueset'))
@@ -195,6 +196,7 @@ class CollectionReferenceExpandedStructureParser(CollectionReferenceAbstractPars
             if not code and not system and not system_version and not valueset and 'expression' in expression:
                 parser = CollectionReferenceExpressionStringParser(
                     expression['expression'], self.transform, self.cascade, self.user, evaluation=self.evaluation)
+                parser.include = self.get_include_value(expression)
                 parser.parse()
                 parser.to_reference_structure()
                 self.references += parser.references
@@ -266,12 +268,14 @@ class CollectionReferenceSourceAllExpressionParser(CollectionReferenceAbstractPa
 
     def parse(self):
         self.set_expression_string()
-        if self.expression.get('concepts') == ALL:
-            self.parsers.append(CollectionReferenceExpressionStringParser(
-                self.expression_str + 'concepts/', self.transform, self.cascade, self.user, evaluation=self.evaluation))
-        if self.expression.get('mappings') == ALL:
-            self.parsers.append(CollectionReferenceExpressionStringParser(
-                self.expression_str + 'mappings/', self.transform, self.cascade, self.user, evaluation=self.evaluation))
+        include = self.get_include_value(self.expression)
+        for attr in ['concepts', 'mappings']:
+            if self.expression.get(attr) == ALL:
+                parser = CollectionReferenceExpressionStringParser(
+                    self.expression_str + attr + '/', self.transform, self.cascade, self.user,
+                    evaluation=self.evaluation)
+                parser.include = include
+                self.parsers.append(parser)
         for parser in self.parsers:
             parser.parse()
 
