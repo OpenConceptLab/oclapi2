@@ -392,7 +392,9 @@ class Task(models.Model):
 
         #  If new import task
         from core.importers.importer import ImportTask
-        import_result = ImportTask.import_task_from_async_result(result)
+        # a seed whose own task failed after its subtasks started has its plan on its row only
+        import_result = ImportTask.import_task_from_async_result(result) or ImportTask.import_task_from_json(
+            self.result_all)
         if import_result:
             import_result.revoke()
 

@@ -5648,7 +5648,7 @@ class TasksTest(OCLTestCase):
         bulk_import_inline([1, 2], 'username', True)  # pylint: disable=no-value-for-parameter
         bulk_import_inline_mock.assert_called_once_with(  # the import's size decides
             content=[1, 2], username='username', update_if_exists=True, index=None, isolated_version=False,
-            self_task_id=ANY
+            self_task_id=ANY, prepare=False
         )
         bulk_import_inline_mock().run.assert_called_once()
 
@@ -5656,7 +5656,7 @@ class TasksTest(OCLTestCase):
         bulk_import_inline([1, 2], 'username', True, False)  # pylint: disable=no-value-for-parameter
         bulk_import_inline_mock.assert_called_once_with(
             content=[1, 2], username='username', update_if_exists=True, index=False, isolated_version=False,
-            self_task_id=ANY
+            self_task_id=ANY, prepare=False
         )
 
     @patch('core.importers.models.BulkImportParallelRunner')
@@ -5665,7 +5665,7 @@ class TasksTest(OCLTestCase):
         bulk_import_parallel_inline('content', 'username', True, 2, False)  # pylint: disable=no-value-for-parameter
         runner_mock.assert_called_once_with(
             content='content', username='username', update_if_exists=True, parallel=2, self_task_id=ANY,
-            index=False, isolated_version=False
+            index=False, isolated_version=False, prepare=False
         )
         runner_mock().run.assert_called_once()
 
@@ -5684,6 +5684,27 @@ class TasksTest(OCLTestCase):
 
         runner_mock().run.assert_not_called()
         inline_mock().run.assert_not_called()
+        runner_mock().prepare.assert_not_called()  # a refused import reads none of the sources it names
+        inline_mock().prepare.assert_not_called()
+
+    def test_an_import_reads_its_sources_once_it_has_claimed_them(self):
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='ClaimFirstOrg'), mnemonic='S')
+        lines = [{'type': 'Source Version', 'id': 'v1', 'owner': 'ClaimFirstOrg', 'owner_type': 'Organization',
+                  'source': 'S', 'description': 'v1'}]
+        for importer_class in (BulkImportInline, BulkImportParallelRunner):
+            with self.subTest(importer_class.__name__):
+                task = Task.new(queue='bulk_import_0', username='ocladmin')
+                with patch('core.importers.models.IsolatedVersionCommit.preflight') as preflight_mock:
+                    importer = importer_class(
+                        json.dumps(lines[0]), 'ocladmin', True, self_task_id=task.id, isolated_version=True,
+                        prepare=False)
+                    preflight_mock.assert_not_called()
+                    self.assertIsNone(importer.claim_import_targets())
+                    preflight_mock.side_effect = lambda *_: self.assertEqual(
+                        Task.objects.get(id=task.id).import_targets, [source.uri])  # pylint: disable=cell-var-from-loop
+                    importer.prepare()
+                preflight_mock.assert_called_once()
+                Task.objects.filter(id=task.id).update(state=SUCCESS)
 
     @patch('core.importers.models.BulkImport')
     def test_bulk_import(self, bulk_import_mock):
@@ -6652,6 +6673,43 @@ class ImporterTest(OCLTestCase):
         Task.objects.filter(id=task.id).update(state=REVOKED, result=json.dumps({'import_task': []}))
 
         self.assertFalse(Task.start_import_subtasks(task.id))
+
+    def test_a_seed_reads_its_source_once_it_has_claimed_it(self):
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='SeedFirstOrg'), mnemonic='S')
+        task = Task.new(queue='bulk_import_root', username='ocladmin', name=Task.IMPORT_IN_SUBTASKS_TASK_NAME)
+        importer = Importer(
+            task.id, '/tmp/seed.json', 'ocladmin', 'Organization', 'SeedFirstOrg', isolated_version=True)
+
+        def read_lines(*_):
+            importer.version_lines = [{'type': 'Source Version', 'id': 'v1', 'owner': 'SeedFirstOrg',
+                                       'owner_type': 'Organization', 'source': 'S'}]
+
+        def preflight(*_):
+            self.assertEqual(Task.objects.get(id=task.id).import_targets, [source.uri])
+            raise ValidationError('invalid')
+
+        with patch.object(Importer, 'prepare_resources', side_effect=read_lines), \
+                patch.object(Importer, 'validate_versioning', side_effect=preflight), \
+                self.assertRaises(ValidationError):
+            importer.run()
+
+        task.refresh_from_db()
+        self.assertIsNone(task.import_targets)  # an import that stops there frees its source
+
+    @patch('core.importers.importer.settings.DEBUG', False)
+    def test_a_url_import_has_its_own_copy_of_the_file(self):
+        upload_service = Mock()
+        with patch('core.importers.importer.get_export_service', return_value=upload_service), \
+                patch('core.importers.importer.requests.get'), \
+                patch.object(Importer, 'prepare_resources', side_effect=ValueError('stop')):
+            for task_id in ('first-task', 'second-task'):
+                importer = Importer(task_id, 'https://example.org/package.tgz', 'ocladmin', 'Organization', 'Org')
+                with self.assertRaises(ValueError):
+                    importer.run()
+                self.assertEqual(importer.path, f'{Importer.IMPORT_CACHE}{task_id}_example.org_package.tgz')
+        self.assertEqual([upload.args[0] for upload in upload_service.upload.call_args_list], [
+            f'{Importer.IMPORT_CACHE}first-task_example.org_package.tgz',
+            f'{Importer.IMPORT_CACHE}second-task_example.org_package.tgz'])
 
     def test_a_seed_and_source_lines_claim_the_sources_they_write(self):
         source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='SeedClaimOrg'), mnemonic='S')

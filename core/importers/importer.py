@@ -479,16 +479,14 @@ class Importer:
     def is_npm_import(self) -> bool:
         return self.import_type == 'npm'
 
-    def run(self):  # pylint: disable=too-many-locals
-        time_started = timezone.now()
-        resource_types = ['CodeSystem', 'ValueSet', 'ConceptMap']
-        resource_types.extend(ResourceImporter.get_resource_types())
+    def download(self):
+        """Copies a file the import names by URL to this import's own file, which its subtasks read."""
         if not self.path.startswith('/'):  # not local path
             key = self.path
             protocol_index = key.find('://')
             if protocol_index:
                 key = key[protocol_index+3:]
-            key = key.replace('/', '_')
+            key = f'{self.task_id}_' + key.replace('/', '_')  # this import's copy: its parts read it later
             if settings.DEBUG:
                 file_url = os.path.join(settings.MEDIA_ROOT, 'import_uploads')
                 os.makedirs(file_url, exist_ok=True)
@@ -515,15 +513,25 @@ class Importer:
                                               headers={'content-type': 'application/octet-stream'})
                     self.path = key
 
+    def run(self):  # pylint: disable=too-many-locals
+        time_started = timezone.now()
+        resource_types = ['CodeSystem', 'ValueSet', 'ConceptMap']
+        resource_types.extend(ResourceImporter.get_resource_types())
+        self.download()
+
         resources = {}
         dependencies = []
 
         self.prepare_resources(self.path, resource_types, dependencies, [], resources)
+        self.claim_import_targets()  # before preflight reads the sources, so it reads what this import writes over
         try:
             resource_types = self.validate_versioning(resources, resource_types)
         except WriteRefused as ex:
+            Task.release_import_targets(self.task_id)
             return self.get_refused_result(ex, resources, time_started, dependencies)
-        self.claim_import_targets()
+        except BaseException:
+            Task.give_up_import(self.task_id)
+            raise
         try:
             self.index = should_index_import(self.index, sum(sum(files.values()) for files in resources.values()))
             tasks = self.prepare_tasks(resource_types, dependencies, resources)

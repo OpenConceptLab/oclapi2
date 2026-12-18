@@ -317,15 +317,16 @@ def bulk_import_parallel_inline(  # pylint: disable=too-many-arguments
     try:
         importer = BulkImportParallelRunner(
             content=to_import, username=username, update_if_exists=update_if_exists,
-            parallel=threads, self_task_id=self.request.id, index=index, isolated_version=isolated_version
-        )
+            parallel=threads, self_task_id=self.request.id, index=index, isolated_version=isolated_version,
+            prepare=False)
+        refusal = importer.claim_import_targets()
+        if refusal:
+            return {'error': refusal}
+        importer.prepare()
     except JSONDecodeError as ex:
         return {'error': f"Invalid JSON ({ex.msg})"}
     except ValidationError as ex:
         return {'error': f"Invalid Input ({'; '.join(ex.messages)})"}
-    refusal = importer.claim_import_targets()
-    if refusal:
-        return {'error': refusal}
     return importer.run()
 
 
@@ -336,10 +337,11 @@ def bulk_import_inline(  # pylint: disable=too-many-arguments
     from core.importers.models import BulkImportInline
     importer = BulkImportInline(
         content=to_import, username=username, update_if_exists=update_if_exists, index=index,
-        isolated_version=isolated_version, self_task_id=self.request.id)
+        isolated_version=isolated_version, self_task_id=self.request.id, prepare=False)
     refusal = importer.claim_import_targets()
     if refusal:
         return {'error': refusal}
+    importer.prepare()
     return importer.run()
 
 

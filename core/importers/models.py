@@ -1739,7 +1739,8 @@ class BulkImportInline(BaseImporter):
 
     def __init__(  # pylint: disable=too-many-arguments
             self, content, username, update_if_exists=False, input_list=None, user=None, set_user=True,
-            self_task_id=None, skip_hierarchy_tasks=False, index=None, isolated_version=False, isolated=False
+            self_task_id=None, skip_hierarchy_tasks=False, index=None, isolated_version=False, isolated=False,
+            prepare=True
     ):
         super().__init__(content, username, update_if_exists, user, not bool(input_list), set_user)
         self.self_task_id = self_task_id
@@ -1782,6 +1783,11 @@ class BulkImportInline(BaseImporter):
         self.last_progress_notified_at = 0
         self.elapsed_seconds = 0
         self.index = should_index_import(index, self.total)
+        if prepare:
+            self.prepare()
+
+    def prepare(self):
+        """What reads the sources before the lines run: after the claim (claim_import_targets), in an import task."""
         self.preflight_isolated_version(Source.get_import_version_line(self.input_list, self.isolated_version))
 
     def preflight_isolated_version(self, version_line):
@@ -2020,7 +2026,7 @@ class BulkImportInline(BaseImporter):
 class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
     def __init__(
             self, content, username, update_if_exists, parallel=None, self_task_id=None, index=None,
-            isolated_version=False
+            isolated_version=False, prepare=True
     ):  # pylint: disable=too-many-arguments
         super().__init__(content, username, update_if_exists, None, False)
         self.isolated_version = isolated_version
@@ -2047,6 +2053,12 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
             self.populate_input_list()
             self.total = len(self.input_list)
         self.index = should_index_import(index, self.total)
+        self.import_target_uris = Source.get_import_target_uris(self.input_list)
+        if prepare:
+            self.prepare()
+
+    def prepare(self):
+        """What reads the sources before the parts run: after the claim (claim_import_targets), in an import task."""
         version_line = Source.get_import_version_line(self.input_list, self.isolated_version)
         if version_line:
             try:
@@ -2058,7 +2070,6 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
         self.make_resource_distribution()
         self.make_parts()
         self.collect_concept_hierarchy_map()
-        self.import_target_uris = Source.get_import_target_uris(self.input_list)
         self.content = None  # memory optimization
         self.input_list = []  # memory optimization
 
