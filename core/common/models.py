@@ -2216,11 +2216,12 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
     def get_export_download_name(self, export_path):
         """
         Name a client saves the export under, set on the signed URL:
-        [owner-type]_[owner]_[repo-type]_[repo]_[repo-version]_[expansion]_[exportedAt].zip
-        exportedAt is when the export was written to storage (UTC), not the content's last change the key carries,
-        and is left out when storage can't say. A key without a timestamp right after this version's prefix isn't
-        this version's export: it gets no name (None), and the download keeps its storage name. Characters that
-        aren't safe in a filename become '-'.
+        [owner-type]_[owner]_[repo-type]_[repo]_[repo-version]_[expansion]_[date].zip
+        date (UTC) is a released version's release time (get_released_at), else when the export was written to
+        storage; never the content's last change the key carries. It's left out when neither can be read: a migrated
+        key's write time is the copy's, so a release is never dated by it. A key without a timestamp right after this
+        version's prefix isn't this version's export: it gets no name (None), and the download keeps its storage name.
+        Characters that aren't safe in a filename become '-'.
         """
         # current (2026-09-30_123456) or legacy (20260930123456) key timestamp
         is_own_key = re.fullmatch(
@@ -2234,12 +2235,27 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         # the uri percent-encodes the version, HEAD's uri has none and an expansion uri follows it with 'expansions',
         # so the version comes from the model
         parts[4:6] = [self.version]
-        exported_at = get_export_service().last_modified(export_path)
-        if exported_at:
-            if timezone.is_aware(exported_at):
-                exported_at = exported_at.astimezone(dt_timezone.utc)
-            parts.append(exported_at.strftime('%Y-%m-%d_%H%M%S'))
+        if self.released and not self.is_head:
+            dated_at = self.get_released_at()
+        else:
+            dated_at = get_export_service().last_modified(export_path)
+        if dated_at:
+            if timezone.is_aware(dated_at):
+                dated_at = dated_at.astimezone(dt_timezone.utc)
+            parts.append(dated_at.strftime('%Y-%m-%d_%H%M%S'))
         return '_'.join(re.sub(r'[^A-Za-z0-9._@-]+', '-', part) for part in parts) + '.zip'
+
+    def get_released_at(self):
+        """
+        When this version was last released: its latest Released event, else its Created event if it was created
+        released (only sources record one). None when neither was recorded. revision_date can't serve: a new version
+        takes HEAD's.
+        """
+        from core.events.models import Event
+        events = Event.objects.filter(
+            referenced_object_url=self.uri, created_at__gte=self.created_at).order_by('-created_at')
+        return events.filter(event_type=Event.RELEASED).values_list('created_at', flat=True).first() or events.filter(
+            event_type=Event.CREATED, _referenced_object__released=True).values_list('created_at', flat=True).first()
 
     def has_export(self):
         service = get_export_service()

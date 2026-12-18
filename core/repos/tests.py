@@ -21,6 +21,7 @@ from core.common.tasks import delete_s3_objects
 from core.common.utils import get_export_key_pattern
 from core.concepts.documents import ConceptDocument
 from core.concepts.tests.factories import ConceptFactory
+from core.events.models import Event
 from core.services.storages.cloud.aws import S3
 from core.repos.documents import RepoDocument, REPO_INDEXES
 from core.repos.models import RepoExternalExport, Repository, VersionChangelog, VersionChecksumMap
@@ -236,6 +237,86 @@ class RepoExportDownloadNameTest(OCLTestCase):
             source_v1.get_export_download_name('orgs/PIH/sources/PIH/1.8.24.2026-09-30_123456.zip'),
             'orgs_PIH_sources_PIH_1.8.24.zip'
         )
+
+    RELEASED_AT = datetime.datetime(2026, 9, 8, 0, 14, 36, tzinfo=datetime.timezone.utc)
+
+    @staticmethod
+    def record_event(version, event_type, at, **kwargs):
+        event = Event.objects.create(
+            object_url=version.created_by.uri, referenced_object_url=version.uri, event_type=event_type,
+            actor=version.created_by, **kwargs)
+        Event.objects.filter(id=event.id).update(created_at=at)
+
+    def backdate(self, version):
+        type(version).objects.filter(id=version.id).update(created_at=self.RELEASED_AT - datetime.timedelta(days=7))
+        version.refresh_from_db()
+
+    def test_released_version_is_named_with_its_release_time_not_the_write_time(self):
+        source_v1 = OrganizationSourceFactory(
+            organization=OrganizationFactory(mnemonic='PIH'), mnemonic='PIH', version='1.8.24', released=True)
+        self.backdate(source_v1)
+        self.record_event(source_v1, Event.RELEASED, self.RELEASED_AT - datetime.timedelta(days=1))
+        self.record_event(source_v1, Event.RELEASED, self.RELEASED_AT)
+        export_path = source_v1.get_version_export_path(suffix='2026-01-01_000000.zip')
+
+        # the write time (EXPORTED_AT) is a key migration's copy time, after the release
+        self.assertEqual(
+            source_v1.get_export_download_name(export_path), 'orgs_PIH_sources_PIH_1.8.24_2026-09-08_001436.zip')
+        self.last_modified_mock.assert_not_called()
+
+    def test_unreleased_version_is_named_with_the_write_time(self):
+        source_v1 = OrganizationSourceFactory(
+            organization=OrganizationFactory(mnemonic='PIH'), mnemonic='PIH', version='1.8.24', released=False)
+        self.record_event(source_v1, Event.RELEASED, self.RELEASED_AT)  # released, then unreleased
+
+        self.assertEqual(
+            source_v1.get_export_download_name('orgs/PIH/sources/PIH/1.8.24.2026-01-01_000000.zip'),
+            'orgs_PIH_sources_PIH_1.8.24_2026-12-07_150405.zip'
+        )
+
+    def test_head_flagged_released_is_named_with_the_write_time(self):
+        source = OrganizationSourceFactory(
+            organization=OrganizationFactory(mnemonic='PIH'), mnemonic='PIH', released=True)
+        self.record_event(source, Event.RELEASED, self.RELEASED_AT)
+
+        self.assertEqual(
+            source.get_export_download_name(source.version_export_path),
+            'orgs_PIH_sources_PIH_HEAD_2026-12-07_150405.zip'
+        )
+
+    def test_source_version_created_released_is_named_with_its_created_event_time(self):
+        source_v1 = OrganizationSourceFactory(
+            organization=OrganizationFactory(mnemonic='PIH'), mnemonic='PIH', version='1.8.24', released=True)
+        self.backdate(source_v1)
+        created = Event.objects.filter(referenced_object_url=source_v1.uri, event_type=Event.CREATED)
+        self.assertTrue(created.get()._referenced_object['released'])  # pylint: disable=protected-access
+        created.update(created_at=self.RELEASED_AT)
+
+        self.assertEqual(
+            source_v1.get_export_download_name('orgs/PIH/sources/PIH/1.8.24.2026-01-01_000000.zip'),
+            'orgs_PIH_sources_PIH_1.8.24_2026-09-08_001436.zip'
+        )
+
+    def test_released_version_without_a_release_record_is_named_without_a_date(self):
+        collection_v1 = OrganizationCollectionFactory(
+            organization=OrganizationFactory(mnemonic='PIH'), mnemonic='Concepts', version='1.0', released=True)
+        self.record_event(  # created unreleased
+            collection_v1, Event.CREATED, self.RELEASED_AT, _referenced_object={'released': False})
+        self.assertIsNone(collection_v1.get_released_at())
+
+        self.assertEqual(
+            collection_v1.get_export_download_name('orgs/PIH/collections/Concepts/1.0.2026-01-01_000000.zip'),
+            'orgs_PIH_collections_Concepts_1.0.zip'
+        )
+        self.last_modified_mock.assert_not_called()
+
+    def test_release_of_an_earlier_version_with_the_same_url_is_not_this_ones(self):
+        source_v1 = OrganizationSourceFactory(
+            organization=OrganizationFactory(mnemonic='PIH'), mnemonic='PIH', version='1.8.24', released=True)
+        Event.objects.filter(referenced_object_url=source_v1.uri).delete()
+        self.record_event(source_v1, Event.RELEASED, source_v1.created_at - datetime.timedelta(days=1))
+
+        self.assertIsNone(source_v1.get_released_at())
 
     def test_user_collection_version_with_expansion(self):
         collection_v1 = UserCollectionFactory(
