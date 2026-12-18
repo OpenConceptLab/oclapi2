@@ -738,14 +738,14 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
     def test_an_imported_value_set_built_with_lock_evaluated_again_under_a_version_that_does_not_exist(self):
         """system-version names a version OCL doesn't hold, or one the caller isn't shown: the 422, not the version its
         lock would fall back to"""
+        url = self.stored_importing('locked', [{'expression': SIMPLE, 'system': SIMPLE, 'code': 'code1'}],
+                                    members=[self.v1_rows['code1']], evaluated=[self.v1])
+        expansion = Expansion.objects.get(mnemonic='autoexpand-locked')
         answers = []
         for name in ('missing', 'private'):
             if name == 'private':
                 self.private_release('v9')
-            url = self.stored_importing('locked', [{'expression': SIMPLE, 'system': SIMPLE, 'code': 'code1'}],
-                                        members=[self.v1_rows['code1']], evaluated=[self.v1]) if not answers else url
             for own in ('v1', 'v9'):  # its lock: one that exists, or the one asked for, deleted since
-                expansion = Expansion.objects.get(mnemonic='autoexpand-locked')
                 expansion.built_with = 'lock'
                 expansion.parameters = {**expansion.parameters, 'system-version': f'{SIMPLE}|{own}'}
                 expansion.save()
