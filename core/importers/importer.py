@@ -428,6 +428,7 @@ class Importer:
         self.version_lines = []
         self.line_keys = {}  # resource type -> file -> each line's key (get_line_key), for a seed's lines
         self.content_targets = set()
+        self.fhir_resources = []  # (url, id) of a seed's CodeSystems and ConceptMaps, whose sources it claims
         self.content_lines = []  # what preflight needs of each Concept and Mapping line in a seeding import
 
     def validate_versioning(self, resources, resource_types):
@@ -465,7 +466,9 @@ class Importer:
         """
         targets = {*self.content_targets, *(Source.get_import_target(line) for line in self.version_lines[:1])}
         user = UserProfile.objects.filter(username=self.username).first()
-        uris = Source.get_claimable_uris({Source.get_import_target_uri(target) for target in targets}, user)
+        uris = Source.get_claimable_uris({
+            *(Source.get_import_target_uri(target) for target in targets),
+            *ResourceImporter.get_fhir_source_uris(self.owner_type, self.owner, self.fhir_resources)}, user)
         refusal = Task.claim_import_targets(self.task_id, uris, user)
         if refusal:
             raise ValidationError(refusal)
@@ -881,6 +884,8 @@ class Importer:
         elif ResourceKind.of(line) in ('Concept', 'Mapping'):
             self.content_targets.add(Source.get_import_target(line))
             self.content_lines.append({key: line.get(key) for key in IsolatedVersionCommit.CONTENT_LINE_KEYS})
+        elif ResourceKind.of(line) in ('CodeSystem', 'ConceptMap'):
+            self.fhir_resources.append((line.get('url'), line.get('id')))
         return None
 
 
@@ -1000,6 +1005,25 @@ class ResourceImporter:
         return ResourceImporter.save_fhir_resource(
             ConceptMapDetailSerializer, source.first(), ResourceImporter.get_owner(owner_type, owner), resource,
             ImportRequest(owner_type, owner, username, resource_type), update_if_exists)
+
+    @staticmethod
+    def get_fhir_source_uris(owner_type, owner, resources):
+        """
+        The sources CodeSystems and ConceptMaps write to, of (url, id): the one their url names, as import_code_system
+        finds it, else the one they make, named by their id.
+        """
+        uris = set()
+        owner_kind = 'org' if str(owner_type or '').lower() in ['orgs', 'organization'] else 'user'
+        for url, resource_id in resources:
+            try:
+                existing = ResourceImporter.find_existing_source(owner, owner_type, url).first() if url else None
+            except ValidationError:  # no such owner: the resource fails as it imports
+                continue
+            if existing:
+                uris.add(existing.head.uri)
+            elif resource_id:
+                uris.add(Source.get_import_target_uri((owner_kind, owner, str(resource_id))))
+        return uris
 
     @staticmethod
     def find_existing_source(owner, owner_type, url):

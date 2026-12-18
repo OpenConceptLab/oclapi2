@@ -321,7 +321,7 @@ def bulk_import_parallel_inline(  # pylint: disable=too-many-arguments
             prepare=False)
         refusal = importer.claim_import_targets()
         if refusal:
-            return {'error': refusal}
+            Task.refuse_import(self.request.id, refusal)
         importer.prepare()
     except JSONDecodeError as ex:
         return {'error': f"Invalid JSON ({ex.msg})"}
@@ -340,7 +340,7 @@ def bulk_import_inline(  # pylint: disable=too-many-arguments
         isolated_version=isolated_version, self_task_id=self.request.id, prepare=False)
     refusal = importer.claim_import_targets()
     if refusal:
-        return {'error': refusal}
+        Task.refuse_import(self.request.id, refusal)
     importer.prepare()
     return importer.run()
 
@@ -353,6 +353,8 @@ def bulk_import_new(  # pylint: disable=too-many-arguments
         update_if_exists=True):
     from core.importers.importer import Importer
     task_id = self.request.id
+    if Task.has_import_plan(task_id):  # a message sent again: its import already queued its subtasks
+        self.ignore(Task.objects.filter(id=task_id).first())
     return Importer(
         task_id, path, username, owner_type, owner, import_type, index, isolated_version, update_if_exists).run()
 
@@ -497,6 +499,7 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
                 with transaction.atomic():
                     instance.seed_concepts(index=False)
                     instance.seed_mappings(index=False)
+                Task.release_import_targets(task_id)  # HEAD is copied: an import may write to it again
                 instance.update_children_counts(sync)
                 # Recorded before released is read below, so a release request is read there, indexes the release
                 # itself on seeing this stage (persist_changes), or both. Both only repeats the same writes.

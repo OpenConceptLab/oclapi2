@@ -521,7 +521,7 @@ class SourceVersionImporter(BaseResourceImporter):
             refusal = self.get_write_refusal(source)
             if refusal is not None:
                 return refusal
-            errors = Source.persist_new_version(source, self.user)
+            errors = Source.persist_new_version(source, self.user, holds_import_claim=True)
             return errors or CREATED
         return PERMISSION_DENIED
 

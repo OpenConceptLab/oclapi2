@@ -12,7 +12,7 @@ from zipfile import ZipFile
 import fakeredis
 import responses
 from billiard.exceptions import WorkerLostError
-from celery.exceptions import Retry
+from celery.exceptions import Ignore, Retry
 from celery.signals import task_failure
 from celery.states import FAILURE, PENDING, REVOKED, STARTED, SUCCESS
 from celery_once import AlreadyQueued
@@ -41,7 +41,7 @@ from core.common.constants import OPENMRS_VALIDATION_SCHEMA, DEPRECATED_API_HEAD
 from core.common.tasks import post_import_update_resource_counts, bulk_import_parts_inline, bulk_import_inline, \
     bulk_import, batch_index_resources, bulk_import_parallel_inline, bulk_import_new, index_concepts_mapped_codes, \
     index_dropped_source_children, try_job_lock, POST_IMPORT_COUNTS_LOCK, POST_IMPORT_COUNTS_REQUEUE_SECONDS, \
-    import_finisher, bulk_import_queue
+    import_finisher, bulk_import_queue, seed_children_to_new_version
 from core.common.backends import QueueOnceRedisBackend
 from core.common.tests import OCLAPITestCase, OCLTestCase
 from core.common.utils import decode_string, startswith_temp_version, get_bulk_import_celery_once_lock_key, \
@@ -55,6 +55,7 @@ from core.importers.importer import ImporterSubtask, ImportTask, ImportTaskSumma
     ResourceKind
 from core.importers.input_parsers import ImportContentParser
 from core.importers.constants import IMPORT_TARGET_BUSY, IMPORT_TARGET_BUSY_UNNAMED, IMPORT_TASK_GONE
+from core.common.exceptions import ImportRefused
 from core.importers.models import BulkImport, BulkImportInline, BulkImportParallelRunner, \
     CREATED, UPDATED, DELETED, PERMISSION_DENIED, UNCHANGED, FAILED, NOT_FOUND, EXISTS, \
     BaseImporter, BaseResourceImporter, OrganizationImporter, SourceImporter, SourceVersionImporter, \
@@ -5675,17 +5676,41 @@ class TasksTest(OCLTestCase):
         for importer_mock in (runner_mock, inline_mock):
             importer_mock.return_value.claim_import_targets.return_value = 'busy'
 
-        self.assertEqual(
-            bulk_import_parallel_inline('content', 'username', True, 2),  # pylint: disable=no-value-for-parameter
-            {'error': 'busy'})
-        self.assertEqual(
-            bulk_import_inline('content', 'username', True),  # pylint: disable=no-value-for-parameter
-            {'error': 'busy'})
+        with self.assertRaisesMessage(ImportRefused, 'busy'):
+            bulk_import_parallel_inline('content', 'username', True, 2)  # pylint: disable=no-value-for-parameter
+        with self.assertRaisesMessage(ImportRefused, 'busy'):
+            bulk_import_inline('content', 'username', True)  # pylint: disable=no-value-for-parameter
 
         runner_mock().run.assert_not_called()
         inline_mock().run.assert_not_called()
         runner_mock().prepare.assert_not_called()  # a refused import reads none of the sources it names
         inline_mock().prepare.assert_not_called()
+
+    def test_a_refused_import_fails_with_why(self):
+        task = Task.new(queue='bulk_import_0', username='ocladmin', name='core.common.tasks.bulk_import_inline')
+        Task.objects.filter(id=task.id).update(state=STARTED)
+
+        with self.assertRaises(ImportRefused) as context:
+            Task.refuse_import(task.id, 'busy')
+        Task.on_failure(context.exception, task.id, [], {}, None)
+
+        task.refresh_from_db()
+        self.assertEqual((task.state, task.message, task.error_message), (FAILURE, 'busy', 'busy'))
+
+    @patch('core.importers.importer.Importer')
+    def test_a_seed_sent_again_once_it_queued_its_subtasks_is_not_run_again(self, importer_mock):
+        task = Task.new(queue='bulk_import_root', username='ocladmin', name=Task.IMPORT_IN_SUBTASKS_TASK_NAME)
+        bulk_import_new.push_request(id=task.id)
+        try:
+            bulk_import_new.run('path', 'ocladmin', 'Organization', 'Org')
+            importer_mock.assert_called_once()
+            Task.objects.filter(id=task.id).update(state=STARTED, result=json.dumps(
+                {'import_task': [['final-task-id', None], None], 'subtask_ids': ['part-1']}))
+            with self.assertRaises(Ignore):
+                bulk_import_new.run('path', 'ocladmin', 'Organization', 'Org')
+        finally:
+            bulk_import_new.pop_request()
+        importer_mock.assert_called_once()
 
     def test_an_import_reads_its_sources_once_it_has_claimed_them(self):
         source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='ClaimFirstOrg'), mnemonic='S')
@@ -6710,6 +6735,50 @@ class ImporterTest(OCLTestCase):
         self.assertEqual([upload.args[0] for upload in upload_service.upload.call_args_list], [
             f'{Importer.IMPORT_CACHE}first-task_example.org_package.tgz',
             f'{Importer.IMPORT_CACHE}second-task_example.org_package.tgz'])
+
+    def test_a_seed_claims_the_sources_of_its_code_systems_and_concept_maps(self):
+        org = OrganizationFactory(mnemonic='FhirSeedOrg')
+        existing = OrganizationSourceFactory(organization=org, mnemonic='Existing', canonical_url='http://x.org/cs')
+        version = OrganizationSourceFactory(organization=org, mnemonic='Seeded')
+        task = Task.new(queue='bulk_import_root', username='ocladmin', name=Task.IMPORT_IN_SUBTASKS_TASK_NAME)
+        importer = Importer(
+            task.id, '/tmp/seed.json', 'ocladmin', 'Organization', 'FhirSeedOrg', isolated_version=True)
+        lines = [
+            {'type': 'Source Version', 'id': 'v1', 'owner': 'FhirSeedOrg', 'owner_type': 'Organization',
+             'source': 'Seeded'},
+            {'resourceType': 'CodeSystem', 'id': 'Other', 'url': 'http://x.org/cs'},
+            {'resourceType': 'ConceptMap', 'id': 'NewMap', 'url': 'http://x.org/new-map'},
+            {'resourceType': 'ValueSet', 'id': 'VS', 'url': 'http://x.org/vs'}]
+        importer.categorize_resources(
+            io.BytesIO('\n'.join(json.dumps(line) for line in lines).encode()), '/tmp/seed.json', '',
+            ['Source Version', 'CodeSystem', 'ConceptMap', 'ValueSet'], {})
+
+        importer.claim_import_targets()
+
+        task.refresh_from_db()
+        self.assertEqual(task.import_targets, sorted([version.uri, existing.uri, '/orgs/FhirSeedOrg/sources/NewMap/']))
+
+    def test_a_new_version_holds_its_source_until_it_is_copied(self):
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='CopyClaimOrg'), mnemonic='S')
+        line = {'type': 'Source Version', 'id': 'v1', 'owner': 'CopyClaimOrg', 'owner_type': 'Organization',
+                'source': 'S', 'description': 'v1'}
+        other = Task.new(queue='bulk_import_0', username='ocladmin')
+        with patch('core.common.models.settings.TEST_MODE', False), \
+                patch('core.common.models.seed_children_to_new_version') as copy_mock:
+            copy_mock.__name__ = 'seed_children_to_new_version'
+            with self.captureOnCommitCallbacks(execute=True):
+                self.assertEqual(SourceVersionImporter(
+                    dict(line), UserProfile.objects.get(username='ocladmin'), True).run(), CREATED)
+        copy = Task.objects.get(name='seed_children_to_new_version')
+
+        self.assertEqual(copy.import_targets, [source.uri])
+        self.assertIsNotNone(Task.claim_import_targets(other.id, [source.uri]))
+        seed_children_to_new_version.push_request(id=copy.id)
+        try:
+            seed_children_to_new_version.run('source', Source.objects.get(uri=f'{source.uri}v1/').id, False)
+        finally:
+            seed_children_to_new_version.pop_request()
+        self.assertIsNone(Task.claim_import_targets(other.id, [source.uri]))
 
     def test_a_seed_and_source_lines_claim_the_sources_they_write(self):
         source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='SeedClaimOrg'), mnemonic='S')

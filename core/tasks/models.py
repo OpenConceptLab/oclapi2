@@ -15,6 +15,7 @@ from celery.signals import task_revoked, before_task_publish
 from celery.worker.request import Request
 from celery_once import QueueOnce, AlreadyQueued
 from django.conf import settings
+from django.contrib.postgres.expressions import ArraySubquery
 from django.contrib.postgres.fields import ArrayField
 from django.contrib.postgres.indexes import GinIndex
 from django.db import models, transaction
@@ -25,7 +26,7 @@ from pydash import get
 from core.celery import app
 from core.common.constants import SUPER_ADMIN_USER_ID
 from core.common.errbit import ERRBIT_LOGGER
-from core.common.exceptions import StaleReplayRefused
+from core.common.exceptions import StaleReplayRefused, ImportRefused
 from core.common.utils import get_bulk_import_celery_once_lock_key
 from core.importers.constants import IMPORT_STOPPED_WHILE_PREPARED, IMPORT_TARGET_BUSY, IMPORT_TARGET_BUSY_UNNAMED, \
     IMPORT_TASK_GONE
@@ -72,6 +73,8 @@ class Task(models.Model):
     UNFINISHED_STATES = (PENDING, STARTED, RETRY)
     # its import goes on in subtasks after its own task ends, until ImportTask.finish
     IMPORT_IN_SUBTASKS_TASK_NAME = 'core.common.tasks.bulk_import_new'
+    # its parts are its children, which can run on after it ends, as when its process is lost
+    IMPORT_IN_PARTS_TASK_NAME = 'core.common.tasks.bulk_import_parallel_inline'
     READD_REFERENCES_TASK_NAME = 'core.common.tasks.readd_references_to_expansion_on_references_removal'
     FINISHED_STATES = (SUCCESS, FAILURE, REVOKED)
     UNFINISHED_STATES = (PENDING, STARTED, RETRY)
@@ -240,9 +243,12 @@ class Task(models.Model):
     @classmethod
     def get_import_claims(cls, uris):
         """The imports that claim one of these sources (claim_import_targets)."""
+        unfinished_ids = ArraySubquery(cls.objects.filter(state__in=cls.UNFINISHED_STATES).values('id'))
         return cls.objects.filter(
             models.Q(state__in=cls.UNFINISHED_STATES) | (
-                models.Q(name=cls.IMPORT_IN_SUBTASKS_TASK_NAME) & ~models.Q(state=REVOKED)),
+                models.Q(name=cls.IMPORT_IN_SUBTASKS_TASK_NAME) & ~models.Q(state=REVOKED)) | (
+                models.Q(name=cls.IMPORT_IN_PARTS_TASK_NAME) & ~models.Q(state=REVOKED) &
+                models.Q(children__overlap=unfinished_ids)),
             import_targets__overlap=uris)
 
     @classmethod
@@ -265,6 +271,19 @@ class Task(models.Model):
             if not cls.objects.filter(id=task_id).update(import_targets=uris):
                 return IMPORT_TASK_GONE
         return None
+
+    @classmethod
+    def refuse_import(cls, task_id, refusal):
+        """Fails the import `task_id`, which can't run: its task records why, where an import shows its message."""
+        cls.objects.filter(id=task_id).update(
+            result=json.dumps({'error': refusal, 'detailed_summary': refusal, 'report': refusal}))
+        raise ImportRefused(refusal)
+
+    @classmethod
+    def has_import_plan(cls, task_id):
+        """Whether the import `task_id` recorded its plan: it queued its subtasks (Importer.schedule_tasks)."""
+        task = cls.objects.filter(id=task_id).first()
+        return bool(task and isinstance(task.result_all, dict) and task.result_all.get('import_task'))
 
     def get_import_busy_message(self, uris, user=None):
         """Why an import into these sources can't run while this one does: naming this task only to who can see it."""
@@ -292,7 +311,7 @@ class Task(models.Model):
             result = task.result_all
             if not isinstance(result, dict):
                 return True
-            if result.get('is_given_up'):
+            if result.get('is_given_up') or result.get('time_finished'):  # or a message sent again once it ended
                 return False
             if task.state in cls.UNFINISHED_STATES and not result.get('has_started_subtasks'):
                 cls.objects.filter(id=task_id).update(result=json.dumps({**result, 'has_started_subtasks': True}))
