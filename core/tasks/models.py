@@ -578,6 +578,18 @@ class AsyncTask(CeleryTask):  # pylint: disable=abstract-method
     refuse_stale_replay = False
     STARTED_MARK_KEY = 'task_started:{}:{}'  # a message's: its task id, and the stamp it was sent with
     LATEST_START_KEY = 'task_latest_start:{}'  # the stamp of the latest message started under a task id
+    # In one step, so overlapping starts under one id can't move the latest stamp back: marks the message, raises the
+    # latest stamp to its own if newer, and returns whether it had started before and whether a newer one has
+    MARK_STARTED_SCRIPT = '''
+local is_first = redis.call('SET', KEYS[1], 1, 'NX', 'EX', ARGV[2])
+local stamp = tonumber(ARGV[1])
+local current = redis.call('GET', KEYS[2])
+local latest = current and tonumber(current) or nil
+if latest == nil or latest < stamp then
+    redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[2])
+end
+return {is_first and 0 or 1, (latest ~= nil and latest > stamp) and 1 or 0}
+'''
 
     def on_failure(self, exc, task_id, args, kwargs, einfo):  # pylint: disable=too-many-arguments
         super().on_failure(exc, task_id, args, kwargs, einfo)
@@ -664,21 +676,14 @@ class AsyncTask(CeleryTask):  # pylint: disable=abstract-method
         same id, as Task.rerun sends, started since. Both False if that can't be told.
         """
         stamp = float(getattr(self.request, ENQUEUED_AT_HEADER))
-        seconds = self.get_started_mark_seconds()
-        latest_key = self.LATEST_START_KEY.format(task_id)
         try:
-            client = get_redis_connection('default')
-            pipeline = client.pipeline()
-            pipeline.set(self.STARTED_MARK_KEY.format(task_id, stamp), 1, nx=True, ex=seconds)
-            pipeline.get(latest_key)
-            is_first, latest = pipeline.execute()
-            latest = None if latest is None else float(latest)
-            if latest is None or latest < stamp:
-                client.set(latest_key, stamp, ex=seconds)
+            started_before, superseded = get_redis_connection('default').eval(
+                self.MARK_STARTED_SCRIPT, 2, self.STARTED_MARK_KEY.format(task_id, stamp),
+                self.LATEST_START_KEY.format(task_id), str(stamp), self.get_started_mark_seconds())
         except Exception as ex:  # pylint: disable=broad-exception-caught
             logger.warning('Could not mark task %s started: %s', task_id, ex)
             return False, False
-        return not is_first, latest is not None and latest > stamp
+        return bool(started_before), bool(superseded)
 
     @staticmethod
     def get_started_mark_seconds():

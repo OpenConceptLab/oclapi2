@@ -1,6 +1,7 @@
 import time
 from unittest.mock import patch, Mock, PropertyMock
 
+import fakeredis
 from celery.exceptions import Ignore
 from celery.states import FAILURE, PENDING, STARTED, SUCCESS, REVOKED
 from django.conf import settings
@@ -17,40 +18,6 @@ from core.tasks.constants import ENQUEUED_AT_HEADER, LATE_TASK_PREFIX, STALE_REP
 from core.tasks.models import Task, AsyncTask, stamp_enqueued_at
 
 HOUR = 60 * 60
-
-
-class FakeRedis:
-    """Enough of Redis for mark_started: set (nx, ex), get and a pipeline of them"""
-    def __init__(self, error=None):
-        self.values, self.expiries, self.error = {}, {}, error
-
-    def set(self, key, value, nx=False, ex=None):
-        if self.error:
-            raise self.error
-        if nx and key in self.values:
-            return None
-        self.values[key], self.expiries[key] = str(value).encode(), ex
-        return True
-
-    def get(self, key):
-        return self.values.get(key)
-
-    def pipeline(self):
-        return FakePipeline(self)
-
-
-class FakePipeline:
-    def __init__(self, redis):
-        self.redis, self.calls = redis, []
-
-    def set(self, *args, **kwargs):
-        self.calls.append((self.redis.set, args, kwargs))
-
-    def get(self, *args):
-        self.calls.append((self.redis.get, args, {}))
-
-    def execute(self):
-        return [call(*args, **kwargs) for call, args, kwargs in self.calls]
 
 
 class StampEnqueuedAtTest(OCLTestCase):
@@ -92,7 +59,7 @@ class DueAtTest(OCLTestCase):
 class MarkStartedTest(OCLTestCase):
     def setUp(self):
         super().setUp()
-        self.redis = FakeRedis()
+        self.redis = fakeredis.FakeRedis(server=fakeredis.FakeServer())
 
     def mark_started(self, enqueued_at):
         seed_children_to_new_version.push_request(id='task-id', **{ENQUEUED_AT_HEADER: enqueued_at})
@@ -106,9 +73,10 @@ class MarkStartedTest(OCLTestCase):
         self.assertEqual(self.mark_started(1000.5), (False, False))
 
         mark_seconds = settings.CELERY_BROKER_TRANSPORT_OPTIONS['visibility_timeout'] + 86400
-        self.assertEqual(self.redis.values, {
-            'task_started:task-id:1000.5': b'1', 'task_latest_start:task-id': b'1000.5'})
-        self.assertEqual(set(self.redis.expiries.values()), {mark_seconds})
+        self.assertEqual(self.redis.get('task_started:task-id:1000.5'), b'1')
+        self.assertEqual(self.redis.get('task_latest_start:task-id'), b'1000.5')
+        for key in ('task_started:task-id:1000.5', 'task_latest_start:task-id'):
+            self.assertEqual(self.redis.ttl(key), mark_seconds)
 
     def test_the_same_message_started_before(self):
         self.mark_started(1000.5)
@@ -121,16 +89,24 @@ class MarkStartedTest(OCLTestCase):
 
         self.assertEqual(self.mark_started(1000.5), (True, True))
         self.assertEqual(self.mark_started(2000.25), (True, False))
-        self.assertEqual(self.redis.values['task_latest_start:task-id'], b'2000.25')
+        self.assertEqual(self.redis.get('task_latest_start:task-id'), b'2000.25')
 
     def test_an_older_message_first_started_after_a_newer_one(self):
         self.mark_started(2000.25)
 
         self.assertEqual(self.mark_started(1000.5), (False, True))
-        self.assertEqual(self.redis.values['task_latest_start:task-id'], b'2000.25')
+        self.assertEqual(self.redis.get('task_latest_start:task-id'), b'2000.25')
+
+    def test_overlapping_starts_never_move_the_latest_stamp_back(self):
+        # the newer delivery wins the race to start, then the older one starts: it must not take the latest stamp
+        self.assertEqual(self.mark_started(2000.25), (False, False))
+        self.assertEqual(self.mark_started(1000.5), (False, True))
+
+        self.assertEqual(self.redis.get('task_latest_start:task-id'), b'2000.25')
+        self.assertEqual(self.mark_started(1000.5), (True, True))  # its replay is still seen as superseded
 
     def test_neither_when_redis_fails(self):
-        self.redis.error = ConnectionError('down')
+        self.redis = Mock(eval=Mock(side_effect=ConnectionError('down')))
 
         self.assertEqual(self.mark_started(1000.5), (False, False))
 
