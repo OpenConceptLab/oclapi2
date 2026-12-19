@@ -644,9 +644,13 @@ class ParallelImportPartsTest(OCLTestCase):
                 self.assertRaises(ConnectionError):
             part_mock.s.return_value.set.return_value.apply_async.side_effect = ConnectionError('broker down')
             self.runner.queue_tasks(self.lines, False)
+        raised = part_mock.s.return_value.set.call_args_list[0].kwargs['task_id']
 
-        self.assertEqual(Task.objects.get(id='parent-id').children, [])
-        self.assertEqual(Task.objects.filter(name__iendswith='bulk_import_parts_inline').count(), 0)
+        # the one whose send raised is kept, as the broker may have taken it; the next was never sent
+        self.assertEqual(Task.objects.get(id='parent-id').children, [raised])
+        self.assertEqual(
+            list(Task.objects.filter(name__iendswith='bulk_import_parts_inline').values_list('id', flat=True)),
+            [raised])
 
     def test_parts_sent_before_a_send_failed_keep_the_import_from_their_sources(self):
         sent = []
@@ -662,6 +666,10 @@ class ParallelImportPartsTest(OCLTestCase):
             part_mock.s.return_value.set.return_value.apply_async.side_effect = apply_async
             self.runner.queue_tasks(self.lines, False)
 
-        self.assertEqual(Task.objects.get(id='parent-id').children, sent)  # it may run: the claim waits for it
+        sent_or_raised = {call.kwargs['task_id'] for call in part_mock.s.return_value.set.call_args_list}
+        self.assertEqual(len(sent_or_raised), 2)
+        # they may run: the claim waits for them
+        self.assertEqual(set(Task.objects.get(id='parent-id').children), sent_or_raised)
         self.assertEqual(
-            list(Task.objects.filter(name__iendswith='bulk_import_parts_inline').values_list('id', flat=True)), sent)
+            set(Task.objects.filter(name__iendswith='bulk_import_parts_inline').values_list('id', flat=True)),
+            sent_or_raised)

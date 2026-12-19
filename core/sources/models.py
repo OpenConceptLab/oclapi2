@@ -1012,7 +1012,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             if not seed_task:
                 # The latest release's walk stops at it: its True write, queued once seeded, restores shared members
                 return partial_doc, exclude_members_of
-            if get(seed_task, 'summary') == {SEED_STAGE: SEED_RELEASE_INDEXED}:
+            if get(seed_task, f'summary.{SEED_STAGE}') == SEED_RELEASE_INDEXED:
                 superseded.record_seed_stage(SEED_MEMBERS_WRITTEN)
         return {key: value for key, value in partial_doc.items() if key != 'is_in_latest_source_version'}, None
 
@@ -1098,13 +1098,13 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         """Kept on the seed task with the copy, before its stage, which a release request reads (is_awaiting_members)"""
         seed_task = self.get_seed_new_version_task()
         if seed_task:
-            Task.objects.filter(id=seed_task.id).update(summary={SEED_HEAD_COPIED: True})
+            Task.update_summary(seed_task.id, **{SEED_HEAD_COPIED: True})
 
     def record_seed_stage(self, stage):
         """Kept on the seed task, which requests saving a copy of this version loaded earlier can't overwrite."""
         seed_task = self.get_seed_new_version_task()
         if seed_task:
-            Task.objects.filter(id=seed_task.id).update(summary={SEED_STAGE: stage})
+            Task.update_summary(seed_task.id, **{SEED_STAGE: stage})  # keeps SEED_HEAD_COPIED
 
     def get_released_versions_to_unflag(self):
         """

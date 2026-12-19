@@ -19,6 +19,7 @@ from django.contrib.postgres.expressions import ArraySubquery
 from django.contrib.postgres.fields import ArrayField
 from django.contrib.postgres.indexes import GinIndex
 from django.db import models, transaction
+from django.db.models.expressions import RawSQL
 from django.utils import timezone
 from django_redis import get_redis_connection
 from pydash import get
@@ -106,6 +107,21 @@ class Task(models.Model):
     @property
     def is_finished(self):
         return self.state in (SUCCESS, FAILURE)
+
+    @property
+    def has_import_plan(self):
+        """
+        Whether this import recorded its plan, as it queued its subtasks (Importer.schedule_tasks), or has ended, which
+        replaces the plan with its result.
+        """
+        return isinstance(self.result_all, dict) and bool(self.result_all.get('import_task') or self.has_import_ended)
+
+    @classmethod
+    def update_summary(cls, task_id, **values):
+        """Sets these keys of a task's summary, keeping its others, in one write."""
+        cls.objects.filter(id=task_id).update(summary=RawSQL(
+            "(CASE WHEN jsonb_typeof(summary) = 'object' THEN summary ELSE '{}'::jsonb END) || %s::jsonb",
+            (json.dumps(values),)))
 
     @property
     def has_import_ended(self):
@@ -228,6 +244,11 @@ class Task(models.Model):
                 # delivered again after it was failed as lost, so it doesn't run twice; its result reads failed again
                 task.store_lost_result()
                 raise Ignore()
+            if task and name == cls.IMPORT_IN_SUBTASKS_TASK_NAME and task.has_import_plan:
+                # delivered again once it queued its subtasks: its row is left as it is
+                if task.state in cls.FINISHED_STATES:
+                    task.store_ended_result()
+                raise Ignore()
             if not task:
                 if name and 'bulk_import_parts_inline' in name:
                     task = cls(id=task_id, state=STARTED)
@@ -283,16 +304,6 @@ class Task(models.Model):
         cls.objects.filter(id=task_id).update(
             result=json.dumps({'error': refusal, 'detailed_summary': refusal, 'report': refusal}))
         raise ImportRefused(refusal)
-
-    @classmethod
-    def has_import_plan(cls, task_id):
-        """
-        Whether the import `task_id` recorded its plan, as it queued its subtasks (Importer.schedule_tasks), or has
-        ended, which replaces the plan with its result.
-        """
-        task = cls.objects.filter(id=task_id).first()
-        return bool(task and isinstance(task.result_all, dict) and (
-            task.result_all.get('import_task') or task.has_import_ended))
 
     def get_import_busy_message(self, uris, user=None):
         """Why an import into these sources can't run while this one does: naming this task only to who can see it."""

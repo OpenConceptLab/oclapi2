@@ -3867,7 +3867,7 @@ class SourceReleaseWhileSeedingTest(OCLAPITestCase):
             members = Concept.sources.through.objects.filter(source_id=self.version.id).count()
             writes.append((version.id, partial_doc, exclude_members_of, members))
             # recorded first, so a worker that picks up this write can't read the stage from before it
-            self.assertEqual(Task.objects.get(id=self.seed_task.id).summary, {SEED_STAGE: SEED_RELEASE_INDEXED})
+            self.assertEqual(Task.objects.get(id=self.seed_task.id).summary.get(SEED_STAGE), SEED_RELEASE_INDEXED)
 
         with patch.object(Source, 'index_children_async', autospec=True, side_effect=record):
             self.set_released()

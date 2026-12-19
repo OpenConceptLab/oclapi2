@@ -2488,7 +2488,9 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
                     _list, self.username, self.update_if_exists, self.index, self.isolated_version
                 ).set(task_id=part_id).apply_async(queue='concurrent'))
         except Exception:
-            self.forget_parts(part_ids[len(results):])  # those sent keep the import's claim while they run
+            # Those sent keep the import's claim while they run, and so does the one whose send raised: the broker
+            # may have taken it. If it didn't, its row holds the claim until the import is cancelled.
+            self.forget_parts(part_ids[len(results) + 1:])
             raise
         group_result = GroupResult(str(uuid.uuid4()), results)
         self.groups.append(group_result)

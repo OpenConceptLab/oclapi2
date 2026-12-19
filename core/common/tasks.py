@@ -367,8 +367,9 @@ def bulk_import_new(  # pylint: disable=too-many-arguments
         update_if_exists=True):
     from core.importers.importer import Importer
     task_id = self.request.id
-    if Task.has_import_plan(task_id):  # a message sent again: its import already queued its subtasks
-        self.ignore(Task.objects.filter(id=task_id).first())
+    task = Task.objects.filter(id=task_id).first()
+    if task and task.has_import_plan:  # a message sent again: its import already queued its subtasks
+        self.ignore(task)
     return Importer(
         task_id, path, username, owner_type, owner, import_type, index, isolated_version, update_if_exists).run()
 
@@ -491,8 +492,9 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
         task_id = self.request.id
         try:
             instance.add_processing(task_id)
+            has_copied_head = is_source and instance.has_copied_head  # as a message sent again finds it
             # Compute snapshot and checksums async (moved from persist_new_version for faster HTTP response)
-            head = instance.head
+            head = None if has_copied_head else instance.head  # a resent message keeps HEAD's as it was copied
             if head:
                 if is_source:
                     from core.sources.serializers import SourceDetailSerializer
@@ -511,7 +513,7 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
                 # Together, so a doc rebuilt meanwhile never sees the release hold a concept without its mappings: it
                 # would get an entry with no codes for the release, which the append below keeps (MappedCodes)
                 with transaction.atomic():
-                    if not instance.has_copied_head:  # a message sent again doesn't copy HEAD as it is now
+                    if not has_copied_head:  # a message sent again doesn't copy HEAD as it is now
                         instance.seed_concepts(index=False)
                         instance.seed_mappings(index=False)
                         instance.record_head_copied()

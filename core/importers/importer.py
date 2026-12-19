@@ -887,8 +887,9 @@ class Importer:
             self.content_lines.append({key: line.get(key) for key in IsolatedVersionCommit.CONTENT_LINE_KEYS})
         elif ResourceKind.of(line) in ('CodeSystem', 'ConceptMap'):
             self.fhir_resources.append((line.get('url'), line.get('id')))
-        elif ResourceKind.of(line) == 'Source':
-            self.source_line_uris.update(Source.get_import_target_uris([line]))
+        elif ResourceKind.of(line) == 'Source':  # with the package's owner, as its subtask writes it
+            self.source_line_uris.update(Source.get_import_target_uris([
+                {'owner_type': self.owner_type, 'owner': self.owner, **line}]))
         return None
 
 
@@ -1020,10 +1021,12 @@ class ResourceImporter:
         uris = set()
         owner_kind = 'org' if str(owner_type or '').lower() in ['orgs', 'organization'] else 'user'
         for url, resource_id in resources:
+            if url is not None and not isinstance(url, str):
+                continue  # it fails as it imports, on its own
             try:
                 existing = ResourceImporter.find_existing_source(owner, owner_type, url).first() if url else None
-            except Exception:  # pylint: disable=broad-except
-                continue  # as no such owner, or a url that isn't one: the resource fails as it imports, alone
+            except ValidationError:  # no such owner: the resource fails as it imports
+                continue
             if existing:
                 uris.add(existing.head.uri)
             elif resource_id:

@@ -6172,6 +6172,16 @@ class ImportTypeTasksTest(OCLTestCase):
             bulk_import_new.pop_request()
         importer_mock.assert_not_called()
 
+    @patch('core.tasks.models.app', Mock())
+    def test_a_finished_seed_delivered_again_keeps_its_row(self):
+        task = self.run_import(self.get_lines(['A', 'B'], 'v1'))
+        finished = Task.objects.filter(id=task.id).values('state', 'finished_at', 'result').first()
+
+        with self.assertRaises(Ignore):  # before the row is changed: the guard in the task would be too late
+            Task.before_start(task.id, [], {}, name=Task.IMPORT_IN_SUBTASKS_TASK_NAME)
+
+        self.assertEqual(Task.objects.filter(id=task.id).values('state', 'finished_at', 'result').first(), finished)
+
     def test_a_seed_holds_its_source_until_its_import_ends(self):
         source_uri = '/orgs/Regen/sources/LOINC/'
         other = Task.new(username='ocladmin', queue='bulk_import_0')
@@ -6925,6 +6935,7 @@ class ImporterTest(OCLTestCase):
         lines = [
             {'type': 'Source', 'id': 'Second', 'owner': 'SourceLineOrg', 'owner_type': 'Organization',
              'name': 'Second'},
+            {'type': 'Source', 'id': 'Third', 'name': 'Third'},  # its subtask gives it the package's owner
             {'type': 'Source Version', 'id': 'v1', 'owner': 'SourceLineOrg', 'owner_type': 'Organization',
              'source': 'Seeded'}]
         importer.categorize_resources(
@@ -6934,7 +6945,8 @@ class ImporterTest(OCLTestCase):
         importer.claim_import_targets()
 
         task.refresh_from_db()
-        self.assertEqual(task.import_targets, sorted([version.uri, '/orgs/SourceLineOrg/sources/Second/']))
+        self.assertEqual(task.import_targets, sorted([
+            version.uri, '/orgs/SourceLineOrg/sources/Second/', '/orgs/SourceLineOrg/sources/Third/']))
 
     def test_a_resource_whose_url_isnt_one_fails_alone_as_its_source_is_claimed(self):
         OrganizationFactory(mnemonic='BadUrlOrg')
@@ -6943,6 +6955,13 @@ class ImporterTest(OCLTestCase):
             ResourceImporter.get_fhir_source_uris(
                 'Organization', 'BadUrlOrg', [(123, 'Bad'), ({'a': 1}, 'Worse'), ('http://x.org/good', 'Good')]),
             {'/orgs/BadUrlOrg/sources/Good/'})
+
+    def test_a_source_lookup_that_fails_fails_the_claim(self):
+        OrganizationFactory(mnemonic='DbErrorOrg')
+
+        with patch.object(ResourceImporter, 'find_existing_source', side_effect=DatabaseError('down')), \
+                self.assertRaises(DatabaseError):  # not taken for a resource that fails alone
+            ResourceImporter.get_fhir_source_uris('Organization', 'DbErrorOrg', [('http://x.org/cs', 'CS')])
 
     @patch('core.sources.models.Source.index_children', Mock())
     def test_a_version_copy_sent_again_copies_head_once(self):
@@ -6965,9 +6984,13 @@ class ImporterTest(OCLTestCase):
 
         copy_head()
         ConceptFactory(parent=source, mnemonic='B')  # the next import, once the copy released the source
+        Source.objects.filter(id=source.id).update(name='Renamed')
+        version.record_seed_stage(None)  # as its indexing failed, which keeps the copy's mark
         copy_head()  # its message sent again, as when its worker was lost while it indexed
 
         self.assertEqual(set(version.concepts.values_list('mnemonic', flat=True)), {'A'})
+        version.refresh_from_db()
+        self.assertEqual(version.snapshot['name'], source.name)  # HEAD's as it was copied
 
     def test_a_concept_maps_new_version_holds_its_source_until_it_is_copied(self):
         OrganizationFactory(mnemonic='MapCopyOrg')
