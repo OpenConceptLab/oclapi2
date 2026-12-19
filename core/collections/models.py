@@ -5777,6 +5777,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 resolved[key] = repo_version if repo_version.id else None
             return resolved[key]
 
+        # evaluated_versions as (version, include): a build takes its includes first
         evaluated_versions, resource_versioned = [], {}
         references = self.collection_version.references.filter(
             models.Q(system__isnull=False) | models.Q(valueset__isnull=False))
@@ -5785,13 +5786,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         # each distinct way of naming repositories once. Concept or mapping version references are loaded only for
         # the release pick; without it they keep just what their system or value sets name, as any reference does
         named = (references.filter(no_resource_version) if resolution_on else references).values_list(
-            'system', 'version', 'namespace', 'valueset').order_by().distinct()
+            'system', 'version', 'namespace', 'valueset', 'include').order_by().distinct()
         resource_version_references = references.exclude(no_resource_version).only(
-            'system', 'version', 'namespace', 'valueset', 'code', 'resource_version', 'reference_type', 'expression'
+            'system', 'version', 'namespace', 'valueset', 'code', 'resource_version', 'reference_type', 'expression',
+            'include'
         ) if resolution_on else []
         for reference in [
-                *(CollectionReference(system=system, version=version, namespace=namespace, valueset=valueset)
-                  for system, version, namespace, valueset in named),
+                *(CollectionReference(
+                    system=system, version=version, namespace=namespace, valueset=valueset, include=include
+                ) for system, version, namespace, valueset, include in named),
                 *resource_version_references]:
             namespace = reference.namespace or default_namespace
             for valueset in reference.valueset or []:
@@ -5814,7 +5817,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if rule:  # a parameter decides its version, recorded as evaluated
                 if rule.version:
                     kept['evaluated_source_versions'].add(rule.version.id)
-                    evaluated_versions.append(rule.version)
+                    evaluated_versions.append((rule.version, reference.include))
                 continue
             version = resolve(Source, reference.system, namespace, reference.version or None)
             pinned = pinned_wildcards.get(reference.system_repository) if reference.names_wildcard_version and \
@@ -5833,15 +5836,17 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 continue
             # as a build evaluates it: in what system-version names for its source, else in the version it resolves to.
             # A reference to a concept or mapping version picks among these
-            evaluated_versions.extend([
+            picked_from = [
                 named for named in system_versions if drop_version(named.uri) == drop_version(version.uri)
-            ] or [version])
+            ] or [version]
+            evaluated_versions.extend((_version, reference.include) for _version in picked_from)
         if resolution_on:
             for latest, references in resource_versioned.values():
                 holders = CollectionReference.get_repo_versions_holding_resource_versions(references, latest)
                 for reference in references:
                     picked = CollectionReference.pick_repo_version_with_resource_version(
-                        holders.get(reference.resource_version_key, []), evaluated_versions)
+                        holders.get(reference.resource_version_key, []), [
+                            _version for _version, include in evaluated_versions if include or not reference.include])
                     if picked:
                         kept['explicit_source_versions'].add(picked.id)
         return kept

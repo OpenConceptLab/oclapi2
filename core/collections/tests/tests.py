@@ -6361,12 +6361,46 @@ class ExpansionTest(OCLTestCase):
 
                         self.assertEqual(list(expansion.explicit_source_versions.all()), [v1])
                         self.assertEqual(list(expansion.evaluated_source_versions.all()), [v1])
+                        expansion.parameters = parameters  # saving drops the spaces from a key; older rows have them
                         self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
 
             # without system-version both are in the latest release, and a release after it is news
             expansion = Expansion.persist(index=False, collection_version=collection, mnemonic='latest')
             v3 = release('v3')
             self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {v2.url: v3.url})
+
+    def test_resolved_repo_updates_pick_for_an_include_without_an_exclusion_s_version(self):
+        """A build takes its includes first, so the version forced on an exclusion doesn't count for the release a
+        concept version reference picks"""
+        source = OrganizationSourceFactory()
+        concept, excluded = ConceptFactory(parent=source), ConceptFactory(parent=source)
+
+        def release(version, *concepts):
+            repo = OrganizationSourceFactory(
+                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True)
+            for _concept in concepts:
+                _concept.get_latest_version().sources.add(repo)
+            return repo
+
+        v1, v2 = release('v1', concept, excluded), release('v2', concept, excluded)
+        collection = OrganizationCollectionFactory()
+        with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True), \
+                patch.object(ExpansionEvaluation, 'fhir_rules', new_callable=PropertyMock, return_value=True):
+            collection.add_expressions({'expressions': [concept.get_latest_version().uri]}, collection.created_by)
+            collection.add_expressions(
+                {'exclude': True, 'expressions': [f'{source.uri}concepts/{excluded.mnemonic}/']},
+                collection.created_by)
+            self.assertEqual(
+                list(collection.references.filter(include=False).values_list('system', flat=True)), [source.uri])
+            expansion = Expansion.persist(
+                index=False, collection_version=collection, mnemonic='forced',
+                parameters={'force-system-version': f'{source.uri}|v1'})
+            v3 = release('v3', excluded)
+
+            self.assertEqual(list(expansion.explicit_source_versions.all()), [v2])
+            self.assertNotEqual(v3, v2)
+            self.assertNotIn(v2.url, expansion.get_resolved_repo_version_diff_with_latest_updates())
+            self.assertNotIn(v1.url, expansion.get_resolved_repo_version_diff_with_latest_updates())
 
     def test_resolved_repo_updates_leave_out_a_lock_built_expansion_s_value_set_locks(self):
         collection = OrganizationCollectionFactory()
