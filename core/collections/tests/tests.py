@@ -6395,12 +6395,10 @@ class ExpansionTest(OCLTestCase):
             expansion = Expansion.persist(
                 index=False, collection_version=collection, mnemonic='forced',
                 parameters={'force-system-version': f'{source.uri}|v1'})
-            v3 = release('v3', excluded)
+            release('v3', excluded)
 
             self.assertEqual(list(expansion.explicit_source_versions.all()), [v2])
-            self.assertNotEqual(v3, v2)
-            self.assertNotIn(v2.url, expansion.get_resolved_repo_version_diff_with_latest_updates())
-            self.assertNotIn(v1.url, expansion.get_resolved_repo_version_diff_with_latest_updates())
+            self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
 
     def test_resolved_repo_updates_leave_out_a_lock_built_expansion_s_value_set_locks(self):
         collection = OrganizationCollectionFactory()
