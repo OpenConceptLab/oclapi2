@@ -2920,6 +2920,33 @@ class CollectionReferenceTest(OCLTestCase):
                 head_expansion.mappings.clear()
                 head_expansion.concepts.clear()
 
+    def test_an_exclusion_with_a_cascade_names_a_renamed_mapping_as_the_release_holds_it(self):
+        """So it leaves the expansion an inclusion with the same cascade put it in"""
+        _, _, concept, _, _, revision = self.release_holding_a_renamed_mapping()
+        for transform in ('extensional', 'resourceVersions'):
+            for locked in (False, True):
+                with self.subTest(transform=transform, locked=locked):
+                    head = OrganizationCollectionFactory(version='HEAD')
+                    head_expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+                    head.expansion_uri = head_expansion.uri
+                    head.save()
+                    if locked:
+                        head_expansion.evaluated_source_versions.add(revision.sources.get(version='v1'))
+                    _, errors = head.add_expressions(
+                        {'expressions': [concept.uri]}, head.created_by, SOURCE_TO_CONCEPTS, transform)
+                    self.assertEqual(errors, {})
+                    self.assertEqual(list(head_expansion.mappings.values_list('id', flat=True)), [revision.id])
+
+                    _, errors = head.add_expressions(
+                        {'expressions': [concept.uri], 'exclude': True},
+                        head.created_by, SOURCE_TO_CONCEPTS, transform)
+
+                    self.assertEqual(errors, {})
+                    self.assertFalse(head_expansion.mappings.exists())
+                    self.assertFalse(head_expansion.concepts.exists())
+                    for reference in head.references.filter(include=False, reference_type='mappings'):
+                        self.assertIn('/mappings/renamed/', reference.expression)
+
     def test_cascade_releases_read_a_concepts_id_and_a_mappings_apart(self):
         releases = CascadeReleases(CollectionReference())
         releases.release_name = 'v1'

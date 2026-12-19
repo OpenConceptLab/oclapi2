@@ -3410,9 +3410,17 @@ class CollectionReference(models.Model):
         # saved as it is rewritten
         named = self.version, self.resource_version, self.expression
         try:
+            # read before fetching, whose transform rewrites version
+            releases = CascadeReleases(self)
             self.fetch_concepts()
-            return [*set(self._concepts.values_list('uri', flat=True)),
-                    *set(self._mappings.values_list('uri', flat=True))]
+            uris = []
+            for resource_type, resources in (('concepts', self._concepts), ('mappings', self._mappings)):
+                # by the id the release holds it under, as a generated reference names it
+                releases.read_held(resources, resource_type == 'mappings')
+                uris += {releases.expression_for(
+                    resource, releases.code_for(resource, releases.name_for(resource), resource_type)
+                ) for resource in resources}
+            return uris
         finally:
             if self.should_generate_multiple_references():
                 self.version, self.resource_version, self.expression = named
