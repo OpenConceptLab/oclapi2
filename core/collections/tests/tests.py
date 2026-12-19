@@ -2948,7 +2948,7 @@ class CollectionReferenceTest(OCLTestCase):
                         self.assertIn('/mappings/renamed/', reference.expression)
 
     def test_an_exclusion_naming_an_older_release_saves_its_renamed_mapping_as_found_there(self):
-        source, _, concept, child, mapping, revision = self.release_holding_a_renamed_mapping()
+        source, _, concept, child, mapping, _ = self.release_holding_a_renamed_mapping()
         later = OrganizationSourceFactory(
             organization=source.organization, mnemonic=source.mnemonic, version='v2', released=True)
         later.concepts.add(concept.get_latest_version(), child.get_latest_version())
