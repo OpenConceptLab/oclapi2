@@ -2236,13 +2236,14 @@ class CollectionReference(models.Model):
         """The last reference of each expression, an inclusion and an exclusion of one address apart"""
         field = CollectionReference._meta.get_field('include')
 
-        def read(include):
-            try:  # as the model reads it: 1 is True
-                return field.to_python(include)
+        def read(reference):
+            try:  # as the model reads it (1 is True), for what follows too, with or without full_clean
+                reference.include = field.to_python(reference.include)
+                return reference.include
             except ValidationError:  # refused by the reference's own validation, not here
-                return str(include)
+                return str(reference.include)
 
-        return list({(reference.expression, read(reference.include)): reference for reference in references}.values())
+        return list({(reference.expression, read(reference)): reference for reference in references}.values())
 
     def __get_repo_and_resource_version(
             self, resource, is_intensional, locked_version=None, releases=None):

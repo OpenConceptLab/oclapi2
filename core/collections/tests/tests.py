@@ -2733,6 +2733,16 @@ class CollectionReferenceTest(OCLTestCase):
         self.assertEqual(errors, {})
         self.assertEqual(head.references.count(), 1)
 
+    def test_an_include_sent_as_1_is_paired_with_its_exclusion_without_auto_expansion(self):
+        uri = ConceptFactory().uri
+        head = OrganizationCollectionFactory(version='HEAD', autoexpand_head=False)
+
+        _, errors = head.add_expressions(
+            [{'expression': uri, 'include': 1}, {'expression': uri, 'exclude': True}], head.created_by)
+
+        self.assertEqual(errors, {})
+        self.assertEqual(head.added_pairs, [[uri, None, None]])
+
     def test_an_include_value_that_is_not_a_boolean_is_refused_for_its_own_reference(self):
         source = OrganizationSourceFactory()
         first, second = ConceptFactory(parent=source), ConceptFactory(parent=source)

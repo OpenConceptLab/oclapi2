@@ -664,8 +664,7 @@ class CollectionReferencesView(
         return self.create_success_message(added_expressions, expression, unresolved_items)
 
     def create_success_message(self, added_expressions, expression, unresolved_items):
-        references = [expression] if expression in added_expressions else list(
-            filter(lambda expr: expr.startswith(expression), added_expressions))
+        references = list(filter(lambda expr: expr.startswith(expression), added_expressions))
         if len(references) < 1:
             return None
 
