@@ -5711,14 +5711,21 @@ class CollectionVersionExpansionViewTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.data, {'errors': ['Cannot delete default expansion']})
 
-    def test_delete_204(self):
-        response = self.client.delete(
-            self.expansion.url,
-            HTTP_AUTHORIZATION='Token ' + self.collection.created_by.get_token(),
-        )
+    @patch('core.common.models.batch_index_resources')
+    def test_delete_204(self, batch_index_resources_mock):
+        concept = ConceptFactory()
+        self.expansion.concepts.add(concept)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.delete(
+                self.expansion.url,
+                HTTP_AUTHORIZATION='Token ' + self.collection.created_by.get_token(),
+            )
 
         self.assertEqual(response.status_code, 204)
         self.assertEqual(self.collection.expansions.count(), 1)
+        # its member's document drops the expansion
+        batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [concept.id]})
 
     def test_get_summary_counts_retired_members_apart_from_active_ones(self):
         source = OrganizationSourceFactory()

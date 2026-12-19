@@ -22,6 +22,7 @@ from django.db.models.expressions import CombinedExpression, F
 from django.utils import timezone
 from django.utils.functional import cached_property
 from django.utils.text import get_valid_filename
+from django_elasticsearch_dsl.apps import DEDConfig
 from django_elasticsearch_dsl.registries import registry
 from django_elasticsearch_dsl.signals import RealTimeSignalProcessor
 from elasticsearch import ApiError, TransportError
@@ -778,6 +779,7 @@ class VersionedModel(BaseResourceModel):
     released = models.BooleanField(default=False, blank=True, null=True)
     retired = models.BooleanField(default=False)
     is_latest_version = models.BooleanField(default=True)
+    LATEST_ROW_ORDER = ('-is_active', '-created_at', '-id')  # of rows flagged latest, where a race left more than one
     name = models.TextField()
     full_name = models.TextField(null=True, blank=True)
     default_locale = models.TextField(default=DEFAULT_LOCALE, blank=True)
@@ -853,7 +855,7 @@ class VersionedModel(BaseResourceModel):
         return cls.objects.filter(**{cls.mnemonic_attr: mnemonic, **filters}, version=version).first()
 
     def get_latest_version(self):
-        return self.active_versions.filter(is_latest_version=True).order_by('-created_at').first()
+        return self.active_versions.filter(is_latest_version=True).order_by(*self.LATEST_ROW_ORDER).first()
 
     def get_last_version(self):
         return self.active_versions.order_by('-created_at').first()
@@ -2606,6 +2608,150 @@ def on_commit_reaching_write(instance, send):
     connection.on_commit(call, robust=connection.in_atomic_block)
 
 
+class SearchDocumentDelete(models.Model):
+    """
+    A deleted row whose search documents are still to be deleted. Written in the delete's own transaction, so a
+    committed delete can't lose its documents' cleanup, even if its process ends right after, and a rolled back one
+    leaves none. drain() deletes the documents and then the rows: queued once the delete commits, and every few
+    minutes by beat for what that missed. A row ES fails stays, counted in attempts, for the next drain.
+    One commit hook a transaction, not one a row: Django pops its hooks from the front of a list.
+    """
+    class Meta:
+        db_table = 'search_document_deletes'
+
+    id = models.BigAutoField(primary_key=True)
+    app_label = models.CharField(max_length=100)
+    model_name = models.CharField(max_length=100)
+    resource_id = models.BigIntegerField()
+    attempts = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    CHUNK_SIZE = 1000
+    MAX_REPORTED_IDS = 20
+    _local = threading.local()
+
+    @classmethod
+    def get_queued_hooks(cls):
+        """{database: the commit hook list a drain is queued from}; Django swaps it on commit and rollback"""
+        if not hasattr(cls._local, 'hooks'):
+            cls._local.hooks = {}
+        return cls._local.hooks
+
+    @classmethod
+    def add(cls, instance):
+        using = instance._state.db or 'default'  # pylint: disable=protected-access
+        meta = instance._meta  # pylint: disable=protected-access
+        cls.objects.using(using).create(app_label=meta.app_label, model_name=meta.model_name, resource_id=instance.pk)
+        connection = transaction.get_connection(using)
+        hooks = cls.get_queued_hooks()
+        if hooks.get(using) is not connection.run_on_commit:
+            hooks[using] = connection.run_on_commit
+            connection.on_commit(lambda: cls.queue_drain(using), robust=True)
+
+    @classmethod
+    def queue_drain(cls, using):
+        from core.common.tasks import delete_search_documents
+        cls.get_queued_hooks().pop(using, None)
+        try:
+            delete_search_documents.apply_async(queue='indexing')
+        except Exception as ex:  # pylint: disable=broad-except
+            logger.warning('Could not queue the search document deletes, beat drains them: %s', ex)
+
+    @classmethod
+    def drain(cls):
+        """
+        Every pending row, CHUNK_SIZE at a time, each chunk in a transaction that skips rows another drain holds. Rows
+        whose documents are gone (or ES never had) are deleted; the rest count an attempt and go to Errbit. A failure of
+        one model or index fails its rows only, so later ones still drain; ES unreachable or rejecting requests ends the
+        run. Returns {'deleted': n, 'failed': n}.
+        """
+        summary = {'deleted': 0, 'failed': 0}
+        last_id = 0
+        while True:
+            with transaction.atomic():
+                rows = list(cls.objects.select_for_update(skip_locked=True).filter(
+                    id__gt=last_id).order_by('id')[:cls.CHUNK_SIZE])
+                if not rows:
+                    return summary
+                last_id = rows[-1].id
+                unavailable = None
+                try:
+                    failed, errors = cls.delete_documents(rows)
+                except Exception as ex:  # pylint: disable=broad-except
+                    failed, errors, unavailable = rows, [ex], ex
+                failed_ids = {row.id for row in failed}
+                cls.objects.filter(id__in=[row.id for row in rows if row.id not in failed_ids]).delete()
+                if failed:
+                    cls.objects.filter(id__in=failed_ids).update(attempts=F('attempts') + 1)
+                    cls.report(failed, errors)
+            summary['deleted'] += len(rows) - len(failed)
+            summary['failed'] += len(failed)
+            if unavailable:
+                return summary
+
+    @classmethod
+    def delete_documents(cls, rows):
+        """
+        Deletes these rows' documents. Returns the rows ES failed for, but not one whose document it didn't have, and
+        the errors that failed a model's rows as a whole. Raises what shows ES can't take requests now
+        (is_es_unavailable), which no later row would get past either.
+        """
+        from django.apps import apps
+        by_model = {}
+        for row in rows:
+            by_model.setdefault((row.app_label, row.model_name), {})[row.resource_id] = row
+        failed, errors = [], []
+        for (app_label, model_name), model_rows in by_model.items():
+            try:
+                failed_ids = set()
+                for document in registry.get_documents([apps.get_model(app_label, model_name)]):
+                    if not document.django.ignore_signals:
+                        failed_ids |= cls.delete_from(document, sorted(model_rows))
+            except Exception as ex:  # pylint: disable=broad-except
+                if cls.is_es_unavailable(ex):
+                    raise
+                failed_ids = set(model_rows)
+                errors.append(ex)
+            failed += [model_rows[_id] for _id in sorted(failed_ids) if _id in model_rows]
+        return failed, errors
+
+    @staticmethod
+    def is_es_unavailable(ex):
+        """ES unreachable, or rejecting requests for now (overloaded, read-only)"""
+        return isinstance(ex, (TransportError, ConnectionError)) or BatchIndexRun.is_rejected(ex)
+
+    @staticmethod
+    def delete_from(document, ids):
+        """Deletes these documents from its index. Returns the ids ES failed to delete, not one it didn't have"""
+        doc = document()
+        index_name = doc._index._name  # pylint: disable=protected-access
+        try:
+            BatchIndexRun.bulk(
+                doc, ({'_op_type': 'delete', '_index': index_name, '_id': _id} for _id in ids), parallel=False,
+                refresh=doc.django.auto_refresh)
+        except BulkIndexError as ex:
+            failed = set()
+            for error in ex.errors:
+                details = BatchIndexRun.get_error_details(error)
+                if details['status'] == 404:
+                    continue
+                if details['id'] is None:  # can't tell which: every one counts
+                    return set(ids)
+                failed.add(int(details['id']))
+            return failed
+        return set()
+
+    @classmethod
+    def report(cls, rows, errors=()):
+        ids = [f'{row.app_label}.{row.model_name}:{row.resource_id}' for row in rows[:cls.MAX_REPORTED_IDS]]
+        message = (f'Search documents of {len(rows)} deleted row(s) could not be deleted, after up to '
+                   f'{max(row.attempts for row in rows) + 1} attempt(s), first {len(ids)}: {ids}')
+        if errors:
+            message += ': ' + '; '.join(BatchIndexRun.describe(error) for error in errors[:3])
+        logger.error(message)
+        ERRBIT_LOGGER.log(BatchIndexingError(message))
+
+
 class CelerySignalProcessor(RealTimeSignalProcessor):
     """Indexes what's saved, and what an m2m change touches, once committed: a rollback sends nothing, and the task
     reads the rows as committed. A send the broker refuses is recorded as a failed Task (Task.send_index). Not while
@@ -2632,3 +2778,12 @@ class CelerySignalProcessor(RealTimeSignalProcessor):
                 from core.tasks.models import Task
                 args = (instance.app_name, instance.model_name, instance.id, action)
                 on_commit_reaching_write(instance, lambda: Task.send_index(handle_m2m_changed, args))
+
+    def handle_delete(self, sender, instance, **kwargs):
+        """Deletes the row's documents once the delete commits (SearchDocumentDelete), not at once inside it"""
+        if is_refusing() or instance.__class__ not in registry.get_models() or not DEDConfig.autosync_enabled():
+            return
+        if get(settings, 'TEST_MODE', False):
+            super().handle_delete(sender, instance, **kwargs)
+        else:
+            SearchDocumentDelete.add(instance)

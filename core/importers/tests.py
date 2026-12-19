@@ -50,7 +50,8 @@ from core.common.utils import decode_string, startswith_temp_version, get_bulk_i
 from core.concepts.documents import ConceptDocument, MappedCodes
 from core.concepts.models import Concept, HierarchicalConcepts
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
-from core.importers.constants import IMPORT_STOPPED_WHILE_PREPARED, IMPORT_TYPE_LINE_TYPE, IMPORT_TYPE_DELETE_LINE, \
+from core.importers.constants import CONCEPT_IMPORT_ID_MATCHES_MANY, \
+    IMPORT_STOPPED_WHILE_PREPARED, IMPORT_TYPE_LINE_TYPE, IMPORT_TYPE_DELETE_LINE, \
     IMPORT_TYPE_OCL_LINES
 from core.importers.importer import ImporterSubtask, ImportTask, ImportTaskSummary, Importer, ResourceImporter, \
     ResourceKind
@@ -3093,6 +3094,10 @@ class ResourceImporterModelsTest(OCLTestCase):
         self.assertEqual(OrganizationImporter({'id': 'AdminOrg'}, admin, True).delete(), DELETED)
         self.assertFalse(Organization.objects.filter(mnemonic='AdminOrg').exists())
 
+        OrganizationFactory(mnemonic='FailingOrg', created_by=admin, updated_by=admin)
+        with patch('core.importers.models.delete_organization', return_value=False):
+            self.assertEqual(OrganizationImporter({'id': 'FailingOrg'}, admin, True).delete(), FAILED)
+
     def test_organization_importer_does_not_create_org_whose_name_differs_only_in_case(self):
         OrganizationFactory(mnemonic='TwinOrg')
         importer = OrganizationImporter({'id': 'twinorg', 'name': 'Twin'}, UserProfileFactory())
@@ -3330,6 +3335,128 @@ class ResourceImporterModelsTest(OCLTestCase):
         )
         result = importer.run()
         self.assertEqual(result, CREATED)
+
+    def test_concept_importer_fails_a_line_whose_id_more_than_one_concept_has(self):
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='ConceptTwinsOrg'))
+        concept = ConceptFactory(parent=source, mnemonic='twin')
+        twin = ConceptFactory(parent=source, mnemonic='twin', version='twin')
+        admin = UserProfile.objects.get(username='ocladmin')
+        line = {
+            'id': 'twin', 'concept_class': 'Misc', 'datatype': 'None', 'owner_type': 'Organization',
+            'owner': source.organization.mnemonic, 'source': source.mnemonic,
+            'names': [{'name': 'twin', 'locale': 'en', 'locale_preferred': True, 'name_type': 'Fully Specified'}],
+        }
+        error = {'__all__': [CONCEPT_IMPORT_ID_MATCHES_MANY.format('twin')]}
+
+        self.assertEqual(ConceptImporter(dict(line), admin, True).run(), error)
+        self.assertEqual(ConceptImporter(dict(line), admin, True).delete(), error)
+
+        self.assertEqual(concept.versions.count(), 1)
+        self.assertEqual(twin.versions.count(), 1)
+        self.assertFalse(concept.get_latest_version().retired)
+
+        Concept.objects.filter(id=twin.id).update(retired=True)  # a retired duplicate leaves no doubt
+        self.assertEqual(ConceptImporter(dict(line), admin, True).run(), UPDATED)
+        self.assertEqual(concept.versions.count(), 2)
+        self.assertEqual(twin.versions.count(), 1)
+
+    def test_concept_importer_writes_the_live_twin_when_the_lower_id_one_is_retired(self):
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='RetiredLowerTwinOrg'))
+        lower = ConceptFactory(parent=source, mnemonic='twin')
+        higher = ConceptFactory(parent=source, mnemonic='twin', version='twin')
+        Concept.objects.filter(id=lower.id).update(retired=True)  # the user retires the lower-id duplicate
+        Concept.objects.filter(id=higher.id).update(uri=lower.uri)
+        line = {
+            'id': 'twin', 'concept_class': 'Misc', 'datatype': 'Text', 'retired': False,
+            'owner_type': 'Organization', 'owner': source.organization.mnemonic, 'source': source.mnemonic,
+            'names': [{'name': 'twin', 'locale': 'en', 'locale_preferred': True, 'name_type': 'Fully Specified'}]}
+        admin = UserProfile.objects.get(username='ocladmin')
+
+        self.assertEqual(ConceptImporter(dict(line), admin, True).run(), UPDATED)
+        self.assertEqual(ConceptImporter({**line, 'datatype': 'Numeric'}, admin, True).run(), UPDATED)
+
+        self.assertEqual((higher.versions.count(), lower.versions.count()), (3, 1))
+        self.assertTrue(Concept.objects.get(id=lower.id).retired)
+        self.assertEqual(Concept.get_versioned_objects_by_uri([lower.uri]), {lower.uri: (higher.id, source.id)})
+        self.assertEqual(list(Concept.get_hierarchy_concepts([lower.uri])), [higher])
+
+    def test_mapping_line_links_the_concept_a_concept_line_writes(self):
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='MappingTwinOrg'))
+        dropped = ConceptFactory(parent=source, mnemonic='twin')
+        kept = ConceptFactory(parent=source, mnemonic='twin', version='twin')
+        Concept.objects.filter(id=kept.id).update(uri=dropped.uri)
+        Concept.objects.filter(id=dropped.id).update(is_active=False)
+        target = ConceptFactory(parent=source, mnemonic='target')
+        line = {
+            'map_type': 'Same As', 'from_concept_url': dropped.uri, 'to_concept_url': target.uri,
+            'owner_type': 'Organization', 'owner': source.organization.mnemonic, 'source': source.mnemonic}
+        admin = UserProfile.objects.get(username='ocladmin')
+
+        self.assertEqual(MappingImporter(dict(line), admin, True).run(), CREATED)
+        mapping = Mapping.objects.get(parent=source, id=F('versioned_object_id'))
+        self.assertEqual(mapping.from_concept.versioned_object_id, kept.id)
+        self.assertTrue(MappingImporter(dict(line), admin, True).exists())  # its update finds the same mapping
+
+    def test_concept_importer_keeps_a_concepts_own_parents_when_a_retired_twin_has_others(self):
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='ConceptTwinParentsOrg'))
+        parent, twins_parent = (ConceptFactory(parent=source, mnemonic=mnemonic) for mnemonic in ('P1', 'P2'))
+        concept = ConceptFactory(parent=source, mnemonic='twin')
+        twin = ConceptFactory(parent=source, mnemonic='twin', version='twin', retired=True)
+        line = {
+            'id': 'twin', 'concept_class': 'Misc', 'datatype': 'None', 'owner_type': 'Organization',
+            'owner': source.organization.mnemonic, 'source': source.mnemonic,
+            'names': [{'name': 'twin', 'locale': 'en', 'locale_preferred': True, 'name_type': 'Fully Specified'}],
+        }
+        admin = UserProfile.objects.get(username='ocladmin')
+        self.assertEqual(ConceptImporter({**line, 'parent_concept_urls': [parent.uri]}, admin, True).run(), UPDATED)
+        twin.get_latest_version().parent_concepts.add(twins_parent.get_latest_version())
+        self.assertLess(twin.get_latest_version().id, concept.get_latest_version().id)
+
+        self.assertEqual(ConceptImporter({**line, 'datatype': 'Text'}, admin, True).run(), UPDATED)
+
+        self.assertEqual(concept.get_latest_version().datatype, 'Text')
+        self.assertEqual(concept.get_latest_version().parent_concept_urls, [parent.uri])
+
+    def test_concept_importer_reads_the_concepts_with_a_lines_id_once(self):
+        concept = ConceptFactory()
+        importer = ConceptImporter(
+            {'id': concept.mnemonic, 'owner_type': 'Organization', 'owner': concept.parent.organization.mnemonic,
+             'source': concept.parent.mnemonic}, UserProfile.objects.get(username='ocladmin'), True)
+        self.assertTrue(importer.exists())
+
+        with self.assertNumQueries(1):
+            self.assertIsNone(importer.get_twins_error())
+            self.assertEqual(importer.get_queryset().first(), concept)
+
+    def test_concept_importer_writes_the_active_concept_its_hierarchy_resolves_to(self):
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='ConceptDroppedTwinOrg'))
+        dropped = ConceptFactory(parent=source, mnemonic='twin')
+        kept = ConceptFactory(parent=source, mnemonic='twin', version='twin')
+        Concept.objects.filter(id=kept.id).update(uri=dropped.uri)
+        Concept.objects.filter(id=dropped.id).update(is_active=False)
+        line = {
+            'id': 'twin', 'concept_class': 'Misc', 'datatype': 'None', 'owner_type': 'Organization',
+            'owner': source.organization.mnemonic, 'source': source.mnemonic,
+            'names': [{'name': 'twin', 'locale': 'en', 'locale_preferred': True, 'name_type': 'Fully Specified'}],
+        }
+
+        self.assertEqual(
+            ConceptImporter(dict(line), UserProfile.objects.get(username='ocladmin'), True).run(), UPDATED)
+
+        self.assertEqual(kept.versions.count(), 2)
+        self.assertEqual(dropped.versions.count(), 1)
+        self.assertEqual(Concept.get_versioned_objects_by_uri([dropped.uri]), {dropped.uri: (kept.id, source.id)})
+        self.assertEqual(list(Concept.get_hierarchy_concepts([dropped.uri])), [kept])
+
+    def test_concept_importer_writes_the_lowest_id_concept(self):
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='ConceptOrderOrg'))
+        concept = ConceptFactory(parent=source, mnemonic='c1')
+        importer = ConceptImporter(
+            {'id': 'c1', 'owner_type': 'Organization', 'owner': source.organization.mnemonic,
+             'source': source.mnemonic}, UserProfile.objects.get(username='ocladmin'), True)
+
+        self.assertEqual(importer.get_queryset().query.order_by, ('-is_active', 'retired', 'id'))
+        self.assertEqual(list(importer.get_queryset()), [concept])
 
     def test_mapping_importer_clean_invalid_returns_false(self):
         importer = MappingImporter({}, UserProfileFactory(), False)
@@ -4319,6 +4446,25 @@ class BulkImportParallelRunnerTest(OCLTestCase):
         runner.reconcile_hierarchy()
 
         self.assertEqual(list(concept.parent_concepts.values_list('mnemonic', flat=True)), ['ParentA'])
+
+    def test_reconcile_hierarchy_links_no_line_refused_for_its_twins(self):
+        org = OrganizationFactory(mnemonic='TwinRefusedOrg')
+        source = OrganizationSourceFactory(organization=org, mnemonic='TwinRefused', version='HEAD')
+        parent = ConceptFactory(parent=source, mnemonic='Parent')
+        rows = [{
+            'type': 'Concept', 'id': mnemonic, 'owner': org.mnemonic, 'owner_type': 'Organization',
+            'source': source.mnemonic, 'parent_concept_urls': [parent.uri]} for mnemonic in ('Twin', 'Single')]
+        runner = BulkImportParallelRunner('\n'.join(json.dumps(row) for row in rows), 'ocladmin', True)
+        twins = [ConceptFactory(parent=source, mnemonic='Twin', version=version) for version in ('a', 'b')]
+        Concept.objects.filter(id=twins[1].id).update(uri=twins[0].uri)
+        single = ConceptFactory(parent=source, mnemonic='Single')
+        refused = {**rows[0], 'errors': {'__all__': [CONCEPT_IMPORT_ID_MATCHES_MANY.format('Twin')]}}
+        runner.tasks = [Mock(result={'json': {'failed': [refused], 'updated': [rows[1]]}})]
+
+        runner.reconcile_hierarchy()
+
+        self.assertFalse(HierarchicalConcepts.objects.filter(child__versioned_object_id__in=[t.id for t in twins]))
+        self.assertEqual(list(single.parent_concepts.values_list('mnemonic', flat=True)), ['Parent'])
 
     # ── run() hierarchy reconciliation ───────────────────────────────────────
 

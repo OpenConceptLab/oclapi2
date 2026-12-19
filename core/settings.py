@@ -532,6 +532,7 @@ CELERY_TASK_ROUTES = {
     'core.common.tasks.handle_save': {'queue': 'indexing'},
     'core.common.tasks.handle_m2m_changed': {'queue': 'indexing'},
     'core.common.tasks.handle_pre_delete': {'queue': 'indexing'},
+    'core.common.tasks.delete_search_documents': {'queue': 'indexing'},
     'core.common.tasks.populate_indexes': {'queue': 'indexing'},
     'core.common.tasks.rebuild_indexes': {'queue': 'indexing'},
     'core.common.tasks.run_deferred_import_indexing': {'queue': 'indexing'},

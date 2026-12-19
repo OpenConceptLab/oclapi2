@@ -811,6 +811,16 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             if latest_released:
                 latest_released.index_children_async(user, {'is_in_latest_source_version': True})
 
+    @staticmethod
+    def get_latest_ids(queryset):
+        """
+        The latest row of each versioned object: the newest, where a race left more than one flagged latest, as
+        get_latest_version picks it.
+        """
+        return list(queryset.filter(is_latest_version=True).order_by(
+            'versioned_object_id', *Concept.LATEST_ROW_ORDER
+        ).distinct('versioned_object_id').values_list('id', flat=True))
+
     def index_concepts_verified(self, was_verified, user=None):
         """
         The latest release's concepts carry its verified flag in search (ocl_issues#3027): setting or clearing its
@@ -834,7 +844,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         if head:
             through_model = Concept.sources.through
             through_model.objects.filter(source_id=self.id).delete()
-            concept_ids = list(head.concepts.filter(is_latest_version=True).values_list('id', flat=True))
+            concept_ids = self.get_latest_ids(head.concepts)
             through_objects = [through_model(source_id=self.id, concept_id=cid) for cid in concept_ids]
             through_model.objects.bulk_create(through_objects, batch_size=5000)
             if index:
@@ -847,7 +857,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         if head:
             through_model = Mapping.sources.through
             through_model.objects.filter(source_id=self.id).delete()
-            mapping_ids = list(head.mappings.filter(is_latest_version=True).values_list('id', flat=True))
+            mapping_ids = self.get_latest_ids(head.mappings)
             through_objects = [through_model(source_id=self.id, mapping_id=mid) for mid in mapping_ids]
             through_model.objects.bulk_create(through_objects, batch_size=5000)
             if index:
