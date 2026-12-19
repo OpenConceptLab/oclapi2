@@ -571,7 +571,9 @@ class CollectionReferencesView(
             collection, added_references, unresolved_reasons, self.request.user)
 
         results += self.create_pair_items(added_references, pairs, unresolved_items)
-        added_original_expressions -= {pair[0] for pair in pairs}
+        paired = {pair[0] for pair in pairs}
+        added_original_expressions -= paired
+        added_expressions -= paired  # answered above: never another address's success
 
         for expression in added_original_expressions:
             response_item = self.create_response_item(added_expressions, errors, expression, unresolved_items)
@@ -662,7 +664,8 @@ class CollectionReferencesView(
         return self.create_success_message(added_expressions, expression, unresolved_items)
 
     def create_success_message(self, added_expressions, expression, unresolved_items):
-        references = list(filter(lambda expr: expr.startswith(expression), added_expressions))
+        references = [expression] if expression in added_expressions else list(
+            filter(lambda expr: expr.startswith(expression), added_expressions))
         if len(references) < 1:
             return None
 

@@ -1150,6 +1150,15 @@ class CollectionReferencesViewTest(OCLAPITestCase):
         other = ConceptFactory().uri
         self.assertEqual(put([{'expression': other}]), [(other, True, None)])
 
+        # an address the pair's begins with isn't answered with the pair's
+        source_wide = ConceptFactory().parent.uri + 'concepts/'
+        concept = Concept.objects.filter(parent__uri=source_wide[:-len('concepts/')]).first()
+        uri = concept.versioned_object.uri
+        self.collection.references.all().delete()
+        self.assertEqual(
+            put([{'expression': source_wide}, {'expression': uri}, {'expression': uri, 'exclude': True}]),
+            sorted([(source_wide, True, None), (uri, True, False), (uri, True, True)]))
+
     def test_put_200_specific_expression(self):  # pylint: disable=too-many-statements
         response = self.client.put(
             self.collection.uri + 'references/',

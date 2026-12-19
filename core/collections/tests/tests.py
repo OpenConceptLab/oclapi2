@@ -2723,6 +2723,16 @@ class CollectionReferenceTest(OCLTestCase):
                         sorted(head.references.filter(expression=child.uri).values_list('include', flat=True)),
                         [False, True])
 
+    def test_an_include_sent_as_true_and_as_1_is_one_reference(self):
+        uri = ConceptFactory().uri
+        head = OrganizationCollectionFactory(version='HEAD')
+
+        _, errors = head.add_expressions(
+            [{'expression': uri, 'include': True}, {'expression': uri, 'include': 1}], head.created_by)
+
+        self.assertEqual(errors, {})
+        self.assertEqual(head.references.count(), 1)
+
     def test_an_include_value_that_is_not_a_boolean_is_refused_for_its_own_reference(self):
         source = OrganizationSourceFactory()
         first, second = ConceptFactory(parent=source), ConceptFactory(parent=source)
@@ -3249,10 +3259,12 @@ class CollectionReferenceTest(OCLTestCase):
             system=source.uri, code=concept.mnemonic, valueset=[unexpanded.uri], include=False,
             created_by=source.created_by)
 
-        added, errors = OrganizationCollectionFactory().add_references([cascading, exclusion], source.created_by)
+        head = OrganizationCollectionFactory()
+        added, errors = head.add_references([cascading, exclusion], source.created_by)
 
         self.assertEqual([reference.id for reference in added], [exclusion.id])
         self.assertEqual(list(errors), [cascading.expression])
+        self.assertEqual(head.added_pairs, [[cascading.expression, errors[cascading.expression], None]])
 
     def test_add_references_records_a_filter_ocl_cant_apply_apart_from_one_that_matched_nothing(self):
         source = OrganizationSourceFactory()
