@@ -6328,9 +6328,10 @@ class ExpansionTest(OCLTestCase):
 
     def test_resolved_repo_updates_leave_out_what_system_version_names_beside_a_concept_version(self):
         """A reference to a concept version takes the release its source's other references are evaluated in, so what
-        system-version names is what a rebuild records for both, however the entry names the source"""
+        system-version names is what a rebuild records for both, however the entry names the source. The mix found
+        on staging: versionless concept references, one naming an older release and one a concept version"""
         source = OrganizationSourceFactory(canonical_url='http://example.org/CodeSystem/named')
-        concepts = [ConceptFactory(parent=source), ConceptFactory(parent=source)]
+        concepts = [ConceptFactory(parent=source) for _ in range(3)]
 
         def release(version):
             repo = OrganizationSourceFactory(
@@ -6340,13 +6341,15 @@ class ExpansionTest(OCLTestCase):
                 concept.get_latest_version().sources.add(repo)
             return repo
 
-        v1, v2 = release('v1'), release('v2')
+        v0, v1, v2 = release('v0'), release('v1'), release('v2')
         # of the source's owner, in whose namespace its canonical URL resolves
         collection = OrganizationCollectionFactory(organization=source.organization)
         with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True):
-            collection.add_expressions(
-                {'expressions': [concepts[0].get_latest_version().uri, f'{source.uri}concepts/{concepts[1].mnemonic}/']},
-                collection.created_by)
+            collection.add_expressions({'expressions': [
+                f'{source.uri}concepts/{concepts[0].mnemonic}/',
+                f'{source.uri}v0/concepts/{concepts[1].mnemonic}/',
+                concepts[2].get_latest_version().uri,
+            ]}, collection.created_by)
 
             for mnemonic, parameters in [
                     ('url', {'system-version': f'{source.uri}|v1'}),
@@ -6359,7 +6362,7 @@ class ExpansionTest(OCLTestCase):
                             index=False, collection_version=collection, mnemonic=f'{mnemonic}-{fhir_rules}',
                             parameters=parameters)
 
-                        self.assertEqual(list(expansion.explicit_source_versions.all()), [v1])
+                        self.assertEqual(set(expansion.explicit_source_versions.all()), {v0, v1})
                         self.assertEqual(list(expansion.evaluated_source_versions.all()), [v1])
                         expansion.parameters = parameters  # saving drops the spaces from a key; older rows have them
                         self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
@@ -6382,7 +6385,7 @@ class ExpansionTest(OCLTestCase):
                 _concept.get_latest_version().sources.add(repo)
             return repo
 
-        v1, v2 = release('v1', concept, excluded), release('v2', concept, excluded)
+        _, v2 = release('v1', concept, excluded), release('v2', concept, excluded)
         collection = OrganizationCollectionFactory()
         with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True), \
                 patch.object(ExpansionEvaluation, 'fhir_rules', new_callable=PropertyMock, return_value=True):
