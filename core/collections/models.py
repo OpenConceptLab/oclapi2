@@ -406,12 +406,12 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             reference._async = _async  # pylint: disable=protected-access
             try:
                 reference_errors = self.validate(reference) or self.get_import_loop_errors(reference)
-                if reference_errors:
-                    errors[reference.expression] = reference_errors
-                    continue
-                reference.save()
+                if not reference_errors:
+                    reference.save()
             except Exception as ex:
-                errors[reference.expression] = ex.messages if hasattr(ex, 'messages') else str(ex)
+                reference_errors = ex.messages if hasattr(ex, 'messages') else str(ex)
+            if reference_errors:
+                errors[reference.expression] = reference.add_errors = reference_errors
                 continue
             if reference.id:
                 added_references.append(reference)
@@ -439,7 +439,21 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         # only who changed it: its other values were saved by the caller, and a concurrent write's stay (its access)
         self.save(update_fields=fields)
         self.update_children_counts()
+        self.added_pairs = self.get_added_pairs(total_references)
         return added_references, errors
+
+    @staticmethod
+    def get_added_pairs(references):
+        """[address, what refused its inclusion, what refused its exclusion] for each address a request both
+        included and excluded, for its response"""
+        included = {reference.expression: reference for reference in references if reference.include is True}
+        return [
+            [
+                reference.expression, getattr(included[reference.expression], 'add_errors', None),
+                getattr(reference, 'add_errors', None)
+            ]
+            for reference in references if reference.include is False and reference.expression in included
+        ]
 
     def seed_references(self):
         """HEAD's references, copied once and whole: a rerun of its seed finds them already here"""

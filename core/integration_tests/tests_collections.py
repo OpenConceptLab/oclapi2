@@ -1124,6 +1124,32 @@ class CollectionReferencesViewTest(OCLAPITestCase):
 
         self.assertEqual(after, [])
 
+    def test_put_200_an_address_included_and_excluded_answers_for_each(self):
+        uri = ConceptFactory().uri
+        both = [{'expression': uri}, {'expression': uri, 'exclude': True}]
+
+        def put(data):
+            response = self.client.put(
+                self.collection.uri + 'references/', {'data': data},
+                HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+            self.assertEqual(response.status_code, 200)
+            return sorted(
+                (item['expression'], item['added'], item.get('exclude')) for item in response.data)
+
+        for saved_already in (None, False, True):
+            with self.subTest(saved_already=saved_already):
+                self.collection.references.all().delete()
+                if saved_already is not None:
+                    put([{'expression': uri, 'exclude': not saved_already}])
+
+                self.assertEqual(put(both), sorted([
+                    (uri, saved_already is not True, False),
+                    (uri, saved_already is not False, True),
+                ]))
+
+        other = ConceptFactory().uri
+        self.assertEqual(put([{'expression': other}]), [(other, True, None)])
+
     def test_put_200_specific_expression(self):  # pylint: disable=too-many-statements
         response = self.client.put(
             self.collection.uri + 'references/',

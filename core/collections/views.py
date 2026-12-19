@@ -548,6 +548,7 @@ class CollectionReferencesView(
 
         added_references = CollectionReference.objects.filter(
             id__in=added_references_ids) if added_references_ids else []
+        pairs = result[4] if len(result) > 4 else []
 
         added_expressions = set()
         added_original_expressions = set()
@@ -568,6 +569,9 @@ class CollectionReferencesView(
         results = []
         unresolved_items = self.get_unresolved_items(
             collection, added_references, unresolved_reasons, self.request.user)
+
+        results += self.create_pair_items(added_references, pairs, unresolved_items)
+        added_original_expressions -= {pair[0] for pair in pairs}
 
         for expression in added_original_expressions:
             response_item = self.create_response_item(added_expressions, errors, expression, unresolved_items)
@@ -633,6 +637,22 @@ class CollectionReferencesView(
                 item['message'] = message_format.format(
                     collection.name, ', '.join(item['repo_versions']) or 'any repository version')
             items[reference.expression] = item
+        return items
+
+    def create_pair_items(self, added_references, pairs, unresolved_items):
+        """An item for the inclusion and one for the exclusion of each address a request held both of, marked by
+        `exclude`"""
+        items = []
+        for expression, include_error, exclude_error in pairs:
+            for include, error in ((True, include_error), (False, exclude_error)):
+                if error:
+                    item = self.create_error_message({expression: error}, expression)
+                elif any(ref.expression == expression and ref.include == include for ref in added_references):
+                    item = self.create_success_message(
+                        {expression}, expression, unresolved_items if include else {})
+                else:
+                    continue
+                items.append({**item, 'exclude': not include})
         return items
 
     def create_response_item(self, added_expressions, errors, expression, unresolved_items):
