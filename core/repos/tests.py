@@ -297,9 +297,41 @@ class RepoExportDownloadNameTest(OCLTestCase):
             'orgs_PIH_sources_PIH_1.8.24_2026-09-08_001436.zip'
         )
 
+    def test_source_version_created_released_counts_the_created_event_recorded_at_creation(self):
+        source_v1 = OrganizationSourceFactory(
+            organization=OrganizationFactory(mnemonic='PIH'), mnemonic='PIH', version='1.8.24', released=True)
+        created_at = Event.objects.get(referenced_object_url=source_v1.uri, event_type=Event.CREATED).created_at
+
+        self.assertGreater(created_at, source_v1.created_at)
+        self.assertEqual(source_v1.get_released_at(), created_at)
+
+    def test_created_event_backfilled_by_seed_events_is_not_a_release(self):
+        source_v1 = OrganizationSourceFactory(
+            organization=OrganizationFactory(mnemonic='PIH'), mnemonic='PIH', version='1.8.24', released=True)
+        collection_v1 = OrganizationCollectionFactory(
+            organization=OrganizationFactory(mnemonic='MSF'), mnemonic='Concepts', version='1.0', released=True)
+        for version in (source_v1, collection_v1):
+            Event.objects.filter(referenced_object_url=version.uri).delete()
+
+        call_command('seed_events')
+
+        for version, export_path, name in (
+                (source_v1, 'orgs/PIH/sources/PIH/1.8.24.2026-01-01_000000.zip', 'orgs_PIH_sources_PIH_1.8.24.zip'),
+                (collection_v1, 'orgs/MSF/collections/Concepts/1.0.2026-01-01_000000.zip',
+                 'orgs_MSF_collections_Concepts_1.0.zip'),
+        ):
+            with self.subTest(version.uri):
+                backfilled = Event.objects.get(referenced_object_url=version.uri, event_type=Event.CREATED)
+                self.assertEqual(backfilled.created_at, version.created_at)
+                self.assertTrue(backfilled._referenced_object['released'])  # pylint: disable=protected-access
+                self.assertIsNone(version.get_released_at())
+                self.assertEqual(version.get_export_download_name(export_path), name)
+        self.last_modified_mock.assert_not_called()
+
     def test_released_version_without_a_release_record_is_named_without_a_date(self):
         collection_v1 = OrganizationCollectionFactory(
             organization=OrganizationFactory(mnemonic='PIH'), mnemonic='Concepts', version='1.0', released=True)
+        self.backdate(collection_v1)
         self.record_event(  # created unreleased
             collection_v1, Event.CREATED, self.RELEASED_AT, _referenced_object={'released': False})
         self.assertIsNone(collection_v1.get_released_at())

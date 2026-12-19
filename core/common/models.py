@@ -2249,13 +2249,15 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         """
         When this version was last released: its latest Released event, else its Created event if it was created
         released (only sources record one). None when neither was recorded. revision_date can't serve: a new version
-        takes HEAD's.
+        takes HEAD's. A Created event timed exactly at created_at is seed_events' backfill, whose snapshot is from
+        the deploy, not the creation, so only a later one counts.
         """
         from core.events.models import Event
         events = Event.objects.filter(
             referenced_object_url=self.uri, created_at__gte=self.created_at).order_by('-created_at')
         return events.filter(event_type=Event.RELEASED).values_list('created_at', flat=True).first() or events.filter(
-            event_type=Event.CREATED, _referenced_object__released=True).values_list('created_at', flat=True).first()
+            event_type=Event.CREATED, created_at__gt=self.created_at, _referenced_object__released=True
+        ).values_list('created_at', flat=True).first()
 
     def has_export(self):
         service = get_export_service()
