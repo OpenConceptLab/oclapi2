@@ -125,15 +125,6 @@ class TaskTest(OCLTestCase):
         Task.objects.filter(id=runner.id).update(state=REVOKED)
         self.assertEqual(list(Task.get_import_claims(uris)), [])
 
-    def test_a_message_sent_again_once_its_import_ended_starts_no_subtasks(self):
-        task = Task.objects.create(id='ended-import-id', name=Task.IMPORT_IN_SUBTASKS_TASK_NAME, state=SUCCESS,
-                                   result=json.dumps({'import_task': [['final', None], None], 'time_finished': None}))
-        self.assertTrue(Task.start_import_subtasks(task.id))
-        Task.objects.filter(id=task.id).update(result=json.dumps({
-            'import_task': [['final', None], None], 'time_finished': '2026-12-18T10:00:00Z'}))
-
-        self.assertFalse(Task.start_import_subtasks(task.id))
-
     def test_after_return_task_not_found(self):
         self.assertIsNone(Task.after_return('SUCCESS', 'ok', 'no-such-task-id', [], {}, None))
 

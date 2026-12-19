@@ -429,6 +429,7 @@ class Importer:
         self.line_keys = {}  # resource type -> file -> each line's key (get_line_key), for a seed's lines
         self.content_targets = set()
         self.fhir_resources = []  # (url, id) of a seed's CodeSystems and ConceptMaps, whose sources it claims
+        self.source_line_uris = set()  # the sources a seed's Source lines write, by their id
         self.content_lines = []  # what preflight needs of each Concept and Mapping line in a seeding import
 
     def validate_versioning(self, resources, resource_types):
@@ -467,7 +468,7 @@ class Importer:
         targets = {*self.content_targets, *(Source.get_import_target(line) for line in self.version_lines[:1])}
         user = UserProfile.objects.filter(username=self.username).first()
         uris = Source.get_claimable_uris({
-            *(Source.get_import_target_uri(target) for target in targets),
+            *(Source.get_import_target_uri(target) for target in targets), *self.source_line_uris,
             *ResourceImporter.get_fhir_source_uris(self.owner_type, self.owner, self.fhir_resources)}, user)
         refusal = Task.claim_import_targets(self.task_id, uris, user)
         if refusal:
@@ -886,6 +887,8 @@ class Importer:
             self.content_lines.append({key: line.get(key) for key in IsolatedVersionCommit.CONTENT_LINE_KEYS})
         elif ResourceKind.of(line) in ('CodeSystem', 'ConceptMap'):
             self.fhir_resources.append((line.get('url'), line.get('id')))
+        elif ResourceKind.of(line) == 'Source':
+            self.source_line_uris.update(Source.get_import_target_uris([line]))
         return None
 
 
@@ -984,12 +987,14 @@ class ResourceImporter:
             refusal = get_write_refusal(request.user, get_write_target(existing.head), WRITE_ACTION_EDIT)
             if refusal is not None:
                 return WriteRefused(refusal)
-            serializer = serializer_class(existing, data=resource, context={'request': request})
+            serializer = serializer_class(
+                existing, data=resource, context={'request': request, 'holds_import_claim': True})
             result = UPDATED
         else:
             if not ResourceImporter.can_edit_owner(owner, request.user):
                 return PERMISSION_DENIED
-            serializer = serializer_class(data=resource, context={'request': request, 'owner': owner})
+            serializer = serializer_class(
+                data=resource, context={'request': request, 'owner': owner, 'holds_import_claim': True})
             result = CREATED
         if serializer.is_valid():
             try:
@@ -1017,8 +1022,8 @@ class ResourceImporter:
         for url, resource_id in resources:
             try:
                 existing = ResourceImporter.find_existing_source(owner, owner_type, url).first() if url else None
-            except ValidationError:  # no such owner: the resource fails as it imports
-                continue
+            except Exception:  # pylint: disable=broad-except
+                continue  # as no such owner, or a url that isn't one: the resource fails as it imports, alone
             if existing:
                 uris.add(existing.head.uri)
             elif resource_id:

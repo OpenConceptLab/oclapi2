@@ -616,18 +616,19 @@ class ParallelImportPartsTest(OCLTestCase):
         recorded = {}
 
         def apply_async(**_):
-            recorded['children'] = Task.objects.get(id='parent-id').children
-            recorded['states'] = set(Task.objects.filter(id__in=recorded['children']).values_list('state', flat=True))
-            return Mock(results=[Mock(task_id=child) for child in recorded['children']])
+            recorded.setdefault('children', Task.objects.get(id='parent-id').children)
+            recorded.setdefault(
+                'states', set(Task.objects.filter(id__in=recorded['children']).values_list('state', flat=True)))
+            return Mock(task_id='part')
 
-        with patch('core.importers.models.group') as group_mock:
-            group_mock.return_value.apply_async.side_effect = apply_async
+        with patch('core.importers.models.bulk_import_parts_inline') as part_mock:
+            part_mock.s.return_value.set.return_value.apply_async.side_effect = apply_async
             self.runner.queue_tasks(self.lines, False)
 
         self.assertEqual(len(recorded['children']), 2)
         self.assertEqual(recorded['states'], {PENDING})
         self.assertEqual(
-            sorted(signature.options['task_id'] for signature in group_mock.call_args[0][0]),
+            sorted(call.kwargs['task_id'] for call in part_mock.s.return_value.set.call_args_list),
             sorted(recorded['children']))
         self.assertTrue(self.parent.children_still_playing().exists())
         self.assertEqual(
@@ -639,9 +640,28 @@ class ParallelImportPartsTest(OCLTestCase):
             {SUPER_ADMIN_USER_ID})
 
     def test_parts_not_sent_are_forgotten(self):
-        with patch('core.importers.models.group') as group_mock, self.assertRaises(ConnectionError):
-            group_mock.return_value.apply_async.side_effect = ConnectionError('broker down')
+        with patch('core.importers.models.bulk_import_parts_inline') as part_mock, \
+                self.assertRaises(ConnectionError):
+            part_mock.s.return_value.set.return_value.apply_async.side_effect = ConnectionError('broker down')
             self.runner.queue_tasks(self.lines, False)
 
         self.assertEqual(Task.objects.get(id='parent-id').children, [])
         self.assertEqual(Task.objects.filter(name__iendswith='bulk_import_parts_inline').count(), 0)
+
+    def test_parts_sent_before_a_send_failed_keep_the_import_from_their_sources(self):
+        sent = []
+
+        def apply_async(**_):
+            if sent:
+                raise ConnectionError('broker down')
+            sent.append(part_mock.s.return_value.set.call_args.kwargs['task_id'])
+            return Mock(task_id=sent[-1])
+
+        with patch('core.importers.models.bulk_import_parts_inline') as part_mock, \
+                self.assertRaises(ConnectionError):
+            part_mock.s.return_value.set.return_value.apply_async.side_effect = apply_async
+            self.runner.queue_tasks(self.lines, False)
+
+        self.assertEqual(Task.objects.get(id='parent-id').children, sent)  # it may run: the claim waits for it
+        self.assertEqual(
+            list(Task.objects.filter(name__iendswith='bulk_import_parts_inline').values_list('id', flat=True)), sent)

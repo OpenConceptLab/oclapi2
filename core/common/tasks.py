@@ -511,13 +511,14 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
                 # Together, so a doc rebuilt meanwhile never sees the release hold a concept without its mappings: it
                 # would get an entry with no codes for the release, which the append below keeps (MappedCodes)
                 with transaction.atomic():
-                    instance.seed_concepts(index=False)
-                    instance.seed_mappings(index=False)
-                Task.release_import_targets(task_id)  # HEAD is copied: an import may write to it again
+                    if not instance.has_written_members:  # a message sent again doesn't copy HEAD as it is now
+                        instance.seed_concepts(index=False)
+                        instance.seed_mappings(index=False)
+                    # Recorded before released is read below, so a release request is read there, indexes the
+                    # release itself on seeing this stage (persist_changes), or both. Both only repeat the same writes.
+                    instance.record_seed_stage(SEED_MEMBERS_WRITTEN)
+                    Task.release_import_targets(task_id)  # HEAD is copied: an import may write to it again
                 instance.update_children_counts(sync)
-                # Recorded before released is read below, so a release request is read there, indexes the release
-                # itself on seeing this stage (persist_changes), or both. Both only repeats the same writes.
-                instance.record_seed_stage(SEED_MEMBERS_WRITTEN)
                 try:
                     # A semantic version's vectors come from this sync. Seeding copies HEAD's membership only, and the
                     # indexing below only appends this version to its members' docs, a partial update that never

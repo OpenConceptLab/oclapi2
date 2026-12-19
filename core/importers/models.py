@@ -4,7 +4,7 @@ import uuid
 from collections import deque
 from datetime import datetime, timedelta, timezone as dt_timezone
 
-from celery import group
+from celery.result import GroupResult
 from celery.states import PENDING
 from celery.utils.log import get_task_logger
 
@@ -1145,7 +1145,8 @@ class MappingImporter(BaseResourceImporter):
     @staticmethod
     def get_line_key(line):
         """Its id, or without one its map type and the codes of its two ends, as MappingIdentity matches them."""
-        mapping_id = BaseResourceImporter.normalize_code(get(line, 'id'))
+        # an id of 0 is none to the importer, which then matches the mapping by its ends
+        mapping_id = BaseResourceImporter.normalize_code(get(line, 'id')) if get(line, 'id') else ''
         if mapping_id:
             return f'id:{mapping_id}'
         ends = []
@@ -2480,16 +2481,16 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
         part_ids = [str(uuid.uuid4()) for _ in chunked_lists]
         # recorded before they're sent: while they wait, the import still has them to finish (children_still_playing)
         self.record_parts(part_ids)
-        jobs = group(
-            bulk_import_parts_inline.s(
-                _list, self.username, self.update_if_exists, self.index, self.isolated_version).set(task_id=part_id)
-            for _list, part_id in zip(chunked_lists, part_ids)
-        )
+        results = []
         try:
-            group_result = jobs.apply_async(queue='concurrent')
+            for _list, part_id in zip(chunked_lists, part_ids):  # one at a time, to know which were sent
+                results.append(bulk_import_parts_inline.s(
+                    _list, self.username, self.update_if_exists, self.index, self.isolated_version
+                ).set(task_id=part_id).apply_async(queue='concurrent'))
         except Exception:
-            self.forget_parts(part_ids)
+            self.forget_parts(part_ids[len(results):])  # those sent keep the import's claim while they run
             raise
+        group_result = GroupResult(str(uuid.uuid4()), results)
         self.groups.append(group_result)
         self.tasks += group_result.results
 

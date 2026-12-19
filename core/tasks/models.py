@@ -108,6 +108,11 @@ class Task(models.Model):
         return self.state in (SUCCESS, FAILURE)
 
     @property
+    def has_import_ended(self):
+        """Whether this import was ended by its finisher (ImportTask.finish), which keeps its result under `json`."""
+        return bool(get(self.json_result, 'time_finished'))
+
+    @property
     def short_name(self):
         return (self.name or '').rsplit('.', 1)[-1]
 
@@ -281,9 +286,13 @@ class Task(models.Model):
 
     @classmethod
     def has_import_plan(cls, task_id):
-        """Whether the import `task_id` recorded its plan: it queued its subtasks (Importer.schedule_tasks)."""
+        """
+        Whether the import `task_id` recorded its plan, as it queued its subtasks (Importer.schedule_tasks), or has
+        ended, which replaces the plan with its result.
+        """
         task = cls.objects.filter(id=task_id).first()
-        return bool(task and isinstance(task.result_all, dict) and task.result_all.get('import_task'))
+        return bool(task and isinstance(task.result_all, dict) and (
+            task.result_all.get('import_task') or task.has_import_ended))
 
     def get_import_busy_message(self, uris, user=None):
         """Why an import into these sources can't run while this one does: naming this task only to who can see it."""
@@ -311,7 +320,7 @@ class Task(models.Model):
             result = task.result_all
             if not isinstance(result, dict):
                 return True
-            if result.get('is_given_up') or result.get('time_finished'):  # or a message sent again once it ended
+            if result.get('is_given_up') or task.has_import_ended:  # or a message sent again once it ended
                 return False
             if task.state in cls.UNFINISHED_STATES and not result.get('has_started_subtasks'):
                 cls.objects.filter(id=task_id).update(result=json.dumps({**result, 'has_started_subtasks': True}))

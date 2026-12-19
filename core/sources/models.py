@@ -519,7 +519,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             kind = str(line.get('type', '')).lower() if isinstance(line, dict) else None
             if kind in ('concept', 'mapping', 'source version'):
                 uris.add(Source.get_import_target_uri(Source.get_import_target(line)))
-            elif kind == 'source' and line.get('id'):
+            elif kind == 'source' and line.get('id') not in (None, ''):  # an id of 0 names source '0'
                 uris.add(Source.get_import_target_uri(Source.get_import_target({**line, 'source': line['id']})))
         return uris
 
@@ -1087,6 +1087,12 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         """Whether this version's members are yet to be written. A failed or revoked seed task hasn't written them."""
         seed_task = self.get_seed_new_version_task()
         return bool(seed_task and not seed_task.is_success and not get(seed_task.summary, SEED_STAGE))
+
+    @property
+    def has_written_members(self):
+        """Whether its seed task copied HEAD's members to it, and kept them: a failed one's are copied again"""
+        seed_task = self.get_seed_new_version_task()
+        return bool(seed_task and get(seed_task.summary, SEED_STAGE))
 
     def record_seed_stage(self, stage):
         """Kept on the seed task, which requests saving a copy of this version loaded earlier can't overwrite."""
