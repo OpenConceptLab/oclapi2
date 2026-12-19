@@ -6403,6 +6403,38 @@ class ExpansionTest(OCLTestCase):
             self.assertEqual(list(expansion.explicit_source_versions.all()), [v2])
             self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
 
+    def test_resolved_repo_updates_for_concept_versions_alone_follow_what_the_build_picks(self):
+        """system-version doesn't decide the release a concept version reference picks, so with no versionless
+        reference to its source a rebuild picks the newest release holding it, named or not"""
+        source = OrganizationSourceFactory()
+        concept = ConceptFactory(parent=source)
+
+        def release(version, *concepts):
+            repo = OrganizationSourceFactory(
+                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True)
+            for _concept in concepts:
+                _concept.get_latest_version().sources.add(repo)
+            return repo
+
+        _, v2 = release('v1', concept), release('v2', concept)
+        collection = OrganizationCollectionFactory()
+        with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True):
+            collection.add_expressions({'expressions': [concept.get_latest_version().uri]}, collection.created_by)
+            expansion = Expansion.persist(
+                index=False, collection_version=collection, mnemonic='named',
+                parameters={'system-version': f'{source.uri}|v1'})
+
+            self.assertEqual(list(expansion.explicit_source_versions.all()), [v2])
+            self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
+
+            release('v3')  # without the concept: a rebuild still picks v2
+            self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
+            expansion.seed_children(index=False, force_reevaluate=True)
+            self.assertEqual(list(expansion.explicit_source_versions.all()), [v2])
+
+            v4 = release('v4', concept)  # with it: a rebuild moves to it, which is news
+            self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {v2.url: v4.url})
+
     def test_resolved_repo_updates_leave_out_a_lock_built_expansion_s_value_set_locks(self):
         collection = OrganizationCollectionFactory()
         _, (value_set_v1, value_set_v2) = self._released_versions(OrganizationCollectionFactory, 'v1', 'v2')
