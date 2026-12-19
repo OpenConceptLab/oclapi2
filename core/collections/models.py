@@ -5745,7 +5745,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         default_namespace = self.get_system_version_namespace(self.collection_version.parent_url)
         system_versions = [
             version for _, version in self.resolve_system_version_entries(
-                get(self.parameters, ExpansionParameters.INCLUDE_SYSTEM), default_namespace, evaluation) if version.id
+                ExpansionParameters.get_system_version(self.parameters), default_namespace, evaluation) if version.id
         ]
         kept = {
             'explicit_source_versions': set(),
@@ -5777,7 +5777,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 resolved[key] = repo_version if repo_version.id else None
             return resolved[key]
 
-        evaluated_versions, resource_versioned = [*system_versions], {}
+        evaluated_versions, resource_versioned = [], {}
         references = self.collection_version.references.filter(
             models.Q(system__isnull=False) | models.Q(valueset__isnull=False))
         no_resource_version = models.Q(resource_version__isnull=True) | models.Q(resource_version='')
@@ -5814,6 +5814,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if rule:  # a parameter decides its version, recorded as evaluated
                 if rule.version:
                     kept['evaluated_source_versions'].add(rule.version.id)
+                    evaluated_versions.append(rule.version)
                 continue
             version = resolve(Source, reference.system, namespace, reference.version or None)
             pinned = pinned_wildcards.get(reference.system_repository) if reference.names_wildcard_version and \
@@ -5830,7 +5831,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if not reference.is_versionless_expression:
                 kept['explicit_source_versions'].add(version.id)
                 continue
-            evaluated_versions.append(version)
+            # as a build evaluates it: in what system-version names for its source, else in the version it resolves to.
+            # A reference to a concept or mapping version picks among these
+            evaluated_versions.extend([
+                named for named in system_versions if drop_version(named.uri) == drop_version(version.uri)
+            ] or [version])
         if resolution_on:
             for latest, references in resource_versioned.values():
                 holders = CollectionReference.get_repo_versions_holding_resource_versions(references, latest)

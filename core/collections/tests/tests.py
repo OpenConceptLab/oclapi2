@@ -6326,6 +6326,48 @@ class ExpansionTest(OCLTestCase):
         # a repository's bare URL resolves again on a rebuild
         self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {other_v1.url: other_v2.url})
 
+    def test_resolved_repo_updates_leave_out_what_system_version_names_beside_a_concept_version(self):
+        """A reference to a concept version takes the release its source's other references are evaluated in, so what
+        system-version names is what a rebuild records for both, however the entry names the source"""
+        source = OrganizationSourceFactory(canonical_url='http://example.org/CodeSystem/named')
+        concepts = [ConceptFactory(parent=source), ConceptFactory(parent=source)]
+
+        def release(version):
+            repo = OrganizationSourceFactory(
+                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True,
+                canonical_url=source.canonical_url)
+            for concept in concepts:
+                concept.get_latest_version().sources.add(repo)
+            return repo
+
+        v1, v2 = release('v1'), release('v2')
+        # of the source's owner, in whose namespace its canonical URL resolves
+        collection = OrganizationCollectionFactory(organization=source.organization)
+        with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True):
+            collection.add_expressions(
+                {'expressions': [concepts[0].get_latest_version().uri, f'{source.uri}concepts/{concepts[1].mnemonic}/']},
+                collection.created_by)
+
+            for mnemonic, parameters in [
+                    ('url', {'system-version': f'{source.uri}|v1'}),
+                    ('canonical', {'system-version': f'{source.canonical_url}|v1'}),
+                    ('spaced-key', {'system - version': f'{source.uri}|v1'})]:
+                for fhir_rules in (False, True):
+                    with self.subTest(entry=mnemonic, fhir_rules=fhir_rules), patch.object(
+                            ExpansionEvaluation, 'fhir_rules', new_callable=PropertyMock, return_value=fhir_rules):
+                        expansion = Expansion.persist(
+                            index=False, collection_version=collection, mnemonic=f'{mnemonic}-{fhir_rules}',
+                            parameters=parameters)
+
+                        self.assertEqual(list(expansion.explicit_source_versions.all()), [v1])
+                        self.assertEqual(list(expansion.evaluated_source_versions.all()), [v1])
+                        self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
+
+            # without system-version both are in the latest release, and a release after it is news
+            expansion = Expansion.persist(index=False, collection_version=collection, mnemonic='latest')
+            v3 = release('v3')
+            self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {v2.url: v3.url})
+
     def test_resolved_repo_updates_leave_out_a_lock_built_expansion_s_value_set_locks(self):
         collection = OrganizationCollectionFactory()
         _, (value_set_v1, value_set_v2) = self._released_versions(OrganizationCollectionFactory, 'v1', 'v2')
