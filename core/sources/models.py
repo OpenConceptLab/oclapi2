@@ -35,7 +35,7 @@ from core.sources.constants import SOURCE_TYPE, SOURCE_VERSION_TYPE, HIERARCHY_R
     SEEDED_FROM_REPO_VERSION, SEEDED_FROM_IMPORT, ISOLATED_METADATA_FIELDS, ISOLATED_REQUIRED_METADATA_FIELDS, \
     HIERARCHY_ROOT_CANNOT_BE_DROPPED, ISOLATED_VERSION_NEEDS_ONE_SOURCE_VERSION, DROPPED_CHILDREN_CHUNK_SIZE, \
     ISOLATED_VERSION_TARGET_MISMATCH, CONTENT_TYPE_SUPPLEMENT, SUPPLEMENTS_REQUIRED, SUPPLEMENTS_FORMAT, \
-    SEED_MEMBERS_WRITTEN, SEED_RELEASE_INDEXED, SEED_STAGE
+    SEED_MEMBERS_WRITTEN, SEED_RELEASE_INDEXED, SEED_STAGE, SEED_HEAD_COPIED
 from core.tasks.models import Task
 from core.users.constants import USER_OBJECT_TYPE
 
@@ -1089,10 +1089,16 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         return bool(seed_task and not seed_task.is_success and not get(seed_task.summary, SEED_STAGE))
 
     @property
-    def has_written_members(self):
+    def has_copied_head(self):
         """Whether its seed task copied HEAD's members to it, and kept them: a failed one's are copied again"""
         seed_task = self.get_seed_new_version_task()
-        return bool(seed_task and get(seed_task.summary, SEED_STAGE))
+        return bool(seed_task and (get(seed_task.summary, SEED_STAGE) or get(seed_task.summary, SEED_HEAD_COPIED)))
+
+    def record_head_copied(self):
+        """Kept on the seed task with the copy, before its stage, which a release request reads (is_awaiting_members)"""
+        seed_task = self.get_seed_new_version_task()
+        if seed_task:
+            Task.objects.filter(id=seed_task.id).update(summary={SEED_HEAD_COPIED: True})
 
     def record_seed_stage(self, stage):
         """Kept on the seed task, which requests saving a copy of this version loaded earlier can't overwrite."""
