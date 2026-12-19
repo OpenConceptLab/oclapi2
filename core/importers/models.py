@@ -34,7 +34,8 @@ from core.common.utils import drop_version, is_url_encoded_string, encode_string
 from core.concepts.models import Concept
 from core.importers.constants import DEFERRED_INDEX_LOCK_KEY, DEFERRED_INDEX_LOCK_SECONDS, \
     DEFERRED_INDEX_MAX_ATTEMPTS, DEFERRED_INDEX_RETRY_SECONDS, DEFERRED_INDEX_FLAGS_SECONDS, \
-    DEFERRED_INDEX_REJECTED_RETRY_SECONDS, DEFERRED_INDEX_RUN_SECONDS, DEFERRED_INDEX_BEAT_SECONDS
+    DEFERRED_INDEX_REJECTED_RETRY_SECONDS, DEFERRED_INDEX_RUN_SECONDS, DEFERRED_INDEX_BEAT_SECONDS, \
+    CONCEPT_IMPORT_ID_MATCHES_MANY
 from core.mappings.models import Mapping
 from core.orgs.models import Organization
 from core.sources.constants import ISOLATED_METADATA_FIELDS, ISOLATED_VERSION_CONTENT_FAILED, \
@@ -395,8 +396,7 @@ class OrganizationImporter(BaseResourceImporter):
                     return None
                 org.updated_by = self.user
                 org.save(update_fields=['updated_by'])
-                delete_organization(org.id)
-                return DELETED
+                return FAILED if delete_organization(org.id) is False else DELETED
             return PERMISSION_DENIED
         return NOT_FOUND
 
@@ -1033,8 +1033,19 @@ class ConceptImporter(BaseResourceImporter):
             mnemonic = encode_string(mnemonic, safe='')
         self.queryset = Concept.objects.filter(
             parent__uri=parent_uri, mnemonic=mnemonic, id=F('versioned_object_id')
-        )
+        ).order_by(*Concept.RESOLVE_ORDER)  # the concept the hierarchy step resolves the id to
         return self.queryset
+
+    def get_twins_error(self):
+        """
+        The line's failure when more than one live concept in its source has its id: it can't tell which to write. A
+        retired or dropped duplicate leaves it to the live one (Concept.RESOLVE_ORDER), as the hierarchy step resolves
+        it.
+        """
+        # iterated, not counted: the rows are already read, as get_queryset keeps them
+        if sum(concept.is_active and not concept.retired for concept in self.get_queryset()) > 1:
+            return {'__all__': [CONCEPT_IMPORT_ID_MATCHES_MANY.format(self.get('mnemonic', self.get('id')))]}
+        return None
 
     def parse(self):
         source = self.get_cached_parent_source()
@@ -1069,6 +1080,9 @@ class ConceptImporter(BaseResourceImporter):
             if refusal is not None:
                 return refusal
             if self.version:
+                twins_error = self.get_twins_error()
+                if twins_error:
+                    return twins_error
                 self.instance = self.get_queryset().first().clone()
                 self.instance._counted = None  # pylint: disable=protected-access
                 self.instance._index = False  # pylint: disable=protected-access
@@ -1108,7 +1122,7 @@ class ConceptImporter(BaseResourceImporter):
                     refusal = self.get_write_refusal(parent)
                     if refusal is not None:
                         return refusal
-                    return self.retire_resource(self.get_queryset().first())
+                    return self.get_twins_error() or self.retire_resource(self.get_queryset().first())
                 return PERMISSION_DENIED
             except Exception as ex:
                 return {'errors': ex.args}
@@ -1159,8 +1173,8 @@ class MappingImporter(BaseResourceImporter):
         # (and fetch just that) instead of retaining full Concept instances for the chunk's lifetime.
         cache = self.cache.setdefault('concept_versioned_id_by_uri', {})
         if uri not in cache:
-            cache[uri] = Concept.objects.filter(id=F('versioned_object_id'), uri=uri).values_list(
-                'versioned_object_id', flat=True).first()
+            cache[uri] = Concept.objects.filter(id=F('versioned_object_id'), uri=uri).order_by(
+                *Concept.RESOLVE_ORDER).values_list('versioned_object_id', flat=True).first()
         return cache[uri]
 
     def get_queryset(self):
@@ -2231,6 +2245,16 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
             lines += get(result, 'json.created') or []
         return lines
 
+    def get_twin_refused_lines(self):
+        """The lines the parts' tasks refused as naming more than one live concept (get_twins_error)."""
+        lines = []
+        for task in self.tasks:
+            result = task.result if isinstance(task.result, dict) else None
+            lines += [line for line in get(result, 'json.failed') or [] if any(
+                str(error).startswith(CONCEPT_IMPORT_ID_MATCHES_MANY.split('{', maxsplit=1)[0])
+                for error in get(line, 'errors.__all__') or [])]
+        return lines
+
     def reconcile_hierarchy(self):
         # an import-seeded version's hierarchy is rebuilt only by its commit, inside the version's transaction
         if self.isolated_version or self.hierarchy_reconciliation_done or not self.concept_hierarchy_map:
@@ -2238,6 +2262,9 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
         hierarchy_map = self.concept_hierarchy_map
         if not self.update_if_exists:  # only a row that created its concept gives it links, not a skipped duplicate
             hierarchy_map = Concept.get_import_hierarchy_map(self.get_created_lines())
+        else:  # a line refused for its twins writes nothing, its links included
+            refused = Concept.get_import_hierarchy_map(self.get_twin_refused_lines())
+            hierarchy_map = {uri: parents for uri, parents in hierarchy_map.items() if uri not in refused}
         if hierarchy_map:
             user = UserProfile.objects.filter(username=self.username).first()
             Concept.reconcile_import_hierarchy(hierarchy_map, user)

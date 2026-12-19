@@ -15,7 +15,7 @@ from django.core.management import call_command, CommandError
 from django.http import QueryDict
 from django.test import override_settings, tag
 from django.test.utils import CaptureQueriesContext
-from django.db import OperationalError, connection, transaction
+from django.db import OperationalError, IntegrityError, connection, transaction
 from django.db.models import F
 from django.utils import timezone
 from mock import patch, Mock, call, PropertyMock
@@ -179,6 +179,39 @@ class CollectionTest(OCLTestCase):
                 self.assertRaises(ConnectionError), self.captureOnCommitCallbacks(execute=True):
             head.delete(force=True)
         batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [in_head.id]})
+
+    @patch('core.common.models.batch_index_resources')
+    def test_deleting_an_expansion_indexes_its_former_members_again(self, batch_index_resources_mock):
+        """Their documents would keep the deleted expansion's name and URL."""
+        source = OrganizationSourceFactory()
+        concept, kept = ConceptFactory(parent=source), ConceptFactory(parent=source)
+        mapping = MappingFactory(parent=source)
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        expansion.concepts.add(concept, concept.get_latest_version())
+        expansion.mappings.add(mapping)
+        ExpansionFactory(collection_version=collection).concepts.add(kept)  # the version's other expansion stays
+
+        with self.captureOnCommitCallbacks(execute=True):
+            expansion.delete()
+            batch_index_resources_mock.assert_not_called()  # the rows still belong to it until the delete commits
+
+        self.assertFalse(Expansion.objects.filter(id=expansion.id).exists())
+        self.assertEqual(batch_index_resources_mock.call_args_list, [
+            call('concept', {'id__in': sorted({concept.id, concept.get_latest_version().id})}),
+            call('mapping', {'id__in': [mapping.id]}),
+        ])
+
+        # a rolled back delete reindexes nothing
+        batch_index_resources_mock.reset_mock()
+        expansion = ExpansionFactory(collection_version=collection)
+        expansion.concepts.add(concept)
+        expansion_id = expansion.id  # the delete clears it on the instance, rolled back or not
+        with self.captureOnCommitCallbacks(execute=True), self.assertRaises(IntegrityError), transaction.atomic():
+            expansion.delete()
+            raise IntegrityError()
+        self.assertTrue(Expansion.objects.filter(id=expansion_id).exists())
+        batch_index_resources_mock.assert_not_called()
 
     @patch('core.common.models.delete_s3_objects', Mock())
     @patch('core.common.models.batch_index_resources')
@@ -10294,3 +10327,56 @@ class ExpansionPinsTest(OCLTestCase):
         version.refresh_from_db()
         self.assertEqual(version.name, 'edited meanwhile')
         self.assertEqual(version.expansion_uri, version.uri + 'expansions/e1/')
+
+
+class ExpansionDeleteConcurrencyTest(OCLAPITransactionTestCase):
+    """A member joining an expansion while it's deleted, on separate connections. One test per class, as a transaction
+    test's flush removes the fixtures."""
+
+    @patch('core.common.models.batch_index_resources')
+    def test_a_member_joining_after_the_delete_reads_members_fails_to_join(self, batch_index_resources_mock):  # pylint: disable=too-many-locals
+        source = OrganizationSourceFactory()
+        member, joining = ConceptFactory(parent=source), ConceptFactory(parent=source)
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        expansion.concepts.add(member)
+        head = Collection.head
+        members_read, delete_may_go_on = threading.Event(), threading.Event()
+        errors = {}
+
+        def head_once_members_are_read(version):  # read by Expansion.delete between its members and its delete
+            members_read.set()
+            delete_may_go_on.wait(30)
+            return head.fget(version)
+
+        def delete():
+            try:
+                Expansion.objects.get(id=expansion.id).delete()
+            finally:
+                connection.close()
+
+        def join():
+            try:
+                with transaction.atomic():
+                    Expansion.concepts.through.objects.create(expansion_id=expansion.id, concept_id=joining.id)
+            except IntegrityError as ex:
+                errors['join'] = ex
+            finally:
+                connection.close()
+
+        with patch.object(Collection, 'head', property(head_once_members_are_read)):
+            deleting = threading.Thread(target=delete, daemon=True)
+            deleting.start()
+            self.assertTrue(members_read.wait(30))
+            joining_thread = threading.Thread(target=join, daemon=True)
+            joining_thread.start()
+            joining_thread.join(timeout=1)
+            self.assertTrue(joining_thread.is_alive())  # it can't commit while the delete holds the expansion's row
+            delete_may_go_on.set()
+            for thread in (deleting, joining_thread):
+                thread.join(timeout=30)
+            self.assertFalse(deleting.is_alive() or joining_thread.is_alive())
+
+        self.assertFalse(Expansion.objects.filter(id=expansion.id).exists())
+        self.assertIsInstance(errors.get('join'), IntegrityError)  # its expansion is gone by then
+        self.assertFalse(Expansion.concepts.through.objects.filter(concept_id=joining.id).exists())
+        batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [member.id]})
