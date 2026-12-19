@@ -2723,6 +2723,17 @@ class CollectionReferenceTest(OCLTestCase):
                         sorted(head.references.filter(expression=child.uri).values_list('include', flat=True)),
                         [False, True])
 
+    def test_an_include_value_that_is_not_a_boolean_is_refused_for_its_own_reference(self):
+        source = OrganizationSourceFactory()
+        first, second = ConceptFactory(parent=source), ConceptFactory(parent=source)
+        head = OrganizationCollectionFactory(version='HEAD')
+
+        _, errors = head.add_expressions(
+            [{'expression': first.uri}, {'expression': second.uri, 'include': []}], head.created_by)
+
+        self.assertEqual(list(errors), [second.uri])
+        self.assertEqual(list(head.references.values_list('expression', flat=True)), [first.uri])
+
     def test_generate_references_the_version_a_reference_names_is_the_one_named(self):
         source, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
         later = OrganizationSourceFactory(

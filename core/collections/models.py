@@ -2217,7 +2217,8 @@ class CollectionReference(models.Model):
     @staticmethod
     def dedupe_by_expression(references):
         """The last reference of each expression, an inclusion and an exclusion of one address apart"""
-        return list({(reference.expression, reference.include): reference for reference in references}.values())
+        # str: a value that isn't a boolean is refused by each reference's own validation, not here
+        return list({(reference.expression, str(reference.include)): reference for reference in references}.values())
 
     def __get_repo_and_resource_version(
             self, resource, is_intensional, locked_version=None, releases=None):
