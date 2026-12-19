@@ -1,6 +1,5 @@
 import uuid
 
-from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
 from django.db import models, IntegrityError
@@ -10,7 +9,6 @@ from pydash import get
 from core.common.constants import NAMESPACE_REGEX, LATEST, HEAD
 from core.common.mixins import SourceChildMixin
 from core.common.models import VersionedModel
-from core.common.tasks import batch_index_resources
 from core.common.utils import separate_version, to_parent_uri, generate_temp_version, \
     encode_string, is_url_encoded_string, decode_string
 from core.mappings.constants import MAPPING_TYPE, MAPPING_IS_ALREADY_RETIRED, MAPPING_WAS_RETIRED, \
@@ -557,12 +555,7 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
 
     def index_from_concept(self):
         if self.from_concept_id:
-            batch_index_resources(  # pylint: disable=expression-not-assigned
-                'concepts', {'versioned_object_id': self.from_concept.versioned_object_id}
-            ) if get(settings, 'TEST_MODE', False) else batch_index_resources.apply_async(
-                ('concepts', {'versioned_object_id': self.from_concept.versioned_object_id}),
-                queue='indexing', permanent=False
-            )
+            self.queue_index_resources('concepts', {'versioned_object_id': self.from_concept.versioned_object_id})
 
     def get_next_sort_weight(self):
         if not self.sort_weight and self.from_concept_id and self.map_type:

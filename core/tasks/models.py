@@ -13,6 +13,7 @@ from celery.result import AsyncResult
 from celery.states import PENDING, ALL_STATES, FAILURE, RETRY, SUCCESS, REJECTED, REVOKED, STARTED
 from celery.signals import task_revoked, before_task_publish
 from celery.worker.request import Request
+from celery.utils.time import get_exponential_backoff_interval
 from celery_once import QueueOnce, AlreadyQueued
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
@@ -30,6 +31,8 @@ from core.importers.constants import IMPORT_STOPPED_WHILE_PREPARED
 from core.side_effects import refuse
 from core.tasks.constants import LOST_TASK_MESSAGE, LOST_TASK_PREFIX, EXPORT_TASK_NAMES, ENQUEUED_AT_HEADER, \
     LATE_TASK_PREFIX, STALE_REPLAY_MESSAGE
+
+logger = logging.getLogger('oclapi')
 
 logger = logging.getLogger('oclapi')
 
@@ -64,6 +67,11 @@ class Task(models.Model):
     READD_REFERENCES_TASK_NAME = 'core.common.tasks.readd_references_to_expansion_on_references_removal'
     FINISHED_STATES = (SUCCESS, FAILURE, REVOKED)
     UNFINISHED_STATES = (PENDING, STARTED, RETRY)
+    INDEXING_QUEUE = 'indexing'
+    # the search index writes a failure is recorded for, to be sent again (redrive_failed_index_tasks)
+    REDRIVEN_INDEX_TASK_NAMES = (
+        'core.common.tasks.handle_save', 'core.common.tasks.handle_m2m_changed',
+        'core.common.tasks.batch_index_resources', 'core.common.tasks.index_concepts_mapped_codes')
     RERUN_RESTORED_FIELDS = (
         'state', 'result', 'summary', 'error_message', 'traceback', 'retry', 'started_at', 'finished_at', 'children')
 
@@ -367,6 +375,81 @@ class Task(models.Model):
 
         connection = transaction.get_connection()
         connection.on_commit(publish, robust=connection.in_atomic_block)
+
+    @classmethod
+    def send_index(cls, job, args, **options):
+        """Sends a search index write to the indexing queue. One the broker refuses is recorded as a failed Task with
+        its arguments, for redrive_failed_index_tasks to send again, and the error raised."""
+        try:
+            return job.apply_async(args, queue=cls.INDEXING_QUEUE, permanent=False, **options)
+        except Exception as ex:
+            cls.record_index_failure(job.name, str(uuid.uuid4()), args, ex)
+            raise
+
+    @classmethod
+    def record_index_failure(cls, name, task_id, args, exception, retries=0):  # pylint: disable=too-many-arguments
+        """A failed Task, with the arguments to send it again, for a search index write that was given up on; one that
+        failed for a reason that can pass is marked transient, for redrive_failed_index_tasks. Never raises: it's
+        recorded while another error is on its way."""
+        from core.common.models import BatchIndexRun
+        try:
+            task, created = cls.objects.get_or_create(id=task_id, defaults={
+                'name': name, 'args': list(args or []), 'queue': cls.INDEXING_QUEUE, 'retry': retries})
+            if not created and task.args is None:
+                task.args = list(args or [])
+            task.state = FAILURE
+            task.finished_at = timezone.now()
+            task.error_message = str(exception)
+            task.summary = {**(task.summary or {}), 'transient': BatchIndexRun.is_transient(exception)}
+            task.save()
+            return task
+        except Exception as ex:  # pylint: disable=broad-except
+            logger.error('Could not record the failed search index write %s%s: %s', name, args, ex)
+            return None
+
+    @classmethod
+    def failed_index_tasks(cls):
+        """Search index writes to send again: failed for a reason that can pass, a while ago, and first queued in the
+        last INDEX_TASK_REDRIVE_HOURS. Oldest first. One that fails for good is left for repair."""
+        now = timezone.now()
+        names = [*cls.REDRIVEN_INDEX_TASK_NAMES, *(name.rsplit('.', 1)[-1] for name in cls.REDRIVEN_INDEX_TASK_NAMES)]
+        return cls.objects.filter(
+            name__in=names, state=FAILURE, summary__transient=True,
+            created_at__gte=now - timezone.timedelta(hours=settings.INDEX_TASK_REDRIVE_HOURS),
+            finished_at__lt=now - timezone.timedelta(minutes=settings.INDEX_TASK_REDRIVE_AFTER_MINUTES),
+        ).order_by('finished_at')
+
+    @classmethod
+    def redrive_failed_index_tasks(cls, limit):
+        """Sends again up to `limit` failed search index writes (failed_index_tasks); returns how many were sent"""
+        sent = 0
+        for task in cls.failed_index_tasks()[:limit]:
+            try:
+                sent += task.redrive_index()
+            except Exception as ex:  # pylint: disable=broad-except
+                logger.error('Could not send again the failed search index write %s (%s): %s', task.id, task.name, ex)
+                cls.record_index_failure(task.name, task.id, task.args, ex, task.retry)
+        return sent
+
+    def redrive_index(self):
+        """
+        Sends this failed search index write again under its id; returns whether it did. It's claimed first while it
+        stays FAILURE, so a sweep that stops before the broker takes it leaves it for a later sweep, and marked PENDING
+        once sent, unless its run has begun by then. False if another sweep claimed it.
+        """
+        celery_task = app.tasks.get(self.name)
+        if not celery_task:
+            raise ValueError(f'Task {self.name} is not registered.')
+        claimed_at = timezone.now()
+        if not Task.objects.filter(id=self.id, state=FAILURE, finished_at=self.finished_at).update(
+                finished_at=claimed_at, retry=models.F('retry') + 1):
+            return False
+        self.clear_celery_once_lock()
+        celery_task.apply_async(
+            args=self.args or (), kwargs=self.kwargs or {}, queue=self.queue_name, task_id=self.id, persist_args=True)
+        Task.objects.filter(id=self.id, state=FAILURE, finished_at=claimed_at).update(
+            state=PENDING, summary=None, result=None, error_message=None, traceback=None, finished_at=None)
+        return True
 
     @classmethod
     def generate_user_task_id(cls, username, queue):
@@ -699,6 +782,42 @@ return {is_first and 0 or 1, (latest ~= nil and latest > stamp) and 1 or 0}
         if task_id and self.name and should_persist:
             Task.objects.filter(id=task_id).update(name=self.name, args=args if persist_args else None)
         return super().apply_async(args, kwargs, task_id, producer, link, link_error, shadow, **options)
+
+
+class IndexTask(AsyncTask):  # pylint: disable=abstract-method
+    """
+    A search index write. One that fails for a reason that can pass (BatchIndexRun.is_transient) is retried with
+    backoff, up to INDEX_TASK_MAX_RETRIES times; one that still fails, or whose retry can't be sent, is recorded as a
+    failed Task with its arguments (Task.record_index_failure), for redrive_failed_index_tasks to send again. A worker
+    lost while it runs gives its message back to the queue.
+    """
+    acks_late = True
+    reject_on_worker_lost = True
+
+    def __call__(self, *args, **kwargs):
+        try:
+            return super().__call__(*args, **kwargs)
+        except Exception as ex:
+            from core.common.models import BatchIndexRun
+            if self.request.called_directly or not BatchIndexRun.is_transient(ex):
+                raise
+            countdown = get_exponential_backoff_interval(
+                settings.INDEX_TASK_RETRY_BACKOFF_SECONDS, self.request.retries,
+                settings.INDEX_TASK_RETRY_BACKOFF_MAX_SECONDS, full_jitter=True)
+            try:
+                raise self.retry(exc=ex, countdown=countdown, max_retries=settings.INDEX_TASK_MAX_RETRIES)
+            except Reject:
+                Task.record_index_failure(self.name, self.request.id, args, ex, self.request.retries)
+                raise
+
+    def on_failure(self, exc, task_id, args, kwargs, einfo):  # pylint: disable=too-many-arguments
+        Task.record_index_failure(self.name, task_id, args, exc, self.request.retries)
+        return super().on_failure(exc, task_id, args, kwargs, einfo)
+
+    def after_return(self, status, retval, task_id, args, kwargs, einfo):  # pylint: disable=too-many-arguments
+        if status == REJECTED:  # a retry that couldn't be sent: its Task stays recorded as failed
+            return CeleryTask.after_return(self, status, retval, task_id, args, kwargs, einfo)
+        return super().after_return(status, retval, task_id, args, kwargs, einfo)
 
 
 class OneQueuedCopyTask(AsyncTask):  # pylint: disable=abstract-method

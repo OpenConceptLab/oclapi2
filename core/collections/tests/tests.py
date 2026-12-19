@@ -394,9 +394,8 @@ class CollectionTest(OCLTestCase):
         self.assertEqual(collection.expansion.concepts.count(), 2)
         self.assertEqual(collection.references.count(), 2)
 
-    @patch('core.collections.models.batch_index_resources')
+    @patch('core.common.models.batch_index_resources')
     def test_delete_references(self, batch_index_resources_mock):
-        batch_index_resources_mock.apply_async = Mock()
         collection = OrganizationCollectionFactory()
         expansion = ExpansionFactory(collection_version=collection)
         collection.expansion_uri = expansion.uri
@@ -420,7 +419,7 @@ class CollectionTest(OCLTestCase):
         self.assertEqual(collection.references.count(), 1)
         self.assertEqual(collection.expansion.concepts.first().uri, concept1.uri)
         self.assertEqual(collection.references.first().expression, concept1.uri)
-        batch_index_resources_mock.apply_async.assert_called()
+        batch_index_resources_mock.assert_called()  # inline in tests
 
     def test_seed_references(self):
         collection1 = OrganizationCollectionFactory()
@@ -4057,7 +4056,7 @@ class TasksTest(OCLTestCase):
             organization=collection.organization, version='v1', mnemonic=collection.mnemonic)
         return expansion, concept, collection_v1
 
-    @patch('core.collections.models.batch_index_resources')
+    @patch('core.common.models.batch_index_resources')
     @patch('core.common.tasks.export_collection')
     def test_seed_children_task_swaps_head_resources_in_references(self, _, batch_index_resources_mock):
         expansion, concept, collection_v1 = self.head_with_head_concept_member()
@@ -4071,11 +4070,11 @@ class TasksTest(OCLTestCase):
         self.assertEqual(list(collection_v1.expansion.concepts.all()), [latest])
         self.assertEqual(list(reference.concepts.all()), [latest])
 
+        batch_index_resources_mock.reset_mock()
         with self.captureOnCommitCallbacks(execute=True):
             collection_v1.delete_references([reference.expression])
         self.assertFalse(collection_v1.expansion.concepts.exists())
-        batch_index_resources_mock.apply_async.assert_called_once_with(
-            ('concept', {'id__in': [latest.id]}), queue='indexing', permanent=False)
+        batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [latest.id]})  # inline in tests
 
     @staticmethod
     def head_cascading_past_the_cap():
@@ -4259,7 +4258,7 @@ class TasksTest(OCLTestCase):
                 self.assertEqual(list(collection_v1.references.first().concepts.all()), [latest])
 
     @patch('core.collections.models.Expansion.is_health_on', Mock(return_value=False))
-    @patch('core.collections.models.batch_index_resources')
+    @patch('core.common.models.batch_index_resources')
     @patch('core.collections.models.readd_references_to_expansion_on_references_removal')
     @patch('core.common.tasks.export_collection')
     def test_seed_children_task_evaluates_references_while_a_removal_awaits_its_readd(self, _, readd_mock, __):
@@ -4602,7 +4601,7 @@ class TasksTest(OCLTestCase):
     @patch('core.collections.models.Expansion.is_health_on', Mock(return_value=False))
     @patch('core.collections.models.Collection.update_children_counts', Mock())
     @override_settings(TEST_MODE=False)
-    @patch('core.collections.models.batch_index_resources')
+    @patch('core.common.models.batch_index_resources')
     @patch('core.collections.models.readd_references_to_expansion_on_references_removal')
     def test_remove_references_queues_readd_after_the_references_are_gone(self, readd_mock, _):
         readd_mock.name = 'core.common.tasks.readd_references_to_expansion_on_references_removal'
@@ -4641,9 +4640,10 @@ class TasksTest(OCLTestCase):
 
     @patch('core.collections.models.Expansion.is_health_on', Mock(return_value=False))
     @override_settings(TEST_MODE=False)
-    @patch('core.collections.models.batch_index_resources')
+    @patch('core.common.models.batch_index_resources')
     @patch('core.collections.models.readd_references_to_expansion_on_references_removal')
-    def test_remove_references_with_toggle_off_queues_at_once_before_deleting(self, readd_mock, batch_index_mock):
+    def test_remove_references_with_toggle_off_queues_readd_at_once_and_indexes_on_commit(
+            self, readd_mock, batch_index_mock):
         collection, _, reference = self.collection_with_referenced_member()
         reference_existed = []
         readd_mock.apply_async.side_effect = lambda *args, **kwargs: reference_existed.append(
@@ -4653,9 +4653,11 @@ class TasksTest(OCLTestCase):
                 patch.object(Collection, 'update_children_counts') as recount_mock, \
                 self.captureOnCommitCallbacks() as callbacks:
             collection.remove_references(collection.references.all())
+            self.assertFalse(batch_index_mock.apply_async.called)  # the members it indexes are gone once committed
 
-        self.assertEqual(callbacks, [])
         recount_mock.assert_called_once()
+        for callback in callbacks:
+            callback()
         self.assertTrue(batch_index_mock.apply_async.called)
         readd_mock.apply_async.assert_called_once_with(
             (collection.expansion.id, [reference.id]), queue='default', permanent=False)
@@ -4665,7 +4667,7 @@ class TasksTest(OCLTestCase):
 
     @patch('core.collections.models.Expansion.is_health_on', Mock(return_value=False))
     @override_settings(TEST_MODE=False)
-    @patch('core.collections.models.batch_index_resources')
+    @patch('core.common.models.batch_index_resources')
     @patch('core.collections.models.readd_references_to_expansion_on_references_removal')
     def test_remove_references_queues_readd_when_indexing_fails(self, readd_mock, batch_index_mock):
         readd_mock.name = 'core.common.tasks.readd_references_to_expansion_on_references_removal'
@@ -6132,7 +6134,7 @@ class ExpansionTest(OCLTestCase):
 
     @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.readd_references_to_expansion_on_references_removal')
-    @patch('core.collections.models.batch_index_resources')
+    @patch('core.common.models.batch_index_resources')
     def test_delete_references_not_test_mode_queues_readd_task(self, batch_index_mock, readd_task_mock):
         readd_task_mock.name = 'core.common.tasks.readd_references_to_expansion_on_references_removal'
         batch_index_mock.apply_async = Mock()
@@ -6155,7 +6157,7 @@ class ExpansionTest(OCLTestCase):
 
     @override_settings(TEST_MODE=False, ES_SYNC=False)
     @patch('core.collections.models.readd_references_to_expansion_on_references_removal')
-    @patch('core.collections.models.batch_index_resources')
+    @patch('core.common.models.batch_index_resources')
     def test_delete_references_not_test_mode_queues_readd_task_with_toggle_off(
             self, batch_index_mock, readd_task_mock):
         batch_index_mock.apply_async = Mock()
@@ -6175,7 +6177,7 @@ class ExpansionTest(OCLTestCase):
             (expansion.id, [reference.id]), queue='default', permanent=False)
 
     @override_settings(TEST_MODE=False, ES_SYNC=False)
-    @patch('core.collections.models.batch_index_resources')
+    @patch('core.common.models.batch_index_resources')
     def test_delete_expressions_not_test_mode_queues_batch_index(self, batch_index_mock):
         collection = OrganizationCollectionFactory()
         concept = ConceptFactory()
@@ -6362,7 +6364,7 @@ class ExpansionTest(OCLTestCase):
                 Concept.objects.none(), Source.objects.none(), Collection.objects.none())
 
     @override_settings(TEST_MODE=False, ES_SYNC=False)
-    @patch('core.collections.models.batch_index_resources')
+    @patch('core.common.models.batch_index_resources')
     def test_add_references_excludes_via_queryset_with_include_system_versions(self, batch_index_mock):
         source = OrganizationSourceFactory()
         concept1 = ConceptFactory(parent=source)
@@ -6390,9 +6392,10 @@ class ExpansionTest(OCLTestCase):
         exclude_mapping_ref.evaluate()
         exclude_mapping_ref.save()
 
-        expansion.add_references(
-            collection.references.all(), index=True, is_adding_all=False, force_reevaluate=True
-        )
+        with self.captureOnCommitCallbacks(execute=True):  # the excluded members are indexed once committed
+            expansion.add_references(
+                collection.references.all(), index=True, is_adding_all=False, force_reevaluate=True
+            )
 
         self.assertTrue(batch_index_mock.apply_async.called)
         self.assertEqual(expansion.concepts.count(), 0)
@@ -6475,7 +6478,7 @@ class ExpansionTest(OCLTestCase):
         new_version = OrganizationSourceFactory(
             mnemonic=source.mnemonic, organization=source.organization, version='v2', released=True)
 
-        with patch('core.collections.models.batch_index_resources') as batch_index_mock, \
+        with patch('core.common.models.batch_index_resources') as batch_index_mock, \
                 patch.object(Expansion, 'index_resources'):
             expansion.add_references(
                 collection.references.all(), index=True, is_adding_all=True, force_reevaluate=True)

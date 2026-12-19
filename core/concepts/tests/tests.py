@@ -3180,7 +3180,7 @@ class ConceptTest(OCLTestCase):
         ):
             indexed = {}  # the last state each concept was indexed in
             with self.subTest(saved=saved), self.captureOnCommitCallbacks(execute=True), patch(
-                    'core.mappings.models.batch_index_resources',
+                    'core.common.models.batch_index_resources',
                     lambda _, filters, indexed=indexed: indexed.update({filters['versioned_object_id']: state()})):
                 self.assertIn('mappings', self._update(concept, mappings=[saved, {'action': '__delete'}]))
                 self.assertEqual(indexed, {concept_id: before for concept_id in concepts})
