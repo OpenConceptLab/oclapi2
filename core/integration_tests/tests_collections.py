@@ -37,6 +37,7 @@ from core.integration_tests.tests_access_control import PrivateHeadVersionAccess
 from core.common.utils import drop_version, get_export_key_pattern, write_export_file, \
     _write_export_file
 from core.concepts.documents import ConceptDocument
+from core.collections.views import CollectionReferencesView
 from core.concepts.models import Concept
 from core.concepts.serializers import ConceptVersionExportSerializer, ConceptListSerializer
 from core.concepts.tests.factories import ConceptFactory
@@ -1158,6 +1159,16 @@ class CollectionReferencesViewTest(OCLAPITestCase):
         self.assertEqual(
             put([{'expression': source_wide}, {'expression': uri}, {'expression': uri, 'exclude': True}]),
             sorted([(source_wide, True, None), (uri, True, False), (uri, True, True)]))
+
+    def test_success_message_names_its_own_address_when_another_begins_with_it(self):
+        view = CollectionReferencesView()
+        view.parent_resource = self.collection
+        source_wide = self.concept.parent.uri + 'concepts/'
+        added = [self.concept.uri, source_wide]  # in either order
+
+        for candidates in (added, added[::-1]):
+            self.assertEqual(
+                view.create_success_message(dict.fromkeys(candidates), source_wide, {})['expression'], source_wide)
 
     def test_put_200_specific_expression(self):  # pylint: disable=too-many-statements
         response = self.client.put(
