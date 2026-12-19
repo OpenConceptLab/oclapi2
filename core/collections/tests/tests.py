@@ -2701,6 +2701,28 @@ class CollectionReferenceTest(OCLTestCase):
                 self.assertFalse(head_expansion.concepts.exists())
                 self.assertFalse(head_expansion.mappings.exists())
 
+    def test_an_inclusion_and_an_exclusion_of_one_address_in_one_request_are_both_saved(self):
+        source = OrganizationSourceFactory()
+        parent = ConceptFactory(parent=source)
+        child = ConceptFactory(parent=source)
+        MappingFactory(parent=source, from_concept=parent, to_concept=child, map_type='SAME-AS')
+        include = {'expression': child.uri}
+        exclusions = (
+            ({'expression': child.uri, 'exclude': True}, False, False),  # the same address as written
+            ({'expression': parent.uri, 'exclude': True}, SOURCE_TO_CONCEPTS, 'extensional'),  # reached by a cascade
+        )
+        for exclude, cascade, transform in exclusions:
+            for data in ([include, exclude], [exclude, include]):
+                with self.subTest(cascade=cascade, data=data):
+                    head = OrganizationCollectionFactory(version='HEAD')
+
+                    _, errors = head.add_expressions(data, head.created_by, cascade, transform)
+
+                    self.assertEqual(errors, {})
+                    self.assertEqual(
+                        sorted(head.references.filter(expression=child.uri).values_list('include', flat=True)),
+                        [False, True])
+
     def test_generate_references_the_version_a_reference_names_is_the_one_named(self):
         source, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
         later = OrganizationSourceFactory(
