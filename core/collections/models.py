@@ -2095,7 +2095,7 @@ class CollectionReference(models.Model):
         if self.cascade:
             if self.code and self.should_transform_to_latest_version():
                 # the transform rewrites the reference to the concept it selected, not to one the cascade reaches
-                selected_ids = list(concept_queryset.values_list('versioned_object_id', flat=True))
+                selected_ids = list(concept_queryset.values_list('id', flat=True))
             concept_queryset, mapping_queryset = self._apply_cascade(
                 concept_queryset, mapping_queryset, system_version, valueset_versions)
         if self.transform:
@@ -2207,7 +2207,8 @@ class CollectionReference(models.Model):
     def _update_by_transform_to_latest_version(self, queryset, klass, selected_ids=None):
         queryset = self.transform_to_latest_version(queryset, klass)
         if self.code:
-            selected = queryset if selected_ids is None else queryset.filter(versioned_object_id__in=selected_ids)
+            selected = queryset if selected_ids is None else self.transform_to_latest_version(
+                klass.objects.filter(id__in=selected_ids), klass)
             resource = selected.first()
             if resource:
                 self.version = get(resource.latest_source_version, 'version')

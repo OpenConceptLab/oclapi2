@@ -2751,6 +2751,34 @@ class CollectionReferenceTest(OCLTestCase):
         latest = named.get_latest_version()
         self.assertEqual((reference.expression, reference.resource_version), (latest.uri, latest.version))
 
+    def test_an_exclusions_own_reference_keeps_the_revision_it_selected_when_its_cascade_reaches_an_older_one(self):
+        source = OrganizationSourceFactory()
+        other = ConceptFactory(parent=source)
+        named = ConceptFactory(parent=source, mnemonic='X')
+        older = named.get_latest_version()
+        errors = Concept.create_new_version_for(
+            named.clone(), {'names': [{'locale': 'en', 'name': 'edited'}]}, named.created_by,
+            create_parent_version=False)
+        self.assertFalse(errors)
+        newer = named.get_latest_version()
+        mappings = [
+            MappingFactory(parent=source, from_concept=named, to_concept=other, map_type='SAME-AS'),
+            MappingFactory(parent=source, from_concept=other, to_concept=named, map_type='SAME-AS'),
+        ]
+        holder = OrganizationCollectionFactory(version='HEAD')
+        holder_expansion = ExpansionFactory(collection_version=holder, mnemonic='autoexpand-HEAD')
+        holder.expansion_uri = holder_expansion.uri
+        holder.save()
+        holder_expansion.concepts.set([older, newer, other.get_latest_version()])
+        holder_expansion.mappings.set([mapping.get_latest_version() for mapping in mappings])
+
+        reference = CollectionReference(
+            valueset=[holder.uri], code='X', reference_type='concepts', include=False,
+            cascade={'method': SOURCE_TO_CONCEPTS, 'cascade_levels': 2}, transform='resourceVersions')
+        reference.fetch_concepts()
+
+        self.assertEqual((reference.expression, reference.resource_version), (newer.uri, newer.version))
+
     def test_generate_references_the_version_a_reference_names_is_the_one_named(self):
         source, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
         later = OrganizationSourceFactory(
