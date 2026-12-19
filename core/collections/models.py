@@ -406,12 +406,12 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             reference._async = _async  # pylint: disable=protected-access
             try:
                 reference_errors = self.validate(reference) or self.get_import_loop_errors(reference)
-                if reference_errors:
-                    errors[reference.expression] = reference_errors
-                    continue
-                reference.save()
+                if not reference_errors:
+                    reference.save()
             except Exception as ex:
-                errors[reference.expression] = ex.messages if hasattr(ex, 'messages') else str(ex)
+                reference_errors = ex.messages if hasattr(ex, 'messages') else str(ex)
+            if reference_errors:
+                errors[reference.expression] = reference.add_errors = reference_errors
                 continue
             if reference.id:
                 added_references.append(reference)
@@ -439,7 +439,24 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         # only who changed it: its other values were saved by the caller, and a concurrent write's stay (its access)
         self.save(update_fields=fields)
         self.update_children_counts()
+        self.added_pairs = self.get_added_pairs(total_references, unapplied_errors)
         return added_references, errors
+
+    @staticmethod
+    def get_added_pairs(references, unapplied_errors):
+        """[address, what refused its inclusion, what refused its exclusion] for each address a request both
+        included and excluded, for its response"""
+        # an inclusion refused while its cascade was generated counts too, unless a direct one answers for it
+        included = {
+            **unapplied_errors, **{
+                reference.expression: getattr(reference, 'add_errors', None)
+                for reference in references if reference.include is True
+            }
+        }
+        return [
+            [reference.expression, included[reference.expression], getattr(reference, 'add_errors', None)]
+            for reference in references if reference.include is False and reference.expression in included
+        ]
 
     def seed_references(self):
         """HEAD's references, copied once and whole: a rerun of its seed finds them already here"""
@@ -2216,7 +2233,17 @@ class CollectionReference(models.Model):
 
     @staticmethod
     def dedupe_by_expression(references):
-        return list({reference.expression: reference for reference in references}.values())
+        """The last reference of each expression, an inclusion and an exclusion of one address apart"""
+        field = CollectionReference._meta.get_field('include')
+
+        def read(reference):
+            try:  # as the model reads it (1 is True), for what follows too, with or without full_clean
+                reference.include = field.to_python(reference.include)
+                return reference.include
+            except ValidationError:  # refused by the reference's own validation, not here
+                return str(reference.include)
+
+        return list({(reference.expression, read(reference)): reference for reference in references}.values())
 
     def __get_repo_and_resource_version(
             self, resource, is_intensional, locked_version=None, releases=None):
