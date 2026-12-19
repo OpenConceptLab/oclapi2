@@ -3070,6 +3070,10 @@ class ResourceImporterModelsTest(OCLTestCase):
         self.assertEqual(OrganizationImporter({'id': 'AdminOrg'}, admin, True).delete(), DELETED)
         self.assertFalse(Organization.objects.filter(mnemonic='AdminOrg').exists())
 
+        OrganizationFactory(mnemonic='FailingOrg', created_by=admin, updated_by=admin)
+        with patch('core.importers.models.delete_organization', return_value=False):
+            self.assertEqual(OrganizationImporter({'id': 'FailingOrg'}, admin, True).delete(), FAILED)
+
     def test_organization_importer_does_not_create_org_whose_name_differs_only_in_case(self):
         OrganizationFactory(mnemonic='TwinOrg')
         importer = OrganizationImporter({'id': 'twinorg', 'name': 'Twin'}, UserProfileFactory())
