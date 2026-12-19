@@ -2947,6 +2947,23 @@ class CollectionReferenceTest(OCLTestCase):
                     for reference in head.references.filter(include=False, reference_type='mappings'):
                         self.assertIn('/mappings/renamed/', reference.expression)
 
+    def test_an_exclusion_naming_an_older_release_saves_its_renamed_mapping_as_found_there(self):
+        source, _, concept, child, mapping, revision = self.release_holding_a_renamed_mapping()
+        later = OrganizationSourceFactory(
+            organization=source.organization, mnemonic=source.mnemonic, version='v2', released=True)
+        later.concepts.add(concept.get_latest_version(), child.get_latest_version())
+        head = OrganizationCollectionFactory(version='HEAD')
+
+        _, errors = head.add_expressions(
+            {'expressions': [f'{source.uri}v1/concepts/{concept.mnemonic}/'], 'exclude': True},
+            head.created_by, SOURCE_TO_CONCEPTS, 'extensional')
+
+        self.assertEqual(errors, {})
+        reference = head.references.get(reference_type='mappings')
+        self.assertEqual((reference.code, reference.version), ('renamed', 'v1'))
+        self.assertEqual(
+            list(reference.get_mappings().values_list('versioned_object_id', flat=True)), [mapping.id])
+
     def test_cascade_releases_read_a_concepts_id_and_a_mappings_apart(self):
         releases = CascadeReleases(CollectionReference())
         releases.release_name = 'v1'

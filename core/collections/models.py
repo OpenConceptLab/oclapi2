@@ -3417,9 +3417,13 @@ class CollectionReference(models.Model):
             for resource_type, resources in (('concepts', self._concepts), ('mappings', self._mappings)):
                 # by the id the release holds it under, as a generated reference names it
                 releases.read_held(resources, resource_type == 'mappings')
-                uris += {releases.expression_for(
-                    resource, releases.code_for(resource, releases.name_for(resource), resource_type)
-                ) for resource in resources}
+                for resource in resources:
+                    version = releases.name_for(resource)
+                    uri = releases.expression_for(resource, releases.code_for(resource, version, resource_type))
+                    if uri != resource.uri:  # that id is the release's alone: name the release too
+                        uri = f'/{version}/{resource_type}/'.join(uri.rsplit(f'/{resource_type}/', 1))
+                    uris.append(uri)
+            uris = list(dict.fromkeys(uris))
             return uris
         finally:
             if self.should_generate_multiple_references():
