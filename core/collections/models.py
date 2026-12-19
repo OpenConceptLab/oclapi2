@@ -2091,12 +2091,16 @@ class CollectionReference(models.Model):
         if concept_queryset is None:
             return Concept.objects.none(), mapping_queryset
 
+        selected_ids = None
         if self.cascade:
+            if self.code and self.should_transform_to_latest_version():
+                # the transform rewrites the reference to the concept it selected, not to one the cascade reaches
+                selected_ids = list(concept_queryset.values_list('id', flat=True))
             concept_queryset, mapping_queryset = self._apply_cascade(
                 concept_queryset, mapping_queryset, system_version, valueset_versions)
         if self.transform:
             concept_queryset, mapping_queryset = self._apply_transform(
-                concept_queryset, mapping_queryset, system_version)
+                concept_queryset, mapping_queryset, system_version, selected_ids)
 
         if concept_queryset is None:
             concept_queryset = Concept.objects.none()
@@ -2121,9 +2125,9 @@ class CollectionReference(models.Model):
             concept_queryset = self._apply_filters(concept_queryset, Concept, system_version)
         return concept_queryset
 
-    def _apply_transform(self, concept_queryset, mapping_queryset, system_version):
+    def _apply_transform(self, concept_queryset, mapping_queryset, system_version, selected_ids=None):
         if self.should_transform_to_latest_version():
-            concept_queryset = self._update_by_transform_to_latest_version(concept_queryset, Concept)
+            concept_queryset = self._update_by_transform_to_latest_version(concept_queryset, Concept, selected_ids)
             mapping_queryset = self.transform_to_latest_version(mapping_queryset, Mapping)
         if self.should_transform_to_versioned() and not get(system_version, 'is_head'):  # For HEAD it will be versioned
             self.version = HEAD
@@ -2200,10 +2204,12 @@ class CollectionReference(models.Model):
             queryset = Mapping.objects.none()
         return queryset
 
-    def _update_by_transform_to_latest_version(self, queryset, klass):
+    def _update_by_transform_to_latest_version(self, queryset, klass, selected_ids=None):
         queryset = self.transform_to_latest_version(queryset, klass)
         if self.code:
-            resource = queryset.first()
+            selected = queryset if selected_ids is None else self.transform_to_latest_version(
+                klass.objects.filter(id__in=selected_ids), klass)
+            resource = selected.first()
             if resource:
                 self.version = get(resource.latest_source_version, 'version')
                 self.resource_version = None
