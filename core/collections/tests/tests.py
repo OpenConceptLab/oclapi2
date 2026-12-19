@@ -2701,6 +2701,56 @@ class CollectionReferenceTest(OCLTestCase):
                 self.assertFalse(head_expansion.concepts.exists())
                 self.assertFalse(head_expansion.mappings.exists())
 
+    def test_an_exclusions_own_reference_names_the_resource_it_selected_not_one_its_cascade_reached(self):
+        """Its code needs decoding, or matches in another case, and the resource the cascade reaches was made first"""
+        for code, named_as in (('foo%2Fbar', 'foo%252Fbar'), ('Foo', 'foo')):
+            for cascade in (SOURCE_TO_CONCEPTS, {'method': SOURCE_TO_CONCEPTS}):
+                with self.subTest(code=code, cascade=cascade):
+                    source = OrganizationSourceFactory(case_sensitive=code != 'Foo')
+                    target = ConceptFactory(parent=source)
+                    named = ConceptFactory(parent=source, mnemonic=code)
+                    MappingFactory(parent=source, from_concept=named, to_concept=target, map_type='SAME-AS')
+                    head = OrganizationCollectionFactory(version='HEAD')
+
+                    with patch.object(  # codes are matched ignoring case under FHIR's rules only
+                            ExpansionEvaluation, 'fhir_rules', new_callable=PropertyMock, return_value=code == 'Foo'):
+                        _, errors = head.add_expressions(
+                            {'expressions': [f'{source.uri}concepts/{named_as}/'], 'exclude': True},
+                            head.created_by, cascade, 'resourceVersions')
+
+                    self.assertEqual(errors, {})
+                    reference = head.references.filter(reference_type='concepts').exclude(
+                        code=target.mnemonic).get()
+                    latest = named.get_latest_version()
+                    self.assertEqual(
+                        (reference.expression, reference.resource_version), (latest.uri, latest.version))
+
+    def test_an_exclusions_own_reference_keeps_its_source_when_its_cascade_reaches_the_same_code_in_another(self):
+        other_source = OrganizationSourceFactory()
+        other = ConceptFactory(parent=other_source, mnemonic='X')
+        other_child = ConceptFactory(parent=other_source, mnemonic='Y')
+        source = OrganizationSourceFactory()
+        named = ConceptFactory(parent=source, mnemonic='X')
+        mappings = [
+            MappingFactory(parent=source, from_concept=named, to_concept=other, map_type='SAME-AS'),
+            MappingFactory(parent=other_source, from_concept=other, to_concept=other_child, map_type='SAME-AS'),
+        ]
+        holder = OrganizationCollectionFactory(version='HEAD')
+        holder_expansion = ExpansionFactory(collection_version=holder, mnemonic='autoexpand-HEAD')
+        holder.expansion_uri = holder_expansion.uri
+        holder.save()
+        holder_expansion.concepts.set(
+            [concept.get_latest_version() for concept in (other, other_child, named)])
+        holder_expansion.mappings.set([mapping.get_latest_version() for mapping in mappings])
+
+        reference = CollectionReference(
+            valueset=[holder.uri], code='X', reference_type='concepts', include=False,
+            cascade={'method': SOURCE_TO_CONCEPTS, 'cascade_levels': 1}, transform='resourceVersions')
+        reference.fetch_concepts()
+
+        latest = named.get_latest_version()
+        self.assertEqual((reference.expression, reference.resource_version), (latest.uri, latest.version))
+
     def test_generate_references_the_version_a_reference_names_is_the_one_named(self):
         source, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
         later = OrganizationSourceFactory(
