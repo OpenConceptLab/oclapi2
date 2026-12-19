@@ -2885,6 +2885,8 @@ class TaskTest(OCLTestCase):
 
     @patch('core.common.tasks.chord')
     def test_bulk_import_queue(self, chord_mock):
+        from core.tasks.models import Task  # pylint: disable=import-outside-toplevel
+        Task.objects.create(id='import-task-id', name=Task.IMPORT_IN_SUBTASKS_TASK_NAME, state='STARTED')
         finisher = import_finisher.si('import-task-id').set(task_id='final-task-id')
 
         bulk_import_queue([['task1'], ['task2'], finisher])
