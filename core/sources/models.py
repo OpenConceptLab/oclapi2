@@ -1088,10 +1088,14 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         seed_task = self.get_seed_new_version_task()
         return bool(seed_task and not seed_task.is_success and not get(seed_task.summary, SEED_STAGE))
 
-    @property
     def has_copied_head(self):
-        """Whether its seed task copied HEAD's members to it, and kept them: a failed one's are copied again"""
+        """
+        Whether its seed task copied HEAD's members to it. Read under a lock on that task's row, held to the end of the
+        caller's transaction, so two deliveries of the task can't both find it not copied.
+        """
         seed_task = self.get_seed_new_version_task()
+        if seed_task:
+            seed_task = Task.objects.select_for_update().filter(id=seed_task.id).first()
         return bool(seed_task and (get(seed_task.summary, SEED_STAGE) or get(seed_task.summary, SEED_HEAD_COPIED)))
 
     def record_head_copied(self):

@@ -6953,7 +6953,8 @@ class ImporterTest(OCLTestCase):
 
         self.assertEqual(
             ResourceImporter.get_fhir_source_uris(
-                'Organization', 'BadUrlOrg', [(123, 'Bad'), ({'a': 1}, 'Worse'), ('http://x.org/good', 'Good')]),
+                'Organization', 'BadUrlOrg', [
+                    (123, 'Bad'), ({'a': 1}, 'Worse'), ('http://x.org/a\x00b', 'Nul'), ('http://x.org/good', 'Good')]),
             {'/orgs/BadUrlOrg/sources/Good/'})
 
     def test_a_source_lookup_that_fails_fails_the_claim(self):
@@ -6991,6 +6992,37 @@ class ImporterTest(OCLTestCase):
         self.assertEqual(set(version.concepts.values_list('mnemonic', flat=True)), {'A'})
         version.refresh_from_db()
         self.assertEqual(version.snapshot['name'], source.name)  # HEAD's as it was copied
+
+    @patch('core.sources.models.Source.index_children', Mock())
+    def test_two_deliveries_of_a_version_copy_at_once_copy_head_once(self):
+        source = OrganizationSourceFactory(organization=OrganizationFactory(mnemonic='CopyOverlapOrg'), mnemonic='S')
+        ConceptFactory(parent=source, mnemonic='A')
+        version = OrganizationSourceFactory.build(organization=source.organization, mnemonic='S', version='v1')
+        with patch('core.common.models.settings.TEST_MODE', False), \
+                patch('core.common.models.seed_children_to_new_version') as copy_mock:
+            copy_mock.__name__ = 'seed_children_to_new_version'
+            with self.captureOnCommitCallbacks(execute=True):
+                Source.persist_new_version(version, source.created_by, holds_import_claim=True)
+        copy = Task.objects.get(name='seed_children_to_new_version')
+
+        def copy_head():
+            seed_children_to_new_version.push_request(id=copy.id)
+            try:
+                seed_children_to_new_version.run('source', version.id, False)
+            finally:
+                seed_children_to_new_version.pop_request()
+
+        def other_delivery_ends_first():
+            if not copy_head.other_ran:
+                copy_head.other_ran = True
+                copy_head()  # the other delivery copies HEAD and releases the source
+                ConceptFactory(parent=source, mnemonic='B')  # the next import writes to HEAD
+
+        copy_head.other_ran = False
+        with patch.object(Source, 'get_checksums', side_effect=lambda **_: other_delivery_ends_first()):
+            copy_head()  # past its snapshot when the other one ends
+
+        self.assertEqual(set(version.concepts.values_list('mnemonic', flat=True)), {'A'})
 
     def test_a_concept_maps_new_version_holds_its_source_until_it_is_copied(self):
         OrganizationFactory(mnemonic='MapCopyOrg')

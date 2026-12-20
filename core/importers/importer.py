@@ -1021,8 +1021,8 @@ class ResourceImporter:
         uris = set()
         owner_kind = 'org' if str(owner_type or '').lower() in ['orgs', 'organization'] else 'user'
         for url, resource_id in resources:
-            if url is not None and not isinstance(url, str):
-                continue  # it fails as it imports, on its own
+            if url is not None and (not isinstance(url, str) or '\x00' in url):
+                continue  # not a url Postgres can look up: it fails as it imports, on its own
             try:
                 existing = ResourceImporter.find_existing_source(owner, owner_type, url).first() if url else None
             except ValidationError:  # no such owner: the resource fails as it imports
