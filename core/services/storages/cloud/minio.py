@@ -178,6 +178,12 @@ class MinIO(CloudStorageServiceInterface):
         except:  # pylint: disable=bare-except
             return False
 
+    def last_modified(self, key):
+        try:
+            return self.client.stat_object(bucket_name=self.bucket_name, object_name=key).last_modified
+        except:  # pylint: disable=bare-except
+            return None
+
     def has_path(self, prefix='/', delimiter='/', key_pattern=None):
         return len(self.__fetch_keys(prefix, delimiter, key_pattern)) > 0
 
