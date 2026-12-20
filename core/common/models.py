@@ -1729,6 +1729,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         obj.is_active = True
         sync = kwargs.pop('sync', False)
         expansion = kwargs.pop('expansion', None)
+        holds_import_claim = kwargs.pop('holds_import_claim', False)
         if user:
             obj.created_by = user
             obj.updated_by = user
@@ -1738,14 +1739,15 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             errors[repo_resource_name.lower()] = 'Version Head not found.'
             return errors
 
-        cls.persist_new_version_in_transaction(obj, head, user, sync, expansion, **kwargs)
+        cls.persist_new_version_in_transaction(obj, head, user, sync, expansion, holds_import_claim, **kwargs)
         return errors
 
     @classmethod
     def persist_new_version_in_transaction(  # pylint: disable=too-many-arguments
-            cls, obj, head, user, sync, expansion=None, **kwargs):
+            cls, obj, head, user, sync, expansion=None, holds_import_claim=False, **kwargs):
         """`expansion`: what an expansion create is given (Collection.cascade_children_to_expansion), for its seed to
-        make once its references are copied"""
+        make once its references are copied. holds_import_claim: the copy of HEAD claims it for the import that made
+        the version (Task.claim_import_targets), until it's copied, so another import can't write to it first."""
         is_test_mode = get(settings, 'TEST_MODE', False)
         with transaction.atomic():
             # Serialize version creation with destructive child operations on the HEAD repository.
@@ -1770,6 +1772,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                     name=seed_children_to_new_version.__name__,
                     args=task_args,
                     kwargs={'expansion': expansion} if expansion else None,
+                    import_targets=[head.uri] if holds_import_claim else None,
                 )
 
                 # Mark the version as processing before the response goes out
