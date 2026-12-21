@@ -34,6 +34,7 @@ from core.collections.constants import (
     REFERENCE_NOT_SAVED_VALUESET_NOT_EXPANDED_FMT, REFERENCE_FILTER_NOT_APPLIED, UNRESOLVED_FILTER_TYPE,
     EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS,
     VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT, UNRESOLVED_ENTRY_IDS,
+    UNRESOLVED_REPOSITORY_NOT_FOUND_MARK,
     REFERENCE_SEARCH_OPTIONS_TOGGLE, SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION,
     DEFAULT_VALUESET_VERSION, PARAMETERS, VERSIONS_MATCH, WILDCARD_SYSTEM_VERSION,
     MEMBERSHIP_BATCH_SIZE, PROPAGATED_TYPES,
@@ -3039,13 +3040,14 @@ class CollectionReference(models.Model):
         }
         return entry if parameter is None else {**entry, 'parameter': parameter}
 
-    def to_unresolved_resource_version(self):
-        return {
+    def to_unresolved_resource_version(self, repository_not_found=False):
+        entry = {
             'url': self.expression,
             'namespace': self.namespace,
             'version': self.resource_version,
             'type': UNRESOLVED_RESOURCE_VERSION_TYPE
         }
+        return {**entry, UNRESOLVED_REPOSITORY_NOT_FOUND_MARK: True} if repository_not_found else entry
 
     @property
     def resource_version_key(self):
@@ -4519,7 +4521,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     _mappings = Mapping.objects.filter(id__in=_mappings.values_list('id', flat=True))
                 if resolve_by_resource_version and ref.is_resource_versioned and not ref.unapplied_valuesets and \
                         not ref.is_narrowed_away and not (_mappings if ref.is_mapping else _concepts).exists():
-                    unresolved_repo_versions.append(ref.to_unresolved_resource_version())
+                    # no version of its source found: its own system entry says so, and health counts only that
+                    unresolved_repo_versions.append(
+                        ref.to_unresolved_resource_version(repository_not_found=not ref_system_versions))
                     ref.unresolved_reason = REFERENCE_VERSION_NOT_HELD
                     return kept.wanted(ref.concepts.filter(), ref.mappings.filter())
                 _concepts, _mappings = kept.wanted(_concepts, _mappings)
@@ -5757,8 +5761,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             entry.get('namespace') == namespace for entry in self.unresolved_repo_versions or [])
 
     def is_unresolved_resource_version(self, reference):
-        return reference.is_resource_versioned and reference.to_unresolved_resource_version() in (
-            self.unresolved_repo_versions or [])
+        entry = reference.to_unresolved_resource_version()
+        return reference.is_resource_versioned and any(
+            {key: value for key, value in recorded.items() if key != UNRESOLVED_REPOSITORY_NOT_FOUND_MARK} == entry
+            for recorded in self.unresolved_repo_versions or [])
 
     def get_resolved_repo_version_diff_with_latest_updates(self, access=None):
         """Each recorded repo version a rebuild would move, with what its repository resolves to now. With a reader's

@@ -792,20 +792,23 @@ class ExpansionHealthTest(OCLTestCase):
             expression=f'{missing}v1/concepts/c2/9/', collection=self.collection, system=missing, version='v1',
             code='c2', resource_version='9')
         found.save()
-        # as a build with resource-version resolution on stores them
+        # as a build with resource-version resolution on stores them: the pinned one's entry marked by its own miss
         self.expansion.unresolved_repo_versions = [
             {'url': missing, 'namespace': pinned.resolution_namespace, 'version': 'v2', 'type': 'reference.system'},
-            {'url': pinned.expression, 'namespace': None, 'version': '9', 'type': 'reference.resource_version'},
+            {'url': pinned.expression, 'namespace': None, 'version': '9', 'type': 'reference.resource_version',
+             'repository_not_found': True},
             {'url': found.expression, 'namespace': None, 'version': '9', 'type': 'reference.resource_version'},
         ]
         self.expansion.save()
 
         self.assertEqual(self.reason_codes(self.health()), {
             'resource_versioned_references': 2, 'unresolved_references': 1, 'repository_not_found': 1})
+        # the mark is OCL's own: its readers get the entry as before
+        self.assertNotIn('repository_not_found', self.expansion.get_unresolved_repo_versions_for(None)[1])
+        self.assertTrue(self.expansion.is_unresolved_resource_version(pinned))
 
-        # a reference with a namespace of its own pairs only with an entry recorded in that namespace
-        CollectionReference.objects.filter(id=pinned.id).update(namespace='/orgs/elsewhere/')
-        self.expansion.unresolved_repo_versions[1]['namespace'] = '/orgs/elsewhere/'
+        # stored before builds marked it: no entry is paired by what it names, so both count, as they did
+        del self.expansion.unresolved_repo_versions[1]['repository_not_found']
         self.expansion.save()
         self.assertEqual(self.reason_codes(self.health()), {
             'resource_versioned_references': 2, 'unresolved_references': 2, 'repository_not_found': 1})

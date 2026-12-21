@@ -10,7 +10,8 @@ from django.utils import timezone
 from django.utils.functional import cached_property
 
 from core.collections.constants import REFERENCE_VALUESET_NOT_EXPANDED, UNRESOLVED_FILTER_TYPE, \
-    VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, UNRESOLVED_RESOURCE_VERSION_TYPE
+    VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, UNRESOLVED_RESOURCE_VERSION_TYPE, \
+    UNRESOLVED_REPOSITORY_NOT_FOUND_MARK
 from core.common.constants import HEAD
 from core.common.utils import drop_version, is_canonical_uri, to_parent_uri
 
@@ -35,7 +36,6 @@ HEAD_RESOLVED = 'head_resolved'
 HEALTHY = 'healthy'
 
 SYSTEM_VERSION_PARAMETER_TYPE = 'expansion.parameters.system-version'
-UNRESOLVED_SYSTEM_TYPE = 'reference.system'
 VALUE_SET_WITHOUT_EXPANSION = 'value_set_without_expansion'
 UNRESOLVED_REFERENCES = 'unresolved_references'
 REPOSITORY_NOT_FOUND = 'repository_not_found'
@@ -592,23 +592,6 @@ class ExpansionHealth:
         return [url for url in sorted(is_public) if is_public[url]], [
             url for url in sorted(is_public) if not is_public[url]]
 
-    def get_evaluated_resource_version_entries(self, unresolved):
-        """The resource-version entries of references whose repository version was found. A build records one for a
-        pinned reference whose repository it couldn't find too, which is counted only as a repository not found"""
-        missing = {
-            (entry.get('url'), entry.get('namespace') or None, entry.get('version'))
-            for entry in unresolved if entry.get('type') == UNRESOLVED_SYSTEM_TYPE}
-        # one with no namespace of its own was built in its owner's, or in none with the URL registries off then
-        owner = self.collection_version.parent_url
-        unevaluated = {
-            (reference.expression, reference.namespace or None) for reference in self.references
-            if any((reference.system, namespace, reference.version) in missing for namespace in (
-                [reference.namespace] if reference.namespace else [None, owner]))
-        } if missing else set()
-        return [
-            entry for entry in unresolved if entry.get('type') == UNRESOLVED_RESOURCE_VERSION_TYPE and
-            (entry.get('url'), entry.get('namespace') or None) not in unevaluated]
-
     def get_reasons(self, member_counts, head_counts):
         reasons = []
 
@@ -628,8 +611,11 @@ class ExpansionHealth:
         add('resource_versioned_references', len(
             [reference for reference in self.references if reference.is_resource_versioned]))
         unresolved = self.expansion.unresolved_repo_versions or []
-        # only a reference OCL evaluated that matched nothing: a concept or mapping version no repository version holds
-        add(UNRESOLVED_REFERENCES, len(self.get_evaluated_resource_version_entries(unresolved)))
+        # only a reference OCL evaluated that matched nothing: a concept or mapping version no repository version holds.
+        # One whose build found no version of its source is marked, and counted only as a repository not found
+        add(UNRESOLVED_REFERENCES, len([
+            entry for entry in unresolved if entry.get('type') == UNRESOLVED_RESOURCE_VERSION_TYPE and
+            not entry.get(UNRESOLVED_REPOSITORY_NOT_FOUND_MARK)]))
         # OCL couldn't evaluate these, so they are counted apart from references that resolved to nothing. A value set
         # with no expansion is counted once, as one without expansion; one no reference matches any more is still here
         add(REPOSITORY_NOT_FOUND, len([
