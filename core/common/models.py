@@ -1220,8 +1220,12 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         indexing queue, with its arguments saved so it can be rerun; a chunk that can't be queued is left as a failed
         Task. user: who the Tasks belong to (and can cancel them), by default this repository's last editor.
         """
+        self.queue_resources_reindex(concept_ids, mapping_ids, user or self.updated_by)
+
+    @staticmethod
+    def queue_resources_reindex(concept_ids, mapping_ids, user):
+        """queue_children_reindex, for a caller with no repository to name: user, who the Tasks belong to, must exist"""
         from core.tasks.models import Task
-        user = user or self.updated_by
         for resource, ids in (('concept', concept_ids), ('mapping', mapping_ids)):
             for chunk in chunks(sorted(ids), REINDEX_CHUNK_SIZE):
                 args = [resource, {'id__in': chunk}]

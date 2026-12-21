@@ -6512,15 +6512,23 @@ class CollectionVersionExpansionResolvedRepoUpdatesViewTest(OCLAPITestCase):
         self.expansion.refresh_from_db()
         self.assertTrue(self.expansion.is_active)
 
-    def test_delete_204_other_expansion(self):
+    @patch('core.common.models.batch_index_resources')
+    def test_delete_204_other_expansion(self, batch_index_resources_mock):
         expansion = ExpansionFactory(collection_version=self.collection)
+        concept, mapping = ConceptFactory(), MappingFactory()
+        expansion.concepts.add(concept)
+        expansion.mappings.add(mapping)
 
-        response = self.client.delete(
-            expansion.url + 'resolved-repo-updates/', HTTP_AUTHORIZATION='Token ' + self.token)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.delete(
+                expansion.url + 'resolved-repo-updates/', HTTP_AUTHORIZATION='Token ' + self.token)
 
         self.assertEqual(response.status_code, 204)
         expansion.refresh_from_db()
         self.assertFalse(expansion.is_active)
+        # its members are indexed again, without it
+        self.assertEqual([call_args.args for call_args in batch_index_resources_mock.call_args_list], [
+            ('concept', {'id__in': [concept.id]}), ('mapping', {'id__in': [mapping.id]})])
 
 
 class CollectionVersionsComparisonViewTest(OCLAPITestCase):

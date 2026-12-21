@@ -320,6 +320,26 @@ class UserProfile(DirtyFieldsMixin, AbstractUser, BaseModel, CommonLogoModel, So
     def soft_delete(self):
         self.deactivate()
 
+    def delete(self, *args, **kwargs):  # pylint: disable=arguments-differ
+        """
+        The cascade takes its collections' expansions, whose concepts and mappings, others' too, keep their names and
+        URLs in their search documents until they're indexed again, as Collection.delete's. Once the delete commits,
+        they are, in Tasks of the super admin's, since this user is gone.
+        """
+        from core.collections.models import Expansion, Collection
+        from core.common.constants import SUPER_ADMIN_USER_ID
+        expansions = {'expansion__collection_version__user_id': self.id}
+        with transaction.atomic():
+            concept_ids = set(
+                Expansion.concepts.through.objects.filter(**expansions).values_list('concept_id', flat=True))
+            mapping_ids = set(
+                Expansion.mappings.through.objects.filter(**expansions).values_list('mapping_id', flat=True))
+            try:
+                return super().delete(*args, **kwargs)
+            finally:  # a rollback drops this
+                transaction.on_commit(lambda: Collection.queue_resources_reindex(
+                    concept_ids, mapping_ids, UserProfile.objects.filter(id=SUPER_ADMIN_USER_ID).first()), robust=True)
+
     def undelete(self):
         self.verified = True
         self.verification_token = None

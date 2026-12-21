@@ -3660,17 +3660,34 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """
         with transaction.atomic():
             list(Expansion.objects.select_for_update().filter(id=self.id).values_list('id', flat=True))
-            concept_ids = set(
-                Expansion.concepts.through.objects.filter(expansion_id=self.id).values_list('concept_id', flat=True))
-            mapping_ids = set(
-                Expansion.mappings.through.objects.filter(expansion_id=self.id).values_list('mapping_id', flat=True))
-            collection_version = self.collection_version
-            user = get(collection_version, 'head.updated_by') or collection_version.updated_by
+            reindex_members = self.get_members_reindex()
             try:
                 return super().delete(*args, **kwargs)
             finally:  # a rollback drops this
-                transaction.on_commit(
-                    lambda: collection_version.queue_children_reindex(concept_ids, mapping_ids, user), robust=True)
+                transaction.on_commit(reindex_members, robust=True)
+
+    def soft_delete(self):
+        """Its members' search documents drop it once this commits (the documents leave out inactive expansions)."""
+        if self.is_active:
+            with transaction.atomic():
+                super().soft_delete()
+                transaction.on_commit(self.get_members_reindex(), robust=True)
+
+    def undelete(self):
+        if not self.is_active:
+            with transaction.atomic():
+                super().undelete()
+                transaction.on_commit(self.get_members_reindex(), robust=True)
+
+    def get_members_reindex(self):
+        """A callable that indexes again the concepts and mappings it has now, whose documents name it."""
+        concept_ids = set(
+            Expansion.concepts.through.objects.filter(expansion_id=self.id).values_list('concept_id', flat=True))
+        mapping_ids = set(
+            Expansion.mappings.through.objects.filter(expansion_id=self.id).values_list('mapping_id', flat=True))
+        collection_version = self.collection_version
+        user = get(collection_version, 'head.updated_by') or collection_version.updated_by
+        return lambda: collection_version.queue_children_reindex(concept_ids, mapping_ids, user)
     evaluated_source_versions = models.ManyToManyField(
         'sources.Source', related_name='expansions_evaluated_source_versions_set')
     unresolved_repo_versions = ArrayField(models.JSONField(), default=list, null=True, blank=True)

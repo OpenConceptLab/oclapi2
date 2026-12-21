@@ -47,7 +47,7 @@ from core.collections.tests.factories import OrganizationCollectionFactory, Expa
 from core.collections.utils import is_mapping, is_concept, is_version_specified, \
     get_concept_by_expression
 from core.common.constants import OPENMRS_VALIDATION_SCHEMA, ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, \
-    RETIRED_ACCESS_TYPE_EDIT, HEAD
+    RETIRED_ACCESS_TYPE_EDIT, HEAD, SUPER_ADMIN_USER_ID
 from core.common.tasks import add_references, seed_children_to_new_version, seed_children_to_expansion, \
     delete_collection, export_collection, collection_version_compare
 from core.common.tasks import update_collection_active_concepts_count
@@ -232,6 +232,74 @@ class CollectionTest(OCLTestCase):
             {id_ for call_args in batch_index_resources_mock.call_args_list for id_ in call_args[0][1]['id__in']},
             {concept.id, concept.get_latest_version().id})
         self.assertEqual({call_args[0][0] for call_args in batch_index_resources_mock.call_args_list}, {'concept'})
+
+    @patch('core.common.models.batch_index_resources')
+    def test_soft_deleting_an_expansion_indexes_its_members_again_without_it(self, batch_index_resources_mock):
+        """Their documents leave out an inactive expansion, so they drop it once indexed again."""
+        concept, mapping = ConceptFactory(), MappingFactory()
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        expansion.concepts.add(concept)
+        expansion.mappings.add(mapping)
+        self.assertEqual(ConceptDocument().prepare(concept)['expansion_url'], [expansion.uri])
+        self.assertEqual(MappingDocument().prepare(mapping)['expansion_url'], [expansion.uri])
+
+        with self.captureOnCommitCallbacks(execute=True):
+            expansion.soft_delete()
+            batch_index_resources_mock.assert_not_called()
+
+        self.assertEqual(batch_index_resources_mock.call_args_list, [
+            call('concept', {'id__in': [concept.id]}), call('mapping', {'id__in': [mapping.id]})])
+        concept_document, mapping_document = ConceptDocument().prepare(concept), MappingDocument().prepare(mapping)
+        for document in (concept_document, mapping_document):
+            for field in ('expansion', 'expansion_url', 'collection', 'collection_url', 'collection_version'):
+                self.assertEqual(document[field], [], field)
+
+        # a second soft delete changes nothing; an undelete gives them it back
+        batch_index_resources_mock.reset_mock()
+        with self.captureOnCommitCallbacks(execute=True):
+            expansion.soft_delete()
+        batch_index_resources_mock.assert_not_called()
+        with self.captureOnCommitCallbacks(execute=True):
+            expansion.undelete()
+        self.assertEqual(batch_index_resources_mock.call_args_list, [
+            call('concept', {'id__in': [concept.id]}), call('mapping', {'id__in': [mapping.id]})])
+        self.assertEqual(ConceptDocument().prepare(concept)['expansion_url'], [expansion.uri])
+
+    @patch('core.common.models.batch_index_resources')
+    def test_hard_deleting_a_user_indexes_its_collections_former_members_again(self, batch_index_resources_mock):
+        """The cascade from the user skips Collection.delete and Expansion.delete, so the user's delete reindexes."""
+        concept, mapping = ConceptFactory(), MappingFactory()  # another owner's, which outlive the user
+        user = UserProfileFactory()
+        head = UserCollectionFactory(user=user)
+        v1 = UserCollectionFactory(mnemonic=head.mnemonic, user=user, version='v1')
+        ExpansionFactory(collection_version=head).concepts.add(concept)
+        expansion = ExpansionFactory(collection_version=v1)
+        expansion.concepts.add(concept.get_latest_version())
+        expansion.mappings.add(mapping)
+        ExpansionFactory(collection_version=OrganizationCollectionFactory()).concepts.add(ConceptFactory())  # not its
+
+        with self.captureOnCommitCallbacks(execute=True):
+            user.delete()
+            batch_index_resources_mock.assert_not_called()
+
+        self.assertFalse(Expansion.objects.filter(id=expansion.id).exists())
+        self.assertEqual(batch_index_resources_mock.call_args_list, [
+            call('concept', {'id__in': sorted({concept.id, concept.get_latest_version().id})}),
+            call('mapping', {'id__in': [mapping.id]}),
+        ])
+
+        # queued, the Tasks belong to the super admin, as the user is gone
+        batch_index_resources_mock.name = 'core.common.tasks.batch_index_resources'
+        user = UserProfileFactory()
+        ExpansionFactory(collection_version=UserCollectionFactory(user=user)).concepts.add(concept)
+        with override_settings(TEST_MODE=False), self.captureOnCommitCallbacks(execute=True):
+            user.delete()
+        args = ['concept', {'id__in': [concept.id]}]
+        batch_index_resources_mock.apply_async.assert_called_once_with(
+            args, task_id=ANY, queue='indexing', persist_args=True)
+        task = Task.objects.get(id=batch_index_resources_mock.apply_async.call_args.kwargs['task_id'])
+        self.assertEqual(task.created_by_id, SUPER_ADMIN_USER_ID)
 
     @patch('core.common.models.delete_s3_objects')
     def test_delete_head_clears_export_and_external_export_s3_objects_for_all_versions(
