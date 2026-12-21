@@ -5761,8 +5761,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             entry.get('namespace') == namespace for entry in self.unresolved_repo_versions or [])
 
     def mark_resource_versions_without_repository(self, save=False):
-        """Entries a build stored before it marked them: each resource-version entry whose own reference finds no
-        version of its source now is marked, as a build marks it. Reads today's data, not what the build found; with
+        """Entries a build stored before it marked them: each resource-version entry whose own reference the build also
+        recorded a direct miss of its source for is marked, as a build marks it. Reads only what the build stored; with
         `save`, keeps the marks, re-reading the stored entries under a lock so a concurrent change isn't lost"""
         if save:
             with transaction.atomic():
@@ -5782,18 +5782,20 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         unmarked = {
             key_of(entry) for entry in entries if entry.get('type') == UNRESOLVED_RESOURCE_VERSION_TYPE and
             not entry.get(UNRESOLVED_REPOSITORY_NOT_FOUND_MARK)}
-        if not unmarked:
+        # the misses a reference's own lookup records: not a version parameter's, nor one met through a value set
+        direct = {
+            (entry.get('url'), entry.get('namespace') or None, entry.get('version') or None) for entry in entries
+            if entry.get('type') == 'reference.system' and not entry.get('parameter') and not entry.get('via')}
+        if not unmarked or not direct:
             return entries
-        found, missing = {}, set()  # found: {(system, namespace, version): whether a version of it exists}
-        for reference in self.collection_version.references.filter(
-                expression__in={url for url, _ in unmarked}).select_related('collection'):
+        owner = self.collection_version.parent_url
+        missing = set()
+        for reference in self.collection_version.references.filter(expression__in={url for url, _ in unmarked}):
             key = (reference.expression, reference.namespace or None)
-            if key not in unmarked or not reference.system or not reference.is_resource_versioned:
-                continue
-            lookup = (reference.system, reference.resolution_namespace, reference.version)
-            if lookup not in found:
-                found[lookup] = reference.resolve_expression_system_version is not None
-            if not found[lookup]:
+            # one with no namespace of its own was built in its owner's, or in none with the URL registries off then
+            namespaces = [reference.namespace] if reference.namespace else [None, owner]
+            if key in unmarked and reference.system and reference.is_resource_versioned and any(
+                    (reference.system, namespace, reference.version or None) in direct for namespace in namespaces):
                 missing.add(key)
         return [
             {**entry, UNRESOLVED_REPOSITORY_NOT_FOUND_MARK: True}

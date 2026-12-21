@@ -237,40 +237,78 @@ class ExpansionHealthBackfillTest(OCLTestCase):
         with self.assertRaises(CommandError):
             self.run_command(self.expansion.uri, all=True)
 
+    def pinned(self, system, version, namespace=None):
+        reference = CollectionReference(
+            expression=f'{system}{version}/concepts/c1/9/', collection=self.collection, system=system, version=version,
+            code='c1', resource_version='9', namespace=namespace)
+        reference.save()
+        return reference
+
+    @staticmethod
+    def resource_version_entry(reference):
+        # as a build stored it before it marked one whose own source wasn't found
+        return {'url': reference.expression, 'namespace': reference.namespace, 'version': '9',
+                'type': 'reference.resource_version'}
+
+    @staticmethod
+    def counts(health):
+        return {reason['code']: reason['count'] for reason in health['reasons']
+                if reason['code'] in ('unresolved_references', 'repository_not_found')}
+
+    def backfill(self, apply=False):
+        """The counts a backfill computed for the expansion, and the marks on its stored entries after it"""
+        with tempfile.TemporaryDirectory() as directory:
+            output = os.path.join(directory, 'report.jsonl')
+            self.run_command(self.expansion.uri, output=output, apply=apply)
+            with open(output, encoding='utf-8') as file:
+                health = json.loads(file.readline())['health']
+        stored = Expansion.objects.get(id=self.expansion.id).unresolved_repo_versions
+        return self.counts(health), [entry.get('repository_not_found') for entry in stored]
+
     def test_a_pinned_reference_to_a_missing_source_stored_before_builds_marked_it_counts_once(self):
-        """Entries stored before builds marked a resource-version entry whose own source wasn't found"""
+        """Marked only by the build's own direct miss for that reference: its source, stated version and namespace"""
         source = OrganizationSourceFactory()
         OrganizationSourceFactory(
             mnemonic=source.mnemonic, organization=source.organization, version='v2', released=True)
-        missing = '/orgs/nobody/sources/nothing/'
-        entries = []
-        for system in (missing, source.uri):
-            reference = CollectionReference(
-                expression=f'{system}v2/concepts/c1/9/', collection=self.collection, system=system, version='v2',
-                code='c1', resource_version='9')
-            reference.save()
-            entries.append({'url': reference.expression, 'namespace': None, 'version': '9',
-                            'type': 'reference.resource_version'})
-        entries.insert(0, {'url': missing, 'namespace': None, 'version': 'v2', 'type': 'reference.system'})
-        self.clear(self.expansion, unresolved_repo_versions=entries)
+        missing = self.pinned('/orgs/nobody/sources/nothing/', 'v2')
+        held_by_none = self.pinned(source.uri, 'v2')
+        # a namespace of its own: a miss recorded in another doesn't name it
+        elsewhere = self.pinned('/orgs/nobody/sources/other/', 'v2', namespace='/orgs/elsewhere/')
+        # force-system-version doesn't apply to a pinned reference: its miss is another reference's
+        forced = self.pinned(source.uri, 'v9')
+        entries = [
+            {'url': missing.system, 'namespace': None, 'version': 'v2', 'type': 'reference.system'},
+            self.resource_version_entry(missing),
+            self.resource_version_entry(held_by_none),
+            {'url': elsewhere.system, 'namespace': '/orgs/other/', 'version': 'v2', 'type': 'reference.system'},
+            self.resource_version_entry(elsewhere),
+            {'url': source.uri, 'namespace': None, 'version': 'v9', 'type': 'reference.system',
+             'parameter': f'{source.uri}|v9'},
+            self.resource_version_entry(forced),
+        ]
+        expected = {'repository_not_found': 3, 'unresolved_references': 3}
+        for apply in (False, True):
+            with self.subTest(apply=apply):
+                self.clear(self.expansion, unresolved_repo_versions=entries)
+                # built with the URL registry off, recomputed with it on
+                with patch.object(Expansion, 'get_system_version_namespace', new=staticmethod(lambda url: url)):
+                    counts, marks = self.backfill(apply)
 
-        def counts(health):
-            return {reason['code']: reason['count'] for reason in health['reasons']
-                    if reason['code'] in ('unresolved_references', 'repository_not_found')}
+                self.assertEqual(counts, expected)
+                # a dry run stores nothing, the marks included
+                self.assertEqual(marks, [None, True, None, None, None, None, None] if apply else [None] * 7)
+        # kept, so the next computation reads it as it was stored
+        self.assertEqual(self.counts(ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).compute()), expected)
 
-        expected = {'repository_not_found': 1, 'unresolved_references': 1}
-        with tempfile.TemporaryDirectory() as directory:
-            output = os.path.join(directory, 'report.jsonl')
-            self.run_command(self.expansion.uri, output=output)
-            with open(output, encoding='utf-8') as file:
-                self.assertEqual(counts(json.loads(file.readline())['health']), expected)
-        # a dry run stores nothing, the marks included
-        self.assertEqual(Expansion.objects.get(id=self.expansion.id).unresolved_repo_versions, entries)
+    def test_a_pinned_reference_whose_release_was_deleted_since_its_build_stays_unresolved(self):
+        """Its build found the release and stored only the resource version it didn't hold"""
+        source = OrganizationSourceFactory()
+        release = OrganizationSourceFactory(
+            mnemonic=source.mnemonic, organization=source.organization, version='v2', released=True)
+        reference = self.pinned(source.uri, 'v2')
+        release.delete()
+        for apply in (False, True):
+            with self.subTest(apply=apply):
+                self.clear(self.expansion, unresolved_repo_versions=[self.resource_version_entry(reference)])
 
-        self.run_command(self.expansion.uri, apply=True)
-
-        self.assertEqual(counts(self.stored(self.expansion)[0]), expected)
-        stored = Expansion.objects.get(id=self.expansion.id).unresolved_repo_versions
-        # only the missing source's reference is marked, so the next computation reads it as it was stored
-        self.assertEqual([entry.get('repository_not_found') for entry in stored], [None, True, None])
-        self.assertEqual(counts(ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).compute()), expected)
+                self.assertEqual(self.backfill(apply), ({'unresolved_references': 1}, [None]))
