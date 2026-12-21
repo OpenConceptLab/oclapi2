@@ -1640,6 +1640,17 @@ class CollectionReferencesViewTest(OCLAPITestCase):
                        f'no concepts or mappings in {repo_version}'
         }
 
+    def _repository_not_found_item(self, expression, repository, named=None):
+        return {
+            'added': True,
+            'resolved': False,
+            'reason': 'repository_not_found',
+            'expression': expression,
+            'repo_versions': [repository],
+            'message': f'The reference is saved in collection {self.collection.name}, but it adds nothing: '
+                       f'{named or repository} could not be found'
+        }
+
     def _added_after_release_item(self, expression, release, resource_type='concept'):
         return {
             'added': True,
@@ -1722,16 +1733,21 @@ class CollectionReferencesViewTest(OCLAPITestCase):
 
     def test_put_200_reference_to_a_repository_the_requester_cannot_view_answers_like_a_missing_one(self):
         source, concept, _ = self._private_source_with_empty_release()
-        missing_expression = '/orgs/nobody/sources/nothing/concepts/c1/'
+        missing_uri = '/orgs/nobody/sources/nothing/'
+        missing_expression = f'{missing_uri}concepts/c1/'
+        missing_version_expression = f'{missing_uri}v1/concepts/c2/'
 
-        response = self._put_expressions([concept.uri, missing_expression])
+        response = self._put_expressions([concept.uri, missing_expression, missing_version_expression])
 
         self.assertEqual(response.status_code, 200)
+        # OCL couldn't evaluate these: not answered as references that matched nothing
         self.assertCountEqual(
             list(response.data),
             [
-                self._resolved_to_nothing_item(concept.uri, source.uri),
-                self._resolved_to_nothing_item(missing_expression, '/orgs/nobody/sources/nothing/')
+                self._repository_not_found_item(concept.uri, source.uri),
+                self._repository_not_found_item(missing_expression, missing_uri),
+                self._repository_not_found_item(
+                    missing_version_expression, missing_uri, named=f'version v1 of {missing_uri}'),
             ]
         )
 

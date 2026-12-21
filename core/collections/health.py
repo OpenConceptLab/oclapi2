@@ -10,11 +10,13 @@ from django.utils import timezone
 from django.utils.functional import cached_property
 
 from core.collections.constants import REFERENCE_VALUESET_NOT_EXPANDED, UNRESOLVED_FILTER_TYPE, \
-    VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP
+    VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, UNRESOLVED_RESOURCE_VERSION_TYPE
 from core.common.constants import HEAD
 from core.common.utils import drop_version, is_canonical_uri, to_parent_uri
 
-RULES_VERSION = 8
+RULES_VERSION = 9
+# the first rules that count a repository not found apart from unresolved references
+REPOSITORY_NOT_FOUND_RULES_VERSION = 9
 
 # member classes
 RELEASE = 'release'
@@ -35,9 +37,11 @@ HEALTHY = 'healthy'
 SYSTEM_VERSION_PARAMETER_TYPE = 'expansion.parameters.system-version'
 VALUE_SET_WITHOUT_EXPANSION = 'value_set_without_expansion'
 UNRESOLVED_REFERENCES = 'unresolved_references'
+REPOSITORY_NOT_FOUND = 'repository_not_found'
 # the reasons get_reasons adds before unresolved_references, in its order
 REASONS_BEFORE_UNRESOLVED = (
     'inconsistent_resolution', 'duplicate_repo_versions', 'locked_version_deleted', 'resource_versioned_references')
+REASONS_BEFORE_REPOSITORY_NOT_FOUND = (*REASONS_BEFORE_UNRESOLVED, UNRESOLVED_REFERENCES)
 # reasons listed as information: they don't make an expansion unhealthy
 INFORMATION_REASONS = ('resource_versioned_references',)
 RESOURCE_TYPES = ('concepts', 'mappings')
@@ -606,13 +610,16 @@ class ExpansionHealth:
         add('resource_versioned_references', len(
             [reference for reference in self.references if reference.is_resource_versioned]))
         unresolved = self.expansion.unresolved_repo_versions or []
-        # a value set with no expansion is counted once, as one without expansion
-        # one no reference matches any more (its namespace changed) is still unresolved
-        add(UNRESOLVED_REFERENCES, len([
+        # only a reference OCL evaluated that matched nothing: a concept or mapping version no repository version holds
+        add(UNRESOLVED_REFERENCES, len(
+            [entry for entry in unresolved if entry.get('type') == UNRESOLVED_RESOURCE_VERSION_TYPE]))
+        # OCL couldn't evaluate these, so they are counted apart from references that resolved to nothing. A value set
+        # with no expansion is counted once, as one without expansion; one no reference matches any more is still here
+        add(REPOSITORY_NOT_FOUND, len([
             entry for entry in unresolved if entry.get('type') not in (
-                SYSTEM_VERSION_PARAMETER_TYPE, UNRESOLVED_FILTER_TYPE, VERSION_CHECK_FAILED_TYPE) and
+                SYSTEM_VERSION_PARAMETER_TYPE, UNRESOLVED_FILTER_TYPE, VERSION_CHECK_FAILED_TYPE,
+                UNRESOLVED_RESOURCE_VERSION_TYPE) and
             entry.get('reason') != REFERENCE_VALUESET_LOOP and not self.is_counted_as_without_expansion(entry)]))
-        # OCL couldn't evaluate these, so they are counted apart from references that resolved to nothing
         add('filter_not_applied', len([entry for entry in unresolved if entry.get('type') == UNRESOLVED_FILTER_TYPE]))
         add(VALUE_SET_WITHOUT_EXPANSION, **self.get_value_set_without_expansion())
         add('system_version_unresolved', len(
@@ -750,8 +757,8 @@ def can_view_value_set(value_set, access):
 
 def get_health_for(health, access):
     """Stored health as one reader may see it: a value set they can't view answers as not found, so it isn't counted
-    as one without expansion, and any unresolved entry it left counts as unresolved. The state follows the reasons
-    left. Health stored before it named its value sets counts none, except for staff"""
+    as one without expansion, and any unresolved entry it left counts as a repository not found. The state follows the
+    reasons left. Health stored before it named its value sets counts none, except for staff"""
     if not health:
         return health
     if any(reason.get('code') == 'locked_version_deleted' for reason in health.get('reasons') or []):
@@ -783,15 +790,17 @@ def with_hidden_value_sets_unresolved(health, access):
         if count:
             kept.append({**reason, 'count': count, 'value_sets': value_sets})
     if hidden_entries:
-        unresolved = next((reason for reason in kept if reason.get('code') == UNRESOLVED_REFERENCES), None)
-        if unresolved:
-            kept[kept.index(unresolved)] = {**unresolved, 'count': unresolved['count'] + hidden_entries}
+        # health stored under older rules counted a value set not found among unresolved references
+        code, before = (REPOSITORY_NOT_FOUND, REASONS_BEFORE_REPOSITORY_NOT_FOUND) if (
+            health.get('rules_version') or 0) >= REPOSITORY_NOT_FOUND_RULES_VERSION else (
+            UNRESOLVED_REFERENCES, REASONS_BEFORE_UNRESOLVED)
+        counted = next((reason for reason in kept if reason.get('code') == code), None)
+        if counted:
+            kept[kept.index(counted)] = {**counted, 'count': counted['count'] + hidden_entries}
         else:
             # where the computation puts it, so it reads as a value set not found would
-            position = next((
-                index for index, reason in enumerate(kept) if reason.get('code') not in REASONS_BEFORE_UNRESOLVED
-            ), len(kept))
-            kept.insert(position, {'code': UNRESOLVED_REFERENCES, 'count': hidden_entries})
+            position = next((index for index, reason in enumerate(kept) if reason.get('code') not in before), len(kept))
+            kept.insert(position, {'code': code, 'count': hidden_entries})
     state = health.get('state')
     if state == UNHEALTHY and not has_problem(kept):
         state = HEAD_RESOLVED if health.get('head_resolved_repositories') else HEALTHY

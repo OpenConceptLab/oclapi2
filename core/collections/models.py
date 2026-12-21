@@ -3496,14 +3496,31 @@ class CollectionReference(models.Model):
     def get_evaluated_repo_version_urls(self, expansion, user, system_version_cache=None):
         """URLs of the repository versions its expansion evaluated it in that `user` can view,
         else of the repositories it names. A version its system names that `user` can't view counts as missing."""
-        expansion_cache = {self.collection_id: expansion}
-        named_version = self._get_expression_system_version(system_version_cache) if self.names_repo_version else None
-        system_versions = [] if named_version and not named_version.has_view_access(user) else \
-            self._get_resolved_system_versions(system_version_cache, expansion_cache)
-        versions = [*system_versions, *self._get_resolved_valueset_versions(expansion_cache=expansion_cache)]
+        valueset_versions = self._get_resolved_valueset_versions(expansion_cache={self.collection_id: expansion})
+        versions = [*self.get_viewable_system_versions(expansion, user, system_version_cache), *(
+            version for version in valueset_versions if version.has_view_access(user))]
         valuesets = self.valueset if isinstance(self.valueset, list) else []
-        return [version.uri for version in versions if version.has_view_access(user)] or compact(
-            [self.system, *valuesets])
+        return [version.uri for version in versions] or compact([self.system, *valuesets])
+
+    def get_viewable_system_versions(self, expansion, user, system_version_cache=None):
+        """The versions of its source or collection its expansion evaluated it in that `user` can view. A version its
+        system names that `user` can't view counts as missing."""
+        named_version = self._get_expression_system_version(system_version_cache) if self.names_repo_version else None
+        if named_version and not named_version.has_view_access(user):
+            return []
+        return [
+            version for version in self._get_resolved_system_versions(
+                system_version_cache, {self.collection_id: expansion}) if version.has_view_access(user)]
+
+    def is_repository_not_found_for(self, expansion, user, system_version_cache=None):
+        """Whether OCL couldn't evaluate it for `user`: no version of its source or collection was found that `user`
+        can view, so it answers as one that doesn't exist, not as one that matched nothing"""
+        return bool(self.system) and not self.get_viewable_system_versions(expansion, user, system_version_cache)
+
+    @property
+    def named_repository(self):
+        """Its source or collection as it names it: with the version it states in its version field"""
+        return f'version {self.version} of {self.system}' if self.version else self.system
 
     def get_release_added_after(self, expansion, user, system_version_cache=None, release_head_cache=None):
         """The latest release of its source, when its expansion evaluated it there and its source's HEAD holds
