@@ -1397,6 +1397,20 @@ class CollectionReferencesViewTest(OCLAPITestCase):
                     if reason['code'] in ('unresolved_references', 'repository_not_found')}
                 self.assertEqual(reasons, expected)
 
+    def test_health_counts_a_pinned_reference_to_a_missing_source_as_built_once_the_url_registry_is_on(self):
+        _, old, _ = self._source_with_concept_version_no_release_holds()
+        expression = f'/orgs/nobody/sources/nothing/concepts/c1/{old.version}/'
+        with patch.object(Expansion, 'get_system_version_namespace', new=staticmethod(lambda owner_url: None)):
+            self.assertEqual(self._put_with_resolution_on(expression).status_code, 200)
+
+        # recomputed from what the build stored, under the namespace the registry now gives its reference
+        expansion = Expansion.objects.get(id=self.collection.expansion.id)
+        with patch.object(Expansion, 'get_system_version_namespace', new=staticmethod(lambda owner_url: owner_url)):
+            reasons = {
+                reason['code']: reason['count'] for reason in ExpansionHealth(expansion).compute()['reasons']
+                if reason['code'] in ('unresolved_references', 'repository_not_found')}
+        self.assertEqual(reasons, {'repository_not_found': 1})
+
     def test_put_200_pinned_reference_naming_a_version_that_does_not_hold_it_names_that_version(self):
         _, old, v2 = self._source_with_concept_version_no_release_holds()
         expression = f'{v2.uri}concepts/c1/{old.version}/'

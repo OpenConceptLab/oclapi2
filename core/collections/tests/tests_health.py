@@ -803,6 +803,13 @@ class ExpansionHealthTest(OCLTestCase):
         self.assertEqual(self.reason_codes(self.health()), {
             'resource_versioned_references': 2, 'unresolved_references': 1, 'repository_not_found': 1})
 
+        # a reference with a namespace of its own pairs only with an entry recorded in that namespace
+        CollectionReference.objects.filter(id=pinned.id).update(namespace='/orgs/elsewhere/')
+        self.expansion.unresolved_repo_versions[1]['namespace'] = '/orgs/elsewhere/'
+        self.expansion.save()
+        self.assertEqual(self.reason_codes(self.health()), {
+            'resource_versioned_references': 2, 'unresolved_references': 2, 'repository_not_found': 1})
+
     def test_a_hidden_value_set_s_entries_read_as_a_repository_not_found_in_its_usual_place(self):
         access = Mock(is_staff=False, can_view_url=Mock(return_value=False))
         health = {'state': UNHEALTHY, 'head_resolved_repositories': [], 'rules_version': RULES_VERSION, 'reasons': [

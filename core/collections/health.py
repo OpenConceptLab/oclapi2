@@ -598,9 +598,12 @@ class ExpansionHealth:
         missing = {
             (entry.get('url'), entry.get('namespace') or None, entry.get('version'))
             for entry in unresolved if entry.get('type') == UNRESOLVED_SYSTEM_TYPE}
+        # one with no namespace of its own was built in its owner's, or in none with the URL registries off then
+        owner = self.collection_version.parent_url
         unevaluated = {
             (reference.expression, reference.namespace or None) for reference in self.references
-            if (reference.system, reference.resolution_namespace or None, reference.version) in missing
+            if any((reference.system, namespace, reference.version) in missing for namespace in (
+                [reference.namespace] if reference.namespace else [None, owner]))
         } if missing else set()
         return [
             entry for entry in unresolved if entry.get('type') == UNRESOLVED_RESOURCE_VERSION_TYPE and
