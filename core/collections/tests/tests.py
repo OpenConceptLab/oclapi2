@@ -368,6 +368,36 @@ class CollectionTest(OCLTestCase):
 
         self.assertEqual(errors, {concept.uri: "'NoneType' object has no attribute 'foo'"})
 
+    def test_add_expressions_selects_only_the_resource_whose_id_is_also_a_route(self):
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        collection.expansion_uri = expansion.uri
+        collection.save()
+        source = OrganizationSourceFactory()
+        concepts = {code: ConceptFactory(parent=source, mnemonic=code, sources=[source])
+                    for code in ('indexes', 'lookup', 'other')}
+        mappings = {code: MappingFactory(parent=source, mnemonic=code) for code in ('indexes', 'other')}
+
+        _, errors = collection.add_expressions(
+            {'expressions': [f'{source.uri}concepts/indexes/', f'{source.uri}mappings/indexes/']},
+            collection.created_by)
+
+        self.assertEqual(errors, {})
+        self.assertEqual(list(expansion.concepts.all()), [concepts['indexes']])
+        self.assertEqual(list(expansion.mappings.all()), [mappings['indexes']])
+
+        _, errors = collection.add_expressions(
+            {'expressions': [f'{source.uri}concepts/', f'{source.uri}mappings/']}, collection.created_by)
+        self.assertEqual(errors, {})
+        _, errors = collection.add_expressions(
+            {'expressions': [f'{source.uri}concepts/lookup/', f'{source.uri}mappings/indexes/'], 'exclude': True},
+            collection.created_by)
+
+        self.assertEqual(errors, {})
+        self.assertEqual(
+            set(expansion.concepts.values_list('mnemonic', flat=True)), {'indexes', 'other'})
+        self.assertEqual(list(expansion.mappings.all()), [mappings['other']])
+
     def test_add_expressions_openmrs_schema(self):
         collection = OrganizationCollectionFactory(custom_validation_schema=OPENMRS_VALIDATION_SCHEMA)
         expansion = ExpansionFactory(collection_version=collection)
@@ -7828,6 +7858,37 @@ class CollectionReferenceExpressionStringParserTest(OCLTestCase):
 
                     collection = f'/{owner}/collections/{repo}/'
                     self.assertEqual(self.get_structure(expression=f'{collection}{suffix}')['valueset'], [collection])
+
+    def test_parse_reads_an_id_that_is_also_the_last_part_of_a_route(self):
+        for owner in ('orgs/MyOrg', 'users/jontest1'):
+            for code in ('indexes', 'cache', 'lookup', 'mapped-sources', 'atom', 'summary', 'export', 'abc'):
+                for reference_type in ('concepts', 'mappings'):
+                    for version in (None, 'v1'):
+                        version_part = f'{version}/' if version else ''
+                        with self.subTest(owner=owner, code=code, reference_type=reference_type, version=version):
+                            source = f'/{owner}/sources/MySource/'
+                            reference = self.get_structure(
+                                expression=f'{source}{version_part}{reference_type}/{code}/')
+                            self.assertEqual(
+                                (reference['system'], reference['version'], reference['reference_type'],
+                                 reference['code'], reference['resource_version']),
+                                (source, version, reference_type, code, None))
+
+                            reference = self.get_structure(
+                                expression=f'{source}{version_part}{reference_type}/{code}/1/')
+                            self.assertEqual((reference['code'], reference['resource_version']), (code, '1'))
+
+                            collection = f'/{owner}/collections/Coll/'
+                            reference = self.get_structure(
+                                expression=f'{collection}{version_part}{reference_type}/{code}/')
+                            self.assertEqual(
+                                (reference['valueset'], reference['reference_type'], reference['code']),
+                                ([f'{collection}|{version}' if version else collection], reference_type, code))
+
+    def test_parse_keeps_a_repo_named_concepts_or_mappings(self):
+        reference = self.get_structure(expression='/orgs/MyOrg/sources/mappings/indexes/')
+
+        self.assertEqual((reference['version'], reference['code']), ('indexes', None))
 
     def test_parse_concept_expressions(self):
         reference = self.get_structure(expression='/concepts/')
