@@ -5760,6 +5760,46 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             entry.get('type') == 'reference.valueset' and entry.get('parameter') and entry.get('url') == valueset and
             entry.get('namespace') == namespace for entry in self.unresolved_repo_versions or [])
 
+    def mark_resource_versions_without_repository(self, save=False):
+        """Entries a build stored before it marked them: each resource-version entry whose own reference finds no
+        version of its source now is marked, as a build marks it. Reads today's data, not what the build found; with
+        `save`, keeps the marks, re-reading the stored entries under a lock so a concurrent change isn't lost"""
+        if save:
+            with transaction.atomic():
+                stored = Expansion.objects.select_for_update().filter(id=self.id).values_list(
+                    'unresolved_repo_versions', flat=True).first() or []
+                marked = self.with_resource_versions_without_repository_marked(stored)
+                if marked != stored:
+                    Expansion.objects.filter(id=self.id).update(unresolved_repo_versions=marked)
+        else:
+            marked = self.with_resource_versions_without_repository_marked(self.unresolved_repo_versions or [])
+        self.unresolved_repo_versions = marked
+
+    def with_resource_versions_without_repository_marked(self, entries):
+        def key_of(entry):
+            return entry.get('url'), entry.get('namespace') or None
+
+        unmarked = {
+            key_of(entry) for entry in entries if entry.get('type') == UNRESOLVED_RESOURCE_VERSION_TYPE and
+            not entry.get(UNRESOLVED_REPOSITORY_NOT_FOUND_MARK)}
+        if not unmarked:
+            return entries
+        found, missing = {}, set()  # found: {(system, namespace, version): whether a version of it exists}
+        for reference in self.collection_version.references.filter(
+                expression__in={url for url, _ in unmarked}).select_related('collection'):
+            key = (reference.expression, reference.namespace or None)
+            if key not in unmarked or not reference.system or not reference.is_resource_versioned:
+                continue
+            lookup = (reference.system, reference.resolution_namespace, reference.version)
+            if lookup not in found:
+                found[lookup] = reference.resolve_expression_system_version is not None
+            if not found[lookup]:
+                missing.add(key)
+        return [
+            {**entry, UNRESOLVED_REPOSITORY_NOT_FOUND_MARK: True}
+            if entry.get('type') == UNRESOLVED_RESOURCE_VERSION_TYPE and key_of(entry) in missing else entry
+            for entry in entries]
+
     def is_unresolved_resource_version(self, reference):
         entry = reference.to_unresolved_resource_version()
         return reference.is_resource_versioned and any(

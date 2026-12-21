@@ -8,12 +8,13 @@ from django.db.models import F
 from mock import patch
 
 from core.collections.health import EMPTY, RULES_VERSION, ExpansionHealth, HEAD_MEMBER, MISMATCH
-from core.collections.models import Expansion
+from core.collections.models import CollectionReference, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory
 from core.common.management.commands.backfill_expansion_health import Command
 from core.common.tests import OCLTestCase
 from core.concepts.tests.factories import ConceptFactory
 from core.mappings.tests.factories import MappingFactory
+from core.sources.tests.factories import OrganizationSourceFactory
 
 
 class ExpansionHealthBackfillTest(OCLTestCase):
@@ -235,3 +236,41 @@ class ExpansionHealthBackfillTest(OCLTestCase):
             self.run_command()
         with self.assertRaises(CommandError):
             self.run_command(self.expansion.uri, all=True)
+
+    def test_a_pinned_reference_to_a_missing_source_stored_before_builds_marked_it_counts_once(self):
+        """Entries stored before builds marked a resource-version entry whose own source wasn't found"""
+        source = OrganizationSourceFactory()
+        OrganizationSourceFactory(
+            mnemonic=source.mnemonic, organization=source.organization, version='v2', released=True)
+        missing = '/orgs/nobody/sources/nothing/'
+        entries = []
+        for system in (missing, source.uri):
+            reference = CollectionReference(
+                expression=f'{system}v2/concepts/c1/9/', collection=self.collection, system=system, version='v2',
+                code='c1', resource_version='9')
+            reference.save()
+            entries.append({'url': reference.expression, 'namespace': None, 'version': '9',
+                            'type': 'reference.resource_version'})
+        entries.insert(0, {'url': missing, 'namespace': None, 'version': 'v2', 'type': 'reference.system'})
+        self.clear(self.expansion, unresolved_repo_versions=entries)
+
+        def counts(health):
+            return {reason['code']: reason['count'] for reason in health['reasons']
+                    if reason['code'] in ('unresolved_references', 'repository_not_found')}
+
+        expected = {'repository_not_found': 1, 'unresolved_references': 1}
+        with tempfile.TemporaryDirectory() as directory:
+            output = os.path.join(directory, 'report.jsonl')
+            self.run_command(self.expansion.uri, output=output)
+            with open(output, encoding='utf-8') as file:
+                self.assertEqual(counts(json.loads(file.readline())['health']), expected)
+        # a dry run stores nothing, the marks included
+        self.assertEqual(Expansion.objects.get(id=self.expansion.id).unresolved_repo_versions, entries)
+
+        self.run_command(self.expansion.uri, apply=True)
+
+        self.assertEqual(counts(self.stored(self.expansion)[0]), expected)
+        stored = Expansion.objects.get(id=self.expansion.id).unresolved_repo_versions
+        # only the missing source's reference is marked, so the next computation reads it as it was stored
+        self.assertEqual([entry.get('repository_not_found') for entry in stored], [None, True, None])
+        self.assertEqual(counts(ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).compute()), expected)
