@@ -330,7 +330,6 @@ class UserProfile(DirtyFieldsMixin, AbstractUser, BaseModel, CommonLogoModel, So
         fails to commit.
         """
         from core.collections.models import Expansion, Collection
-        from core.common.constants import SUPER_ADMIN_USER_ID
         expansions = {'expansion__collection_version__user_id': self.id}
         with transaction.atomic():
             owners = ((UserProfile, 'id'), (Collection, 'user_id'), (Expansion, 'collection_version__user_id'))
@@ -345,7 +344,13 @@ class UserProfile(DirtyFieldsMixin, AbstractUser, BaseModel, CommonLogoModel, So
                 return super().delete(*args, **kwargs)
             finally:  # a rollback drops this
                 transaction.on_commit(lambda: Collection.queue_resources_reindex(
-                    concept_ids, mapping_ids, UserProfile.objects.filter(id=SUPER_ADMIN_USER_ID).first()), robust=True)
+                    concept_ids, mapping_ids, UserProfile.get_super_admin()), robust=True)
+
+    @staticmethod
+    def get_super_admin():
+        """Who owns system work whose own user may be gone, such as a deleted repository's reindex"""
+        from core.common.constants import SUPER_ADMIN_USER_ID
+        return UserProfile.objects.filter(id=SUPER_ADMIN_USER_ID).first()
 
     def undelete(self):
         self.verified = True

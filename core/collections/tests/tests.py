@@ -10624,3 +10624,42 @@ class UserDeleteCollectionCreateConcurrencyTest(OCLAPITransactionTestCase):
         self.assertIsInstance(errors.get('create'), IntegrityError)  # its user is gone by then
         self.assertFalse(Expansion.concepts.through.objects.filter(concept_id=joining.id).exists())
         batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [member.id]})
+
+
+class ExpansionIndexDuringUserDeleteTest(OCLAPITransactionTestCase):
+    """An expansion's tag write already generated when its user's hard delete takes its collection, and lands after
+    the delete's reindex"""
+
+    @patch('core.common.models.BatchIndexRun.refresh', Mock())
+    @patch('core.common.models.batch_index_resources')
+    @patch('core.common.models.BatchIndexRun.bulk')
+    def test_a_tag_write_landing_after_the_user_delete_s_reindex_is_cleaned_up_after_it(
+            self, bulk_mock, batch_index_resources_mock):
+        concept = ConceptFactory()  # another owner's, which outlives the user
+        user = UserProfileFactory()
+        expansion = ExpansionFactory(collection_version=UserCollectionFactory(user=user))
+        expansion.concepts.add(concept)
+        tags = {}  # concept id: the expansion URLs in its search document
+        owners = []
+
+        def full_index(args, task_id, **_):  # batch_index_resources' task: the documents built from the rows
+            owners.append(Task.objects.get(id=task_id).created_by_id)
+            for instance in Concept.objects.filter(**args[1]):
+                tags[instance.id] = set(ConceptDocument().prepare(instance)['expansion_url'])
+
+        def write_after_the_delete(_, actions, __):  # generated while it's there, applied once it's reindexed
+            actions = list(actions)
+            UserProfile.objects.get(id=user.id).delete()
+            for action in actions:
+                tags.setdefault(action['_id'], set()).update(action['script']['params']['expansion_url'])
+
+        batch_index_resources_mock.name = 'core.common.tasks.batch_index_resources'
+        batch_index_resources_mock.apply_async.side_effect = full_index
+        bulk_mock.side_effect = write_after_the_delete
+        with override_settings(TEST_MODE=False):
+            index_expansion_concepts(expansion.id)
+
+        bulk_mock.assert_called_once()
+        self.assertFalse(Expansion.objects.filter(id=expansion.id).exists())
+        self.assertEqual(tags, {concept.id: set()})  # the delete's reindex, then the write, then another reindex
+        self.assertEqual(owners, [SUPER_ADMIN_USER_ID, SUPER_ADMIN_USER_ID])
