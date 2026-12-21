@@ -534,6 +534,99 @@ class RerankScoreCache:
         logger.warning('Rerank score cache skipped for %s s: %s', settings.RERANKER_SCORE_CACHE_RETRY_SECONDS, error)
 
 
+class RerankEndpointStatus:
+    """
+    Whether the rerank endpoint is down. After it times out or can't be reached, requests skip it for
+    RERANKER_SERVICE_RETRY_SECONDS, then one request tries it again. Shared through Redis, else kept per process.
+    """
+    UP, DOWN, PROBE = 'up', 'down', 'probe'
+    DOWN_KEY = 'rerank_endpoint:down_until'
+    PROBE_KEY = 'rerank_endpoint:probe'
+    local_down_until = None
+    local_probe_until = 0.0
+    lock = threading.Lock()
+
+    @classmethod
+    def check(cls, probe_seconds):
+        """UP; DOWN while it's skipped; PROBE for the one request that tries it again once its retry time comes."""
+        down_until = cls._read_down_until()
+        if down_until is None:
+            return cls.UP
+        now = time.time()
+        if now < down_until:
+            return cls.DOWN
+        return cls.PROBE if cls._claim_probe(now, probe_seconds) else cls.DOWN
+
+    @classmethod
+    def mark_down(cls):
+        until = time.time() + settings.RERANKER_SERVICE_RETRY_SECONDS
+        with cls.lock:
+            cls.local_down_until = until
+            cls.local_probe_until = 0.0
+        cls._write_shared(lambda pipeline: pipeline.set(
+            cls.DOWN_KEY, repr(until), ex=math.ceil(settings.RERANKER_SERVICE_RETRY_SECONDS) + 300
+        ).delete(cls.PROBE_KEY))
+        logger.warning('Rerank endpoint skipped for %s s', settings.RERANKER_SERVICE_RETRY_SECONDS)
+
+    @classmethod
+    def mark_up(cls):
+        with cls.lock:
+            cls.local_down_until = None
+            cls.local_probe_until = 0.0
+        cls._write_shared(lambda pipeline: pipeline.delete(cls.DOWN_KEY, cls.PROBE_KEY))
+
+    @classmethod
+    def reset(cls):
+        with cls.lock:
+            cls.local_down_until = None
+            cls.local_probe_until = 0.0
+
+    @classmethod
+    def _get_shared_client(cls):
+        return RerankScoreCache.get_client() if time.monotonic() >= RerankScoreCache.unavailable_until else None
+
+    @classmethod
+    def _read_down_until(cls):
+        client = cls._get_shared_client()
+        if client is not None:
+            try:
+                value = client.get(cls.DOWN_KEY)
+                return None if value is None else float(value)
+            except Exception as ex:  # pylint: disable=broad-except
+                RerankScoreCache.mark_unavailable(ex)
+        return cls.local_down_until
+
+    @classmethod
+    def _claim_probe(cls, now, probe_seconds):
+        client = cls._get_shared_client()
+        if client is not None:
+            try:
+                return bool(client.set(cls.PROBE_KEY, '1', nx=True, ex=max(1, math.ceil(probe_seconds))))
+            except Exception as ex:  # pylint: disable=broad-except
+                RerankScoreCache.mark_unavailable(ex)
+        with cls.lock:
+            if now < cls.local_probe_until:
+                return False
+            cls.local_probe_until = now + probe_seconds
+            return True
+
+    @classmethod
+    def _write_shared(cls, write):
+        client = cls._get_shared_client()
+        if client is None or refuse('cache write', 'rerank endpoint status'):
+            return
+        try:
+            pipeline = client.pipeline(transaction=False)
+            write(pipeline)
+            pipeline.execute()
+        except Exception as ex:  # pylint: disable=broad-except
+            RerankScoreCache.mark_unavailable(ex)
+
+
+class RerankEndpointDown(Exception):
+    """The rerank endpoint is being skipped after it timed out or couldn't be reached."""
+
+
 class RerankerUnavailable(Exception):
     """The rerank endpoint can't score now, and no model is loaded in-process to score instead."""
 
@@ -609,7 +702,11 @@ class Reranker:
     LOCAL_MAX_LENGTH = 128
     # scores are cached per backend, as the endpoint's and in-process ones may differ (e.g. by truncation)
     LOCAL_BACKEND = f'local max_length={LOCAL_MAX_LENGTH}'
-    SERVICE_ERRORS = (aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError, IndexError, RerankBudgetSpent)
+    SERVICE_ERRORS = (
+        aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError, IndexError, RerankBudgetSpent,
+        RerankEndpointDown)
+    # a call that waited this long and timed out means the endpoint is down, not that the request's budget ran low
+    DOWN_AFTER_TIMEOUT_SECONDS = 5
 
     def __init__(self, model_name=None, budget=None):
         self.model_name = model_name or None
@@ -669,8 +766,8 @@ class Reranker:
             except self.SERVICE_ERRORS as ex:
                 self.budget.mark_failed()
                 if not self.encoder:
-                    raise RerankerUnavailable(str(ex)) from ex
-                logger.warning('Rerank endpoint failed, scoring in-process: %s', ex)
+                    raise RerankerUnavailable(self._describe_error(ex)) from ex
+                logger.warning('Rerank endpoint failed, scoring in-process: %s', self._describe_error(ex))
         return self._score_texts_with(txt, docs, self._predict_locally, self.LOCAL_BACKEND)
 
     def _score_texts_with(self, txt, docs, predict, backend):
@@ -703,12 +800,32 @@ class Reranker:
         batch_size = max(1, settings.RERANKER_SERVICE_BATCH_SIZE)
         batches = [docs[start:start + batch_size] for start in range(0, len(docs), batch_size)]
         remaining = self.budget.get_remaining()
+        status = RerankEndpointStatus.check(probe_seconds=remaining)
+        if status == RerankEndpointStatus.DOWN:
+            raise RerankEndpointDown('The rerank endpoint is skipped for now.')
         started_at = time.monotonic()
         try:
             answers = asyncio.run(self._fetch_from_service(txt, batches, remaining))
+        except (TimeoutError, aiohttp.ClientConnectionError) as ex:
+            if status == RerankEndpointStatus.PROBE or not isinstance(ex, TimeoutError) or \
+                    remaining >= self.DOWN_AFTER_TIMEOUT_SECONDS:
+                RerankEndpointStatus.mark_down()
+            raise
+        except Exception:
+            if status == RerankEndpointStatus.PROBE:  # its retry failed some other way: skip it again
+                RerankEndpointStatus.mark_down()
+            raise
         finally:
             self.budget.spend(time.monotonic() - started_at)
+        if status == RerankEndpointStatus.PROBE:
+            RerankEndpointStatus.mark_up()
         return [score for answer in answers for score in answer]
+
+    @staticmethod
+    def _describe_error(error):
+        """The error's type and HTTP status, never its text, which a gateway could fill with a request header."""
+        status = getattr(error, 'status', None)
+        return f'{type(error).__name__} {status}' if status else type(error).__name__
 
     @staticmethod
     def _read_batch_scores(answer, size):

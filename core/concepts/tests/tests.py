@@ -1,4 +1,5 @@
 import json
+import os
 import select
 import socket
 from datetime import timedelta
@@ -8,12 +9,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from unittest.mock import ANY, Mock, patch
 
+import aiohttp
 import factory
+import fakeredis
 from elasticsearch_dsl.utils import AttrDict
 from django.conf import settings
 from django.contrib.auth.models import Group
 from django.core.management import call_command
-from django.core.exceptions import ValidationError
+from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.db import IntegrityError, connection, transaction
 from django.test.utils import CaptureQueriesContext
 from django.http import Http404, QueryDict
@@ -25,7 +28,8 @@ from rest_framework.test import APIClient
 from core.collections.models import CollectionReference
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.common.constants import OPENMRS_VALIDATION_SCHEMA, HEAD, ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, LATEST
-from core.common.search import CustomESSearch, Reranker, RerankerUnavailable, RerankScoreCache, RerankBudget
+from core.common.search import (
+    CustomESSearch, Reranker, RerankerUnavailable, RerankScoreCache, RerankBudget, RerankEndpointStatus)
 from core.common.mixins import SourceChildMixin
 from core.common.tests import OCLTestCase, OCLAPITestCase, OCLAPITransactionTestCase, PREVIEW_GROUP_NAME
 from core.concepts.constants import (
@@ -541,6 +545,11 @@ class ConceptTest(OCLTestCase):
         no_endpoint = override_settings(RERANKER_SERVICE_URL='', RERANKER_SERVICE_TOKEN='')  # tests pick their own
         no_endpoint.enable()
         self.addCleanup(no_endpoint.disable)
+        RerankEndpointStatus.reset()
+        self.addCleanup(RerankEndpointStatus.reset)
+        no_shared_status = patch.object(RerankEndpointStatus, '_get_shared_client', return_value=None)
+        no_shared_status.start()
+        self.addCleanup(no_shared_status.stop)
 
     def test_concept(self):
         self.assertEqual(Concept().concept, '')
@@ -987,6 +996,150 @@ class ConceptTest(OCLTestCase):
             with self.assertRaises(RerankerUnavailable):
                 Reranker(budget=budget).rerank(hits=[{'name': 'D'}], txt='d')
             self.assertEqual(len(received), 2)
+
+    @staticmethod
+    def _hang(disconnected=None):
+        """Answers nothing for 3 s, or until the client hangs up."""
+        def answer(handler, _):
+            for _ in range(60):
+                readable, _, _ = select.select([handler.connection], [], [], 0.05)
+                if readable and not handler.connection.recv(1, socket.MSG_PEEK):
+                    if disconnected:
+                        disconnected.set()
+                    return
+        return answer
+
+    def _rank_with_endpoint(self, budget_seconds=0.3):
+        """Ranks one hit with a fresh request budget, returning its scores and how long it took."""
+        started_at = time.monotonic()
+        scores = Reranker(budget=RerankBudget(seconds=budget_seconds))._predict_scores(  # pylint: disable=protected-access
+            hits=[{'name': 'A'}], txt='a', name_key='name', source_attr=None, should_convert_source_to_dict=True)
+        return scores, time.monotonic() - started_at
+
+    @patch.object(Reranker, 'DOWN_AFTER_TIMEOUT_SECONDS', 0.1)
+    @patch.object(Reranker, '_get_encoder_state')
+    def test_reranker_skips_a_hung_endpoint_until_its_retry_time(self, get_encoder_state_mock):
+        get_encoder_state_mock.return_value = self._encoder_state(0.6)
+        url, received = self._start_rerank_endpoint(self._hang())
+
+        with self._endpoint_settings(url, RERANKER_SERVICE_RETRY_SECONDS=30):
+            scores, seconds = self._rank_with_endpoint()
+            self.assertEqual(scores, [0.6])
+            self.assertLess(seconds, 1)
+            self.assertEqual(len(received), 1)
+
+            # the next requests fall back at once, without calling it
+            for _ in range(3):
+                scores, seconds = self._rank_with_endpoint()
+                self.assertEqual(scores, [0.6])
+                self.assertLess(seconds, 0.1)
+            self.assertEqual(len(received), 1)
+
+    @patch.object(Reranker, '_get_encoder_state')
+    def test_reranker_keeps_calling_an_endpoint_that_fails_fast_or_runs_out_of_a_short_budget(
+            self, get_encoder_state_mock):
+        get_encoder_state_mock.return_value = self._encoder_state(0.6)
+        for answer in [self._fail(503), self._hang()]:  # a 503, and a timeout of a budget under 5 s
+            url, received = self._start_rerank_endpoint(answer)
+            with self.subTest(answer=answer), self._endpoint_settings(url):
+                self._rank_with_endpoint()
+                self._rank_with_endpoint()
+                self.assertEqual(len(received), 2)
+                self.assertIsNone(RerankEndpointStatus.local_down_until)
+
+    @patch.object(Reranker, '_get_encoder_state')
+    def test_reranker_lets_one_request_retry_the_endpoint_when_its_retry_time_comes(self, get_encoder_state_mock):
+        get_encoder_state_mock.return_value = self._encoder_state(0.6)
+        healthy = threading.Event()
+
+        def answer(handler, payload):
+            if healthy.is_set():
+                self._score_texts_by({'A': 0.9})(handler, payload)
+            else:
+                self._fail(503)(handler, payload)
+        url, received = self._start_rerank_endpoint(answer)
+
+        with self._endpoint_settings(url, RERANKER_SERVICE_RETRY_SECONDS=0.2):
+            RerankEndpointStatus.mark_down()
+            self.assertEqual(self._rank_with_endpoint()[0], [0.6])
+            self.assertEqual(len(received), 0)
+
+            time.sleep(0.25)  # retry time: the one request that retries it gets a 503, so it's skipped again
+            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), RerankEndpointStatus.PROBE)
+            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), RerankEndpointStatus.DOWN)
+            RerankEndpointStatus.local_probe_until = 0.0
+            self.assertEqual(self._rank_with_endpoint()[0], [0.6])
+            self.assertEqual(len(received), 1)
+            self.assertEqual(self._rank_with_endpoint()[0], [0.6])
+            self.assertEqual(len(received), 1)
+
+            healthy.set()
+            time.sleep(0.25)  # this time the retry succeeds, and every request uses it again
+            self.assertEqual(self._rank_with_endpoint()[0], [0.9])
+            self.assertIsNone(RerankEndpointStatus.local_down_until)
+            self.assertEqual(self._rank_with_endpoint()[0], [0.9])
+            self.assertEqual(len(received), 3)
+
+    def test_rerank_endpoint_status_is_shared_through_redis(self):
+        client = fakeredis.FakeRedis()
+        with patch.object(RerankEndpointStatus, '_get_shared_client', return_value=client), \
+                override_settings(RERANKER_SERVICE_RETRY_SECONDS=30):
+            RerankEndpointStatus.mark_down()
+            RerankEndpointStatus.reset()  # as another process sees it
+
+            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), RerankEndpointStatus.DOWN)
+            self.assertGreater(client.ttl(RerankEndpointStatus.DOWN_KEY), 30)
+
+            client.set(RerankEndpointStatus.DOWN_KEY, repr(time.time() - 1))  # its retry time has come
+            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), RerankEndpointStatus.PROBE)
+            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), RerankEndpointStatus.DOWN)
+
+            RerankEndpointStatus.mark_up()
+            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), RerankEndpointStatus.UP)
+            self.assertEqual(client.keys('rerank_endpoint:*'), [])
+
+    @patch.object(RerankScoreCache, 'mark_unavailable')
+    def test_rerank_endpoint_status_is_kept_in_process_when_redis_fails(self, mark_unavailable_mock):
+        client = Mock()
+        client.get.side_effect = client.set.side_effect = client.pipeline.side_effect = ConnectionError('down')
+        with patch.object(RerankEndpointStatus, '_get_shared_client', return_value=client), \
+                override_settings(RERANKER_SERVICE_RETRY_SECONDS=30):
+            RerankEndpointStatus.mark_down()
+
+            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), RerankEndpointStatus.DOWN)
+        mark_unavailable_mock.assert_called()
+
+    def test_reranker_describes_an_endpoint_error_without_its_text(self):
+        error = aiohttp.ClientResponseError(Mock(), (), status=401, message='Bearer secret was rejected')
+
+        self.assertEqual(Reranker._describe_error(error), 'ClientResponseError 401')  # pylint: disable=protected-access
+        self.assertEqual(Reranker._describe_error(TimeoutError('x')), 'TimeoutError')  # pylint: disable=protected-access
+
+    def test_reranker_number_settings_fall_back_on_blank_and_reject_invalid_values(self):
+        from core.settings import get_positive_number_from_env
+        for value, expected in [(None, 20.0), ('', 20.0), (' ', 20.0), ('2.5', 2.5)]:
+            with patch.dict(os.environ, {} if value is None else {'TEST_RERANK_NUMBER': value}):
+                self.assertEqual(get_positive_number_from_env('TEST_RERANK_NUMBER', 20.0), expected)
+        for value in ['abc', 'inf', 'nan', '0', '-1']:
+            with patch.dict(os.environ, {'TEST_RERANK_NUMBER': value}), self.assertRaises(ImproperlyConfigured):
+                get_positive_number_from_env('TEST_RERANK_NUMBER', 20.0)
+        with patch.dict(os.environ, {'TEST_RERANK_NUMBER': '1.5'}), self.assertRaises(ImproperlyConfigured):
+            get_positive_number_from_env('TEST_RERANK_NUMBER', 32, int)
+
+    def test_reranker_service_url_setting_is_checked(self):
+        from core.settings import get_reranker_service_url
+        for url, token, expected in [
+                (None, '', ''), ('', 'secret', ''),
+                ('https://abc.endpoints.huggingface.cloud/', 'secret', 'https://abc.endpoints.huggingface.cloud'),
+                ('https://proxy.example.org/reranker', 'secret', 'https://proxy.example.org/reranker'),
+                ('http://reranker:8080', '', 'http://reranker:8080'),
+                ('http://localhost:8080', 'secret', 'http://localhost:8080')]:
+            self.assertEqual(get_reranker_service_url(url, token), expected)
+        for url, token in [
+                ('https://abc.endpoints.huggingface.cloud/rerank', ''), ('abc.endpoints.huggingface.cloud', ''),
+                ('ftp://reranker', ''), ('http://abc.endpoints.huggingface.cloud', 'secret')]:
+            with self.assertRaises(ImproperlyConfigured):
+                get_reranker_service_url(url, token)
 
     @patch.object(Reranker, '_get_encoder_state')
     def test_reranker_gives_up_on_a_stalled_endpoint_and_its_next_call_goes_through(self, get_encoder_state_mock):
