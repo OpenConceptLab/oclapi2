@@ -10531,3 +10531,96 @@ class UserDeleteConcurrencyTest(OCLAPITransactionTestCase):
         self.assertIsInstance(errors.get('join'), IntegrityError)  # its expansion is gone by then
         self.assertFalse(Expansion.concepts.through.objects.filter(concept_id=joining.id).exists())
         batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [member.id]})
+
+
+class ExpansionIndexDuringSoftDeleteTest(OCLAPITransactionTestCase):
+    """An expansion's tag write already generated when its soft delete commits, and lands after the delete's reindex"""
+
+    @patch('core.common.models.BatchIndexRun.refresh', Mock())
+    @patch('core.common.models.batch_index_resources')
+    @patch('core.common.models.BatchIndexRun.bulk')
+    def test_a_tag_write_landing_after_the_soft_delete_s_reindex_is_cleaned_up_after_it(
+            self, bulk_mock, batch_index_resources_mock):
+        concept, mapping = ConceptFactory(), MappingFactory()
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        expansion.concepts.add(concept)
+        expansion.mappings.add(mapping)
+        tags = {}  # (resource, id): the expansion URLs in its search document
+
+        def full_index(args, **_):  # batch_index_resources' task: the documents built from the rows
+            resource, filters = args
+            model, document = (Concept, ConceptDocument) if resource == 'concept' else (Mapping, MappingDocument)
+            for instance in model.objects.filter(**filters):
+                tags[(resource, instance.id)] = set(document().prepare(instance)['expansion_url'])
+
+        def write_after_the_delete(doc, actions, _):  # generated while it's active, applied once it's reindexed
+            actions = list(actions)
+            Expansion.objects.get(id=expansion.id).soft_delete()
+            resource = 'concept' if isinstance(doc, ConceptDocument) else 'mapping'
+            for action in actions:
+                tags.setdefault((resource, action['_id']), set()).update(action['script']['params']['expansion_url'])
+
+        batch_index_resources_mock.name = 'core.common.tasks.batch_index_resources'
+        batch_index_resources_mock.apply_async.side_effect = full_index
+        bulk_mock.side_effect = write_after_the_delete
+        with override_settings(TEST_MODE=False):
+            for key, queryset, document in ((('concept', concept.id), expansion.concepts.all(), ConceptDocument),
+                                            (('mapping', mapping.id), expansion.mappings.all(), MappingDocument)):
+                Expansion.objects.get(id=expansion.id).undelete()
+                bulk_mock.reset_mock()
+                Expansion.objects.get(id=expansion.id).batch_index(queryset, document)
+                bulk_mock.assert_called_once()
+                self.assertEqual(tags[key], set(), key)  # the delete's reindex, then the write, then another reindex
+
+
+class UserDeleteCollectionCreateConcurrencyTest(OCLAPITransactionTestCase):
+    """A collection, its expansion and a member made for a user while it's hard deleted, on separate connections"""
+
+    @patch('core.common.models.batch_index_resources')
+    def test_a_collection_made_after_the_user_delete_reads_members_fails_to_commit(self, batch_index_resources_mock):  # pylint: disable=too-many-locals
+        member, joining = ConceptFactory(), ConceptFactory()  # another owner's
+        user = UserProfileFactory()
+        ExpansionFactory(collection_version=UserCollectionFactory(user=user)).concepts.add(member)
+        model_delete = models.Model.delete
+        members_read, delete_may_go_on = threading.Event(), threading.Event()
+        errors = {}
+
+        def delete_once_members_are_read(instance, *args, **kwargs):  # the cascade, after UserProfile.delete's read
+            if isinstance(instance, UserProfile):
+                members_read.set()
+                delete_may_go_on.wait(30)
+            return model_delete(instance, *args, **kwargs)
+
+        def delete():
+            try:
+                UserProfile.objects.get(id=user.id).delete()
+            finally:
+                connection.close()
+
+        def create():
+            try:
+                with transaction.atomic():
+                    expansion = ExpansionFactory(collection_version=UserCollectionFactory(user_id=user.id))
+                    Expansion.concepts.through.objects.create(expansion_id=expansion.id, concept_id=joining.id)
+            except IntegrityError as ex:
+                errors['create'] = ex
+            finally:
+                connection.close()
+
+        with patch.object(models.Model, 'delete', delete_once_members_are_read):
+            deleting = threading.Thread(target=delete, daemon=True)
+            deleting.start()
+            self.assertTrue(members_read.wait(30))
+            creating = threading.Thread(target=create, daemon=True)
+            creating.start()
+            creating.join(timeout=1)
+            self.assertTrue(creating.is_alive())  # it can't commit while the delete holds the user's row
+            delete_may_go_on.set()
+            for thread in (deleting, creating):
+                thread.join(timeout=30)
+            self.assertFalse(deleting.is_alive() or creating.is_alive())
+
+        self.assertFalse(UserProfile.objects.filter(id=user.id).exists())
+        self.assertIsInstance(errors.get('create'), IntegrityError)  # its user is gone by then
+        self.assertFalse(Expansion.concepts.through.objects.filter(concept_id=joining.id).exists())
+        batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [member.id]})

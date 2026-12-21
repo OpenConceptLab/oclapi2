@@ -3679,12 +3679,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 super().undelete()
                 transaction.on_commit(self.get_members_reindex(), robust=True)
 
-    def get_members_reindex(self):
-        """A callable that indexes again the concepts and mappings it has now, whose documents name it."""
-        concept_ids = set(
-            Expansion.concepts.through.objects.filter(expansion_id=self.id).values_list('concept_id', flat=True))
-        mapping_ids = set(
-            Expansion.mappings.through.objects.filter(expansion_id=self.id).values_list('mapping_id', flat=True))
+    def get_members_reindex(self, concept_ids=None, mapping_ids=None):
+        """A callable that indexes again these concepts and mappings, by default those it has now, whose documents
+        name it."""
+        if concept_ids is None:
+            concept_ids = set(
+                Expansion.concepts.through.objects.filter(expansion_id=self.id).values_list('concept_id', flat=True))
+        if mapping_ids is None:
+            mapping_ids = set(
+                Expansion.mappings.through.objects.filter(expansion_id=self.id).values_list('mapping_id', flat=True))
         collection_version = self.collection_version
         user = get(collection_version, 'head.updated_by') or collection_version.updated_by
         return lambda: collection_version.queue_children_reindex(concept_ids, mapping_ids, user)
@@ -3901,6 +3904,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         No DB query — all values are derived from self.uri and self.mnemonic.
         Uses a Painless script so existing values from other expansions are preserved.
         Falls back to full re-index for any docs not yet present in ES. Each batch writes nothing once it's inactive.
+        A batch that finds it inactive once written may have landed after its delete's member reindex: it queues
+        another for its members, which runs after the write. Otherwise the delete's own reindex comes after it.
         """
         if get(settings, 'TEST_MODE', False):
             return None
@@ -3924,11 +3929,17 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     },
                 }
 
+        def reindex_if_deleted(batch_ids):
+            if not Expansion.objects.filter(id=self.id, is_active=True).exists():
+                ids = (set(), set(batch_ids)) if queryset.model is Mapping else (set(batch_ids), set())
+                transaction.on_commit(self.get_members_reindex(*ids), robust=True)
+
         return BaseModel.batch_index_partial_by_ids(
             queryset, document, get_actions,
             on_bulk_error=lambda err: BaseModel.full_index_missing_docs_or_raise(
                 err, queryset, document, kwargs.get('prefetch', []), kwargs.get('select_related', [])
-            )
+            ),
+            after_batch=reindex_if_deleted
         )
 
     def apply_parameters(self, queryset, is_concept_queryset):
