@@ -38,8 +38,6 @@ from core.tasks.constants import LOST_TASK_MESSAGE, LOST_TASK_PREFIX, EXPORT_TAS
 
 logger = logging.getLogger('oclapi')
 
-logger = logging.getLogger('oclapi')
-
 
 class Task(models.Model):
     class Meta:
@@ -522,14 +520,14 @@ class Task(models.Model):
             raise
 
     @classmethod
-    def record_index_failure(cls, name, task_id, args, exception, retries=0):  # pylint: disable=too-many-arguments
+    def record_index_failure(cls, name, task_id, args, exception):
         """A failed Task, with the arguments to send it again, for a search index write that was given up on; one that
-        failed for a reason that can pass is marked transient, for redrive_failed_index_tasks. Never raises: it's
-        recorded while another error is on its way."""
+        failed for a reason that can pass is marked transient, for redrive_failed_index_tasks. Its retry counts the
+        times that sent it again. Never raises: it's recorded while another error is on its way."""
         from core.common.models import BatchIndexRun
         try:
             task, created = cls.objects.get_or_create(id=task_id, defaults={
-                'name': name, 'args': list(args or []), 'queue': cls.INDEXING_QUEUE, 'retry': retries})
+                'name': name, 'args': list(args or []), 'queue': cls.INDEXING_QUEUE})
             if not created and task.args is None:
                 task.args = list(args or [])
             task.state = FAILURE
@@ -544,12 +542,13 @@ class Task(models.Model):
 
     @classmethod
     def failed_index_tasks(cls):
-        """Search index writes to send again: failed for a reason that can pass, a while ago, and first queued in the
-        last INDEX_TASK_REDRIVE_HOURS. Oldest first. One that fails for good is left for repair."""
+        """Search index writes to send again: failed for a reason that can pass, a while ago, first queued in the last
+        INDEX_TASK_REDRIVE_HOURS and sent again fewer than INDEX_TASK_REDRIVE_MAX times. Oldest first. One that fails
+        for good, or keeps failing, is left for repair."""
         now = timezone.now()
         names = [*cls.REDRIVEN_INDEX_TASK_NAMES, *(name.rsplit('.', 1)[-1] for name in cls.REDRIVEN_INDEX_TASK_NAMES)]
         return cls.objects.filter(
-            name__in=names, state=FAILURE, summary__transient=True,
+            name__in=names, state=FAILURE, summary__transient=True, retry__lt=settings.INDEX_TASK_REDRIVE_MAX,
             created_at__gte=now - timezone.timedelta(hours=settings.INDEX_TASK_REDRIVE_HOURS),
             finished_at__lt=now - timezone.timedelta(minutes=settings.INDEX_TASK_REDRIVE_AFTER_MINUTES),
         ).order_by('finished_at')
@@ -563,7 +562,7 @@ class Task(models.Model):
                 sent += task.redrive_index()
             except Exception as ex:  # pylint: disable=broad-except
                 logger.error('Could not send again the failed search index write %s (%s): %s', task.id, task.name, ex)
-                cls.record_index_failure(task.name, task.id, task.args, ex, task.retry)
+                cls.record_index_failure(task.name, task.id, task.args, ex)
         return sent
 
     def redrive_index(self):
@@ -942,11 +941,11 @@ class IndexTask(AsyncTask):  # pylint: disable=abstract-method
             try:
                 raise self.retry(exc=ex, countdown=countdown, max_retries=settings.INDEX_TASK_MAX_RETRIES)
             except Reject:
-                Task.record_index_failure(self.name, self.request.id, args, ex, self.request.retries)
+                Task.record_index_failure(self.name, self.request.id, args, ex)
                 raise
 
     def on_failure(self, exc, task_id, args, kwargs, einfo):  # pylint: disable=too-many-arguments
-        Task.record_index_failure(self.name, task_id, args, exc, self.request.retries)
+        Task.record_index_failure(self.name, task_id, args, exc)
         return super().on_failure(exc, task_id, args, kwargs, einfo)
 
     def after_return(self, status, retval, task_id, args, kwargs, einfo):  # pylint: disable=too-many-arguments

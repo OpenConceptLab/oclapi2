@@ -539,12 +539,14 @@ CELERY_TASK_ROUTES = {
 }
 
 # Search index writes (core.tasks.models.IndexTask): one that fails for a reason that can pass is retried with
-# backoff, then recorded as a failed task and sent again by a sweep for INDEX_TASK_REDRIVE_HOURS
+# backoff, then recorded as a failed task and sent again by a sweep, up to INDEX_TASK_REDRIVE_MAX times in
+# INDEX_TASK_REDRIVE_HOURS
 INDEX_TASK_MAX_RETRIES = int(os.environ.get('INDEX_TASK_MAX_RETRIES', 5))
 INDEX_TASK_RETRY_BACKOFF_SECONDS = int(os.environ.get('INDEX_TASK_RETRY_BACKOFF_SECONDS', 10))
 INDEX_TASK_RETRY_BACKOFF_MAX_SECONDS = int(os.environ.get('INDEX_TASK_RETRY_BACKOFF_MAX_SECONDS', 300))
 INDEX_TASK_REDRIVE_AFTER_MINUTES = int(os.environ.get('INDEX_TASK_REDRIVE_AFTER_MINUTES', 10))
 INDEX_TASK_REDRIVE_HOURS = int(os.environ.get('INDEX_TASK_REDRIVE_HOURS', 24))
+INDEX_TASK_REDRIVE_MAX = int(os.environ.get('INDEX_TASK_REDRIVE_MAX', 3))
 INDEX_TASK_REDRIVE_BATCH_SIZE = int(os.environ.get('INDEX_TASK_REDRIVE_BATCH_SIZE', 200))
 
 CELERY_RESULT_BACKEND_ALWAYS_RETRY = True

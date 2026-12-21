@@ -130,7 +130,7 @@ class IndexTaskTest(OCLTestCase):
         self.assertEqual(task.name, HANDLE_SAVE)
         self.assertEqual(task.args, ['concepts', 'concept', 1])
         self.assertEqual(task.queue, 'indexing')
-        self.assertEqual(task.retry, 1)
+        self.assertEqual(task.retry, 0)  # counts the sweep's sends, not the worker's retries
         self.assertTrue(task.summary['transient'])
 
         handle_save.after_return(REJECTED, None, 'task-id', ('concepts', 'concept', 1), {}, None)
@@ -225,6 +225,15 @@ class FailedIndexTasksTest(OCLTestCase):
         self.failed('other-task', name='core.common.tasks.index_source_concepts')
 
         self.assertEqual(list(Task.failed_index_tasks().values_list('id', flat=True)), ['batch', 'save', 'short-name'])
+
+    @override_settings(INDEX_TASK_REDRIVE_MAX=3)
+    def test_one_sent_again_as_many_times_as_allowed_is_left_for_repair(self):
+        self.failed('twice')
+        self.failed('thrice')
+        Task.objects.filter(id='twice').update(retry=2)
+        Task.objects.filter(id='thrice').update(retry=3)
+
+        self.assertEqual(list(Task.failed_index_tasks().values_list('id', flat=True)), ['twice'])
 
     @patch('core.tasks.models.Task.redrive_index', return_value=True)
     def test_redrive_sends_them_again_up_to_a_limit(self, redrive_index):
