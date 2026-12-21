@@ -10,9 +10,11 @@ import re
 import threading
 import time
 import urllib
+import uuid
 from collections import OrderedDict
 
 import aiohttp
+import redis
 from cid.locals import get_cid
 from django.conf import settings
 from django.db.models import Case, When, IntegerField
@@ -537,48 +539,80 @@ class RerankScoreCache:
 class RerankEndpointStatus:
     """
     Whether the rerank endpoint is down. After it times out or can't be reached, requests skip it for
-    RERANKER_SERVICE_RETRY_SECONDS, then one request tries it again. Shared through Redis, else kept per process.
+    RERANKER_SERVICE_RETRY_SECONDS, then one request, the probe, tries it again. Shared through Redis; a cooldown
+    Redis couldn't record is kept in this process until it ends. A probe's outcome applies only to the cooldown it
+    claimed, so a stale probe never clears a newer one.
     """
     UP, DOWN, PROBE = 'up', 'down', 'probe'
     DOWN_KEY = 'rerank_endpoint:down_until'
     PROBE_KEY = 'rerank_endpoint:probe'
     local_down_until = None
+    local_probe_token = None
     local_probe_until = 0.0
     lock = threading.Lock()
 
     @classmethod
     def check(cls, probe_seconds):
-        """UP; DOWN while it's skipped; PROBE for the one request that tries it again once its retry time comes."""
-        down_until = cls._read_down_until()
-        if down_until is None:
-            return cls.UP
+        """
+        (status, probe): DOWN while it's skipped; PROBE, with the claim to hand back with its outcome, for the one
+        request that tries it again once its retry time comes; else UP.
+        """
         now = time.time()
-        if now < down_until:
-            return cls.DOWN
-        return cls.PROBE if cls._claim_probe(now, probe_seconds) else cls.DOWN
+        client = cls._get_shared_client()
+        if client is not None:
+            with cls.lock:
+                local_down_until = cls.local_down_until
+            if local_down_until is not None and now < local_down_until:
+                return cls.DOWN, None
+            try:
+                return cls._check_shared(client, now, probe_seconds)
+            except Exception as ex:  # pylint: disable=broad-except
+                RerankScoreCache.mark_unavailable(ex)
+        return cls._check_local(now, probe_seconds)
 
     @classmethod
-    def mark_down(cls):
+    def mark_down(cls, probe=None):
+        """Skip it from now. A probe's failure only counts while the cooldown it claimed is still the current one."""
         until = time.time() + settings.RERANKER_SERVICE_RETRY_SECONDS
+        if probe is None or probe[0] == 'shared':
+            client = cls._get_shared_client()
+            if client is not None and not refuse('cache write', 'rerank endpoint status'):
+                try:
+                    if cls._apply_shared(client, probe, lambda pipeline: pipeline.set(
+                            cls.DOWN_KEY, repr(until),
+                            ex=math.ceil(settings.RERANKER_SERVICE_RETRY_SECONDS) + 300).delete(cls.PROBE_KEY)):
+                        logger.warning('Rerank endpoint skipped for %s s', settings.RERANKER_SERVICE_RETRY_SECONDS)
+                    return
+                except Exception as ex:  # pylint: disable=broad-except
+                    RerankScoreCache.mark_unavailable(ex)
         with cls.lock:
+            if probe is not None and probe[0] == 'local' and not cls._owns_local_probe(probe):
+                return
             cls.local_down_until = until
-            cls.local_probe_until = 0.0
-        cls._write_shared(lambda pipeline: pipeline.set(
-            cls.DOWN_KEY, repr(until), ex=math.ceil(settings.RERANKER_SERVICE_RETRY_SECONDS) + 300
-        ).delete(cls.PROBE_KEY))
+            cls.local_probe_token = None
         logger.warning('Rerank endpoint skipped for %s s', settings.RERANKER_SERVICE_RETRY_SECONDS)
 
     @classmethod
-    def mark_up(cls):
+    def mark_up(cls, probe):
+        """A probe succeeded: use it again, unless the cooldown it claimed has since been replaced."""
+        if probe[0] == 'shared':
+            client = cls._get_shared_client()
+            if client is not None and not refuse('cache write', 'rerank endpoint status'):
+                try:
+                    cls._apply_shared(client, probe, lambda pipeline: pipeline.delete(cls.DOWN_KEY, cls.PROBE_KEY))
+                except Exception as ex:  # pylint: disable=broad-except
+                    RerankScoreCache.mark_unavailable(ex)
+            return
         with cls.lock:
-            cls.local_down_until = None
-            cls.local_probe_until = 0.0
-        cls._write_shared(lambda pipeline: pipeline.delete(cls.DOWN_KEY, cls.PROBE_KEY))
+            if cls._owns_local_probe(probe):
+                cls.local_down_until = None
+                cls.local_probe_token = None
 
     @classmethod
     def reset(cls):
         with cls.lock:
             cls.local_down_until = None
+            cls.local_probe_token = None
             cls.local_probe_until = 0.0
 
     @classmethod
@@ -586,41 +620,55 @@ class RerankEndpointStatus:
         return RerankScoreCache.get_client() if time.monotonic() >= RerankScoreCache.unavailable_until else None
 
     @classmethod
-    def _read_down_until(cls):
-        client = cls._get_shared_client()
-        if client is not None:
-            try:
-                value = client.get(cls.DOWN_KEY)
-                return None if value is None else float(value)
-            except Exception as ex:  # pylint: disable=broad-except
-                RerankScoreCache.mark_unavailable(ex)
-        return cls.local_down_until
+    def _check_shared(cls, client, now, probe_seconds):
+        observed = client.get(cls.DOWN_KEY)
+        if observed is None:
+            return cls.UP, None
+        if now < float(observed):
+            return cls.DOWN, None
+        token = uuid.uuid4().hex
+        claimed = cls._apply_shared(
+            client, ('shared', observed, None),
+            lambda pipeline: pipeline.set(cls.PROBE_KEY, token, ex=max(1, math.ceil(probe_seconds))))
+        return (cls.PROBE, ('shared', observed, token)) if claimed else (cls.DOWN, None)
 
     @classmethod
-    def _claim_probe(cls, now, probe_seconds):
-        client = cls._get_shared_client()
-        if client is not None:
+    def _apply_shared(cls, client, probe, write):
+        """
+        Write atomically, and, for a probe, only while the cooldown it observed is still current and the probe still
+        holds it (or, to claim it, nobody does). False when the state has moved on.
+        """
+        with client.pipeline() as pipeline:
             try:
-                return bool(client.set(cls.PROBE_KEY, '1', nx=True, ex=max(1, math.ceil(probe_seconds))))
-            except Exception as ex:  # pylint: disable=broad-except
-                RerankScoreCache.mark_unavailable(ex)
-        with cls.lock:
-            if now < cls.local_probe_until:
+                if probe is not None:
+                    _, observed, token = probe
+                    pipeline.watch(cls.DOWN_KEY, cls.PROBE_KEY)
+                    current_probe = pipeline.get(cls.PROBE_KEY)
+                    if pipeline.get(cls.DOWN_KEY) != observed or current_probe != (
+                            None if token is None else token.encode()):
+                        return False
+                    pipeline.multi()
+                write(pipeline)
+                pipeline.execute()
+                return True
+            except redis.WatchError:
                 return False
-            cls.local_probe_until = now + probe_seconds
-            return True
 
     @classmethod
-    def _write_shared(cls, write):
-        client = cls._get_shared_client()
-        if client is None or refuse('cache write', 'rerank endpoint status'):
-            return
-        try:
-            pipeline = client.pipeline(transaction=False)
-            write(pipeline)
-            pipeline.execute()
-        except Exception as ex:  # pylint: disable=broad-except
-            RerankScoreCache.mark_unavailable(ex)
+    def _check_local(cls, now, probe_seconds):
+        with cls.lock:
+            if cls.local_down_until is None:
+                return cls.UP, None
+            if now < cls.local_down_until or (cls.local_probe_token is not None and now < cls.local_probe_until):
+                return cls.DOWN, None
+            token = uuid.uuid4().hex
+            cls.local_probe_token, cls.local_probe_until = token, now + probe_seconds
+            return cls.PROBE, ('local', cls.local_down_until, token)
+
+    @classmethod
+    def _owns_local_probe(cls, probe):
+        _, down_until, token = probe
+        return cls.local_probe_token == token and cls.local_down_until == down_until
 
 
 class RerankEndpointDown(Exception):
@@ -711,6 +759,7 @@ class Reranker:
     def __init__(self, model_name=None, budget=None):
         self.model_name = model_name or None
         self.budget = budget or RerankBudget()
+        self.call_started_at = None
         self.encoder_state = self._get_encoder_state(self.model_name)
         self.encoder = self.encoder_state['encoder']
         self.encoder_predict_lock = self.encoder_state['predict_lock']
@@ -800,25 +849,27 @@ class Reranker:
         batch_size = max(1, settings.RERANKER_SERVICE_BATCH_SIZE)
         batches = [docs[start:start + batch_size] for start in range(0, len(docs), batch_size)]
         remaining = self.budget.get_remaining()
-        status = RerankEndpointStatus.check(probe_seconds=remaining)
+        status, probe = RerankEndpointStatus.check(probe_seconds=remaining)
         if status == RerankEndpointStatus.DOWN:
             raise RerankEndpointDown('The rerank endpoint is skipped for now.')
         started_at = time.monotonic()
+        self.call_started_at = started_at
         try:
             answers = asyncio.run(self._fetch_from_service(txt, batches, remaining))
         except (TimeoutError, aiohttp.ClientConnectionError) as ex:
-            if status == RerankEndpointStatus.PROBE or not isinstance(ex, TimeoutError) or \
-                    remaining >= self.DOWN_AFTER_TIMEOUT_SECONDS:
-                RerankEndpointStatus.mark_down()
+            # a timeout counts only if the unanswered call itself had long enough, not just the request
+            if probe or not isinstance(ex, TimeoutError) or \
+                    time.monotonic() - self.call_started_at >= self.DOWN_AFTER_TIMEOUT_SECONDS:
+                RerankEndpointStatus.mark_down(probe)
             raise
         except Exception:
-            if status == RerankEndpointStatus.PROBE:  # its retry failed some other way: skip it again
-                RerankEndpointStatus.mark_down()
+            if probe:  # its retry failed some other way: skip it again
+                RerankEndpointStatus.mark_down(probe)
             raise
         finally:
             self.budget.spend(time.monotonic() - started_at)
-        if status == RerankEndpointStatus.PROBE:
-            RerankEndpointStatus.mark_up()
+        if probe:
+            RerankEndpointStatus.mark_up(probe)
         return [score for answer in answers for score in answer]
 
     @staticmethod
@@ -848,6 +899,7 @@ class Reranker:
             async with aiohttp.ClientSession(headers=self._get_service_headers()) as session:
                 answers = []
                 for batch in batches:
+                    self.call_started_at = time.monotonic()
                     async with session.post(
                             f'{settings.RERANKER_SERVICE_URL}/rerank',
                             json={'query': txt, 'texts': batch, 'truncate': True, 'raw_scores': False}

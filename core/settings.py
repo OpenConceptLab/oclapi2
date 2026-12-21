@@ -101,6 +101,8 @@ def get_reranker_service_url(url, token):
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ('http', 'https') or not parsed.hostname:
         raise ImproperlyConfigured(f'RERANKER_SERVICE_URL must be an http(s) URL, not {url!r}.')
+    if parsed.query or parsed.fragment or parsed.params:
+        raise ImproperlyConfigured('RERANKER_SERVICE_URL is a base URL: no query string or fragment.')
     if parsed.path.endswith('/rerank'):
         raise ImproperlyConfigured('RERANKER_SERVICE_URL is the base URL: leave out /rerank, which is added to it.')
     if token and parsed.scheme == 'http' and parsed.hostname not in ('localhost', '127.0.0.1', '::1'):

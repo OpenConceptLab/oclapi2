@@ -1065,9 +1065,9 @@ class ConceptTest(OCLTestCase):
             self.assertEqual(len(received), 0)
 
             time.sleep(0.25)  # retry time: the one request that retries it gets a 503, so it's skipped again
-            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), RerankEndpointStatus.PROBE)
-            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), RerankEndpointStatus.DOWN)
-            RerankEndpointStatus.local_probe_until = 0.0
+            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5)[0], RerankEndpointStatus.PROBE)
+            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5)[0], RerankEndpointStatus.DOWN)
+            RerankEndpointStatus.local_probe_until = 0.0  # as if that probe were abandoned and its claim ran out
             self.assertEqual(self._rank_with_endpoint()[0], [0.6])
             self.assertEqual(len(received), 1)
             self.assertEqual(self._rank_with_endpoint()[0], [0.6])
@@ -1087,16 +1087,56 @@ class ConceptTest(OCLTestCase):
             RerankEndpointStatus.mark_down()
             RerankEndpointStatus.reset()  # as another process sees it
 
-            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), RerankEndpointStatus.DOWN)
+            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), (RerankEndpointStatus.DOWN, None))
             self.assertGreater(client.ttl(RerankEndpointStatus.DOWN_KEY), 30)
 
             client.set(RerankEndpointStatus.DOWN_KEY, repr(time.time() - 1))  # its retry time has come
-            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), RerankEndpointStatus.PROBE)
-            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), RerankEndpointStatus.DOWN)
+            status, probe = RerankEndpointStatus.check(probe_seconds=5)
+            self.assertEqual(status, RerankEndpointStatus.PROBE)
+            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), (RerankEndpointStatus.DOWN, None))
 
-            RerankEndpointStatus.mark_up()
-            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), RerankEndpointStatus.UP)
+            RerankEndpointStatus.mark_up(probe)
+            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), (RerankEndpointStatus.UP, None))
             self.assertEqual(client.keys('rerank_endpoint:*'), [])
+
+    def test_rerank_endpoint_probe_applies_only_to_the_cooldown_it_claimed(self):
+        for shared in [True, False]:
+            with self.subTest(shared=shared), patch.object(
+                    RerankEndpointStatus, '_get_shared_client', return_value=fakeredis.FakeRedis() if shared else None
+            ), override_settings(RERANKER_SERVICE_RETRY_SECONDS=0.05):
+                RerankEndpointStatus.reset()
+
+                # a stale probe's success doesn't clear a cooldown set after it claimed its own
+                RerankEndpointStatus.mark_down()
+                time.sleep(0.06)
+                status, stale_probe = RerankEndpointStatus.check(probe_seconds=5)
+                self.assertEqual(status, RerankEndpointStatus.PROBE)
+                with override_settings(RERANKER_SERVICE_RETRY_SECONDS=30):
+                    RerankEndpointStatus.mark_down()  # another request found it down meanwhile
+                RerankEndpointStatus.mark_up(stale_probe)
+                self.assertEqual(RerankEndpointStatus.check(probe_seconds=5)[0], RerankEndpointStatus.DOWN)
+
+                # nor does its failure shorten or replace that newer cooldown
+                RerankEndpointStatus.mark_down(stale_probe)
+                self.assertEqual(RerankEndpointStatus.check(probe_seconds=5)[0], RerankEndpointStatus.DOWN)
+
+    def test_rerank_endpoint_probe_isnt_claimed_from_a_stale_read(self):
+        client = fakeredis.FakeRedis()
+        with patch.object(RerankEndpointStatus, '_get_shared_client', return_value=client), \
+                override_settings(RERANKER_SERVICE_RETRY_SECONDS=0.05):
+            RerankEndpointStatus.mark_down()
+            time.sleep(0.06)
+            stale_read = client.get(RerankEndpointStatus.DOWN_KEY)  # a worker reads the expired cooldown, then pauses
+
+            status, probe = RerankEndpointStatus.check(probe_seconds=5)  # another worker probes, and succeeds
+            self.assertEqual(status, RerankEndpointStatus.PROBE)
+            RerankEndpointStatus.mark_up(probe)
+
+            original_get = client.get
+            reads = iter([stale_read])
+            with patch.object(client, 'get', side_effect=lambda key: next(reads, None) or original_get(key)):
+                self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), (RerankEndpointStatus.DOWN, None))
+            self.assertIsNone(client.get(RerankEndpointStatus.PROBE_KEY))
 
     @patch.object(RerankScoreCache, 'mark_unavailable')
     def test_rerank_endpoint_status_is_kept_in_process_when_redis_fails(self, mark_unavailable_mock):
@@ -1106,8 +1146,36 @@ class ConceptTest(OCLTestCase):
                 override_settings(RERANKER_SERVICE_RETRY_SECONDS=30):
             RerankEndpointStatus.mark_down()
 
-            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), RerankEndpointStatus.DOWN)
+            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5)[0], RerankEndpointStatus.DOWN)
         mark_unavailable_mock.assert_called()
+
+        # once Redis is back, a cooldown it couldn't record still holds until it ends
+        with patch.object(RerankEndpointStatus, '_get_shared_client', return_value=fakeredis.FakeRedis()):
+            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5)[0], RerankEndpointStatus.DOWN)
+            RerankEndpointStatus.local_down_until = time.time() - 1
+            self.assertEqual(RerankEndpointStatus.check(probe_seconds=5)[0], RerankEndpointStatus.UP)
+
+    @patch.object(Reranker, 'DOWN_AFTER_TIMEOUT_SECONDS', 0.5)
+    @patch.object(Reranker, '_get_encoder_state')
+    def test_reranker_doesnt_skip_an_endpoint_whose_last_batch_ran_into_the_request_deadline(
+            self, get_encoder_state_mock):
+        get_encoder_state_mock.return_value = self._encoder_state()
+        hang = self._hang()
+
+        def answer(handler, payload):
+            if payload['texts'] == ['C']:
+                hang(handler, payload)
+            else:
+                time.sleep(0.35)
+                self._score_texts_by({'A': 0.9, 'B': 0.8})(handler, payload)
+        url, received = self._start_rerank_endpoint(answer)
+
+        with self._endpoint_settings(url, RERANKER_SERVICE_BATCH_SIZE=1, RERANKER_SERVICE_RETRY_SECONDS=30):
+            Reranker(budget=RerankBudget(seconds=1.0)).rerank(  # C starts at ~0.7 s, with ~0.3 s left
+                hits=[{'name': 'A'}, {'name': 'B'}, {'name': 'C'}], txt='a')
+
+        self.assertEqual(len(received), 3)
+        self.assertIsNone(RerankEndpointStatus.local_down_until)
 
     def test_reranker_describes_an_endpoint_error_without_its_text(self):
         error = aiohttp.ClientResponseError(Mock(), (), status=401, message='Bearer secret was rejected')
@@ -1137,7 +1205,8 @@ class ConceptTest(OCLTestCase):
             self.assertEqual(get_reranker_service_url(url, token), expected)
         for url, token in [
                 ('https://abc.endpoints.huggingface.cloud/rerank', ''), ('abc.endpoints.huggingface.cloud', ''),
-                ('ftp://reranker', ''), ('http://abc.endpoints.huggingface.cloud', 'secret')]:
+                ('ftp://reranker', ''), ('http://abc.endpoints.huggingface.cloud', 'secret'),
+                ('https://example.org/proxy?region=us', ''), ('https://example.org/proxy#rerank', '')]:
             with self.assertRaises(ImproperlyConfigured):
                 get_reranker_service_url(url, token)
 
