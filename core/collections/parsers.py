@@ -286,6 +286,7 @@ class CollectionReferenceExpressionStringParser(CollectionReferenceAbstractParse
     2. This only works for OCL relative uris
     3. Accepts only string expressions
     """
+    MEMBER_TYPES = {CONCEPT_REFERENCE_TYPE: 'concept', MAPPING_REFERENCE_TYPE: 'mapping'}
 
     def __init__(self, expression, transform=None, cascade=None, user=None, evaluation=None):  # pylint: disable=too-many-arguments
         super().__init__(expression, transform, cascade, user, evaluation=evaluation)
@@ -384,11 +385,30 @@ class CollectionReferenceExpressionStringParser(CollectionReferenceAbstractParse
     def check_unknown_expression(self):
         self.is_unknown = not self.kwargs
 
-    def resolve_expression(self):
+    @staticmethod
+    def resolve_path(path):
         try:
-            self.kwargs = resolve(self.expression.split('?')[0]).kwargs
+            return resolve(path)
         except:  # pylint: disable=bare-except
-            self.kwargs = False
+            return None
+
+    def resolve_expression(self):
+        path = self.expression.split('?')[0]
+        match = self.resolve_path(path)
+        self.kwargs = match.kwargs if match else False
+        if self.kwargs:
+            self.read_member_named_as_a_route(path)
+
+    def read_member_named_as_a_route(self, path):
+        """An id that is also a route's last part (indexes, cache, lookup...) resolves to that route, with no id:
+        in an address under a repo's concepts or mappings, the last part is the id"""
+        parts = path.rstrip('/').rsplit('/', 2)
+        member = self.MEMBER_TYPES.get(parts[1]) if len(parts) == 3 else None
+        if not member or member in self.kwargs:
+            return
+        list_match = self.resolve_path(f'{parts[0]}/{parts[1]}/')
+        if list_match and list_match.url_name == f'{member}-list':
+            self.kwargs = {**list_match.kwargs, member: parts[2]}
 
     def parse(self):
         self.resolve_expression()

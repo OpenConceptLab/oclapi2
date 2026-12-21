@@ -107,3 +107,7 @@ class UnpaginatedListLimitReached(APIException):
                       f'{requested:,}. Page through it with limit and page.',
             'error_code': 'list_unpaginated_limit_reached', 'limit': limit, 'requested': requested,
         }
+
+
+class ImportRefused(Exception):
+    """An import that can't run, as another import writes to one of its sources: its task fails with this message."""

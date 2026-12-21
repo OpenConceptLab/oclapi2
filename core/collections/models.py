@@ -3652,17 +3652,34 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """
         with transaction.atomic():
             list(Expansion.objects.select_for_update().filter(id=self.id).values_list('id', flat=True))
-            concept_ids = set(
-                Expansion.concepts.through.objects.filter(expansion_id=self.id).values_list('concept_id', flat=True))
-            mapping_ids = set(
-                Expansion.mappings.through.objects.filter(expansion_id=self.id).values_list('mapping_id', flat=True))
-            collection_version = self.collection_version
-            user = get(collection_version, 'head.updated_by') or collection_version.updated_by
+            reindex_members = self.get_members_reindex()
             try:
                 return super().delete(*args, **kwargs)
             finally:  # a rollback drops this
-                transaction.on_commit(
-                    lambda: collection_version.queue_children_reindex(concept_ids, mapping_ids, user), robust=True)
+                transaction.on_commit(reindex_members, robust=True)
+
+    def soft_delete(self):
+        """Its members' search documents drop it once this commits (the documents leave out inactive expansions)."""
+        if self.is_active:
+            with transaction.atomic():
+                super().soft_delete()
+                transaction.on_commit(self.get_members_reindex(), robust=True)
+
+    def undelete(self):
+        if not self.is_active:
+            with transaction.atomic():
+                super().undelete()
+                transaction.on_commit(self.get_members_reindex(), robust=True)
+
+    def get_members_reindex(self):
+        """A callable that indexes again the concepts and mappings it has now, whose documents name it."""
+        concept_ids = set(
+            Expansion.concepts.through.objects.filter(expansion_id=self.id).values_list('concept_id', flat=True))
+        mapping_ids = set(
+            Expansion.mappings.through.objects.filter(expansion_id=self.id).values_list('mapping_id', flat=True))
+        collection_version = self.collection_version
+        user = get(collection_version, 'head.updated_by') or collection_version.updated_by
+        return lambda: collection_version.queue_children_reindex(concept_ids, mapping_ids, user)
     evaluated_source_versions = models.ManyToManyField(
         'sources.Source', related_name='expansions_evaluated_source_versions_set')
     unresolved_repo_versions = ArrayField(models.JSONField(), default=list, null=True, blank=True)
@@ -3872,10 +3889,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def batch_index(self, queryset, document, **kwargs):  # pylint: disable=arguments-differ
         """
-        Override: append this expansion's 5 collection membership fields to each resource's ES doc.
-        No DB query — all values are derived from self.uri and self.mnemonic.
-        Uses a Painless script so existing values from other expansions are preserved.
-        Falls back to full re-index for any docs not yet present in ES.
+        Override: appends this expansion's collection membership fields, derived from its uri and mnemonic, to each
+        resource's ES doc, with a Painless script that keeps other expansions' values. Docs not yet in ES are indexed
+        whole. Whether it's still active is checked with an exists() query on its row (id, is_active=True): before each
+        batch's actions are generated, so a batch writes nothing once it's inactive, and again after a batch that
+        generated any has been sent. Inactive by then, the write may have landed after its delete's member reindex, so
+        the batch's members are queued for another, as the super admin's. Otherwise the delete's own comes after.
         """
         if get(settings, 'TEST_MODE', False):
             return None
@@ -3884,7 +3903,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         from core.common.models import BaseModel  # avoid circular import at module level
         index_name = document()._index._name  # pylint: disable=protected-access
 
+        written = set()  # the batches that generated actions, whether or not their bulk call then failed
+
+        def is_active():
+            return Expansion.objects.filter(id=self.id, is_active=True).exists()
+
         def get_actions(batch_ids):
+            if not is_active():  # deleted since: its tags are gone
+                return
+            written.add(tuple(batch_ids))
             for rid in batch_ids:
                 yield {
                     '_op_type': 'update',
@@ -3897,11 +3924,19 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     },
                 }
 
+        def reindex_if_deleted(batch_ids):  # its collection may be gone too, with its owner
+            if tuple(batch_ids) in written and not is_active():
+                ids = (set(), set(batch_ids)) if queryset.model is Mapping else (set(batch_ids), set())
+                from core.users.models import UserProfile
+                transaction.on_commit(
+                    lambda: Collection.queue_resources_reindex(*ids, UserProfile.get_super_admin()), robust=True)
+
         return BaseModel.batch_index_partial_by_ids(
             queryset, document, get_actions,
             on_bulk_error=lambda err: BaseModel.full_index_missing_docs_or_raise(
                 err, queryset, document, kwargs.get('prefetch', []), kwargs.get('select_related', [])
-            )
+            ),
+            after_batch=reindex_if_deleted
         )
 
     def apply_parameters(self, queryset, is_concept_queryset):

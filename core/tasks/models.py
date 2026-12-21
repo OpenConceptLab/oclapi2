@@ -16,8 +16,11 @@ from celery.worker.request import Request
 from celery.utils.time import get_exponential_backoff_interval
 from celery_once import QueueOnce, AlreadyQueued
 from django.conf import settings
+from django.contrib.postgres.expressions import ArraySubquery
 from django.contrib.postgres.fields import ArrayField
+from django.contrib.postgres.indexes import GinIndex
 from django.db import models, transaction
+from django.db.models.expressions import RawSQL
 from django.utils import timezone
 from django_redis import get_redis_connection
 from pydash import get
@@ -25,9 +28,10 @@ from pydash import get
 from core.celery import app
 from core.common.constants import SUPER_ADMIN_USER_ID
 from core.common.errbit import ERRBIT_LOGGER
-from core.common.exceptions import StaleReplayRefused
+from core.common.exceptions import StaleReplayRefused, ImportRefused
 from core.common.utils import get_bulk_import_celery_once_lock_key
-from core.importers.constants import IMPORT_STOPPED_WHILE_PREPARED
+from core.importers.constants import IMPORT_STOPPED_WHILE_PREPARED, IMPORT_TARGET_BUSY, IMPORT_TARGET_BUSY_UNNAMED, \
+    IMPORT_TASK_GONE
 from core.side_effects import refuse
 from core.tasks.constants import LOST_TASK_MESSAGE, LOST_TASK_PREFIX, EXPORT_TASK_NAMES, ENQUEUED_AT_HEADER, \
     LATE_TASK_PREFIX, STALE_REPLAY_MESSAGE
@@ -40,6 +44,11 @@ logger = logging.getLogger('oclapi')
 class Task(models.Model):
     class Meta:
         db_table = 'celery_tasks'
+        indexes = [
+            GinIndex(
+                fields=['import_targets'], name='celery_tasks_imp_targets_idx',
+                condition=models.Q(import_targets__isnull=False)),
+        ]
     STATE_CHOICES = ((state, state) for state in sorted(ALL_STATES))
     id = models.TextField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=1000)
@@ -64,6 +73,12 @@ class Task(models.Model):
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
     children = ArrayField(models.TextField(), null=True, blank=True, default=list)
+    import_targets = ArrayField(models.TextField(), null=True, blank=True)  # the sources an import writes to
+    UNFINISHED_STATES = (PENDING, STARTED, RETRY)
+    # its import goes on in subtasks after its own task ends, until ImportTask.finish
+    IMPORT_IN_SUBTASKS_TASK_NAME = 'core.common.tasks.bulk_import_new'
+    # its parts are its children, which can run on after it ends, as when its process is lost
+    IMPORT_IN_PARTS_TASK_NAME = 'core.common.tasks.bulk_import_parallel_inline'
     READD_REFERENCES_TASK_NAME = 'core.common.tasks.readd_references_to_expansion_on_references_removal'
     FINISHED_STATES = (SUCCESS, FAILURE, REVOKED)
     UNFINISHED_STATES = (PENDING, STARTED, RETRY)
@@ -100,6 +115,26 @@ class Task(models.Model):
     @property
     def is_finished(self):
         return self.state in (SUCCESS, FAILURE)
+
+    @property
+    def has_import_plan(self):
+        """
+        Whether this import recorded its plan, as it queued its subtasks (Importer.schedule_tasks), or has ended, which
+        replaces the plan with its result.
+        """
+        return isinstance(self.result_all, dict) and bool(self.result_all.get('import_task') or self.has_import_ended)
+
+    @classmethod
+    def update_summary(cls, task_id, **values):
+        """Sets these keys of a task's summary, keeping its others, in one write."""
+        cls.objects.filter(id=task_id).update(summary=RawSQL(
+            "(CASE WHEN jsonb_typeof(summary) = 'object' THEN summary ELSE '{}'::jsonb END) || %s::jsonb",
+            (json.dumps(values),)))
+
+    @property
+    def has_import_ended(self):
+        """Whether this import was ended by its finisher (ImportTask.finish), which keeps its result under `json`."""
+        return bool(get(self.json_result, 'time_finished'))
 
     @property
     def short_name(self):
@@ -173,11 +208,12 @@ class Task(models.Model):
             task = cls.objects.select_for_update().filter(id=task_id, state__in=states, **attempt).first()
             if task:
                 message = IMPORT_STOPPED_WHILE_PREPARED.format(exception)
-                # with any plan it recorded, by which import_finisher ends the import if it queued its subtasks
+                # with any plan it recorded, by which import_finisher ends the import if its subtasks started
                 result = task.result_all if isinstance(task.result_all, dict) else {}
                 task.result = json.dumps({**result, 'detailed_summary': message, 'report': message}, default=str)
                 task.state = FAILURE
                 task.finished_at = timezone.now()
+                task.drop_unstarted_subtasks()
                 task.record_exception(exception)
         return bool(task)
 
@@ -216,6 +252,11 @@ class Task(models.Model):
                 # delivered again after it was failed as lost, so it doesn't run twice; its result reads failed again
                 task.store_lost_result()
                 raise Ignore()
+            if task and name == cls.IMPORT_IN_SUBTASKS_TASK_NAME and task.has_import_plan:
+                # delivered again once it queued its subtasks: its row is left as it is
+                if task.state in cls.FINISHED_STATES:
+                    task.store_ended_result()
+                raise Ignore()
             if not task:
                 if name and 'bulk_import_parts_inline' in name:
                     task = cls(id=task_id, state=STARTED)
@@ -232,6 +273,98 @@ class Task(models.Model):
             task.started_at = timezone.now()
             task.save()
         return task
+
+    @classmethod
+    def get_import_claims(cls, uris):
+        """The imports that claim one of these sources (claim_import_targets)."""
+        unfinished_ids = ArraySubquery(cls.objects.filter(state__in=cls.UNFINISHED_STATES).values('id'))
+        return cls.objects.filter(
+            models.Q(state__in=cls.UNFINISHED_STATES) | (
+                models.Q(name=cls.IMPORT_IN_SUBTASKS_TASK_NAME) & ~models.Q(state=REVOKED)) | (
+                models.Q(name=cls.IMPORT_IN_PARTS_TASK_NAME) & ~models.Q(state=REVOKED) &
+                models.Q(children__overlap=unfinished_ids)),
+            import_targets__overlap=uris)
+
+    @classmethod
+    def claim_import_targets(cls, task_id, uris, user=None):
+        """
+        Records the sources (uris) the import `task_id` writes to. Returns why it can't, and records nothing, when an
+        unfinished import already has one of them (get_import_busy_message, for `user`) or the task's row is gone.
+        A claim ends with its import's task, or for an import in subtasks, when the import ends
+        (release_import_targets). A cancelled import's claim ends at once.
+        """
+        uris = sorted(set(uris or []))
+        if not task_id or not uris:
+            return None
+        with transaction.atomic():
+            with transaction.get_connection().cursor() as cursor:  # claims are made one at a time
+                cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended('import_targets', 0))")
+            other = cls.get_import_claims(uris).exclude(id=task_id).first()
+            if other:
+                return other.get_import_busy_message(uris, user)
+            if not cls.objects.filter(id=task_id).update(import_targets=uris):
+                return IMPORT_TASK_GONE
+        return None
+
+    @classmethod
+    def refuse_import(cls, task_id, refusal):
+        """Fails the import `task_id`, which can't run: its task records why, where an import shows its message."""
+        cls.objects.filter(id=task_id).update(
+            result=json.dumps({'error': refusal, 'detailed_summary': refusal, 'report': refusal}))
+        raise ImportRefused(refusal)
+
+    def get_import_busy_message(self, uris, user=None):
+        """Why an import into these sources can't run while this one does: naming this task only to who can see it."""
+        busy = ', '.join(sorted(set(uris) & set(self.import_targets or [])))
+        if user and self.has_access(user):
+            return IMPORT_TARGET_BUSY.format(busy, self.id)
+        return IMPORT_TARGET_BUSY_UNNAMED.format(busy)
+
+    @classmethod
+    def release_import_targets(cls, task_id):
+        """Ends the claim of the import `task_id` on its sources (claim_import_targets)."""
+        if task_id:
+            cls.objects.filter(id=task_id).exclude(import_targets=None).update(import_targets=None)
+
+    @classmethod
+    def start_import_subtasks(cls, task_id):
+        """
+        Records that the subtasks of the import `task_id` start, and returns whether they may: not once it was given up
+        (drop_unstarted_subtasks), cancelled or removed, as another import may write to its sources by then.
+        """
+        with transaction.atomic():
+            task = cls.objects.select_for_update().filter(id=task_id).first()
+            if not task or task.state == REVOKED:  # gone or cancelled: its claim has ended
+                return False
+            result = task.result_all
+            if not isinstance(result, dict):
+                return True
+            if result.get('is_given_up') or task.has_import_ended:  # or a message sent again once it ended
+                return False
+            if task.state in cls.UNFINISHED_STATES and not result.get('has_started_subtasks'):
+                cls.objects.filter(id=task_id).update(result=json.dumps({**result, 'has_started_subtasks': True}))
+        return True
+
+    def drop_unstarted_subtasks(self):
+        """
+        Gives up this import, whose own task failed, and ends its claim on its sources, unless its subtasks started:
+        import_finisher then ends both. Any still queued won't start. Saves nothing: the caller holds the row's lock.
+        """
+        result = self.result_all if isinstance(self.result_all, dict) else {}
+        if result.get('has_started_subtasks'):
+            return
+        self.import_targets = None
+        if result.pop('import_task', None):
+            self.result = json.dumps({**result, 'is_given_up': True})
+
+    @classmethod
+    def give_up_import(cls, task_id):
+        """drop_unstarted_subtasks of the import `task_id`, whose own task is failing."""
+        with transaction.atomic():
+            task = cls.objects.select_for_update().filter(id=task_id).first() if task_id else None
+            if task:
+                task.drop_unstarted_subtasks()
+                task.save(update_fields=['import_targets', 'result'])
 
     @classmethod
     def mark_started(cls, task_id):
@@ -306,7 +439,9 @@ class Task(models.Model):
 
         #  If new import task
         from core.importers.importer import ImportTask
-        import_result = ImportTask.import_task_from_async_result(result)
+        # a seed whose own task failed after its subtasks started has its plan on its row only
+        import_result = ImportTask.import_task_from_async_result(result) or ImportTask.import_task_from_json(
+            self.result_all)
         if import_result:
             import_result.revoke()
 
