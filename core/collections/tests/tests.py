@@ -55,6 +55,7 @@ from core.common.tasks import update_collection_active_mappings_count
 from core.common.tasks import update_source_active_concepts_count, update_source_active_mappings_count, \
     update_active_count
 from core.common.search import CustomESSearch
+from core.common.exceptions import BatchIndexingError
 from core.common.tests import OCLTestCase, OCLAPITestCase, OCLAPITransactionTestCase
 from core.common.utils import to_owner_uri, get_falsy_values, drop_version, get_export_key_pattern, \
     to_snake_case, es_to_pks, encode_string
@@ -292,9 +293,40 @@ class CollectionTest(OCLTestCase):
                 index_expansion_mappings(expansion.id)
             batch_index_mock.assert_not_called()  # a task that starts now skips it
 
-            loaded.batch_index(loaded.concepts.all(), ConceptDocument)
-            loaded.batch_index(loaded.mappings.all(), MappingDocument)
+            with self.captureOnCommitCallbacks() as callbacks:
+                loaded.batch_index(loaded.concepts.all(), ConceptDocument)
+                loaded.batch_index(loaded.mappings.all(), MappingDocument)
         self.assertEqual(sent, [])  # one that loaded it before writes no batch after
+        self.assertEqual(callbacks, [])  # and, having written nothing, queues no repair
+
+    @patch('core.common.models.BatchIndexRun.refresh', Mock())
+    @patch('core.common.models.batch_index_resources')
+    @patch('core.common.models.BatchIndexRun.bulk')
+    def test_an_expansion_batch_whose_bulk_call_fails_after_its_delete_still_queues_a_repair(
+            self, bulk_mock, batch_index_resources_mock):
+        """Some of its appends may have landed before the failure"""
+        concept = ConceptFactory()
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        expansion.concepts.add(concept)
+
+        def fail_after_the_delete(_, actions, __):
+            list(actions)
+            with self.captureOnCommitCallbacks(execute=True):
+                Expansion.objects.get(id=expansion.id).soft_delete()
+            raise ConnectionError('bulk failed partway')
+
+        bulk_mock.side_effect = fail_after_the_delete
+        batch_index_resources_mock.name = 'core.common.tasks.batch_index_resources'
+        with override_settings(TEST_MODE=False), self.captureOnCommitCallbacks() as callbacks, \
+                self.assertRaises(BatchIndexingError):
+            Expansion.objects.get(id=expansion.id).batch_index(expansion.concepts.all(), ConceptDocument)
+
+        self.assertEqual(len(callbacks), 2)  # the soft delete's own reindex, then the repair
+        batch_index_resources_mock.apply_async.reset_mock()
+        with override_settings(TEST_MODE=False):
+            callbacks[-1]()
+        batch_index_resources_mock.apply_async.assert_called_once_with(
+            ['concept', {'id__in': [concept.id]}], task_id=ANY, queue='indexing', persist_args=True)
 
     @patch('core.common.models.batch_index_resources')
     def test_hard_deleting_a_user_indexes_its_collections_former_members_again(self, batch_index_resources_mock):

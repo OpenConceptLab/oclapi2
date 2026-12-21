@@ -3897,12 +3897,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def batch_index(self, queryset, document, **kwargs):  # pylint: disable=arguments-differ
         """
-        Override: append this expansion's 5 collection membership fields to each resource's ES doc.
-        No DB query — all values are derived from self.uri and self.mnemonic.
-        Uses a Painless script so existing values from other expansions are preserved.
-        Falls back to full re-index for any docs not yet present in ES. Each batch writes nothing once it's inactive.
-        A batch that finds it inactive once written may have landed after its delete's member reindex: it queues
-        another for its members, which runs after the write, as the super admin's. Otherwise the delete's comes after.
+        Override: appends this expansion's collection membership fields, derived from its uri and mnemonic, to each
+        resource's ES doc, with a Painless script that keeps other expansions' values. Docs not yet in ES are indexed
+        whole. Whether it's still active is checked with an exists() query on its row (id, is_active=True): before each
+        batch's actions are generated, so a batch writes nothing once it's inactive, and again after a batch that
+        generated any has been sent. Inactive by then, the write may have landed after its delete's member reindex, so
+        the batch's members are queued for another, as the super admin's. Otherwise the delete's own comes after.
         """
         if get(settings, 'TEST_MODE', False):
             return None
@@ -3911,9 +3911,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         from core.common.models import BaseModel  # avoid circular import at module level
         index_name = document()._index._name  # pylint: disable=protected-access
 
+        written = set()  # the batches that generated actions, whether or not their bulk call then failed
+
+        def is_active():
+            return Expansion.objects.filter(id=self.id, is_active=True).exists()
+
         def get_actions(batch_ids):
-            if not Expansion.objects.filter(id=self.id, is_active=True).exists():  # deleted since: its tags are gone
+            if not is_active():  # deleted since: its tags are gone
                 return
+            written.add(tuple(batch_ids))
             for rid in batch_ids:
                 yield {
                     '_op_type': 'update',
@@ -3927,7 +3933,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 }
 
         def reindex_if_deleted(batch_ids):  # its collection may be gone too, with its owner
-            if not Expansion.objects.filter(id=self.id, is_active=True).exists():
+            if tuple(batch_ids) in written and not is_active():
                 ids = (set(), set(batch_ids)) if queryset.model is Mapping else (set(batch_ids), set())
                 from core.users.models import UserProfile
                 transaction.on_commit(
