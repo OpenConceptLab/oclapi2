@@ -325,11 +325,16 @@ class UserProfile(DirtyFieldsMixin, AbstractUser, BaseModel, CommonLogoModel, So
         The cascade takes its collections' expansions, whose concepts and mappings, others' too, keep their names and
         URLs in their search documents until they're indexed again, as Collection.delete's. Once the delete commits,
         they are, in Tasks of the super admin's, since this user is gone.
+        Its collections' rows, then their expansions', are locked before the members are read, as in Expansion.delete:
+        a new expansion or member commits its foreign key check under those locks, so it's read or fails to commit.
         """
         from core.collections.models import Expansion, Collection
         from core.common.constants import SUPER_ADMIN_USER_ID
         expansions = {'expansion__collection_version__user_id': self.id}
         with transaction.atomic():
+            for model, owner in ((Collection, 'user_id'), (Expansion, 'collection_version__user_id')):
+                rows = model.objects.select_for_update(of=('self',)).filter(**{owner: self.id}).order_by('id')
+                list(rows.values_list('id', flat=True))
             concept_ids = set(
                 Expansion.concepts.through.objects.filter(**expansions).values_list('concept_id', flat=True))
             mapping_ids = set(

@@ -3900,7 +3900,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         Override: append this expansion's 5 collection membership fields to each resource's ES doc.
         No DB query — all values are derived from self.uri and self.mnemonic.
         Uses a Painless script so existing values from other expansions are preserved.
-        Falls back to full re-index for any docs not yet present in ES.
+        Falls back to full re-index for any docs not yet present in ES. Each batch writes nothing once it's inactive.
         """
         if get(settings, 'TEST_MODE', False):
             return None
@@ -3910,6 +3910,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         index_name = document()._index._name  # pylint: disable=protected-access
 
         def get_actions(batch_ids):
+            if not Expansion.objects.filter(id=self.id, is_active=True).exists():  # deleted since: its tags are gone
+                return
             for rid in batch_ids:
                 yield {
                     '_op_type': 'update',

@@ -15,7 +15,7 @@ from django.core.management import call_command, CommandError
 from django.http import QueryDict
 from django.test import override_settings, tag
 from django.test.utils import CaptureQueriesContext
-from django.db import OperationalError, IntegrityError, connection, transaction
+from django.db import OperationalError, IntegrityError, connection, transaction, models
 from django.db.models import F
 from django.utils import timezone
 from mock import patch, Mock, call, PropertyMock
@@ -49,7 +49,7 @@ from core.collections.utils import is_mapping, is_concept, is_version_specified,
 from core.common.constants import OPENMRS_VALIDATION_SCHEMA, ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, \
     RETIRED_ACCESS_TYPE_EDIT, HEAD, SUPER_ADMIN_USER_ID
 from core.common.tasks import add_references, seed_children_to_new_version, seed_children_to_expansion, \
-    delete_collection, export_collection, collection_version_compare
+    delete_collection, export_collection, collection_version_compare, index_expansion_concepts, index_expansion_mappings
 from core.common.tasks import update_collection_active_concepts_count
 from core.common.tasks import update_collection_active_mappings_count
 from core.common.tasks import update_source_active_concepts_count, update_source_active_mappings_count, \
@@ -265,6 +265,36 @@ class CollectionTest(OCLTestCase):
         self.assertEqual(batch_index_resources_mock.call_args_list, [
             call('concept', {'id__in': [concept.id]}), call('mapping', {'id__in': [mapping.id]})])
         self.assertEqual(ConceptDocument().prepare(concept)['expansion_url'], [expansion.uri])
+
+    @patch('core.common.models.BatchIndexRun.refresh', Mock())
+    @patch('core.common.models.BatchIndexRun.bulk')
+    def test_indexing_an_expansion_after_its_soft_delete_commits_writes_none_of_its_tags(self, bulk_mock):
+        """Its index tasks, queued before the delete, would append its tags back to its members' documents."""
+        sent = []
+        bulk_mock.side_effect = lambda doc, actions, parallel: sent.extend(actions)
+        concept, mapping = ConceptFactory(), MappingFactory()
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        expansion.concepts.add(concept)
+        expansion.mappings.add(mapping)
+        loaded = Expansion.objects.get(id=expansion.id)  # as a task already running holds it
+
+        with override_settings(TEST_MODE=False):
+            loaded.batch_index(loaded.concepts.all(), ConceptDocument)
+            self.assertEqual([action['_id'] for action in sent], [concept.id])  # active: its tags are written
+            sent.clear()
+
+            with self.captureOnCommitCallbacks(execute=True), \
+                    patch('core.common.models.batch_index_resources'):
+                expansion.soft_delete()
+
+            with patch.object(Expansion, 'batch_index') as batch_index_mock:
+                index_expansion_concepts(expansion.id)
+                index_expansion_mappings(expansion.id)
+            batch_index_mock.assert_not_called()  # a task that starts now skips it
+
+            loaded.batch_index(loaded.concepts.all(), ConceptDocument)
+            loaded.batch_index(loaded.mappings.all(), MappingDocument)
+        self.assertEqual(sent, [])  # one that loaded it before writes no batch after
 
     @patch('core.common.models.batch_index_resources')
     def test_hard_deleting_a_user_indexes_its_collections_former_members_again(self, batch_index_resources_mock):
@@ -10445,6 +10475,59 @@ class ExpansionDeleteConcurrencyTest(OCLAPITransactionTestCase):
             self.assertFalse(deleting.is_alive() or joining_thread.is_alive())
 
         self.assertFalse(Expansion.objects.filter(id=expansion.id).exists())
+        self.assertIsInstance(errors.get('join'), IntegrityError)  # its expansion is gone by then
+        self.assertFalse(Expansion.concepts.through.objects.filter(concept_id=joining.id).exists())
+        batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [member.id]})
+
+
+class UserDeleteConcurrencyTest(OCLAPITransactionTestCase):
+    """A member joining one of a user's expansions while the user is hard deleted, on separate connections"""
+
+    @patch('core.common.models.batch_index_resources')
+    def test_a_member_joining_after_the_user_delete_reads_members_fails_to_join(self, batch_index_resources_mock):  # pylint: disable=too-many-locals
+        member, joining = ConceptFactory(), ConceptFactory()  # another owner's
+        user = UserProfileFactory()
+        expansion = ExpansionFactory(collection_version=UserCollectionFactory(user=user))
+        expansion.concepts.add(member)
+        model_delete = models.Model.delete
+        members_read, delete_may_go_on = threading.Event(), threading.Event()
+        errors = {}
+
+        def delete_once_members_are_read(instance, *args, **kwargs):  # the cascade, after UserProfile.delete's read
+            if isinstance(instance, UserProfile):
+                members_read.set()
+                delete_may_go_on.wait(30)
+            return model_delete(instance, *args, **kwargs)
+
+        def delete():
+            try:
+                UserProfile.objects.get(id=user.id).delete()
+            finally:
+                connection.close()
+
+        def join():
+            try:
+                with transaction.atomic():
+                    Expansion.concepts.through.objects.create(expansion_id=expansion.id, concept_id=joining.id)
+            except IntegrityError as ex:
+                errors['join'] = ex
+            finally:
+                connection.close()
+
+        with patch.object(models.Model, 'delete', delete_once_members_are_read):
+            deleting = threading.Thread(target=delete, daemon=True)
+            deleting.start()
+            self.assertTrue(members_read.wait(30))
+            joining_thread = threading.Thread(target=join, daemon=True)
+            joining_thread.start()
+            joining_thread.join(timeout=1)
+            self.assertTrue(joining_thread.is_alive())  # it can't commit while the delete holds the expansion's row
+            delete_may_go_on.set()
+            for thread in (deleting, joining_thread):
+                thread.join(timeout=30)
+            self.assertFalse(deleting.is_alive() or joining_thread.is_alive())
+
+        self.assertFalse(UserProfile.objects.filter(id=user.id).exists())
         self.assertIsInstance(errors.get('join'), IntegrityError)  # its expansion is gone by then
         self.assertFalse(Expansion.concepts.through.objects.filter(concept_id=joining.id).exists())
         batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [member.id]})
