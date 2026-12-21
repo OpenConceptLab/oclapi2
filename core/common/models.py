@@ -552,11 +552,13 @@ class BaseModel(models.Model):
         return run.finish()
 
     @staticmethod
-    def batch_index_partial_by_ids(  # pylint: disable=too-many-arguments
-            queryset, document, get_actions, single_batch=False, parallel=True, on_bulk_error=None, refresh=None
+    def batch_index_partial_by_ids(  # pylint: disable=too-many-arguments,too-many-locals
+            queryset, document, get_actions, single_batch=False, parallel=True, on_bulk_error=None, refresh=None,
+            after_batch=None
     ):
         """
-        Shared batching loop. get_actions(batch_ids) must yield ES action dicts.
+        Shared batching loop. get_actions(batch_ids) must yield ES action dicts. after_batch(batch_ids), if given, is
+        called once each batch's bulk write has returned, whether or not it failed.
 
         A BulkIndexError still left after BatchIndexRun's retries goes to `on_bulk_error` (default:
         full_index_missing_docs_or_raise). Every batch is attempted; if any failed, raises BatchIndexingError
@@ -577,6 +579,9 @@ class BaseModel(models.Model):
                     BaseModel.full_index_missing_docs_or_raise(err, queryset, document)
                 else:
                     on_bulk_error(err)
+            finally:
+                if after_batch:
+                    after_batch(ids)
 
         if single_batch:
             run.attempt(0, list(queryset.all().values_list('id', flat=True)), index_batch)
@@ -1220,8 +1225,12 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         indexing queue, with its arguments saved so it can be rerun; a chunk that can't be queued is left as a failed
         Task. user: who the Tasks belong to (and can cancel them), by default this repository's last editor.
         """
+        self.queue_resources_reindex(concept_ids, mapping_ids, user or self.updated_by)
+
+    @staticmethod
+    def queue_resources_reindex(concept_ids, mapping_ids, user):
+        """queue_children_reindex, for a caller with no repository to name: user, who the Tasks belong to, must exist"""
         from core.tasks.models import Task
-        user = user or self.updated_by
         for resource, ids in (('concept', concept_ids), ('mapping', mapping_ids)):
             for chunk in chunks(sorted(ids), REINDEX_CHUNK_SIZE):
                 args = [resource, {'id__in': chunk}]

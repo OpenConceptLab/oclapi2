@@ -861,7 +861,7 @@ def batch_index_with_summary(index_func, *args, **kwargs):
 @app.task(ignore_result=True, base=QueueOnceCustomTask)
 def index_expansion_concepts(expansion_id, count=None, concept_ids=None):  # pylint: disable=unused-argument
     from core.collections.models import Expansion
-    expansion = Expansion.objects.filter(id=expansion_id).first()
+    expansion = Expansion.objects.filter(id=expansion_id, is_active=True).first()
     if expansion:
         from core.concepts.documents import ConceptDocument
         from core.concepts.models import Concept
@@ -879,7 +879,7 @@ def index_expansion_concepts(expansion_id, count=None, concept_ids=None):  # pyl
 @app.task(ignore_result=True, base=QueueOnceCustomTask)
 def index_expansion_mappings(expansion_id, count=None, mapping_ids=None):  # pylint: disable=unused-argument
     from core.collections.models import Expansion
-    expansion = Expansion.objects.filter(id=expansion_id).first()
+    expansion = Expansion.objects.filter(id=expansion_id, is_active=True).first()
     if expansion:
         from core.mappings.documents import MappingDocument
         from core.mappings.models import Mapping
