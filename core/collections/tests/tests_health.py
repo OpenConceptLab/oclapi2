@@ -777,6 +777,32 @@ class ExpansionHealthTest(OCLTestCase):
             'url': other.uri, 'namespace': None, 'version_urls': [other_release.uri], 'reference_ids': [reference.id],
             'entries': 0}])
 
+    def test_a_pinned_reference_whose_repository_was_not_found_is_not_also_an_unresolved_reference(self):
+        concept = ConceptFactory(parent=self.source)
+        version = concept.get_latest_version()
+        self.expansion.evaluated_source_versions.add(self.release('v1', version))
+        self.reference(concept, version)
+        missing = '/orgs/nobody/sources/nothing/'
+        pinned = CollectionReference(
+            expression=f'{missing}v2/concepts/c1/9/', collection=self.collection, system=missing, version='v2',
+            code='c1', resource_version='9')
+        pinned.save()
+        # another of the same source whose version was found: evaluated, so still unresolved
+        found = CollectionReference(
+            expression=f'{missing}v1/concepts/c2/9/', collection=self.collection, system=missing, version='v1',
+            code='c2', resource_version='9')
+        found.save()
+        # as a build with resource-version resolution on stores them
+        self.expansion.unresolved_repo_versions = [
+            {'url': missing, 'namespace': pinned.resolution_namespace, 'version': 'v2', 'type': 'reference.system'},
+            {'url': pinned.expression, 'namespace': None, 'version': '9', 'type': 'reference.resource_version'},
+            {'url': found.expression, 'namespace': None, 'version': '9', 'type': 'reference.resource_version'},
+        ]
+        self.expansion.save()
+
+        self.assertEqual(self.reason_codes(self.health()), {
+            'resource_versioned_references': 2, 'unresolved_references': 1, 'repository_not_found': 1})
+
     def test_a_hidden_value_set_s_entries_read_as_a_repository_not_found_in_its_usual_place(self):
         access = Mock(is_staff=False, can_view_url=Mock(return_value=False))
         health = {'state': UNHEALTHY, 'head_resolved_repositories': [], 'rules_version': RULES_VERSION, 'reasons': [

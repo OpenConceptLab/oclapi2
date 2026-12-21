@@ -25,6 +25,7 @@ from core.collections.constants import REFERENCE_VERSION_NOT_HELD, REFERENCE_EXC
     REFERENCE_VALUESET_NOT_EXPANDED, RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD, \
     EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT, VERSION_EXPANSION_NOT_AN_OBJECT, VERSION_SEED_PENDING, \
     EXPANSION_PARAMETERS_FROM_NOT_FOUND, EXPANSION_PARAMETERS_FROM_PROCESSING, EXPANSION_PARAMETERS_FROM_FAILED
+from core.collections.health import ExpansionHealth
 from core.collections.models import CollectionReference, Collection, Expansion, default_expansion_parameters
 from core.collections.serializers import CollectionVersionExportSerializer, CollectionReferenceDetailSerializer, \
     CollectionVersionDetailSerializer
@@ -1377,6 +1378,24 @@ class CollectionReferencesViewTest(OCLAPITestCase):
                            f'{source.uri} has resource version {old.version}'
             }]
         )
+
+    def test_health_counts_a_pinned_reference_to_a_missing_source_only_as_a_repository_not_found(self):
+        _, old, _ = self._source_with_concept_version_no_release_holds()
+        missing_expression = f'/orgs/nobody/sources/nothing/concepts/c1/{old.version}/'
+
+        # the second is added beside the first, so its counts include the first's
+        for expression, expected in (
+                (old.uri, {'unresolved_references': 1}),
+                (missing_expression, {'unresolved_references': 1, 'repository_not_found': 1})):
+            with self.subTest(expression=expression):
+                self.assertEqual(self._put_with_resolution_on(expression).status_code, 200)
+
+                # computed from the entries the build stored, as the backfill recomputes it
+                expansion = Expansion.objects.get(id=self.collection.expansion.id)
+                reasons = {
+                    reason['code']: reason['count'] for reason in ExpansionHealth(expansion).compute()['reasons']
+                    if reason['code'] in ('unresolved_references', 'repository_not_found')}
+                self.assertEqual(reasons, expected)
 
     def test_put_200_pinned_reference_naming_a_version_that_does_not_hold_it_names_that_version(self):
         _, old, v2 = self._source_with_concept_version_no_release_holds()
