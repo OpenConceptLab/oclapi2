@@ -108,6 +108,7 @@ class ReservedMembers:
         self.entries = [] if from_scratch else list(expansion.reserved_codes or [])
         self.versions_match = ExpansionParameters.versions_match(expansion.parameters)
         self.versions = {}  # source version id: the version, for its entries
+        self.unheld = {}  # (source version id, code): whether the version holds no concept of the code (reaches)
 
     def versions_of(self, entries):
         """{id: source version} of the entries' versions, read once"""
@@ -145,7 +146,9 @@ class ReservedMembers:
         if reference.can_be_evaluated_at(version):
             return True
         if code is not None:  # its own version holds the code: in a reserved code space, or as a concept
-            return bool(space_of(own, code)) or not unheld_codes(own, [code])
+            if (own.id, code) not in self.unheld:  # the same for each entry an exclusion is checked against
+                self.unheld[(own.id, code)] = bool(unheld_codes(own, [code]))
+            return bool(space_of(own, code)) or not self.unheld[(own.id, code)]
         return {space['pattern'] for space in code_spaces(version)} == {space['pattern'] for space in code_spaces(own)}
 
     def remove(self, reference, own, code=None):
