@@ -152,6 +152,8 @@ MEMBERSHIP_BATCH_SIZE = 5000
 # what an import evaluated again records that the importer's version parameters can cause, and so recorded on the
 # importer too
 PROPAGATED_TYPES = ('reference.system', 'reference.valueset', VERSION_CHECK_FAILED_TYPE)
+# times a removal's re-add works an expansion's reserved codes out again while its references keep changing
+READD_RESERVED_ATTEMPTS = 5
 
 # why an expansion's rebuild isn't queued (Expansion.queue_rebuild), as the re-evaluate route answers
 EXPANSION_IS_PROCESSING = 'Expansion is already being processed'
