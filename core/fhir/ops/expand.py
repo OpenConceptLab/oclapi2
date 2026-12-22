@@ -141,9 +141,12 @@ UNRESOLVED = {
 
 
 def listed_parameters():
-    """The inputs TerminologyCapabilities lists in expansion.parameter (core.fhir.capabilities): those that name the value
-    set, those that shape the answer, those every stored expansion meets, and, while FHIR_WORKSPACE_TOGGLE has it answer,
-    those the engine reads. Not ONLY_FALSE's for a stored expansion, nor NOT_SUPPORTED's, unless the engine reads them."""
+    """
+    The inputs TerminologyCapabilities lists in expansion.parameter (core.fhir.capabilities): those that name the
+    value set, those that shape the answer, those every stored expansion meets, and those the engine reads, while
+    FHIR_WORKSPACE_TOGGLE is on. Not ONLY_FALSE's for a stored expansion, nor NOT_SUPPORTED's, unless the engine reads
+    them.
+    """
     return sorted({*SELECTORS, *READ, *SATISFIED, *(ENGINE_READ if engine.workspace_on() else ())})
 
 

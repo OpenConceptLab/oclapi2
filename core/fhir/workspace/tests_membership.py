@@ -186,8 +186,8 @@ class StoredValueSetMembershipTest(StoredContentMixin, OCLTestCase):
 
 
 class WorkspaceOffTest(StoredContentMixin, OCLTestCase):
-    """With FHIR_WORKSPACE_TOGGLE off, the engine answers nothing: a request that carries content is refused, and so is a
-    CodeableConcept of several codings on stored content; one coding is the stored path's, answered as before."""
+    """With FHIR_WORKSPACE_TOGGLE off, the engine answers nothing: a request that carries content is refused, and so is
+    a CodeableConcept of several codings on stored content; one coding is the stored path's, answered as before."""
     def setUp(self):
         super().setUp()
         set_toggle(FHIR_WORKSPACE_TOGGLE, False)
