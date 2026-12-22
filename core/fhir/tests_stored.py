@@ -218,6 +218,10 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
         stored = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
         self.assertTrue(stored.holds_system(SIMPLE))
         self.assertFalse(stored.holds_system(OTHER))
+        self.v2.canonical_url = 'http://example.org/then'  # the release's own, once its repository's has changed
+        self.v2.save()
+        self.assertTrue(stored.holds_system(SIMPLE))
+        self.assertTrue(stored.holds_system('http://example.org/then'))
         bare = StoredValueSet(StoredRepository(self.bare_v1, None), self.context())
         self.assertEqual((bare.holds_system(SIMPLE), bare.systems_for_code('code2')), (False, []))
         self.assertEqual(bare.url(), 'http://example.org/fhir/ValueSet/bare')
