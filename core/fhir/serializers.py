@@ -33,6 +33,9 @@ class FhirDateTimeField(DateTimeField):
     A FHIR dateTime written to a date and time. A year (2020) or a year and month (2020-02), which FHIR allows, is read
     as its first day.
     """
+    default_error_messages = {
+        **DateTimeField.default_error_messages,
+        'invalid': 'Datetime has wrong format. Use YYYY, YYYY-MM or one of these formats instead: {format}.'}
 
     def to_internal_value(self, value):
         if isinstance(value, str) and re.fullmatch(r'\d{4}(-\d{2})?', value):

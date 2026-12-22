@@ -241,6 +241,20 @@ class CodeSystemTest(OCLTestCase):
                 self.assertEqual(response.status_code, 201, response.content)
                 self.assertEqual(response.data['date'], f'{stored}T00:00:00Z')
 
+    def test_a_date_that_isnt_one_is_refused_and_an_offset_is_read_in_utc(self):
+        serializer = CodeSystemDetailSerializer(data={'date': '2020-13'})
+        self.assertFalse(serializer.is_valid())
+        self.assertIn('Use YYYY, YYYY-MM or one of these formats', str(serializer.errors['date']))
+        self.assertEqual(
+            str(CodeSystemDetailSerializer().fields['date'].to_internal_value('2020-02-03T10:00:00+05:00')),
+            '2020-02-03 05:00:00+00:00')
+
+    def test_a_bad_revision_date_is_refused_with_the_other_fields_errors(self):
+        serializer = CodeSystemDetailSerializer(data={'revisionDate': '2020-13'})  # and no id, name or status
+        self.assertFalse(serializer.is_valid())
+        self.assertIn('revisionDate', serializer.errors)
+        self.assertGreater(len(serializer.errors), 1, serializer.errors)
+
     def test_languages_are_bcp_47_tags_in_fhir_only(self):
         """
         OCL's pt_BR is pt-BR in the CodeSystem's language and its designations; OCL's own API still shows the locale as
