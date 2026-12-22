@@ -524,7 +524,7 @@ class ConceptRetrieveUpdateDestroyView(ConceptHierarchyMixin, ConceptBaseView, R
         from core.collections.models import Expansion
         # a raw delete takes the membership rows without the model's delete, so expansions holding them go first
         concept_ids = list(concepts.values_list('id', flat=True))
-        after_delete = Expansion.mark_health_not_current_for_members('concepts', concept_ids)
+        after_delete = Expansion.before_members_delete('concepts', concept_ids)
         recount = Concept.recount_source_versions_after_delete(concept_ids)
         result = concepts.delete()
         after_delete()
