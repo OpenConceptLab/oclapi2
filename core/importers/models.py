@@ -1353,11 +1353,14 @@ class ReferenceImporter(BaseResourceImporter):
                     if mapping_ids:
                         Mapping.queue_index_resources('mapping', {'id__in': mapping_ids})
                 if errors:
-                    return {
+                    result = {
                         'errors': errors,
                         'added_references_expressions': [ref.expression for ref in
                                                          added_references] if added_references else []
                     }
+                    if collection.added_pairs:  # `errors` holds one refusal per address: each side of a pair here
+                        result['added_pairs'] = collection.get_added_pair_items()
+                    return result
                 return CREATED
             return PERMISSION_DENIED
         return NOT_FOUND

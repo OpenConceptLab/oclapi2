@@ -54,7 +54,8 @@ from .constants import (
     HEAD, PERSIST_NEW_ERROR_MESSAGE, SOURCE_PARENT_CANNOT_BE_NONE, PARENT_RESOURCE_CANNOT_BE_NONE,
     CREATOR_CANNOT_BE_NONE, CANNOT_DELETE_ONLY_VERSION, OPENMRS_VALIDATION_SCHEMA, VALIDATION_SCHEMAS,
     DEFAULT_VALIDATION_SCHEMA, ES_REQUEST_TIMEOUT, UPDATED_BY_USERNAME_PARAM, ES_RETRYABLE_ERROR_TYPES,
-    ES_TRANSIENT_STATUSES, INDEX_BATCH_SIZE, RETIRED_ACCESS_TYPE_EDIT, ROLE_CHOICES)
+    ES_TRANSIENT_STATUSES, INDEX_BATCH_SIZE, RETIRED_ACCESS_TYPE_EDIT, ROLE_CHOICES, RESERVED_VERSION_IDS,
+    VERSION_ID_IS_RESERVED, VERSION_ID_CANNOT_CHANGE)
 from .es import ESScript
 from .exceptions import Http400, BatchIndexingError
 from .fields import URIField
@@ -1763,10 +1764,24 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 errors['non_field_errors'] = PERSIST_NEW_ERROR_MESSAGE.format(cls.__name__)
         return errors
 
+    @staticmethod
+    def get_version_id_error(version):
+        """Why a new version can't take `version` as its id, or None: an id named as a route is read as that route"""
+        return VERSION_ID_IS_RESERVED.format(version) if version in RESERVED_VERSION_IDS else None
+
+    def get_version_id_change_error(self, stored_version):
+        """Why an edit can't save this row over its stored one with id `stored_version`, or None: an id is fixed once
+        made, so an edit can't rename a version, or make HEAD one"""
+        return VERSION_ID_CANNOT_CHANGE if self.version != stored_version else None
+
     @classmethod
     def persist_new_version(cls, obj, user=None, **kwargs):
         """Persist a repository version and schedule its children snapshot."""
         errors = {}
+        version_error = cls.get_version_id_error(obj.version)
+        if version_error:
+            errors['version'] = [version_error]
+            return errors
 
         obj.is_active = True
         sync = kwargs.pop('sync', False)
@@ -1901,6 +1916,9 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                     obj.full_clean()
                 except ValidationError as ex:
                     errors.update(get(ex, 'message_dict', {}) or get(ex, 'error_dict', {}))
+                version_error = obj.get_version_id_change_error(original_repo.version)
+                if version_error:
+                    errors['version'] = [version_error]
 
                 if errors:
                     return errors

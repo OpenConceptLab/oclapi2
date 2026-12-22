@@ -216,7 +216,10 @@ def add_references(  # pylint: disable=too-many-arguments,too-many-locals
     unresolved = [
         [reference.id, reference.unresolved_reason] for reference in added_references
         if reference.include and reference.unresolved_reason]
-    return [reference.id for reference in added_references], errors, unresolved
+    added_ids = [reference.id for reference in added_references]
+    if collection.added_pairs:  # the 4th is the refusal's place
+        return [added_ids, errors, unresolved, None, collection.added_pairs]
+    return added_ids, errors, unresolved
 
 
 # QueueOnce, as export_source: its after_return replaces AsyncTask's, which stores a result as str(), so the
@@ -1443,7 +1446,8 @@ def readd_references_to_expansion_on_references_removal(expansion_id, removed_re
     expansion = Expansion.objects.filter(id=expansion_id).first()
     if expansion and removed_reference_ids:
         if selected is None:
-            reference_to_readd = expansion.collection_version.references.exclude(id__in=removed_reference_ids)
+            reference_to_readd = expansion.collection_version.references.exclude(
+                id__in=removed_reference_ids).order_by('id')
             expansion.add_references(reference_to_readd, True, True, False)
         else:
             expansion.readd_selected(selected, removed_reference_ids)

@@ -2893,6 +2893,150 @@ class CollectionReferenceTest(OCLTestCase):
                 self.assertFalse(head_expansion.concepts.exists())
                 self.assertFalse(head_expansion.mappings.exists())
 
+    def test_an_inclusion_and_an_exclusion_of_one_address_in_one_request_are_both_saved(self):
+        source = OrganizationSourceFactory()
+        parent = ConceptFactory(parent=source)
+        child = ConceptFactory(parent=source)
+        MappingFactory(parent=source, from_concept=parent, to_concept=child, map_type='SAME-AS')
+        other = ConceptFactory(parent=source)  # stays, so the expansion is seen to be built
+        include = [{'expression': child.uri}, {'expression': other.uri}]
+        exclusions = (
+            ({'expression': child.uri, 'exclude': True}, False, False),  # the same address as written
+            ({'expression': parent.uri, 'exclude': True}, SOURCE_TO_CONCEPTS, 'extensional'),  # reached by a cascade
+        )
+        for exclude, cascade, transform in exclusions:
+            for data in ([*include, exclude], [exclude, *include]):
+                with self.subTest(cascade=cascade, data=data):
+                    head = OrganizationCollectionFactory(version='HEAD')
+                    head_expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+                    head.expansion_uri = head_expansion.uri
+                    head.save()
+
+                    _, errors = head.add_expressions(data, head.created_by, cascade, transform)
+
+                    self.assertEqual(errors, {})
+                    self.assertEqual(
+                        sorted(head.references.filter(expression=child.uri).values_list('include', flat=True)),
+                        [False, True])
+                    # the exclusion applies to what the inclusion selects
+                    self.assertEqual(
+                        list(head_expansion.concepts.values_list('versioned_object_id', flat=True)), [other.id])
+
+    def test_an_include_sent_as_true_and_as_1_is_one_reference(self):
+        uri = ConceptFactory().uri
+        head = OrganizationCollectionFactory(version='HEAD')
+
+        _, errors = head.add_expressions(
+            [{'expression': uri, 'include': True}, {'expression': uri, 'include': 1}], head.created_by)
+
+        self.assertEqual(errors, {})
+        self.assertEqual(head.references.count(), 1)
+
+    def test_an_include_sent_as_1_is_paired_with_its_exclusion_without_auto_expansion(self):
+        uri = ConceptFactory().uri
+        head = OrganizationCollectionFactory(version='HEAD', autoexpand_head=False)
+
+        _, errors = head.add_expressions(
+            [{'expression': uri, 'include': 1}, {'expression': uri, 'exclude': True}], head.created_by)
+
+        self.assertEqual(errors, {})
+        self.assertEqual(head.added_pairs, [[uri, None, None]])
+
+    def test_an_include_value_that_is_not_a_boolean_is_refused_for_its_own_reference(self):
+        source = OrganizationSourceFactory()
+        first, second = ConceptFactory(parent=source), ConceptFactory(parent=source)
+        head = OrganizationCollectionFactory(version='HEAD')
+
+        _, errors = head.add_expressions(
+            [{'expression': first.uri}, {'expression': second.uri, 'include': []}], head.created_by)
+
+        self.assertEqual(list(errors), [second.uri])
+        self.assertEqual(list(head.references.values_list('expression', flat=True)), [first.uri])
+
+    def test_an_exclusions_own_reference_names_the_resource_it_selected_not_one_its_cascade_reached(self):
+        """Its code needs decoding, or matches in another case, and the resource the cascade reaches was made first"""
+        for code, named_as in (('foo%2Fbar', 'foo%252Fbar'), ('Foo', 'foo')):
+            for cascade in (SOURCE_TO_CONCEPTS, {'method': SOURCE_TO_CONCEPTS}):
+                with self.subTest(code=code, cascade=cascade):
+                    source = OrganizationSourceFactory(case_sensitive=code != 'Foo')
+                    target = ConceptFactory(parent=source)
+                    named = ConceptFactory(parent=source, mnemonic=code)
+                    MappingFactory(parent=source, from_concept=named, to_concept=target, map_type='SAME-AS')
+                    head = OrganizationCollectionFactory(version='HEAD')
+
+                    with patch.object(  # codes are matched ignoring case under FHIR's rules only
+                            ExpansionEvaluation, 'fhir_rules', new_callable=PropertyMock, return_value=code == 'Foo'):
+                        _, errors = head.add_expressions(
+                            {'expressions': [f'{source.uri}concepts/{named_as}/'], 'exclude': True},
+                            head.created_by, cascade, 'resourceVersions')
+
+                        self.assertEqual(errors, {})
+                        reference = head.references.filter(reference_type='concepts').exclude(
+                            code=target.mnemonic).get()
+                        latest = named.get_latest_version()
+                        self.assertEqual(
+                            (reference.expression, reference.resource_version), (latest.uri, latest.version))
+
+                        saved = head.references.get(id=reference.id)
+                        saved.fetch_concepts()  # what a later build removes for it
+                        removed = set(saved._concepts.values_list('id', flat=True))  # pylint: disable=protected-access
+                        self.assertIn(latest.id, removed)
+                        self.assertNotIn(target.get_latest_version().id, removed)
+
+    def test_an_exclusions_own_reference_keeps_its_source_when_its_cascade_reaches_the_same_code_in_another(self):
+        other_source = OrganizationSourceFactory()
+        other = ConceptFactory(parent=other_source, mnemonic='X')
+        other_child = ConceptFactory(parent=other_source, mnemonic='Y')
+        source = OrganizationSourceFactory()
+        named = ConceptFactory(parent=source, mnemonic='X')
+        mappings = [
+            MappingFactory(parent=source, from_concept=named, to_concept=other, map_type='SAME-AS'),
+            MappingFactory(parent=other_source, from_concept=other, to_concept=other_child, map_type='SAME-AS'),
+        ]
+        holder = OrganizationCollectionFactory(version='HEAD')
+        holder_expansion = ExpansionFactory(collection_version=holder, mnemonic='autoexpand-HEAD')
+        holder.expansion_uri = holder_expansion.uri
+        holder.save()
+        holder_expansion.concepts.set(
+            [concept.get_latest_version() for concept in (other, other_child, named)])
+        holder_expansion.mappings.set([mapping.get_latest_version() for mapping in mappings])
+
+        reference = CollectionReference(
+            valueset=[holder.uri], code='X', reference_type='concepts', include=False,
+            cascade={'method': SOURCE_TO_CONCEPTS, 'cascade_levels': 1}, transform='resourceVersions')
+        reference.fetch_concepts()
+
+        latest = named.get_latest_version()
+        self.assertEqual((reference.expression, reference.resource_version), (latest.uri, latest.version))
+
+    def test_an_exclusions_own_reference_keeps_the_revision_it_selected_when_its_cascade_reaches_an_older_one(self):
+        source = OrganizationSourceFactory()
+        other = ConceptFactory(parent=source)
+        named = ConceptFactory(parent=source, mnemonic='X')
+        older = named.get_latest_version()
+        errors = Concept.create_new_version_for(
+            named.clone(), {'names': [{'locale': 'en', 'name': 'edited'}]}, named.created_by,
+            create_parent_version=False)
+        self.assertFalse(errors)
+        newer = named.get_latest_version()
+        mappings = [
+            MappingFactory(parent=source, from_concept=named, to_concept=other, map_type='SAME-AS'),
+            MappingFactory(parent=source, from_concept=other, to_concept=named, map_type='SAME-AS'),
+        ]
+        holder = OrganizationCollectionFactory(version='HEAD')
+        holder_expansion = ExpansionFactory(collection_version=holder, mnemonic='autoexpand-HEAD')
+        holder.expansion_uri = holder_expansion.uri
+        holder.save()
+        holder_expansion.concepts.set([older, newer, other.get_latest_version()])
+        holder_expansion.mappings.set([mapping.get_latest_version() for mapping in mappings])
+
+        reference = CollectionReference(
+            valueset=[holder.uri], code='X', reference_type='concepts', include=False,
+            cascade={'method': SOURCE_TO_CONCEPTS, 'cascade_levels': 2}, transform='resourceVersions')
+        reference.fetch_concepts()
+
+        self.assertEqual((reference.expression, reference.resource_version), (newer.uri, newer.version))
+
     def test_generate_references_the_version_a_reference_names_is_the_one_named(self):
         source, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
         later = OrganizationSourceFactory(
@@ -3111,6 +3255,54 @@ class CollectionReferenceTest(OCLTestCase):
                 head.references.all().delete()
                 head_expansion.mappings.clear()
                 head_expansion.concepts.clear()
+
+    def test_an_exclusion_with_a_cascade_names_a_renamed_mapping_as_the_release_holds_it(self):
+        """An exclusion names a renamed mapping by its id in the release, as the matching inclusion does"""
+        _, _, concept, _, _, revision = self.release_holding_a_renamed_mapping()
+        for transform in ('extensional', 'resourceVersions'):
+            for locked in (False, True):
+                with self.subTest(transform=transform, locked=locked):
+                    head = OrganizationCollectionFactory(version='HEAD')
+                    head_expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+                    head.expansion_uri = head_expansion.uri
+                    head.save()
+                    if locked:
+                        head_expansion.evaluated_source_versions.add(revision.sources.get(version='v1'))
+                    _, errors = head.add_expressions(
+                        {'expressions': [concept.uri]}, head.created_by, SOURCE_TO_CONCEPTS, transform)
+                    self.assertEqual(errors, {})
+                    self.assertEqual(list(head_expansion.mappings.values_list('id', flat=True)), [revision.id])
+
+                    _, errors = head.add_expressions(
+                        {'expressions': [concept.uri], 'exclude': True},
+                        head.created_by, SOURCE_TO_CONCEPTS, transform)
+
+                    self.assertEqual(errors, {})
+                    self.assertFalse(head_expansion.mappings.exists())
+                    self.assertFalse(head_expansion.concepts.exists())
+                    excluded = head.references.filter(include=False, reference_type='mappings')
+                    # under a lock the exclusion keeps its cascade itself: no mapping reference of its own is saved
+                    self.assertEqual(
+                        list(excluded.values_list('code', flat=True)), [] if locked else ['renamed'])
+                    for reference in excluded:
+                        self.assertIn('/mappings/renamed/', reference.expression)
+
+    def test_an_exclusion_naming_an_older_release_saves_its_renamed_mapping_as_found_there(self):
+        source, _, concept, child, mapping, _ = self.release_holding_a_renamed_mapping()
+        later = OrganizationSourceFactory(
+            organization=source.organization, mnemonic=source.mnemonic, version='v2', released=True)
+        later.concepts.add(concept.get_latest_version(), child.get_latest_version())
+        head = OrganizationCollectionFactory(version='HEAD')
+
+        _, errors = head.add_expressions(
+            {'expressions': [f'{source.uri}v1/concepts/{concept.mnemonic}/'], 'exclude': True},
+            head.created_by, SOURCE_TO_CONCEPTS, 'extensional')
+
+        self.assertEqual(errors, {})
+        reference = head.references.get(reference_type='mappings')
+        self.assertEqual((reference.code, reference.version), ('renamed', 'v1'))
+        self.assertEqual(
+            list(reference.get_mappings().values_list('versioned_object_id', flat=True)), [mapping.id])
 
     def test_cascade_releases_read_a_concepts_id_and_a_mappings_apart(self):
         releases = CascadeReleases(CollectionReference())
@@ -3408,10 +3600,12 @@ class CollectionReferenceTest(OCLTestCase):
             system=source.uri, code=concept.mnemonic, valueset=[unexpanded.uri], include=False,
             created_by=source.created_by)
 
-        added, errors = OrganizationCollectionFactory().add_references([cascading, exclusion], source.created_by)
+        head = OrganizationCollectionFactory()
+        added, errors = head.add_references([cascading, exclusion], source.created_by)
 
         self.assertEqual([reference.id for reference in added], [exclusion.id])
         self.assertEqual(list(errors), [cascading.expression])
+        self.assertEqual(head.added_pairs, [[cascading.expression, errors[cascading.expression], None]])
 
     def test_add_references_records_a_filter_ocl_cant_apply_apart_from_one_that_matched_nothing(self):
         source = OrganizationSourceFactory()
@@ -6487,6 +6681,231 @@ class ExpansionTest(OCLTestCase):
 
         # a repository's bare URL resolves again on a rebuild
         self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {other_v1.url: other_v2.url})
+
+    def test_resolved_repo_updates_leave_out_what_system_version_names_beside_a_concept_version(self):
+        """A reference to a concept version takes the release its source's other references are evaluated in, so what
+        system-version names is what a rebuild records for both, however the entry names the source. The mix found
+        on staging: versionless concept references, one naming an older release and one a concept version"""
+        source = OrganizationSourceFactory(canonical_url='http://example.org/CodeSystem/named')
+        concepts = [ConceptFactory(parent=source) for _ in range(3)]
+
+        def release(version):
+            repo = OrganizationSourceFactory(
+                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True,
+                canonical_url=source.canonical_url)
+            for concept in concepts:
+                concept.get_latest_version().sources.add(repo)
+            return repo
+
+        v0, v1, v2 = release('v0'), release('v1'), release('v2')
+        # of the source's owner, in whose namespace its canonical URL resolves
+        collection = OrganizationCollectionFactory(organization=source.organization)
+        with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True):
+            collection.add_expressions({'expressions': [
+                f'{source.uri}concepts/{concepts[0].mnemonic}/',
+                f'{source.uri}v0/concepts/{concepts[1].mnemonic}/',
+                concepts[2].get_latest_version().uri,
+            ]}, collection.created_by)
+
+            for mnemonic, parameters, rules, kept in [
+                    ('url', {'system-version': f'{source.uri}|v1'}, (False, True), {v0, v1}),
+                    ('canonical', {'system-version': f'{source.canonical_url}|v1'}, (False, True), {v0, v1}),
+                    ('spaced-key', {'system - version': f'{source.uri}|v1'}, (False, True), {v0, v1}),
+                    # decides the version a reference names too, under FHIR's rules only
+                    ('forced', {'force-system-version': f'{source.uri}|v1'}, (True,), {v1})]:
+                for fhir_rules in rules:
+                    with self.subTest(entry=mnemonic, fhir_rules=fhir_rules), patch.object(
+                            ExpansionEvaluation, 'fhir_rules', new_callable=PropertyMock, return_value=fhir_rules):
+                        expansion = Expansion.persist(
+                            index=False, collection_version=collection, mnemonic=f'{mnemonic}-{fhir_rules}',
+                            parameters=parameters)
+
+                        self.assertEqual(set(expansion.explicit_source_versions.all()), kept)
+                        self.assertEqual(list(expansion.evaluated_source_versions.all()), [v1])
+                        expansion.parameters = parameters  # saving drops the spaces from a key; older rows have them
+                        self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
+
+            # without system-version both are in the latest release, and a release after it is news
+            expansion = Expansion.persist(index=False, collection_version=collection, mnemonic='latest')
+            v3 = release('v3')
+            self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {v2.url: v3.url})
+
+    def test_resolved_repo_updates_keep_news_of_a_source_system_version_doesnt_name(self):
+        named_source, unnamed_source = OrganizationSourceFactory(), OrganizationSourceFactory()
+        concepts = {
+            source: [ConceptFactory(parent=source) for _ in range(2)] for source in (named_source, unnamed_source)}
+
+        def release(source, version):
+            repo = OrganizationSourceFactory(
+                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True)
+            for concept in concepts[source]:
+                concept.get_latest_version().sources.add(repo)
+            return repo
+
+        release(named_source, 'v1')
+        release(named_source, 'v2')
+        unnamed_v1 = release(unnamed_source, 'v1')
+        collection = OrganizationCollectionFactory()
+        with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True):
+            collection.add_expressions({'expressions': [
+                expression for source in (named_source, unnamed_source) for expression in (
+                    f'{source.uri}concepts/{concepts[source][0].mnemonic}/',
+                    concepts[source][1].get_latest_version().uri,
+                )
+            ]}, collection.created_by)
+            expansion = Expansion.persist(
+                index=False, collection_version=collection, mnemonic='named',
+                parameters={'system-version': f'{named_source.uri}|v1'})
+
+            unnamed_v2 = release(unnamed_source, 'v2')
+
+            self.assertEqual(
+                expansion.get_resolved_repo_version_diff_with_latest_updates(), {unnamed_v1.url: unnamed_v2.url})
+
+    def test_resolved_repo_updates_for_concept_version_exclusions_follow_the_build_s_order(self):  # pylint: disable=too-many-locals
+        """A build takes its exclusions in the order they were added, so a concept version exclusion picks among the
+        releases of the includes and of the exclusions before it, and the preview agrees with a rebuild"""
+        def release(source, version, *concepts):
+            repo = OrganizationSourceFactory(
+                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True)
+            for concept in concepts:
+                concept.get_latest_version().sources.add(repo)
+            return repo
+
+        def recorded(expansion):
+            return {
+                version.url for relation in Expansion.REPO_VERSION_RELATIONS
+                for version in getattr(expansion, relation).all()}
+
+        for version_first in (True, False):
+            source = OrganizationSourceFactory()
+            by_version, by_code, kept = (ConceptFactory(parent=source) for _ in range(3))
+            v1, v2 = release(source, 'v1', by_version, by_code, kept), release(source, 'v2', by_version)
+            collection = OrganizationCollectionFactory()
+            exclusions = [by_version.get_latest_version().uri, f'{source.uri}concepts/{by_code.mnemonic}/']
+            with self.subTest(version_first=version_first), patch.object(
+                    CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True):
+                collection.add_expressions({'expressions': [
+                    kept.get_latest_version().uri, by_code.get_latest_version().uri]}, collection.created_by)
+                for expression in exclusions if version_first else reversed(exclusions):
+                    collection.add_expressions({'exclude': True, 'expressions': [expression]}, collection.created_by)
+                # stored out of the order they were added, as updates can leave rows: an unordered scan, by index too,
+                # reads the later one first
+                first, later = collection.references.exclude(include=True).order_by('id')
+                for user in (UserProfileFactory(), first.created_by):
+                    CollectionReference.objects.filter(id=first.id).update(created_by=user)
+                self.assertEqual(list(
+                    collection.references.exclude(include=True).values_list('id', flat=True)), [later.id, first.id])
+                expansion = Expansion.persist(
+                    index=False, collection_version=collection, mnemonic='named',
+                    parameters={'system-version': f'{source.uri}|v1'})
+                # added first, the concept version exclusion has no release of its source to pick among yet
+                self.assertEqual(set(expansion.explicit_source_versions.all()), {v1, v2} if version_first else {v1})
+                members = set(expansion.concepts.values_list('id', flat=True))
+                self.assertEqual(members, {kept.get_latest_version().id})
+                release(source, 'v3')
+
+                before = recorded(expansion)
+                diff = expansion.get_resolved_repo_version_diff_with_latest_updates()
+                self.assertEqual(diff, {})
+                expansion.seed_children(index=False, force_reevaluate=True)
+                self.assertEqual(recorded(expansion), {diff.get(url, url) for url in before})
+                self.assertEqual(set(expansion.concepts.values_list('id', flat=True)), members)
+
+    def test_a_concept_version_exclusion_s_cascade_walks_the_release_its_include_s_walked(self):
+        """Exclusions keep the order they were added in: a concept version exclusion added before a versionless one
+        picks the release its include picked, so its cascade takes out all the include's brought in"""
+        source = OrganizationSourceFactory()
+        concept, target, other = (ConceptFactory(parent=source) for _ in range(3))
+        mapping = MappingFactory(parent=source, from_concept=concept, to_concept=target, map_type='SAME-AS')
+
+        def release(version, *resources):
+            repo = OrganizationSourceFactory(
+                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True)
+            for resource in resources:
+                resource.get_latest_version().sources.add(repo)
+            return repo
+
+        release('v1', concept, target, other)
+        release('v2', concept, target, mapping)
+        collection = OrganizationCollectionFactory()
+        with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True):
+            collection.add_expressions(
+                {'expressions': [concept.get_latest_version().uri]}, collection.created_by, cascade='sourcetoconcepts')
+            collection.add_expressions(
+                {'exclude': True, 'expressions': [concept.get_latest_version().uri]}, collection.created_by,
+                cascade='sourcetoconcepts')
+            collection.add_expressions(
+                {'exclude': True, 'expressions': [f'{source.uri}concepts/{other.mnemonic}/']}, collection.created_by)
+            expansion = Expansion.persist(
+                index=False, collection_version=collection, mnemonic='named',
+                parameters={'system-version': f'{source.uri}|v1'})
+
+            self.assertEqual(list(expansion.concepts.all()), [])
+            self.assertEqual(list(expansion.mappings.all()), [])
+
+    def test_resolved_repo_updates_pick_for_an_include_without_an_exclusion_s_version(self):
+        """A build takes its includes first, so the version forced on an exclusion doesn't count for the release a
+        concept version reference picks"""
+        source = OrganizationSourceFactory()
+        concept, excluded = ConceptFactory(parent=source), ConceptFactory(parent=source)
+
+        def release(version, *concepts):
+            repo = OrganizationSourceFactory(
+                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True)
+            for _concept in concepts:
+                _concept.get_latest_version().sources.add(repo)
+            return repo
+
+        _, v2 = release('v1', concept, excluded), release('v2', concept, excluded)
+        collection = OrganizationCollectionFactory()
+        with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True), \
+                patch.object(ExpansionEvaluation, 'fhir_rules', new_callable=PropertyMock, return_value=True):
+            collection.add_expressions({'expressions': [concept.get_latest_version().uri]}, collection.created_by)
+            collection.add_expressions(
+                {'exclude': True, 'expressions': [f'{source.uri}concepts/{excluded.mnemonic}/']},
+                collection.created_by)
+            self.assertEqual(
+                list(collection.references.filter(include=False).values_list('system', flat=True)), [source.uri])
+            expansion = Expansion.persist(
+                index=False, collection_version=collection, mnemonic='forced',
+                parameters={'force-system-version': f'{source.uri}|v1'})
+            release('v3', excluded)
+
+            self.assertEqual(list(expansion.explicit_source_versions.all()), [v2])
+            self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
+
+    def test_resolved_repo_updates_for_concept_versions_alone_follow_what_the_build_picks(self):
+        """system-version doesn't decide the release a concept version reference picks, so with no versionless
+        reference to its source a rebuild picks the newest release holding it, named or not"""
+        source = OrganizationSourceFactory()
+        concept = ConceptFactory(parent=source)
+
+        def release(version, *concepts):
+            repo = OrganizationSourceFactory(
+                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True)
+            for _concept in concepts:
+                _concept.get_latest_version().sources.add(repo)
+            return repo
+
+        _, v2 = release('v1', concept), release('v2', concept)
+        collection = OrganizationCollectionFactory()
+        with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True):
+            collection.add_expressions({'expressions': [concept.get_latest_version().uri]}, collection.created_by)
+            expansion = Expansion.persist(
+                index=False, collection_version=collection, mnemonic='named',
+                parameters={'system-version': f'{source.uri}|v1'})
+
+            self.assertEqual(list(expansion.explicit_source_versions.all()), [v2])
+            self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
+
+            release('v3')  # without the concept: a rebuild still picks v2
+            self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
+            expansion.seed_children(index=False, force_reevaluate=True)
+            self.assertEqual(list(expansion.explicit_source_versions.all()), [v2])
+
+            v4 = release('v4', concept)  # with it: a rebuild moves to it, which is news
+            self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {v2.url: v4.url})
 
     def test_resolved_repo_updates_leave_out_a_lock_built_expansion_s_value_set_locks(self):
         collection = OrganizationCollectionFactory()
