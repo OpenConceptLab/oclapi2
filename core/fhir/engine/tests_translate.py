@@ -490,10 +490,28 @@ class UnmatchedTest(OCLTestCase):
         self.assertEqual((found['sourceComment'], found['targetComment']), ('about the source', 'nothing fits'))
 
     def test_one_that_depends_on_a_condition_is_refused_as_any_conditional_target_is(self):
+        for code in ({}, {'code': 'code1'}):
+            r4 = concept_map_full()
+            r4['group'][0]['element'] = [{'code': 'code-1', 'target': [
+                {**code, 'equivalence': 'unmatched', 'dependsOn': [{'property': 'http://x', 'value': 'y'}]}]}]
+            with self.subTest(code), self.assertRaises(Issue) as raised:
+                run([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)],
+                    [translate_source(), translate_target(), r4, translate_source_vs(), translate_target_vs()])
+            self.assertEqual(raised.exception.code, 'not-supported')
+
+    def test_each_source_release_s_is_a_match_of_its_own(self):
         r4 = concept_map_full()
-        r4['group'][0]['element'] = [{'code': 'code-1', 'target': [
-            {'code': 'code1', 'equivalence': 'unmatched', 'dependsOn': [{'property': 'http://x', 'value': 'y'}]}]}]
-        with self.assertRaises(Issue) as raised:
+        group = {**r4['group'][0], 'element': [{'code': 'code-1', 'target': [{'equivalence': 'unmatched'}]}]}
+        r4['group'] = [{**group, 'source': SOURCE, 'sourceVersion': version} for version in ('0.1.0', '0.2.0')]
+        answer = run([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)],
+                     [translate_source(), translate_target(), r4, translate_source_vs(), translate_target_vs()])
+        self.assertEqual([parts(match)['sourceConcept']['version'] for match in named(answer, 'match')],
+                         ['0.1.0', '0.2.0'])
+
+    def test_an_unmapped_relationship_that_is_no_code_is_a_bad_request(self):
+        r4 = concept_map_full()
+        r4['group'][0].update(element=[], unmapped={'mode': 'fixed', 'code': 'code1', 'extension': [
+            {'url': translate.UNMAPPED_RELATIONSHIP, 'valueCoding': {'code': 'not-related-to'}}]})
+        with self.assertRaises(outcomes.InvalidError):
             run([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)],
                 [translate_source(), translate_target(), r4, translate_source_vs(), translate_target_vs()])
-        self.assertEqual(raised.exception.code, 'not-supported')

@@ -48,9 +48,8 @@ def stored_codes(code):
 
 
 def code_q(field, code):
-    """Q for rows whose `field` is the code in a form OCL stores it in (never one with a NUL character, which the
-    database can't be asked for): an equality when there's only one."""
-    forms = [form for form in stored_codes(code) if '\x00' not in form]
+    """Q for rows whose `field` is the code in a form OCL stores it in: an equality when there's only one."""
+    forms = stored_codes(code)
     return Q(**{field: forms[0]}) if len(forms) == 1 else Q(**{f'{field}__in': forms})
 
 
