@@ -128,6 +128,10 @@ class ConceptVersionCases(OpsCorpusMixin):
         ConceptFactory(parent=self.demo, mnemonic='C', version='C-1', versioned_object=held, sources=[self.demo_v1])
         self.stored.concepts.set([held])
         self.assertEqual([provider.holds_system(DEMO, version) for version in ('1', '2')], [False, True])
+        for state in ({'released': False}, {'released': True, 'retired': True}):  # not live: it's reported in 1
+            Source.objects.filter(id=self.demo_v2.id).update(**state)
+            with self.subTest(state):
+                self.assertTrue(provider.holds_system(DEMO, '1'))
 
     def test_a_coding_expand_returns_validates(self):
         for member in self.expanded()['contains']:
