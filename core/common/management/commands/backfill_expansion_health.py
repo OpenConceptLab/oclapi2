@@ -94,6 +94,8 @@ class Command(BaseCommand):
         started = time.time()
         revision = self.get_revision(expansion)
         try:
+            # entries stored before builds marked a pinned reference whose source wasn't found
+            expansion.mark_resource_versions_without_repository(save=self.options['apply'])
             health = expansion.update_health() if self.options['apply'] else ExpansionHealth(expansion).compute()
         except Exception as ex:  # pylint: disable=broad-except
             health, error = None, f'{type(ex).__name__}: {ex}'

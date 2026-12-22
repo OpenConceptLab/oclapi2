@@ -43,11 +43,13 @@ REFERENCE_FILTER_NOT_APPLIED = 'filter_not_applied'
 # stable codes the add-references response gives each unresolved reference, its message being a fallback
 UNRESOLVED_NOT_IN_RELEASE = 'not_in_release'
 UNRESOLVED_NOT_FOUND = 'not_found'
+# OCL couldn't evaluate it: a source, collection or value set not found, or one its requester can't view
+UNRESOLVED_REPOSITORY_NOT_FOUND = 'repository_not_found'
 UNRESOLVED_REASON_CODES = {
     REFERENCE_EXCLUDED_BY_PARAMETERS: 'filtered_by_parameters',
     REFERENCE_VERSION_NOT_HELD: 'concept_version_not_found',
     REFERENCE_FILTER_NOT_APPLIED: 'filter_not_applied',
-    REFERENCE_VALUESET_NOT_FOUND: 'repository_not_found',
+    REFERENCE_VALUESET_NOT_FOUND: UNRESOLVED_REPOSITORY_NOT_FOUND,
     REFERENCE_VALUESET_NOT_EXPANDED: 'valueset_not_expanded',
     REFERENCE_VALUESET_LOOP: 'valueset_loop',
 }
@@ -56,6 +58,8 @@ REFERENCE_FILTER_NOT_APPLIED_FMT = 'The reference is saved in collection {}, but
                                    'not be applied ({})'
 REFERENCE_VALUESET_NOT_FOUND_FMT = 'The reference is saved in collection {}, but it adds nothing: value set {} ' \
                                    'could not be found'
+REFERENCE_REPOSITORY_NOT_FOUND_FMT = 'The reference is saved in collection {}, but it adds nothing: {} could not be ' \
+                                     'found'
 REFERENCE_NOT_SAVED_VALUESET_NOT_FOUND_FMT = 'The reference is not saved in collection {}: it would add nothing, ' \
                                             'as value set {} could not be found'
 REFERENCE_NOT_SAVED_VALUESET_NOT_EXPANDED_FMT = 'The reference is not saved in collection {}: it would add ' \
@@ -102,9 +106,11 @@ RESOURCE_VERSION_REPO_RESOLUTION_TOGGLE = 'RESOURCE_VERSION_REPO_RESOLUTION_TOGG
 UNRESOLVED_RESOURCE_VERSION_TYPE = 'reference.resource_version'
 # a version a reference used that its expansion's check-system-version doesn't name
 VERSION_CHECK_FAILED_TYPE = 'reference.version_check'
-# ids of the repo versions an unresolved entry names, recorded for OCL's own checks and not given to its readers: the
-# version a failed check used, and the value set versions an entry came through
-UNRESOLVED_ENTRY_IDS = ('version_id', 'via_versions')
+# set on a resource-version entry whose own reference found no version of its source: it's a repository not found
+UNRESOLVED_REPOSITORY_NOT_FOUND_MARK = 'repository_not_found'
+# what an unresolved entry records for OCL's own checks and not given to its readers: the version a failed check used,
+# the value set versions an entry came through, and the mark above
+UNRESOLVED_ENTRY_IDS = ('version_id', 'via_versions', UNRESOLVED_REPOSITORY_NOT_FOUND_MARK)
 INTENSIONAL_REFERENCE_RESOURCE_VERSIONS_TOGGLE = 'INTENSIONAL_REFERENCE_RESOURCE_VERSIONS_TOGGLE'
 EXPANSION_LOCKED_REPO_VERSION_TOGGLE = 'EXPANSION_LOCKED_REPO_VERSION_TOGGLE'
 EXPANSION_HEALTH_TOGGLE = 'EXPANSION_HEALTH_TOGGLE'
