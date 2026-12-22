@@ -1,9 +1,29 @@
 """Typed FHIR operation parameters from query strings and Parameters resources."""
 import re
 from collections import namedtuple
+from urllib.parse import unquote
 
 from core.fhir import outcomes
 from core.fhir.constants import CONTROL_PARAMETERS
+
+
+AS_WRITTEN = ('code', 'coding', 'display', 'filter')  # inputs whose %00 is three characters, not an encoded NUL
+
+
+def refuse_nul(name, value):
+    """
+    A 400 naming the input when a text of it has a NUL character (U+0000): FHIR's text has none, and the database can't
+    be asked for one. One percent-encoded counts too, but in a code or free text. A resource (one the request carries,
+    or a batch's validation) is left to what reads it.
+    """
+    texts = [(str(name or ''), value)]
+    if isinstance(value, dict) and 'resourceType' not in value:  # a Coding, or a CodeableConcept's
+        codings = value['coding'] if isinstance(value.get('coding'), list) else [value]
+        texts = [item for coding in codings if isinstance(coding, dict) for item in coding.items()]
+    for key, text in texts:
+        if isinstance(text, str) and '\x00' in (text if key.lower().endswith(AS_WRITTEN) else unquote(text)):
+            raise outcomes.InvalidError(f"'{name}' has a NUL character (U+0000), which FHIR does not allow.",
+                                        expression=name)
 
 
 def parameter_value(parameter):
@@ -74,7 +94,15 @@ class FhirParameters:
 
     @classmethod
     def from_resource(cls, resource):
-        return cls((item.get('name'), parameter_value(item)) for item in resource.get('parameter') or [])
+        return cls(cls.checked((item.get('name'), parameter_value(item)) for item in resource.get('parameter') or []))
+
+    @staticmethod
+    def checked(items):
+        """The inputs as given, none with a NUL character."""
+        items = list(items)
+        for name, value in items:
+            refuse_nul(name, value)
+        return items
 
     READ_HEADERS = ('Accept-Language', 'X-TOO-COSTLY-THRESHOLD')
 
@@ -84,9 +112,10 @@ class FhirParameters:
         headers = {name: request.headers[name] for name in cls.READ_HEADERS if request.headers.get(name)}
         return cls(items + cls.query_items(request.query_params), headers)
 
-    @staticmethod
-    def query_items(query):
-        return [(name, value) for name, values in query.lists() if name not in CONTROL_PARAMETERS for value in values]
+    @classmethod
+    def query_items(cls, query):
+        return cls.checked(
+            (name, value) for name, values in query.lists() if name not in CONTROL_PARAMETERS for value in values)
 
     @classmethod
     def body_items(cls, data):
