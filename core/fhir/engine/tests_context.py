@@ -6,11 +6,13 @@ newest); and handing a stored value set back to the stored path.
 """
 import time
 import unittest
+from unittest.mock import patch
 
 from django.test import override_settings
 
 from core.fhir.engine import ig_fixtures
-from core.fhir.engine.context import StoredContent, StoredRepository, TxContext, limits
+from core.fhir.engine.context import (
+    CodeSystemResolution, StoredContent, StoredRepository, TxContext, limits, marked_global)
 from core.fhir.engine.outcome import Issue
 from core.fhir.engine.params import TxParameters
 from core.fhir.engine.resources import RequestResources, TxResource
@@ -110,6 +112,17 @@ class ValueSetAndConceptMapTest(unittest.TestCase):
         self.assertEqual((found.url, found.version_named), ('http://example.org/stored-cm', 'v1'))
 
 
+class Members:  # pylint: disable=too-few-public-methods
+    """A stored value set's reader, as far as supplements are checked against it: the code systems it has codes of."""
+
+    def __init__(self, *systems):
+        self.systems, self.asked = systems, []
+
+    def holds_system(self, url, _version=None):
+        self.asked.append(url)
+        return url in self.systems
+
+
 class SupplementsTest(unittest.TestCase):
     """Supplements are out of scope: refused wherever they'd be used, never ignored."""
     SUPPLEMENT = 'http://hl7.org/fhir/test/CodeSystem/supplement'
@@ -159,6 +172,126 @@ class SupplementsTest(unittest.TestCase):
 
     def test_a_carried_supplement_nobody_names_is_not_used(self):
         context(*carried(self.supplement())).refuse_supplements(systems=[SIMPLE])
+
+    def test_a_global_supplement_of_a_code_system_a_stored_value_set_holds(self):
+        ctx = context(*carried(self.supplement(is_global=True)))
+        with self.assertRaises(Issue) as raised:
+            ctx.refuse_stored_supplements(Members(SIMPLE))
+        self.assertEqual((raised.exception.code, raised.exception.status), ('not-supported', 422))
+        self.assertIn(f'{self.SUPPLEMENT}|0.1.1', raised.exception.message)
+        ctx.refuse_stored_supplements(Members(VERSION))
+        ctx.refuse_stored_supplements(None)
+
+    def test_only_the_code_systems_named_are_looked_for(self):
+        ctx, members = context(*carried(self.supplement(is_global=True))), Members(SIMPLE)
+        ctx.refuse_stored_supplements(members, named=[f'{VERSION}|1.0.0', None])
+        self.assertEqual(members.asked, [])
+        with self.assertRaises(Issue):
+            ctx.refuse_stored_supplements(members, named=[f'{SIMPLE}|9.9.9'])  # any release counts
+
+    def test_one_that_is_not_global_is_not_used(self):
+        members = Members(SIMPLE)
+        context(*carried(self.supplement())).refuse_stored_supplements(members)
+        self.assertEqual(members.asked, [])
+
+    def test_only_a_well_formed_extension_marks_a_resource_global(self):
+        self.assertTrue(marked_global(self.supplement(is_global=True)))
+        for extension in ('text', ['text'], [{'url': 'http://example.org/other', 'valueBoolean': True}], None):
+            with self.subTest(extension=extension):
+                self.assertFalse(marked_global({'extension': extension}))
+
+
+class CodeSystemSourceTest(unittest.TestCase):
+    """Where a code system canonical resolves: what the request carries, then OCL's stored content, then FHIR's own."""
+    GENDER = 'http://hl7.org/fhir/administrative-gender'
+
+    def setUp(self):
+        hook = patch.object(StoredContent, 'code_system_versions', stored_versions)
+        hook.start()
+        self.addCleanup(hook.stop)
+
+    def test_carried_content_first(self):
+        ctx = context(*TWO_VERSIONS, table={('CodeSystem', VERSION): ['9.0.0']})
+        self.assertEqual(ctx.code_system_source(VERSION)[0], 'carried')
+        self.assertEqual(ctx.code_system_versions(VERSION), ['1.0.0', '1.2.0'])
+
+    def test_stored_content_read_once_a_request(self):
+        ctx = context(table={('CodeSystem', STORED): ['v2', 'v1'], ('CodeSystem', self.GENDER): ['5.0.0']})
+        self.assertEqual(ctx.code_system_source(STORED), ('stored', ['v2', 'v1']))
+        self.assertEqual(ctx.code_system_versions(STORED), ['v2', 'v1'])
+        self.assertEqual(len(ctx.stored.resolver.calls), 1)
+        self.assertEqual(ctx.code_system_source(self.GENDER), ('stored', ['5.0.0']))  # over FHIR's own
+
+    def test_fhir_s_own_where_ocl_stores_no_copy(self):
+        ctx = context()
+        self.assertEqual(ctx.code_system_source(self.GENDER)[0], 'builtin')
+        self.assertEqual(ctx.code_system_versions(self.GENDER), ['4.0.1'])
+        self.assertEqual(ctx.code_system_source('http://example.org/none'), (None, []))
+        self.assertEqual(ctx.code_system_versions('http://example.org/none'), [])
+
+    def test_the_algorithm_its_versions_declare(self):
+        declaring = dict(ig_fixtures.version_code_system('1.2.0'), versionAlgorithmString='semver')
+        ctx = context(*carried(ig_fixtures.version_code_system('1.0.0'), declaring))
+        self.assertEqual(ctx.version_algorithm(VERSION), 'semver')
+        self.assertIsNone(ctx.version_algorithm(STORED))
+
+
+class VersionRulesUsedTest(unittest.TestCase):
+    def test_the_rules_that_chose_a_version_are_noted_once(self):
+        ctx = context(('system-version', f'{VERSION}|1.0.0'), ('force-system-version', f'{SIMPLE}|0.1.0'))
+        for url, how in ((VERSION, 'default'), (VERSION, 'default'), (SIMPLE, 'forced'), (SIMPLE, 'newest')):
+            ctx.note_rules(url, how)
+        self.assertEqual(ctx.rules_used, [('system-version', f'{VERSION}|1.0.0'),
+                                          ('force-system-version', f'{SIMPLE}|0.1.0')])
+
+    def test_check_system_version_disagrees_only_with_another_version(self):
+        ctx = context(('check-system-version', f'{VERSION}|1.0.x'))
+        self.assertIsNone(ctx.disagreement(VERSION, '1.0.0', rules=True))
+        self.assertEqual(ctx.disagreement(VERSION, '1.2.0', rules=True), ('1.0.x', '1.2.0'))
+        self.assertIsNone(ctx.disagreement(VERSION, '1.2.0', rules=False))
+        self.assertIsNone(ctx.disagreement(SIMPLE, '1.2.0', rules=True))
+
+
+class CodeSystemResolutionTest(unittest.TestCase):
+    """Why a code system can't be used, as the IG words it."""
+
+    def issue(self, stated=None, **found):
+        issue = CodeSystemResolution(VERSION, stated, **found).issue('Coding.system')
+        self.assertEqual((issue.severity, issue.status), ('error', 422))
+        return issue.message_id, issue.code, issue.message
+
+    def test_one_that_can_be_used_has_no_issue(self):
+        found = CodeSystemResolution(VERSION, provider=Provider(Row('CodeSystem', VERSION, '1.0.0')), version='1.0.0')
+        self.assertTrue(found.found)
+        self.assertFalse(found.unknown_system)
+        self.assertIsNone(found.issue())
+
+    def test_an_unknown_code_system(self):
+        self.assertTrue(CodeSystemResolution(VERSION, reason='unknown-system').unknown_system)
+        self.assertEqual(self.issue(reason='unknown-system')[:2], ('UNKNOWN_CODESYSTEM', 'not-found'))
+        message_id, code, message = self.issue(stated='3.0.0', reason='unknown-system')
+        self.assertEqual((message_id, code), ('UNKNOWN_CODESYSTEM_VERSION_NONE', 'not-found'))
+        self.assertIn('3.0.0', message)
+
+    def test_an_unknown_version_names_the_one_asked_for_and_those_known(self):
+        message_id, code, message = self.issue(
+            stated='3.0.0', spec='3.1.0', reason='unknown-version', known_versions=['1.0.0', '1.2.0'])
+        self.assertEqual((message_id, code), ('UNKNOWN_CODESYSTEM_VERSION', 'not-found'))
+        for text in ('3.1.0', '1.0.0', '1.2.0'):  # the version the rules used, not the one stated
+            self.assertIn(text, message)
+        self.assertNotIn('3.0.0', message)
+
+    def test_a_supplement_is_no_code_system(self):
+        message_id, code, message = self.issue(reason='supplement', version='1.0.0')
+        self.assertEqual((message_id, code), ('CODESYSTEM_CS_NO_SUPPLEMENT', 'invalid'))
+        self.assertIn(f'{VERSION}|1.0.0', message)
+
+    def test_content_that_is_not_present(self):
+        message_id, code, message = self.issue(
+            reason='not-present', version='1.0.0', resource=TxResource({'resourceType': 'CodeSystem', 'url': VERSION,
+                                                                        'content': 'not-present'}))
+        self.assertEqual((message_id, code), (None, 'business-rule'))  # OCL's own message: the IG has none for it
+        self.assertIn('not-present', message)
 
 
 class LimitsTest(unittest.TestCase):

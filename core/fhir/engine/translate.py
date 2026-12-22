@@ -23,20 +23,24 @@ as_r4() writes it with R4's.
   matches, each with its relationship (R4's equivalence read as R5's relationship), its target concept, the source
   concept, the map entered (originMap, url|version), and the element's and target's comments, and the target's OCL
   map type when it carries OCL's map-type extension (MAP_TYPE_EXTENSION), as a stored map's matches do; an element
-  that says it has no mapping (noMap; R4: a target without a code, unmatched) gives a match with noMap and no concept.
-  With no element for the code, the group's unmapped answers: fixed (its code), use-source-code (R4: provided; the code
-  itself) or other-map (the translation delegated to that map, whose matches stay the entering map's; used-conceptmap
-  names it).
+  that says it has no mapping (noMap; R4: a target whose equivalence is unmatched, or with neither a code nor an
+  equivalence) gives a match with noMap, the unmatched target's comment and no concept. With no element for the code,
+  the group's unmapped answers: fixed (its code), use-source-code (R4: provided; the code itself) or other-map (the
+  translation delegated to that map, whose matches stay the entering map's; used-conceptmap names it).
 - A match's Codings carry the versions its group states. A supplement the request, a scope value set (or one it
   imports) or a target code system would use is refused; a scope #id is the value set its ConceptMap contains.
 - Each target concept is checked against its code system: unknown, the match carries a note; known and complete, a
   code it doesn't define adds an error parameter naming the code (the match is still returned as the map states it).
-- result is true when some match maps to a concept by a relationship other than not-related-to; with no match at
-  all, a message says why. The same target is matched once.
+- result is true when some match maps to a concept by a relationship other than not-related-to, listed or not; with no
+  match at all, a message says why. The same target is matched once. At most FHIR_TRANSLATE_MATCH_LIMIT matches are
+  listed, as the stored path lists them, and a message says when there are more.
 - ConceptMaps that name value sets in place of codes (an element's or target's valueSet, an unmapped valueSet) are
   refused, as not supported, rather than read in part.
 """
 from collections import namedtuple
+from contextlib import suppress
+
+from django.conf import settings
 
 from core.collections.models import Collection
 from core.concept_maps.constants import (
@@ -51,7 +55,7 @@ from core.fhir.workspace.requests import request_workspace
 
 ELEMENT_COMMENT = 'http://hl7.org/fhir/6.0/StructureDefinition/extension-ConceptMap.group.element.comment'
 UNMAPPED_RELATIONSHIP = 'http://hl7.org/fhir/5.0/StructureDefinition/extension-ConceptMap.group.unmapped.relationship'
-NO_MAP = 'unmatched'  # an R4 target without a code, by this equivalence, says there is no mapping
+NO_MAP = 'unmatched'  # an R4 target of this equivalence says there is no mapping, with a code or without one
 # R4 equivalence -> R5 relationship, as HL7's R4/R5 ConceptMap conversion reads them
 RELATIONSHIPS = {
     'equivalent': EQUIVALENT, 'equal': EQUIVALENT,
@@ -76,7 +80,7 @@ MAX_DELEGATION = 10  # other-map hops followed for one code before the chain cou
 
 Concept = namedtuple('Concept', 'system code version display')
 Target = namedtuple('Target', 'code display relationship comment conditional map_type', defaults=(False, None))
-Element = namedtuple('Element', 'code display comment no_map targets')
+Element = namedtuple('Element', 'code display comment no_map targets')  # no_map: its comment, '' for none; else None
 Unmapped = namedtuple('Unmapped', 'mode code display relationship other_map')
 Group = namedtuple('Group', 'source source_version target target_version elements unmapped')
 
@@ -88,12 +92,21 @@ def canonical_parts(value):
 
 
 def extension_value(element, url):
-    """The value of an element's first extension with this url, or None (none for an extension that isn't a list)."""
+    """The text of an element's first extension with this url (a code or a string), or None (none for an
+    extension that isn't a list)."""
     extensions = element.get('extension')
     if not isinstance(extensions, list):
         return None
     return next((value for ext in extensions if isinstance(ext, dict) and ext.get('url') == url
-                 for key, value in ext.items() if key.startswith('value')), None)
+                 for key, value in ext.items() if key in ('valueCode', 'valueString')), None)
+
+
+def says_no_map(target):
+    """Whether an R4 target says there is no mapping: unmatched, or with neither a code nor an equivalence. Not one
+    that says so under conditions (dependsOn): it's refused where it would match, as any such target is."""
+    if target.get('dependsOn'):
+        return False
+    return target.get('equivalence') == NO_MAP or not (target.get('code') or target.get('equivalence'))
 
 
 class MapView:
@@ -125,12 +138,12 @@ class MapView:
             path = f'ConceptMap.group[{index}].element[{at}]'
             if element.get('valueSet'):
                 self.refuse_value_sets(path)
-            targets, no_map = [], bool(element.get('noMap'))
+            targets, no_map = [], '' if element.get('noMap') else None
             for number, mapped in enumerate(element.get('target') or []):
                 if mapped.get('valueSet'):
                     self.refuse_value_sets(f'{path}.target[{number}]')
-                if not mapped.get('code') and mapped.get('equivalence') in (NO_MAP, None):
-                    no_map = True
+                if says_no_map(mapped):
+                    no_map = no_map or mapped.get('comment') or ''
                     continue
                 targets.append(Target(
                     mapped.get('code'), mapped.get('display'),
@@ -153,6 +166,11 @@ class MapView:
             return None
         if item.get('valueSet'):
             self.refuse_value_sets(f'ConceptMap.group[{index}].unmapped')
+        stated = [ext for ext in item.get('extension') or [] if ext['url'] == UNMAPPED_RELATIONSHIP]
+        if stated and not extension_value(item, UNMAPPED_RELATIONSHIP):
+            path = f'ConceptMap.group[{index}].unmapped.extension'
+            raise outcomes.InvalidError(f'The ConceptMap {self.canonical} is not valid: {path} must give the '
+                                        'relationship as a code.', expression=path)
         return Unmapped(
             UNMAPPED_MODES.get(item['mode'], item['mode']), item.get('code'), item.get('display'),
             item.get('relationship') or extension_value(item, UNMAPPED_RELATIONSHIP) or RELATED_TO,
@@ -213,26 +231,28 @@ class Request(namedtuple('Request', 'concepts reverse answer_system source_scope
         return [coding_concept(item, name) for item in codings]
 
 
-def in_value_set(context, canonical, system, code, version, container=None):  # pylint: disable=too-many-arguments
-    """Whether a code is in the value set a scope names (#id: one its ConceptMap contains), as OCL's evaluation in the
-    request's workspace answers it (core.fhir.workspace.membership): True, False, or None when that can't be settled
-    (an unknown code system; a value set the request can't resolve, or one given without its definition, as $expand
-    won't reuse an expansion either). One OCL stores is read through its stored expansion, as ValueSet $validate-code
-    reads it. A supplement the value set, or one it imports, needs is refused."""
+def value_set_reader(context, canonical, container=None):
+    """What answers whether a code (system, code, version) is in the value set a scope names (#id: one its ConceptMap
+    contains), as OCL's evaluation in the request's workspace answers it (core.fhir.workspace.membership): True, False,
+    or None when that can't be settled (an unknown code system; a value set the request can't resolve, or one given
+    without its definition, as $expand won't reuse an expansion either). One OCL stores is read through its stored
+    expansion, as ValueSet $validate-code reads it. A supplement the value set, or one it imports, needs is refused."""
     workspace = context.workspace
     value_set = scope_value_set(workspace, canonical, container)
     if isinstance(value_set, StoredRepository):
         stored = membership_of(context, workspace, value_set)
-        context.refuse_stored_supplements(stored.provider, [system])
-        return stored.matches(system, code, version).result
-    if value_set is None:
-        return None
-    if not value_set.data.get('compose'):  # given without its definition (an expansion alone): undecided
-        context.refuse_supplements(value_set)
-        return None
+
+        def in_stored(system, code, version):
+            context.refuse_stored_supplements(stored.provider, [system])
+            return stored.matches(system, code, version).result if system else None  # of no code system: undecided
+        return in_stored
+    if value_set is None or not value_set.data.get('compose'):  # undecided
+        if value_set is not None:  # given without its definition (an expansion alone)
+            context.refuse_supplements(value_set)
+        return lambda *_: None
     compose = membership_of(context, workspace, value_set)
     refuse_supplements(context, compose.definition)  # a supplement it, or one it imports, would use
-    return compose.matches(system, code, version).result
+    return lambda system, code, version: compose.matches(system, code, version).result
 
 
 def scope_value_set(workspace, canonical, container=None):
@@ -252,19 +272,33 @@ def as_coding(system, code, display=None, version=None):
                                           ('display', display)) if value}
 
 
-class Translation:
+class EnoughMatches(Exception):
+    """No later match can change the answer: it lists all it may (FHIR_TRANSLATE_MATCH_LIMIT), and result is true."""
+
+
+class Translation:  # pylint: disable=too-many-instance-attributes
     """One $translate over the maps chosen for it."""
 
     def __init__(self, context, request):
         self.context, self.request = context, request
         self.matches, self.errors, self.used_maps, self.seen, self.matchers = [], [], [], set(), {}
-        self.matched = {}  # each match add() made, by its key, with the map it came from
+        # what many matches ask about, worked out once: the scopes' value sets, and the target code systems
+        self.scopes, self.targets = {}, {}
+        self.made = {}  # each match add() made, by its key, with the map it came from (None past the cap)
+        self.result, self.more = False, False  # whether some match maps to a concept; whether some aren't listed
+
+    def in_scope(self, scope, system, code, version, container=None):  # pylint: disable=too-many-arguments
+        """Whether a code is in the value set a scope names (value_set_reader)."""
+        key = (scope, id(container.data) if container is not None and scope.startswith('#') else None)
+        if key not in self.scopes:
+            self.scopes[key] = value_set_reader(self.context, scope, container)
+        return self.scopes[key](system, code, version)
 
     def applies(self, view, concept):
         """Whether the concept is within the map's scope (the side it is read from): out only when it surely isn't."""
         scope = view.target_scope if self.request.reverse else view.source_scope
-        return not scope or in_value_set(
-            self.context, scope, concept.system, concept.code, concept.version, view.resource) is not False
+        return not scope or self.in_scope(
+            scope, concept.system, concept.code, concept.version, view.resource) is not False
 
     def groups(self, view, concept):
         """The map's groups for the concept's system (and its version, when both say one) and the system asked
@@ -295,7 +329,7 @@ class Translation:
             elements = [element for element in self.scanned(group.elements) if same(element.code, concept.code)]
             source = concept._replace(version=group.source_version) if group.source_version else concept
             for element in elements:
-                if element.no_map:
+                if element.no_map is not None:
                     self.add_no_map(origin, source, element)
                 for target in element.targets:
                     self.add(group, origin, source, element, target)
@@ -351,15 +385,31 @@ class Translation:
                 self.translate(other_view, concept, origin, depth + 1)
 
     def add_no_map(self, origin, concept, element):
-        key = ('noMap', origin.canonical, concept.system, concept.code)
+        key = ('noMap', origin.canonical, concept.system, concept.version, concept.code)
         if key in self.seen:
             return
         self.seen.add(key)
-        self.matches.append({'name': 'match', 'part': [
+        comment, unmatched = element.comment or element.no_map, element.no_map if element.comment else None
+        self.matched([
             {'name': 'noMap', 'valueBoolean': True},
-            {'name': 'sourceConcept', 'valueCoding': as_coding(concept.system, concept.code, concept.display)},
+            {'name': 'sourceConcept', 'valueCoding': as_coding(
+                concept.system, concept.code, concept.display, concept.version)},
             {'name': 'originMap', 'valueCanonical': origin.canonical},
-            *([{'name': 'sourceComment', 'valueString': element.comment}] if element.comment else [])]})
+            *([{'name': 'sourceComment', 'valueString': comment}] if comment else []),
+            *([{'name': 'targetComment', 'valueString': unmatched}] if unmatched else [])])
+
+    def matched(self, parts):
+        """Add a match, and return it; past those an answer lists, None: it counts towards result alone, and
+        EnoughMatches once that's true."""
+        self.result = self.result or any(
+            part['name'] == 'relationship' and part['valueCode'] != NOT_RELATED_TO for part in parts)
+        if len(self.matches) >= settings.FHIR_TRANSLATE_MATCH_LIMIT:
+            self.more = True
+            if self.result:
+                raise EnoughMatches()
+            return None
+        self.matches.append({'name': 'match', 'part': parts})
+        return self.matches[-1]
 
     def add(self, group, origin, source, element, target):  # pylint: disable=too-many-arguments
         """One match: the target concept of the group's target system, from the source concept. In reverse the
@@ -370,16 +420,16 @@ class Translation:
             scope, found = self.request.source_scope, (source.system, source.code, group.source_version)
         else:
             scope, found = self.request.target_scope, (system, target.code, group.target_version)
-        if scope and in_value_set(self.context, scope, *found) is False:
+        if scope and found[1] and self.in_scope(scope, *found) is False:
             return
         if target.conditional:
             raise messages.issue('error', 'not-supported', 'not-supported', 'translate_conditional_target',
-                                 concept_map=origin.canonical, code=target.code)
+                                 concept_map=origin.canonical, code=target.code or '')
         key = (source.system, source.version, source.code, system, group.target_version, target.code,
                target.relationship)
-        if key in self.matched:  # the same target again: from the same map, its map type is the match's too
-            origin_map, match = self.matched[key]
-            if origin_map == origin.canonical:
+        if key in self.made:  # the same target again: from the same map, its map type is the match's too
+            origin_map, match = self.made[key]
+            if match is not None and origin_map == origin.canonical:
                 self.with_map_type(match, target.map_type)
             return
         parts = [
@@ -391,11 +441,15 @@ class Translation:
             {'name': 'sourceComment', 'valueString': element.comment} if element and element.comment else None,
             {'name': 'targetComment', 'valueString': target.comment} if target.comment else None,
         ]
-        parts.append(self.check_target(system, group.target_version, target.code))
-        match = {'name': 'match', 'part': [part for part in parts if part]}
-        self.matched[key] = (origin.canonical, match)
+        resolution = self.target_system(system, group.target_version)  # its refusals come before the match counts
+        match = self.matched([part for part in parts if part])
+        self.made[key] = (origin.canonical, match)
+        if match is None:
+            return
+        note = self.check_target(system, resolution, target.code)
+        if note:
+            match['part'].append(note)
         self.with_map_type(match, target.map_type)
-        self.matches.append(match)
 
     @staticmethod
     def with_map_type(match, map_type):
@@ -404,10 +458,17 @@ class Translation:
         if isinstance(map_type, str) and map_type.strip() and extension not in match.get('extension', []):
             match.setdefault('extension', []).append(extension)
 
-    def check_target(self, system, version, code):
+    def target_system(self, system, version):
+        """The resolution of a target code system, once a request; a supplement it would use is refused."""
+        if (system, version) not in self.targets:
+            resolution = code_system_resolution(self.context, self.context.workspace, system, version)
+            self.context.refuse_supplements(
+                systems=[f'{system}|{resolution.version}' if resolution.version else system])
+            self.targets[(system, version)] = resolution
+        return self.targets[(system, version)]
+
+    def check_target(self, system, resolution, code):
         """A note part when the target's code system is unknown; an error parameter when it doesn't define the code."""
-        resolution = code_system_resolution(self.context, self.context.workspace, system, version)
-        self.context.refuse_supplements(systems=[f'{system}|{resolution.version}' if resolution.version else system])
         provider = resolution.provider
         if resolution.row is not None and provider is None:  # OCL stores it: the stored path's to check, not this one's
             return None
@@ -420,26 +481,32 @@ class Translation:
         return None
 
     def answer(self, views):
-        for concept in self.request.concepts:
-            if not concept or not concept.code:
-                continue
-            scope = self.request.target_scope if self.request.reverse else self.request.source_scope
-            if scope and in_value_set(self.context, scope, concept.system, concept.code, concept.version) is False:
-                continue
-            for view in views:
-                self.context.check_time()
-                if self.applies(view, concept):
-                    self.translate(view, concept)
+        with suppress(EnoughMatches):
+            self.translate_all(views)
         self.context.check_time()
-        result = any(part.get('name') == 'relationship' and part.get('valueCode') != NOT_RELATED_TO
-                     for match in self.matches for part in match['part'])
-        answer = [{'name': 'result', 'valueBoolean': result}]
-        if not self.matches:
+        answer = [{'name': 'result', 'valueBoolean': self.result}]
+        if self.more:
+            answer.append({'name': 'message', 'valueString': messages.text(
+                'translate_more', limit=settings.FHIR_TRANSLATE_MATCH_LIMIT)})
+        elif not self.matches:
             answer.append({'name': 'message', 'valueString': self.no_match_message()})
         answer += self.matches
         answer += [{'name': 'used-conceptmap', 'valueUri': canonical} for canonical in self.used_maps]
         answer += self.errors
         return answer
+
+    def translate_all(self, views):
+        """Each concept by each map that applies to it."""
+        for concept in self.request.concepts:
+            if not concept or not concept.code:
+                continue
+            scope = self.request.target_scope if self.request.reverse else self.request.source_scope
+            if scope and self.in_scope(scope, concept.system, concept.code, concept.version) is False:
+                continue
+            for view in views:
+                self.context.check_time()
+                if self.applies(view, concept):
+                    self.translate(view, concept)
 
     def no_match_message(self):
         concept = next((item for item in self.request.concepts if item and item.code), None)

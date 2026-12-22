@@ -11,7 +11,7 @@ from core.concepts.constants import ANY_LANGUAGE
 from core.concepts.models import Concept
 from core.fhir.resolve import FhirResolver
 from core.fhir.workspace.tests import WorkspaceTestMixin, code_system, value_set, carried, set_toggle
-from core.fhir.workspace.workspace import Workspace
+from core.fhir.workspace.workspace import Workspace, WorkspaceUnsupported
 from core.sources.constants import CONTENT_TYPE_SUPPLEMENT
 from core.sources.models import Source
 from core.sources.supplements import SupplementNotFound, NAMED, DECLARED, DEFAULT
@@ -191,6 +191,12 @@ class SupplementLoadingTest(WorkspaceTestMixin, OCLTestCase):
         workspace = Workspace(carried(BASE_CS, resource), FhirResolver({}, None), seconds=30,
                               supplements=[resource['url']])
         return workspace
+
+    def test_a_type_longer_than_ocl_stores_is_refused(self):
+        odd = supplement('http://example.org/CodeSystem/odd', 'http://example.org/CodeSystem/base', [])
+        odd['extension'][0]['valueCode'] = 'x' * 51
+        with self.assertRaises(WorkspaceUnsupported), self.workspace(odd).open() as workspace:
+            workspace.supplement(odd['url'])
 
     def test_a_supplement_loads_as_a_supplement_source_with_its_concepts(self):
         resource = supplement(f'{TEST}/CodeSystem/supplement', BASE, [

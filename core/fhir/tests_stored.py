@@ -4,6 +4,7 @@ system (core.fhir.engine.api.CodeSystemProvider), and the engine requests that u
 stored code system, and CodeSystem $validate-code of a codeableConcept with several codings.
 OpenConceptLab/ocl_online#452.
 """
+import time
 from unittest.mock import patch
 
 from django.test import override_settings
@@ -14,6 +15,7 @@ from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
 from core.fhir.engine import api
 from core.fhir.engine.context import StoredContent, StoredRepository, TxContext
+from core.fhir.engine.outcome import Issue
 from core.fhir.engine.params import TxParameters
 from core.fhir.engine.resources import RequestResources
 from core.fhir.parameters import FhirParameters
@@ -112,6 +114,12 @@ class StoredProviderTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertFalse(provider.subsumes(code2, provider.locate('code2a')))
         with patch('core.fhir.stored.CHUNK', 3):  # read lazily, a chunk at a time, every code once
             self.assertEqual(sorted(codes(provider, provider.iterate_all())), sorted(self.v1_rows))
+
+    def test_a_walk_past_the_request_s_deadline_is_too_costly(self):
+        provider = StoredCodeSystemProvider(self.v1, FhirResolver({}, None), SIMPLE, deadline=time.monotonic() - 1)
+        with self.assertRaises(Issue) as raised:
+            list(provider.iterate_all())
+        self.assertEqual((raised.exception.tx_issue_type, raised.exception.status), ('too-costly', 422))
 
     def test_a_supplement_or_an_ocl_path_is_left_to_the_stored_path(self):
         """The factory declines them."""
@@ -402,6 +410,15 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual((provider.code(concept), provider.version(), provider.display(concept)),
                          ('code2a', 'v2', 'Display code2a'))
         self.assertEqual(stored.members(SIMPLE, 'code1'), [])
+
+    def test_whether_it_holds_a_code_system(self):
+        """By the canonical of the repository, or of a release the caller is shown; none without a stored expansion"""
+        stored = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
+        self.assertTrue(stored.holds_system(SIMPLE))
+        self.assertFalse(stored.holds_system(OTHER))
+        bare = StoredValueSet(StoredRepository(self.bare_v1, None), self.context())
+        self.assertEqual((bare.holds_system(SIMPLE), bare.systems_for_code('code2')), (False, []))
+        self.assertEqual(bare.url(), 'http://example.org/fhir/ValueSet/bare')
 
     def test_a_page_of_a_stored_import_names_the_releases_of_all_its_members(self):
         """Whether entries name their version, and the releases used-codesystem names, come from all the members, not

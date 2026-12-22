@@ -298,6 +298,42 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
         Source.objects.filter(id=self.v2.id).update(canonical_url=renamed)  # the release its members are reported in
         self.assertTrue(provider.holds_system(renamed))
 
+    def test_a_pin_names_a_release_with_no_canonical_of_its_own_by_its_repository_s(self):
+        """A release written before its HEAD had a canonical (core.sources.supplements.canonical_of)"""
+        provider = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
+        for canonical, held in ((SIMPLE, True), (None, True), ('', True), (OTHER, False)):
+            Source.objects.filter(id=self.v2.id).update(canonical_url=canonical)
+            with self.subTest(canonical):
+                self.assertEqual(provider.holds_system(SIMPLE, 'v2'), held)
+                self.assertFalse(provider.holds_system(SIMPLE, 'v1'))
+
+    def test_a_deleted_release_is_no_release_a_member_is_in(self):
+        provider = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
+        for canonical in (SIMPLE, None):
+            Source.objects.filter(id=self.v2.id).update(canonical_url=canonical, is_active=True)
+            with self.subTest(canonical):
+                self.assertTrue(provider.holds_system(SIMPLE, 'v2'))
+                Source.objects.filter(id=self.v2.id).update(is_active=False)
+                self.assertFalse(provider.holds_system(SIMPLE, 'v2'))
+
+    def test_a_code_with_no_system_is_undecided_by_a_stored_scope(self):
+        concept_map = {'resourceType': 'ConceptMap', 'url': MAP, 'version': '1', 'status': 'active',
+                       'sourceUri': STORED_VS, 'group': [{'source': SIMPLE, 'target': OTHER, 'element': [
+                           {'code': 'code2', 'target': [{'code': 'code2', 'equivalence': 'equivalent'}]}]}]}
+        response = self.call('ConceptMap', '$translate', [
+            {'name': 'url', 'valueUri': MAP}, {'name': 'code', 'valueCode': 'code2'}, *carried(concept_map)])
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIn({'name': 'result', 'valueBoolean': False}, response.data['parameter'])
+
+    def test_a_nul_character_is_a_bad_request_on_stored_content_too(self):
+        for name, value in (('code', 'code2\x00'), ('system', f'{SIMPLE}\x00'), ('systemVersion', 'v2\x00')):
+            given = {'system': SIMPLE, 'code': 'code2', name: value}
+            with self.subTest(name):
+                response = self.call('ValueSet', '$validate-code', [
+                    {'name': 'url', 'valueUri': STORED_VS},
+                    *({'name': key, 'valueString': item} for key, item in given.items())])
+                self.assertEqual((response.status_code, response.data['issue'][0]['expression']), (400, [name]))
+
     def test_a_text_filter_on_a_stored_import_matches_any_name(self):
         importing = {'resourceType': 'ValueSet', 'url': CARRIED_VS, 'version': '1', 'status': 'active',
                      'compose': {'include': [{'valueSet': [STORED_VS]}]}}

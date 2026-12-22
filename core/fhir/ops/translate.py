@@ -53,7 +53,7 @@ from core.concept_maps.constants import (
     MAP_TYPE_RELATIONSHIPS, NOT_RELATED_TO, RELATED_TO, RESOURCE_TYPE, REVERSED_RELATIONSHIPS)
 from core.fhir import outcomes
 from core.fhir.constants import TRANSLATION_TOO_COSTLY
-from core.fhir.engine import operations as engine, translate as engine_translate
+from core.fhir.engine import messages, operations as engine, translate as engine_translate
 from core.fhir.engine.context import StoredRepository
 from core.fhir.ops.concepts import fhir_code, stored_codes
 from core.fhir.parameters import Coding
@@ -265,7 +265,7 @@ class Translation:
             into = f" {'from' if request.reverse else 'to'} '{request.targetsystem}'" if request.targetsystem else ''
             return self.no_match(f"ConceptMap '{named}' has no mapping {'to' if request.reverse else 'from'} "
                                  f"'{coding.system}#{coding.code}'{into}")
-        message = f'Only the first {settings.FHIR_TRANSLATE_MATCH_LIMIT} matches are listed.' if more else None
+        message = messages.text('translate_more', limit=settings.FHIR_TRANSLATE_MATCH_LIMIT) if more else None
         return {'result': any(match['relationship'] != NOT_RELATED_TO for match in matches), 'message': message,
                 'matches': matches}
 
@@ -391,8 +391,8 @@ class Translation:
 def translation_taken(parameters, resolver):
     """
     Whether the engine answers a $translate (core.fhir.engine.operations.takes): it is about the concept map its url
-    names; with none, about the maps the request carries, so it's the engine's when the request carries one (or a
-    global supplement, which the engine refuses where it would apply).
+    names; with none, about the maps the request carries, so it's the engine's when the request carries one. One that
+    carries only a global supplement is the stored path's, which refuses it (refuse_supplements_on_stored).
     """
     if parameters.get('url'):
         return engine.takes(parameters, resolver, 'ConceptMap', [parameters.get('url')])

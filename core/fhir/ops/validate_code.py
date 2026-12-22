@@ -26,7 +26,8 @@ valid, with what OCL knows about it. core.fhir.adapters.r4 writes the answer as 
   request-scoped engine (core.fhir.engine), except that a url naming a stored value set none of them has comes back
   here. The engine reads stored code systems and value sets through core.fhir.stored, so a codeableConcept with
   several codings is the engine's too, at the type level, by the IG's rules for one (which coding decides, the issues
-  for each); at the instance level it's refused. Every other request is answered here, as before.
+  for each); at the instance level, or while FHIR_WORKSPACE_TOGGLE is off, it's refused. Every other request is
+  answered here, as before.
 - Cost: a fixed number of queries whatever the size of the code system or value set.
 """
 from django.db.models import Case, Exists, IntegerField, OuterRef, Q, Value, When

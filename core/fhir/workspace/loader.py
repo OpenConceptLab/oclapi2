@@ -64,6 +64,8 @@ CONTAINED_PREFIX = 'urn:ocl:workspace:contained:'
 # a carried version with no version, or one named HEAD (OCL's own label), is stored under a workspace label
 VERSIONLESS = '~none'
 MAX_STORED = 255  # the most characters of a code or version OCL stores
+MAX_SUPPLEMENT_TYPE = 50  # the most characters of a supplement's type OCL stores
+MAX_HIERARCHY_MEANING = 50  # the most characters of a hierarchyMeaning OCL stores
 MAX_CANONICAL = 200  # the most characters of a canonical URL OCL stores
 MAX_SUPPLEMENTS = 300  # the most characters of the canonical (and |version) a supplement source names
 CHECK_EVERY = 200  # concepts read between deadline checks
@@ -78,10 +80,10 @@ class WorkspaceUnsupported(Exception):
 FILTER_KEYS = ('property', 'op', 'value')  # what an include's filter is, as OCL's references hold it
 
 
-def fits(text, what):
-    """`text`, which OCL stores in at most MAX_STORED characters; longer is WorkspaceUnsupported"""
-    if text is not None and len(text) > MAX_STORED:
-        raise WorkspaceUnsupported(f'The {what} {text[:40]}... is longer than {MAX_STORED} characters.')
+def fits(text, what, most=MAX_STORED):
+    """`text`, which OCL stores in at most `most` characters; longer is WorkspaceUnsupported"""
+    if text is not None and len(text) > most:
+        raise WorkspaceUnsupported(f'The {what} {text[:40]}... is longer than {most} characters.')
     return text
 
 
@@ -338,7 +340,11 @@ class Loader:
         A HEAD and one version a carried resource, created in version order (versioned_rows): (HEAD, {id(resource):
         version}). `fields_of(resource)` gives a version's own fields; HEAD has the newest version's.
         """
+        for resource in resources:  # before they're put in order: a number of over 4,300 digits can't be
+            fits(storage_label(resource.version), 'version')
         ordered, algorithm = self.in_version_order(resources)
+        if self.owner is None:
+            self.create_owner()
         mnemonic = f'{prefix}{next(self.numbers)}'
         base = f'{self.owner.uri}{"sources" if model is Source else "collections"}/{mnemonic}/'
         common = self.stamped(  # a canonical longer than OCL stores is the workspace's to know (Workspace.heads)
@@ -349,7 +355,7 @@ class Loader:
         head = model(**common, **fields_of(ordered[-1]), version=HEAD, released=False, uri=base)
         labels, versions = {}, []
         for resource in ordered:
-            label = fits(storage_label(resource.version), 'version')
+            label = storage_label(resource.version)
             if label not in labels.values():  # the same version carried twice: the first counts
                 versions.append(model(  # one under a workspace label is never ranked or matched as a version
                     **common, **fields_of(resource), version=label, released=label == resource.version,
@@ -385,13 +391,15 @@ class Loader:
                 raise WorkspaceUnsupported(f'The supplement names {supplements[:40]}..., longer than OCL stores.')
             fields = {
                 'content_type': CONTENT_TYPE_SUPPLEMENT, 'supplements': supplements,
-                'supplement_type': extension_value(data, SUPPLEMENT_TYPE_EXTENSION, 'valueCode'),
+                'supplement_type': fits(extension_value(data, SUPPLEMENT_TYPE_EXTENSION, 'valueCode'),
+                                        'supplement type', MAX_SUPPLEMENT_TYPE),
                 'supplement_global': extension_value(data, SUPPLEMENT_GLOBAL_EXTENSION, 'valueBoolean'),
                 'default_locale': language or ANY_LANGUAGE}
         return {
             'default_locale': language or settings.DEFAULT_LOCALE, 'case_sensitive': data.get('caseSensitive'),
             'content_type': data.get('content'), 'version_needed': data.get('versionNeeded'),
-            'hierarchy_meaning': data.get('hierarchyMeaning'), 'compositional': data.get('compositional'),
+            'hierarchy_meaning': fits(data.get('hierarchyMeaning'), 'hierarchyMeaning', MAX_HIERARCHY_MEANING),
+            'compositional': data.get('compositional'),
             'filters': list(data.get('filter') or []), 'full_name': data.get('title') or data.get('name'),
             'properties': reading.declared_properties(), 'reserved_code_spaces': reserved_code_spaces(data), **fields,
         }

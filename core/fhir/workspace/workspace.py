@@ -59,7 +59,7 @@ HeldRow = namedtuple('HeldRow', 'version_id canonical_url label uri case_sensiti
 
 
 class WorkspaceOff(Exception):
-    """Workspace evaluation is turned off (FHIR_WORKSPACE_TOGGLE): carried content isn't evaluated."""
+    """Workspace evaluation is turned off (FHIR_WORKSPACE_TOGGLE): no workspace opens."""
 
 
 class WorkspaceInvalid(Exception):
@@ -72,7 +72,8 @@ class WorkspaceInvalid(Exception):
 
 
 def workspace_on():
-    """Whether carried content is evaluated: FHIR_WORKSPACE_TOGGLE on. Absent or off, it isn't."""
+    """Whether workspaces open, so that carried content is evaluated: FHIR_WORKSPACE_TOGGLE on. Absent or off, none
+    does."""
     return bool(Toggle.get(FHIR_WORKSPACE_TOGGLE))
 
 
@@ -189,8 +190,8 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
             expansion = workspace.expand(value_set)  # a carried value set (a TxResource)
             members = workspace.members(expansion)
 
-    open() refuses with WorkspaceOff when FHIR_WORKSPACE_TOGGLE is off and the request carries resources, and raises
-    the evaluation's EvaluationTooCostly (out of time) and EvaluationUnavailable (a link sequence near its limit).
+    It opens once. open() refuses with WorkspaceOff while FHIR_WORKSPACE_TOGGLE is off, and raises the evaluation's
+    EvaluationTooCostly (out of time) and EvaluationUnavailable (a link sequence near its limit).
     """
 
     def __init__(self, resources, resolver, seconds=None, parameters=None, supplements=()):  # pylint: disable=too-many-arguments
@@ -222,17 +223,15 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
     @contextmanager
     def open(self):
         """
-        The workspace, open for one request: its evaluation open at request time, its owner created in it. With
-        FHIR_WORKSPACE_TOGGLE off, it opens only for a request that carries nothing (stored content, read through the
-        resolver, and FHIR's built-ins where OCL stores no copy, as before the workspace); one that carries resources
-        is refused (WorkspaceOff).
+        The workspace, open for one request: its evaluation open at request time. While FHIR_WORKSPACE_TOGGLE is off,
+        none opens, whether the request carries resources or not (WorkspaceOff): no transaction, no row written.
         """
-        if not workspace_on() and (len(self.resources) or self.resources.inline_value_set is not None or
-                                 self.resources.inline_code_system is not None):
-            raise WorkspaceOff('Evaluating the terminology resources a request carries is turned off on this server.')
+        if not workspace_on():
+            raise WorkspaceOff("Evaluating terminology in a request's own workspace is turned off on this server.")
+        if self.loader is not None:  # what it loaded was rolled back
+            raise RuntimeError('A workspace opens once.')
         with self.evaluation.at_request_time(self.seconds):
             self.loader = Loader(UserProfile.objects.get(id=SUPER_ADMIN_USER_ID), self.evaluation.check_deadline)
-            self.loader.create_owner()
             yield self
 
     # --- resolution ---
@@ -262,7 +261,12 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
 
     def owns(self, version):
         """Whether a repo version is one the workspace loaded: its owner's"""
-        return self.loader is not None and getattr(version, 'organization_id', None) == self.loader.owner.id
+        return self.loaded_any and getattr(version, 'organization_id', None) == self.loader.owner.id
+
+    @property
+    def loaded_any(self):
+        """Whether it has loaded anything: its owner is created with the first repository (Loader.repository_rows)"""
+        return self.loader is not None and self.loader.owner is not None
 
     def refuse_from_stored(self, url):
         """
@@ -646,7 +650,7 @@ class Workspace:  # pylint: disable=too-many-instance-attributes
         # the workspace's own rows, and stored ones as stored $expand lists members (FhirResolver.shown_concepts):
         # a stored row only versions the caller isn't shown hold leaves no trace, whatever version took it in
         shown = Q(self.resolver.shown_concepts())
-        if self.loader is not None:
+        if self.loaded_any:
             shown |= Q(parent__organization_id=self.loader.owner.id)
         concepts = expansion.concepts.filter(shown, is_active=True)
         if first is not None:

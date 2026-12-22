@@ -379,7 +379,7 @@ class SupplementsTest(Helpers, HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual(found(parameter('displayLanguage', valueCode='nl')), ['red'])
         self.assertEqual(found(), [])  # with none asked, the code system's own language is searched
 
-    def test_a_code_whose_decoded_spelling_holds_a_nul_merges_and_a_nul_is_never_queried(self):
+    def test_a_code_whose_decoded_spelling_holds_a_nul_merges_and_a_nul_is_refused(self):
         odd = colours()
         odd['concept'].append({'code': 'A%00B', 'display': 'Odd'})
         named = pack('colours-odd', {'A%00B': [('nl', 'Raar')]})
@@ -389,8 +389,7 @@ class SupplementsTest(Helpers, HierarchyCorpusMixin, OCLTestCase):
         self.assertIn('Raar', [item['value'] for item in self.designations(response)])
         response = self.lookup('A\x00B', parameter('useSupplement', valueCanonical=named['url']),
                                resources=(odd, named))
-        self.assertEqual(response.status_code, 404, response.data)  # unknown, never asked of the database
-        self.assertEqual(self.messages(response), ['Unknown_Code_in_Version'])
+        self.assertEqual(response.status_code, 400, response.data)
 
     # --- the hierarchy, and what isn't supported yet ---
     def test_lookup_without_properties_lists_the_hierarchy(self):
@@ -484,7 +483,6 @@ class ReservedCodesTest(Helpers, OCLTestCase):
 
     def test_a_code_outside_the_reserved_spaces_is_unknown(self):
         self.assertEqual(self.lookup('triangle').status_code, 404)
-        self.assertEqual(self.lookup('U1\x00').status_code, 404)  # a pattern never matches a code with a NUL
         result, display, issues, answer = self.check('triangle')
         self.assertEqual((result, display, issues), (False, None, [('error', 'Unknown_Code_in_Version')]))
         self.assertNotIn('version', answer)  # it's of no version

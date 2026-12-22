@@ -87,5 +87,24 @@ class ValueSetR4Test(unittest.TestCase):
         self.assertEqual(value_set_r4(plain), plain)
 
 
+class NestedTest(unittest.TestCase):
+    """What R5 adds to a listed code's designations, or to a contained value set, is written in R4 too"""
+
+    def test_a_listed_code_s_designation_and_a_contained_value_set(self):
+        use = {'system': 'http://example.org/uses', 'code': 'short'}
+        written = value_set_r4({'resourceType': 'ValueSet', 'contained': [
+            {'resourceType': 'ValueSet', 'versionAlgorithmString': 'semver'}, {'resourceType': 'CodeSystem'}],
+            'compose': {'include': [{'system': 'http://example.org/cs', 'concept': [
+                {'code': 'a', 'designation': [{'value': 'A', 'additionalUse': [use]}]}, {'code': 'b'}]}]}})
+        listed = written['compose']['include'][0]['concept']
+        self.assertNotIn('additionalUse', listed[0]['designation'][0])
+        self.assertEqual([item['valueCoding'] for item in listed[0]['designation'][0]['extension']], [use])
+        self.assertEqual(listed[1], {'code': 'b'})
+        contained, other = written['contained']
+        self.assertNotIn('versionAlgorithmString', contained)
+        self.assertEqual([item['valueString'] for item in contained['extension']], ['semver'])
+        self.assertEqual(other, {'resourceType': 'CodeSystem'})
+
+
 if __name__ == '__main__':
     unittest.main()

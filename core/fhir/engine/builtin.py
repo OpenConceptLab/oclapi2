@@ -16,6 +16,9 @@ FOLDER = os.path.join(os.path.dirname(__file__), 'builtin')
 @lru_cache(maxsize=1)
 def builtin_resources():
     """The built-in resources, read once per process, as RequestResources (never changed by a request)."""
-    return RequestResources(
-        TxResource(json.load(open(os.path.join(FOLDER, name), encoding='utf-8')))
-        for name in sorted(os.listdir(FOLDER)) if name.endswith('.json'))
+    resources = []
+    for name in sorted(os.listdir(FOLDER)):
+        if name.endswith('.json'):
+            with open(os.path.join(FOLDER, name), encoding='utf-8') as file:
+                resources.append(TxResource(json.load(file)))
+    return RequestResources(resources)

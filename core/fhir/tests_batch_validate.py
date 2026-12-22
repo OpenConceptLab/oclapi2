@@ -5,12 +5,16 @@ entry gives its own, one answer per entry in order, and one bad entry never fail
 OpenConceptLab/ocl_online#452.
 """
 import json
+import time
+from unittest import mock
 
 from django.test import override_settings
 from rest_framework.test import APIClient
 
 from core.common.tests import OCLTestCase
+from core.fhir.ops import batch_validate, validate_code
 from core.fhir.outcomes import MESSAGE_ID_EXTENSION
+from core.fhir.parameters import FhirParameters
 
 SIMPLE = 'http://hl7.org/fhir/test/CodeSystem/simple'
 UNKNOWN = 'http://hl7.org/fhir/test/CodeSystem/unknown'
@@ -130,6 +134,52 @@ class BatchValidateCodeTest(OCLTestCase):
         response = self.batch(
             'CodeSystem', {'name': 'tx-resource', 'resource': CS_SIMPLE}, {'name': 'url', 'valueUri': SIMPLE},
             *[validation({'name': 'code', 'valueCode': 'code1'}) for _ in range(3)])
+        self.assertEqual(response.status_code, 422, response.data)
+        self.assertEqual(response.data['issue'][0]['details']['coding'][0]['code'], 'too-costly')
+
+    def test_an_entry_past_the_batch_s_deadline_is_too_costly_and_the_others_stand(self):
+        clock = [time.monotonic()]
+
+        def slow(parameters, resolver):
+            answer = validate_code.validate_code_system(parameters, resolver)
+            clock[0] += 3600  # the first entry used up the batch's time
+            return answer
+        with mock.patch.object(batch_validate, 'time', mock.Mock(monotonic=lambda: clock[0])), \
+                mock.patch.object(batch_validate, 'validate_code_system', slow):
+            response = self.batch(
+                'CodeSystem', {'name': 'tx-resource', 'resource': CS_SIMPLE}, {'name': 'url', 'valueUri': SIMPLE},
+                *[validation({'name': 'code', 'valueCode': 'code1'}) for _ in range(3)])
+        self.assertEqual(response.status_code, 200, response.data)
+        first, *others = answers(response)
+        self.assertTrue(first[1]['result'])
+        for answer in others:
+            self.assertEqual((answer[0], answer[2][0][1]), ('OperationOutcome', 'too-costly'))
+
+    def test_a_batch_s_deadline_is_checked_as_its_resources_are_counted(self):
+        many = {'resourceType': 'ValueSet', 'compose': {'include': [{'system': SIMPLE}] * 1000}}
+        clock = mock.Mock(monotonic=mock.Mock(side_effect=[0, 1]))  # once before they're counted, once as they are
+        with mock.patch.object(batch_validate, 'time', clock):
+            self.assertFalse(batch_validate.check_batch_resources(
+                FhirParameters([('tx-resource', many)]), [], deadline=0.5))
+        self.assertEqual(clock.monotonic.call_count, 2)
+
+    @override_settings(FHIR_TX_TIME_LIMIT_MS=-1)
+    def test_a_batch_out_of_time_while_its_resources_are_counted_answers_each_entry_too_costly(self):
+        response = self.batch(
+            'CodeSystem', {'name': 'tx-resource', 'resource': CS_SIMPLE}, {'name': 'url', 'valueUri': SIMPLE},
+            *[validation({'name': 'code', 'valueCode': 'code1'}) for _ in range(2)])
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual([(answer[0], answer[2][0][1]) for answer in answers(response)],
+                         [('OperationOutcome', 'too-costly')] * 2)
+
+    @override_settings(FHIR_TX_CONCEPT_LIMIT=5)
+    def test_the_whole_batch_s_resources_count_a_malformed_entry_s_included(self):
+        def carrying(number):
+            listed = {'resourceType': 'ValueSet', 'url': f'http://example.org/ValueSet/{number}', 'compose': {
+                'include': [{'system': SIMPLE, 'concept': [{'code': 'code1'}, {'code': 7}, 'x']}]}}
+            return validation({'name': 'tx-resource', 'resource': listed}, {'name': 'code', 'valueCode': 'code1'})
+        self.assertEqual(self.batch('CodeSystem', carrying(1)).status_code, 200)
+        response = self.batch('CodeSystem', carrying(1), carrying(2))
         self.assertEqual(response.status_code, 422, response.data)
         self.assertEqual(response.data['issue'][0]['details']['coding'][0]['code'], 'too-costly')
 
