@@ -51,6 +51,7 @@ class TakesTest(unittest.TestCase):
         carried = ('tx-resource', CODE_SYSTEM)
         self.assertTrue(self.takes(carried, targets=[f'{CARRIED}|1.0']))
         self.assertTrue(self.takes(carried, targets=['http://example.org/none']))
+        self.assertTrue(self.takes(('tx-resource', dict(CODE_SYSTEM, url=STORED)), targets=[f'{STORED}|v1']))
         self.assertTrue(self.takes(carried, targets=[None, '', 7]))  # nothing named: the engine says what's missing
         self.assertTrue(self.takes(('codeSystem', CODE_SYSTEM), targets=[STORED], inline='codeSystem'))
 

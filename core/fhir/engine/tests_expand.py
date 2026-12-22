@@ -640,9 +640,10 @@ class RefusedAndRepeatedTest(OCLTestCase):
         self.assertIn('2', pinned.message)
 
     def test_every_error_of_the_definition_comes_with_the_first(self):
-        issue = self.refused([self.inline({'valueSet': [self.INNER]}, {'valueSet': [f'{self.INNER}-too']})], [])
-        self.assertEqual(len(issue.extra), 1)
-        self.assertIn(f'{self.INNER}-too', issue.extra[0].message)
+        first, second = 'http://example.org/ValueSet/first', 'http://example.org/ValueSet/second'
+        issue = self.refused([self.inline({'valueSet': [first]}, {'valueSet': [second]})], [])
+        self.assertEqual([next(url for url in (first, second) if url in found.message)
+                          for found in (issue, *issue.extra)], [first, second])
 
     def test_a_version_the_check_disagrees_with(self):
         overload = overload_1()['url']
