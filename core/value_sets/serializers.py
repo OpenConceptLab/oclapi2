@@ -340,8 +340,8 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         stored = {}
         # only what clause_key, evaluated_alike and the update read
         for reference in head.references.filter(reference_type='concepts').only(
-                'id', 'expression', 'include', 'valueset', 'cascade', 'resource_version', 'transform', 'display',
-                'concept_details').order_by('id'):
+                'id', 'collection_id', 'expression', 'include', 'valueset', 'cascade', 'resource_version', 'transform',
+                'display', 'concept_details').order_by('id'):
             stored.setdefault(CollectionReference.clause_key(reference), []).append(reference)
         new_references, kept, changed = [], set(), []
         for reference in references:

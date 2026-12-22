@@ -1135,18 +1135,19 @@ class ExpandCases(OpsCorpusMixin):
         resolution = 6 if self.registry else 4  # with whether the expansion is a large one (shown_members)
         for text, count, offset, total in (('infect', '0', '0', 1), ('infect', '2', '1', 1),
                                             ('missing', '1000', '0', 0)):
-            with self.assertNumQueries(resolution + 4):
+            with self.assertNumQueries(resolution + 5):
                 expansion = self.expansion(self.expand(url=FEVERS, filter=text, count=count, offset=offset))
             self.assertEqual((expansion['total'], expansion['offset']), (total, int(offset)))
             self.assertNotIn('contains', expansion)
 
     def test_a_fixed_number_of_queries(self):
         """Resolution, the stored expansion, whether it's a large one (FhirResolver.shown_members), used-codesystem
-        (the rows and their releases: Expander.rows), the total where activeOnly or a filter keeps fewer rows, one page
-        and its names: whatever the size of the expansion, and with count=0 no page."""
+        (the rows, the pins of their releases and their releases: Expander.rows), the total where activeOnly or a
+        filter keeps fewer rows, one page and its names: whatever the size of the expansion, and with count=0 no page.
+        """
         # the toggle, the repository, its release (+ the registry's two), and the expansion's rows, up to a limit
         resolution = 6 if self.registry else 4
-        with self.assertNumQueries(resolution + 5):
+        with self.assertNumQueries(resolution + 6):
             self.expand(url=FEVERS)
         for number in range(30):
             self.fevers_v1.expansion.concepts.add(ConceptFactory(
@@ -1157,13 +1158,13 @@ class ExpandCases(OpsCorpusMixin):
         for params, total in (({}, 0), ({'count': '10', 'offset': '20', 'filter': 'extra', 'activeOnly': 'true'}, 1),
                               ({'displayLanguage': 'fr', 'includeDesignations': 'true'}, 0),
                               ({'filter': 'zz9 range'}, 1), ({'activeOnly': 'true'}, 1)):
-            with self.assertNumQueries(resolution + 5 + total):
+            with self.assertNumQueries(resolution + 6 + total):
                 self.assertEqual(self.expand(url=FEVERS, **params).status_code, 200)
-        with self.assertNumQueries(resolution + 3):
+        with self.assertNumQueries(resolution + 4):
             self.expand(url=FEVERS, count='0')
-        with self.assertNumQueries(resolution + 3):  # an empty page: no page or names to read
+        with self.assertNumQueries(resolution + 4):  # an empty page: no page or names to read
             self.expand(url=FEVERS, offset='100')
-        with self.assertNumQueries(resolution + 5):  # one chosen in its statement: no names to read
+        with self.assertNumQueries(resolution + 6):  # one chosen in its statement: no names to read
             self.expand(url=FEVERS, offset='100', activeOnly='true')
 
 
