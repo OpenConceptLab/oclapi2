@@ -52,7 +52,7 @@ from .constants import (
     HEAD, PERSIST_NEW_ERROR_MESSAGE, SOURCE_PARENT_CANNOT_BE_NONE, PARENT_RESOURCE_CANNOT_BE_NONE,
     CREATOR_CANNOT_BE_NONE, CANNOT_DELETE_ONLY_VERSION, OPENMRS_VALIDATION_SCHEMA, VALIDATION_SCHEMAS,
     DEFAULT_VALIDATION_SCHEMA, ES_REQUEST_TIMEOUT, UPDATED_BY_USERNAME_PARAM, ES_RETRYABLE_ERROR_TYPES,
-    INDEX_BATCH_SIZE, RETIRED_ACCESS_TYPE_EDIT, ROLE_CHOICES)
+    INDEX_BATCH_SIZE, RETIRED_ACCESS_TYPE_EDIT, ROLE_CHOICES, RESERVED_VERSION_IDS, VERSION_ID_IS_RESERVED)
 from .es import ESScript
 from .exceptions import Http400, BatchIndexingError
 from .fields import URIField
@@ -1730,10 +1730,19 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 errors['non_field_errors'] = PERSIST_NEW_ERROR_MESSAGE.format(cls.__name__)
         return errors
 
+    @staticmethod
+    def get_version_id_error(version):
+        """Why `version` can't be a new version's id, or None: an id named as a route would be read as that route"""
+        return VERSION_ID_IS_RESERVED.format(version) if version in RESERVED_VERSION_IDS else None
+
     @classmethod
     def persist_new_version(cls, obj, user=None, **kwargs):
         """Persist a repository version and schedule its children snapshot."""
         errors = {}
+        version_error = cls.get_version_id_error(obj.version)
+        if version_error:
+            errors['version'] = [version_error]
+            return errors
 
         obj.is_active = True
         sync = kwargs.pop('sync', False)

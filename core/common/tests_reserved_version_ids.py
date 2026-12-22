@@ -1,0 +1,69 @@
+"""
+Tests for the version ids a repository version can't take: the literal routes after a repository's URL. A version
+named so would be read as that route (search indexes a collection version named concepts as its HEAD).
+"""
+from core.collections.models import Collection
+from core.collections.tests.factories import OrganizationCollectionFactory
+from core.collections.urls import urlpatterns as collection_routes
+from core.common.constants import RESERVED_VERSION_IDS, HEAD, VERSION_ID_IS_RESERVED
+from core.common.tests import OCLAPITestCase
+from core.common.utils import to_parent_kwargs_from_uri
+from core.sources.models import Source
+from core.sources.tests.factories import OrganizationSourceFactory
+from core.sources.urls import urlpatterns as source_routes
+from core.users.models import UserProfile
+
+
+class ReservedVersionIdsTest(OCLAPITestCase):
+    def setUp(self):
+        super().setUp()
+        self.admin = UserProfile.objects.get(username='ocladmin')
+        self.token = self.admin.get_token()
+        self.collection = OrganizationCollectionFactory(created_by=self.admin, updated_by=self.admin)
+        self.source = OrganizationSourceFactory(created_by=self.admin, updated_by=self.admin)
+
+    def create_version(self, repo, version):
+        return self.client.post(
+            f'{repo.uri}versions/', {'id': version, 'released': False}, format='json',
+            HTTP_AUTHORIZATION=f'Token {self.token}')
+
+    def assert_refused(self, repo, version):
+        response = self.create_version(repo, version)
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(response.data, {'version': [VERSION_ID_IS_RESERVED.format(version)]})
+        self.assertFalse(repo.__class__.objects.filter(mnemonic=repo.mnemonic, version=version).exists())
+
+    def test_a_collection_version_named_concepts_is_refused(self):
+        # what the refusal prevents: its URL reads as HEAD's
+        self.assertEqual(to_parent_kwargs_from_uri(f'{self.collection.uri}concepts/')['version'], HEAD)
+        self.assert_refused(self.collection, 'concepts')
+
+    def test_a_source_version_named_concepts_is_refused(self):
+        self.assert_refused(self.source, 'concepts')
+
+    def test_every_reserved_id_is_refused_for_both_repositories(self):
+        for repo in (self.collection, self.source):
+            for version in sorted(RESERVED_VERSION_IDS):
+                with self.subTest(f'{repo.resource_type} {version}'):
+                    self.assert_refused(repo, version)
+
+    def test_other_ids_are_unaffected(self):
+        # routes match case-sensitively, so only the exact route is read as one
+        for repo in (self.collection, self.source):
+            for version in ('v1', 'concepts-v1', 'Concepts', 'LATEST'):
+                with self.subTest(f'{repo.resource_type} {version}'):
+                    response = self.create_version(repo, version)
+                    self.assertEqual(response.status_code, 201, response.data)
+                    self.assertEqual(response.data['version'], version)
+        self.assertEqual(Collection.objects.filter(mnemonic=self.collection.mnemonic).count(), 5)
+        self.assertEqual(Source.objects.filter(mnemonic=self.source.mnemonic).count(), 5)
+
+    def test_every_literal_route_after_a_repository_is_reserved(self):
+        for routes, repo_param in ((source_routes, '<str:source>/'), (collection_routes, '<str:collection>/')):
+            for route in routes:
+                pattern = str(route.pattern)
+                if pattern.startswith(repo_param):
+                    segment = pattern[len(repo_param):].split('/')[0]
+                    if segment and not segment.startswith('<'):
+                        with self.subTest(pattern):
+                            self.assertIn(segment, RESERVED_VERSION_IDS)
