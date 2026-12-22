@@ -32,7 +32,7 @@ def compose_errors(compose):
     FHIR makes it; a modifier extension, which changes what an element means and which OCL doesn't know (on the
     compose, an include or exclude, a listed code, its designations or a filter); a filter with no value; codes or
     filters with no code system (FHIR R4's vsd-2: what they select from is undefined); codes and filters together
-    (vsd-3).
+    (vsd-3); no include (FHIR R4 makes compose.include 1..*); an inactive that isn't a boolean.
     """
     return [problem.message for problem in compose_problems(compose)]
 
@@ -42,6 +42,11 @@ def compose_problems(compose):
     if not isinstance(compose, dict):
         return [Problem(SHAPE, 'compose', 'compose: it must be an object.', {})]
     problems = modifier_problems('compose', compose)
+    if 'inactive' in compose and not isinstance(compose['inactive'], bool):
+        problems.append(Problem(SHAPE, 'compose.inactive', 'compose.inactive: it must be a boolean.', {}))
+    if isinstance(compose.get('include', []), list) and not compose.get('include'):
+        problems.append(Problem(
+            SHAPE, 'compose.include', 'compose.include: a compose includes at least one code system or value set.', {}))
     for element in ('include', 'exclude'):
         items = compose.get(element) or []
         if not isinstance(items, list):
