@@ -123,6 +123,11 @@ class ConceptVersionCases(OpsCorpusMixin):
             with self.subTest(canonical):
                 self.assertEqual([provider.holds_system(DEMO, version) for version in ('2', '3', '4')],
                                  [True, False, False])
+        # one a release holds itself is in no other release, though that holds another version of the concept
+        held = ConceptFactory(parent=self.demo, mnemonic='C', sources=[self.demo_v2])
+        ConceptFactory(parent=self.demo, mnemonic='C', version='C-1', versioned_object=held, sources=[self.demo_v1])
+        self.stored.concepts.set([held])
+        self.assertEqual([provider.holds_system(DEMO, version) for version in ('1', '2')], [False, True])
 
     def test_a_coding_expand_returns_validates(self):
         for member in self.expanded()['contains']:
