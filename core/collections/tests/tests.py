@@ -6787,6 +6787,13 @@ class ExpansionTest(OCLTestCase):
                     kept.get_latest_version().uri, by_code.get_latest_version().uri]}, collection.created_by)
                 for expression in exclusions if version_first else reversed(exclusions):
                     collection.add_expressions({'exclude': True, 'expressions': [expression]}, collection.created_by)
+                # stored out of the order they were added, as updates can leave rows: an unordered scan, by index too,
+                # reads the later one first
+                first, later = collection.references.exclude(include=True).order_by('id')
+                for user in (UserProfileFactory(), first.created_by):
+                    CollectionReference.objects.filter(id=first.id).update(created_by=user)
+                self.assertEqual(list(
+                    collection.references.exclude(include=True).values_list('id', flat=True)), [later.id, first.id])
                 expansion = Expansion.persist(
                     index=False, collection_version=collection, mnemonic='named',
                     parameters={'system-version': f'{source.uri}|v1'})

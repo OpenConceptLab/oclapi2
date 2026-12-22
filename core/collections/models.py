@@ -4118,8 +4118,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         self.add_references([*includes.filter(id__in=ReferencedConcept.objects.filter(
             reference__in=includes, concept__versioned_object_id__in=selected['concepts']).values('reference_id')
         ).union(includes.filter(id__in=ReferencedMapping.objects.filter(
-            reference__in=includes, mapping__versioned_object_id__in=selected['mappings']).values('reference_id'))),
-            *references.exclude(include=True)], is_adding_all=True, only=selected)
+            reference__in=includes, mapping__versioned_object_id__in=selected['mappings']).values('reference_id'))
+        ).order_by('id'), *references.exclude(include=True).order_by('id')], is_adding_all=True, only=selected)
 
     @staticmethod
     def save_selected(reference, concepts, mappings, only):
@@ -4277,7 +4277,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             exclude_ids = [ref.id for ref in exclude_refs]
             given_ids = [*(ref.id for ref in include_refs), *exclude_ids]
             existing_exclude_refs = self.collection_version.references.exclude(
-                include=True).exclude(id__in=exclude_ids)
+                include=True).exclude(id__in=exclude_ids).order_by('id')
             if isinstance(exclude_refs, QuerySet):
                 exclude_refs |= existing_exclude_refs
             else:
@@ -5167,7 +5167,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         swap_head = not version.is_head and bool(self.built_with) and (force_reevaluate or not is_request_time)
         previous_concept_ids = set(self.concepts.values_list('id', flat=True)) if swap_head and index else set()
         previous_mapping_ids = set(self.mappings.values_list('id', flat=True)) if swap_head and index else set()
-        references = version.references if references is None else references
+        # in the order they were added, which its exclusions are evaluated in (and resolved-repo-updates predicts)
+        references = version.references.order_by('id') if references is None else references
         if swap_head:
             references = list(references.all() if isinstance(references, models.Manager) else references)
             for reference in references:
@@ -6211,7 +6212,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         back. Rolled back, so nothing is saved"""
         version = self.collection_version
         swap_head = bool(self.built_with) and not version.is_head
-        references = list(version.references.all())
+        references = list(version.references.order_by('id'))
         for reference in references:
             reference._async = swap_head  # pylint: disable=protected-access
         with transaction.atomic():
