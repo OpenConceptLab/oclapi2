@@ -193,6 +193,31 @@ class WorkspaceSwitchTest(WorkspaceTestMixin, OCLTestCase):
         with self.assertRaises(NotSupportedError):
             operations.run(lambda *args: {}, carrying, FhirResolver({}, None))
 
+    def test_a_stored_codeable_concept_of_several_codings_is_the_engine_s_only_while_on(self):
+        several = FhirParameters([('url', f'{TEST}/ValueSet/stored'), ('codeableConcept', {'coding': [
+            {'system': GENDER, 'code': 'male'}, {'system': GENDER, 'code': 'female'}]})])
+        for resource_type in ('ValueSet', 'CodeSystem'):
+            self.assertTrue(operations.takes_codeable_concept(several, resource_type))
+        set_toggle(FHIR_WORKSPACE_TOGGLE, False)
+        for resource_type in ('ValueSet', 'CodeSystem'):
+            self.assertFalse(operations.takes_codeable_concept(several, resource_type))
+
+
+class EngineContextTest(OCLTestCase):
+    def test_reading_the_resources_is_within_the_request_s_time(self):
+        carrying = FhirParameters([('tx-resource', ig_fixtures.simple())])
+        with override_settings(FHIR_TX_TIME_LIMIT_MS=-1), self.assertRaises(operations.EngineError) as caught:
+            operations.context_for(carrying, FhirResolver({}, None))
+        self.assertEqual(caught.exception.issue.tx_issue_type, 'too-costly')
+        self.assertEqual(caught.exception.status_code, 422)
+
+    def test_a_threshold_that_is_no_whole_number_is_ignored(self):
+        for threshold, limit in (('5', 5), ('005', 5), ('0', 100), ('200', 100), ('9' * 5000, 100), ('²', 100),
+                                 ('٣', 100), ('-1', 100), ('x', 100), ('', 100)):
+            with self.subTest(threshold[:9]):
+                parameters = FhirParameters([], headers={'X-TOO-COSTLY-THRESHOLD': threshold})
+                self.assertEqual(operations.expansion_limit(parameters, 100), limit)
+
 
 class WorkspaceSwitchAPITest(OCLAPITestCase):
     def test_expand_with_carried_content_is_not_supported_while_off(self):

@@ -29,7 +29,8 @@ CapabilityStatement, TerminologyCapabilities and $versions Parameters.
   bounded as a search's are (FHIR_SEARCH_TIMEOUT_MS; past it the list is too costly, a 422).
 - The routed operations' contracts fill TerminologyCapabilities' blocks: $translate finds the map from the code's
   system (core.fhir.ops.translate), so it needs none; $expand pages, with offset and count, and takes the inputs its
-  contract reads or satisfies (core.fhir.ops.expand's PARAMETERS).
+  contract reads or satisfies (core.fhir.ops.expand's listed_parameters): the engine's only while
+  FHIR_WORKSPACE_TOGGLE is on, read for each request.
 """
 import os
 import re
@@ -45,7 +46,7 @@ from core import API_BUILD_DATE, __version__
 from core.fhir.constants import CODE_SYSTEMS_TOO_COSTLY, RESOURCE_TYPES
 from core.fhir.mixins import FhirOperationView, FhirReadMixin, FhirSearchMixin, FhirViewMixin
 from core.fhir.negotiation import FhirVersioning
-from core.fhir.ops.expand import PARAMETERS as EXPANSION_PARAMETERS
+from core.fhir.ops.expand import listed_parameters
 from core.fhir.resolve import FhirResolver
 from core.fhir.search import PARAMETERS, STRING_FIELDS, within_search_timeout
 from core.fhir.utils import fhir_base_url, namespace_of
@@ -61,11 +62,11 @@ FORMATS = [renderer.media_type for renderer in FhirViewMixin.renderer_classes if
 OWNER_BASES = {'orgs': 'org', 'users': 'user'}  # the owner bases' first segment, and the route kwarg naming the owner
 INTERACTIONS = {'read': FhirReadMixin, 'search-type': FhirSearchMixin}  # in R4's order, by the view serving each
 CONVERTER = re.compile(r'<(?:\w+:)?(\w+)>')  # a route's <converter:name> segment
-# What TerminologyCapabilities says of an operation the base routes, by its block: its contract
+# What TerminologyCapabilities says of an operation the base routes, by its block: its contract, as the request finds it
 OPERATION_BLOCKS = {
-    ('ConceptMap', 'translate'): ('translation', {'needsMap': False}),
-    ('ValueSet', 'expand'): ('expansion', {
-        'paging': True, 'parameter': [{'name': name} for name in EXPANSION_PARAMETERS]}),
+    ('ConceptMap', 'translate'): lambda: ('translation', {'needsMap': False}),
+    ('ValueSet', 'expand'): lambda: ('expansion', {
+        'paging': True, 'parameter': [{'name': name} for name in listed_parameters()]}),
 }
 
 
@@ -242,5 +243,5 @@ def terminology_capabilities(request, kwargs):
     return {
         **described(request, kwargs, 'metadata?mode=terminology'),
         'code_systems': within_search_timeout(lambda: code_systems(resolver), CODE_SYSTEMS_TOO_COSTLY),
-        **dict(block for operation, block in OPERATION_BLOCKS.items() if operation in operations),
+        **dict(block() for operation, block in OPERATION_BLOCKS.items() if operation in operations),
     }
