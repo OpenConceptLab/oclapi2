@@ -1183,6 +1183,17 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
         readd.assert_not_called()
         readd.apply_async.assert_not_called()
 
+    def test_an_update_of_a_head_whose_last_build_failed_rebuilds_it(self):
+        """A rebuild that couldn't be sent is recorded as a failed build; the next update rebuilds, whatever it says"""
+        whole = {'include': [{'system': self.source.canonical_url}]}
+        self.assertEqual(self.write(whole).status_code, 201)
+        self.head().expansion.record_build_failed()
+
+        with patch.object(Expansion, 'queue_rebuild', autospec=True, return_value=None) as queue_rebuild:
+            self.assertEqual(self.update(whole).status_code, 200)
+
+        queue_rebuild.assert_called_once_with(self.head().expansion, keep_locks=True, user=self.user)
+
     def test_an_update_whose_expansion_is_being_built_or_exported_is_refused_and_leaves_head_as_it_was(self):
         """As the API's re-evaluate route refuses: HEAD keeps its references and its rule on retired concepts, and the
         mark isn't taken off a build this update didn't start"""
