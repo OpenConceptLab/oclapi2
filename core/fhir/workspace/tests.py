@@ -14,12 +14,14 @@ from core.collections.models import Collection, Expansion
 from core.collections.tests.factories import ExpansionFactory, OrganizationCollectionFactory
 from core.collections.tests.tests_evaluation import row_counts
 from core.common.constants import ACCESS_TYPE_NONE, HEAD
-from core.common.tests import OCLAPITransactionTestCase, OCLTestCase
+from core.common.tests import OCLAPITestCase, OCLAPITransactionTestCase, OCLTestCase
 from core.common.tests_side_effects import REFUSING_LOCMEM
 from core.concepts.tests.factories import ConceptFactory
 from core.fhir.constants import FHIR_WORKSPACE_TOGGLE
-from core.fhir.engine import ig_fixtures
+from core.fhir.engine import ig_fixtures, operations
 from core.fhir.engine.resources import RequestResources, TxResource
+from core.fhir.outcomes import NotSupportedError
+from core.fhir.parameters import FhirParameters
 from core.fhir.resolve import FhirResolver
 from core.fhir.workspace import loader as workspace_loader
 from core.fhir.workspace.workspace import Workspace, WorkspaceInvalid, WorkspaceOff, WorkspaceUnsupported, \
@@ -180,6 +182,59 @@ class WorkspaceSwitchTest(WorkspaceTestMixin, OCLTestCase):
         load.assert_not_called()
         self.assertEqual(len(queries.captured_queries), 1)
         self.assertIn('toggles', queries.captured_queries[0]['sql'])
+
+    def test_the_engine_refuses_carried_content_only_while_off(self):
+        carrying = FhirParameters([('url', f'{TEST}/ValueSet/simple-all'), ('tx-resource', ig_fixtures.simple())])
+        plain = FhirParameters([('url', f'{TEST}/ValueSet/simple-all')])
+        operations.refuse_when_off(carrying)
+        set_toggle(FHIR_WORKSPACE_TOGGLE, False)
+        operations.refuse_when_off(plain)
+        with self.assertRaises(NotSupportedError):
+            operations.refuse_when_off(carrying)
+        with self.assertRaises(NotSupportedError):
+            operations.run(lambda *args: {}, carrying, FhirResolver({}, None))
+
+    def test_a_stored_codeable_concept_of_several_codings_is_the_engine_s_only_while_on(self):
+        several = FhirParameters([('url', f'{TEST}/ValueSet/stored'), ('codeableConcept', {'coding': [
+            {'system': GENDER, 'code': 'male'}, {'system': GENDER, 'code': 'female'}]})])
+        for resource_type in ('ValueSet', 'CodeSystem'):
+            self.assertTrue(operations.takes_codeable_concept(several, resource_type))
+        set_toggle(FHIR_WORKSPACE_TOGGLE, False)
+        for resource_type in ('ValueSet', 'CodeSystem'):
+            self.assertFalse(operations.takes_codeable_concept(several, resource_type))
+
+
+class EngineContextTest(OCLTestCase):
+    def test_reading_the_resources_is_within_the_request_s_time(self):
+        carrying = FhirParameters([('tx-resource', ig_fixtures.simple())])
+        with override_settings(FHIR_TX_TIME_LIMIT_MS=-1), self.assertRaises(operations.EngineError) as caught:
+            operations.context_for(carrying, FhirResolver({}, None))
+        self.assertEqual(caught.exception.issue.tx_issue_type, 'too-costly')
+        self.assertEqual(caught.exception.status_code, 422)
+
+    def test_a_threshold_that_is_no_whole_number_is_ignored(self):
+        for threshold, limit in (('5', 5), ('005', 5), ('0' * 5000 + '5', 5), ('0', 100),
+                                 ('200', 100), ('9' * 5000, 100), ('²', 100),
+                                 ('٣', 100), ('-1', 100), ('x', 100), ('', 100)):
+            with self.subTest(threshold[:9]):
+                parameters = FhirParameters([], headers={'X-TOO-COSTLY-THRESHOLD': threshold})
+                self.assertEqual(operations.expansion_limit(parameters, 100), limit)
+
+
+class WorkspaceSwitchAPITest(OCLAPITestCase):
+    def test_expand_with_carried_content_is_not_supported_while_off(self):
+        body = {'resourceType': 'Parameters', 'parameter': [
+            {'name': 'url', 'valueUri': f'{TEST}/ValueSet/simple-all'},
+            {'name': 'tx-resource', 'resource': ig_fixtures.simple()},
+            {'name': 'tx-resource', 'resource': ig_fixtures.simple_all()}]}
+        response = self.client.post('/fhir/ValueSet/$expand', body, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+
+        set_toggle(FHIR_WORKSPACE_TOGGLE, False)
+        response = self.client.post('/fhir/ValueSet/$expand', body, format='json')
+
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.data['issue'][0]['code'], 'not-supported')
 
 
 class WorkspaceDeadlineTest(WorkspaceTestMixin, OCLTestCase):

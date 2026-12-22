@@ -9,6 +9,8 @@ an outer expansion holds tells whether it was read (code1) or evaluated again.
 """
 from unittest.mock import patch
 
+from django.db import transaction
+
 from core.collections.constants import (
     EXPANSION_FHIR_RULES_TOGGLE, REFERENCE_VALUESET_LOOP, VERSION_CHECK_FAILED_TYPE, VERSION_EXPANSION_LOCK)
 from core.collections.evaluation import ExpansionEvaluation
@@ -622,6 +624,45 @@ class ReadAsItIsTest(ImportsTestMixin, OCLTestCase):
             self.assertEqual(set(built.concepts.values_list('mnemonic', flat=True)), {'code1', 'code2'})
             self.assertIn(built.id, evaluation.built)
         self.assertEqual(evaluation.built, {})
+
+    def test_a_locks_deleted_version_falls_back_in_every_value_set_below(self):
+        """The lock's and an imported lock's version was deleted since: through a value set built without a lock too,
+        the code system falls back to the version the innermost recorded"""
+        lock = {'system-version': f'{CODE_SYSTEM}|9.0.0'}
+        inner_url = 'http://example.org/ValueSet/inner'
+        inner = self.value_set(inner_url, [{'system': CODE_SYSTEM}], ['code1'], evaluated=[self.v100])
+        Expansion.objects.filter(id=inner.expansion.id).update(built_with=VERSION_EXPANSION_LOCK, parameters=lock)
+        self.value_set(VALUE_SET, [{'valueset': [inner_url]}], ['code1'], collections=[inner])
+        self.expansion.built_with = VERSION_EXPANSION_LOCK
+        for url in (inner_url, VALUE_SET):
+            with self.subTest(url), transaction.atomic():
+                self.import_reference(url)
+                self.assertEqual(self.build(on(), **lock), {'code1', 'code2'})
+                transaction.set_rollback(True)
+
+    def test_a_locks_version_that_never_existed_stays_unresolved_in_imports(self):
+        """The lock's last build recorded that its entry left a reference of the imported value set unresolved"""
+        lock = {'system-version': f'{CODE_SYSTEM}|9.0.0'}
+        self.imported()
+        self.import_reference()
+        self.expansion.built_with = VERSION_EXPANSION_LOCK
+        missed = {'url': CODE_SYSTEM, 'version': None, 'namespace': None, 'parameter': lock['system-version'],
+                  'via': VALUE_SET}
+        for entries in ([], [{**missed, 'type': 'reference.valueset'}]):  # a value set's parameter may read the same
+            self.expansion.unresolved_repo_versions = entries
+            self.assertEqual(self.build(on(), **lock), {'code1', 'code2'})
+        self.expansion.unresolved_repo_versions = [{**missed, 'type': 'reference.system'}]
+        for _ in range(2):  # and the rebuild records it again
+            self.assertEqual(self.build(on(), **lock), set())
+
+    def test_the_first_of_two_entries_that_read_alike_in_an_import_decides_whether_it_falls_back(self):
+        value_set = self.imported()
+        entries = ['http://example.org/a|9', 'http://example.org/b|9']
+        for falls_back, expected in (({entries[0]}, {'same'}), ({entries[1]}, set())):
+            imports = ValueSetImports(
+                on(), self.collection, {'system-version': ','.join(entries)}, falls_back=falls_back)
+            with patch.object(ValueSetImports, 'in_namespace', return_value='same'):
+                self.assertEqual(imports.falls_back_in(value_set), expected)
 
     def test_parameters_come_ahead_of_the_imports_own(self):
         value_set = self.imported()
