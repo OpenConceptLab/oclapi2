@@ -11,6 +11,7 @@ it with the request's resources, inputs, limits and stored content.
   R4. It returns at most FHIR_TX_EXPANSION_LIMIT codes, or fewer when the request's X-TOO-COSTLY-THRESHOLD header asks
   for a lower limit (a header can't raise it).
 """
+import re
 import time
 from contextvars import ContextVar
 
@@ -134,7 +135,8 @@ def takes_codeable_concept(parameters, resource_type):
     Whether the engine answers a CodeableConcept of several codings on stored content, which the stored path refuses:
     when the stored value set provider (ValueSet) or stored code-system provider (CodeSystem) is installed, so that
     the several-coding rules stay the engine's (core.fhir.engine.validate). Not when the url or a coding names its
-    target by an OCL path, which only the stored path reads.
+    target by an OCL path, which only the stored path reads; nor while FHIR_WORKSPACE_TOGGLE is absent or off, which
+    turns off all the engine answers.
     """
     concept = parameters.get('codeableConcept')
     codings = concept.get('coding') if isinstance(concept, dict) else None
@@ -144,7 +146,7 @@ def takes_codeable_concept(parameters, resource_type):
     if any(isinstance(name, str) and name and not is_absolute_url(name) for name in named):
         return False
     hook = StoredContent.value_set_provider if resource_type == 'ValueSet' else StoredContent.code_system_provider
-    return hook is not None
+    return hook is not None and workspace_on()
 
 
 class EngineError(outcomes.FhirError):
@@ -161,15 +163,15 @@ class EngineError(outcomes.FhirError):
 
 
 THRESHOLD_HEADER = 'X-TOO-COSTLY-THRESHOLD'
+THRESHOLD = re.compile('[0-9]{1,9}')
 
 
 def expansion_limit(parameters, limit):
     """The most codes an expansion may return: the server's limit, or a lower one X-TOO-COSTLY-THRESHOLD asks for (a
-    positive whole number; anything else is ignored)."""
+    positive whole number of at most 9 digits; anything else is ignored)."""
     threshold = str((getattr(parameters, 'headers', None) or {}).get(THRESHOLD_HEADER) or '').strip()
-    if threshold.isdigit() and int(threshold) > 0:
-        return min(int(threshold), limit)
-    return limit
+    asked = int(threshold) if THRESHOLD.fullmatch(threshold) else 0
+    return min(asked, limit) if asked else limit
 
 
 # The deadline of the batch an operation runs in ($batch-validate-code), which bounds each entry's own
@@ -192,9 +194,14 @@ def context_for(parameters, resolver, validating=True):
     """
     start = time.monotonic()  # reading the request's resources counts towards its time
     settings = limits()
+    deadline = deadline_from(start, settings['time_limit_ms'])
+
+    def check_time():
+        if time.monotonic() > deadline:
+            raise messages.issue('error', 'too-costly', 'too-costly', 'too_slow')
     try:
         resources = RequestResources.from_parameters(
-            parameters, settings['resource_limit'], settings['concept_limit'])
+            parameters, settings['resource_limit'], settings['concept_limit'], check_time)
         params = TxParameters(parameters, validating)
     except ResourceError as ex:  # at the element when known (core.fhir.engine.resources.check_resource)
         raise outcomes.InvalidError(str(ex), expression=ex.expression or 'tx-resource') from ex
@@ -207,7 +214,7 @@ def context_for(parameters, resolver, validating=True):
     return TxContext(
         resources, params, StoredContent(resolver, BATCH_STORED.get()), settings['time_limit_ms'],
         expansion_limit(parameters, settings['expansion_limit']),
-        settings['expansion_limit'] * BUILD_LIMIT_FACTOR, deadline=deadline_from(start, settings['time_limit_ms']))
+        settings['expansion_limit'] * BUILD_LIMIT_FACTOR, deadline=deadline)
 
 
 def for_stored_path(parameters, stored, name):

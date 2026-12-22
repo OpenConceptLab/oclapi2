@@ -199,7 +199,8 @@ class LoadedLookup(Lookup):
 
     def read(self, rows):
         found = [self.provider.locate(row.mnemonic) for row in rows]
-        return sorted((concept for concept in found if concept is not None), key=self.provider.nodes.index)
+        order = {node: index for index, node in enumerate(self.provider.nodes)}
+        return sorted((concept for concept in found if concept is not None), key=order.get)
 
 
 def lookup(parameters, context):

@@ -13,7 +13,7 @@ from core.collections.models import Collection
 from core.collections.tests.factories import ExpansionFactory, OrganizationCollectionFactory
 from core.collections.tests.tests_evaluation import row_counts
 from core.common.constants import ACCESS_TYPE_NONE, HEAD
-from core.common.tests import OCLTestCase, OCLAPITestCase
+from core.common.tests import OCLAPITestCase, OCLAPITransactionTestCase, OCLTestCase
 from core.common.tests_side_effects import REFUSING_LOCMEM
 from core.concepts.tests.factories import ConceptFactory
 from core.fhir.constants import FHIR_WORKSPACE_TOGGLE
@@ -122,6 +122,43 @@ class WorkspaceGuardTest(WorkspaceTestMixin, OCLTestCase):
             with self.assertRaises(SideEffectRefused):
                 connections.get_connection().index(index='concepts', document={})
 
+    def test_a_request_that_loads_nothing_writes_nothing(self):
+        url = f'{TEST}/CodeSystem/stored'
+        stored = release(url, ['s1'])
+        with CaptureQueriesContext(connection) as queries, self.workspace().open() as workspace:
+            self.assertEqual(workspace.resolve(Source, url).mnemonic, stored.mnemonic)
+            self.assertFalse(workspace.owns(stored))
+        self.assertEqual([query['sql'] for query in queries.captured_queries if query['sql'].startswith('INSERT')], [])
+
+    def test_a_workspace_opens_once(self):
+        workspace = self.workspace(ig_fixtures.simple())
+        with workspace.open():
+            workspace.resolve(Source, ig_fixtures.simple()['url'])
+        with self.assertRaises(RuntimeError):
+            with workspace.open():
+                raise AssertionError('never opened')
+
+
+class WorkspaceIsolationTest(WorkspaceTestMixin, OCLAPITransactionTestCase):
+    """With no test transaction around it: the workspace's own transaction is the one rolled back"""
+
+    def test_no_other_connection_ever_sees_its_rows(self):
+        before = row_counts()
+        other = connection.copy()
+        self.addCleanup(other.close)
+
+        def seen_elsewhere():
+            with other.cursor() as cursor:
+                cursor.execute("SELECT count(*) FROM organizations WHERE mnemonic LIKE 'fhir-workspace-%'")
+                organizations = cursor.fetchone()[0]
+                cursor.execute('SELECT count(*) FROM sources WHERE canonical_url = %s', [ig_fixtures.simple()['url']])
+                return organizations, cursor.fetchone()[0]
+        with self.workspace(ig_fixtures.simple()).open() as workspace:
+            self.assertTrue(workspace.owns(workspace.resolve(Source, ig_fixtures.simple()['url'])))
+            self.assertEqual(seen_elsewhere(), (0, 0))
+        self.assertEqual(seen_elsewhere(), (0, 0))
+        self.assertEqual(row_counts(), before)
+
 
 class WorkspaceSwitchTest(WorkspaceTestMixin, OCLTestCase):
     def test_toggle_absent_or_off_turns_it_off(self):
@@ -134,6 +171,17 @@ class WorkspaceSwitchTest(WorkspaceTestMixin, OCLTestCase):
         Toggle.objects.filter(name=FHIR_WORKSPACE_TOGGLE).delete()
         self.assertFalse(workspace_on())
 
+    def test_while_off_a_request_that_carries_nothing_opens_no_workspace_either(self):
+        """No transaction (a savepoint, here), no row, no built-in code system: the toggle is all it reads"""
+        set_toggle(FHIR_WORKSPACE_TOGGLE, False)
+        with patch.object(workspace_loader.Loader, 'load_code_system') as load, \
+                CaptureQueriesContext(connection) as queries, self.assertRaises(WorkspaceOff):
+            with self.workspace().open() as workspace:
+                workspace.resolve(Source, GENDER)
+        load.assert_not_called()
+        self.assertEqual(len(queries.captured_queries), 1)
+        self.assertIn('toggles', queries.captured_queries[0]['sql'])
+
     def test_the_engine_refuses_carried_content_only_while_off(self):
         carrying = FhirParameters([('url', f'{TEST}/ValueSet/simple-all'), ('tx-resource', ig_fixtures.simple())])
         plain = FhirParameters([('url', f'{TEST}/ValueSet/simple-all')])
@@ -144,6 +192,31 @@ class WorkspaceSwitchTest(WorkspaceTestMixin, OCLTestCase):
             operations.refuse_when_off(carrying)
         with self.assertRaises(NotSupportedError):
             operations.run(lambda *args: {}, carrying, FhirResolver({}, None))
+
+    def test_a_stored_codeable_concept_of_several_codings_is_the_engine_s_only_while_on(self):
+        several = FhirParameters([('url', f'{TEST}/ValueSet/stored'), ('codeableConcept', {'coding': [
+            {'system': GENDER, 'code': 'male'}, {'system': GENDER, 'code': 'female'}]})])
+        for resource_type in ('ValueSet', 'CodeSystem'):
+            self.assertTrue(operations.takes_codeable_concept(several, resource_type))
+        set_toggle(FHIR_WORKSPACE_TOGGLE, False)
+        for resource_type in ('ValueSet', 'CodeSystem'):
+            self.assertFalse(operations.takes_codeable_concept(several, resource_type))
+
+
+class EngineContextTest(OCLTestCase):
+    def test_reading_the_resources_is_within_the_request_s_time(self):
+        carrying = FhirParameters([('tx-resource', ig_fixtures.simple())])
+        with override_settings(FHIR_TX_TIME_LIMIT_MS=-1), self.assertRaises(operations.EngineError) as caught:
+            operations.context_for(carrying, FhirResolver({}, None))
+        self.assertEqual(caught.exception.issue.tx_issue_type, 'too-costly')
+        self.assertEqual(caught.exception.status_code, 422)
+
+    def test_a_threshold_that_is_no_whole_number_is_ignored(self):
+        for threshold, limit in (('5', 5), ('005', 5), ('0', 100), ('200', 100), ('9' * 5000, 100), ('²', 100),
+                                 ('٣', 100), ('-1', 100), ('x', 100), ('', 100)):
+            with self.subTest(threshold[:9]):
+                parameters = FhirParameters([], headers={'X-TOO-COSTLY-THRESHOLD': threshold})
+                self.assertEqual(operations.expansion_limit(parameters, 100), limit)
 
 
 class WorkspaceSwitchAPITest(OCLAPITestCase):

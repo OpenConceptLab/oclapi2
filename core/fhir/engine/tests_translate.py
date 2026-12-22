@@ -4,6 +4,9 @@ Terminology Ecosystem IG's translate and translate2 cases (hl7.fhir.uv.tx-ecosys
 written from its CC0 test resources.
 """
 import copy
+from unittest.mock import patch
+
+from django.test import override_settings
 
 from core.common.tests import OCLTestCase
 from core.fhir import outcomes
@@ -382,3 +385,64 @@ class NarrowingTest(OCLTestCase):
                                      'valueBoolean': True}]}
         answer = run([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)], SUITE + [supplement])
         self.assertTrue(result(answer))
+
+
+class SizeTest(OCLTestCase):
+    """What many matches cost: a cap on those listed, and what they have in common worked out once"""
+    @staticmethod
+    def wide(count, **fields):
+        """A map of code-1 to `count` codes of the target code system, which defines none of them"""
+        wide = concept_map_full()
+        wide['group'][0]['element'] = [{'code': 'code-1', 'target': [
+            {'code': f'wide-{index}', 'relationship': 'equivalent', **fields} for index in range(count)]}]
+        return [translate_source(), translate_target(), wide, translate_source_vs(), translate_target_vs()]
+
+    INPUTS = [('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)]
+
+    def test_more_matches_than_the_limit_are_cut_and_the_answer_says_so(self):
+        with override_settings(FHIR_TRANSLATE_MATCH_LIMIT=3):
+            answer = run(self.INPUTS, self.wide(4))
+            self.assertEqual([parts(match)['concept']['code'] for match in named(answer, 'match')],
+                             ['wide-0', 'wide-1', 'wide-2'])
+            self.assertEqual(named(answer, 'message')[0]['valueString'], 'Only the first 3 matches are listed.')
+            self.assertTrue(result(answer))
+            self.assertEqual(len(named(answer, 'error')), 3)  # the codes left out aren't checked
+            within = run(self.INPUTS, self.wide(3))
+        self.assertEqual((len(named(within, 'match')), named(within, 'message')), (3, []))
+
+    def test_no_map_answers_count_too(self):
+        nowhere = self.wide(1)
+        nowhere[2]['group'][0]['element'] = [{'code': 'code-1', 'noMap': True, 'target': [
+            {'code': 'code1', 'relationship': 'equivalent'}]}]
+        with override_settings(FHIR_TRANSLATE_MATCH_LIMIT=1):
+            answer = run(self.INPUTS, nowhere)
+        self.assertEqual((len(named(answer, 'match')), len(named(answer, 'message'))), (1, 1))
+
+    def test_a_scope_and_a_target_code_system_are_resolved_once(self):
+        scoped = [*self.INPUTS, ('targetScope', translate_target_vs()['url'])]
+        with patch.object(translate, 'membership_of', wraps=translate.membership_of) as memberships, \
+                patch.object(translate, 'code_system_resolution', wraps=translate.code_system_resolution) as resolved:
+            answer = run(scoped, self.wide(1))
+            once = memberships.call_count, resolved.call_count
+            memberships.reset_mock()
+            resolved.reset_mock()
+            run(scoped, self.wide(8))
+        self.assertIn('valueBoolean', answer[0])
+        self.assertEqual((memberships.call_count, resolved.call_count), once)
+
+
+class UnmatchedTest(OCLTestCase):
+    def test_an_r4_unmatched_target_is_no_map_whether_or_not_it_has_a_code(self):
+        for code in ({}, {'code': 'code1'}):
+            r4 = concept_map_full()
+            r4['group'][0]['element'] = [{'code': 'code-1', 'target': [
+                {**code, 'equivalence': 'unmatched', 'comment': 'nothing fits'}]}]
+            with self.subTest(code):
+                answer = run([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)],
+                             [translate_source(), translate_target(), r4, translate_source_vs(),
+                              translate_target_vs()])
+                (match,) = named(answer, 'match')
+                found = parts(match)
+                self.assertEqual((found['noMap'], found['sourceComment']), (True, 'nothing fits'))
+                self.assertNotIn('concept', found)
+                self.assertFalse(result(answer))

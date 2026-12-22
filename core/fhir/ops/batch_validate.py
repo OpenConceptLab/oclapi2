@@ -21,7 +21,7 @@ from django.conf import settings
 
 from core.fhir import outcomes
 from core.fhir.engine.operations import BATCH_DEADLINE, BATCH_STORED
-from core.fhir.engine.resources import ResourceError, TooManyResources, carried, check_limits, concept_count
+from core.fhir.engine.resources import TooManyResources, carried, check_limits
 from core.fhir.ops.validate_code import validate_code_system, validate_value_set
 from core.fhir.parameters import FhirParameters
 
@@ -43,35 +43,19 @@ def entry_parameters(entry, shared, headers):
         [(name, value) for name, value in shared if name == 'tx-resource' or name not in given] + own, headers)
 
 
-def readable(resources):
-    """
-    Those of a request's or an entry's resources the limits can count: [] for a set one of whose resources can't be
-    read or is nested too deep, as the entry that carries them is answered with its own error.
-    """
-    try:
-        for resource in resources:
-            concept_count(resource.get('concept'), settings.FHIR_TX_CONCEPT_LIMIT)
-        return resources
-    except ResourceError:
-        return []
-
-
 def check_batch_resources(parameters, entries, deadline):
     """
     The terminology resources the whole batch carries (the shared ones once, then each entry's) within the limits; a
-    malformed entry is left to its own answer, and the others still count. False when the deadline passes first: each
+    malformed entry is left to its own answer (what can be counted of what it carries counts). False when the deadline passes first: each
     entry is then answered too-costly.
     """
-    try:
-        resources = readable(carried(parameters))
-    except (ResourceError, outcomes.FhirError):
-        resources = []
+    resources = carried(parameters)
     for entry in entries:
         if time.monotonic() > deadline:
             return False
         try:
-            resources += readable(carried(entry_parameters(entry, [], {})))
-        except (ResourceError, outcomes.FhirError):
+            resources += carried(entry_parameters(entry, [], {}))
+        except outcomes.FhirError:
             continue
     if time.monotonic() > deadline:
         return False

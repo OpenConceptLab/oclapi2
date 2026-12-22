@@ -38,7 +38,7 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
   post-coordinated), or a 400 not-supported naming it (NOT_SUPPORTED): an inline value set, a context, a date, code
   system versions and designations would each need an expansion computed for the request, and OCL serves the ones it
   stores. Names that aren't $expand inputs are ignored, as _format is. TerminologyCapabilities lists the value set's
-  selectors, the inputs read and those satisfied (PARAMETERS), so it changes as this contract does.
+  selectors, the inputs read and those satisfied (listed_parameters), so it changes as this contract does.
 - Cost: a fixed number of queries whatever the size of the expansion; for members whose rows no release holds,
   links of each repository's newest live release the caller is shown are read as a set, then older holding releases
   probed per member only for those still unresolved. Full concepts and names are read for the page alone. A filtered
@@ -116,10 +116,6 @@ READ = ('filter', 'displayLanguage', 'includeDesignations', 'activeOnly', 'offse
 ENGINE_READ = (
     'tx-resource', 'valueSet', 'system-version', 'check-system-version', 'force-system-version',
     'default-valueset-version', 'includeDefinition', 'property', 'designation')
-# The inputs TerminologyCapabilities lists in expansion.parameter (core.fhir.capabilities): those that name the value
-# set, those that shape the answer, those every stored expansion meets, and those the engine reads. Not ONLY_FALSE's
-# for a stored expansion, nor NOT_SUPPORTED's, unless the engine reads them.
-PARAMETERS = tuple(sorted({*SELECTORS, *READ, *SATISFIED, *ENGINE_READ}))
 # a reference an expansion couldn't resolve, by its type: (message id, message) without and with a version named. A
 # pinned concept or mapping (reference.resource_version) gets OCL's own ids: HL7's have none for a version of a
 # concept, or for a mapping
@@ -142,6 +138,13 @@ UNRESOLVED = {
          "A definition for CodeSystem '{url}' version '{version}' could not be found, so the value set cannot be "
          "expanded")),
 }
+
+
+def listed_parameters():
+    """The inputs TerminologyCapabilities lists in expansion.parameter (core.fhir.capabilities): those that name the value
+    set, those that shape the answer, those every stored expansion meets, and, while FHIR_WORKSPACE_TOGGLE has it answer,
+    those the engine reads. Not ONLY_FALSE's for a stored expansion, nor NOT_SUPPORTED's, unless the engine reads them."""
+    return sorted({*SELECTORS, *READ, *SATISFIED, *(ENGINE_READ if engine.workspace_on() else ())})
 
 
 class Inputs:  # pylint: disable=too-few-public-methods

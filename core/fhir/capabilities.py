@@ -17,7 +17,7 @@ CapabilityStatement, TerminologyCapabilities and $versions Parameters.
   (core.common.authentication); cors when django-cors-headers allows any origin, or names some, on every route the
   statement lists (its CORS_URLS_REGEX).
 - The terminology ecosystem IG's features: CodeSystemAsParameter, whether the operations use CodeSystems passed in
-  tx-resource (they do: core.fhir.engine), and the newest release of the IG's test cases this build passes, left out
+  tx-resource (they do while FHIR_WORKSPACE_TOGGLE is on: core.fhir.engine), and the newest release of the IG's test cases this build passes, left out
   until one passes in full (TEST_CASES_VERSION).
 - TerminologyCapabilities lists each repository a CodeSystem search at the base shows the caller, under the identifier
   the resolver serves it at there: its canonical URL (its HEAD's) when the resolver picks it for that URL (with the URL
@@ -29,7 +29,8 @@ CapabilityStatement, TerminologyCapabilities and $versions Parameters.
   bounded as a search's are (FHIR_SEARCH_TIMEOUT_MS; past it the list is too costly, a 422).
 - The routed operations' contracts fill TerminologyCapabilities' blocks: $translate finds the map from the code's
   system (core.fhir.ops.translate), so it needs none; $expand pages, with offset and count, and takes the inputs its
-  contract reads or satisfies (core.fhir.ops.expand's PARAMETERS).
+  contract reads or satisfies (core.fhir.ops.expand's listed_parameters): the engine's only while
+  FHIR_WORKSPACE_TOGGLE is on, read for each request.
 """
 import os
 import re
@@ -45,17 +46,17 @@ from core import API_BUILD_DATE, __version__
 from core.fhir.constants import CODE_SYSTEMS_TOO_COSTLY, RESOURCE_TYPES
 from core.fhir.mixins import FhirOperationView, FhirReadMixin, FhirSearchMixin, FhirViewMixin
 from core.fhir.negotiation import FhirVersioning
-from core.fhir.ops.expand import PARAMETERS as EXPANSION_PARAMETERS
+from core.fhir.ops.expand import listed_parameters
 from core.fhir.resolve import FhirResolver
 from core.fhir.search import PARAMETERS, STRING_FIELDS, within_search_timeout
 from core.fhir.utils import fhir_base_url, namespace_of
+from core.fhir.workspace.workspace import workspace_on
 from core.services.auth.core import AuthService
 
 SOFTWARE = {'name': 'OCL API', 'version': __version__}
 # The terminology ecosystem IG's features, by the definition its test cases (1.11.0's capstmt.json) look for
 CODE_SYSTEM_AS_PARAMETER_FEATURE = 'http://hl7.org/fhir/uv/tx-ecosystem/FeatureDefinition/CodeSystemAsParameter'
 TEST_CASES_VERSION_FEATURE = 'http://hl7.org/fhir/uv/tx-tests/FeatureDefinition/test-version'
-CODE_SYSTEM_AS_PARAMETER = True  # whether the operations use CodeSystems passed in tx-resource (core.fhir.engine)
 TEST_CASES_VERSION = None  # the newest release of the IG's test cases this build passes in full: none yet
 FORMATS = [renderer.media_type for renderer in FhirViewMixin.renderer_classes if 'fhir' in renderer.media_type]
 OWNER_BASES = {'orgs': 'org', 'users': 'user'}  # the owner bases' first segment, and the route kwarg naming the owner
@@ -64,11 +65,11 @@ INTERACTIONS = {'read': FhirReadMixin, 'search-type': FhirSearchMixin}  # in R4'
 # cases (capstmt.json) expect each resource type to list exactly the operations FHIR defines
 UNLISTED_OPERATIONS = ('batch-validate-code',)
 CONVERTER = re.compile(r'<(?:\w+:)?(\w+)>')  # a route's <converter:name> segment
-# What TerminologyCapabilities says of an operation the base routes, by its block: its contract
+# What TerminologyCapabilities says of an operation the base routes, by its block: its contract, as the request finds it
 OPERATION_BLOCKS = {
-    ('ConceptMap', 'translate'): ('translation', {'needsMap': False}),
-    ('ValueSet', 'expand'): ('expansion', {
-        'paging': True, 'parameter': [{'name': name} for name in EXPANSION_PARAMETERS]}),
+    ('ConceptMap', 'translate'): lambda: ('translation', {'needsMap': False}),
+    ('ValueSet', 'expand'): lambda: ('expansion', {
+        'paging': True, 'parameter': [{'name': name} for name in listed_parameters()]}),
 }
 
 
@@ -191,9 +192,10 @@ def security(kwargs, resources, system):
 
 
 def features():
-    """[(definition, value)]: the terminology ecosystem IG's features the CapabilityStatement declares."""
+    """[(definition, value)]: the terminology ecosystem IG's features the CapabilityStatement declares, as the request
+    finds them."""
     return [*([(TEST_CASES_VERSION_FEATURE, TEST_CASES_VERSION)] if TEST_CASES_VERSION else []),
-            (CODE_SYSTEM_AS_PARAMETER_FEATURE, CODE_SYSTEM_AS_PARAMETER)]
+            (CODE_SYSTEM_AS_PARAMETER_FEATURE, workspace_on())]
 
 
 def capability_statement(request, kwargs):
@@ -246,5 +248,5 @@ def terminology_capabilities(request, kwargs):
     return {
         **described(request, kwargs, 'metadata?mode=terminology'),
         'code_systems': within_search_timeout(lambda: code_systems(resolver), CODE_SYSTEMS_TOO_COSTLY),
-        **dict(block for operation, block in OPERATION_BLOCKS.items() if operation in operations),
+        **dict(block() for operation, block in OPERATION_BLOCKS.items() if operation in operations),
     }
