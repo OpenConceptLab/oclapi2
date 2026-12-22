@@ -1355,11 +1355,14 @@ class ReferenceImporter(BaseResourceImporter):
                         batch_index_resources.apply_async(
                             ('mapping', {'id__in': mapping_ids}), queue='indexing', permanent=False)
                 if errors:
-                    return {
+                    result = {
                         'errors': errors,
                         'added_references_expressions': [ref.expression for ref in
                                                          added_references] if added_references else []
                     }
+                    if collection.added_pairs:  # `errors` holds one refusal per address: each side of a pair here
+                        result['added_pairs'] = collection.get_added_pair_items()
+                    return result
                 return CREATED
             return PERMISSION_DENIED
         return NOT_FOUND

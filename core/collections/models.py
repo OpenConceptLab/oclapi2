@@ -461,6 +461,18 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             for reference in references if reference.include is False and reference.expression in included
         ]
 
+    def get_added_pair_items(self):
+        """An item for each side of added_pairs, as the references response answers it: `exclude` says which,
+        and a refused side's `message` says why"""
+        return [
+            {
+                'added': not error, 'expression': expression, 'exclude': not include,
+                **({'message': error} if error else {})
+            }
+            for expression, include_error, exclude_error in self.added_pairs or []
+            for include, error in ((True, include_error), (False, exclude_error))
+        ]
+
     def seed_references(self):
         """HEAD's references, copied once and whole: a rerun of its seed finds them already here"""
         head = self.head

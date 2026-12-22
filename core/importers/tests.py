@@ -3600,6 +3600,66 @@ class ResourceImporterModelsTest(OCLTestCase):
         )
         self.assertEqual(importer.process(), NOT_FOUND)
 
+    def test_reference_importer_process_answers_each_side_of_an_included_and_excluded_address(self):
+        uri = ConceptFactory().uri
+        admin = UserProfile.objects.get(username='ocladmin')
+
+        def add(collection, data):
+            return ReferenceImporter(
+                {
+                    'data': data, 'collection': collection.mnemonic, 'owner_type': 'Organization',
+                    'owner': collection.organization.mnemonic
+                },
+                admin
+            ).process()
+
+        def conflicting(result, exclude):
+            return [item['message'][uri]['errors'][0]['conflicting_references'] for item in result['added_pairs']
+                    if item['exclude'] is exclude]
+
+        pair = [{'expression': uri}, {'expression': uri, 'exclude': True}]
+
+        collection = OrganizationCollectionFactory()
+        self.assertEqual(add(collection, pair), CREATED)
+        self.assertEqual(
+            sorted(collection.references.filter(expression=uri).values_list('include', flat=True)), [False, True])
+
+        # the exclusion is refused, the inclusion saved
+        collection = OrganizationCollectionFactory()
+        self.assertEqual(add(collection, [pair[1]]), CREATED)
+        excluded = collection.references.get(include=False)
+
+        result = add(collection, pair)
+
+        self.assertEqual(result['added_references_expressions'], [uri])
+        self.assertEqual(list(result['errors']), [uri])
+        self.assertEqual(result['added_pairs'], [
+            {'added': True, 'expression': uri, 'exclude': False},
+            {'added': False, 'expression': uri, 'exclude': True, 'message': result['errors'][uri]},
+        ])
+        self.assertEqual(conflicting(result, True), [[excluded.uri]])
+
+        # both refused: each keeps its own refusal, which `errors` can hold only one of
+        collection = OrganizationCollectionFactory()
+        self.assertEqual(add(collection, pair), CREATED)
+        included, excluded = collection.references.get(include=True), collection.references.get(include=False)
+
+        result = add(collection, pair)
+
+        self.assertEqual(result['added_references_expressions'], [])
+        self.assertEqual(list(result['errors']), [uri])
+        self.assertEqual(
+            [(item['added'], item['exclude']) for item in result['added_pairs']], [(False, False), (False, True)])
+        self.assertEqual(conflicting(result, False), [[included.uri]])
+        self.assertEqual(conflicting(result, True), [[excluded.uri]])
+
+        # without a pair, as before
+        other = ConceptFactory().uri
+        self.assertEqual(add(collection, [{'expression': other}]), CREATED)
+        result = add(collection, [{'expression': other}])
+        self.assertEqual(set(result), {'errors', 'added_references_expressions'})
+        self.assertEqual(list(result['errors']), [other])
+
     def test_reference_importer_delete_not_found_no_collection(self):
         importer = ReferenceImporter(
             {'data': {}, 'collection': 'NoSuchCollection', 'owner_type': 'Organization', 'owner': 'NoSuchOrg'},
