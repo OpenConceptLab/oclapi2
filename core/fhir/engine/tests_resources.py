@@ -101,9 +101,9 @@ class CheckResourceTest(unittest.TestCase):
 class LimitsTest(unittest.TestCase):
     def assert_counts(self, resource, count):
         """The resource counts `count` towards the concept limit"""
-        check_limits([resource], 1, count)
+        check_limits([resource], 9, count)
         with self.assertRaises(TooManyResources):
-            check_limits([resource], 1, count - 1)
+            check_limits([resource], 9, count - 1)
 
     def test_concepts_count_however_deep(self):
         self.assert_counts(code_system(concepts=[
@@ -132,8 +132,24 @@ class LimitsTest(unittest.TestCase):
 
     def test_too_many_resources(self):
         check_limits([code_system(), value_set()], 2, 10)
-        with self.assertRaises(TooManyResources):
-            check_limits([code_system(), value_set(), value_set()], 2, 10)
+        for resources_given in ([code_system(), value_set(), value_set()],
+                                [value_set(contained=[value_set(), value_set()])]):  # contained ones count
+            with self.assertRaises(TooManyResources):
+                check_limits(resources_given, 2, 10)
+
+    def test_a_list_is_counted_without_copying_it(self):
+        class Unsliced(list):
+            """A list that may not be copied"""
+            def __getitem__(self, key):
+                raise AssertionError('copied')
+        self.assert_counts({'resourceType': 'ConceptMap', 'group': [
+            {'element': [{'code': 'a', 'target': Unsliced([{'code': 'x'}, {'code': 'y'}, {'code': 'z'}])}]}]}, 3)
+
+    def test_the_request_s_time_is_checked_as_empty_lists_are_counted(self):
+        many = value_set(compose={'include': [{'system': SIMPLE}] * (2 * CHECK_EVERY)})
+        ticks = mock.Mock()
+        check_limits([many], 1, 10, resources.every(ticks))
+        self.assertEqual(ticks.call_count, 2)
 
 
 class R5ShapedTest(unittest.TestCase):
@@ -282,9 +298,19 @@ class RequestResourcesTest(unittest.TestCase):
             RequestResources.from_parameters(
                 FhirParameters([('tx-resource', resource)]), 100, 10000, mock.Mock(side_effect=[None, OutOfTime()]))
         self.assertLess(copied.call_count, 6 * CHECK_EVERY)
-        for reading in (lambda check: r5_shaped(resource, check), lambda check: check_resource(resource, 'x', check)):
-            with self.assertRaises(OutOfTime):
-                reading(mock.Mock(side_effect=OutOfTime()))
+        for many_lists in (resource, code_system(concepts=[
+                {'code': str(n), 'designation': [{'value': 'x'}] * 10} for n in range(CHECK_EVERY // 10)])):
+            for reading in (lambda tick, given=many_lists: r5_shaped(given, tick),
+                            lambda tick, given=many_lists: check_resource(given, 'x', tick)):
+                with self.assertRaises(OutOfTime):
+                    reading(resources.every(mock.Mock(side_effect=OutOfTime())))
+
+    def test_an_inline_resource_of_another_type_is_refused_before_it_is_counted(self):
+        listed = value_set(compose={'include': [{'system': SIMPLE, 'concept': [{'code': 'a'}] * 11}]})
+        for name, resource in (('valueSet', {**listed, 'resourceType': 'Valueset'}), ('codeSystem', listed)):
+            with self.subTest(name), self.assertRaises(ResourceError) as raised:
+                RequestResources.from_parameters(FhirParameters([(name, resource)]), 100, 10)
+            self.assertEqual(raised.exception.expression, name)
 
     def test_a_nul_character_is_refused_wherever_it_is(self):
         for name, resource in (
@@ -317,6 +343,12 @@ class RequestResourcesTest(unittest.TestCase):
                 (code_system(concepts=[{'code': 'a', 'designation': [{'value': 'x', 'extension': 'x'}]}]),
                  'CodeSystem.concept[0].designation[0].extension'),
                 (concept_map, 'ConceptMap.group[0].element[0].extension'),
+                (value_set(extension=[{'url': 'http://x', 'extension': 3}]), 'ValueSet.extension[0].extension'),
+                (value_set(extension=[{'url': 'http://x', 'extension': [{'url': ['name']}]}]),
+                 'ValueSet.extension[0].extension[0].url'),
+                ({'resourceType': 'ConceptMap', 'group': [{'unmapped': {'mode': 'fixed', 'code': {}}}]},
+                 'ConceptMap.group[0].unmapped.code'),
+                ({'resourceType': 'ConceptMap', 'sourceScopeUri': 5}, 'ConceptMap.sourceScopeUri'),
                 ({'resourceType': 'ConceptMap', 'group': [{'unmapped': {'extension': ['x']}}]},
                  'ConceptMap.group[0].unmapped.extension[0]')):
             with self.subTest(expression):
