@@ -166,6 +166,8 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         ident = IdentifierSerializer.include_ocl_identifier(uri, RESOURCE_TYPE, validated_data)
         collection = CollectionCreateOrUpdateSerializer().prepare_object(validated_data)
         collection_version = collection.version if collection.version != HEAD else '0.1'
+        if self.refuses_version_id(collection_version):
+            return collection
         collection.version = HEAD
         collection.collection_type = 'ValueSet'
 
@@ -210,6 +212,8 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         # Preserve version specific values
         collection_version = collection.version
         collection_released = collection.released
+        if self.refuses_version_id(collection_version):
+            return instance
 
         # Update HEAD first
         collection.id = head_collection.id
