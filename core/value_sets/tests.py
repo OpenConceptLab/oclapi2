@@ -2,7 +2,9 @@ from itertools import product
 
 from mock.mock import patch, Mock
 
+from django.db import connection
 from django.test import tag
+from django.test.utils import CaptureQueriesContext
 from core.collections.models import CollectionReference, Collection, Expansion
 from core.collections.tests.tests_filters import set_fhir_rules
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
@@ -939,6 +941,7 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
         for message, compose in (
                 ('compose.include: a compose includes at least one', {'inactive': False}),
                 ('compose.include: a compose includes at least one', {'include': [], 'inactive': False}),
+                ('compose.include: a compose includes at least one', {'include': None, 'inactive': False}),
                 ('compose.inactive: it must be a boolean', {'include': include, 'inactive': 'false'}),
                 ('compose.inactive: it must be a boolean', {'include': include, 'inactive': 'yes'}),
         ):
@@ -989,6 +992,27 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
                 'resourceType': 'ValueSet', 'id': 'vs', 'url': 'http://example.org/vs', 'version': version,
                 'status': 'active', 'name': 'vs', 'compose': compose
             }, HTTP_AUTHORIZATION='Token ' + self.user.get_token(), format='json')
+
+    def test_an_update_reads_head_s_references_and_saves_the_changed_ones_in_a_fixed_number_of_statements(self):
+        """However many listed codes it changes: their displays are saved together, and each reference is read once"""
+        system = self.source.canonical_url
+        queries = []
+        for codes in (['A'], ['A', 'B', 'C']):
+            with self.subTest(codes):
+                Collection.objects.filter(user=self.user, mnemonic='vs').delete()
+                self.assertEqual(self.write({'include': [{'system': system, 'concept': [
+                    {'code': code, 'display': code} for code in codes]}]}).status_code, 201)
+                with patch.object(Expansion, 'queue_rebuild', autospec=True, return_value=None), \
+                        CaptureQueriesContext(connection) as context:
+                    head = Collection.objects.get(user=self.user, mnemonic='vs', version='HEAD')
+                    self.assertEqual(ValueSetDetailSerializer.update_references(head, [
+                        CollectionReference(expression=reference.expression, include=True, display=f'{code} again',
+                                            valueset=reference.valueset, concept_details=reference.concept_details)
+                        for code, reference in zip(codes, head.references.order_by('id'))]), ([], []))
+                queries.append(len(context.captured_queries))
+                self.assertEqual(sorted(head.references.values_list('display', flat=True)),
+                                 [f'{code} again' for code in codes])
+        self.assertEqual(queries[0], queries[1])
 
     def test_an_update_whose_id_names_another_value_set_is_refused(self):
         """As a CodeSystem's or ConceptMap's is: HEAD keeps its own id, so the update would be read as this one's"""

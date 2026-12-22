@@ -19,11 +19,7 @@ def compose_errors(compose):
     """
     if not isinstance(compose, dict):
         return ['compose: it must be an object.']
-    errors = modifier_errors('compose', compose)
-    if 'inactive' in compose and not isinstance(compose['inactive'], bool):
-        errors.append('compose.inactive: it must be a boolean.')
-    if isinstance(compose.get('include', []), list) and not compose.get('include'):
-        errors.append('compose.include: a compose includes at least one code system or value set.')
+    errors = modifier_errors('compose', compose) + own_errors(compose)
     for element in ('include', 'exclude'):
         items = compose.get(element) or []
         if not isinstance(items, list):
@@ -54,6 +50,16 @@ def compose_errors(compose):
                     errors.append(
                         f"{path}.filter[{position}]: the filter on '{get(entry, 'property')}' "
                         f"({get(entry, 'op')}) has no value.")
+    return errors
+
+
+def own_errors(compose):
+    """The compose's own: an inactive that isn't a boolean, and no include (none, null or empty)"""
+    errors = []
+    if 'inactive' in compose and not isinstance(compose['inactive'], bool):
+        errors.append('compose.inactive: it must be a boolean.')
+    if not compose.get('include'):
+        errors.append('compose.include: a compose includes at least one code system or value set.')
     return errors
 
 
