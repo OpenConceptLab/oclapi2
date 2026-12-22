@@ -2,9 +2,9 @@
 OperationOutcome for the FHIR API: typed errors, and the exception handler that answers every error a FHIR view
 raises with an OperationOutcome.
 
-Every issue carries a tx-issue-type coding, as FHIRsmith and tx.fhir.org do, so clients and the parity suite can
-compare errors by kind rather than by wording. No FHIR response is a 5xx: an error OCL can't attribute to the
-request is answered with a 422 and the issue code `exception`, logged at ERROR and sent to Errbit
+Every issue carries a tx-issue-type coding, as the HL7 Terminology Ecosystem IG's test cases expect, so clients and
+the parity suite can compare errors by kind rather than by wording. No FHIR response is a 5xx: an error OCL can't
+attribute to the request is answered with a 422 and the issue code `exception`, logged at ERROR and sent to Errbit
 (report_server_error), so monitoring still counts it.
 """
 import logging
@@ -25,8 +25,8 @@ logger = logging.getLogger('oclapi')
 TX_ISSUE_TYPE_SYSTEM = 'http://hl7.org/fhir/tools/CodeSystem/tx-issue-type'
 MESSAGE_ID_EXTENSION = 'http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id'
 
-# The tx-issue-type of an issue that names none, by its FHIR issue type. This is FHIRsmith's table
-# (tx/library/operation-outcome.js), plus `throttled`; every other issue type gets `invalid-data`, as there.
+# The tx-issue-type of an issue that names none, by its FHIR issue type; every other issue type gets
+# `invalid-data`.
 DEFAULT_TX_ISSUE_TYPES = {
     'not-found': 'not-found',
     'code-invalid': 'invalid-code',

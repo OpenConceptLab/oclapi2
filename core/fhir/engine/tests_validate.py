@@ -586,23 +586,26 @@ class ValidateValueSetTest(OCLTestCase):
             self.assertTrue(answer['result'])
             self.assertEqual(kinds(answer), [('warning', 'invalid-code', 'UNKNOWN_CODE_IN_FRAGMENT', ('Coding.code',))])
 
-    def test_a_global_supplement_of_the_code_system_is_refused_whatever_version_the_coding_gives(self):
+    def test_a_global_supplement_of_another_release_leaves_the_coding_s_version_as_it_was(self):
         supplement = code_system('version-de', [{'code': 'code1', 'designation': [
             {'language': 'de', 'value': 'Code eins'}]}], version='1', content='supplement',
             supplements=f'{VERSION}|1.2.0', extension=[{
                 'url': 'http://hl7.org/fhir/StructureDefinition/codesystem-supplement-global', 'valueBoolean': True}])
-        error = self.failure(VERSION_SUITE + [supplement], ('url', VS_VERSION_N['url']),
-                             ('coding', coding(VERSION, 'code1', version='1.x.x')))
-        self.assertEqual(error.status_code // 100, 4)
+        without = self.validate(VERSION_SUITE, ('url', VS_VERSION_N['url']),
+                                ('coding', coding(VERSION, 'code1', version='1.x.x')))
+        answer = self.validate(VERSION_SUITE + [supplement], ('url', VS_VERSION_N['url']),
+                               ('coding', coding(VERSION, 'code1', version='1.x.x')))
+        self.assertEqual(answer, without)
 
-    def test_a_global_supplement_of_a_release_the_coding_was_weighed_against_is_refused(self):
+    def test_a_global_supplement_s_display_picks_the_release_it_supplements(self):
         supplement = code_system('overload-de', [{'code': 'code1', 'designation': [
             {'language': 'de', 'value': 'Code eins'}]}], version='1', content='supplement',
             supplements=f'{OVERLOAD}|1.0.0', extension=[{
                 'url': 'http://hl7.org/fhir/StructureDefinition/codesystem-supplement-global', 'valueBoolean': True}])
-        error = self.failure([CS_OVERLOAD_1, CS_OVERLOAD_2, VS_OVERLOAD_ALL, supplement],
-                             ('url', VS_OVERLOAD_ALL['url']), ('coding', coding(OVERLOAD, 'code1', 'Code eins')))
-        self.assertEqual(error.status_code // 100, 4)
+        answer = self.validate([CS_OVERLOAD_1, CS_OVERLOAD_2, VS_OVERLOAD_ALL, supplement],
+                               ('url', VS_OVERLOAD_ALL['url']), ('coding', coding(OVERLOAD, 'code1', 'Code eins')),
+                               ('displayLanguage', 'de'))
+        self.assertEqual((answer['result'], answer['version'], answer['display']), (True, '1.0.0', 'Code eins'))
 
     def test_a_global_supplement_of_a_release_the_coding_does_not_name_does_not_refuse_it(self):
         supplement = code_system('overload-de', [{'code': 'code1', 'designation': [
@@ -816,9 +819,10 @@ class ValidateCodeSystemTest(OCLTestCase):
 
 
 class ImportedSupplementTest(OCLTestCase):
-    """A supplement a value set names (valueset-supplement) would be used when it's imported, too."""
+    """A supplement a value set names (valueset-supplement) applies to its own evaluation when it's imported, and one
+    it can't find is an error, never ignored."""
 
-    def test_a_supplement_an_imported_value_set_names_is_refused(self):
+    def test_a_supplement_an_imported_value_set_names_must_be_found(self):
         supplement = {'resourceType': 'CodeSystem', 'url': f'{TEST}/CodeSystem/simple-supplement', 'version': '1',
                       'status': 'active', 'content': 'supplement', 'supplements': SIMPLE,
                       'concept': [{'code': 'code1', 'designation': [{'language': 'de', 'value': 'Anzeige 1'}]}]}
@@ -828,11 +832,10 @@ class ImportedSupplementTest(OCLTestCase):
                  'compose': {'include': [{'system': SIMPLE}]}}
         parent = {'resourceType': 'ValueSet', 'url': f'{TEST}/ValueSet/parent', 'status': 'active',
                   'compose': {'include': [{'valueSet': [child['url']]}]}}
-        with self.assertRaises(outcomes.FhirError) as raised:
-            run(validate_value_set, [CS_SIMPLE, supplement, child, parent], ('url', parent['url']),
-                ('system', SIMPLE), ('code', 'code1'))
-        self.assertEqual(raised.exception.issue.code, 'not-supported')
-        without = {**child, 'extension': []}
-        answer = run(validate_value_set, [CS_SIMPLE, supplement, without, parent], ('url', parent['url']),
+        answer = run(validate_value_set, [CS_SIMPLE, supplement, child, parent], ('url', parent['url']),
                      ('system', SIMPLE), ('code', 'code1'))
         self.assertIs(answer['result'], True)
+        with self.assertRaises(outcomes.FhirError) as raised:
+            run(validate_value_set, [CS_SIMPLE, child, parent], ('url', parent['url']),
+                ('system', SIMPLE), ('code', 'code1'))
+        self.assertEqual(raised.exception.issue.message_id, 'VALUESET_SUPPLEMENT_MISSING')

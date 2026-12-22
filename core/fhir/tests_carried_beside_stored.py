@@ -156,6 +156,24 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
         refused = self.call('ValueSet', '$expand', expand + carried(importing, supplement(SIMPLE)))
         self.assertEqual(refused.status_code // 100, 4, refused.data)
         self.assertIn("supplements yet", str(refused.data))
+        # pinned: refused only for the release the stored expansion's members are in (v2)
+        refused = self.call('ValueSet', '$expand', expand + carried(importing, supplement(f'{SIMPLE}|v2')))
+        self.assertIn("supplements yet", str(refused.data))
+        answered = self.call('ValueSet', '$expand', expand + carried(importing, supplement(f'{SIMPLE}|v1')))
+        self.assertEqual(answered.status_code, 200, answered.data)
+        nameless = {key: value for key, value in supplement(SIMPLE).items() if key != 'url'}  # global, with no url
+        refused = self.call('ValueSet', '$expand', expand + carried(importing, nameless))
+        self.assertIn("supplements yet", str(refused.data))
+        nameless['extension'] = [{'url': GLOBAL_SUPPLEMENT, 'valueBoolean': False}, *nameless['extension']]
+        refused = self.call('ValueSet', '$expand', expand + carried(importing, nameless))  # any that says global
+        self.assertIn("supplements yet", str(refused.data))
+        validate = [{'name': 'url', 'valueUri': CARRIED_VS},
+                    {'name': 'coding', 'valueCoding': {'system': SIMPLE, 'code': 'code2'}}]
+        answered = self.call('ValueSet', '$validate-code', validate + carried(importing, supplement(OTHER)))
+        self.assertIn({'name': 'result', 'valueBoolean': True}, answered.data['parameter'])
+        refused = self.call('ValueSet', '$validate-code', validate + carried(importing, supplement(SIMPLE)))
+        self.assertEqual(refused.status_code // 100, 4, refused.data)
+        self.assertIn("supplements yet", str(refused.data))
 
     def test_a_stored_value_set_as_a_carried_map_s_scope(self):
         concept_map = {
@@ -279,6 +297,24 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
         renamed = 'http://example.org/fhir/CodeSystem/simple-renamed'
         Source.objects.filter(id=self.v2.id).update(canonical_url=renamed)  # the release its members are reported in
         self.assertTrue(provider.holds_system(renamed))
+
+    def test_a_pin_names_a_release_with_no_canonical_of_its_own_by_its_repository_s(self):
+        """A release written before its HEAD had a canonical (core.sources.supplements.canonical_of)"""
+        provider = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
+        for canonical, held in ((SIMPLE, True), (None, True), ('', True), (OTHER, False)):
+            Source.objects.filter(id=self.v2.id).update(canonical_url=canonical)
+            with self.subTest(canonical):
+                self.assertEqual(provider.holds_system(SIMPLE, 'v2'), held)
+                self.assertFalse(provider.holds_system(SIMPLE, 'v1'))
+
+    def test_a_deleted_release_is_no_release_a_member_is_in(self):
+        provider = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
+        for canonical in (SIMPLE, None):
+            Source.objects.filter(id=self.v2.id).update(canonical_url=canonical, is_active=True)
+            with self.subTest(canonical):
+                self.assertTrue(provider.holds_system(SIMPLE, 'v2'))
+                Source.objects.filter(id=self.v2.id).update(is_active=False)
+                self.assertFalse(provider.holds_system(SIMPLE, 'v2'))
 
     def test_a_code_with_no_system_is_undecided_by_a_stored_scope(self):
         concept_map = {'resourceType': 'ConceptMap', 'url': MAP, 'version': '1', 'status': 'active',

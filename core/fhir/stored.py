@@ -19,6 +19,8 @@ import time
 from django.conf import settings
 from django.db.models import Exists, F, OuterRef, Q
 
+from core.common.constants import HEAD
+from core.common.utils import version_matches
 from core.common.fhir_helpers import bcp47
 from core.collections.models import Expansion
 from core.concepts.models import Concept, in_order
@@ -287,22 +289,39 @@ class StoredValueSet:
         expander.inputs, expander.value_set, expander.resolver = Inputs(FhirParameters()), version, self.resolver
         expander.inputs.active_only, expander.inputs.filter = active_only, None
         expander.inputs.language, expander.inputs.designations = language, designations
+        expander.ignoring_case, expander.lists_details = set(), False  # what with_listed reads, never here
         expander.expansion = stored_expansion(version, self.resolver) if served else \
             Expansion.objects.filter(uri=version.expansion_uri).first()
         return expander
 
-    def holds_system(self, url):
+    def holds_system(self, url, version=None):
         """Whether its stored expansion has a member of the code system with this canonical, its repository's or that
-        of a release holding it that the caller is shown (one query; any release counts)."""
+        of a release holding it that the caller is shown (one query; any release counts); with `version` (a version or
+        a wildcard, as a supplement pins one), a member in a release it names, one with no canonical of its own going by
+        its repository's (core.sources.supplements.canonical_of)."""
         if not self.collection_version.expansion_uri:
             return False
         expander = self.expander(served=False)
         if expander.expansion is None:
             return False
-        shown = Concept.sources.through.objects.filter(
-            concept_id=OuterRef('id'), source__canonical_url=url,
-            source_id__in=self.resolver.viewable_rows(Source).values('id'))
-        return expander.members().filter(Q(parent__canonical_url=url) | Exists(shown)).exists()
+        shown = Concept.sources.through.objects.filter(  # (a deleted release is one nobody is shown)
+            source_id__in=self.resolver.viewable_rows(Source).filter(is_active=True).values('id'))
+        named = Q(source__canonical_url=url)
+        if version:
+            unnamed = Q(source__canonical_url__isnull=True) | Q(source__canonical_url='')
+            links = shown.filter(named | (unnamed & Q(concept__parent__canonical_url=url))).exclude(
+                source__version=HEAD)
+            members = expander.members()
+            # a versioned-object member no live release holds is reported in one that holds another of its versions
+            roots = members.filter(id=F('versioned_object_id')).exclude(
+                Exists(shown.filter(source__released=True, source__retired=False, concept_id=OuterRef('id')).exclude(
+                    source__version=HEAD)))
+            return any(version_matches(version, release) for held in (
+                links.filter(concept_id__in=members.values('id')),
+                links.filter(concept__versioned_object_id__in=roots.values('id'), concept__is_active=True))
+                       for release in held.values_list('source__version', flat=True).distinct())
+        return expander.members().filter(
+            Q(parent__canonical_url=url) | Exists(shown.filter(named, concept_id=OuterRef('id')))).exists()
 
     def systems_for_code(self, code):
         """The code systems of its members with this code, named as its stored expansion names them (the release

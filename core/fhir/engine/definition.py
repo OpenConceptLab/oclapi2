@@ -10,9 +10,11 @@ report about the definition, and the IG's checks of it:
   code system or version, a supplement, content not present), as a core.fhir.engine.context.CodeSystemResolution
   words it. Its listed codes (with the value set's own display, designations and extensions for each), its filters,
   the value sets it imports (carried, built in or contained, read the same way; one OCL stores, by its row).
-- Checked as it's read, as the IG makes an error of them (vs-invalid, before anything is evaluated): an unknown
-  modifierExtension on an include, exclude or filter; a filter with no value; codes or filters with no code system
-  (FHIR R4's vsd-2); an import of itself, directly or through others (one reached by two routes is read once).
+- Checked as it's read, as the IG makes an error of them (vs-invalid, before anything is evaluated), by OCL's own
+  compose check (core.value_sets.compose, which a ValueSet write refuses with too): codes or filters with no code
+  system (FHIR R4's vsd-2); an unknown modifierExtension on the compose, an include, exclude, listed code, designation
+  or filter; a filter with no value; codes and filters together (vsd-3); and an import of itself, directly or through
+  others (one reached by two routes is read once).
 - An import that can't be found is reported (missing_imports, issues), with default-valueset-version's version when it
   named it.
 - What it used: the code system versions its includes (and those of the value sets it imports) resolve to, the value
@@ -44,6 +46,7 @@ from core.fhir.engine.resources import is_absolute_url
 from core.fhir.workspace.readers import Readers, readers_of
 from core.fhir.workspace.workspace import stored_forms
 from core.sources.models import Source
+from core.value_sets.compose import MODIFIER, NO_SYSTEM, NO_VALUE, item_problems, modifier_problems
 
 ValueSetInfo = namedtuple('ValueSetInfo', 'url version status experimental standards_status')
 STANDARDS_STATUS = 'http://hl7.org/fhir/StructureDefinition/structuredefinition-standards-status'
@@ -58,20 +61,41 @@ def refused(key, expression=None, **values):
     return messages.issue('error', 'invalid', 'vs-invalid', key, expression=expression, **values)
 
 
+# The kinds of compose problem the IG's checks report first, in order (core.value_sets.compose)
+FIRST_REPORTED = (NO_SYSTEM, MODIFIER, NO_VALUE)
+
+
 def check_definition(path, item):
-    """An include or exclude the IG makes an error of: an unknown modifier extension on it or on a filter; a filter
-    with no value; codes or filters with no code system (FHIR R4's vsd-2: what they'd select from is undefined)."""
-    filters = item.get('filter') or []
-    if (filters or item.get('concept')) and not item.get('system'):
+    """
+    An include or exclude the IG makes an error of, as OCL's own compose check finds it when a value set is written
+    (core.value_sets.compose.item_problems): one check for both. Raised: codes or filters with no code system (FHIR R4's
+    vsd-2: what they'd select from is undefined), else an unknown modifier extension (on it, a listed code, a
+    designation or a filter), else a filter with no value, else the first other problem (codes and filters together,
+    vsd-3; a listed code with no code).
+    """
+    raise_first(path, item, item_problems(path, item))
+
+
+def check_compose(compose):
+    """A carried value set's compose itself, as OCL's compose check finds it: an unknown modifier extension on it"""
+    raise_first('ValueSet.compose', compose, modifier_problems('ValueSet.compose', compose))
+
+
+def raise_first(path, item, problems):
+    """The IG's issue for the first problem found of the first kind it reports (FIRST_REPORTED), if any"""
+    if not problems:
+        return
+    problem = min(problems, key=lambda found: FIRST_REPORTED.index(found.kind) if found.kind in FIRST_REPORTED else len(
+        FIRST_REPORTED))
+    if problem.kind == NO_SYSTEM:
         raise refused('codes_need_system', path, part=path)
-    for where, element in [(path, item), *((f'{path}.filter[{index}]', entry) for index, entry in enumerate(filters))]:
-        for extension in element.get('modifierExtension') or []:
-            raise messages.issue('error', 'business-rule', 'vs-invalid', 'VALUESET_MODIFIER_EXTENSION_UNKNOWN',
-                                 expression=where, url=extension.get('url'))
-    for index, entry in enumerate(filters):
-        if not entry.get('value'):
-            raise refused('UNABLE_TO_HANDLE_SYSTEM_FILTER_WITH_NO_VALUE', f'{path}.filter[{index}]',
-                          system=item.get('system'), property=entry.get('property'), op=entry.get('op'))
+    if problem.kind == MODIFIER:
+        raise messages.issue('error', 'business-rule', 'vs-invalid', 'VALUESET_MODIFIER_EXTENSION_UNKNOWN',
+                             expression=problem.path, url=problem.values['url'])
+    if problem.kind == NO_VALUE:
+        raise refused('UNABLE_TO_HANDLE_SYSTEM_FILTER_WITH_NO_VALUE', problem.path, system=item.get('system'),
+                      property=problem.values['property'], op=problem.values['op'])
+    raise refused('compose_invalid', problem.path, error=problem.message)
 
 
 def concept_reader(context, workspace, row, url):
@@ -149,12 +173,13 @@ def code_system_resolution(context, workspace, system, version=None, rules=True)
 
 def located(workspace, resolution, code):
     """The concept a code system resolution's reader has for a code, when OCL's rows of a carried code system have the
-    code (has_code); None otherwise."""
+    code (has_code); else a code in one of its reserved code spaces that no concept defines (CodeSystemProvider
+    .reserved); None otherwise."""
     row = getattr(resolution, 'source_version', None)
-    if row is not None and workspace.carried_resource(row) is not None and \
-            not has_code(workspace, row, code, resolution.provider):
-        return None
-    return resolution.provider.locate(code)
+    provider = resolution.provider
+    found = None if row is not None and workspace.carried_resource(row) is not None and \
+        not has_code(workspace, row, code, provider) else provider.locate(code)
+    return found if found is not None else provider.reserved(code)
 
 
 def has_code(workspace, version, code, provider=None):
@@ -292,6 +317,7 @@ class Definition:  # pylint: disable=too-many-instance-attributes
         self.own_issues = Issues()
         self.own_missing = []  # (url, version, whether default-valueset-version named it)
         compose = self.data.get('compose') if isinstance(self.data.get('compose'), dict) else {}
+        check_compose(compose)
         self.inactive_left_out = compose.get('inactive') is False
         self.versions_match = next((str(value).lower() for name, value in value_set_parameters(value_set)
                                     if name == 'versionsMatch'), None)
