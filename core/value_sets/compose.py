@@ -54,12 +54,17 @@ def compose_errors(compose):
 
 
 def own_errors(compose):
-    """The compose's own: an inactive that isn't a boolean, and no include (none, null or empty)"""
+    """The compose's own: an inactive that isn't a boolean; no include (none, null or empty), or an include that names
+    neither a code system nor a value set (FHIR R4's vsd-1), which would select nothing"""
     errors = []
     if 'inactive' in compose and not isinstance(compose['inactive'], bool):
         errors.append('compose.inactive: it must be a boolean.')
-    if not compose.get('include'):
+    includes = compose.get('include')
+    if not includes:
         errors.append('compose.include: a compose includes at least one code system or value set.')
+    for index, item in enumerate(includes if isinstance(includes, list) else []):
+        if isinstance(item, dict) and not item.get('system') and not item.get('valueSet'):
+            errors.append(f'compose.include[{index}]: it names a code system (system) or value sets (valueSet).')
     return errors
 
 

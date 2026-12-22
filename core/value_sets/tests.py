@@ -942,6 +942,8 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
                 ('compose.include: a compose includes at least one', {'inactive': False}),
                 ('compose.include: a compose includes at least one', {'include': [], 'inactive': False}),
                 ('compose.include: a compose includes at least one', {'include': None, 'inactive': False}),
+                ('compose.include[0]: it names a code system (system) or value sets', {'include': [{}]}),
+                ('compose.include[0]: it names a code system (system) or value sets', {'include': [{'valueSet': []}]}),
                 ('compose.inactive: it must be a boolean', {'include': include, 'inactive': 'false'}),
                 ('compose.inactive: it must be a boolean', {'include': include, 'inactive': 'yes'}),
         ):
