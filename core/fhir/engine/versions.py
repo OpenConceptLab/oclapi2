@@ -9,16 +9,19 @@ Version strings: which versions a version names, and which of several versions i
 - The newest is by the resource's versionAlgorithm (FHIR R5's version-algorithm codes): semver (semver.org 2.0.0,
   pre-releases before their release, build metadata ignored), integer, date (ISO 8601: year, month, day), alpha (as
   text) and natural (runs of digits compared as numbers). Without one, or with one a version doesn't fit, semver when
-  both versions are semver, else natural.
+  both versions are semver, else natural. Digits are 0 to 9 (any other, ² say, is text), as many as a version has:
+  they're read as Decimals, as int() refuses more than 4,300.
 """
 import re
+from decimal import Decimal
 from functools import cmp_to_key
 
 WILDCARDS = frozenset(('x', 'X', '*'))
 SEMVER = re.compile(r'^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)'
-                    r'(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$')
-DATE = re.compile(r'^\d{4}(-\d{2}(-\d{2})?)?$')
-INTEGER = re.compile(r'^-?\d+$')
+                    r'(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$', re.ASCII)
+DATE = re.compile(r'^\d{4}(-\d{2}(-\d{2})?)?$', re.ASCII)
+INTEGER = re.compile(r'^-?\d+$', re.ASCII)
+DIGITS = re.compile(r'(\d+)', re.ASCII)
 
 
 def is_wildcard(spec):
@@ -46,19 +49,19 @@ def semver_key(version):
         return None
     major, minor, patch, pre = found.groups()
     if pre is None:
-        return int(major), int(minor), int(patch), (1,)
-    identifiers = tuple((0, int(part)) if part.isdigit() else (1, part) for part in pre.split('.'))
-    return int(major), int(minor), int(patch), (0, identifiers)
+        return Decimal(major), Decimal(minor), Decimal(patch), (1,)
+    identifiers = tuple((0, Decimal(part)) if part.isdigit() else (1, part) for part in pre.split('.'))
+    return Decimal(major), Decimal(minor), Decimal(patch), (0, identifiers)
 
 
 def natural_key(version):
     """Runs of digits as numbers, the rest as text."""
-    return tuple((0, int(part)) if part.isdigit() else (1, part) for part in re.split(r'(\d+)', version))
+    return tuple((0, Decimal(part)) if index % 2 else (1, part) for index, part in enumerate(DIGITS.split(version)))
 
 
 KEYS = {  # each algorithm's sort key, None for a version it doesn't fit
     'semver': semver_key,
-    'integer': lambda version: int(version) if INTEGER.match(version) else None,
+    'integer': lambda version: Decimal(version) if INTEGER.match(version) else None,
     'date': lambda version: version if DATE.match(version) else None,
     'alpha': lambda version: version,
     'natural': natural_key,

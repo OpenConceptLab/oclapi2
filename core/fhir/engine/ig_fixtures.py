@@ -1,6 +1,6 @@
 """
 Terminology resources for the engine's tests, written from the HL7 Terminology Ecosystem IG's test resources
-(hl7.fhir.uv.tx-ecosystem, CC0), trimmed to what the tests read. Each crew adds the ones its tests need in a section
+(hl7.fhir.uv.tx-ecosystem, CC0), trimmed to what the tests read. Each operation's tests keep theirs in a section
 of its own. Functions return fresh copies, so a test can change one.
 """
 import copy
@@ -19,7 +19,7 @@ def fresh(function):
     return copied
 
 
-# --- fhir-clean-core: code systems ---
+# --- code systems ---
 @fresh
 def simple():
     """simple/codesystem-simple.json: a hierarchy by nesting, a code property, status and notSelectable."""
@@ -153,7 +153,7 @@ def display_languages(variant='en'):
     return resource
 
 
-# --- fhir-clean-validate: $validate-code ---
+# --- $validate-code ---
 @fresh
 def inactive():
     """inactive/codesystem-inactive.json: an active code, one the inactive property marks, one with status retired."""
@@ -203,7 +203,7 @@ def overload(version='1.0.0'):
                         {'code': 'code3', 'display': 'Display 3'}]}
 
 
-# --- fhir-clean-ops: $expand, $lookup, $subsumes and $translate ---
+# --- $expand, $lookup, $subsumes and $translate ---
 SD = 'http://hl7.org/fhir/StructureDefinition'
 ELEMENT_COMMENT = 'http://hl7.org/fhir/6.0/StructureDefinition/extension-ConceptMap.group.element.comment'
 
