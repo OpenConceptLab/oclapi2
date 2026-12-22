@@ -401,6 +401,20 @@ class OrganizationDetailViewTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 204)
         self.assertFalse(Organization.objects.filter(mnemonic=self.org.mnemonic).exists())
 
+    @patch('core.common.tasks.ERRBIT_LOGGER')
+    def test_delete_400_inline_when_the_delete_fails(self, errbit_mock):
+        with patch.object(Organization, 'delete', side_effect=OperationalError('boom')):
+            response = self.client.delete(
+                f'/orgs/{self.org.mnemonic}/?inline=true',
+                HTTP_AUTHORIZATION='Token ' + self.user.get_token(),
+                format='json'
+            )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data, {'detail': 'Could not delete Organization.'})
+        self.assertTrue(Organization.objects.filter(mnemonic=self.org.mnemonic).exists())
+        errbit_mock.log.assert_called_once()
+
 
 class OrganizationUserListViewTest(OCLAPITestCase):
     def test_get_200(self):

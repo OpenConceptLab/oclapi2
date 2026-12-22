@@ -425,7 +425,22 @@ class SlowRequestLogMiddlewareTest(SimpleTestCase):
         self.assertEqual(record, {
             'event': 'slow_request', 'view': 'SourceVersionMappedSourcesListView',
             'route': 'orgs/<str:org>/sources/<str:source>/<str:version>/mapped-sources/', 'method': 'GET',
-            'status': 503})
+            'status': 503, 'client': None})
+
+    @override_settings(SLOW_REQUEST_LOG_MS=1)
+    def test_a_slow_request_names_its_client_app(self):
+        """A metric filter counts the Mapper's reads apart from TBv3's reads of the same view."""
+        for header, client in [('oclmap/1.4.0', 'oclmap/1.4.0'), (' oclweb3/2.1.5 ', 'oclweb3/2.1.5'), ('', None)]:
+            with self.subTest(header=header):
+                records = self.records(RequestFactory().get(self.path, HTTP_X_OCL_CLIENT=header), delay=0.01)
+
+                self.assertEqual([record['client'] for record in records], [client])
+
+    @override_settings(SLOW_REQUEST_LOG_MS=1)
+    def test_a_long_client_header_is_cut(self):
+        records = self.records(RequestFactory().get(self.path, HTTP_X_OCL_CLIENT='x' * 500), delay=0.01)
+
+        self.assertEqual(records[0]['client'], 'x' * 64)
 
     @override_settings(SLOW_REQUEST_LOG_MS=1)
     def test_logs_no_value_from_the_path(self):
