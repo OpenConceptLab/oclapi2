@@ -36,6 +36,11 @@ class CloudStorageServiceInterface:
         Checks if key (object) exists
         """
 
+    def last_modified(self, key):
+        """
+        When the object at key was last written, or None if it can't be read
+        """
+
     def has_path(self, prefix='/', delimiter='/', key_pattern=None):
         """
         Checks if path exists

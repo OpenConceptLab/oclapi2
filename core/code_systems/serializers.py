@@ -378,6 +378,8 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
 
         user = self.context['request'].user
         version = source.version  # remember version if set
+        if self.refuses_version_id('0.1' if version == HEAD else version):
+            return source
         source.version = HEAD
         errors = Source.persist_new(source, user)
         if errors:
@@ -415,6 +417,8 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         # Preserve version specific values
         source_version = source.version
         source_released = source.released
+        if self.refuses_version_id(source_version):
+            return instance
 
         user = self.context['request'].user
 

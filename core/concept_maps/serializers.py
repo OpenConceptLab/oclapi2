@@ -103,6 +103,11 @@ class ConceptMapDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         # Remove fields with 'None' value
         return OrderedDict([(key, rep[key]) for key in rep if rep[key] is not None])
 
+    @property
+    def holds_import_claim(self):
+        """Whether its version's copy of HEAD keeps the source from other imports (persist_new_version)"""
+        return bool(self.context.get('holds_import_claim'))
+
     def create(self, validated_data):
         mappings = validated_data.pop('mappings', [])
         uri = '/'.join([self.context['request'].path.rstrip('/'), validated_data['mnemonic']])
@@ -114,6 +119,8 @@ class ConceptMapDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
 
         user = self.context['request'].user
         version = source.version  # remember version if set
+        if self.refuses_version_id('0.1' if version == HEAD else version):
+            return source
         source.version = HEAD
         errors = Source.persist_new(source, user)
         if errors:
@@ -131,7 +138,7 @@ class ConceptMapDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         source.is_latest_version = True
 
         source.id = None  # pylint: disable=invalid-name
-        errors = Source.persist_new_version(source, user)
+        errors = Source.persist_new_version(source, user, holds_import_claim=self.holds_import_claim)
         self._errors.update(errors)
 
         return source
@@ -164,6 +171,8 @@ class ConceptMapDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         # Preserve version specific values
         source_version = source.version
         source_released = source.released
+        if self.refuses_version_id(source_version):
+            return instance
 
         user = self.context['request'].user
 
@@ -210,7 +219,7 @@ class ConceptMapDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         source.released = source_released
         source.is_latest_version = True
 
-        errors = Source.persist_new_version(source, user)
+        errors = Source.persist_new_version(source, user, holds_import_claim=self.holds_import_claim)
         self._errors.update(errors)
 
         return source
