@@ -207,6 +207,7 @@ SCHEMAS = {
                 'concept': items(fields({'code': CODE, 'display': STRING, 'designation': items(DESIGNATION),
                                          'extension': EXTENSIONS}, required=('code',))),
                 'filter': items(fields({'property': CODE, 'op': STRING, 'value': STRING,
+                                        '_op': fields({'extension': EXTENSIONS}),
                                         'modifierExtension': EXTENSIONS}, required=('property',))),
             })) for role in ('include', 'exclude')}})}),
     'ConceptMap': fields({
@@ -337,13 +338,15 @@ def concept_counts(resource):
 
 
 def with_contained(resources):
-    """The resources as given, and those they contain, however deep."""
-    pending = list(reversed(resources))
+    """The resources as given, and those they contain, however deep, each only as it's reached."""
+    pending = [iter(resources)]
     while pending:
-        resource = pending.pop()
-        if isinstance(resource, dict):
+        for resource in pending[-1]:
             yield resource
-            pending.extend(reversed(list_of(resource, 'contained')))
+            pending.append(iter(list_of(resource, 'contained')))
+            break
+        else:
+            pending.pop()
 
 
 def check_limits(resources, resource_limit, concept_limit, tick=no_check):
@@ -354,7 +357,7 @@ def check_limits(resources, resource_limit, concept_limit, tick=no_check):
         if number > resource_limit:
             raise TooManyResources(f'The request carries more than {resource_limit} terminology resources, contained '
                                    'ones included, too many to process.')
-        for count in concept_counts(resource):
+        for count in concept_counts(resource) if isinstance(resource, dict) else ():
             tick()
             total += count
             if total > concept_limit:
@@ -417,11 +420,12 @@ class TxResource:
         return self.text('supplements')
 
     def contained(self, reference):
-        """The resource a #id reference names: one this resource contains, else one its container does."""
+        """The value set a #id reference names (nothing else is referred to so): one this resource contains, else
+        one its container does. One of another type was neither counted nor checked as a value set."""
         if not isinstance(reference, str) or not reference.startswith('#'):
             return None
         for item in self.data.get('contained') or []:
-            if isinstance(item, dict) and item.get('id') == reference[1:]:
+            if isinstance(item, dict) and item.get('resourceType') == 'ValueSet' and item.get('id') == reference[1:]:
                 return TxResource(item, container=self)
         return self.container.contained(reference) if self.container else None
 
