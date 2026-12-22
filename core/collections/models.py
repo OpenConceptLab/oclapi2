@@ -3419,14 +3419,14 @@ class CollectionReference(models.Model):
             for resource_type, resources in (('concepts', self._concepts), ('mappings', self._mappings)):
                 # by the id the release holds it under, as a generated reference names it
                 releases.read_held(resources, resource_type == 'mappings')
-                for resource in resources:
+                # only what naming them reads: a large cascade needn't hold every full row
+                for resource in resources.only('id', 'versioned_object_id', 'mnemonic', 'uri', 'parent_id'):
                     version = releases.name_for(resource)
                     uri = releases.expression_for(resource, releases.code_for(resource, version, resource_type))
                     if uri != resource.uri:  # that id is the release's alone: name the release too
                         uri = f'/{version}/{resource_type}/'.join(uri.rsplit(f'/{resource_type}/', 1))
                     uris.append(uri)
-            uris = list(dict.fromkeys(uris))
-            return uris
+            return list(dict.fromkeys(uris))
         finally:
             if self.should_generate_multiple_references():
                 self.version, self.resource_version, self.expression = named

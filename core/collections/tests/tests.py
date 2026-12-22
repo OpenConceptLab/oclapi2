@@ -3114,7 +3114,7 @@ class CollectionReferenceTest(OCLTestCase):
                 head_expansion.concepts.clear()
 
     def test_an_exclusion_with_a_cascade_names_a_renamed_mapping_as_the_release_holds_it(self):
-        """So it leaves the expansion an inclusion with the same cascade put it in"""
+        """An exclusion names a renamed mapping by its id in the release, as the matching inclusion does"""
         _, _, concept, _, _, revision = self.release_holding_a_renamed_mapping()
         for transform in ('extensional', 'resourceVersions'):
             for locked in (False, True):
@@ -3137,7 +3137,11 @@ class CollectionReferenceTest(OCLTestCase):
                     self.assertEqual(errors, {})
                     self.assertFalse(head_expansion.mappings.exists())
                     self.assertFalse(head_expansion.concepts.exists())
-                    for reference in head.references.filter(include=False, reference_type='mappings'):
+                    excluded = head.references.filter(include=False, reference_type='mappings')
+                    # under a lock the exclusion keeps its cascade itself: no mapping reference of its own is saved
+                    self.assertEqual(
+                        list(excluded.values_list('code', flat=True)), [] if locked else ['renamed'])
+                    for reference in excluded:
                         self.assertIn('/mappings/renamed/', reference.expression)
 
     def test_an_exclusion_naming_an_older_release_saves_its_renamed_mapping_as_found_there(self):
