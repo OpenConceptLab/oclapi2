@@ -5159,7 +5159,7 @@ class MetadataToConceptsListViewTest(CapacityRedisMockMixin, OCLAPITestCase):
         self.assertEqual(scores, sorted(scores, reverse=True))
 
     def test_post_200_reranker_with_an_empty_encoder_model_uses_the_endpoint(self):
-        with override_settings(RERANKER_SERVICE_URL='http://reranker'), \
+        with override_settings(RERANKER_SERVICE_URL='http://reranker', RERANKER_SCORE_CACHE_SECONDS=0), \
                 patch.object(Reranker, '_get_encoder_state',
                              return_value={'encoder': None, 'predict_lock': threading.Lock()}), \
                 patch.object(Reranker, '_predict_with_service',
@@ -5376,7 +5376,7 @@ class RerankConceptsListViewTest(CapacityRedisMockMixin, OCLAPITestCase):
         self.assertEqual(response['Retry-After'], '30')
 
     def test_post_200_with_an_empty_encoder_model_uses_the_endpoint(self):
-        with override_settings(RERANKER_SERVICE_URL='http://reranker'), \
+        with override_settings(RERANKER_SERVICE_URL='http://reranker', RERANKER_SCORE_CACHE_SECONDS=0), \
                 patch.object(Reranker, '_get_encoder_state',
                              return_value={'encoder': None, 'predict_lock': threading.Lock()}), \
                 patch.object(Reranker, '_predict_with_service',
