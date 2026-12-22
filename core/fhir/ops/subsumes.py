@@ -138,7 +138,8 @@ def carried_outcome(parameters, resolver, systems, version, sides):  # pylint: d
     workspace; None for a request that carries no tx-resource ($subsumes has no inline code system), or none for that
     system, which the stored path answers. Every system named must be that one.
     """
-    if 'tx-resource' not in parameters or not engine.takes(parameters, resolver, 'CodeSystem', [s for s, _ in systems]):
+    if 'tx-resource' not in parameters or not within_search_timeout(
+            lambda: engine.takes(parameters, resolver, 'CodeSystem', [s for s, _ in systems]), SUBSUMPTION_TOO_COSTLY):
         return None
     engine.refuse_when_off(parameters)
     url = systems[0][0].partition('|')[0]

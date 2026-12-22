@@ -30,9 +30,9 @@ as_r4() writes it with R4's.
   imports) or a target code system would use is refused; a scope #id is the value set its ConceptMap contains.
 - Each target concept is checked against its code system: unknown, the match carries a note; known and complete, a
   code it doesn't define adds an error parameter naming the code (the match is still returned as the map states it).
-- result is true when some match maps to a concept by a relationship other than not-related-to; with no match at
-  all, a message says why. The same target is matched once. At most FHIR_TRANSLATE_MATCH_LIMIT matches are listed, as
-  the stored path lists them, and a message says when there are more.
+- result is true when some match maps to a concept by a relationship other than not-related-to, listed or not; with no
+  match at all, a message says why. The same target is matched once. At most FHIR_TRANSLATE_MATCH_LIMIT matches are
+  listed, as the stored path lists them, and a message says when there are more.
 - ConceptMaps that name value sets in place of codes (an element's or target's valueSet, an unmapped valueSet) are
   refused, as not supported, rather than read in part.
 """
@@ -90,9 +90,9 @@ def canonical_parts(value):
 
 
 def extension_value(element, url):
-    """The value of an element's first extension with this url, or None."""
+    """The text of an element's first extension with this url (a code or a string), or None."""
     return next((value for ext in element.get('extension') or [] if isinstance(ext, dict) and ext.get('url') == url
-                 for key, value in ext.items() if key.startswith('value')), None)
+                 for key, value in ext.items() if key in ('valueCode', 'valueString')), None)
 
 
 class MapView:
@@ -128,7 +128,9 @@ class MapView:
             for number, mapped in enumerate(element.get('target') or []):
                 if mapped.get('valueSet'):
                     self.refuse_value_sets(f'{path}.target[{number}]')
-                if mapped.get('equivalence') == NO_MAP or not (mapped.get('code') or mapped.get('equivalence')):
+                conditional = bool(mapped.get('code') and mapped.get('dependsOn'))  # refused where it would match
+                if mapped.get('equivalence') == NO_MAP and not conditional or \
+                        not (mapped.get('code') or mapped.get('equivalence')):
                     no_map = no_map or mapped.get('comment') or ''
                     continue
                 targets.append(Target(
@@ -255,7 +257,7 @@ def as_coding(system, code, display=None, version=None):
 
 
 class EnoughMatches(Exception):
-    """There are more matches than an answer lists (FHIR_TRANSLATE_MATCH_LIMIT)."""
+    """No later match can change the answer: it lists all it may (FHIR_TRANSLATE_MATCH_LIMIT), and result is true."""
 
 
 class Translation:  # pylint: disable=too-many-instance-attributes
@@ -266,6 +268,7 @@ class Translation:  # pylint: disable=too-many-instance-attributes
         self.matches, self.errors, self.used_maps, self.seen, self.matchers = [], [], [], set(), {}
         # what many matches ask about, worked out once: the scopes' value sets, and the target code systems
         self.scopes, self.targets = {}, {}
+        self.result, self.more = False, False  # whether some match maps to a concept; whether some aren't listed
 
     def in_scope(self, scope, system, code, version, container=None):  # pylint: disable=too-many-arguments
         """Whether a code is in the value set a scope names (value_set_reader)."""
@@ -377,10 +380,17 @@ class Translation:  # pylint: disable=too-many-instance-attributes
             *([{'name': 'sourceComment', 'valueString': comment}] if comment else [])])
 
     def matched(self, parts):
-        """One more match; EnoughMatches when that's one more than an answer lists."""
+        """Add a match, and return it; past those an answer lists, None: it counts towards result alone, and
+        EnoughMatches once that's true."""
+        self.result = self.result or any(
+            part['name'] == 'relationship' and part['valueCode'] != NOT_RELATED_TO for part in parts)
         if len(self.matches) >= settings.FHIR_TRANSLATE_MATCH_LIMIT:
-            raise EnoughMatches()
+            self.more = True
+            if self.result:
+                raise EnoughMatches()
+            return None
         self.matches.append({'name': 'match', 'part': parts})
+        return self.matches[-1]
 
     def add(self, group, origin, source, element, target):  # pylint: disable=too-many-arguments
         """One match: the target concept of the group's target system, from the source concept. In reverse the
@@ -410,10 +420,10 @@ class Translation:  # pylint: disable=too-many-instance-attributes
             {'name': 'sourceComment', 'valueString': element.comment} if element and element.comment else None,
             {'name': 'targetComment', 'valueString': target.comment} if target.comment else None,
         ]
-        self.matched([part for part in parts if part])
-        note = self.check_target(system, group.target_version, target.code)
+        match = self.matched([part for part in parts if part])
+        note = self.check_target(system, group.target_version, target.code) if match else None
         if note:
-            self.matches[-1]['part'].append(note)
+            match['part'].append(note)
 
     def check_target(self, system, version, code):
         """A note part when the target's code system is unknown; an error parameter when it doesn't define the code."""
@@ -435,16 +445,13 @@ class Translation:  # pylint: disable=too-many-instance-attributes
         return None
 
     def answer(self, views):
-        more = False
         try:
             self.translate_all(views)
         except EnoughMatches:
-            more = True
+            pass
         self.context.check_time()
-        result = any(part.get('name') == 'relationship' and part.get('valueCode') != NOT_RELATED_TO
-                     for match in self.matches for part in match['part'])
-        answer = [{'name': 'result', 'valueBoolean': result}]
-        if more:
+        answer = [{'name': 'result', 'valueBoolean': self.result}]
+        if self.more:
             answer.append({'name': 'message', 'valueString': messages.text(
                 'translate_more', limit=settings.FHIR_TRANSLATE_MATCH_LIMIT)})
         elif not self.matches:
