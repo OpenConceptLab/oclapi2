@@ -3,7 +3,7 @@ import importlib
 from django.apps import apps
 from django.contrib.auth.models import AnonymousUser
 from django.core.exceptions import ValidationError
-from django.db import connection
+from django.db import connection, OperationalError
 from mock import patch, Mock
 
 from core.collections.models import Collection, CollectionReference, Expansion
@@ -293,6 +293,19 @@ class OrganizationTest(OCLTestCase):
         self.assertEqual(CollectionReference.objects.count(), 0)
         self.assertEqual(Expansion.objects.count(), 0)
         delete_s3_objects_mock.assert_called()
+
+    @patch('core.common.tasks.ERRBIT_LOGGER')
+    def test_delete_organization_task_failure_reaches_errbit(self, errbit_mock):
+        org = OrganizationFactory()
+        error = OperationalError('boom')
+
+        with patch.object(Organization, 'delete', side_effect=error), \
+                self.assertLogs('core.common.tasks', 'ERROR') as logs:
+            self.assertFalse(delete_organization(org.id))
+
+        errbit_mock.log.assert_called_once_with(error)
+        self.assertIn(org.mnemonic, logs.output[0])
+        self.assertIsNone(delete_organization(0))
 
     def test_logo_url(self):
         self.assertIsNone(Organization(logo_path=None).logo_url)

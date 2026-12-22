@@ -401,7 +401,7 @@ class ConceptDocument(Document):
         if needs_vectors(instance.parent, versions_match_algorithms):
             self.add_vectors(data, instance, name, preferred_locale, synonyms)
 
-        expansions = list(instance.expansion_set.only('mnemonic', 'uri'))
+        expansions = list(instance.expansion_set.filter(is_active=True).only('mnemonic', 'uri'))
         data['expansion'] = [e.mnemonic for e in expansions]
         data['expansion_url'] = [e.uri for e in expansions]
         data['collection_version'] = list({e.collection_version_name for e in expansions})
