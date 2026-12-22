@@ -132,6 +132,7 @@ RESERVED_VERSION_IDS = frozenset((
     'atom', 'client-configs', 'concepts', 'expansions', 'extras', 'filters', 'hierarchy', LATEST, 'logo',
     'mapped-sources', 'mappings', 'properties', 'references', 'summary', 'versions'))
 VERSION_ID_IS_RESERVED = "'{}' can't be a version id: it is a route under the repository's URL."
+VERSION_ID_CANNOT_CHANGE = "A version's id can't be changed."
 VERSION_HEADER = 'X-OCL-API-VERSION'
 REQUEST_USER_HEADER = 'X-OCL-REQUEST-USER'
 RESPONSE_TIME_HEADER = 'X-OCL-RESPONSE-TIME'

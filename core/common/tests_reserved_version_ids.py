@@ -1,17 +1,21 @@
 """
 Tests for the version ids a repository version can't take: the literal routes after a repository's URL. A version
-named so would be read as that route (search indexes a collection version named concepts as its HEAD).
+named so would be read as that route (search indexes a collection version named concepts as its HEAD). A version's id
+is fixed once made, so an edit can't change it to one either.
 """
+from mock import patch, Mock
+
 from core.collections.models import Collection
-from core.collections.tests.factories import OrganizationCollectionFactory
+from core.collections.tests.factories import OrganizationCollectionFactory, UserCollectionFactory
 from core.collections.urls import urlpatterns as collection_routes
-from core.common.constants import RESERVED_VERSION_IDS, HEAD, VERSION_ID_IS_RESERVED
+from core.common.constants import RESERVED_VERSION_IDS, HEAD, VERSION_ID_IS_RESERVED, VERSION_ID_CANNOT_CHANGE
 from core.common.tests import OCLAPITestCase
 from core.common.utils import to_parent_kwargs_from_uri
 from core.sources.models import Source
-from core.sources.tests.factories import OrganizationSourceFactory
+from core.sources.tests.factories import OrganizationSourceFactory, UserSourceFactory
 from core.sources.urls import urlpatterns as source_routes
 from core.users.models import UserProfile
+from core.users.tests.factories import UserProfileFactory
 
 
 class ReservedVersionIdsTest(OCLAPITestCase):
@@ -58,28 +62,8 @@ class ReservedVersionIdsTest(OCLAPITestCase):
         self.assertEqual(Collection.objects.filter(mnemonic=self.collection.mnemonic).count(), 5)
         self.assertEqual(Source.objects.filter(mnemonic=self.source.mnemonic).count(), 5)
 
-    def edit(self, url, body):
-        return self.client.put(url, body, format='json', HTTP_AUTHORIZATION=f'Token {self.token}')
-
-    def test_an_edit_cannot_rename_a_version_to_a_reserved_id(self):
-        for factory, repo in ((OrganizationCollectionFactory, self.collection),
-                              (OrganizationSourceFactory, self.source)):
-            version = factory(
-                mnemonic=repo.mnemonic, organization=repo.organization, version='v1', created_by=self.admin,
-                updated_by=self.admin)
-            for body in ({'id': 'concepts'}, {'version': 'mappings'}):
-                with self.subTest(f'{repo.resource_type} {body}'):
-                    response = self.edit(version.uri, body)
-                    self.assertEqual(response.status_code, 400, response.data)
-                    self.assertEqual(
-                        response.data, {'version': [VERSION_ID_IS_RESERVED.format(list(body.values())[0])]})
-                    version.refresh_from_db()
-                    self.assertEqual(version.version, 'v1')
-
-            response = self.edit(version.uri, {'id': 'v2'})  # another id is still taken
-            self.assertEqual(response.status_code, 200, response.data)
-            version.refresh_from_db()
-            self.assertEqual(version.version, 'v2')
+    def edit(self, url, body, method='put'):
+        return getattr(self.client, method)(url, body, format='json', HTTP_AUTHORIZATION=f'Token {self.token}')
 
     def test_an_edit_cannot_change_a_version_id(self):
         for factory, repo in ((OrganizationCollectionFactory, self.collection),
@@ -88,21 +72,27 @@ class ReservedVersionIdsTest(OCLAPITestCase):
                 mnemonic=repo.mnemonic, organization=repo.organization, version='v1', created_by=self.admin,
                 updated_by=self.admin)
             for method in ('put', 'patch'):
-                for body in ({'id': 'v2'}, {'version': 'v3'}):
+                for body in ({'id': 'v2'}, {'version': 'v3'}, {'id': 'concepts'}):
                     with self.subTest(f'{repo.resource_type} {method} {body}'):
-                        response = getattr(self.client, method)(
-                            version.uri, body, format='json', HTTP_AUTHORIZATION=f'Token {self.token}')
+                        response = self.edit(version.uri, body, method)
                         version.refresh_from_db()
                         self.assertEqual((response.status_code, version.version), (400, 'v1'), response.data)
+                        self.assertEqual(response.data, {'version': [VERSION_ID_CANNOT_CHANGE]})
 
-    def test_an_edit_cannot_make_head_a_version_with_a_reserved_id(self):
+            response = self.edit(version.uri, {'id': 'v1', 'description': 'same id'})  # the id it has is fine
+            self.assertEqual(response.status_code, 200, response.data)
+            version.refresh_from_db()
+            self.assertEqual((version.version, version.description), ('v1', 'same id'))
+
+    def test_an_edit_cannot_make_head_a_version(self):
         for repo in (self.collection, self.source):
-            with self.subTest(repo.resource_type):
-                response = self.edit(repo.uri, {'version': 'concepts'})
-                self.assertEqual(response.status_code, 400, response.data)
-                self.assertEqual(response.data, {'version': [VERSION_ID_IS_RESERVED.format('concepts')]})
-                repo.refresh_from_db()
-                self.assertEqual(repo.version, HEAD)
+            for version in ('v1', 'concepts'):
+                with self.subTest(f'{repo.resource_type} {version}'):
+                    response = self.edit(repo.uri, {'version': version})
+                    self.assertEqual(response.status_code, 400, response.data)
+                    self.assertEqual(response.data, {'version': [VERSION_ID_CANNOT_CHANGE]})
+                    repo.refresh_from_db()
+                    self.assertEqual(repo.version, HEAD)
 
     def test_an_edit_keeps_working_on_a_version_already_named_so(self):
         # stored before the refusal; its URL reads as the route, so it's edited here directly
@@ -123,3 +113,49 @@ class ReservedVersionIdsTest(OCLAPITestCase):
                     if segment and not segment.startswith('<'):
                         with self.subTest(pattern):
                             self.assertIn(segment, RESERVED_VERSION_IDS)
+
+
+@patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
+@patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
+class FhirReservedVersionIdsTest(OCLAPITestCase):
+    """A FHIR create or update whose version takes a reserved id is refused before it writes HEAD or its content"""
+    @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
+    @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
+    def setUp(self):
+        super().setUp()
+        self.user = UserProfileFactory()
+        self.token = self.user.get_token()
+        self.source = UserSourceFactory(user=self.user, canonical_url='http://s.com', description='as stored')
+        Source.persist_new_version(UserSourceFactory.build(
+            version='v1', mnemonic=self.source.mnemonic, user=self.user, released=True), self.user)
+        self.collection = UserCollectionFactory(
+            user=self.user, mnemonic='c1', canonical_url='http://c1.com', description='as stored')
+        UserCollectionFactory(
+            user=self.user, mnemonic='c1', canonical_url='http://c1.com', version='v1', released=True)
+
+    def write(self, method, resource_type, mnemonic, extra=None):
+        url = f'/users/{self.user.mnemonic}/{resource_type}/' + (f'{mnemonic}/' if method == 'put' else '')
+        response = getattr(self.client, method)(url, {
+            'resourceType': resource_type, 'id': mnemonic, 'version': 'concepts', 'url': f'http://{mnemonic}.com',
+            'name': mnemonic, 'status': 'draft', 'description': 'changed', **(extra or {})
+        }, format='json', HTTP_AUTHORIZATION=f'Token {self.token}')
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertIn("'concepts' can't be a version id", response.content.decode())
+        return response
+
+    def test_a_create_is_refused_before_it_writes_head(self):
+        for resource_type, model, extra in (
+                ('CodeSystem', Source, {'content': 'fragment'}), ('ValueSet', Collection, {}),
+                ('ConceptMap', Source, {})):
+            with self.subTest(resource_type):
+                self.write('post', resource_type, f'new-{resource_type.lower()}', extra)
+                self.assertFalse(model.objects.filter(mnemonic=f'new-{resource_type.lower()}').exists())
+
+    def test_an_update_is_refused_before_it_writes_head(self):
+        for resource_type, repo, extra in (('CodeSystem', self.source, {'content': 'fragment'}),
+                                           ('ValueSet', self.collection, {}), ('ConceptMap', self.source, {})):
+            with self.subTest(resource_type):
+                self.write('put', resource_type, repo.mnemonic, extra)
+                versions = repo.__class__.objects.filter(mnemonic=repo.mnemonic, user=self.user)
+                self.assertEqual(sorted(versions.values_list('version', flat=True)), [HEAD, 'v1'])
+                self.assertEqual(versions.get(version=HEAD).description, 'as stored')
