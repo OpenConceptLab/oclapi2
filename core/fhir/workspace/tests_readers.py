@@ -2,7 +2,8 @@ from core.common.tests import OCLTestCase
 from core.fhir.engine.codesystem import InMemoryCodeSystem
 from core.fhir.engine import ig_fixtures
 from core.fhir.stored import StoredCodeSystemProvider
-from core.fhir.workspace.readers import Readers
+from core.fhir.workspace.readers import Readers, readers_of
+from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.fhir.workspace.tests import TEST, WorkspaceTestMixin, code_system, release, set_toggle, value_set
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
@@ -93,3 +94,20 @@ class ReadersTest(WorkspaceTestMixin, OCLTestCase):
             self.assertEqual(member.provider.code(member.concept), 's2')
             self.assertEqual(member.provider.version(), '1.0')
             self.assertIs(readers.provider(member.row.source_version_id), member.provider)
+
+    def test_a_code_is_found_as_the_carried_code_system_matches_it(self):
+        url = f'{TEST}/CodeSystem/folding'
+        for case_sensitive, found in ((False, 'Straße'), (True, None)):
+            resource = code_system(url, ['Straße'], version='1', caseSensitive=case_sensitive)
+            with self.subTest(case_sensitive=case_sensitive), self.workspace(resource).open() as workspace:
+                version = workspace.resolve(Source, url)
+                provider = Readers(workspace).provider(version.id, url)
+                self.assertEqual(getattr(Readers.locate_carried(version, provider, 'STRASSE'), 'mnemonic', None), found)
+                self.assertEqual(Readers.locate_carried(version, provider, 'Straße').mnemonic, 'Straße')
+                self.assertIsNone(Readers.locate_carried(version, provider, 'none'))
+                self.assertIsNone(Readers.locate_carried(version, provider, None))
+
+    def test_a_request_s_readers_are_made_once(self):
+        with self.workspace().open() as workspace:
+            self.assertIs(readers_of(workspace, 5), readers_of(workspace))
+            self.assertEqual(readers_of(workspace).deadline, 5)
