@@ -57,6 +57,12 @@ class BlobStorage(CloudStorageServiceInterface):
         except:  # pylint: disable=bare-except
             return False
 
+    def last_modified(self, key):
+        try:
+            return self.__get_blob_client(key).get_blob_properties().last_modified
+        except:  # pylint: disable=bare-except
+            return None
+
     def has_path(self, prefix='/', delimiter='/', key_pattern=None):
         try:
             blobs = self._fetch_blobs(prefix, delimiter)
