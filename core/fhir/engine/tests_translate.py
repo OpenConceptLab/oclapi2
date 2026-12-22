@@ -410,6 +410,22 @@ class SizeTest(OCLTestCase):
             within = run(self.INPUTS, self.wide(3))
         self.assertEqual((len(named(within, 'match')), named(within, 'message')), (3, []))
 
+    def test_a_supplement_of_a_match_past_the_limit_s_system_is_refused_too(self):
+        supplement = {'resourceType': 'CodeSystem', 'url': 'http://example.org/CodeSystem/target-de', 'version': '1',
+                      'status': 'active', 'content': 'supplement', 'supplements': TARGET,
+                      'extension': [{'url': 'http://hl7.org/fhir/StructureDefinition/codesystem-supplement-global',
+                                     'valueBoolean': True}]}
+        carried = self.wide(1)
+        other = copy.deepcopy(carried[2]['group'][0])
+        other['target'] = 'http://example.org/CodeSystem/elsewhere'
+        other['element'][0]['target'][0]['relationship'] = 'not-related-to'
+        carried[2]['group'].insert(0, other)
+        for limit in (1, 5):
+            with self.subTest(limit), override_settings(FHIR_TRANSLATE_MATCH_LIMIT=limit), \
+                    self.assertRaises(Issue) as raised:
+                run(self.INPUTS[:2], [*carried, supplement])
+            self.assertEqual(raised.exception.code, 'not-supported')
+
     def test_no_map_answers_count_too(self):
         nowhere = self.wide(1)
         nowhere[2]['group'][0]['element'] = [{'code': 'code-1', 'noMap': True, 'target': [
@@ -462,6 +478,16 @@ class UnmatchedTest(OCLTestCase):
                 self.assertEqual((found['noMap'], found['sourceComment']), (True, 'nothing fits'))
                 self.assertNotIn('concept', found)
                 self.assertFalse(result(answer))
+
+    def test_the_element_s_comment_is_kept_beside_it(self):
+        r4 = concept_map_full()
+        r4['group'][0]['element'] = [{'code': 'code-1', 'extension': [
+            {'url': translate.ELEMENT_COMMENT, 'valueString': 'about the source'}],
+                                      'target': [{'equivalence': 'unmatched', 'comment': 'nothing fits'}]}]
+        answer = run([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)],
+                     [translate_source(), translate_target(), r4, translate_source_vs(), translate_target_vs()])
+        found = parts(named(answer, 'match')[0])
+        self.assertEqual((found['sourceComment'], found['targetComment']), ('about the source', 'nothing fits'))
 
     def test_one_that_depends_on_a_condition_is_refused_as_any_conditional_target_is(self):
         r4 = concept_map_full()

@@ -316,6 +316,28 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
                 Source.objects.filter(id=self.v2.id).update(is_active=False)
                 self.assertFalse(provider.holds_system(SIMPLE, 'v2'))
 
+    def test_a_code_with_a_nul_character_is_in_no_stored_value_set(self):
+        concept_map = {'resourceType': 'ConceptMap', 'url': MAP, 'version': '1', 'status': 'active',
+                       'sourceUri': STORED_VS, 'group': [{'source': SIMPLE, 'target': OTHER, 'element': [
+                           {'code': 'code2', 'target': [{'code': 'code2', 'equivalence': 'equivalent'}]}]}]}
+        importing = {'resourceType': 'ValueSet', 'url': CARRIED_VS, 'version': '1', 'status': 'active',
+                     'compose': {'include': [{'valueSet': [STORED_VS]}]}}
+        odd = [{'name': 'system', 'valueUri': SIMPLE}, {'name': 'code', 'valueCode': 'code2\x00'}]
+        for resource, operation, url, resource_carried in (
+                ('ConceptMap', '$translate', MAP, concept_map), ('ValueSet', '$validate-code', CARRIED_VS, importing)):
+            with self.subTest(operation):
+                response = self.call(resource, operation, [
+                    {'name': 'url', 'valueUri': url}, *odd, *carried(resource_carried)])
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertIn({'name': 'result', 'valueBoolean': False}, response.data['parameter'])
+
+    def test_a_code_with_a_nul_character_is_unknown_beside_another_coding_too(self):
+        response = self.call('CodeSystem', '$validate-code', [
+            {'name': 'url', 'valueUri': SIMPLE}, {'name': 'codeableConcept', 'valueCodeableConcept': {'coding': [
+                {'system': SIMPLE, 'code': 'code2'}, {'system': SIMPLE, 'code': 'a\x00'}]}}])
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIn({'name': 'result', 'valueBoolean': False}, response.data['parameter'])
+
     def test_a_text_filter_on_a_stored_import_matches_any_name(self):
         importing = {'resourceType': 'ValueSet', 'url': CARRIED_VS, 'version': '1', 'status': 'active',
                      'compose': {'include': [{'valueSet': [STORED_VS]}]}}

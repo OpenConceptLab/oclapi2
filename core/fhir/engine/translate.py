@@ -37,6 +37,7 @@ as_r4() writes it with R4's.
   refused, as not supported, rather than read in part.
 """
 from collections import namedtuple
+from contextlib import suppress
 
 from django.conf import settings
 
@@ -235,10 +236,9 @@ def value_set_reader(context, canonical, container=None):
             context.refuse_stored_supplements(stored.provider, [system])
             return stored.matches(system, code, version).result
         return in_stored
-    if value_set is None:
-        return lambda *_: None
-    if not value_set.data.get('compose'):  # given without its definition (an expansion alone): undecided
-        context.refuse_supplements(value_set)
+    if value_set is None or not value_set.data.get('compose'):  # undecided
+        if value_set is not None:  # given without its definition (an expansion alone)
+            context.refuse_supplements(value_set)
         return lambda *_: None
     compose = membership_of(context, workspace, value_set)
     refuse_supplements(context, compose.definition)  # a supplement it, or one it imports, would use
@@ -378,12 +378,13 @@ class Translation:  # pylint: disable=too-many-instance-attributes
         if key in self.seen:
             return
         self.seen.add(key)
-        comment = element.comment or element.no_map
+        comment, unmatched = element.comment or element.no_map, element.no_map if element.comment else None
         self.matched([
             {'name': 'noMap', 'valueBoolean': True},
             {'name': 'sourceConcept', 'valueCoding': as_coding(concept.system, concept.code, concept.display)},
             {'name': 'originMap', 'valueCanonical': origin.canonical},
-            *([{'name': 'sourceComment', 'valueString': comment}] if comment else [])])
+            *([{'name': 'sourceComment', 'valueString': comment}] if comment else []),
+            *([{'name': 'targetComment', 'valueString': unmatched}] if unmatched else [])])
 
     def matched(self, parts):
         """Add a match, and return it; past those an answer lists, None: it counts towards result alone, and
@@ -426,19 +427,23 @@ class Translation:  # pylint: disable=too-many-instance-attributes
             {'name': 'sourceComment', 'valueString': element.comment} if element and element.comment else None,
             {'name': 'targetComment', 'valueString': target.comment} if target.comment else None,
         ]
+        resolution = self.target_system(system, group.target_version)  # its refusals come before the match counts
         match = self.matched([part for part in parts if part])
-        note = self.check_target(system, group.target_version, target.code) if match else None
+        note = self.check_target(system, resolution, target.code) if match else None
         if note:
             match['part'].append(note)
 
-    def check_target(self, system, version, code):
-        """A note part when the target's code system is unknown; an error parameter when it doesn't define the code."""
+    def target_system(self, system, version):
+        """The resolution of a target code system, once a request; a supplement it would use is refused."""
         if (system, version) not in self.targets:
             resolution = code_system_resolution(self.context, self.context.workspace, system, version)
             self.context.refuse_supplements(
                 systems=[f'{system}|{resolution.version}' if resolution.version else system])
             self.targets[(system, version)] = resolution
-        resolution = self.targets[(system, version)]
+        return self.targets[(system, version)]
+
+    def check_target(self, system, resolution, code):
+        """A note part when the target's code system is unknown; an error parameter when it doesn't define the code."""
         provider = resolution.provider
         if resolution.row is not None and provider is None:  # OCL stores it: the stored path's to check, not this one's
             return None
@@ -451,10 +456,8 @@ class Translation:  # pylint: disable=too-many-instance-attributes
         return None
 
     def answer(self, views):
-        try:
+        with suppress(EnoughMatches):
             self.translate_all(views)
-        except EnoughMatches:
-            pass
         self.context.check_time()
         answer = [{'name': 'result', 'valueBoolean': self.result}]
         if self.more:
