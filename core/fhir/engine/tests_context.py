@@ -118,7 +118,7 @@ class Members:  # pylint: disable=too-few-public-methods
     def __init__(self, *systems):
         self.systems, self.asked = systems, []
 
-    def holds_system(self, url):
+    def holds_system(self, url, _version=None):
         self.asked.append(url)
         return url in self.systems
 
