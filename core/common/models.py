@@ -2434,7 +2434,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         if self.released and not self.revision_date:
             self.revision_date = timezone.now()
 
-        if self.is_head:  # a FHIR update saves the latest version's values onto HEAD
+        if self.is_head:  # only a version is verified: HEAD never keeps a verification record
             self.verification = None
 
     @property
