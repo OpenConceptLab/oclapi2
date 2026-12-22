@@ -10,11 +10,14 @@ from core.collections.models import Collection, CollectionReference, Expansion
 from core.collections.tests.factories import ExpansionFactory
 from core.common.tests import OCLTestCase
 from core.concepts.tests.factories import ConceptFactory
+from core.fhir.constants import FHIR_WORKSPACE_TOGGLE
 from core.fhir.engine import operations
 from core.fhir.engine.operations import EngineError
 from core.fhir.engine.tests_validate import CS_INACTIVE, CS_SIMPLE, INACTIVE, SIMPLE, TEST, coding, kinds, request, \
     run, value_set
 from core.fhir.engine.validate import validate_code_system, validate_value_set
+from core.fhir.ops.validate_code import validate_code_system as stored_validate_code_system, \
+    validate_value_set as stored_validate_value_set
 from core.fhir.outcomes import NotSupportedError
 from core.fhir.resolve import FhirResolver
 from core.fhir.tests_search import collection
@@ -183,25 +186,38 @@ class StoredValueSetMembershipTest(StoredContentMixin, OCLTestCase):
 
 
 class WorkspaceOffTest(StoredContentMixin, OCLTestCase):
-    """With FHIR_WORKSPACE_TOGGLE off, a request that carries content is refused, and one about stored content alone
-    is answered as before."""
+    """With FHIR_WORKSPACE_TOGGLE off, the engine answers nothing: a request that carries content is refused, and so is a
+    CodeableConcept of several codings on stored content; one coding is the stored path's, answered as before."""
+    def setUp(self):
+        super().setUp()
+        set_toggle(FHIR_WORKSPACE_TOGGLE, False)
+
     def test_validation_with_carried_content_is_not_supported_while_off(self):
-        with mock.patch('core.fhir.workspace.workspace.workspace_on', return_value=False), \
-                self.assertRaises(NotSupportedError):
-            operations.run(validate_value_set, request(
+        with self.assertRaises(NotSupportedError) as caught:
+            stored_validate_value_set(request(
                 [CS_SIMPLE, value_set('off', {'system': SIMPLE})], ('url', f'{TEST}/ValueSet/off'),
                 ('coding', coding(SIMPLE, 'code1'))), FhirResolver({}, None))
+        self.assertEqual(caught.exception.status_code, 422)
 
-    def test_stored_content_alone_is_validated_while_off(self):
+    def test_several_codings_on_stored_content_never_reach_the_engine_while_off(self):
         stored_value_set()
-        with mock.patch('core.fhir.workspace.workspace.workspace_on', return_value=False), \
-                mock.patch('core.fhir.engine.operations.workspace_on', return_value=False):
-            on_value_set = operations.run(validate_value_set, request(
-                [], ('url', STORED_VS), ('codeableConcept', both_codings('c3', 'c2'))), FhirResolver({}, None))
-            on_code_system = operations.run(validate_code_system, request(
-                [], ('url', STORED), ('codeableConcept', both_codings('c3', 'c1'))), FhirResolver({}, None))
-        self.assertIn({'name': 'result', 'valueBoolean': True}, on_value_set['parameters'])
-        self.assertIn({'name': 'result', 'valueBoolean': True}, on_code_system['parameters'])
+        gender = 'http://hl7.org/fhir/administrative-gender'
+        for validate_code, url, codings in (
+                (stored_validate_value_set, STORED_VS, both_codings('c3', 'c2')),
+                (stored_validate_code_system, STORED, both_codings('c3', 'c1')),
+                (stored_validate_code_system, gender, {'coding': [
+                    {'system': gender, 'code': 'male'}, {'system': gender, 'code': 'female'}]})):
+            with self.subTest(url), mock.patch.object(Workspace, 'open', side_effect=AssertionError('opened')), \
+                    self.assertRaises(NotSupportedError) as caught:
+                validate_code(request([], ('url', url), ('codeableConcept', codings)), FhirResolver({}, None))
+            self.assertEqual(caught.exception.status_code, 400)
+
+    def test_one_coding_on_stored_content_is_answered_as_before_while_off(self):
+        stored_value_set()
+        answer = stored_validate_value_set(request(
+            [], ('url', STORED_VS), ('codeableConcept', {'coding': both_codings('c3', 'c2')['coding'][1:]})),
+            FhirResolver({}, None))
+        self.assertTrue(answer['result'], answer)
 
 
 class ImportedMembershipTest(StoredContentMixin, OCLTestCase):
@@ -386,15 +402,6 @@ class ReviewPassTwoTest(StoredContentMixin, OCLTestCase):
         answer = validate([complete, fragment, carried], ('url', carried['url']), ('coding', coding(SIMPLE, 'code1')))
         self.assertFalse(answer['result'], answer)
         self.assertNotIn('issues', answer)
-
-    def test_built_in_code_systems_answer_stored_only_requests_while_off(self):
-        gender = 'http://hl7.org/fhir/administrative-gender'
-        with mock.patch('core.fhir.workspace.workspace.workspace_on', return_value=False), \
-                mock.patch('core.fhir.engine.operations.workspace_on', return_value=False):
-            answer = operations.run(validate_code_system, request([], ('url', gender), ('codeableConcept', {
-                'coding': [{'system': gender, 'code': 'male'}, {'system': gender, 'code': 'female'}]})),
-                FhirResolver({}, None))
-        self.assertIn({'name': 'result', 'valueBoolean': True}, answer['parameters'])
 
 
 class ReviewPassThreeTest(StoredContentMixin, OCLTestCase):
