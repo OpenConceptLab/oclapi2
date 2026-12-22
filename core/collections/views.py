@@ -759,7 +759,7 @@ class CollectionReferencesPreview(CollectionBaseView):
         collection = self.get_object()
         label_context = {'user': self.request.user}  # whose source versions the concepts and mappings name
         results = []
-        # as add_references saves them: one reference for each expression, the last of them
+        # as add_references saves them: one reference for each address and direction, the last of them
         for ref in CollectionReference.dedupe_by_expression(self.generate_references(collection)):
             ref.collection = collection
             ref.evaluate()

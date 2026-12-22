@@ -2899,15 +2899,19 @@ class CollectionReferenceTest(OCLTestCase):
         parent = ConceptFactory(parent=source)
         child = ConceptFactory(parent=source)
         MappingFactory(parent=source, from_concept=parent, to_concept=child, map_type='SAME-AS')
-        include = {'expression': child.uri}
+        other = ConceptFactory(parent=source)  # stays, so the expansion is seen to be built
+        include = [{'expression': child.uri}, {'expression': other.uri}]
         exclusions = (
             ({'expression': child.uri, 'exclude': True}, False, False),  # the same address as written
             ({'expression': parent.uri, 'exclude': True}, SOURCE_TO_CONCEPTS, 'extensional'),  # reached by a cascade
         )
         for exclude, cascade, transform in exclusions:
-            for data in ([include, exclude], [exclude, include]):
+            for data in ([*include, exclude], [exclude, *include]):
                 with self.subTest(cascade=cascade, data=data):
                     head = OrganizationCollectionFactory(version='HEAD')
+                    head_expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+                    head.expansion_uri = head_expansion.uri
+                    head.save()
 
                     _, errors = head.add_expressions(data, head.created_by, cascade, transform)
 
@@ -2915,6 +2919,9 @@ class CollectionReferenceTest(OCLTestCase):
                     self.assertEqual(
                         sorted(head.references.filter(expression=child.uri).values_list('include', flat=True)),
                         [False, True])
+                    # the exclusion applies to what the inclusion selects
+                    self.assertEqual(
+                        list(head_expansion.concepts.values_list('versioned_object_id', flat=True)), [other.id])
 
     def test_an_include_sent_as_true_and_as_1_is_one_reference(self):
         uri = ConceptFactory().uri

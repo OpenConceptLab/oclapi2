@@ -217,9 +217,8 @@ def add_references(  # pylint: disable=too-many-arguments,too-many-locals
         [reference.id, reference.unresolved_reason] for reference in added_references
         if reference.include and reference.unresolved_reason]
     added_ids = [reference.id for reference in added_references]
-    pairs = getattr(collection, 'added_pairs', None)
-    if pairs:  # the 4th is the refusal's place
-        return [added_ids, errors, unresolved, None, pairs]
+    if collection.added_pairs:  # the 4th is the refusal's place
+        return [added_ids, errors, unresolved, None, collection.added_pairs]
     return added_ids, errors, unresolved
 
 

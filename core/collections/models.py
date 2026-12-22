@@ -88,6 +88,8 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     OBJECT_TYPE = COLLECTION_TYPE
     OBJECT_VERSION_TYPE = COLLECTION_VERSION_TYPE
     COMPARES_BY_SOURCE = True
+    # set by add_references: get_added_pairs, for the response
+    added_pairs = None
 
     es_fields = {
         'collection_type': {'sortable': True, 'filterable': True, 'facet': True, 'exact': True},
@@ -450,12 +452,12 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         # an inclusion refused while its cascade was generated counts too, unless a direct one answers for it
         included = {
             **unapplied_errors, **{
-                reference.expression: getattr(reference, 'add_errors', None)
+                reference.expression: reference.add_errors
                 for reference in references if reference.include is True
             }
         }
         return [
-            [reference.expression, included[reference.expression], getattr(reference, 'add_errors', None)]
+            [reference.expression, included[reference.expression], reference.add_errors]
             for reference in references if reference.include is False and reference.expression in included
         ]
 
@@ -1948,6 +1950,8 @@ class CollectionReference(models.Model):
     _member_version = None
     # set when an expansion evaluates it as an include: why it added nothing, if so
     unresolved_reason = None
+    # set when add_references refuses it: why
+    add_errors = None
     original_expression = None
 
     # core
@@ -2234,7 +2238,7 @@ class CollectionReference(models.Model):
 
     @staticmethod
     def dedupe_by_expression(references):
-        """The last reference of each expression, an inclusion and an exclusion of one address apart"""
+        """The last reference of each address and direction (include or exclude)"""
         field = CollectionReference._meta.get_field('include')
 
         def read(reference):
