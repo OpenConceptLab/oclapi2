@@ -121,9 +121,11 @@ class SupplementTest(CarriedTestCase):
 
 class ClockTest(CarriedTestCase):
     def test_a_carried_code_system_is_loaded_and_walked_in_the_engine_s_time_not_a_search_s(self):
-        with patch.object(subsumes, 'within_search_timeout', side_effect=AssertionError("a search's time")), \
+        with patch.object(subsumes, 'within_search_timeout', wraps=subsumes.within_search_timeout) as searched, \
+                patch.object(subsumes, 'stored_outcome', side_effect=AssertionError('the stored path')), \
                 patch.object(operations, 'within_search_timeout', wraps=operations.within_search_timeout) as timed:
             self.assertEqual(outcome(SIMPLE_URL, 'code2', 'code2a'), 'subsumes')
+        self.assertEqual(searched.call_count, 1)  # deciding which path answers, which may ask what OCL stores
         (call,) = timed.call_args_list
         self.assertGreater(call.kwargs['deadline'], time.monotonic())
         self.assertEqual((call.kwargs['margin'], call.kwargs['parallel_hash']),

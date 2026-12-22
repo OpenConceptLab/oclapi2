@@ -21,11 +21,15 @@ from django.conf import settings
 
 from core.fhir import outcomes
 from core.fhir.engine.operations import BATCH_DEADLINE, BATCH_STORED
-from core.fhir.engine.resources import TooManyResources, carried, check_limits
+from core.fhir.engine.resources import TooManyResources, carried, check_limits, every
 from core.fhir.ops.validate_code import validate_code_system, validate_value_set
 from core.fhir.parameters import FhirParameters
 
 TOO_LATE = 'The batch took too long: this validation was not performed.'
+
+
+class OutOfTime(Exception):
+    """The batch's deadline passed."""
 
 
 def entry_parameters(entry, shared, headers):
@@ -49,18 +53,22 @@ def check_batch_resources(parameters, entries, deadline):
     malformed entry is left to its own answer (what can be counted of what it carries counts). False when the deadline
     passes first: each entry is then answered too-costly.
     """
-    resources = carried(parameters)
-    for entry in entries:
+    def check_time():
         if time.monotonic() > deadline:
-            return False
-        try:
-            resources += carried(entry_parameters(entry, [], {}))
-        except outcomes.FhirError:
-            continue
-    if time.monotonic() > deadline:
-        return False
+            raise OutOfTime()
+
+    resources = carried(parameters)
     try:
-        check_limits(resources, settings.FHIR_TX_RESOURCE_LIMIT, settings.FHIR_TX_CONCEPT_LIMIT)
+        for entry in entries:
+            check_time()
+            try:
+                resources += carried(entry_parameters(entry, [], {}))
+            except outcomes.FhirError:
+                continue
+        check_time()
+        check_limits(resources, settings.FHIR_TX_RESOURCE_LIMIT, settings.FHIR_TX_CONCEPT_LIMIT, every(check_time))
+    except OutOfTime:
+        return False
     except TooManyResources as ex:
         raise outcomes.TooCostlyError(str(ex), tx_issue_type='too-costly') from ex
     return True

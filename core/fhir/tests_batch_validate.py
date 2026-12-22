@@ -14,6 +14,7 @@ from rest_framework.test import APIClient
 from core.common.tests import OCLTestCase
 from core.fhir.ops import batch_validate, validate_code
 from core.fhir.outcomes import MESSAGE_ID_EXTENSION
+from core.fhir.parameters import FhirParameters
 
 SIMPLE = 'http://hl7.org/fhir/test/CodeSystem/simple'
 UNKNOWN = 'http://hl7.org/fhir/test/CodeSystem/unknown'
@@ -153,6 +154,14 @@ class BatchValidateCodeTest(OCLTestCase):
         self.assertTrue(first[1]['result'])
         for answer in others:
             self.assertEqual((answer[0], answer[2][0][1]), ('OperationOutcome', 'too-costly'))
+
+    def test_a_batch_s_deadline_is_checked_as_its_resources_are_counted(self):
+        many = {'resourceType': 'ValueSet', 'compose': {'include': [{'system': SIMPLE}] * 1000}}
+        clock = mock.Mock(monotonic=mock.Mock(side_effect=[0, 1]))  # once before they're counted, once as they are
+        with mock.patch.object(batch_validate, 'time', clock):
+            self.assertFalse(batch_validate.check_batch_resources(
+                FhirParameters([('tx-resource', many)]), [], deadline=0.5))
+        self.assertEqual(clock.monotonic.call_count, 2)
 
     @override_settings(FHIR_TX_TIME_LIMIT_MS=-1)
     def test_a_batch_out_of_time_while_its_resources_are_counted_answers_each_entry_too_costly(self):

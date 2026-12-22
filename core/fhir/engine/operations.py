@@ -163,14 +163,15 @@ class EngineError(outcomes.FhirError):
 
 
 THRESHOLD_HEADER = 'X-TOO-COSTLY-THRESHOLD'
-THRESHOLD = re.compile('[0-9]{1,9}')
+THRESHOLD = re.compile('0*([0-9]{1,9})')
 
 
 def expansion_limit(parameters, limit):
     """The most codes an expansion may return: the server's limit, or a lower one X-TOO-COSTLY-THRESHOLD asks for (a
-    positive whole number of at most 9 digits; anything else is ignored)."""
+    positive whole number; one of more than 9 digits is above any limit, and anything else is ignored)."""
     threshold = str((getattr(parameters, 'headers', None) or {}).get(THRESHOLD_HEADER) or '').strip()
-    asked = int(threshold) if THRESHOLD.fullmatch(threshold) else 0
+    whole = THRESHOLD.fullmatch(threshold)
+    asked = int(whole[1]) if whole else 0
     return min(asked, limit) if asked else limit
 
 

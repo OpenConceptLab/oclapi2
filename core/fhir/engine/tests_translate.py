@@ -418,17 +418,33 @@ class SizeTest(OCLTestCase):
             answer = run(self.INPUTS, nowhere)
         self.assertEqual((len(named(answer, 'match')), len(named(answer, 'message'))), (1, 1))
 
+    def test_a_match_past_the_limit_still_counts_towards_the_result(self):
+        mixed = self.wide(3)
+        targets = mixed[2]['group'][0]['element'][0]['target']
+        targets[0]['relationship'] = targets[1]['relationship'] = 'not-related-to'
+        with override_settings(FHIR_TRANSLATE_MATCH_LIMIT=1):
+            answer = run(self.INPUTS, mixed)
+            self.assertEqual((result(answer), len(named(answer, 'match')), len(named(answer, 'message'))), (True, 1, 1))
+            targets.pop()
+            self.assertFalse(result(run(self.INPUTS, mixed)))
+
     def test_a_scope_and_a_target_code_system_are_resolved_once(self):
+        def defined(count):
+            """A map of code-1 to `count` codes the target code system defines"""
+            carried = self.wide(count)
+            for number, target in enumerate(carried[2]['group'][0]['element'][0]['target'], start=1):
+                target['code'] = f'code{number}'
+            return carried
         scoped = [*self.INPUTS, ('targetScope', translate_target_vs()['url'])]
         with patch.object(translate, 'membership_of', wraps=translate.membership_of) as memberships, \
                 patch.object(translate, 'code_system_resolution', wraps=translate.code_system_resolution) as resolved:
-            answer = run(scoped, self.wide(1))
+            self.assertEqual(len(named(run(scoped, defined(1)), 'match')), 1)
             once = memberships.call_count, resolved.call_count
             memberships.reset_mock()
             resolved.reset_mock()
-            run(scoped, self.wide(8))
-        self.assertIn('valueBoolean', answer[0])
+            self.assertEqual(len(named(run(scoped, defined(5)), 'match')), 5)
         self.assertEqual((memberships.call_count, resolved.call_count), once)
+        self.assertEqual([call.args[2] for call in resolved.call_args_list].count(TARGET), 1)
 
 
 class UnmatchedTest(OCLTestCase):
@@ -446,3 +462,12 @@ class UnmatchedTest(OCLTestCase):
                 self.assertEqual((found['noMap'], found['sourceComment']), (True, 'nothing fits'))
                 self.assertNotIn('concept', found)
                 self.assertFalse(result(answer))
+
+    def test_one_that_depends_on_a_condition_is_refused_as_any_conditional_target_is(self):
+        r4 = concept_map_full()
+        r4['group'][0]['element'] = [{'code': 'code-1', 'target': [
+            {'code': 'code1', 'equivalence': 'unmatched', 'dependsOn': [{'property': 'http://x', 'value': 'y'}]}]}]
+        with self.assertRaises(Issue) as raised:
+            run([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)],
+                [translate_source(), translate_target(), r4, translate_source_vs(), translate_target_vs()])
+        self.assertEqual(raised.exception.code, 'not-supported')
