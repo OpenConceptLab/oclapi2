@@ -549,6 +549,7 @@ class CollectionReferencesView(
 
         added_references = CollectionReference.objects.filter(
             id__in=added_references_ids) if added_references_ids else []
+        pairs = result[4] if len(result) > 4 else []
 
         added_expressions = set()
         added_original_expressions = set()
@@ -569,6 +570,11 @@ class CollectionReferencesView(
         results = []
         unresolved_items = self.get_unresolved_items(
             collection, added_references, unresolved_reasons, self.request.user)
+
+        results += self.create_pair_items(added_references, pairs, unresolved_items)
+        paired = {pair[0] for pair in pairs}
+        added_original_expressions -= paired
+        added_expressions -= paired  # answered above: never another address's success
 
         for expression in added_original_expressions:
             response_item = self.create_response_item(added_expressions, errors, expression, unresolved_items)
@@ -644,6 +650,22 @@ class CollectionReferencesView(
             items[reference.expression] = item
         return items
 
+    def create_pair_items(self, added_references, pairs, unresolved_items):
+        """An item for the inclusion and one for the exclusion of each address a request held both of, marked by
+        `exclude`"""
+        items = []
+        for expression, include_error, exclude_error in pairs:
+            for include, error in ((True, include_error), (False, exclude_error)):
+                if error:
+                    item = self.create_error_message({expression: error}, expression)
+                elif any(ref.expression == expression and ref.include == include for ref in added_references):
+                    item = self.create_success_message(
+                        {expression}, expression, unresolved_items if include else {})
+                else:
+                    continue
+                items.append({**item, 'exclude': not include})
+        return items
+
     def create_response_item(self, added_expressions, errors, expression, unresolved_items):
         adding_expression_failed = len(errors) > 0 and expression in errors
         if adding_expression_failed:
@@ -651,7 +673,8 @@ class CollectionReferencesView(
         return self.create_success_message(added_expressions, expression, unresolved_items)
 
     def create_success_message(self, added_expressions, expression, unresolved_items):
-        references = list(filter(lambda expr: expr.startswith(expression), added_expressions))
+        references = [expression] if expression in added_expressions else list(
+            filter(lambda expr: expr.startswith(expression), added_expressions))
         if len(references) < 1:
             return None
 
@@ -736,7 +759,7 @@ class CollectionReferencesPreview(CollectionBaseView):
         collection = self.get_object()
         label_context = {'user': self.request.user}  # whose source versions the concepts and mappings name
         results = []
-        # as add_references saves them: one reference for each expression, the last of them
+        # as add_references saves them: one reference for each address and direction, the last of them
         for ref in CollectionReference.dedupe_by_expression(self.generate_references(collection)):
             ref.collection = collection
             ref.evaluate()

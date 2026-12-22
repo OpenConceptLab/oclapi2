@@ -2894,6 +2894,66 @@ class CollectionReferenceTest(OCLTestCase):
                 self.assertFalse(head_expansion.concepts.exists())
                 self.assertFalse(head_expansion.mappings.exists())
 
+    def test_an_inclusion_and_an_exclusion_of_one_address_in_one_request_are_both_saved(self):
+        source = OrganizationSourceFactory()
+        parent = ConceptFactory(parent=source)
+        child = ConceptFactory(parent=source)
+        MappingFactory(parent=source, from_concept=parent, to_concept=child, map_type='SAME-AS')
+        other = ConceptFactory(parent=source)  # stays, so the expansion is seen to be built
+        include = [{'expression': child.uri}, {'expression': other.uri}]
+        exclusions = (
+            ({'expression': child.uri, 'exclude': True}, False, False),  # the same address as written
+            ({'expression': parent.uri, 'exclude': True}, SOURCE_TO_CONCEPTS, 'extensional'),  # reached by a cascade
+        )
+        for exclude, cascade, transform in exclusions:
+            for data in ([*include, exclude], [exclude, *include]):
+                with self.subTest(cascade=cascade, data=data):
+                    head = OrganizationCollectionFactory(version='HEAD')
+                    head_expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+                    head.expansion_uri = head_expansion.uri
+                    head.save()
+
+                    _, errors = head.add_expressions(data, head.created_by, cascade, transform)
+
+                    self.assertEqual(errors, {})
+                    self.assertEqual(
+                        sorted(head.references.filter(expression=child.uri).values_list('include', flat=True)),
+                        [False, True])
+                    # the exclusion applies to what the inclusion selects
+                    self.assertEqual(
+                        list(head_expansion.concepts.values_list('versioned_object_id', flat=True)), [other.id])
+
+    def test_an_include_sent_as_true_and_as_1_is_one_reference(self):
+        uri = ConceptFactory().uri
+        head = OrganizationCollectionFactory(version='HEAD')
+
+        _, errors = head.add_expressions(
+            [{'expression': uri, 'include': True}, {'expression': uri, 'include': 1}], head.created_by)
+
+        self.assertEqual(errors, {})
+        self.assertEqual(head.references.count(), 1)
+
+    def test_an_include_sent_as_1_is_paired_with_its_exclusion_without_auto_expansion(self):
+        uri = ConceptFactory().uri
+        head = OrganizationCollectionFactory(version='HEAD', autoexpand_head=False)
+
+        _, errors = head.add_expressions(
+            [{'expression': uri, 'include': 1}, {'expression': uri, 'exclude': True}], head.created_by)
+
+        self.assertEqual(errors, {})
+        self.assertEqual(head.added_pairs, [[uri, None, None]])
+
+    def test_an_include_value_that_is_not_a_boolean_is_refused_for_its_own_reference(self):
+        source = OrganizationSourceFactory()
+        first, second = ConceptFactory(parent=source), ConceptFactory(parent=source)
+        head = OrganizationCollectionFactory(version='HEAD')
+
+        _, errors = head.add_expressions(
+            [{'expression': first.uri}, {'expression': second.uri, 'include': []}], head.created_by)
+
+        self.assertEqual(list(errors), [second.uri])
+        self.assertEqual(list(head.references.values_list('expression', flat=True)), [first.uri])
+
     def test_an_exclusions_own_reference_names_the_resource_it_selected_not_one_its_cascade_reached(self):
         """Its code needs decoding, or matches in another case, and the resource the cascade reaches was made first"""
         for code, named_as in (('foo%2Fbar', 'foo%252Fbar'), ('Foo', 'foo')):
@@ -3541,10 +3601,12 @@ class CollectionReferenceTest(OCLTestCase):
             system=source.uri, code=concept.mnemonic, valueset=[unexpanded.uri], include=False,
             created_by=source.created_by)
 
-        added, errors = OrganizationCollectionFactory().add_references([cascading, exclusion], source.created_by)
+        head = OrganizationCollectionFactory()
+        added, errors = head.add_references([cascading, exclusion], source.created_by)
 
         self.assertEqual([reference.id for reference in added], [exclusion.id])
         self.assertEqual(list(errors), [cascading.expression])
+        self.assertEqual(head.added_pairs, [[cascading.expression, errors[cascading.expression], None]])
 
     def test_add_references_records_a_filter_ocl_cant_apply_apart_from_one_that_matched_nothing(self):
         source = OrganizationSourceFactory()

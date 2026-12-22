@@ -40,6 +40,7 @@ from core.integration_tests.tests_access_control import PrivateHeadVersionAccess
 from core.common.utils import drop_version, get_export_key_pattern, write_export_file, \
     _write_export_file
 from core.concepts.documents import ConceptDocument
+from core.collections.views import CollectionReferencesView
 from core.concepts.models import Concept
 from core.concepts.serializers import ConceptVersionExportSerializer, ConceptListSerializer
 from core.concepts.tests.factories import ConceptFactory
@@ -1128,6 +1129,51 @@ class CollectionReferencesViewTest(OCLAPITestCase):
         _, after = self.queued_counts(lambda: seed_children_to_expansion(expansion.id, False, True))
 
         self.assertEqual(after, [])
+
+    def test_put_200_an_address_included_and_excluded_answers_for_each(self):
+        uri = ConceptFactory().uri
+        both = [{'expression': uri}, {'expression': uri, 'exclude': True}]
+
+        def put(data):
+            response = self.client.put(
+                self.collection.uri + 'references/', {'data': data},
+                HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+            self.assertEqual(response.status_code, 200)
+            return sorted(
+                (item['expression'], item['added'], item.get('exclude')) for item in response.data)
+
+        for saved_already in (None, False, True):
+            with self.subTest(saved_already=saved_already):
+                self.collection.references.all().delete()
+                if saved_already is not None:
+                    put([{'expression': uri, 'exclude': not saved_already}])
+
+                self.assertEqual(put(both), sorted([
+                    (uri, saved_already is not True, False),
+                    (uri, saved_already is not False, True),
+                ]))
+
+        other = ConceptFactory().uri
+        self.assertEqual(put([{'expression': other}]), [(other, True, None)])
+
+        # an address the pair's begins with isn't answered with the pair's
+        source_wide = ConceptFactory().parent.uri + 'concepts/'
+        concept = Concept.objects.filter(parent__uri=source_wide[:-len('concepts/')]).first()
+        uri = concept.versioned_object.uri
+        self.collection.references.all().delete()
+        self.assertEqual(
+            put([{'expression': source_wide}, {'expression': uri}, {'expression': uri, 'exclude': True}]),
+            sorted([(source_wide, True, None), (uri, True, False), (uri, True, True)]))
+
+    def test_success_message_names_its_own_address_when_another_begins_with_it(self):
+        view = CollectionReferencesView()
+        view.parent_resource = self.collection
+        source_wide = self.concept.parent.uri + 'concepts/'
+        added = [self.concept.uri, source_wide]  # in either order
+
+        for candidates in (added, added[::-1]):
+            self.assertEqual(
+                view.create_success_message(dict.fromkeys(candidates), source_wide, {})['expression'], source_wide)
 
     def test_put_200_specific_expression(self):  # pylint: disable=too-many-statements
         response = self.client.put(
