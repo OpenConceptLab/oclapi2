@@ -13,7 +13,8 @@ same in R4 and R5. A code system OCL stores is the stored path's (core.fhir.ops.
 - Always: code (as asked), system, name, version (when it has one), and display, the best one for the display
   languages (displayLanguage, else Accept-Language). A language the code system has no display in is a warning.
 - What else, by `property` (repeating): with none, the definition, the designations, inactive and the hierarchy
-  (parent and child, as HL7's lookup cases of a hierarchical code system have them); with `*`, every
+  (parent and child, as HL7's lookup cases of a hierarchical code system have them; the stored path leaves them out
+  unless they're asked for, as a stored concept can have thousands of children); with `*`, every
   one of them, abstract, the hierarchy (parent and child, each with its display as description), notSelectable when
   the code system says, status when the concept has one, and the code system's own properties; else just those
   named. A property it doesn't know is ignored. A concept that isn't selectable is always abstract, with

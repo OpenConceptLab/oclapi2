@@ -298,6 +298,15 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
         Source.objects.filter(id=self.v2.id).update(canonical_url=renamed)  # the release its members are reported in
         self.assertTrue(provider.holds_system(renamed))
 
+    def test_a_pin_names_a_release_with_no_canonical_of_its_own_by_its_repository_s(self):
+        """A release written before its HEAD had a canonical (core.sources.supplements.canonical_of)"""
+        provider = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
+        for canonical, held in ((SIMPLE, True), (None, True), ('', True), (OTHER, False)):
+            Source.objects.filter(id=self.v2.id).update(canonical_url=canonical)
+            with self.subTest(canonical):
+                self.assertEqual(provider.holds_system(SIMPLE, 'v2'), held)
+                self.assertFalse(provider.holds_system(SIMPLE, 'v1'))
+
     def test_a_text_filter_on_a_stored_import_matches_any_name(self):
         importing = {'resourceType': 'ValueSet', 'url': CARRIED_VS, 'version': '1', 'status': 'active',
                      'compose': {'include': [{'valueSet': [STORED_VS]}]}}

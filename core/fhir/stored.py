@@ -297,20 +297,24 @@ class StoredValueSet:
     def holds_system(self, url, version=None):
         """Whether its stored expansion has a member of the code system with this canonical, its repository's or that
         of a release holding it that the caller is shown (one query; any release counts); with `version` (a version or
-        a wildcard, as a supplement pins one), a member in a release it names."""
+        a wildcard, as a supplement pins one), a member in a release it names, one with no canonical of its own going by
+        its repository's (core.sources.supplements.canonical_of)."""
         if not self.collection_version.expansion_uri:
             return False
         expander = self.expander(served=False)
         if expander.expansion is None:
             return False
-        shown = Concept.sources.through.objects.filter(
-            source__canonical_url=url, source_id__in=self.resolver.viewable_rows(Source).values('id'))
+        shown = Concept.sources.through.objects.filter(source_id__in=self.resolver.viewable_rows(Source).values('id'))
+        named = Q(source__canonical_url=url)
         if version:
-            releases = shown.filter(concept_id__in=expander.members().values('id')).exclude(
-                source__version=HEAD).values_list('source__version', flat=True).distinct()
+            unnamed = Q(source__canonical_url__isnull=True) | Q(source__canonical_url='')
+            releases = shown.filter(
+                named | (unnamed & Q(concept__parent__canonical_url=url)),
+                concept_id__in=expander.members().values('id')).exclude(source__version=HEAD).values_list(
+                    'source__version', flat=True).distinct()
             return any(version_matches(version, release) for release in releases)
         return expander.members().filter(
-            Q(parent__canonical_url=url) | Exists(shown.filter(concept_id=OuterRef('id')))).exists()
+            Q(parent__canonical_url=url) | Exists(shown.filter(named, concept_id=OuterRef('id')))).exists()
 
     def systems_for_code(self, code):
         """The code systems of its members with this code, named as its stored expansion names them (the release

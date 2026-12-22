@@ -64,6 +64,7 @@ CONTAINED_PREFIX = 'urn:ocl:workspace:contained:'
 # a carried version with no version, or one named HEAD (OCL's own label), is stored under a workspace label
 VERSIONLESS = '~none'
 MAX_STORED = 255  # the most characters of a code or version OCL stores
+MAX_SUPPLEMENT_TYPE = 50  # the most characters of a supplement's type OCL stores
 MAX_HIERARCHY_MEANING = 50  # the most characters of a hierarchyMeaning OCL stores
 MAX_CANONICAL = 200  # the most characters of a canonical URL OCL stores
 MAX_SUPPLEMENTS = 300  # the most characters of the canonical (and |version) a supplement source names
@@ -390,7 +391,8 @@ class Loader:
                 raise WorkspaceUnsupported(f'The supplement names {supplements[:40]}..., longer than OCL stores.')
             fields = {
                 'content_type': CONTENT_TYPE_SUPPLEMENT, 'supplements': supplements,
-                'supplement_type': extension_value(data, SUPPLEMENT_TYPE_EXTENSION, 'valueCode'),
+                'supplement_type': fits(extension_value(data, SUPPLEMENT_TYPE_EXTENSION, 'valueCode'),
+                                        'supplement type', MAX_SUPPLEMENT_TYPE),
                 'supplement_global': extension_value(data, SUPPLEMENT_GLOBAL_EXTENSION, 'valueBoolean'),
                 'default_locale': language or ANY_LANGUAGE}
         return {
