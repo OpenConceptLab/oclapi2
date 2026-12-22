@@ -3969,7 +3969,7 @@ class CollectionExtraRetrieveUpdateDestroyViewTest(OCLAPITestCase):
     def test_put_400(self):
         response = self.client.put(
             self.collection.uri + 'extras/foo/',
-            {'foo': None},
+            {'tao': 'te-ching'},
             HTTP_AUTHORIZATION='Token ' + self.token,
             format='json'
         )
