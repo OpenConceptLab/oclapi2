@@ -679,6 +679,31 @@ class ConceptMapTest(OCLTestCase):
 
     @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
     @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
+    def test_an_update_by_an_import_keeps_its_claim_on_the_source(self):
+        """An update an import makes (holds_import_claim in its context) passes the claim to the new version's copy of
+        HEAD, as a create does; any other update doesn't"""
+        for context, held in (({'holds_import_claim': True}, True), ({}, False)):
+            with self.subTest(held=held), patch.object(
+                    Source, 'persist_new_version', wraps=Source.persist_new_version) as persist:
+                serializer = ConceptMapDetailSerializer(
+                    self.user_source, context={'request': Mock(user=self.user), **context}, data={
+                        'url': 'http://localhost/url', 'id': self.user_source.mnemonic, 'name': 'test',
+                        'status': 'draft', 'version': f'claim-{held}',
+                        'group': [{'source': self.org_source_B_v1.canonical_url,
+                                   'target': self.org_source.canonical_url,
+                                   'element': [{'code': 'concept_B_1',
+                                                'target': [{'code': 'concept_1', 'equivalence': 'equivalent'}]}]}]})
+                self.assertTrue(serializer.is_valid(), serializer.errors)
+                serializer.save()
+
+                self.assertEqual(serializer.errors, {})
+                persist.assert_called_once()
+                self.assertEqual(persist.call_args.kwargs.get('holds_import_claim', False), held)
+                self.assertTrue(Source.objects.filter(
+                    mnemonic=self.user_source.mnemonic, user=self.user, version=f'claim-{held}').exists())
+
+    @patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
+    @patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
     def test_an_exported_concept_map_imports_with_the_map_types_it_had(self):
         """A ConceptMap read, then written back: each map type with an R4 equivalence is stored as it was."""
         map_types = ['SAME-AS', 'NARROWER-THAN', 'BROADER-THAN', 'NOT-SAME-AS']

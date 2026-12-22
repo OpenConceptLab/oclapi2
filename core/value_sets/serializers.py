@@ -3,6 +3,7 @@ import logging
 
 from django.conf import settings
 from django.db import transaction
+from django.utils import timezone
 from pydash import get
 from rest_framework import serializers
 from rest_framework.fields import CharField, DateField, SerializerMethodField, ChoiceField, DateTimeField, \
@@ -273,7 +274,8 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                                             f' {instance.mnemonic}.'})
             return instance
 
-        if self.refuses_version_id(validated_data.get('version', instance.version)):
+        if self.refuses_another_id(instance, validated_data) or self.refuses_version_id(
+                validated_data.get('version', instance.version)):
             return instance
         user = self.context['request'].user
         try:
@@ -336,9 +338,12 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         transform) is replaced. Only references a compose can show (to concepts) are removed.
         """
         stored = {}
-        for reference in head.references.filter(reference_type='concepts').order_by('id'):
+        # only what clause_key, evaluated_alike and the update read
+        for reference in head.references.filter(reference_type='concepts').only(
+                'id', 'collection_id', 'expression', 'include', 'valueset', 'cascade', 'resource_version', 'transform',
+                'display', 'concept_details').order_by('id'):
             stored.setdefault(CollectionReference.clause_key(reference), []).append(reference)
-        new_references, kept = [], set()
+        new_references, kept, changed = [], set(), []
         for reference in references:
             existing = next((stored_ for stored_ in stored.get(CollectionReference.clause_key(reference)) or []
                              if evaluated_alike(stored_, reference)), None)
@@ -348,7 +353,10 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
             kept.add(existing.id)
             if (existing.display, existing.concept_details) != (reference.display, reference.concept_details):
                 existing.display, existing.concept_details = reference.display, reference.concept_details
-                existing.save(update_fields=['display', 'concept_details', 'updated_at'])
+                existing.updated_at = timezone.now()
+                changed.append(existing)
+        if changed:  # in one statement
+            CollectionReference.objects.bulk_update(changed, ['display', 'concept_details', 'updated_at'])
         return new_references, [
             reference.id for references_ in stored.values() for reference in references_ if reference.id not in kept]
 

@@ -480,7 +480,6 @@ class TranslateMappingsTest(TranslateCorpusMixin, OCLTestCase):
         self.assertEqual(len(self.matches(parameters)), 2)
         self.assertEqual(len(self.values(parameters, 'message')), 1)
 
-
     def test_a_match_carries_the_map_types_of_its_mappings(self):
         """
         Mappings to one code by one relationship are one match, as without map types; it carries each of their map

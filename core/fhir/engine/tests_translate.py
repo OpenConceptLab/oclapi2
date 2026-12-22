@@ -220,6 +220,14 @@ class MapFormsTest(OCLTestCase):
         target['extension'] = True  # not a list: no map type, and no error
         [match] = named(run([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)], resources), 'match')
         self.assertEqual([extension['valueString'] for extension in match['extension']], ['Q-AND-A'])
+        # read as a ConceptMap write reads it: only a valueString, of one extension
+        for extension in ([{'url': MAP_TYPE_EXTENSION, 'valueCode': 'MAPS TO'}],
+                          [{'url': MAP_TYPE_EXTENSION, 'valueString': 'MAPS TO'}] * 2):
+            with self.subTest(extension):
+                target['extension'] = extension
+                [match] = named(run([('system', SOURCE), ('code', 'code-1'), ('targetsystem', TARGET)], resources),
+                                'match')
+                self.assertEqual([extension['valueString'] for extension in match['extension']], ['Q-AND-A'])
 
     def test_a_map_naming_a_value_set_in_place_of_a_code_is_refused(self):
         with_value_set = copy.deepcopy(concept_map_full())

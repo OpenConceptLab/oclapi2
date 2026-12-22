@@ -7,7 +7,8 @@ from django.db import connection, transaction
 from django.db.models import F
 from mock import patch
 
-from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, EXPANSION_LOCKED_REPO_VERSION_TOGGLE
+from core.collections.constants import (
+    EXPANSION_FHIR_RULES_TOGGLE, EXPANSION_LOCKED_REPO_VERSION_TOGGLE, READD_RESERVED_ATTEMPTS)
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.models import Collection, CollectionReference, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
@@ -551,6 +552,40 @@ class ReservedEditsTest(ReservedMembersMixin, OCLTestCase):
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
         self.remove(code='XA')
         self.assertEqual(set(self.expansion.concepts.values_list('id', flat=True)), members)
+
+    def test_a_removal_of_a_reserved_code_with_the_rules_off(self):
+        """Its re-add can't work them out again: the expansion holds none, and is no longer one built under the rules,
+        so none comes back when they're on again until it's rebuilt; its health is out of date"""
+        self.stored_from({'code': 'A1'}, {'code': 'XA'}, {'code': 'XB'})
+        self.assertEqual(self.reserved(), [('XA', '1.0'), ('XB', '1.0')])
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
+        with patch.object(Expansion, 'mark_health_out_of_date', autospec=True) as out_of_date:
+            self.remove(code='XA')
+        out_of_date.assert_called()
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertEqual(
+            [self.reserved(), expansion.versions_apart, expansion.built_under_fhir_rules], [[], None, None])
+        set_toggle(EXPANSION_FHIR_RULES_TOGGLE, True)
+        self.edit(code='XC')
+        self.assertEqual(self.reserved(), [])
+
+    def test_a_removal_whose_references_keep_changing(self):
+        """Its re-add tries a few times, then says its reserved codes may be out of date"""
+        self.stored_from({'code': 'A1'}, {'code': 'XA'}, {'code': 'XB'})
+        add_references, calls = Expansion.add_references, []
+
+        def another_meanwhile(expansion, references, *args, **kwargs):
+            calls.append(1)
+            CollectionReference.objects.create(
+                collection=self.collection, system=CANONICAL, code=f'X{len(calls)}', expression=f'/x/{len(calls)}/')
+            return add_references(expansion, references, *args, **kwargs)
+        with patch.object(Expansion, 'add_references', another_meanwhile), \
+                patch.object(Expansion, 'mark_health_out_of_date', autospec=True) as out_of_date, \
+                self.assertLogs('oclapi', 'WARNING') as logged:
+            self.remove(code='XA')
+        self.assertEqual(len(calls), READD_RESERVED_ATTEMPTS)
+        out_of_date.assert_called()
+        self.assertIn('kept changing while its reserved codes were worked out again', '\n'.join(logged.output))
 
     def test_a_second_reference_to_all_of_it(self):
         """One entry, with what's excluded from it"""

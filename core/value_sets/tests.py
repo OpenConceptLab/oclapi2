@@ -2,7 +2,9 @@ from itertools import product
 
 from mock.mock import patch, Mock
 
+from django.db import connection
 from django.test import tag
+from django.test.utils import CaptureQueriesContext
 from core.collections.models import CollectionReference, Collection, Expansion
 from core.collections.tests.tests_filters import set_fhir_rules
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
@@ -933,6 +935,31 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
                 self.assertIn(f"{path}: the modifier extension 'http://example.org/modifier'", str(response.data))
                 self.assertFalse(Collection.objects.filter(user=self.user, mnemonic='vs').exists())
 
+    def test_a_compose_with_no_include_or_an_inactive_that_isnt_a_boolean_is_refused(self):
+        """FHIR R4 makes compose.include 1..*, and compose.inactive a boolean: "false", a string, isn't read as False"""
+        include = [{'system': self.source.canonical_url}]
+        for message, compose in (
+                ('compose.include: a compose includes at least one', {'inactive': False}),
+                ('compose.include: a compose includes at least one', {'include': [], 'inactive': False}),
+                ('compose.include: a compose includes at least one', {'include': None, 'inactive': False}),
+                ('compose.include[0]: it names a code system (system) or value sets', {'include': [{}]}),
+                ('compose.include[0]: it names a code system (system) or value sets', {'include': [{'valueSet': []}]}),
+                ('compose.inactive: it must be a boolean', {'include': include, 'inactive': 'false'}),
+                ('compose.inactive: it must be a boolean', {'include': include, 'inactive': 'yes'}),
+        ):
+            with self.subTest(compose):
+                response = self.write(compose)
+
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertIn(message, str(response.data))
+                self.assertNotIn('include_retired', str(response.data))
+                self.assertFalse(Collection.objects.filter(user=self.user, mnemonic='vs').exists())
+
+        self.assertEqual(self.write({'include': include}).status_code, 201)
+        response = self.update({'inactive': True})  # an update's compose replaces HEAD's, so it includes too
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('compose.include: a compose includes at least one', str(response.data))
+
     def test_a_filter_with_no_value_or_codes_with_no_system_are_refused(self):
         for message, include in (
                 ("compose.include[0].filter[0]: the filter on 'concept_class' (=) has no value",
@@ -967,6 +994,40 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
                 'resourceType': 'ValueSet', 'id': 'vs', 'url': 'http://example.org/vs', 'version': version,
                 'status': 'active', 'name': 'vs', 'compose': compose
             }, HTTP_AUTHORIZATION='Token ' + self.user.get_token(), format='json')
+
+    def test_an_update_reads_head_s_references_and_saves_the_changed_ones_in_a_fixed_number_of_statements(self):
+        """However many listed codes it changes: their displays are saved together, and each reference is read once"""
+        system = self.source.canonical_url
+        queries = []
+        for codes in (['A'], ['A', 'B', 'C']):
+            with self.subTest(codes):
+                Collection.objects.filter(user=self.user, mnemonic='vs').delete()
+                self.assertEqual(self.write({'include': [{'system': system, 'concept': [
+                    {'code': code, 'display': code} for code in codes]}]}).status_code, 201)
+                with patch.object(Expansion, 'queue_rebuild', autospec=True, return_value=None), \
+                        CaptureQueriesContext(connection) as context:
+                    head = Collection.objects.get(user=self.user, mnemonic='vs', version='HEAD')
+                    self.assertEqual(ValueSetDetailSerializer.update_references(head, [
+                        CollectionReference(expression=reference.expression, include=True, display=f'{code} again',
+                                            valueset=reference.valueset, concept_details=reference.concept_details)
+                        for code, reference in zip(codes, head.references.order_by('id'))]), ([], []))
+                queries.append(len(context.captured_queries))
+                self.assertEqual(sorted(head.references.values_list('display', flat=True)),
+                                 [f'{code} again' for code in codes])
+        self.assertEqual(queries[0], queries[1])
+
+    def test_an_update_whose_id_names_another_value_set_is_refused(self):
+        """As a CodeSystem's or ConceptMap's is: HEAD keeps its own id, so the update would be read as this one's"""
+        include = [{'system': self.source.canonical_url}]
+        self.assertEqual(self.write({'include': include}).status_code, 201)
+        response = self.client.put(f'/users/{self.user.mnemonic}/ValueSet/vs/', {
+            'resourceType': 'ValueSet', 'id': 'other', 'url': 'http://example.org/vs', 'version': '2',
+            'status': 'active', 'name': 'vs', 'compose': {'include': include}
+        }, HTTP_AUTHORIZATION='Token ' + self.user.get_token(), format='json')
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('The id must be vs', str(response.data))
+        self.assertFalse(Collection.objects.filter(user=self.user, mnemonic='vs', version='2').exists())
 
     def test_an_update_changes_a_listed_code_s_display_designations_and_extensions(self):
         system = self.source.canonical_url
