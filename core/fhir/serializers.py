@@ -113,12 +113,18 @@ class FhirRepositorySerializerMixin:
         HEAD as it's stored once the update has written it, made into the update's new version (unsaved), so the
         version says what HEAD says, a concurrent edit since included. Its version label and status (released, retired)
         are the resource's, else those of the version the URL resolved (`instance`). It's the latest version, and like
-        any new version it starts with no background tasks, member counts or record of removed members.
+        any new version it starts with no background tasks, member counts or record of removed members. When it's
+        released and neither the resource nor HEAD gives a date, HEAD is dated now, as as_unreleased_head does for a
+        create: the version takes HEAD's date (update_version_data). Only here, once the update's content is written,
+        so an update refused before leaves HEAD undated.
         """
+        released = validated_data.get('released', instance.released)
+        if released:
+            type(head).objects.filter(id=head.id, revision_date__isnull=True).update(revision_date=timezone.now())
         head.refresh_from_db()
         head.id = None
         head.version = validated_data.get('version', instance.version)
-        head.released = validated_data.get('released', instance.released)
+        head.released = released
         head.retired = validated_data.get('retired', instance.retired)
         head.is_latest_version = True
         head._background_process_ids = []  # pylint: disable=protected-access
