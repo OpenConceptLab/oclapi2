@@ -4286,6 +4286,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             # resource-versioned references last, so they can reuse the lock the others set
             include_refs = sorted(
                 include_refs, key=lambda ref: ref.can_resolve_to_repo_version_with_resource_version)
+            exclude_refs = sorted(
+                exclude_refs, key=lambda ref: ref.can_resolve_to_repo_version_with_resource_version)
         pinned_refs = [
             ref for ref in [*include_refs, *exclude_refs] if ref.can_resolve_to_repo_version_with_resource_version
         ] if resolve_by_resource_version else []
@@ -5937,7 +5939,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             # as a build evaluates it: in what system-version names for its source, else in the version it resolves to.
             # A reference to a concept or mapping version picks among these
             picked_from = [
-                named for named in system_versions if drop_version(named.uri) == drop_version(version.uri)
+                entry for entry in system_versions if drop_version(entry.uri) == drop_version(version.uri)
             ] or [version]
             evaluated_versions.extend((_version, reference.include) for _version in picked_from)
         if resolution_on:

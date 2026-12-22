@@ -6511,18 +6511,20 @@ class ExpansionTest(OCLTestCase):
                 concepts[2].get_latest_version().uri,
             ]}, collection.created_by)
 
-            for mnemonic, parameters in [
-                    ('url', {'system-version': f'{source.uri}|v1'}),
-                    ('canonical', {'system-version': f'{source.canonical_url}|v1'}),
-                    ('spaced-key', {'system - version': f'{source.uri}|v1'})]:
-                for fhir_rules in (False, True):
+            for mnemonic, parameters, rules, kept in [
+                    ('url', {'system-version': f'{source.uri}|v1'}, (False, True), {v0, v1}),
+                    ('canonical', {'system-version': f'{source.canonical_url}|v1'}, (False, True), {v0, v1}),
+                    ('spaced-key', {'system - version': f'{source.uri}|v1'}, (False, True), {v0, v1}),
+                    # decides the version a reference names too, under FHIR's rules only
+                    ('forced', {'force-system-version': f'{source.uri}|v1'}, (True,), {v1})]:
+                for fhir_rules in rules:
                     with self.subTest(entry=mnemonic, fhir_rules=fhir_rules), patch.object(
                             ExpansionEvaluation, 'fhir_rules', new_callable=PropertyMock, return_value=fhir_rules):
                         expansion = Expansion.persist(
                             index=False, collection_version=collection, mnemonic=f'{mnemonic}-{fhir_rules}',
                             parameters=parameters)
 
-                        self.assertEqual(set(expansion.explicit_source_versions.all()), {v0, v1})
+                        self.assertEqual(set(expansion.explicit_source_versions.all()), kept)
                         self.assertEqual(list(expansion.evaluated_source_versions.all()), [v1])
                         expansion.parameters = parameters  # saving drops the spaces from a key; older rows have them
                         self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
@@ -6531,6 +6533,66 @@ class ExpansionTest(OCLTestCase):
             expansion = Expansion.persist(index=False, collection_version=collection, mnemonic='latest')
             v3 = release('v3')
             self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {v2.url: v3.url})
+
+    def test_resolved_repo_updates_keep_news_of_a_source_system_version_doesnt_name(self):
+        named_source, unnamed_source = OrganizationSourceFactory(), OrganizationSourceFactory()
+        concepts = {
+            source: [ConceptFactory(parent=source) for _ in range(2)] for source in (named_source, unnamed_source)}
+
+        def release(source, version):
+            repo = OrganizationSourceFactory(
+                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True)
+            for concept in concepts[source]:
+                concept.get_latest_version().sources.add(repo)
+            return repo
+
+        release(named_source, 'v1')
+        release(named_source, 'v2')
+        unnamed_v1 = release(unnamed_source, 'v1')
+        collection = OrganizationCollectionFactory()
+        with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True):
+            collection.add_expressions({'expressions': [
+                expression for source in (named_source, unnamed_source) for expression in (
+                    f'{source.uri}concepts/{concepts[source][0].mnemonic}/',
+                    concepts[source][1].get_latest_version().uri,
+                )
+            ]}, collection.created_by)
+            expansion = Expansion.persist(
+                index=False, collection_version=collection, mnemonic='named',
+                parameters={'system-version': f'{named_source.uri}|v1'})
+
+            unnamed_v2 = release(unnamed_source, 'v2')
+
+            self.assertEqual(
+                expansion.get_resolved_repo_version_diff_with_latest_updates(), {unnamed_v1.url: unnamed_v2.url})
+
+    def test_resolved_repo_updates_for_concept_version_exclusions_follow_what_the_build_picks(self):
+        """A build takes its concept version exclusions last, as it does its inclusions, so one added first picks
+        among the releases the other exclusions are evaluated in"""
+        source = OrganizationSourceFactory()
+        by_version, by_code = ConceptFactory(parent=source), ConceptFactory(parent=source)
+
+        def release(version, *concepts):
+            repo = OrganizationSourceFactory(
+                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True)
+            for concept in concepts:
+                concept.get_latest_version().sources.add(repo)
+            return repo
+
+        v1 = release('v1', by_version, by_code)
+        release('v2', by_version, by_code)
+        collection = OrganizationCollectionFactory()
+        with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True):
+            for expression in (by_version.get_latest_version().uri, f'{source.uri}concepts/{by_code.mnemonic}/'):
+                collection.add_expressions(
+                    {'exclude': True, 'expressions': [expression]}, collection.created_by)
+            expansion = Expansion.persist(
+                index=False, collection_version=collection, mnemonic='named',
+                parameters={'system-version': f'{source.uri}|v1'})
+            release('v3', by_code)
+
+            self.assertEqual(list(expansion.explicit_source_versions.all()), [v1])
+            self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
 
     def test_resolved_repo_updates_pick_for_an_include_without_an_exclusion_s_version(self):
         """A build takes its includes first, so the version forced on an exclusion doesn't count for the release a
