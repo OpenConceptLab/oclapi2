@@ -2113,12 +2113,16 @@ class CollectionReference(models.Model):
         if concept_queryset is None:
             return Concept.objects.none(), mapping_queryset
 
+        selected_ids = None
         if self.cascade:
+            if self.code and self.should_transform_to_latest_version():
+                # the transform rewrites the reference to the concept it selected, not to one the cascade reaches
+                selected_ids = list(concept_queryset.values_list('id', flat=True))
             concept_queryset, mapping_queryset = self._apply_cascade(
                 concept_queryset, mapping_queryset, system_version, valueset_versions)
         if self.transform:
             concept_queryset, mapping_queryset = self._apply_transform(
-                concept_queryset, mapping_queryset, system_version)
+                concept_queryset, mapping_queryset, system_version, selected_ids)
 
         if concept_queryset is None:
             concept_queryset = Concept.objects.none()
@@ -2143,9 +2147,9 @@ class CollectionReference(models.Model):
             concept_queryset = self._apply_filters(concept_queryset, Concept, system_version)
         return concept_queryset
 
-    def _apply_transform(self, concept_queryset, mapping_queryset, system_version):
+    def _apply_transform(self, concept_queryset, mapping_queryset, system_version, selected_ids=None):
         if self.should_transform_to_latest_version():
-            concept_queryset = self._update_by_transform_to_latest_version(concept_queryset, Concept)
+            concept_queryset = self._update_by_transform_to_latest_version(concept_queryset, Concept, selected_ids)
             mapping_queryset = self.transform_to_latest_version(mapping_queryset, Mapping)
         if self.should_transform_to_versioned() and not get(system_version, 'is_head'):  # For HEAD it will be versioned
             self.version = HEAD
@@ -2222,10 +2226,12 @@ class CollectionReference(models.Model):
             queryset = Mapping.objects.none()
         return queryset
 
-    def _update_by_transform_to_latest_version(self, queryset, klass):
+    def _update_by_transform_to_latest_version(self, queryset, klass, selected_ids=None):
         queryset = self.transform_to_latest_version(queryset, klass)
         if self.code:
-            resource = queryset.first()
+            selected = queryset if selected_ids is None else self.transform_to_latest_version(
+                klass.objects.filter(id__in=selected_ids), klass)
+            resource = selected.first()
             if resource:
                 self.version = get(resource.latest_source_version, 'version')
                 self.resource_version = None
@@ -3443,9 +3449,20 @@ class CollectionReference(models.Model):
         # saved as it is rewritten
         named = self.version, self.resource_version, self.expression
         try:
+            # read before fetching, whose transform rewrites version
+            releases = CascadeReleases(self)
             self.fetch_concepts()
-            return [*set(self._concepts.values_list('uri', flat=True)),
-                    *set(self._mappings.values_list('uri', flat=True))]
+            uris = []
+            for resource_type, resources in (('concepts', self._concepts), ('mappings', self._mappings)):
+                # by the id the release holds it under, as a generated reference names it
+                releases.read_held(resources, resource_type == 'mappings')
+                for resource in resources:
+                    version = releases.name_for(resource)
+                    uri = releases.expression_for(resource, releases.code_for(resource, version, resource_type))
+                    if uri != resource.uri:  # that id is the release's alone: name the release too
+                        uri = f'/{version}/{resource_type}/'.join(uri.rsplit(f'/{resource_type}/', 1))
+                    uris.append(uri)
+            return list(dict.fromkeys(uris))
         finally:
             if self.should_generate_multiple_references():
                 self.version, self.resource_version, self.expression = named
@@ -5876,7 +5893,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         default_namespace = self.get_system_version_namespace(self.collection_version.parent_url)
         system_versions = [
             version for _, version in self.resolve_system_version_entries(
-                get(self.parameters, ExpansionParameters.INCLUDE_SYSTEM), default_namespace, evaluation) if version.id
+                ExpansionParameters.get_system_version(self.parameters), default_namespace, evaluation) if version.id
         ]
         kept = {
             'explicit_source_versions': set(),
@@ -5908,7 +5925,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 resolved[key] = repo_version if repo_version.id else None
             return resolved[key]
 
-        evaluated_versions, resource_versioned = [*system_versions], {}
+        # evaluated_versions as (version, include): a build takes its includes first
+        evaluated_versions, resource_versioned = [], {}
         references = self.collection_version.references.filter(
             models.Q(system__isnull=False) | models.Q(valueset__isnull=False))
         no_resource_version = models.Q(resource_version__isnull=True) | models.Q(resource_version='')
@@ -5916,13 +5934,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         # each distinct way of naming repositories once. Concept or mapping version references are loaded only for
         # the release pick; without it they keep just what their system or value sets name, as any reference does
         named = (references.filter(no_resource_version) if resolution_on else references).values_list(
-            'system', 'version', 'namespace', 'valueset').order_by().distinct()
+            'system', 'version', 'namespace', 'valueset', 'include').order_by().distinct()
         resource_version_references = references.exclude(no_resource_version).only(
-            'system', 'version', 'namespace', 'valueset', 'code', 'resource_version', 'reference_type', 'expression'
+            'system', 'version', 'namespace', 'valueset', 'code', 'resource_version', 'reference_type', 'expression',
+            'include'
         ) if resolution_on else []
         for reference in [
-                *(CollectionReference(system=system, version=version, namespace=namespace, valueset=valueset)
-                  for system, version, namespace, valueset in named),
+                *(CollectionReference(
+                    system=system, version=version, namespace=namespace, valueset=valueset, include=include
+                ) for system, version, namespace, valueset, include in named),
                 *resource_version_references]:
             namespace = reference.namespace or default_namespace
             for valueset in reference.valueset or []:
@@ -5945,6 +5965,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if rule:  # a parameter decides its version, recorded as evaluated
                 if rule.version:
                     kept['evaluated_source_versions'].add(rule.version.id)
+                    evaluated_versions.append((rule.version, reference.include))
                 continue
             version = resolve(Source, reference.system, namespace, reference.version or None)
             pinned = pinned_wildcards.get(reference.system_repository) if reference.names_wildcard_version and \
@@ -5961,13 +5982,19 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if not reference.is_versionless_expression:
                 kept['explicit_source_versions'].add(version.id)
                 continue
-            evaluated_versions.append(version)
+            # as a build evaluates it: in what system-version names for its source, else in the version it resolves to.
+            # A reference to a concept or mapping version picks among these
+            picked_from = [
+                entry for entry in system_versions if drop_version(entry.uri) == drop_version(version.uri)
+            ] or [version]
+            evaluated_versions.extend((_version, reference.include) for _version in picked_from)
         if resolution_on:
             for latest, references in resource_versioned.values():
                 holders = CollectionReference.get_repo_versions_holding_resource_versions(references, latest)
                 for reference in references:
                     picked = CollectionReference.pick_repo_version_with_resource_version(
-                        holders.get(reference.resource_version_key, []), evaluated_versions)
+                        holders.get(reference.resource_version_key, []), [
+                            _version for _version, include in evaluated_versions if include or not reference.include])
                     if picked:
                         kept['explicit_source_versions'].add(picked.id)
         return kept
