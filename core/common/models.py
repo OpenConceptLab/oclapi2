@@ -4,6 +4,7 @@ import threading
 import time
 import uuid
 from contextlib import nullcontext
+from datetime import timezone as dt_timezone
 from urllib.parse import quote
 
 from celery.result import AsyncResult
@@ -22,6 +23,7 @@ from django.db.models.expressions import CombinedExpression, F
 from django.utils import timezone
 from django.utils.functional import cached_property
 from django.utils.text import get_valid_filename
+from django_elasticsearch_dsl.apps import DEDConfig
 from django_elasticsearch_dsl.registries import registry
 from django_elasticsearch_dsl.signals import RealTimeSignalProcessor
 from elasticsearch import ApiError, TransportError
@@ -550,11 +552,13 @@ class BaseModel(models.Model):
         return run.finish()
 
     @staticmethod
-    def batch_index_partial_by_ids(  # pylint: disable=too-many-arguments
-            queryset, document, get_actions, single_batch=False, parallel=True, on_bulk_error=None, refresh=None
+    def batch_index_partial_by_ids(  # pylint: disable=too-many-arguments,too-many-locals
+            queryset, document, get_actions, single_batch=False, parallel=True, on_bulk_error=None, refresh=None,
+            after_batch=None
     ):
         """
-        Shared batching loop. get_actions(batch_ids) must yield ES action dicts.
+        Shared batching loop. get_actions(batch_ids) must yield ES action dicts. after_batch(batch_ids), if given, is
+        called once each batch's bulk write has returned, whether or not it failed.
 
         A BulkIndexError still left after BatchIndexRun's retries goes to `on_bulk_error` (default:
         full_index_missing_docs_or_raise). Every batch is attempted; if any failed, raises BatchIndexingError
@@ -575,6 +579,9 @@ class BaseModel(models.Model):
                     BaseModel.full_index_missing_docs_or_raise(err, queryset, document)
                 else:
                     on_bulk_error(err)
+            finally:
+                if after_batch:
+                    after_batch(ids)
 
         if single_batch:
             run.attempt(0, list(queryset.all().values_list('id', flat=True)), index_batch)
@@ -743,6 +750,7 @@ class VersionedModel(BaseResourceModel):
     released = models.BooleanField(default=False, blank=True, null=True)
     retired = models.BooleanField(default=False)
     is_latest_version = models.BooleanField(default=True)
+    LATEST_ROW_ORDER = ('-is_active', '-created_at', '-id')  # of rows flagged latest, where a race left more than one
     name = models.TextField()
     full_name = models.TextField(null=True, blank=True)
     default_locale = models.TextField(default=DEFAULT_LOCALE, blank=True)
@@ -818,7 +826,7 @@ class VersionedModel(BaseResourceModel):
         return cls.objects.filter(**{cls.mnemonic_attr: mnemonic, **filters}, version=version).first()
 
     def get_latest_version(self):
-        return self.active_versions.filter(is_latest_version=True).order_by('-created_at').first()
+        return self.active_versions.filter(is_latest_version=True).order_by(*self.LATEST_ROW_ORDER).first()
 
     def get_last_version(self):
         return self.active_versions.order_by('-created_at').first()
@@ -1217,8 +1225,12 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         indexing queue, with its arguments saved so it can be rerun; a chunk that can't be queued is left as a failed
         Task. user: who the Tasks belong to (and can cancel them), by default this repository's last editor.
         """
+        self.queue_resources_reindex(concept_ids, mapping_ids, user or self.updated_by)
+
+    @staticmethod
+    def queue_resources_reindex(concept_ids, mapping_ids, user):
+        """queue_children_reindex, for a caller with no repository to name: user, who the Tasks belong to, must exist"""
         from core.tasks.models import Task
-        user = user or self.updated_by
         for resource, ids in (('concept', concept_ids), ('mapping', mapping_ids)):
             for chunk in chunks(sorted(ids), REINDEX_CHUNK_SIZE):
                 args = [resource, {'id__in': chunk}]
@@ -1726,6 +1738,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         obj.is_active = True
         sync = kwargs.pop('sync', False)
         expansion = kwargs.pop('expansion', None)
+        holds_import_claim = kwargs.pop('holds_import_claim', False)
         if user:
             obj.created_by = user
             obj.updated_by = user
@@ -1735,14 +1748,15 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             errors[repo_resource_name.lower()] = 'Version Head not found.'
             return errors
 
-        cls.persist_new_version_in_transaction(obj, head, user, sync, expansion, **kwargs)
+        cls.persist_new_version_in_transaction(obj, head, user, sync, expansion, holds_import_claim, **kwargs)
         return errors
 
     @classmethod
     def persist_new_version_in_transaction(  # pylint: disable=too-many-arguments
-            cls, obj, head, user, sync, expansion=None, **kwargs):
+            cls, obj, head, user, sync, expansion=None, holds_import_claim=False, **kwargs):
         """`expansion`: what an expansion create is given (Collection.cascade_children_to_expansion), for its seed to
-        make once its references are copied"""
+        make once its references are copied. holds_import_claim: the copy of HEAD claims it for the import that made
+        the version (Task.claim_import_targets), until it's copied, so another import can't write to it first."""
         is_test_mode = get(settings, 'TEST_MODE', False)
         with transaction.atomic():
             # Serialize version creation with destructive child operations on the HEAD repository.
@@ -1767,6 +1781,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                     name=seed_children_to_new_version.__name__,
                     args=task_args,
                     kwargs={'expansion': expansion} if expansion else None,
+                    import_targets=[head.uri] if holds_import_claim else None,
                 )
 
                 # Mark the version as processing before the response goes out
@@ -2215,26 +2230,48 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
     def get_export_download_name(self, export_path):
         """
         Name a client saves the export under, set on the signed URL:
-        [owner-type]_[owner]_[repo-type]_[repo]_[repo-version]_[expansion]_[lastUpdated].zip
-        lastUpdated is read from the storage key, so the name matches the export's content. A key without one
-        right after this version's prefix gets no name (None), and the download keeps its storage name. Characters
-        that aren't safe in a filename become '-'.
+        [owner-type]_[owner]_[repo-type]_[repo]_[repo-version]_[expansion]_[date].zip
+        date (UTC) is a released version's release time (get_released_at), else when the export was written to
+        storage; never the content's last change the key carries. It's left out when neither can be read: a migrated
+        key's write time is the copy's, so a release is never dated by it. A key without a timestamp right after this
+        version's prefix isn't this version's export: it gets no name (None), and the download keeps its storage name.
+        Characters that aren't safe in a filename become '-'.
         """
         # current (2026-09-30_123456) or legacy (20260930123456) key timestamp
-        match = re.fullmatch(
+        is_own_key = re.fullmatch(
             re.escape(self.get_version_export_path(suffix=None)) + EXPORT_KEY_TIMESTAMP_PATTERN, export_path
         ) or re.fullmatch(
             re.escape(self.get_legacy_version_export_path(suffix=None)) + EXPORT_KEY_TIMESTAMP_PATTERN, export_path)
-        if not match:
+        if not is_own_key:
             return None
 
         parts = (get(self, 'expansion_uri') or self.uri).strip('/').split('/')
         # the uri percent-encodes the version, HEAD's uri has none and an expansion uri follows it with 'expansions',
         # so the version comes from the model
         parts[4:6] = [self.version]
-        year, month, day, time_of_day = match.groups()
-        parts.append(f'{year}-{month}-{day}_{time_of_day}')
+        if self.released and not self.is_head:
+            dated_at = self.get_released_at()
+        else:
+            dated_at = get_export_service().last_modified(export_path)
+        if dated_at:
+            if timezone.is_aware(dated_at):
+                dated_at = dated_at.astimezone(dt_timezone.utc)
+            parts.append(dated_at.strftime('%Y-%m-%d_%H%M%S'))
         return '_'.join(re.sub(r'[^A-Za-z0-9._@-]+', '-', part) for part in parts) + '.zip'
+
+    def get_released_at(self):
+        """
+        When this version was last released: its latest Released event, else its Created event if it was created
+        released (only sources record one). None when neither was recorded. revision_date can't serve: a new version
+        takes HEAD's. A Created event timed exactly at created_at is seed_events' backfill, whose snapshot is from
+        the deploy, not the creation, so only a later one counts.
+        """
+        from core.events.models import Event
+        events = Event.objects.filter(
+            referenced_object_url=self.uri, created_at__gte=self.created_at).order_by('-created_at')
+        return events.filter(event_type=Event.RELEASED).values_list('created_at', flat=True).first() or events.filter(
+            event_type=Event.CREATED, created_at__gt=self.created_at, _referenced_object__released=True
+        ).values_list('created_at', flat=True).first()
 
     def has_export(self):
         service = get_export_service()
@@ -2573,6 +2610,150 @@ def on_commit_reaching_write(instance, send):
     connection.on_commit(call, robust=connection.in_atomic_block)
 
 
+class SearchDocumentDelete(models.Model):
+    """
+    A deleted row whose search documents are still to be deleted. Written in the delete's own transaction, so a
+    committed delete can't lose its documents' cleanup, even if its process ends right after, and a rolled back one
+    leaves none. drain() deletes the documents and then the rows: queued once the delete commits, and every few
+    minutes by beat for what that missed. A row ES fails stays, counted in attempts, for the next drain.
+    One commit hook a transaction, not one a row: Django pops its hooks from the front of a list.
+    """
+    class Meta:
+        db_table = 'search_document_deletes'
+
+    id = models.BigAutoField(primary_key=True)
+    app_label = models.CharField(max_length=100)
+    model_name = models.CharField(max_length=100)
+    resource_id = models.BigIntegerField()
+    attempts = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    CHUNK_SIZE = 1000
+    MAX_REPORTED_IDS = 20
+    _local = threading.local()
+
+    @classmethod
+    def get_queued_hooks(cls):
+        """{database: the commit hook list a drain is queued from}; Django swaps it on commit and rollback"""
+        if not hasattr(cls._local, 'hooks'):
+            cls._local.hooks = {}
+        return cls._local.hooks
+
+    @classmethod
+    def add(cls, instance):
+        using = instance._state.db or 'default'  # pylint: disable=protected-access
+        meta = instance._meta  # pylint: disable=protected-access
+        cls.objects.using(using).create(app_label=meta.app_label, model_name=meta.model_name, resource_id=instance.pk)
+        connection = transaction.get_connection(using)
+        hooks = cls.get_queued_hooks()
+        if hooks.get(using) is not connection.run_on_commit:
+            hooks[using] = connection.run_on_commit
+            connection.on_commit(lambda: cls.queue_drain(using), robust=True)
+
+    @classmethod
+    def queue_drain(cls, using):
+        from core.common.tasks import delete_search_documents
+        cls.get_queued_hooks().pop(using, None)
+        try:
+            delete_search_documents.apply_async(queue='indexing')
+        except Exception as ex:  # pylint: disable=broad-except
+            logger.warning('Could not queue the search document deletes, beat drains them: %s', ex)
+
+    @classmethod
+    def drain(cls):
+        """
+        Every pending row, CHUNK_SIZE at a time, each chunk in a transaction that skips rows another drain holds. Rows
+        whose documents are gone (or ES never had) are deleted; the rest count an attempt and go to Errbit. A failure of
+        one model or index fails its rows only, so later ones still drain; ES unreachable or rejecting requests ends the
+        run. Returns {'deleted': n, 'failed': n}.
+        """
+        summary = {'deleted': 0, 'failed': 0}
+        last_id = 0
+        while True:
+            with transaction.atomic():
+                rows = list(cls.objects.select_for_update(skip_locked=True).filter(
+                    id__gt=last_id).order_by('id')[:cls.CHUNK_SIZE])
+                if not rows:
+                    return summary
+                last_id = rows[-1].id
+                unavailable = None
+                try:
+                    failed, errors = cls.delete_documents(rows)
+                except Exception as ex:  # pylint: disable=broad-except
+                    failed, errors, unavailable = rows, [ex], ex
+                failed_ids = {row.id for row in failed}
+                cls.objects.filter(id__in=[row.id for row in rows if row.id not in failed_ids]).delete()
+                if failed:
+                    cls.objects.filter(id__in=failed_ids).update(attempts=F('attempts') + 1)
+                    cls.report(failed, errors)
+            summary['deleted'] += len(rows) - len(failed)
+            summary['failed'] += len(failed)
+            if unavailable:
+                return summary
+
+    @classmethod
+    def delete_documents(cls, rows):
+        """
+        Deletes these rows' documents. Returns the rows ES failed for, but not one whose document it didn't have, and
+        the errors that failed a model's rows as a whole. Raises what shows ES can't take requests now
+        (is_es_unavailable), which no later row would get past either.
+        """
+        from django.apps import apps
+        by_model = {}
+        for row in rows:
+            by_model.setdefault((row.app_label, row.model_name), {})[row.resource_id] = row
+        failed, errors = [], []
+        for (app_label, model_name), model_rows in by_model.items():
+            try:
+                failed_ids = set()
+                for document in registry.get_documents([apps.get_model(app_label, model_name)]):
+                    if not document.django.ignore_signals:
+                        failed_ids |= cls.delete_from(document, sorted(model_rows))
+            except Exception as ex:  # pylint: disable=broad-except
+                if cls.is_es_unavailable(ex):
+                    raise
+                failed_ids = set(model_rows)
+                errors.append(ex)
+            failed += [model_rows[_id] for _id in sorted(failed_ids) if _id in model_rows]
+        return failed, errors
+
+    @staticmethod
+    def is_es_unavailable(ex):
+        """ES unreachable, or rejecting requests for now (overloaded, read-only)"""
+        return isinstance(ex, (TransportError, ConnectionError)) or BatchIndexRun.is_rejected(ex)
+
+    @staticmethod
+    def delete_from(document, ids):
+        """Deletes these documents from its index. Returns the ids ES failed to delete, not one it didn't have"""
+        doc = document()
+        index_name = doc._index._name  # pylint: disable=protected-access
+        try:
+            BatchIndexRun.bulk(
+                doc, ({'_op_type': 'delete', '_index': index_name, '_id': _id} for _id in ids), parallel=False,
+                refresh=doc.django.auto_refresh)
+        except BulkIndexError as ex:
+            failed = set()
+            for error in ex.errors:
+                details = BatchIndexRun.get_error_details(error)
+                if details['status'] == 404:
+                    continue
+                if details['id'] is None:  # can't tell which: every one counts
+                    return set(ids)
+                failed.add(int(details['id']))
+            return failed
+        return set()
+
+    @classmethod
+    def report(cls, rows, errors=()):
+        ids = [f'{row.app_label}.{row.model_name}:{row.resource_id}' for row in rows[:cls.MAX_REPORTED_IDS]]
+        message = (f'Search documents of {len(rows)} deleted row(s) could not be deleted, after up to '
+                   f'{max(row.attempts for row in rows) + 1} attempt(s), first {len(ids)}: {ids}')
+        if errors:
+            message += ': ' + '; '.join(BatchIndexRun.describe(error) for error in errors[:3])
+        logger.error(message)
+        ERRBIT_LOGGER.log(BatchIndexingError(message))
+
+
 class CelerySignalProcessor(RealTimeSignalProcessor):
     """Indexes what's saved, once committed. Not while side effects are refused (core.side_effects): what a
     request-time evaluation saves is rolled back, so it's skipped quietly, not refused row by row"""
@@ -2596,3 +2777,12 @@ class CelerySignalProcessor(RealTimeSignalProcessor):
             else:
                 handle_m2m_changed.apply_async(
                     (instance.app_name, instance.model_name, instance.id, action), queue='indexing', permanent=False)
+
+    def handle_delete(self, sender, instance, **kwargs):
+        """Deletes the row's documents once the delete commits (SearchDocumentDelete), not at once inside it"""
+        if is_refusing() or instance.__class__ not in registry.get_models() or not DEDConfig.autosync_enabled():
+            return
+        if get(settings, 'TEST_MODE', False):
+            super().handle_delete(sender, instance, **kwargs)
+        else:
+            SearchDocumentDelete.add(instance)

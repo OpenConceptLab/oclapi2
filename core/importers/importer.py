@@ -147,9 +147,12 @@ class ResourceKind:
         resource_type = resource.get('resourceType')
         return resource_type if resource_type and isinstance(resource_type, str) else resource.get('type')
 
+    KEY_FIELDS = {'id', 'map_type', 'from_concept_url', 'from_concept_code', 'to_concept_url', 'to_concept_code'}
+
     def __init__(self):
         self.fhir_type = self.type = None
         self.depth = 0
+        self.fields = {}  # the resource's own KEY_FIELDS, for its line key
 
     def starts(self, event):
         """Whether an event, not read yet, starts a resource"""
@@ -162,6 +165,9 @@ class ResourceKind:
             return not self.depth and event == 'end_map'
         if self.starts(event):
             self.fhir_type = self.type = None
+            self.fields = {}
+        elif self.depth == 1 and prefix in self.KEY_FIELDS and event in {'string', 'number'}:
+            self.fields[prefix] = value
         elif self.depth == 1 and prefix in {'resourceType', 'type'} and event != 'map_key':
             value = value if event == 'string' else None  # the last value of a key repeated, as a dict keeps it
             if prefix == 'type':
@@ -233,7 +239,7 @@ class ImportTask(BaseModel):
         import_final_task.revoke()
         for task_id in self.subtask_ids:
             child = AsyncResult(task_id)
-            child.revoke()
+            child.revoke(terminate=True, signal='SIGKILL')  # one that runs stops writing, as a legacy import's parts do
 
     @import_async_result.setter
     def import_async_result(self, import_async_result):
@@ -352,6 +358,7 @@ class ImportTask(BaseModel):
         self.set_result(task)
         task.state = states.FAILURE if self._has_failed_subtask or self._ready_subtasks < len(self.subtask_ids) \
             else states.SUCCESS
+        task.import_targets = None  # the import has ended, so another may write to its sources
         with transaction.atomic():
             if type(task).objects.select_for_update().filter(id=task.id).exclude(state=states.REVOKED).exists():
                 task.save()
@@ -402,6 +409,7 @@ class Importer:
     update_if_exists: bool = True
     MIN_BATCH_SIZE: int = 50
     IMPORT_CACHE: str = "import_cache/"
+    LINE_KEY_IMPORTERS: ClassVar[dict] = {'Concept': ConceptImporter, 'Mapping': MappingImporter}
 
     # pylint: disable=too-many-arguments
     def __init__(  # pylint: disable=too-many-arguments
@@ -418,7 +426,10 @@ class Importer:
         self.isolated_version = isolated_version
         self.update_if_exists = update_if_exists
         self.version_lines = []
+        self.line_keys = {}  # resource type -> file -> each line's key (get_line_key), for a seed's lines
         self.content_targets = set()
+        self.fhir_resources = []  # (url, id) of a seed's CodeSystems and ConceptMaps, whose sources it claims
+        self.source_line_uris = set()  # the sources a seed's Source lines write, by their id
         self.content_lines = []  # what preflight needs of each Concept and Mapping line in a seeding import
 
     def validate_versioning(self, resources, resource_types):
@@ -449,6 +460,20 @@ class Importer:
         import_task.time_finished = timezone.now()
         return import_task.model_dump()
 
+    def claim_import_targets(self):
+        """
+        A seed claims its version's source, and those of its lines, for this import (Task.claim_import_targets), or the
+        import stops. Sources its user can't edit aren't claimed: its lines into them fail.
+        """
+        targets = {*self.content_targets, *(Source.get_import_target(line) for line in self.version_lines[:1])}
+        user = UserProfile.objects.filter(username=self.username).first()
+        uris = Source.get_claimable_uris({
+            *(Source.get_import_target_uri(target) for target in targets), *self.source_line_uris,
+            *ResourceImporter.get_fhir_source_uris(self.owner_type, self.owner, self.fhir_resources)}, user)
+        refusal = Task.claim_import_targets(self.task_id, uris, user)
+        if refusal:
+            raise ValidationError(refusal)
+
     @staticmethod
     def get_isolated_version_resource_types(resource_types):
         resource_types = [_type for _type in resource_types if _type != 'Source Version']
@@ -458,16 +483,14 @@ class Importer:
     def is_npm_import(self) -> bool:
         return self.import_type == 'npm'
 
-    def run(self):  # pylint: disable=too-many-locals
-        time_started = timezone.now()
-        resource_types = ['CodeSystem', 'ValueSet', 'ConceptMap']
-        resource_types.extend(ResourceImporter.get_resource_types())
+    def download(self):
+        """Copies a file the import names by URL to this import's own file, which its subtasks read."""
         if not self.path.startswith('/'):  # not local path
             key = self.path
             protocol_index = key.find('://')
             if protocol_index:
                 key = key[protocol_index+3:]
-            key = key.replace('/', '_')
+            key = f'{self.task_id}_' + key.replace('/', '_')  # this import's copy: its parts read it later
             if settings.DEBUG:
                 file_url = os.path.join(settings.MEDIA_ROOT, 'import_uploads')
                 os.makedirs(file_url, exist_ok=True)
@@ -494,37 +517,57 @@ class Importer:
                                               headers={'content-type': 'application/octet-stream'})
                     self.path = key
 
+    def run(self):  # pylint: disable=too-many-locals
+        time_started = timezone.now()
+        resource_types = ['CodeSystem', 'ValueSet', 'ConceptMap']
+        resource_types.extend(ResourceImporter.get_resource_types())
+        self.download()
+
         resources = {}
         dependencies = []
 
         self.prepare_resources(self.path, resource_types, dependencies, [], resources)
+        self.claim_import_targets()  # before preflight reads the sources, so it reads what this import writes over
         try:
             resource_types = self.validate_versioning(resources, resource_types)
         except WriteRefused as ex:
+            Task.release_import_targets(self.task_id)
             return self.get_refused_result(ex, resources, time_started, dependencies)
-        self.index = should_index_import(self.index, sum(sum(files.values()) for files in resources.values()))
-        tasks = self.prepare_tasks(resource_types, dependencies, resources)
-        if tasks:
-            # Return the task id of the chain to track the end of execution.
-            # We do not wait for the end of execution of tasks here to free up worker and memory.
-            # It is also to be able to pick up running tasks in the event of restart and not having to handle restarting
-            # the main task.
-            result = ImportTask(time_started=time_started, subtask_lines=self.get_subtask_lines(tasks),
-                                dependencies=dependencies)
-
-            for _, files in resources.items():
-                for _, count in files.items():
-                    result.initial_summary.total += count
-
-            result.initial_summary.dependencies = dependencies
-            # In the future we will let the user approve the import before scheduling tasks.
-            self.schedule_tasks(tasks, result)
-            return result.model_dump(exclude={'summary'})
+        except BaseException:
+            Task.give_up_import(self.task_id)
+            raise
+        try:
+            self.index = should_index_import(self.index, sum(sum(files.values()) for files in resources.values()))
+            tasks = self.prepare_tasks(resource_types, dependencies, resources)
+            if tasks:  # its claim then ends with the import (ImportTask.finish)
+                return self.queue_import(tasks, resources, time_started, dependencies)
+        except BaseException:
+            Task.give_up_import(self.task_id)
+            raise
+        Task.release_import_targets(self.task_id)  # nothing to import
 
         import_task = ImportTask(time_started=time_started, dependencies=dependencies)
         import_task.initial_summary.dependencies = dependencies
         import_task.time_finished = timezone.now()
         return import_task.model_dump()
+
+    def queue_import(self, tasks, resources, time_started, dependencies):
+        """Queues the import's subtasks, and returns its plan."""
+        # Return the task id of the chain to track the end of execution.
+        # We do not wait for the end of execution of tasks here to free up worker and memory.
+        # It is also to be able to pick up running tasks in the event of restart and not having to handle restarting
+        # the main task.
+        result = ImportTask(time_started=time_started, subtask_lines=self.get_subtask_lines(tasks),
+                            dependencies=dependencies)
+
+        for _, files in resources.items():
+            for _, count in files.items():
+                result.initial_summary.total += count
+
+        result.initial_summary.dependencies = dependencies
+        # In the future we will let the user approve the import before scheduling tasks.
+        self.schedule_tasks(tasks, result)
+        return result.model_dump(exclude={'summary'})
 
     def prepare_resources(self, path, resource_types, dependencies, visited_dependencies, resources):
         # pylint: disable=too-many-locals,too-many-branches
@@ -621,9 +664,10 @@ class Importer:
                 # Import resource types in order.
                 files = []
                 groups = []
+                ranges = [[]]  # each subtask's lines, by the file's key in resources
                 batch_size = task_batch_size
-                for filepath, count in resources.get(resource_type).items():
-                    if not filepath.startswith(package):
+                for path_key, count in resources.get(resource_type).items():
+                    if not path_key.startswith(package):
                         continue
 
                     start_index = 0
@@ -634,9 +678,10 @@ class Importer:
                         else:
                             # If a file contains more than batch resources then split in multiple tasks in batches.
                             end_index = start_index + batch_size
-                        filepath = filepath.removeprefix(package)
+                        filepath = path_key.removeprefix(package)
                         filepath = filepath.removeprefix('/')
                         files.append({"filepath": filepath, "start_index": start_index, "end_index": end_index})
+                        ranges[-1].append((path_key, start_index, end_index))
 
                         batch_size -= end_index - start_index
                         start_index = end_index
@@ -645,6 +690,7 @@ class Importer:
                             groups.append({"path": package, "username": self.username, "owner_type": self.owner_type,
                                            "owner": self.owner, "resource_type": resource_type, "files": files})
                             files = []
+                            ranges.append([])
                             batch_size = task_batch_size
 
                 if files:
@@ -653,7 +699,7 @@ class Importer:
                                    "owner": self.owner, "resource_type": resource_type, "files": files})
 
                 if groups:
-                    tasks.append(groups)
+                    tasks.append(self.merge_tasks_sharing_lines(resource_type, groups, ranges))
         return tasks
 
     @staticmethod
@@ -751,10 +797,54 @@ class Importer:
                     if kind.value in resource_types:
                         path_key = path + '/' + file_path if file_path else path
                         resources[kind.value][path_key] = resources[kind.value].get(path_key, 0) + 1
+                        self.add_line_key(kind, path_key)
                     if is_package_file:
                         break
         except JSONError as json_error:
             raise JSONError(f'Failed to process {path}/{file_path}') from json_error
+
+    def add_line_key(self, kind, path_key):
+        """Keeps what a seed's Concept or Mapping line writes, so prepare_tasks runs lines of one resource together."""
+        importer = self.LINE_KEY_IMPORTERS.get(kind.value)
+        if self.isolated_version and importer:
+            self.line_keys.setdefault(kind.value, {}).setdefault(path_key, []).append(
+                importer.get_line_key(kind.fields))
+
+    def merge_tasks_sharing_lines(self, resource_type, groups, ranges):
+        """
+        The subtasks of a resource type, those that hold lines writing the same resource made one, so two never write it
+        at once. ranges: each subtask's (file, start, end) lines. Lines keep their order.
+        """
+        keys = self.line_keys.get(resource_type)
+        if not keys:
+            return groups
+        roots = list(range(len(groups)))
+
+        def find(index):
+            while roots[index] != index:
+                roots[index] = roots[roots[index]]
+                index = roots[index]
+            return index
+
+        owners = {}
+        for index, group_ranges in enumerate(ranges):
+            for path_key, start, end in group_ranges:
+                for key in keys.get(path_key, [])[start:end]:
+                    if not key:
+                        continue
+                    if key not in owners:
+                        owners[key] = index
+                        continue
+                    first, second = sorted((find(owners[key]), find(index)))
+                    roots[second] = first
+        merged = {}
+        for index, subtask in enumerate(groups):
+            root = find(index)
+            if root in merged:
+                merged[root]['files'].extend(subtask['files'])
+            else:
+                merged[root] = subtask
+        return list(merged.values())
 
     def check_line(self, kind):
         """Refuses an OCL line, unless the import seeds a version and its type is written as the importers read it."""
@@ -795,6 +885,11 @@ class Importer:
         elif ResourceKind.of(line) in ('Concept', 'Mapping'):
             self.content_targets.add(Source.get_import_target(line))
             self.content_lines.append({key: line.get(key) for key in IsolatedVersionCommit.CONTENT_LINE_KEYS})
+        elif ResourceKind.of(line) in ('CodeSystem', 'ConceptMap'):
+            self.fhir_resources.append((line.get('url'), line.get('id')))
+        elif ResourceKind.of(line) == 'Source':  # with the package's owner, as its subtask writes it
+            self.source_line_uris.update(Source.get_import_target_uris([
+                {'owner_type': self.owner_type, 'owner': self.owner, **line}]))
         return None
 
 
@@ -893,12 +988,14 @@ class ResourceImporter:
             refusal = get_write_refusal(request.user, get_write_target(existing.head), WRITE_ACTION_EDIT)
             if refusal is not None:
                 return WriteRefused(refusal)
-            serializer = serializer_class(existing, data=resource, context={'request': request})
+            serializer = serializer_class(
+                existing, data=resource, context={'request': request, 'holds_import_claim': True})
             result = UPDATED
         else:
             if not ResourceImporter.can_edit_owner(owner, request.user):
                 return PERMISSION_DENIED
-            serializer = serializer_class(data=resource, context={'request': request, 'owner': owner})
+            serializer = serializer_class(
+                data=resource, context={'request': request, 'owner': owner, 'holds_import_claim': True})
             result = CREATED
         if serializer.is_valid():
             try:
@@ -914,6 +1011,27 @@ class ResourceImporter:
         return ResourceImporter.save_fhir_resource(
             ConceptMapDetailSerializer, source.first(), ResourceImporter.get_owner(owner_type, owner), resource,
             ImportRequest(owner_type, owner, username, resource_type), update_if_exists)
+
+    @staticmethod
+    def get_fhir_source_uris(owner_type, owner, resources):
+        """
+        The sources CodeSystems and ConceptMaps write to, of (url, id): the one their url names, as import_code_system
+        finds it, else the one they make, named by their id.
+        """
+        uris = set()
+        owner_kind = 'org' if str(owner_type or '').lower() in ['orgs', 'organization'] else 'user'
+        for url, resource_id in resources:
+            if url is not None and not isinstance(url, str):
+                continue  # it fails as it imports, on its own
+            try:
+                existing = ResourceImporter.find_existing_source(owner, owner_type, url).first() if url else None
+            except ValidationError:  # no such owner: the resource fails as it imports
+                continue
+            if existing:
+                uris.add(existing.head.uri)
+            elif resource_id:
+                uris.add(Source.get_import_target_uri((owner_kind, owner, str(resource_id))))
+        return uris
 
     @staticmethod
     def find_existing_source(owner, owner_type, url):
