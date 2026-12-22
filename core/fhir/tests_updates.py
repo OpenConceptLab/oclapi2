@@ -6,6 +6,8 @@ is made from that HEAD (FhirRepositorySerializerMixin.update_head and as_new_ver
 """
 from unittest.mock import Mock, patch
 
+from django.utils import timezone
+
 from core.collections.models import Collection
 from core.collections.tests.factories import OrganizationCollectionFactory
 from core.common.constants import HEAD, OPENMRS_VALIDATION_SCHEMA
@@ -115,6 +117,35 @@ class FhirUpdateOntoHeadTest(OCLAPITestCase):
                 self.assertEqual(
                     [head.revision_date.isoformat(), head.versions.get(version='1').revision_date.isoformat()],
                     ['2020-01-02T03:04:05+00:00'] * 2)
+
+    def test_an_update_that_releases_a_version_with_no_date_dates_it(self):
+        """
+        HEAD undated, as an API create leaves it, and version 1 released and dated. An update to a released version 2
+        that gives no date dates HEAD, so version 2 has that date, as a create does. A draft stays undated, and a date
+        the resource gives is kept.
+        """
+        for resource_type, factory, _, extra in self.resource_types():
+            date = 'revisionDate' if resource_type == 'CodeSystem' else 'date'
+            for status, given, dated in (
+                    ('active', None, True), ('draft', None, False), ('active', '2020-01-02T03:04:05Z', True)):
+                with self.subTest(resource_type, status=status, given=given):
+                    head = factory(organization=self.org, canonical_url='http://example.org/fhir/undated',
+                                   revision_date=None)
+                    factory(organization=self.org, mnemonic=head.mnemonic, canonical_url=head.canonical_url,
+                            name=head.name, version='1', released=True, revision_date=timezone.now())
+                    self.assertIsNone(head.revision_date)
+
+                    response = self.fhir_update(head, resource_type, extra, status=status, **(
+                        {date: given} if given else {}))
+
+                    self.assertEqual(response.status_code, 200, response.content)
+                    head.refresh_from_db()
+                    version = head.versions.get(version='2')
+                    self.assertEqual(version.released, status == 'active')
+                    self.assertEqual(version.revision_date is not None, dated)
+                    self.assertEqual(version.revision_date, head.revision_date)
+                    if given:
+                        self.assertEqual(version.revision_date.isoformat(), '2020-01-02T03:04:05+00:00')
 
     def test_an_api_edit_to_head_survives_an_update_that_does_not_mention_it(self):
         for resource_type, factory, kind, extra in self.resource_types():

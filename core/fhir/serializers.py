@@ -81,7 +81,8 @@ class FhirRepositorySerializerMixin:
         transaction that saves it, so an edit committed meanwhile is the one kept. That includes HEAD's access, which a
         FHIR resource doesn't carry: a concurrent write that makes HEAD private, or publishes it, isn't undone
         (persist_changes keep_private and keep_access). Its validation schema is HEAD's, which a FHIR resource can't
-        change, so its concepts aren't revalidated. The resource's id never renames HEAD.
+        change, so its concepts aren't revalidated. The resource's id never renames HEAD. When the version it makes is
+        released and neither the resource nor HEAD gives a date, HEAD is dated now, so that version is dated too.
         """
         klass, head_id = type(instance), instance.head.id
         with transaction.atomic():
@@ -91,6 +92,8 @@ class FhirRepositorySerializerMixin:
             repo.mnemonic = mnemonic
             repo.version = HEAD
             repo.released = False  # HEAD is never released
+            if validated_data.get('released', instance.released) and not repo.revision_date:
+                repo.revision_date = timezone.now()  # the released version takes HEAD's date, as in as_unreleased_head
             return repo, klass.persist_changes(
                 repo, self.context['request'].user, schema, keep_private=True, keep_access=True,
                 revalidates_schema=False)
