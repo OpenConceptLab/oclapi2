@@ -11,6 +11,7 @@ from core.collections.tests.factories import ExpansionFactory, OrganizationColle
 from core.common.tasks import seed_children_to_expansion
 from core.common.tests import OCLTestCase
 from core.tasks.models import Task
+from core.users.tests.factories import UserProfileFactory
 
 
 class QueueRebuildTest(OCLTestCase):
@@ -29,8 +30,9 @@ class QueueRebuildTest(OCLTestCase):
             with self.subTest(keep_locks=keep_locks):
                 Expansion.objects.filter(id=self.expansion.id).update(is_processing=False, build_queued_at=None)
                 expansion = Expansion.objects.get(id=self.expansion.id)
+                asker = UserProfileFactory()
                 with override_settings(TEST_MODE=False), self.captureOnCommitCallbacks() as callbacks:
-                    self.assertIsNone(expansion.queue_rebuild(keep_locks=keep_locks))
+                    self.assertIsNone(expansion.queue_rebuild(keep_locks=keep_locks, user=asker))
                     self.assertFalse(seed.apply_async.called)  # not before the commit
                 self.assertTrue(Expansion.objects.get(id=expansion.id).is_processing)
                 for callback in callbacks:
@@ -40,6 +42,7 @@ class QueueRebuildTest(OCLTestCase):
                 self.assertEqual(seed.apply_async.call_args.kwargs['queue'], 'indexing')
                 task = Task.objects.get(id=seed.apply_async.call_args.kwargs['task_id'])
                 self.assertEqual(task.args, args)
+                self.assertEqual(task.created_by, asker)  # the asker's, not the expansion's creator's
                 self.assertIsNotNone(Expansion.objects.get(id=expansion.id).build_queued_at)
                 seed.reset_mock()
 
@@ -58,6 +61,20 @@ class QueueRebuildTest(OCLTestCase):
 
         self.assertEqual([*callbacks, *more], [])
         seed.apply_async.assert_not_called()
+        self.assertFalse(Task.objects.filter(name__iendswith=seed_children_to_expansion.__name__).exists())
+
+    @patch('core.collections.models.seed_children_to_expansion')
+    def test_one_that_can_t_be_sent_is_recorded_as_a_failed_build(self, seed):
+        """Its members are as before what asked for it, so $expand and export refuse it until it's re-evaluated"""
+        seed.__name__ = seed_children_to_expansion.__name__
+        seed.apply_async.side_effect = ConnectionError('broker down')
+        with override_settings(TEST_MODE=False), self.captureOnCommitCallbacks() as callbacks:
+            self.assertIsNone(self.expansion.queue_rebuild())
+        with self.assertRaises(ConnectionError):
+            callbacks[0]()
+
+        expansion = Expansion.objects.get(id=self.expansion.id)
+        self.assertEqual([expansion.is_processing, expansion.build_failed_at is not None], [False, True])
         self.assertFalse(Task.objects.filter(name__iendswith=seed_children_to_expansion.__name__).exists())
 
     def test_its_task_keeps_the_locks_when_asked(self):

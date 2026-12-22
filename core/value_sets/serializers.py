@@ -9,7 +9,8 @@ from rest_framework.fields import CharField, DateField, SerializerMethodField, C
     BooleanField, ListField, URLField
 
 from core.code_systems.serializers import CodeSystemConceptSerializer, TextField
-from core.collections.models import Collection, CollectionReference, ExpansionParameters
+from core.collections.constants import EXPANSION_IS_PROCESSING, VERSION_IS_EXPORTING
+from core.collections.models import Collection, CollectionReference, Expansion, ExpansionParameters
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.parsers import CollectionReferenceParser
 from core.collections.serializers import CollectionCreateOrUpdateSerializer
@@ -283,9 +284,11 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                     self._errors.update(errors)
                     return collection
                 rebuild = ExpansionParameters.leaves_retired_out(collection) != self.left_out_before
+                if rebuild:
+                    self.refuse_while_rebuilt(collection)
                 rebuild = self.replace_references(collection, validated_data.get('references'), user) or rebuild
                 if rebuild:
-                    self.queue_rebuild(collection)
+                    self.queue_rebuild(collection, user)
         except ReferencesRefused as ex:
             self._errors.update(ex.errors)
             return instance
@@ -309,6 +312,8 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         if references is None:
             return False
         new_references, left_out = cls.update_references(head, references)
+        if new_references or left_out:
+            cls.refuse_while_rebuilt(head)
         if left_out:  # first, so a clause re-added differently doesn't meet the one it replaces
             # nothing added again: a removal is followed by HEAD's rebuild
             head.remove_references(head.references.filter(id__in=left_out), readd=False)
@@ -344,7 +349,24 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
             reference.id for references_ in stored.values() for reference in references_ if reference.id not in kept]
 
     @staticmethod
-    def queue_rebuild(head):
+    def refuse_while_rebuilt(head):
+        """
+        Refuses an update that adds or removes HEAD's references, or changes its rule on retired concepts, while HEAD's
+        default expansion is being built or exported: a build reads the references as they were when it began, so what
+        the update changes could be lost, and an export would list some of each. Its row is locked until the update
+        ends, so a rebuild queued meanwhile (queue_rebuild) is seen. An update that changes neither isn't refused.
+        """
+        expansion = Expansion.objects.select_for_update(no_key=True).filter(
+            id=head.expansion.id).first() if head.expansion_uri else None
+        if expansion is None:
+            return
+        if expansion.is_processing:
+            raise ReferencesRefused({'compose': [EXPANSION_IS_PROCESSING]})
+        if head.is_exporting:
+            raise ReferencesRefused({'compose': [VERSION_IS_EXPORTING]})
+
+    @staticmethod
+    def queue_rebuild(head, user):
         """
         HEAD's default expansion rebuilt with its version locks, after an update changed its own rule on retired
         concepts or took references away: its members were evaluated before. Queued as the API's re-evaluation is, once
@@ -352,7 +374,7 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         built or exported. A member that leaves moves HEAD's export key, as any removal from an expansion does.
         """
         expansion = head.expansion if head.expansion_uri else None
-        refusal = expansion.queue_rebuild(keep_locks=True) if expansion is not None else None
+        refusal = expansion.queue_rebuild(keep_locks=True, user=user) if expansion is not None else None
         if refusal:
             raise ReferencesRefused({'compose': [refusal]})
 
