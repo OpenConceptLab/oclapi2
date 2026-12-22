@@ -53,7 +53,7 @@ def value_set_parameters(value_set):
         if isinstance(extension, dict) and extension.get('url') in EXPANSION_PARAMETERS:
             parts = {part.get('url'): next((value for key, value in part.items() if key.startswith('value')), None)
                      for part in extension.get('extension') or [] if isinstance(part, dict)}
-            if parts.get('name'):
+            if isinstance(parts.get('name'), str) and parts['name']:
                 found.append((parts['name'], parts.get('value')))
     return found
 
