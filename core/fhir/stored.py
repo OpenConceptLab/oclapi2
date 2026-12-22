@@ -312,7 +312,7 @@ class StoredValueSet:
             links = shown.filter(named | (unnamed & Q(concept__parent__canonical_url=url))).exclude(
                 source__version=HEAD)
             members = expander.members()
-            # a versioned-object member no live release holds is reported in one that holds another version of the concept
+            # a versioned-object member no live release holds is reported in one that holds another of its versions
             roots = members.filter(id=F('versioned_object_id')).exclude(
                 Exists(shown.filter(source__released=True, source__retired=False, concept_id=OuterRef('id')).exclude(
                     source__version=HEAD)))
