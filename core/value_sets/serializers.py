@@ -283,7 +283,9 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                 if errors:
                     self._errors.update(errors)
                     return collection
-                rebuild = ExpansionParameters.leaves_retired_out(collection) != self.left_out_before
+                # also when its last build failed: a rebuild that couldn't be sent is done by the next update
+                rebuild = ExpansionParameters.leaves_retired_out(collection) != self.left_out_before or bool(
+                    collection.expansion_uri and collection.expansion.build_failed_at)
                 if rebuild:
                     self.refuse_while_rebuilt(collection)
                 rebuild = self.replace_references(collection, validated_data.get('references'), user) or rebuild
@@ -358,11 +360,9 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         """
         expansion = Expansion.objects.select_for_update(no_key=True).filter(
             id=head.expansion.id).first() if head.expansion_uri else None
-        if expansion is None:
-            return
-        if expansion.is_processing:
+        if expansion is not None and expansion.is_processing:
             raise ReferencesRefused({'compose': [EXPANSION_IS_PROCESSING]})
-        if head.is_exporting:
+        if head.is_exporting:  # an export lists the references, with or without an expansion
             raise ReferencesRefused({'compose': [VERSION_IS_EXPORTING]})
 
     @staticmethod
