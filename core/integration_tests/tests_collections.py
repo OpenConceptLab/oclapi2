@@ -1,3 +1,4 @@
+import datetime
 import io
 import json
 import os
@@ -5,6 +6,7 @@ import zipfile
 from datetime import timedelta
 
 import boto3
+from botocore.exceptions import EndpointConnectionError
 from moto import mock_aws
 
 from celery_once import AlreadyQueued
@@ -23,6 +25,7 @@ from core.collections.constants import REFERENCE_VERSION_NOT_HELD, REFERENCE_EXC
     REFERENCE_VALUESET_NOT_EXPANDED, RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD, \
     EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT, VERSION_EXPANSION_NOT_AN_OBJECT, VERSION_SEED_PENDING, \
     EXPANSION_PARAMETERS_FROM_NOT_FOUND, EXPANSION_PARAMETERS_FROM_PROCESSING, EXPANSION_PARAMETERS_FROM_FAILED
+from core.collections.health import ExpansionHealth
 from core.collections.models import CollectionReference, Collection, Expansion, default_expansion_parameters
 from core.collections.serializers import CollectionVersionExportSerializer, CollectionReferenceDetailSerializer, \
     CollectionVersionDetailSerializer
@@ -37,6 +40,7 @@ from core.integration_tests.tests_access_control import PrivateHeadVersionAccess
 from core.common.utils import drop_version, get_export_key_pattern, write_export_file, \
     _write_export_file
 from core.concepts.documents import ConceptDocument
+from core.collections.views import CollectionReferencesView
 from core.concepts.models import Concept
 from core.concepts.serializers import ConceptVersionExportSerializer, ConceptListSerializer
 from core.concepts.tests.factories import ConceptFactory
@@ -52,6 +56,8 @@ from core.sources.tests.factories import OrganizationSourceFactory, UserSourceFa
 from core.tasks.models import Task, AsyncTask, QueueOnceCustomTask
 from core.users.models import UserProfile
 from core.users.tests.factories import UserProfileFactory
+
+EXPORTED_AT = datetime.datetime(2026, 12, 7, 15, 4, 5, tzinfo=datetime.timezone.utc)
 
 
 class CollectionListViewTest(OCLAPITestCase):
@@ -1124,6 +1130,51 @@ class CollectionReferencesViewTest(OCLAPITestCase):
 
         self.assertEqual(after, [])
 
+    def test_put_200_an_address_included_and_excluded_answers_for_each(self):
+        uri = ConceptFactory().uri
+        both = [{'expression': uri}, {'expression': uri, 'exclude': True}]
+
+        def put(data):
+            response = self.client.put(
+                self.collection.uri + 'references/', {'data': data},
+                HTTP_AUTHORIZATION='Token ' + self.token, format='json')
+            self.assertEqual(response.status_code, 200)
+            return sorted(
+                (item['expression'], item['added'], item.get('exclude')) for item in response.data)
+
+        for saved_already in (None, False, True):
+            with self.subTest(saved_already=saved_already):
+                self.collection.references.all().delete()
+                if saved_already is not None:
+                    put([{'expression': uri, 'exclude': not saved_already}])
+
+                self.assertEqual(put(both), sorted([
+                    (uri, saved_already is not True, False),
+                    (uri, saved_already is not False, True),
+                ]))
+
+        other = ConceptFactory().uri
+        self.assertEqual(put([{'expression': other}]), [(other, True, None)])
+
+        # an address the pair's begins with isn't answered with the pair's
+        source_wide = ConceptFactory().parent.uri + 'concepts/'
+        concept = Concept.objects.filter(parent__uri=source_wide[:-len('concepts/')]).first()
+        uri = concept.versioned_object.uri
+        self.collection.references.all().delete()
+        self.assertEqual(
+            put([{'expression': source_wide}, {'expression': uri}, {'expression': uri, 'exclude': True}]),
+            sorted([(source_wide, True, None), (uri, True, False), (uri, True, True)]))
+
+    def test_success_message_names_its_own_address_when_another_begins_with_it(self):
+        view = CollectionReferencesView()
+        view.parent_resource = self.collection
+        source_wide = self.concept.parent.uri + 'concepts/'
+        added = [self.concept.uri, source_wide]  # in either order
+
+        for candidates in (added, added[::-1]):
+            self.assertEqual(
+                view.create_success_message(dict.fromkeys(candidates), source_wide, {})['expression'], source_wide)
+
     def test_put_200_specific_expression(self):  # pylint: disable=too-many-statements
         response = self.client.put(
             self.collection.uri + 'references/',
@@ -1373,6 +1424,38 @@ class CollectionReferencesViewTest(OCLAPITestCase):
                            f'{source.uri} has resource version {old.version}'
             }]
         )
+
+    def test_health_counts_a_pinned_reference_to_a_missing_source_only_as_a_repository_not_found(self):
+        _, old, _ = self._source_with_concept_version_no_release_holds()
+        missing_expression = f'/orgs/nobody/sources/nothing/concepts/c1/{old.version}/'
+
+        # the second is added beside the first, so its counts include the first's
+        for expression, expected in (
+                (old.uri, {'unresolved_references': 1}),
+                (missing_expression, {'unresolved_references': 1, 'repository_not_found': 1})):
+            with self.subTest(expression=expression):
+                self.assertEqual(self._put_with_resolution_on(expression).status_code, 200)
+
+                # computed from the entries the build stored, as the backfill recomputes it
+                expansion = Expansion.objects.get(id=self.collection.expansion.id)
+                reasons = {
+                    reason['code']: reason['count'] for reason in ExpansionHealth(expansion).compute()['reasons']
+                    if reason['code'] in ('unresolved_references', 'repository_not_found')}
+                self.assertEqual(reasons, expected)
+
+    def test_health_counts_a_pinned_reference_to_a_missing_source_as_built_once_the_url_registry_is_on(self):
+        _, old, _ = self._source_with_concept_version_no_release_holds()
+        expression = f'/orgs/nobody/sources/nothing/concepts/c1/{old.version}/'
+        with patch.object(Expansion, 'get_system_version_namespace', new=staticmethod(lambda owner_url: None)):
+            self.assertEqual(self._put_with_resolution_on(expression).status_code, 200)
+
+        # recomputed from what the build stored, under the namespace the registry now gives its reference
+        expansion = Expansion.objects.get(id=self.collection.expansion.id)
+        with patch.object(Expansion, 'get_system_version_namespace', new=staticmethod(lambda owner_url: owner_url)):
+            reasons = {
+                reason['code']: reason['count'] for reason in ExpansionHealth(expansion).compute()['reasons']
+                if reason['code'] in ('unresolved_references', 'repository_not_found')}
+        self.assertEqual(reasons, {'repository_not_found': 1})
 
     def test_put_200_pinned_reference_naming_a_version_that_does_not_hold_it_names_that_version(self):
         _, old, v2 = self._source_with_concept_version_no_release_holds()
@@ -1636,6 +1719,17 @@ class CollectionReferencesViewTest(OCLAPITestCase):
                        f'no concepts or mappings in {repo_version}'
         }
 
+    def _repository_not_found_item(self, expression, repository, named=None):
+        return {
+            'added': True,
+            'resolved': False,
+            'reason': 'repository_not_found',
+            'expression': expression,
+            'repo_versions': [repository],
+            'message': f'The reference is saved in collection {self.collection.name}, but it adds nothing: '
+                       f'{named or repository} could not be found'
+        }
+
     def _added_after_release_item(self, expression, release, resource_type='concept'):
         return {
             'added': True,
@@ -1718,16 +1812,21 @@ class CollectionReferencesViewTest(OCLAPITestCase):
 
     def test_put_200_reference_to_a_repository_the_requester_cannot_view_answers_like_a_missing_one(self):
         source, concept, _ = self._private_source_with_empty_release()
-        missing_expression = '/orgs/nobody/sources/nothing/concepts/c1/'
+        missing_uri = '/orgs/nobody/sources/nothing/'
+        missing_expression = f'{missing_uri}concepts/c1/'
+        missing_version_expression = f'{missing_uri}v1/concepts/c2/'
 
-        response = self._put_expressions([concept.uri, missing_expression])
+        response = self._put_expressions([concept.uri, missing_expression, missing_version_expression])
 
         self.assertEqual(response.status_code, 200)
+        # OCL couldn't evaluate these: not answered as references that matched nothing
         self.assertCountEqual(
             list(response.data),
             [
-                self._resolved_to_nothing_item(concept.uri, source.uri),
-                self._resolved_to_nothing_item(missing_expression, '/orgs/nobody/sources/nothing/')
+                self._repository_not_found_item(concept.uri, source.uri),
+                self._repository_not_found_item(missing_expression, missing_uri),
+                self._repository_not_found_item(
+                    missing_version_expression, missing_uri, named=f'version v1 of {missing_uri}'),
             ]
         )
 
@@ -3905,6 +4004,7 @@ class CollectionVersionExportViewTest(OCLAPITestCase):
         s3_has_path_mock.assert_any_call(
             "users/username/collections/coll/v1.", key_pattern=COLLECTION_EXPORT_KEY_PATTERN)
 
+    @patch('core.services.storages.cloud.aws.S3.last_modified', Mock(return_value=EXPORTED_AT))
     @patch('core.services.storages.cloud.aws.S3.url_for')
     @patch('core.services.storages.cloud.aws.S3.get_last_key_from_path')
     @patch('core.services.storages.cloud.aws.S3.has_path')
@@ -3927,9 +4027,10 @@ class CollectionVersionExportViewTest(OCLAPITestCase):
             "users/username/collections/coll/v1.", key_pattern=COLLECTION_EXPORT_KEY_PATTERN)
         s3_url_for_mock.assert_called_once_with(
             f'users/username/collections/coll/v1.{self.v1_updated_at}.zip',
-            filename=f'users_username_collections_coll_v1_{self.v1_updated_at}.zip'
+            filename='users_username_collections_coll_v1_2026-12-07_150405.zip'
         )
 
+    @patch('core.services.storages.cloud.aws.S3.last_modified', Mock(return_value=EXPORTED_AT))
     @patch('core.services.storages.cloud.aws.S3.url_for')
     @patch('core.services.storages.cloud.aws.S3.exists')
     def test_get_302_head(self, s3_exists_mock, s3_url_for_mock):
@@ -3947,9 +4048,33 @@ class CollectionVersionExportViewTest(OCLAPITestCase):
         s3_exists_mock.assert_any_call(f"users/username/collections/coll/HEAD.{self.HEAD_updated_at}.zip")
         s3_url_for_mock.assert_called_once_with(
             f"users/username/collections/coll/HEAD.{self.HEAD_updated_at}.zip",
-            filename=f"users_username_collections_coll_HEAD_{self.HEAD_updated_at}.zip"
+            filename="users_username_collections_coll_HEAD_2026-12-07_150405.zip"
         )
 
+    @patch('core.services.storages.cloud.aws.S3.url_for')
+    @patch('core.services.storages.cloud.aws.S3.exists')
+    def test_get_302_head_when_export_time_cant_be_read(self, s3_exists_mock, s3_url_for_mock):
+        s3_exists_mock.return_value = True
+        s3_url_for_mock.return_value = 'https://signed.example/head.zip'
+        s3_object = Mock()
+        type(s3_object).last_modified = PropertyMock(side_effect=EndpointConnectionError(endpoint_url='https://s3'))
+
+        with patch('core.services.storages.cloud.aws.S3._S3__resource',
+                   Mock(return_value=Mock(Object=Mock(return_value=s3_object)))):
+            response = self.client.get(
+                self.collection.uri + 'HEAD/export/',
+                HTTP_AUTHORIZATION='Token ' + self.token,
+                format='json'
+            )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response['Location'], 'https://signed.example/head.zip')
+        s3_url_for_mock.assert_called_once_with(
+            f"users/username/collections/coll/HEAD.{self.HEAD_updated_at}.zip",
+            filename="users_username_collections_coll_HEAD.zip"
+        )
+
+    @patch('core.services.storages.cloud.aws.S3.last_modified', Mock(return_value=EXPORTED_AT))
     @patch('core.services.storages.cloud.aws.S3.url_for')
     @patch('core.services.storages.cloud.aws.S3.exists')
     def test_get_500_head_when_signed_url_generation_fails(self, s3_exists_mock, s3_url_for_mock):
@@ -3967,7 +4092,7 @@ class CollectionVersionExportViewTest(OCLAPITestCase):
         s3_exists_mock.assert_any_call(f"users/username/collections/coll/HEAD.{self.HEAD_updated_at}.zip")
         s3_url_for_mock.assert_called_once_with(
             f"users/username/collections/coll/HEAD.{self.HEAD_updated_at}.zip",
-            filename=f"users_username_collections_coll_HEAD_{self.HEAD_updated_at}.zip"
+            filename="users_username_collections_coll_HEAD_2026-12-07_150405.zip"
         )
 
     def test_get_405(self):
@@ -5711,14 +5836,21 @@ class CollectionVersionExpansionViewTest(OCLAPITestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.data, {'errors': ['Cannot delete default expansion']})
 
-    def test_delete_204(self):
-        response = self.client.delete(
-            self.expansion.url,
-            HTTP_AUTHORIZATION='Token ' + self.collection.created_by.get_token(),
-        )
+    @patch('core.common.models.batch_index_resources')
+    def test_delete_204(self, batch_index_resources_mock):
+        concept = ConceptFactory()
+        self.expansion.concepts.add(concept)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.delete(
+                self.expansion.url,
+                HTTP_AUTHORIZATION='Token ' + self.collection.created_by.get_token(),
+            )
 
         self.assertEqual(response.status_code, 204)
         self.assertEqual(self.collection.expansions.count(), 1)
+        # its member's document drops the expansion
+        batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [concept.id]})
 
     def test_get_summary_counts_retired_members_apart_from_active_ones(self):
         source = OrganizationSourceFactory()
@@ -6475,15 +6607,23 @@ class CollectionVersionExpansionResolvedRepoUpdatesViewTest(OCLAPITestCase):
         self.expansion.refresh_from_db()
         self.assertTrue(self.expansion.is_active)
 
-    def test_delete_204_other_expansion(self):
+    @patch('core.common.models.batch_index_resources')
+    def test_delete_204_other_expansion(self, batch_index_resources_mock):
         expansion = ExpansionFactory(collection_version=self.collection)
+        concept, mapping = ConceptFactory(), MappingFactory()
+        expansion.concepts.add(concept)
+        expansion.mappings.add(mapping)
 
-        response = self.client.delete(
-            expansion.url + 'resolved-repo-updates/', HTTP_AUTHORIZATION='Token ' + self.token)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.delete(
+                expansion.url + 'resolved-repo-updates/', HTTP_AUTHORIZATION='Token ' + self.token)
 
         self.assertEqual(response.status_code, 204)
         expansion.refresh_from_db()
         self.assertFalse(expansion.is_active)
+        # its members are indexed again, without it
+        self.assertEqual([call_args.args for call_args in batch_index_resources_mock.call_args_list], [
+            ('concept', {'id__in': [concept.id]}), ('mapping', {'id__in': [mapping.id]})])
 
 
 class CollectionVersionsComparisonViewTest(OCLAPITestCase):

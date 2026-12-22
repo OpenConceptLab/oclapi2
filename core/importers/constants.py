@@ -1,4 +1,9 @@
 ALREADY_QUEUED = 'The same import has been already queued'
+IMPORT_TARGET_BUSY = 'Another import into {} is still running (task {}). Import again once it has finished. ' \
+    'An import that has stopped responding can be cancelled by the user who started it or by an administrator.'
+IMPORT_TARGET_BUSY_UNNAMED = 'Another import into {} is still running. Import again once it has finished. ' \
+    'An import that has stopped responding can be cancelled by the user who started it or by an administrator.'
+IMPORT_TASK_GONE = 'This import can no longer run, as its task was removed. Import again.'
 INVALID_UPDATE_IF_EXISTS = "update_if_exists must be either 'true' or 'false'"
 INVALID_INDEX = "index must be either 'true' or 'false'"
 NO_CONTENT_TO_IMPORT = 'No content to import'
@@ -10,6 +15,9 @@ IMPORT_TYPE_OCL_LINES = \
 IMPORT_TYPE_DELETE_LINE = 'An import with import_type cannot delete. Leave import_type out to import this line.'
 IMPORT_TYPE_LINE_TYPE = \
     "With import_type, write each line's type as the API names it, such as Concept or Source Version."
+CONCEPT_IMPORT_ID_MATCHES_MANY = \
+    'More than one active concept in this source has the id "{}", so the line can\'t tell which to write. ' \
+    'Retire or remove the duplicate.'
 IMPORT_STOPPED_WHILE_PREPARED = 'The import stopped while it was being prepared, due to: {}'
 # The off-peak indexing of what large imports deferred (OpenConceptLab/ocl_online#268, DeferredImportIndex.run)
 DEFERRED_INDEX_LOCK_KEY = 'deferred_import_indexing'
