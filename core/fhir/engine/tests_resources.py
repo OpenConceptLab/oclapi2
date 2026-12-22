@@ -137,6 +137,21 @@ class LimitsTest(unittest.TestCase):
             with self.assertRaises(TooManyResources):
                 check_limits(resources_given, 2, 10)
 
+    def test_contained_resources_are_counted_only_up_to_the_limit(self):
+        read = []
+
+        class Watched(list):
+            """A list that records what's read of it"""
+            def __iter__(self):
+                for item in super().__iter__():
+                    read.append(item)
+                    yield item
+        for item in (value_set(), 5):  # malformed ones count too
+            read.clear()
+            with self.subTest(item), self.assertRaises(TooManyResources):
+                check_limits([value_set(contained=Watched([item] * 1000))], 10, 10)
+            self.assertEqual(len(read), 10)
+
     def test_a_list_is_counted_without_copying_it(self):
         class Unsliced(list):
             """A list that may not be copied"""
@@ -210,6 +225,8 @@ class TxResourceTest(unittest.TestCase):
         self.assertEqual(found.contained('#vs2').url, 'http://x/other')  # a sibling, through the container
         self.assertIsNone(outer.contained('#nope'))
         self.assertIsNone(outer.contained('vs1'))
+        other = TxResource(value_set(contained=[{**value_set(), 'resourceType': 'Valueset', 'id': 'vs1'}]))
+        self.assertIsNone(other.contained('#vs1'))  # not counted or checked as a value set, so not read as one
 
 
 class RequestResourcesTest(unittest.TestCase):
@@ -348,6 +365,8 @@ class RequestResourcesTest(unittest.TestCase):
                  'ValueSet.extension[0].extension[0].url'),
                 ({'resourceType': 'ConceptMap', 'group': [{'unmapped': {'mode': 'fixed', 'code': {}}}]},
                  'ConceptMap.group[0].unmapped.code'),
+                (value_set(compose={'include': [{'filter': [{'property': 'p', '_op': {'extension': 5}}]}]}),
+                 'ValueSet.compose.include[0].filter[0]._op.extension'),
                 ({'resourceType': 'ConceptMap', 'sourceScopeUri': 5}, 'ConceptMap.sourceScopeUri'),
                 ({'resourceType': 'ConceptMap', 'group': [{'unmapped': {'extension': ['x']}}]},
                  'ConceptMap.group[0].unmapped.extension[0]')):
