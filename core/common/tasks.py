@@ -331,8 +331,12 @@ def bulk_import_parallel_inline(  # pylint: disable=too-many-arguments
     try:
         importer = BulkImportParallelRunner(
             content=to_import, username=username, update_if_exists=update_if_exists,
-            parallel=threads, self_task_id=self.request.id, index=index, isolated_version=isolated_version
-        )
+            parallel=threads, self_task_id=self.request.id, index=index, isolated_version=isolated_version,
+            prepare=False)
+        refusal = importer.claim_import_targets()
+        if refusal:
+            Task.refuse_import(self.request.id, refusal)
+        importer.prepare()
     except JSONDecodeError as ex:
         return {'error': f"Invalid JSON ({ex.msg})"}
     except ValidationError as ex:
@@ -345,9 +349,14 @@ def bulk_import_parallel_inline(  # pylint: disable=too-many-arguments
 def bulk_import_inline(  # pylint: disable=too-many-arguments
         self, to_import, username, update_if_exists, index=None, isolated_version=False):
     from core.importers.models import BulkImportInline
-    return BulkImportInline(
+    importer = BulkImportInline(
         content=to_import, username=username, update_if_exists=update_if_exists, index=index,
-        isolated_version=isolated_version, self_task_id=self.request.id).run()
+        isolated_version=isolated_version, self_task_id=self.request.id, prepare=False)
+    refusal = importer.claim_import_targets()
+    if refusal:
+        Task.refuse_import(self.request.id, refusal)
+    importer.prepare()
+    return importer.run()
 
 
 # pylint: disable=too-many-arguments
@@ -358,6 +367,9 @@ def bulk_import_new(  # pylint: disable=too-many-arguments
         update_if_exists=True):
     from core.importers.importer import Importer
     task_id = self.request.id
+    task = Task.objects.filter(id=task_id).first()
+    if task and task.has_import_plan:  # a message sent again: its import already queued its subtasks
+        self.ignore(task)
     return Importer(
         task_id, path, username, owner_type, owner, import_type, index, isolated_version, update_if_exists).run()
 
@@ -377,11 +389,14 @@ def bulk_import_subtask(  # pylint: disable=too-many-arguments
 def bulk_import_queue(task_queue):
     """
     Schedules an import's next group of subtasks and, after the last group, import_finisher, the end of the queue. That
-    also runs when a group, or this task, fails, since no later group is scheduled then.
+    also runs when a group, or this task, fails, since no later group is scheduled then. Nothing runs of an import that
+    was given up before this started it (Task.start_import_subtasks).
     """
     tasks = task_queue.pop(0)
     if not task_queue:
         return signature(tasks).apply_async()
+    if not Task.start_import_subtasks(signature(task_queue[-1]).args[0]):  # import_finisher's argument
+        return None
     return chord(
         tasks, bulk_import_queue.si(task_queue).on_error(signature(task_queue[-1]))).apply_async(queue='concurrent')
 
@@ -477,8 +492,9 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
         task_id = self.request.id
         try:
             instance.add_processing(task_id)
+            has_copied_head = is_source and instance.has_copied_head  # as a message sent again finds it
             # Compute snapshot and checksums async (moved from persist_new_version for faster HTTP response)
-            head = instance.head
+            head = None if has_copied_head else instance.head  # a resent message keeps HEAD's as it was copied
             if head:
                 if is_source:
                     from core.sources.serializers import SourceDetailSerializer
@@ -497,8 +513,11 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
                 # Together, so a doc rebuilt meanwhile never sees the release hold a concept without its mappings: it
                 # would get an entry with no codes for the release, which the append below keeps (MappedCodes)
                 with transaction.atomic():
-                    instance.seed_concepts(index=False)
-                    instance.seed_mappings(index=False)
+                    if not has_copied_head:  # a message sent again doesn't copy HEAD as it is now
+                        instance.seed_concepts(index=False)
+                        instance.seed_mappings(index=False)
+                        instance.record_head_copied()
+                    Task.release_import_targets(task_id)  # HEAD is copied: an import may write to it again
                 instance.update_children_counts(sync)
                 # Recorded before released is read below, so a release request is read there, indexes the release
                 # itself on seeing this stage (persist_changes), or both. Both only repeats the same writes.
@@ -842,7 +861,7 @@ def batch_index_with_summary(index_func, *args, **kwargs):
 @app.task(ignore_result=True, base=QueueOnceCustomTask)
 def index_expansion_concepts(expansion_id, count=None, concept_ids=None):  # pylint: disable=unused-argument
     from core.collections.models import Expansion
-    expansion = Expansion.objects.filter(id=expansion_id).first()
+    expansion = Expansion.objects.filter(id=expansion_id, is_active=True).first()
     if expansion:
         from core.concepts.documents import ConceptDocument
         from core.concepts.models import Concept
@@ -860,7 +879,7 @@ def index_expansion_concepts(expansion_id, count=None, concept_ids=None):  # pyl
 @app.task(ignore_result=True, base=QueueOnceCustomTask)
 def index_expansion_mappings(expansion_id, count=None, mapping_ids=None):  # pylint: disable=unused-argument
     from core.collections.models import Expansion
-    expansion = Expansion.objects.filter(id=expansion_id).first()
+    expansion = Expansion.objects.filter(id=expansion_id, is_active=True).first()
     if expansion:
         from core.mappings.documents import MappingDocument
         from core.mappings.models import Mapping

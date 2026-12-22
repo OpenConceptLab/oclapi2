@@ -15,7 +15,7 @@ from django.core.management import call_command, CommandError
 from django.http import QueryDict
 from django.test import override_settings, tag
 from django.test.utils import CaptureQueriesContext
-from django.db import OperationalError, IntegrityError, connection, transaction
+from django.db import OperationalError, IntegrityError, connection, transaction, models
 from django.db.models import F
 from django.utils import timezone
 from mock import patch, Mock, call, PropertyMock
@@ -47,14 +47,15 @@ from core.collections.tests.factories import OrganizationCollectionFactory, Expa
 from core.collections.utils import is_mapping, is_concept, is_version_specified, \
     get_concept_by_expression
 from core.common.constants import OPENMRS_VALIDATION_SCHEMA, ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, \
-    RETIRED_ACCESS_TYPE_EDIT, HEAD
+    RETIRED_ACCESS_TYPE_EDIT, HEAD, SUPER_ADMIN_USER_ID
 from core.common.tasks import add_references, seed_children_to_new_version, seed_children_to_expansion, \
-    delete_collection, export_collection, collection_version_compare
+    delete_collection, export_collection, collection_version_compare, index_expansion_concepts, index_expansion_mappings
 from core.common.tasks import update_collection_active_concepts_count
 from core.common.tasks import update_collection_active_mappings_count
 from core.common.tasks import update_source_active_concepts_count, update_source_active_mappings_count, \
     update_active_count
 from core.common.search import CustomESSearch
+from core.common.exceptions import BatchIndexingError
 from core.common.tests import OCLTestCase, OCLAPITestCase, OCLAPITransactionTestCase
 from core.common.utils import to_owner_uri, get_falsy_values, drop_version, get_export_key_pattern, \
     to_snake_case, es_to_pks, encode_string
@@ -233,6 +234,135 @@ class CollectionTest(OCLTestCase):
             {concept.id, concept.get_latest_version().id})
         self.assertEqual({call_args[0][0] for call_args in batch_index_resources_mock.call_args_list}, {'concept'})
 
+    @patch('core.common.models.batch_index_resources')
+    def test_soft_deleting_an_expansion_indexes_its_members_again_without_it(self, batch_index_resources_mock):
+        """Their documents leave out an inactive expansion, so they drop it once indexed again."""
+        concept, mapping = ConceptFactory(), MappingFactory()
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        expansion.concepts.add(concept)
+        expansion.mappings.add(mapping)
+        self.assertEqual(ConceptDocument().prepare(concept)['expansion_url'], [expansion.uri])
+        self.assertEqual(MappingDocument().prepare(mapping)['expansion_url'], [expansion.uri])
+
+        with self.captureOnCommitCallbacks(execute=True):
+            expansion.soft_delete()
+            batch_index_resources_mock.assert_not_called()
+
+        self.assertEqual(batch_index_resources_mock.call_args_list, [
+            call('concept', {'id__in': [concept.id]}), call('mapping', {'id__in': [mapping.id]})])
+        concept_document, mapping_document = ConceptDocument().prepare(concept), MappingDocument().prepare(mapping)
+        for document in (concept_document, mapping_document):
+            for field in ('expansion', 'expansion_url', 'collection', 'collection_url', 'collection_version'):
+                self.assertEqual(document[field], [], field)
+
+        # a second soft delete changes nothing; an undelete gives them it back
+        batch_index_resources_mock.reset_mock()
+        with self.captureOnCommitCallbacks(execute=True):
+            expansion.soft_delete()
+        batch_index_resources_mock.assert_not_called()
+        with self.captureOnCommitCallbacks(execute=True):
+            expansion.undelete()
+        self.assertEqual(batch_index_resources_mock.call_args_list, [
+            call('concept', {'id__in': [concept.id]}), call('mapping', {'id__in': [mapping.id]})])
+        self.assertEqual(ConceptDocument().prepare(concept)['expansion_url'], [expansion.uri])
+
+    @patch('core.common.models.BatchIndexRun.refresh', Mock())
+    @patch('core.common.models.BatchIndexRun.bulk')
+    def test_indexing_an_expansion_after_its_soft_delete_commits_writes_none_of_its_tags(self, bulk_mock):
+        """Its index tasks, queued before the delete, would append its tags back to its members' documents."""
+        sent = []
+        bulk_mock.side_effect = lambda doc, actions, parallel: sent.extend(actions)
+        concept, mapping = ConceptFactory(), MappingFactory()
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        expansion.concepts.add(concept)
+        expansion.mappings.add(mapping)
+        loaded = Expansion.objects.get(id=expansion.id)  # as a task already running holds it
+
+        with override_settings(TEST_MODE=False):
+            loaded.batch_index(loaded.concepts.all(), ConceptDocument)
+            self.assertEqual([action['_id'] for action in sent], [concept.id])  # active: its tags are written
+            sent.clear()
+
+            with self.captureOnCommitCallbacks(execute=True), \
+                    patch('core.common.models.batch_index_resources'):
+                expansion.soft_delete()
+
+            with patch.object(Expansion, 'batch_index') as batch_index_mock:
+                index_expansion_concepts(expansion.id)
+                index_expansion_mappings(expansion.id)
+            batch_index_mock.assert_not_called()  # a task that starts now skips it
+
+            with self.captureOnCommitCallbacks() as callbacks:
+                loaded.batch_index(loaded.concepts.all(), ConceptDocument)
+                loaded.batch_index(loaded.mappings.all(), MappingDocument)
+        self.assertEqual(sent, [])  # one that loaded it before writes no batch after
+        self.assertEqual(callbacks, [])  # and, having written nothing, queues no repair
+
+    @patch('core.common.models.BatchIndexRun.refresh', Mock())
+    @patch('core.common.models.batch_index_resources')
+    @patch('core.common.models.BatchIndexRun.bulk')
+    def test_an_expansion_batch_whose_bulk_call_fails_after_its_delete_still_queues_a_repair(
+            self, bulk_mock, batch_index_resources_mock):
+        """Some of its appends may have landed before the failure"""
+        concept = ConceptFactory()
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        expansion.concepts.add(concept)
+
+        def fail_after_the_delete(_, actions, __):
+            list(actions)
+            with self.captureOnCommitCallbacks(execute=True):
+                Expansion.objects.get(id=expansion.id).soft_delete()
+            raise ConnectionError('bulk failed partway')
+
+        bulk_mock.side_effect = fail_after_the_delete
+        batch_index_resources_mock.name = 'core.common.tasks.batch_index_resources'
+        with override_settings(TEST_MODE=False), self.captureOnCommitCallbacks() as callbacks, \
+                self.assertRaises(BatchIndexingError):
+            Expansion.objects.get(id=expansion.id).batch_index(expansion.concepts.all(), ConceptDocument)
+
+        self.assertEqual(len(callbacks), 2)  # the soft delete's own reindex, then the repair
+        batch_index_resources_mock.apply_async.reset_mock()
+        with override_settings(TEST_MODE=False):
+            callbacks[-1]()
+        batch_index_resources_mock.apply_async.assert_called_once_with(
+            ['concept', {'id__in': [concept.id]}], task_id=ANY, queue='indexing', persist_args=True)
+
+    @patch('core.common.models.batch_index_resources')
+    def test_hard_deleting_a_user_indexes_its_collections_former_members_again(self, batch_index_resources_mock):
+        """The cascade from the user skips Collection.delete and Expansion.delete, so the user's delete reindexes."""
+        concept, mapping = ConceptFactory(), MappingFactory()  # another owner's, which outlive the user
+        user = UserProfileFactory()
+        head = UserCollectionFactory(user=user)
+        v1 = UserCollectionFactory(mnemonic=head.mnemonic, user=user, version='v1')
+        ExpansionFactory(collection_version=head).concepts.add(concept)
+        expansion = ExpansionFactory(collection_version=v1)
+        expansion.concepts.add(concept.get_latest_version())
+        expansion.mappings.add(mapping)
+        ExpansionFactory(collection_version=OrganizationCollectionFactory()).concepts.add(ConceptFactory())  # not its
+
+        with self.captureOnCommitCallbacks(execute=True):
+            user.delete()
+            batch_index_resources_mock.assert_not_called()
+
+        self.assertFalse(Expansion.objects.filter(id=expansion.id).exists())
+        self.assertEqual(batch_index_resources_mock.call_args_list, [
+            call('concept', {'id__in': sorted({concept.id, concept.get_latest_version().id})}),
+            call('mapping', {'id__in': [mapping.id]}),
+        ])
+
+        # queued, the Tasks belong to the super admin, as the user is gone
+        batch_index_resources_mock.name = 'core.common.tasks.batch_index_resources'
+        user = UserProfileFactory()
+        ExpansionFactory(collection_version=UserCollectionFactory(user=user)).concepts.add(concept)
+        with override_settings(TEST_MODE=False), self.captureOnCommitCallbacks(execute=True):
+            user.delete()
+        args = ['concept', {'id__in': [concept.id]}]
+        batch_index_resources_mock.apply_async.assert_called_once_with(
+            args, task_id=ANY, queue='indexing', persist_args=True)
+        task = Task.objects.get(id=batch_index_resources_mock.apply_async.call_args.kwargs['task_id'])
+        self.assertEqual(task.created_by_id, SUPER_ADMIN_USER_ID)
+
     @patch('core.common.models.delete_s3_objects')
     def test_delete_head_clears_export_and_external_export_s3_objects_for_all_versions(
             self, delete_s3_objects_mock
@@ -367,6 +497,36 @@ class CollectionTest(OCLTestCase):
             _, errors = collection.add_expressions({'expressions': [concept.uri]}, collection.created_by)
 
         self.assertEqual(errors, {concept.uri: "'NoneType' object has no attribute 'foo'"})
+
+    def test_add_expressions_selects_only_the_resource_whose_id_is_also_a_route(self):
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        collection.expansion_uri = expansion.uri
+        collection.save()
+        source = OrganizationSourceFactory()
+        concepts = {code: ConceptFactory(parent=source, mnemonic=code, sources=[source])
+                    for code in ('indexes', 'lookup', 'other')}
+        mappings = {code: MappingFactory(parent=source, mnemonic=code) for code in ('indexes', 'other')}
+
+        _, errors = collection.add_expressions(
+            {'expressions': [f'{source.uri}concepts/indexes/', f'{source.uri}mappings/indexes/']},
+            collection.created_by)
+
+        self.assertEqual(errors, {})
+        self.assertEqual(list(expansion.concepts.all()), [concepts['indexes']])
+        self.assertEqual(list(expansion.mappings.all()), [mappings['indexes']])
+
+        _, errors = collection.add_expressions(
+            {'expressions': [f'{source.uri}concepts/', f'{source.uri}mappings/']}, collection.created_by)
+        self.assertEqual(errors, {})
+        _, errors = collection.add_expressions(
+            {'expressions': [f'{source.uri}concepts/lookup/', f'{source.uri}mappings/indexes/'], 'exclude': True},
+            collection.created_by)
+
+        self.assertEqual(errors, {})
+        self.assertEqual(
+            set(expansion.concepts.values_list('mnemonic', flat=True)), {'indexes', 'other'})
+        self.assertEqual(list(expansion.mappings.all()), [mappings['other']])
 
     def test_add_expressions_openmrs_schema(self):
         collection = OrganizationCollectionFactory(custom_validation_schema=OPENMRS_VALIDATION_SCHEMA)
@@ -7938,6 +8098,37 @@ class CollectionReferenceExpressionStringParserTest(OCLTestCase):
                     collection = f'/{owner}/collections/{repo}/'
                     self.assertEqual(self.get_structure(expression=f'{collection}{suffix}')['valueset'], [collection])
 
+    def test_parse_reads_an_id_that_is_also_the_last_part_of_a_route(self):
+        for owner in ('orgs/MyOrg', 'users/jontest1'):
+            for code in ('indexes', 'cache', 'lookup', 'mapped-sources', 'atom', 'summary', 'export', 'abc'):
+                for reference_type in ('concepts', 'mappings'):
+                    for version in (None, 'v1'):
+                        version_part = f'{version}/' if version else ''
+                        with self.subTest(owner=owner, code=code, reference_type=reference_type, version=version):
+                            source = f'/{owner}/sources/MySource/'
+                            reference = self.get_structure(
+                                expression=f'{source}{version_part}{reference_type}/{code}/')
+                            self.assertEqual(
+                                (reference['system'], reference['version'], reference['reference_type'],
+                                 reference['code'], reference['resource_version']),
+                                (source, version, reference_type, code, None))
+
+                            reference = self.get_structure(
+                                expression=f'{source}{version_part}{reference_type}/{code}/1/')
+                            self.assertEqual((reference['code'], reference['resource_version']), (code, '1'))
+
+                            collection = f'/{owner}/collections/Coll/'
+                            reference = self.get_structure(
+                                expression=f'{collection}{version_part}{reference_type}/{code}/')
+                            self.assertEqual(
+                                (reference['valueset'], reference['reference_type'], reference['code']),
+                                ([f'{collection}|{version}' if version else collection], reference_type, code))
+
+    def test_parse_keeps_a_repo_named_concepts_or_mappings(self):
+        reference = self.get_structure(expression='/orgs/MyOrg/sources/mappings/indexes/')
+
+        self.assertEqual((reference['version'], reference['code']), ('indexes', None))
+
     def test_parse_concept_expressions(self):
         reference = self.get_structure(expression='/concepts/')
         self.assertEqual(
@@ -10489,3 +10680,188 @@ class ExpansionDeleteConcurrencyTest(OCLAPITransactionTestCase):
         self.assertIsInstance(errors.get('join'), IntegrityError)  # its expansion is gone by then
         self.assertFalse(Expansion.concepts.through.objects.filter(concept_id=joining.id).exists())
         batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [member.id]})
+
+
+class UserDeleteConcurrencyTest(OCLAPITransactionTestCase):
+    """A member joining one of a user's expansions while the user is hard deleted, on separate connections"""
+
+    @patch('core.common.models.batch_index_resources')
+    def test_a_member_joining_after_the_user_delete_reads_members_fails_to_join(self, batch_index_resources_mock):  # pylint: disable=too-many-locals
+        member, joining = ConceptFactory(), ConceptFactory()  # another owner's
+        user = UserProfileFactory()
+        expansion = ExpansionFactory(collection_version=UserCollectionFactory(user=user))
+        expansion.concepts.add(member)
+        model_delete = models.Model.delete
+        members_read, delete_may_go_on = threading.Event(), threading.Event()
+        errors = {}
+
+        def delete_once_members_are_read(instance, *args, **kwargs):  # the cascade, after UserProfile.delete's read
+            if isinstance(instance, UserProfile):
+                members_read.set()
+                delete_may_go_on.wait(30)
+            return model_delete(instance, *args, **kwargs)
+
+        def delete():
+            try:
+                UserProfile.objects.get(id=user.id).delete()
+            finally:
+                connection.close()
+
+        def join():
+            try:
+                with transaction.atomic():
+                    Expansion.concepts.through.objects.create(expansion_id=expansion.id, concept_id=joining.id)
+            except IntegrityError as ex:
+                errors['join'] = ex
+            finally:
+                connection.close()
+
+        with patch.object(models.Model, 'delete', delete_once_members_are_read):
+            deleting = threading.Thread(target=delete, daemon=True)
+            deleting.start()
+            self.assertTrue(members_read.wait(30))
+            joining_thread = threading.Thread(target=join, daemon=True)
+            joining_thread.start()
+            joining_thread.join(timeout=1)
+            self.assertTrue(joining_thread.is_alive())  # it can't commit while the delete holds the expansion's row
+            delete_may_go_on.set()
+            for thread in (deleting, joining_thread):
+                thread.join(timeout=30)
+            self.assertFalse(deleting.is_alive() or joining_thread.is_alive())
+
+        self.assertFalse(UserProfile.objects.filter(id=user.id).exists())
+        self.assertIsInstance(errors.get('join'), IntegrityError)  # its expansion is gone by then
+        self.assertFalse(Expansion.concepts.through.objects.filter(concept_id=joining.id).exists())
+        batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [member.id]})
+
+
+class ExpansionIndexDuringSoftDeleteTest(OCLAPITransactionTestCase):
+    """An expansion's tag write already generated when its soft delete commits, and lands after the delete's reindex"""
+
+    @patch('core.common.models.BatchIndexRun.refresh', Mock())
+    @patch('core.common.models.batch_index_resources')
+    @patch('core.common.models.BatchIndexRun.bulk')
+    def test_a_tag_write_landing_after_the_soft_delete_s_reindex_is_cleaned_up_after_it(
+            self, bulk_mock, batch_index_resources_mock):
+        concept, mapping = ConceptFactory(), MappingFactory()
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        expansion.concepts.add(concept)
+        expansion.mappings.add(mapping)
+        tags = {}  # (resource, id): the expansion URLs in its search document
+
+        def full_index(args, **_):  # batch_index_resources' task: the documents built from the rows
+            resource, filters = args
+            model, document = (Concept, ConceptDocument) if resource == 'concept' else (Mapping, MappingDocument)
+            for instance in model.objects.filter(**filters):
+                tags[(resource, instance.id)] = set(document().prepare(instance)['expansion_url'])
+
+        def write_after_the_delete(doc, actions, _):  # generated while it's active, applied once it's reindexed
+            actions = list(actions)
+            Expansion.objects.get(id=expansion.id).soft_delete()
+            resource = 'concept' if isinstance(doc, ConceptDocument) else 'mapping'
+            for action in actions:
+                tags.setdefault((resource, action['_id']), set()).update(action['script']['params']['expansion_url'])
+
+        batch_index_resources_mock.name = 'core.common.tasks.batch_index_resources'
+        batch_index_resources_mock.apply_async.side_effect = full_index
+        bulk_mock.side_effect = write_after_the_delete
+        with override_settings(TEST_MODE=False):
+            for key, queryset, document in ((('concept', concept.id), expansion.concepts.all(), ConceptDocument),
+                                            (('mapping', mapping.id), expansion.mappings.all(), MappingDocument)):
+                Expansion.objects.get(id=expansion.id).undelete()
+                bulk_mock.reset_mock()
+                Expansion.objects.get(id=expansion.id).batch_index(queryset, document)
+                bulk_mock.assert_called_once()
+                self.assertEqual(tags[key], set(), key)  # the delete's reindex, then the write, then another reindex
+
+
+class UserDeleteCollectionCreateConcurrencyTest(OCLAPITransactionTestCase):
+    """A collection, its expansion and a member made for a user while it's hard deleted, on separate connections"""
+
+    @patch('core.common.models.batch_index_resources')
+    def test_a_collection_made_after_the_user_delete_reads_members_fails_to_commit(self, batch_index_resources_mock):  # pylint: disable=too-many-locals
+        member, joining = ConceptFactory(), ConceptFactory()  # another owner's
+        user = UserProfileFactory()
+        ExpansionFactory(collection_version=UserCollectionFactory(user=user)).concepts.add(member)
+        model_delete = models.Model.delete
+        members_read, delete_may_go_on = threading.Event(), threading.Event()
+        errors = {}
+
+        def delete_once_members_are_read(instance, *args, **kwargs):  # the cascade, after UserProfile.delete's read
+            if isinstance(instance, UserProfile):
+                members_read.set()
+                delete_may_go_on.wait(30)
+            return model_delete(instance, *args, **kwargs)
+
+        def delete():
+            try:
+                UserProfile.objects.get(id=user.id).delete()
+            finally:
+                connection.close()
+
+        def create():
+            try:
+                with transaction.atomic():
+                    expansion = ExpansionFactory(collection_version=UserCollectionFactory(user_id=user.id))
+                    Expansion.concepts.through.objects.create(expansion_id=expansion.id, concept_id=joining.id)
+            except IntegrityError as ex:
+                errors['create'] = ex
+            finally:
+                connection.close()
+
+        with patch.object(models.Model, 'delete', delete_once_members_are_read):
+            deleting = threading.Thread(target=delete, daemon=True)
+            deleting.start()
+            self.assertTrue(members_read.wait(30))
+            creating = threading.Thread(target=create, daemon=True)
+            creating.start()
+            creating.join(timeout=1)
+            self.assertTrue(creating.is_alive())  # it can't commit while the delete holds the user's row
+            delete_may_go_on.set()
+            for thread in (deleting, creating):
+                thread.join(timeout=30)
+            self.assertFalse(deleting.is_alive() or creating.is_alive())
+
+        self.assertFalse(UserProfile.objects.filter(id=user.id).exists())
+        self.assertIsInstance(errors.get('create'), IntegrityError)  # its user is gone by then
+        self.assertFalse(Expansion.concepts.through.objects.filter(concept_id=joining.id).exists())
+        batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [member.id]})
+
+
+class ExpansionIndexDuringUserDeleteTest(OCLAPITransactionTestCase):
+    """An expansion's tag write already generated when its user's hard delete takes its collection, and lands after
+    the delete's reindex"""
+
+    @patch('core.common.models.BatchIndexRun.refresh', Mock())
+    @patch('core.common.models.batch_index_resources')
+    @patch('core.common.models.BatchIndexRun.bulk')
+    def test_a_tag_write_landing_after_the_user_delete_s_reindex_is_cleaned_up_after_it(
+            self, bulk_mock, batch_index_resources_mock):
+        concept = ConceptFactory()  # another owner's, which outlives the user
+        user = UserProfileFactory()
+        expansion = ExpansionFactory(collection_version=UserCollectionFactory(user=user))
+        expansion.concepts.add(concept)
+        tags = {}  # concept id: the expansion URLs in its search document
+        owners = []
+
+        def full_index(args, task_id, **_):  # batch_index_resources' task: the documents built from the rows
+            owners.append(Task.objects.get(id=task_id).created_by_id)
+            for instance in Concept.objects.filter(**args[1]):
+                tags[instance.id] = set(ConceptDocument().prepare(instance)['expansion_url'])
+
+        def write_after_the_delete(_, actions, __):  # generated while it's there, applied once it's reindexed
+            actions = list(actions)
+            UserProfile.objects.get(id=user.id).delete()
+            for action in actions:
+                tags.setdefault(action['_id'], set()).update(action['script']['params']['expansion_url'])
+
+        batch_index_resources_mock.name = 'core.common.tasks.batch_index_resources'
+        batch_index_resources_mock.apply_async.side_effect = full_index
+        bulk_mock.side_effect = write_after_the_delete
+        with override_settings(TEST_MODE=False):
+            index_expansion_concepts(expansion.id)
+
+        bulk_mock.assert_called_once()
+        self.assertFalse(Expansion.objects.filter(id=expansion.id).exists())
+        self.assertEqual(tags, {concept.id: set()})  # the delete's reindex, then the write, then another reindex
+        self.assertEqual(owners, [SUPER_ADMIN_USER_ID, SUPER_ADMIN_USER_ID])
