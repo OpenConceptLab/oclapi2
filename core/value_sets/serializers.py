@@ -284,11 +284,11 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                     return collection
                 rebuild = ExpansionParameters.leaves_retired_out(collection) != self.left_out_before
                 rebuild = self.replace_references(collection, validated_data.get('references'), user) or rebuild
+                if rebuild:
+                    self.queue_rebuild(collection)
         except ReferencesRefused as ex:
             self._errors.update(ex.errors)
             return instance
-        if rebuild:
-            self.rebuild_expansion(collection)
 
         collection = self.as_new_version(collection, instance, validated_data)
         collection.expansion_uri = None
@@ -310,7 +310,8 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
             return False
         new_references, left_out = cls.update_references(head, references)
         if left_out:  # first, so a clause re-added differently doesn't meet the one it replaces
-            head.remove_references(head.references.filter(id__in=left_out))
+            # nothing added again: a removal is followed by HEAD's rebuild
+            head.remove_references(head.references.filter(id__in=left_out), readd=False)
         if new_references:
             _, errors = head.add_references(new_references, user, by_clause=True)
             if errors:
@@ -343,26 +344,17 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
             reference.id for references_ in stored.values() for reference in references_ if reference.id not in kept]
 
     @staticmethod
-    def rebuild_expansion(head):
+    def queue_rebuild(head):
         """
-        HEAD's default expansion rebuilt with its version locks, as when its rules change (Expansion.add_references),
-        after an update changed its own rule on retired concepts or took references away: its members were evaluated
-        before. A member that leaves moves HEAD's export key, as any removal from an expansion does.
+        HEAD's default expansion rebuilt with its version locks, after an update changed its own rule on retired
+        concepts or took references away: its members were evaluated before. Queued as the API's re-evaluation is, once
+        the update commits (Expansion.queue_rebuild); refused, and the update with it, while the expansion is being
+        built or exported. A member that leaves moves HEAD's export key, as any removal from an expansion does.
         """
         expansion = head.expansion if head.expansion_uri else None
-        if expansion is not None:
-            # its failure or success recorded as the re-evaluation task records them (seed_children_to_expansion)
-            try:
-                expansion.seed_children(index=True, force_reevaluate=True, keep_locks=True)
-            except Exception:
-                try:
-                    expansion.record_build_failed()
-                except Exception:  # pylint: disable=broad-except
-                    logger.exception('Could not record the failed build of expansion %s', expansion.id)
-                raise
-            expansion.clear_build_failed()
-            expansion.update_health()
-            expansion.update_collection_counts()
+        refusal = expansion.queue_rebuild(keep_locks=True) if expansion is not None else None
+        if refusal:
+            raise ReferencesRefused({'compose': [refusal]})
 
     def to_representation(self, instance):
         try:
