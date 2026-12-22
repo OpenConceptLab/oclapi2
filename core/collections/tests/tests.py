@@ -2911,12 +2911,18 @@ class CollectionReferenceTest(OCLTestCase):
                             {'expressions': [f'{source.uri}concepts/{named_as}/'], 'exclude': True},
                             head.created_by, cascade, 'resourceVersions')
 
-                    self.assertEqual(errors, {})
-                    reference = head.references.filter(reference_type='concepts').exclude(
-                        code=target.mnemonic).get()
-                    latest = named.get_latest_version()
-                    self.assertEqual(
-                        (reference.expression, reference.resource_version), (latest.uri, latest.version))
+                        self.assertEqual(errors, {})
+                        reference = head.references.filter(reference_type='concepts').exclude(
+                            code=target.mnemonic).get()
+                        latest = named.get_latest_version()
+                        self.assertEqual(
+                            (reference.expression, reference.resource_version), (latest.uri, latest.version))
+
+                        saved = head.references.get(id=reference.id)
+                        saved.fetch_concepts()  # what a later build removes for it
+                        removed = set(saved._concepts.values_list('id', flat=True))  # pylint: disable=protected-access
+                        self.assertIn(latest.id, removed)
+                        self.assertNotIn(target.get_latest_version().id, removed)
 
     def test_an_exclusions_own_reference_keeps_its_source_when_its_cascade_reaches_the_same_code_in_another(self):
         other_source = OrganizationSourceFactory()
