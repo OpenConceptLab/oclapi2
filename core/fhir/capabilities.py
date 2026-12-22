@@ -17,8 +17,8 @@ CapabilityStatement, TerminologyCapabilities and $versions Parameters.
   (core.common.authentication); cors when django-cors-headers allows any origin, or names some, on every route the
   statement lists (its CORS_URLS_REGEX).
 - The terminology ecosystem IG's features: CodeSystemAsParameter, whether the operations use CodeSystems passed in
-  tx-resource (they do while FHIR_WORKSPACE_TOGGLE is on: core.fhir.engine), and the newest release of the IG's test cases this build passes, left out
-  until one passes in full (TEST_CASES_VERSION).
+  tx-resource (they do while FHIR_WORKSPACE_TOGGLE is on: core.fhir.engine), and the newest release of the IG's test
+  cases this build passes, left out until one passes in full (TEST_CASES_VERSION).
 - TerminologyCapabilities lists each repository a CodeSystem search at the base shows the caller, under the identifier
   the resolver serves it at there: its canonical URL (its HEAD's) when the resolver picks it for that URL (with the URL
   registry when the toggle is on), else its OCL path as a CodeSystem; as resolve() serves them were the repositories

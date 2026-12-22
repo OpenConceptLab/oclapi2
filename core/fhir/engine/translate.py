@@ -22,10 +22,10 @@ as_r4() writes it with R4's.
   code system compares codes (ignoring case when it isn't case-sensitive). Its elements for the code give the
   matches, each with its relationship (R4's equivalence read as R5's relationship), its target concept, the source
   concept, the map entered (originMap, url|version), and the element's and target's comments; an element that says it
-  has no mapping (noMap; R4: a target whose equivalence is unmatched, or with neither a code nor an equivalence) gives a match with noMap and no concept. With no
-  element for the code, the group's unmapped answers: fixed (its code), use-source-code (R4: provided; the code
-  itself) or other-map (the translation delegated to that map, whose matches stay the entering map's; used-conceptmap
-  names it).
+  has no mapping (noMap; R4: a target whose equivalence is unmatched, or with neither a code nor an equivalence) gives
+  a match with noMap, the unmatched target's comment and no concept. With no element for the code, the group's unmapped
+  answers: fixed (its code), use-source-code (R4: provided; the code itself) or other-map (the translation delegated to
+  that map, whose matches stay the entering map's; used-conceptmap names it).
 - A match's Codings carry the versions its group states. A supplement the request, a scope value set (or one it
   imports) or a target code system would use is refused; a scope #id is the value set its ConceptMap contains.
 - Each target concept is checked against its code system: unknown, the match carries a note; known and complete, a
