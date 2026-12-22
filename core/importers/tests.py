@@ -2052,6 +2052,7 @@ class BulkImportInlineTest(OCLTestCase):
         self.assertEqual(collection.expansions.count(), 1)
         self.assertEqual(collection.expansion.concepts.count(), 2)
         self.assertEqual(collection.expansion.mappings.count(), 0)
+        self.assertEqual((collection.active_concepts, collection.active_mappings), (2, 0))
         self.assertEqual(collection.references.count(), 2)
         self.assertEqual(queued_index_resources(batch_index_resources_mock), ['concept'])
 
@@ -2081,6 +2082,7 @@ class BulkImportInlineTest(OCLTestCase):
         self.assertEqual(collection.expansions.count(), 1)
         self.assertEqual(collection.expansion.concepts.count(), 0)
         self.assertEqual(collection.expansion.mappings.count(), 0)
+        self.assertEqual((collection.active_concepts, collection.active_mappings), (0, 0))
         self.assertEqual(collection.references.count(), 0)
         self.assertEqual(queued_index_resources(batch_index_resources_mock), ['concept'])
 

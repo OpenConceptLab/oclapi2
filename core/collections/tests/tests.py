@@ -47,7 +47,7 @@ from core.collections.tests.factories import OrganizationCollectionFactory, Expa
 from core.collections.utils import is_mapping, is_concept, is_version_specified, \
     get_concept_by_expression
 from core.common.constants import OPENMRS_VALIDATION_SCHEMA, ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, \
-    RETIRED_ACCESS_TYPE_EDIT, HEAD, SUPER_ADMIN_USER_ID
+    RETIRED_ACCESS_TYPE_EDIT, HEAD, SUPER_ADMIN_USER_ID, ALL
 from core.common.tasks import add_references, seed_children_to_new_version, seed_children_to_expansion, \
     delete_collection, export_collection, collection_version_compare, index_expansion_concepts, index_expansion_mappings
 from core.common.tasks import update_collection_active_concepts_count
@@ -581,6 +581,93 @@ class CollectionTest(OCLTestCase):
         self.assertEqual(collection.expansion.concepts.first().uri, concept1.uri)
         self.assertEqual(collection.references.first().expression, concept1.uri)
         batch_index_resources_mock.apply_async.assert_called()
+
+    def collection_with_counted_members(self):
+        """A collection with two concepts and a mapping referenced, counted as its expansion holds them"""
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        collection.expansion_uri = expansion.uri
+        collection.save()
+        source = OrganizationSourceFactory()
+        concept1 = ConceptFactory(parent=source)
+        concept2 = ConceptFactory(parent=source)
+        mapping = MappingFactory(from_concept=concept1, to_concept=concept2, parent=source)
+        collection.add_expressions({'expressions': [concept1.uri, concept2.uri, mapping.uri]}, collection.created_by)
+        collection.refresh_from_db()
+        self.assertEqual((collection.active_concepts, collection.active_mappings), (2, 1))
+        return collection, concept1, concept2, mapping
+
+    def assert_counts(self, collection, concepts, mappings):
+        """Stored counts, as saved, are the expansion's"""
+        collection = Collection.objects.get(id=collection.id)
+        self.assertEqual(collection.expansion.concepts.count(), concepts)
+        self.assertEqual(collection.expansion.mappings.count(), mappings)
+        self.assertEqual((collection.active_concepts, collection.active_mappings), (concepts, mappings))
+
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_delete_references_by_expression_recounts(self):
+        collection, _, concept2, mapping = self.collection_with_counted_members()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            collection.delete_references([concept2.uri, mapping.uri])
+
+        self.assert_counts(collection, 1, 0)
+
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_remove_references_by_id_recounts(self):
+        collection, concept1, _, _ = self.collection_with_counted_members()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            collection.remove_references(collection.references.filter(expression=concept1.uri))
+
+        self.assert_counts(collection, 1, 1)
+
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_delete_all_references_recounts(self):
+        collection, _, _, _ = self.collection_with_counted_members()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            collection.delete_references(ALL)
+
+        self.assert_counts(collection, 0, 0)
+
+    def test_remove_references_of_nothing_does_not_recount(self):
+        collection, _, _, _ = self.collection_with_counted_members()
+
+        with patch.object(Collection, 'update_children_counts') as update_children_counts_mock:
+            collection.remove_references(collection.references.none())
+
+        update_children_counts_mock.assert_not_called()
+
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_hard_deleting_a_concept_recounts_the_collections_holding_it(self):
+        collection, _, concept2, _ = self.collection_with_counted_members()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            concept2.delete()
+
+        self.assert_counts(collection, 1, 1)
+
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_hard_deleting_a_mapping_recounts_the_collections_holding_it(self):
+        collection, _, _, mapping = self.collection_with_counted_members()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            mapping.delete()
+
+        self.assert_counts(collection, 2, 0)
+
+    def test_hard_deleting_a_member_of_a_non_default_expansion_does_not_recount(self):
+        collection = OrganizationCollectionFactory()
+        collection.expansion_uri = ExpansionFactory(collection_version=collection).uri
+        collection.save()
+        concept = ConceptFactory()
+        ExpansionFactory(collection_version=collection).concepts.add(concept)
+
+        with patch.object(Collection, 'update_concepts_count') as update_concepts_count_mock:
+            concept.delete()
+
+        update_concepts_count_mock.assert_not_called()
 
     def test_seed_references(self):
         collection1 = OrganizationCollectionFactory()

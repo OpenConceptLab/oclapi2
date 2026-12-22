@@ -6365,17 +6365,21 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         cls.mark_health_not_current(sorted(expansion_ids))
 
     @classmethod
-    def mark_health_not_current_for_members(cls, resource_type, member_ids):
+    def before_members_delete(cls, resource_type, member_ids):
         """Expansions holding these concepts or mappings, before a hard delete takes the membership rows. Returns what
         to run once the delete has run: mark the same expansions again on commit, so a recompute that ran between the
-        mark and the delete isn't left current"""
+        mark and the delete isn't left current, and recount the collection versions they're the default of"""
         expansion_ids = list(cls.objects.filter(
             **{f'{resource_type}__id__in': member_ids}).values_list('id', flat=True).distinct())
         cls.mark_health_not_current(expansion_ids)
+        versions = list(Collection.objects.filter(
+            expansion_uri__in=cls.objects.filter(id__in=expansion_ids).values('uri'))) if expansion_ids else []
 
         def after_delete():
             if expansion_ids:
                 transaction.on_commit(lambda: cls.mark_health_not_current(expansion_ids))
+            for version in versions:
+                getattr(version, f'update_{resource_type}_count')()
         return after_delete
 
     @classmethod
