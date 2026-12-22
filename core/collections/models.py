@@ -23,7 +23,7 @@ from elasticsearch_dsl import Q
 from pydash import get, compact, find
 
 from core.collections.constants import (
-    VERSION_TOO_LONG, READD_RESERVED_ATTEMPTS,
+    VERSION_TOO_LONG, READD_RESERVED_ATTEMPTS, EXPANSION_IS_PROCESSING, VERSION_IS_EXPORTING,
     COLLECTION_TYPE, REFERENCE_ALREADY_EXISTS, CONCEPT_FULLY_SPECIFIED_NAME_UNIQUE_PER_COLLECTION_AND_LOCALE,
     CONCEPT_PREFERRED_NAME_UNIQUE_PER_COLLECTION_AND_LOCALE, COLLECTION_VERSION_TYPE,
     REFERENCE_TYPE_CHOICES, CONCEPT_REFERENCE_TYPE, MAPPING_REFERENCE_TYPE, SOURCE_MAPPINGS, SOURCE_TO_CONCEPTS,
@@ -149,6 +149,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     custom_resources_linked_source = models.TextField(blank=True)
     immutable = models.BooleanField(null=True, blank=True, default=None)
     locked_date = models.DateTimeField(null=True, blank=True)
+    # whether its members include retired concepts (FHIR's compose.inactive): False leaves them out wherever it's
+    # evaluated, whatever an expansion's activeOnly says (ExpansionParameters); None or True keeps OCL's default
+    include_retired = models.BooleanField(null=True, blank=True, default=None)
     # the code system supplements it declares (url or url|version), applied wherever it's evaluated under FHIR's rules
     # (ExpansionEvaluation.supplements_for): FHIR's valueset-supplement extension. Not in the API's serializers yet
     declared_supplements = ArrayField(models.TextField(), default=list, null=True, blank=True)
@@ -202,6 +205,7 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         self.custom_resources_linked_source = head.custom_resources_linked_source
         self.immutable = head.immutable
         self.locked_date = head.locked_date
+        self.include_retired = head.include_retired
         self.declared_supplements = list(head.declared_supplements or [])
 
     @property
@@ -244,7 +248,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         self.update_children_counts()
         Expansion.queue_reference_results_refresh(self.id)
 
-    def validate(self, reference):
+    def validate(self, reference, by_clause=False):
+        """by_clause: a reference already there with its expression is the same one only if it's the same clause too
+        (CollectionReference.clause_key), as add_references(by_clause=True) keeps them apart"""
         max_length = CollectionReference._meta.get_field('version').max_length  # pylint: disable=protected-access
         if len(reference.version or '') > max_length:  # checked here too: without auto-expand nothing else would
             return {reference.expression: {'errors': [{'description': VERSION_TOO_LONG.format(max_length)}]}}
@@ -256,6 +262,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
 
         if reference.expression:
             same_refs = self.references.filter(expression=reference.expression, include=reference.include)
+            if by_clause:
+                same_refs = same_refs.filter(valueset=reference.valueset) if reference.valueset else same_refs.filter(
+                    models.Q(valueset__isnull=True) | models.Q(valueset=[]))
             if same_refs.exists():
                 errors = {
                     reference.expression: {
@@ -388,7 +397,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             return None
         return [REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT.format(self.name, ', '.join(looping))]
 
-    def add_references(self, references, user=None, _async=False):
+    def add_references(self, references, user=None, _async=False, by_clause=False):  # pylint: disable=too-many-locals
+        """by_clause: references that differ only in including or excluding, or in the value sets they intersect with,
+        are kept apart, not deduplicated by their expression, which doesn't say either (a FHIR compose's clauses)"""
         errors = {}
         unapplied_errors = {}
         added_references = []
@@ -406,13 +417,13 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 # a cascade-and-transform reference whose value set can't be applied generates nothing: say why
                 unapplied_errors[reference.expression] = [self.get_unapplied_valueset_message(reference)]
             total_references += generated
-        total_references = CollectionReference.dedupe_by_expression(total_references)
+        total_references = CollectionReference.dedupe_by_expression(total_references, by_clause)
         for reference in total_references:
             reference.collection = self
             reference.created_by = user
             reference._async = _async  # pylint: disable=protected-access
             try:
-                reference_errors = self.validate(reference) or self.get_import_loop_errors(reference)
+                reference_errors = self.validate(reference, by_clause) or self.get_import_loop_errors(reference)
                 if not reference_errors:
                     reference.save()
             except Exception as ex:
@@ -539,12 +550,13 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
 
         self.remove_references(self.references.filter(expression__in=expressions))
 
-    def remove_references(self, references):
-        """Members and references go in one transaction, so no one sees one gone without the other"""
+    def remove_references(self, references, readd=True):
+        """Members and references go in one transaction, so no one sees one gone without the other. readd=False: a
+        rebuild of its expansion follows, so nothing is added again (Expansion.delete_references)"""
         with CollectionReference.atomic_when_locked():
             expansion = self.expansion if self.expansion_uri else None
             if expansion:
-                expansion.delete_references(references)
+                expansion.delete_references(references, readd=readd)
             is_removed = bool(references.delete()[0])
             if is_removed:  # an export lists references too, even one that has no members
                 self.mark_own_child_removal()
@@ -1751,7 +1763,10 @@ class ImportedValueSet:
 
     def held_at(self, version, candidates):
         """The candidates (concepts in `version`) it holds there, and those it holds by code (held_by_code). One that
-        leads back to a value set being evaluated again holds there only its own members in that version"""
+        leads back to a value set being evaluated again holds there only its own members in that version. Its own rule
+        on retired concepts (Collection.include_retired) leaves retired candidates out, as its build does"""
+        if ExpansionParameters.leaves_retired_out(self.collection_version):
+            candidates = ExpansionParameters({}, True, retired_left_out=True).apply(candidates)
         replaying = self.member_versions.replaying
         if self.collection_version.id in replaying:
             held = Concept.versioned_object_q([self.members_at(version)])
@@ -1987,6 +2002,8 @@ class CollectionReference(models.Model):
     # FHIR specs
     filter = models.JSONField(null=True, blank=True)
     display = models.TextField(null=True, blank=True)
+    # what a value set lists with its code besides the display: FHIR's designation and extension of include.concept
+    concept_details = models.JSONField(null=True, blank=True)
     namespace = models.TextField(null=True, blank=True)
     code = models.CharField(null=True, blank=True, max_length=255)
     system = models.TextField(null=True, blank=True)
@@ -2044,6 +2061,7 @@ class CollectionReference(models.Model):
             created_by=self.created_by,
             filter=self.filter,
             display=self.display,
+            concept_details=self.concept_details,
             namespace=self.namespace,
             code=self.code,
             system=self.system,
@@ -2264,8 +2282,8 @@ class CollectionReference(models.Model):
         return queryset
 
     @staticmethod
-    def dedupe_by_expression(references):
-        """The last reference of each address and direction (include or exclude)"""
+    def dedupe_by_expression(references, by_clause=False):
+        """The last reference of each address and direction (include or exclude); by_clause, of each clause_key"""
         field = CollectionReference._meta.get_field('include')
 
         def read(reference):
@@ -2275,7 +2293,17 @@ class CollectionReference(models.Model):
             except ValidationError:  # refused by the reference's own validation, not here
                 return str(reference.include)
 
-        return list({(reference.expression, read(reference)): reference for reference in references}.values())
+        def key(reference):
+            include = read(reference)
+            return CollectionReference.clause_key(reference) if by_clause else (reference.expression, include)
+
+        return list({key(reference): reference for reference in references}.values())
+
+    @staticmethod
+    def clause_key(reference):
+        """What tells a FHIR compose's clauses apart besides their expression: including or excluding, and the value
+        sets they intersect with"""
+        return reference.expression, reference.include, tuple(reference.valueset or ())
 
     def __get_repo_and_resource_version(
             self, resource, is_intensional, locked_version=None, releases=None):
@@ -4106,8 +4134,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         )
 
     def apply_parameters(self, queryset, is_concept_queryset):
-        parameters = ExpansionParameters(self.parameters, is_concept_queryset)
-        return parameters.apply(queryset)
+        """Its parameters, and its collection version's own rule on retired concepts (Collection.include_retired)"""
+        return ExpansionParameters.of_version(self.parameters, is_concept_queryset, self.collection_version).apply(
+            queryset)
 
     def index_concepts(self, concept_ids=None):
         should_run = len(concept_ids) > 0 if concept_ids is not None else self.concepts.exists()
@@ -4144,7 +4173,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             return refs.filter(include=True), refs.exclude(include=True)
         return split_list_by_condition(refs, lambda ref: ref.include)
 
-    def delete_references(self, references):
+    def delete_references(self, references, readd=True):
+        """readd=False: what the references kept also select isn't added again, as a rebuild follows (queue_rebuild)"""
         refs, _ = self.to_ref_list_separated(references)
         concept_ids = []
         mapping_ids = []
@@ -4164,12 +4194,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         removed_reference_ids = [ref.id for ref in self.to_ref_list(references)]
         readd_args = (self.id, removed_reference_ids)
         readd_task = readd_references_to_expansion_on_references_removal
-        is_readding = bool(concept_ids or mapping_ids)
+        is_readding = readd and bool(concept_ids or mapping_ids)
         if self.versions_apart is not None:
             # built under FHIR's rules: these go in every version, and only these are added again (readd_selected)
             selected = self.with_other_versions(concept_ids, mapping_ids)
             if may_hold(self, refs):
-                is_readding = selected['reserved'] = True
+                selected['reserved'] = True
+                is_readding = readd
             readd_args = (*readd_args, selected)
         readd_record = None
         if is_readding and not is_test_mode and \
@@ -5601,6 +5632,51 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """Still processing with no build recorded as queued (record_build_queued): its build may never have been"""
         return self.is_processing and not self.build_queued_at
 
+    def queue_rebuild(self, keep_locks=False, user=None):
+        """
+        Marks it processing and queues its rebuild from scratch, as the API's re-evaluate route does
+        (seed_children_to_expansion with force_reevaluate; keep_locks, keeping the versions it evaluated). The build is
+        sent once the caller's transaction commits, so it reads what that transaction wrote. Its refusal, as text, while
+        it's already being built or its version is exporting it, and nothing is queued; else None. Its task is the
+        user's who asked for it, as the route's is, else its creator's. One that can't be sent is recorded as failed.
+        """
+        expansions = Expansion.objects.filter(id=self.id)
+        # marked in one update, so of two callers only one goes on, and only it can take the mark off
+        if self.is_processing or not expansions.filter(is_processing=False).update(
+                is_processing=True, build_queued_at=None, updated_at=timezone.now()):
+            return EXPANSION_IS_PROCESSING
+        self.is_processing = True
+        # an export being written would list members from before and after: marked first, and the version read after,
+        # as the route does
+        version = Collection.objects.get(id=self.collection_version_id)
+        if version.expansion_uri == self.uri and version.is_exporting:
+            expansions.update(is_processing=False)
+            self.is_processing = False
+            return VERSION_IS_EXPORTING
+        args = (self.id, True, True, True) if keep_locks else (self.id, True, True)
+        if get(settings, 'TEST_MODE', False):
+            try:  # run here, as it's queued: its failure recorded (record_build_failed) and not raised, as on a worker
+                seed_children_to_expansion(*args)
+            except Exception:  # pylint: disable=broad-except
+                logger.exception('The rebuild of expansion %s failed', self.id)
+            return None
+        # its args name the expansion, so has_build_to_run finds it
+        task = Task.new(queue='indexing', user=user or self.created_by, name=seed_children_to_expansion.__name__,
+                        args=list(args))
+
+        def queue_build():
+            try:
+                seed_children_to_expansion.apply_async(args, queue=task.queue, task_id=task.id, persist_args=True)
+            except Exception:
+                # never published: its members are as before the change it was asked for, so it's recorded as a failed
+                # build ($expand and export refuse it until it's re-evaluated), which also takes the mark off
+                task.delete()
+                self.record_build_failed(is_processing=True)
+                raise
+            self.record_build_queued()  # only once it's published
+        transaction.on_commit(queue_build)
+        return None
+
     def record_build_queued(self):
         """Its build is queued: read by is_reusable_as_automatic. Not once it's ended, so a fast build leaves none"""
         self.build_queued_at = timezone.now()
@@ -6733,7 +6809,9 @@ class EvaluatedImport:
         return Expansion.get_system_version_namespace(owner_url)
 
     def apply_parameters(self, queryset, is_concept_queryset):
-        return ExpansionParameters(self.parameters, is_concept_queryset).apply(queryset)
+        """As Expansion.apply_parameters: its parameters and the imported version's own rule on retired concepts"""
+        return ExpansionParameters.of_version(self.parameters, is_concept_queryset, self.collection_version).apply(
+            queryset)
 
     @property
     def concepts(self):
@@ -7237,12 +7315,28 @@ class ExpansionParameters:
     # those given beside parameters_from that override what it gives entry by entry (CRMI's manifest overrides)
     ENTRY_MERGED = (INCLUDE_SYSTEM, FORCE_SYSTEM_VERSION, DEFAULT_VALUESET_VERSION)
 
-    def __init__(self, parameters, is_concept_queryset=True):
+    def __init__(self, parameters, is_concept_queryset=True, retired_left_out=False):
+        """
+        retired_left_out: the collection version's own rule (Collection.include_retired False) leaves retired concepts
+        out as activeOnly does, while the parameters keep the activeOnly they were given
+        """
         self.parameters = parameters or {}
         self.parameter_classes = {}
         self.before_filters = {}
         self.is_concept_queryset = is_concept_queryset
         self.to_parameter_classes()
+        if retired_left_out:
+            self.parameter_classes[self.ACTIVE] = ExpansionActiveParameter(value=True)
+
+    @classmethod
+    def of_version(cls, parameters, is_concept_queryset, collection_version):
+        """An expansion's parameters, with its collection version's own rule on retired concepts"""
+        return cls(parameters, is_concept_queryset, cls.leaves_retired_out(collection_version))
+
+    @staticmethod
+    def leaves_retired_out(collection_version):
+        """Whether a collection version's own rule leaves retired concepts out of what it's evaluated to"""
+        return get(collection_version, 'include_retired') is False
 
     @property
     def reads_members(self):
