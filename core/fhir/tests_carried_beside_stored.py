@@ -295,6 +295,13 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
                 self.assertEqual(response.status_code, 200, response.data)
                 self.assertIn({'name': 'result', 'valueBoolean': False}, response.data['parameter'])
 
+    def test_a_code_with_a_nul_character_is_unknown_beside_another_coding_too(self):
+        response = self.call('CodeSystem', '$validate-code', [
+            {'name': 'url', 'valueUri': SIMPLE}, {'name': 'codeableConcept', 'valueCodeableConcept': {'coding': [
+                {'system': SIMPLE, 'code': 'code2'}, {'system': SIMPLE, 'code': 'a\x00'}]}}])
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIn({'name': 'result', 'valueBoolean': False}, response.data['parameter'])
+
     def test_a_text_filter_on_a_stored_import_matches_any_name(self):
         importing = {'resourceType': 'ValueSet', 'url': CARRIED_VS, 'version': '1', 'status': 'active',
                      'compose': {'include': [{'valueSet': [STORED_VS]}]}}
