@@ -300,7 +300,8 @@ class ExpansionHealthBackfillTest(OCLTestCase):
         # kept, so the next computation reads it as it was stored
         self.assertEqual(self.counts(ExpansionHealth(Expansion.objects.get(id=self.expansion.id)).compute()), expected)
 
-    def test_a_pinned_reference_whose_release_was_deleted_since_its_build_stays_unresolved(self):
+    @patch('core.common.models.delete_s3_objects')
+    def test_a_pinned_reference_whose_release_was_deleted_since_its_build_stays_unresolved(self, _delete_s3_objects):
         """Its build found the release and stored only the resource version it didn't hold"""
         source = OrganizationSourceFactory()
         release = OrganizationSourceFactory(
