@@ -249,7 +249,7 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         errors = {}
 
         if reference.expression:
-            same_refs = self.references.filter(expression=reference.expression, include=reference.include)
+            same_refs = self.get_held_references(reference)
             if same_refs.exists():
                 errors = {
                     reference.expression: {
@@ -276,6 +276,10 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 if errors1 or errors2:
                     errors[concept.uri] = {'errors': [*errors1, *errors2]}
         return errors
+
+    def get_held_references(self, reference):
+        """Its references of the reference's address and direction (include or exclude), once validate resolved it"""
+        return self.references.filter(expression=reference.expression, include=reference.include)
 
     def check_concept_uniqueness_in_collection_and_locale_by_name_attribute(
             self, concept, attribute, value, error_message
@@ -382,7 +386,8 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             return None
         return [REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT.format(self.name, ', '.join(looping))]
 
-    def add_references(self, references, user=None, _async=False):
+    def add_references(self, references, user=None, _async=False, skip_held=False):  # pylint: disable=too-many-locals,too-many-statements
+        """`skip_held`: a reference of an address and direction it holds already is skipped, not refused"""
         errors = {}
         unapplied_errors = {}
         added_references = []
@@ -408,6 +413,8 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             try:
                 reference_errors = self.validate(reference) or self.get_import_loop_errors(reference)
                 if reference_errors:
+                    if skip_held and reference.expression and self.get_held_references(reference).exists():
+                        continue
                     errors[reference.expression] = reference_errors
                     continue
                 reference.save()
