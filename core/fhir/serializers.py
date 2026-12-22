@@ -81,8 +81,7 @@ class FhirRepositorySerializerMixin:
         transaction that saves it, so an edit committed meanwhile is the one kept. That includes HEAD's access, which a
         FHIR resource doesn't carry: a concurrent write that makes HEAD private, or publishes it, isn't undone
         (persist_changes keep_private and keep_access). Its validation schema is HEAD's, which a FHIR resource can't
-        change, so its concepts aren't revalidated. The resource's id never renames HEAD. When the version it makes is
-        released and neither the resource nor HEAD gives a date, HEAD is dated now, so that version is dated too.
+        change, so its concepts aren't revalidated. The resource's id never renames HEAD.
         """
         klass, head_id = type(instance), instance.head.id
         with transaction.atomic():
@@ -92,8 +91,6 @@ class FhirRepositorySerializerMixin:
             repo.mnemonic = mnemonic
             repo.version = HEAD
             repo.released = False  # HEAD is never released
-            if validated_data.get('released', instance.released) and not repo.revision_date:
-                repo.revision_date = timezone.now()  # the released version takes HEAD's date, as in as_unreleased_head
             return repo, klass.persist_changes(
                 repo, self.context['request'].user, schema, keep_private=True, keep_access=True,
                 revalidates_schema=False)
@@ -116,12 +113,18 @@ class FhirRepositorySerializerMixin:
         HEAD as it's stored once the update has written it, made into the update's new version (unsaved), so the
         version says what HEAD says, a concurrent edit since included. Its version label and status (released, retired)
         are the resource's, else those of the version the URL resolved (`instance`). It's the latest version, and like
-        any new version it starts with no background tasks, member counts or record of removed members.
+        any new version it starts with no background tasks, member counts or record of removed members. When it's
+        released and neither the resource nor HEAD gives a date, HEAD is dated now, as as_unreleased_head does for a
+        create: the version takes HEAD's date (update_version_data). Only here, once the update's content is written,
+        so an update refused before leaves HEAD undated.
         """
+        released = validated_data.get('released', instance.released)
+        if released:
+            type(head).objects.filter(id=head.id, revision_date__isnull=True).update(revision_date=timezone.now())
         head.refresh_from_db()
         head.id = None
         head.version = validated_data.get('version', instance.version)
-        head.released = validated_data.get('released', instance.released)
+        head.released = released
         head.retired = validated_data.get('retired', instance.retired)
         head.is_latest_version = True
         head._background_process_ids = []  # pylint: disable=protected-access

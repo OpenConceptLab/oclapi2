@@ -147,6 +147,25 @@ class FhirUpdateOntoHeadTest(OCLAPITestCase):
                     if given:
                         self.assertEqual(version.revision_date.isoformat(), '2020-01-02T03:04:05+00:00')
 
+    def test_an_update_refused_after_head_is_written_leaves_head_undated(self):
+        """HEAD is dated only as the released version is made: an active ConceptMap whose mapping is refused, after
+        HEAD is saved, makes no version and leaves HEAD's date as it was"""
+        head = OrganizationSourceFactory(organization=self.org, canonical_url='http://example.org/fhir/refused',
+                                         revision_date=None)
+        OrganizationSourceFactory(organization=self.org, mnemonic=head.mnemonic, canonical_url=head.canonical_url,
+                                  name=head.name, version='1', released=True, revision_date=timezone.now())
+        target = OrganizationSourceFactory(organization=self.org, canonical_url='http://example.org/fhir/target')
+        response = self.fhir_update(head, 'ConceptMap', {'group': [{
+            'source': target.canonical_url, 'target': target.canonical_url,
+            'element': [{'code': 'a', 'target': [{'code': 'b'}]}]}]})  # a target with no equivalence
+
+        self.assertNotEqual(response.status_code, 200, response.content)
+        self.assertNotIn(b'org_source_unique', response.content)
+        head.refresh_from_db()
+        self.assertEqual(head.full_name, 'Retitled')  # HEAD was written
+        self.assertIsNone(head.revision_date)
+        self.assertFalse(head.versions.filter(version='2').exists())
+
     def test_an_api_edit_to_head_survives_an_update_that_does_not_mention_it(self):
         for resource_type, factory, kind, extra in self.resource_types():
             with self.subTest(resource_type):
