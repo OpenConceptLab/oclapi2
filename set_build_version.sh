@@ -16,3 +16,5 @@ echo "Setting build date to $DATE in $CONFIG_FILE"
 
 sed -i "s/^API_BUILD_DATE = None$/API_BUILD_DATE = '$DATE'/" $CONFIG_FILE
 
+# without the line above to stamp, a build would report its file's date as its release date
+grep -q "^API_BUILD_DATE = '" $CONFIG_FILE || { echo "API_BUILD_DATE not stamped in $CONFIG_FILE"; exit 1; }

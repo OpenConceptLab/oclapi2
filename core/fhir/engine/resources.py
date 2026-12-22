@@ -7,12 +7,13 @@ Reading the terminology resources a request carries: each tx-resource, and an in
 - Each resource is checked before it's used. Malformed input is a ResourceError: its message names the resource and
   where it was carried (tx-resource[2], valueSet), its expression the element (CodeSystem.concept[3].code), and
   core.fhir.engine.operations answers it as a 400. Elements the engine doesn't read are carried as they are.
-- The fixed limits (FHIR_TX_RESOURCE_LIMIT resources, FHIR_TX_CONCEPT_LIMIT code system concepts, contained ones
-  included) protect the server, the same for every caller: past them is TooManyResources, a 422 too-costly.
+- The fixed limits (FHIR_TX_RESOURCE_LIMIT resources; FHIR_TX_CONCEPT_LIMIT concepts in all: those code systems define,
+  those value sets list, and concept maps' mappings; contained resources included) protect the server, the same for
+  every caller: past them is TooManyResources, a 422 too-costly. They're counted on what's given, before any of it is
+  copied or checked, and what reads it all (RequestResources.from_parameters) checks the request's time as it goes.
 - RequestResources finds a carried resource by canonical and version (a wildcard picks the newest it names);
   contained resources are found only by their container (TxResource.contained('#id')).
 """
-import copy
 import re
 
 from core.fhir.engine import versions
@@ -27,6 +28,7 @@ EXT_FILTER_OP = X + 'ValueSet.compose.include.filter.op'
 ADDITIONAL_USE_EXTENSIONS = frozenset((X + 'ValueSet.compose.include.concept.designation.additionalUse',
                                        X + 'CodeSystem.concept.designation.additionalUse'))
 RESOURCE_INPUTS = ('tx-resource', 'valueSet', 'codeSystem')
+CHECK_EVERY = 1000  # values read between checks of the request's time
 MAX_DEPTH = 99  # concept lists nested deeper than this are refused (a protection, not a FHIR rule)
 ABSOLUTE_URL = re.compile(r'^[A-Za-z][A-Za-z0-9+.-]*:\S')
 
@@ -41,6 +43,10 @@ class ResourceError(ValueError):
 
 class TooManyResources(ValueError):
     """More carried than the server's limits take."""
+
+
+class NulCharacter(ValueError):
+    """A text with a NUL character (U+0000): FHIR's strings have none, and the database takes none."""
 
 
 def is_absolute_url(url):
@@ -59,10 +65,11 @@ def take_extensions(element, urls):
     extensions = element.get('extension')
     if not isinstance(extensions, list):
         return []
-    taken = [item for item in extensions if isinstance(item, dict) and isinstance(item.get('url'), str) and
-             item.get('url') in urls]
+    taken, kept = [], []
+    for item in extensions:
+        named = isinstance(item, dict) and isinstance(item.get('url'), str) and item['url'] in urls
+        (taken if named else kept).append(item)
     if taken:
-        kept = [item for item in extensions if item not in taken]
         if kept:
             element['extension'] = kept
         else:
@@ -121,11 +128,34 @@ def shape_r5(resource):
             shape_r5(contained)
 
 
-def r5_shaped(resource):
+def no_check():
+    """A check of the request's time for a caller that has none."""
+
+
+def timed(values, check_time):
+    """The values, the request's time checked every CHECK_EVERY of them."""
+    for index, value in enumerate(values):
+        if index % CHECK_EVERY == CHECK_EVERY - 1:
+            check_time()
+        yield value
+
+
+def copied(value, check_time=no_check):
+    """A copy of a JSON value, the request's time checked as it's made; NulCharacter when any text of it has one."""
+    if isinstance(value, str) and '\x00' in value:
+        raise NulCharacter()
+    if isinstance(value, dict):
+        return {copied(key): copied(item, check_time) for key, item in timed(value.items(), check_time)}
+    if isinstance(value, list):
+        return [copied(item, check_time) for item in timed(value, check_time)]
+    return value
+
+
+def r5_shaped(resource, check_time=no_check):
     """A copy of a resource with R4's cross-version extensions read as the R5 elements they stand for."""
     if not isinstance(resource, dict):
         return resource
-    shaped = copy.deepcopy(resource)
+    shaped = copied(resource, check_time)
     shape_r5(shaped)
     return shaped
 
@@ -142,11 +172,12 @@ def items(spec):
     return {'items': spec}
 
 
-DESIGNATION = fields({'language': STRING, 'use': OBJECT, 'value': STRING}, required=('value',))
-EXTENSIONS = items(fields({'url': CODE}, required=('url',)))
+EXTENSIONS = items(fields({'url': CODE, 'valueCode': STRING}, required=('url',)))
+DESIGNATION = fields({'language': STRING, 'use': OBJECT, 'value': STRING, 'extension': EXTENSIONS}, required=('value',))
 PROPERTY_VALUE = 'a property value'  # a code and exactly one value[x]
 CONCEPT = fields({'code': CODE, 'display': STRING, 'definition': STRING, 'designation': items(DESIGNATION),
-                  'property': items(PROPERTY_VALUE), 'concept': 'concepts'}, required=('code',))
+                  'property': items(PROPERTY_VALUE), 'extension': EXTENSIONS, 'concept': 'concepts'},
+                 required=('code',))
 CANONICAL = {'url': STRING, 'version': STRING, 'name': STRING, 'title': STRING, 'status': STRING, 'language': STRING,
              'experimental': BOOLEAN, 'versionAlgorithmString': STRING,
              'versionAlgorithmCoding': fields({'system': STRING, 'version': STRING, 'code': STRING, 'display': STRING}),
@@ -164,16 +195,16 @@ SCHEMAS = {
                            'extension': EXTENSIONS, **{
             role: items(fields({
                 'system': STRING, 'version': STRING, 'valueSet': items(STRING), 'modifierExtension': EXTENSIONS,
-                'concept': items(fields({'code': CODE, 'display': STRING, 'designation': items(DESIGNATION)},
-                                        required=('code',))),
+                'concept': items(fields({'code': CODE, 'display': STRING, 'designation': items(DESIGNATION),
+                                         'extension': EXTENSIONS}, required=('code',))),
                 'filter': items(fields({'property': CODE, 'op': STRING, 'value': STRING,
                                         'modifierExtension': EXTENSIONS}, required=('property',))),
             })) for role in ('include', 'exclude')}})}),
     'ConceptMap': fields({
         **CANONICAL, 'group': items(fields({
-            'source': STRING, 'target': STRING, 'unmapped': OBJECT,
+            'source': STRING, 'target': STRING, 'unmapped': fields({'extension': EXTENSIONS}),
             'element': items(fields({
-                'code': STRING, 'display': STRING, 'noMap': BOOLEAN,
+                'code': STRING, 'display': STRING, 'noMap': BOOLEAN, 'extension': EXTENSIONS,
                 'target': items(fields({'code': STRING, 'display': STRING, 'relationship': STRING,
                                         'equivalence': STRING, 'comment': STRING}))}))}))}),
 }
@@ -183,8 +214,8 @@ KINDS = {STRING: str, BOOLEAN: bool, OBJECT: dict}
 class Checker:
     """Checks one carried resource against SCHEMAS, naming the first element at fault."""
 
-    def __init__(self, label):
-        self.label = label
+    def __init__(self, label, check_time=no_check):
+        self.label, self.check_time = label, check_time
 
     def fail(self, path, expected):
         raise ResourceError(f'The {self.label} is not valid: {path} must be {expected}.', expression=path)
@@ -221,7 +252,7 @@ class Checker:
         elif 'items' in spec:
             if not isinstance(value, list):
                 self.fail(path, 'a list')
-            for index, item in enumerate(value):
+            for index, item in enumerate(timed(value, self.check_time)):
                 self.value(item, spec['items'], f'{path}[{index}]', depth)
         else:
             if not isinstance(value, dict):
@@ -255,49 +286,64 @@ def check_shape(resource, where):
                 pending.append((concept['concept'], f'{path}[{index}].concept', depth + 1))
 
 
-def check_resource(resource, where):
+def check_resource(resource, where, check_time=no_check):
     """A carried resource, checked: a ResourceError names what's wrong (`where` says where it was carried)."""
     check_shape(resource, where)
-    Checker(label_of(resource, where)).resource(resource, resource['resourceType'])
+    Checker(label_of(resource, where), check_time).resource(resource, resource['resourceType'])
 
 
 # --- limits ---
-def concept_count(concepts, limit):
-    """How many concepts a concept list holds, however deep (counting stops past `limit`)."""
-    if concepts is None:
-        return 0
-    count, pending = 0, [(concepts, 1)]
-    while pending and count <= limit:
-        listed, depth = pending.pop()
-        if not isinstance(listed, list) or depth > MAX_DEPTH:
-            raise ResourceError('A code system has concepts that are not a list, or are nested too deep.')
-        for concept in listed:
-            if not isinstance(concept, dict):
-                raise ResourceError('A code system has a concept that is not an object.')
-            count += 1
-            if concept.get('concept') is not None:
-                pending.append((concept['concept'], depth + 1))
-    return count
+def list_of(value, key):
+    """The list a value holds under `key`; nothing when it isn't there or isn't a list (Checker reports that)."""
+    found = value.get(key) if isinstance(value, dict) else None
+    return found if isinstance(found, list) else []
+
+
+def concept_lists(resource):
+    """The lists whose entries count towards the concept limit in a resource as given, each only as it's reached: a code
+    system's concepts, however deep; the concepts a value set's includes and excludes list; a concept map's elements,
+    and the targets past the first of each (so a one-to-one map counts its mappings)."""
+    resource_type = resource.get('resourceType')
+    if resource_type == 'CodeSystem':
+        pending = [list_of(resource, 'concept')]
+        while pending:
+            concepts = pending.pop()
+            yield concepts
+            pending.extend(nested for nested in (list_of(concept, 'concept') for concept in concepts) if nested)
+    elif resource_type == 'ValueSet':
+        for role in ('include', 'exclude'):
+            for item in list_of(resource.get('compose'), role):
+                yield list_of(item, 'concept')
+    elif resource_type == 'ConceptMap':
+        for group in list_of(resource, 'group'):
+            elements = list_of(group, 'element')
+            yield elements
+            for element in elements:
+                yield list_of(element, 'target')[1:]
 
 
 def with_contained(resources):
-    for resource in resources:
+    """The resources as given, and those they contain, however deep."""
+    pending = list(reversed(resources))
+    while pending:
+        resource = pending.pop()
         if isinstance(resource, dict):
             yield resource
-            yield from with_contained(resource.get('contained') or [])
+            pending.extend(reversed(list_of(resource, 'contained')))
 
 
 def check_limits(resources, resource_limit, concept_limit):
-    """The resources (as given) within the limits: TooManyResources when they aren't."""
+    """The resources (as given, well formed or not) within the limits: TooManyResources when they aren't. Counting
+    stops at the limit, so it costs no more however much is carried."""
     if len(resources) > resource_limit:
         raise TooManyResources(f'The request carries {len(resources)} terminology resources; at most '
                                f'{resource_limit} are accepted.')
     total = 0
     for resource in with_contained(resources):
-        if resource.get('resourceType') == 'CodeSystem':
-            total += concept_count(resource.get('concept'), concept_limit - total)
+        for concepts in concept_lists(resource):
+            total += len(concepts)
             if total > concept_limit:
-                raise TooManyResources(f'The request carries more than {concept_limit:,} code system concepts, too '
+                raise TooManyResources(f'The request carries more than {concept_limit:,} concepts and mappings, too '
                                        'many to process.')
 
 
@@ -368,28 +414,29 @@ class RequestResources:
         self.inline_value_set, self.inline_code_system = inline_value_set, inline_code_system
 
     @classmethod
-    def from_parameters(cls, parameters, resource_limit, concept_limit):
-        """What a request carries, read as R5 and checked, within the limits."""
+    def from_parameters(cls, parameters, resource_limit, concept_limit, check_time=no_check):
+        """What a request carries, read as R5 and checked, within the limits, which are checked before any of it is
+        read; `check_time` raises once the request is out of time."""
         given = [(name, value) for name, value in parameters.items if name in RESOURCE_INPUTS]
-        if len(given) > resource_limit:
-            raise TooManyResources(f'The request carries {len(given)} terminology resources; at most '
-                                   f'{resource_limit} are accepted.')
-        found, inline, shaped, index = [], {}, [], 0
+        check_limits([value for _, value in given], resource_limit, concept_limit)
+        found, inline, index = [], {}, 0
         for name, value in given:
             where = f'{name}[{index}]' if name == 'tx-resource' else name
             index += name == 'tx-resource'
+            check_time()
             check_shape(value, where)
             try:
-                value = r5_shaped(value)
-                check_resource(value, where)
+                value = r5_shaped(value, check_time)
+                check_resource(value, where, check_time)
+            except NulCharacter as error:
+                raise ResourceError(f'{where} has a text with a NUL character (U+0000), which FHIR does not allow.',
+                                    expression=where.split('[')[0]) from error
             except RecursionError as error:  # nested deeper than anything can read, past the concepts checked above
                 raise ResourceError(f'{where} is nested too deeply to read.', expression=where.split('[')[0]) from error
-            shaped.append(value)
             resource = TxResource(value)
             found.append(resource)
             if name != 'tx-resource':
                 inline.setdefault(name, resource)
-        check_limits(shaped, resource_limit, concept_limit)
         return cls(found, inline.get('valueSet'), inline.get('codeSystem'))
 
     def __iter__(self):

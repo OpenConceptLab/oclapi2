@@ -25,7 +25,7 @@ its hierarchy. core.fhir.adapters.r4 writes the answer as R4 Parameters.
   doesn't hold a 404 code-invalid (invalid-code) naming the code and the code system, at the input it came in. A
   carried code system the request names in a version it doesn't carry, or that holds no concepts (content not
   present, example, a supplement), is an error, as is a supplement it would use.
-- Cost: resolution, the two concepts, and two walks up the hierarchy, each a query a concept; all within
+- Cost: resolution, the two concepts, and two walks up the hierarchy, a query a level each; all within
   FHIR_SEARCH_TIMEOUT_MS, past which it's too costly.
 """
 from rest_framework import status
