@@ -1,4 +1,5 @@
 import json
+import threading
 import unittest
 import uuid
 from unittest.mock import patch, Mock, PropertyMock
@@ -8,6 +9,7 @@ from celery.states import PENDING, STARTED, FAILURE, SUCCESS, RETRY, REVOKED
 from celery.worker.request import Request
 from celery_once import AlreadyQueued, QueueOnce
 from django import db
+from django.db import connection
 from django.http import QueryDict
 from django.test import override_settings
 from django.utils import timezone
@@ -15,7 +17,7 @@ from rest_framework.test import APIClient
 
 from core.celery import app
 from core.common.tasks import rerun_indexing_job
-from core.common.tests import OCLTestCase, OCLAPITestCase
+from core.common.tests import OCLTestCase, OCLAPITestCase, OCLAPITransactionTestCase
 from core.tasks.constants import TASK_NOT_COMPLETED
 from core.tasks.mixins import TaskMixin, IndexingTaskMixin
 from core.tasks.models import Task, AsyncTask, WorkerRequest, QueueOnceCustomTask
@@ -101,6 +103,28 @@ class TaskTest(OCLTestCase):
         self.assertIsNone(result)
         self.assertFalse(Task.objects.filter(id='unknown-task-id-xyz').exists())
 
+    def test_import_claims_are_found_with_their_index(self):
+        self.assertIsNone(Task.new(username='ocladmin').import_targets)  # so only imports are in the index
+
+        with db.connection.cursor() as cursor:
+            cursor.execute('SET LOCAL enable_seqscan = off')  # the table is too small for an index to be worth it
+        self.assertIn(
+            'celery_tasks_imp_targets_idx', Task.get_import_claims(['/orgs/O/sources/S/']).explain())
+
+    def test_a_parallel_import_holds_its_sources_while_its_parts_run(self):
+        uris = ['/orgs/O/sources/S/']
+        part = Task.objects.create(id='part-id', name='core.common.tasks.bulk_import_parts_inline', state=STARTED)
+        runner = Task.objects.create(
+            id='runner-id', name=Task.IMPORT_IN_PARTS_TASK_NAME, state=FAILURE, children=[part.id, 'gone-id'],
+            import_targets=uris)  # its process was lost, or it took a part whose worker didn't answer as done
+
+        self.assertEqual(list(Task.get_import_claims(uris)), [runner])
+        Task.objects.filter(id=part.id).update(state=SUCCESS)
+        self.assertEqual(list(Task.get_import_claims(uris)), [])
+        Task.objects.filter(id=part.id).update(state=STARTED)
+        Task.objects.filter(id=runner.id).update(state=REVOKED)
+        self.assertEqual(list(Task.get_import_claims(uris)), [])
+
     def test_after_return_task_not_found(self):
         self.assertIsNone(Task.after_return('SUCCESS', 'ok', 'no-such-task-id', [], {}, None))
 
@@ -177,6 +201,24 @@ class TaskTest(OCLTestCase):
         app_mock.control.revoke.assert_called_once_with('revoke-parent-id', terminate=True, signal='SIGKILL')
         task.refresh_from_db()
         self.assertEqual(task.state, REVOKED)
+
+    @patch('core.tasks.models.app', Mock())
+    @patch.object(Task, 'celery_result', new_callable=PropertyMock, return_value=Mock(state=FAILURE))
+    @patch.object(Task, 'clear_celery_once_lock', Mock())
+    @patch.object(Task, 'children_still_playing', Mock(return_value=[]))
+    @patch('core.importers.importer.result_from_tuple')
+    @patch('core.importers.importer.AsyncResult')
+    def test_revoke_cancels_the_subtasks_of_a_seed_whose_own_task_failed(self, async_result_mock, final_mock, _):
+        task = Task(id='failed-seed-id', name=Task.IMPORT_IN_SUBTASKS_TASK_NAME, state=FAILURE, result=json.dumps({
+            'import_task': [['final-task-id', None], None], 'subtask_ids': ['part-1', 'part-2']}))
+        task.save()
+
+        task.revoke()
+
+        final_mock.return_value.revoke.assert_called_once()
+        self.assertEqual(
+            [call.args for call in async_result_mock.call_args_list], [('part-1', ), ('part-2', )])
+        async_result_mock.return_value.revoke.assert_called_with(terminate=True, signal='SIGKILL')
 
     def test_celery_result_returns_async_result(self):
         task = Task(id='cr-task-id')
@@ -1077,3 +1119,31 @@ class SignalsTest(unittest.TestCase):
 
         with self.assertRaises(db.DatabaseError):
             on_task_done()
+
+
+class ImportClaimRaceTest(OCLAPITransactionTestCase):
+    def test_two_claims_at_once_one_wins(self):
+        source = '/orgs/O/sources/S/'
+        for round_number in range(20):
+            task_ids = [Task.objects.create(
+                id=f'race-{round_number}-{i}', name='core.common.tasks.bulk_import_inline', state=STARTED).id
+                        for i in range(2)]
+            barrier, results = threading.Barrier(2), {}
+
+            def claim(task_id):
+                try:
+                    barrier.wait(timeout=5)  # pylint: disable=cell-var-from-loop
+                    results[task_id] = Task.claim_import_targets(task_id, [source])  # pylint: disable=cell-var-from-loop
+                finally:
+                    connection.close()
+
+            threads = [threading.Thread(target=claim, args=(task_id,), daemon=True) for task_id in task_ids]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=20)
+            winners = [task_id for task_id, refusal in results.items() if refusal is None]
+            self.assertEqual(len(winners), 1, results)
+            self.assertEqual(list(Task.objects.filter(id__in=task_ids).exclude(
+                import_targets=None).values_list('id', flat=True)), winners)
+            Task.objects.filter(id__in=task_ids).update(state=SUCCESS)
