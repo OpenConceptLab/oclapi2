@@ -179,7 +179,7 @@ class CapabilityStatementTest(OCLTestCase):
         self.assertEqual(statement['format'], ['application/fhir+json', 'application/fhir+xml'])
         self.assertIn('date', statement)
 
-    def test_the_features_say_codesystems_passed_are_used_and_claim_no_test_cases_version(self):
+    def test_the_features_say_whether_codesystems_passed_are_used_and_claim_no_test_cases_version(self):
         def features(statement):
             return [{item['url']: next(value for key, value in item.items() if key != 'url')
                      for item in extension['extension']} for extension in statement['extension']]
@@ -188,13 +188,16 @@ class CapabilityStatementTest(OCLTestCase):
             statement = self.statement(fhir_base)
             self.assertEqual({extension['url'] for extension in statement['extension']}, {FEATURE})
             self.assertEqual(features(statement), [{'definition': CODE_SYSTEM_AS_PARAMETER, 'value': True}])
-        with patch.object(fhir_capabilities, 'TEST_CASES_VERSION', '1.11.0'), \
-                patch.object(fhir_capabilities, 'CODE_SYSTEM_AS_PARAMETER', True):
+        with patch.object(fhir_capabilities, 'TEST_CASES_VERSION', '1.11.0'):
             statement = self.statement()
         self.assertEqual(features(statement), [{'definition': TEST_VERSION, 'value': '1.11.0'},
                                                {'definition': CODE_SYSTEM_AS_PARAMETER, 'value': True}])
         self.assertEqual(statement['extension'][0]['extension'][1], {'url': 'value', 'valueCode': '1.11.0'})
         self.assertEqual(statement['extension'][1]['extension'][1], {'url': 'value', 'valueBoolean': True})
+        toggle = Toggle.objects.filter(name=FHIR_WORKSPACE_TOGGLE)
+        for turn_off in (lambda: toggle.update(dev=False), toggle.delete):
+            turn_off()
+            self.assertEqual(features(self.statement()), [{'definition': CODE_SYSTEM_AS_PARAMETER, 'value': False}])
 
     def test_security_names_the_api_token_and_single_sign_on_where_it_is_set_up(self):
         security = self.statement()['rest'][0]['security']
@@ -291,11 +294,11 @@ class CapabilityStatementTest(OCLTestCase):
                     f'{fhir_base}/{suffix}', HTTP_ACCEPT='application/fhir+json; fhirVersion=4.0')
                 self.assertEqual(response.status_code, 200, (fhir_base, suffix))
 
-    def test_reads_nothing_from_the_database(self):
+    def test_reads_only_the_workspace_toggle_from_the_database(self):
         self.statement()
-        with self.assertNumQueries(0):
+        with self.assertNumQueries(1):
             self.statement()
-        with self.assertNumQueries(0):
+        with self.assertNumQueries(1):
             self.statement('/orgs/CIEL')
 
 

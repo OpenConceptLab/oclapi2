@@ -26,7 +26,8 @@ its hierarchy. core.fhir.adapters.r4 writes the answer as R4 Parameters.
   carried code system the request names in a version it doesn't carry, or that holds no concepts (content not
   present, example, a supplement), is an error, as is a supplement it would use.
 - Cost: resolution, the two concepts, and two walks up the hierarchy, a query a level each; all within
-  FHIR_SEARCH_TIMEOUT_MS, past which it's too costly.
+  FHIR_SEARCH_TIMEOUT_MS, past which it's too costly. A carried code system's are within the engine's time instead
+  (FHIR_TX_TIME_LIMIT_MS), loading it included, as the engine's other operations are.
 """
 from rest_framework import status
 
@@ -152,7 +153,7 @@ def carried_outcome(parameters, resolver, systems, version, sides):  # pylint: d
                     raise outcomes.InvalidError(f"'{system}' is not the code system '{url}' this $subsumes is on.",
                                                 expression=expression)
             return found.outcome(*sides)
-    return engine.answer_of(answer, parameters, engine.context_for(parameters, resolver))
+    return engine.timed_answer(answer, parameters, engine.context_for(parameters, resolver))
 
 
 def systems_and_versions(parameters, sides):
@@ -166,30 +167,15 @@ def systems_and_versions(parameters, sides):
     return [item for item in systems if item[0]], [item for item in versions if item[0]]
 
 
-def outcome(parameters, resolver, instance_id, sides):
+def stored_outcome(resolver, instance_id, sides, systems, versions):
     """
-    The outcome for the code system version both codes are of: the instance; else the system the inputs name, in the
-    version they name, one the request carries first (carried_outcome), else a stored one. Every system and version
-    named must be that one's.
+    The outcome for the stored code system version both codes are of: the instance; else the system the inputs name, in
+    the version they name. Every system and version named must be that one's.
     """
-    systems, versions = systems_and_versions(parameters, sides)
-    if len({version for version, _ in versions}) > 1:
-        raise outcomes.InvalidError('$subsumes compares two codes of one code system version: '
-                                    f"'{versions[0][0]}' and '{versions[-1][0]}' are two.", expression=versions[-1][1])
     version_named = versions[0][0] if versions else None
     if instance_id:
-        engine.refuse_supplements_on_stored(parameters)
         version = instance_version('CodeSystem', instance_id, version_named, resolver)
     else:
-        if not systems or any(not side.coding.system for side in sides) and not parameters.text('system'):
-            raise outcomes.InvalidError(
-                '$subsumes needs the system the codes are from: system, or the codings\' system.',
-                expression=next((side.expression for side in sides if not side.coding.system), 'system'),
-                message_id='SUBSUMPTION_NO_SYSTEM')
-        carried = carried_outcome(parameters, resolver, systems, version_named, sides)
-        if carried is not None:
-            return carried
-        engine.refuse_supplements_on_stored(parameters)
         try:
             version = resolver.resolve('CodeSystem', systems[0][0], version_named)
         except UnresolvedError as ex:
@@ -208,7 +194,22 @@ def outcome(parameters, resolver, instance_id, sides):
 
 
 def subsumes(parameters, resolver, instance_id=None):
-    """$subsumes for the resolver's base and caller, optionally on an instance."""
+    """$subsumes for the resolver's base and caller, optionally on an instance: by the code system the request carries
+    for the system named (carried_outcome), else by a stored one (stored_outcome), each within its own time."""
     sides = Side(parameters, 'A'), Side(parameters, 'B')
-    return within_search_timeout(lambda: {'outcome': outcome(parameters, resolver, instance_id, sides)},
-                                 SUBSUMPTION_TOO_COSTLY)
+    systems, versions = systems_and_versions(parameters, sides)
+    if len({version for version, _ in versions}) > 1:
+        raise outcomes.InvalidError('$subsumes compares two codes of one code system version: '
+                                    f"'{versions[0][0]}' and '{versions[-1][0]}' are two.", expression=versions[-1][1])
+    if not instance_id:
+        if not systems or any(not side.coding.system for side in sides) and not parameters.text('system'):
+            raise outcomes.InvalidError(
+                '$subsumes needs the system the codes are from: system, or the codings\' system.',
+                expression=next((side.expression for side in sides if not side.coding.system), 'system'),
+                message_id='SUBSUMPTION_NO_SYSTEM')
+        carried = carried_outcome(parameters, resolver, systems, versions[0][0] if versions else None, sides)
+        if carried is not None:
+            return {'outcome': carried}
+    engine.refuse_supplements_on_stored(parameters)
+    return within_search_timeout(
+        lambda: {'outcome': stored_outcome(resolver, instance_id, sides, systems, versions)}, SUBSUMPTION_TOO_COSTLY)

@@ -171,6 +171,7 @@ MESSAGES = {
                          "$subsumes compares",
         translate_no_concept="$translate needs the concept to translate: sourceCode and sourceSystem, sourceCoding "
                              "or sourceCodeableConcept (in R4: code and system, coding or codeableConcept)",
+        translate_more="Only the first {limit} matches are listed.",
         translate_no_map="No ConceptMap that applies translates '{concept}'",
         translate_no_map_to="No ConceptMap that applies translates '{concept}' into '{target}'",
         translate_map_not_found="The ConceptMap '{concept_map}' could not be found",
