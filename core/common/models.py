@@ -1732,7 +1732,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
 
     @staticmethod
     def get_version_id_error(version):
-        """Why `version` can't be a new version's id, or None: an id named as a route would be read as that route"""
+        """Why a version can't take `version` as its id, or None: an id named as a route would be read as that route"""
         return VERSION_ID_IS_RESERVED.format(version) if version in RESERVED_VERSION_IDS else None
 
     @classmethod
@@ -1877,6 +1877,9 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                     obj.full_clean()
                 except ValidationError as ex:
                     errors.update(get(ex, 'message_dict', {}) or get(ex, 'error_dict', {}))
+                version_error = obj.version != original_repo.version and cls.get_version_id_error(obj.version)
+                if version_error:  # an edit can rename the version, or make HEAD one
+                    errors['version'] = [version_error]
 
                 if errors:
                     return errors

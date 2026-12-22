@@ -58,6 +58,48 @@ class ReservedVersionIdsTest(OCLAPITestCase):
         self.assertEqual(Collection.objects.filter(mnemonic=self.collection.mnemonic).count(), 5)
         self.assertEqual(Source.objects.filter(mnemonic=self.source.mnemonic).count(), 5)
 
+    def edit(self, url, body):
+        return self.client.put(url, body, format='json', HTTP_AUTHORIZATION=f'Token {self.token}')
+
+    def test_an_edit_cannot_rename_a_version_to_a_reserved_id(self):
+        for factory, repo in ((OrganizationCollectionFactory, self.collection),
+                              (OrganizationSourceFactory, self.source)):
+            version = factory(
+                mnemonic=repo.mnemonic, organization=repo.organization, version='v1', created_by=self.admin,
+                updated_by=self.admin)
+            for body in ({'id': 'concepts'}, {'version': 'mappings'}):
+                with self.subTest(f'{repo.resource_type} {body}'):
+                    response = self.edit(version.uri, body)
+                    self.assertEqual(response.status_code, 400, response.data)
+                    self.assertEqual(
+                        response.data, {'version': [VERSION_ID_IS_RESERVED.format(list(body.values())[0])]})
+                    version.refresh_from_db()
+                    self.assertEqual(version.version, 'v1')
+
+            response = self.edit(version.uri, {'id': 'v2'})  # another id is still taken
+            self.assertEqual(response.status_code, 200, response.data)
+            version.refresh_from_db()
+            self.assertEqual(version.version, 'v2')
+
+    def test_an_edit_cannot_make_head_a_version_with_a_reserved_id(self):
+        for repo in (self.collection, self.source):
+            with self.subTest(repo.resource_type):
+                response = self.edit(repo.uri, {'version': 'concepts'})
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertEqual(response.data, {'version': [VERSION_ID_IS_RESERVED.format('concepts')]})
+                repo.refresh_from_db()
+                self.assertEqual(repo.version, HEAD)
+
+    def test_an_edit_keeps_working_on_a_version_already_named_so(self):
+        # stored before the refusal; its URL reads as the route, so it's edited here directly
+        version = OrganizationCollectionFactory(
+            mnemonic=self.collection.mnemonic, organization=self.collection.organization, version='concepts',
+            created_by=self.admin, updated_by=self.admin)
+        version.description = 'still editable'
+        self.assertEqual(Collection.persist_changes(version, self.admin, version.custom_validation_schema), {})
+        version.refresh_from_db()
+        self.assertEqual(version.description, 'still editable')
+
     def test_every_literal_route_after_a_repository_is_reserved(self):
         for routes, repo_param in ((source_routes, '<str:source>/'), (collection_routes, '<str:collection>/')):
             for route in routes:
