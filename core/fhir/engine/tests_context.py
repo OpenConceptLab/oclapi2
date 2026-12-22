@@ -230,9 +230,11 @@ class CodeSystemSourceTest(unittest.TestCase):
         self.assertEqual(ctx.code_system_versions('http://example.org/none'), [])
 
     def test_the_algorithm_its_versions_declare(self):
-        declaring = dict(ig_fixtures.version_code_system('1.2.0'), versionAlgorithmString='semver')
-        ctx = context(*carried(ig_fixtures.version_code_system('1.0.0'), declaring))
-        self.assertEqual(ctx.version_algorithm(VERSION), 'semver')
+        silent, declaring = ({key: value for key, value in ig_fixtures.version_code_system(version).items()
+                              if key != 'versionAlgorithmCoding'} for version in ('1.0.0', '1.2.0'))
+        declaring['versionAlgorithmString'] = 'alpha'
+        ctx = context(*carried(silent, declaring))  # the first says nothing, so the second's is read
+        self.assertEqual(ctx.version_algorithm(VERSION), 'alpha')
         self.assertIsNone(ctx.version_algorithm(STORED))
 
 
