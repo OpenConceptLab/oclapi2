@@ -122,7 +122,8 @@ class StoredCodeSystemProvider(api.CodeSystemProvider):  # pylint: disable=too-m
         return bool(self.repository_version.version_needed)
 
     def total_count(self):
-        """How many codes it holds: its rows' distinct concepts, deleted ones not."""
+        """How many codes it holds: its rows' distinct concepts, deleted ones not. It counts them all (0.6 s for a
+        LOINC release), so it isn't for answering a request."""
         return self.members().values('versioned_object_id').distinct().count()
 
     def property_definitions(self):
