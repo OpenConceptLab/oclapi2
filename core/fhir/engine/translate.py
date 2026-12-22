@@ -95,6 +95,14 @@ def extension_value(element, url):
                  for key, value in ext.items() if key in ('valueCode', 'valueString')), None)
 
 
+def says_no_map(target):
+    """Whether an R4 target says there is no mapping: unmatched, or with neither a code nor an equivalence. Not one
+    that says so for its code under conditions (dependsOn): it's refused where it would match, as any such target is."""
+    if target.get('equivalence') == NO_MAP:
+        return not (target.get('code') and target.get('dependsOn'))
+    return not (target.get('code') or target.get('equivalence'))
+
+
 class MapView:
     """One ConceptMap the request carries, R4 or R5, read the R5 way."""
 
@@ -128,9 +136,7 @@ class MapView:
             for number, mapped in enumerate(element.get('target') or []):
                 if mapped.get('valueSet'):
                     self.refuse_value_sets(f'{path}.target[{number}]')
-                conditional = bool(mapped.get('code') and mapped.get('dependsOn'))  # refused where it would match
-                if mapped.get('equivalence') == NO_MAP and not conditional or \
-                        not (mapped.get('code') or mapped.get('equivalence')):
+                if says_no_map(mapped):
                     no_map = no_map or mapped.get('comment') or ''
                     continue
                 targets.append(Target(
