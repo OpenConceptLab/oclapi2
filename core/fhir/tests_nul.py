@@ -27,6 +27,7 @@ class NulTest(SimpleTestCase):
                 ('coding', {'valueCoding': {'code': 'a', 'version': '\x00'}}),
                 ('coding', {'valueCoding': {'code': '\x00', 'coding': []}}),
                 ('coding', {'valueCoding': {'code': '\x00', 'resourceType': 'x'}}),
+                ('codeableConcept', {'valueCodeableConcept': {'coding': [f'{SYSTEM}|\x00']}}),
                 ('codeableConcept', {'valueCodeableConcept': {'coding': [{'code': 'a'}, {'system': '%00'}]}}),
                 ('system-version', {'valueUri': f'{SYSTEM}|\x00'})):
             with self.subTest(name):

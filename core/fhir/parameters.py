@@ -22,6 +22,7 @@ def refuse_nul(name, value):
         codings = [value, *(value['coding'] if isinstance(value.get('coding'), list) else [])]
         texts = [(part, coding.get(part)) for coding in codings if isinstance(coding, dict)
                  for part in ('system', 'version', 'code', 'display')]
+        texts += [('coding', coding) for coding in codings if isinstance(coding, str)]  # a system|code token
     for key, text in texts:
         if isinstance(text, str) and '\x00' in (text if AS_WRITTEN.search(key) else unquote(text)):
             raise outcomes.InvalidError(f"'{name}' has a NUL character (U+0000), which FHIR does not allow.",
