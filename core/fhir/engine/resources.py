@@ -182,7 +182,11 @@ EXTENSION = fields({'url': CODE, 'valueCode': STRING, 'valueString': STRING, 'va
                    required=('url',))
 EXTENSIONS = items(EXTENSION)
 EXTENSION['fields']['extension'] = EXTENSIONS  # an extension's own, however deep
-DESIGNATION = fields({'language': STRING, 'use': OBJECT, 'value': STRING, 'extension': EXTENSIONS}, required=('value',))
+DESIGNATION = fields({'language': STRING, 'use': OBJECT, 'value': STRING, 'additionalUse': items(OBJECT),
+                      'extension': EXTENSIONS}, required=('value',))
+CONTAINS = fields({'property': items(OBJECT), 'extension': EXTENSIONS,
+                   'designation': items(fields({'additionalUse': items(OBJECT), 'extension': EXTENSIONS}))})
+CONTAINS['fields']['contains'] = items(CONTAINS)  # an expansion's entries, however deep
 PROPERTY_VALUE = 'a property value'  # a code and exactly one value[x]
 CONCEPT = fields({'code': CODE, 'display': STRING, 'definition': STRING, 'designation': items(DESIGNATION),
                   'property': items(PROPERTY_VALUE), 'extension': EXTENSIONS, 'concept': 'concepts'},
@@ -199,7 +203,8 @@ SCHEMAS = {
                                  required=('code',))),
         'concept': 'concepts'}),
     'ValueSet': fields({
-        **CANONICAL, 'immutable': BOOLEAN, 'expansion': OBJECT,
+        **CANONICAL, 'immutable': BOOLEAN,
+        'expansion': fields({'property': items(OBJECT), 'extension': EXTENSIONS, 'contains': items(CONTAINS)}),
         'compose': fields({'inactive': BOOLEAN, 'lockedDate': STRING, 'property': items(STRING),
                            'extension': EXTENSIONS, **{
             role: items(fields({
@@ -314,21 +319,28 @@ def list_of(value, key):
     return found if isinstance(found, list) else []
 
 
+def nested_counts(value, key):
+    """How many entries each list under `key` has, however deep they nest."""
+    pending = [list_of(value, key)]
+    while pending:
+        entries = pending.pop()
+        yield len(entries)
+        pending.extend(nested for nested in (list_of(entry, key) for entry in entries) if nested)
+
+
 def concept_counts(resource):
     """How many entries count towards the concept limit in each list of a resource as given, each list only as it's
-    reached: a code system's concepts, however deep; the concepts a value set's includes and excludes list; a concept
-    map's elements, and the targets past the first of each (so a one-to-one map counts its mappings)."""
+    reached: a code system's concepts, however deep; the concepts a value set's includes and excludes list, and
+    its expansion's entries; a concept map's elements, and the targets past the first of each (so a one-to-one map
+    counts its mappings)."""
     resource_type = resource.get('resourceType')
     if resource_type == 'CodeSystem':
-        pending = [list_of(resource, 'concept')]
-        while pending:
-            concepts = pending.pop()
-            yield len(concepts)
-            pending.extend(nested for nested in (list_of(concept, 'concept') for concept in concepts) if nested)
+        yield from nested_counts(resource, 'concept')
     elif resource_type == 'ValueSet':
         for role in ('include', 'exclude'):
             for item in list_of(resource.get('compose'), role):
                 yield len(list_of(item, 'concept'))
+        yield from nested_counts(resource.get('expansion'), 'contains')
     elif resource_type == 'ConceptMap':
         for group in list_of(resource, 'group'):
             elements = list_of(group, 'element')
