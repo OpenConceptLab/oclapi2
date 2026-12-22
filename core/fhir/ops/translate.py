@@ -69,16 +69,22 @@ IMPLICIT_VALUE_SET = '?fhir_vs'  # {code system}?fhir_vs: every code of the code
 Request = namedtuple('Request', 'coding url concept_map_version scope scope_name targetsystem reverse')
 
 
-def relationship(map_type, reverse=False, map_types=True):
+def relationship(map_type, reverse=False):
     """
     The relationship an OCL map type is (design D27): the one OCL/MapTypes gives it (Mapping.map_type_relationships),
-    else MAP_TYPE_RELATIONSHIPS', else related-to. reverse reads it from the mapping's target to its source, as a
-    reverse translation answers it, relative to the code named (its target). map_types=False reads the table alone,
-    for a FHIR code written (an R4 equivalence), whose meaning no map type in OCL/MapTypes may change.
+    else written_relationship's. reverse reads it from the mapping's target to its source, as a reverse translation
+    answers it, relative to the code named (its target).
     """
-    key = map_type_key(map_type)
-    found = (map_types and Mapping.map_type_relationships().get(key)) or MAP_TYPE_RELATIONSHIPS.get(key, RELATED_TO)
+    found = Mapping.map_type_relationships().get(map_type_key(map_type)) or written_relationship(map_type)
     return REVERSED_RELATIONSHIPS.get(found, found) if reverse else found
+
+
+def written_relationship(code):
+    """
+    The relationship a code written in FHIR is (an R4 equivalence, or a map type spelt as one): MAP_TYPE_RELATIONSHIPS',
+    else related-to. The table alone, so no map type in OCL/MapTypes may change what a written code means.
+    """
+    return MAP_TYPE_RELATIONSHIPS.get(map_type_key(code), RELATED_TO)
 
 
 def side_system(canonical, url, uri=None):

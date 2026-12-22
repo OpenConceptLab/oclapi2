@@ -20,7 +20,6 @@ from rest_framework.test import APIClient
 from core.collections.models import Collection, ConceptMembership, Expansion
 from core.collections.tests.factories import ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE
-from core.common.management.commands.import_lookup_values import Command as ImportLookupValues
 from core.common.tests import OCLTestCase, OCLAPITransactionTestCase
 from core.concept_maps.constants import MAP_TYPE_EXTENSION, MAP_TYPES_URI, RELATIONSHIP_SYSTEM
 from core.concept_maps.serializers import ConceptMapGroupField
@@ -1117,13 +1116,17 @@ LOOKUP_FIXTURES = os.path.join(os.path.dirname(__file__), '..', 'lookup_fixtures
 # Each map type's R4 equivalence today, by the table (core.concept_maps.constants): any other is relatedto
 TABLE_EQUIVALENCES = {'SAME-AS': 'equivalent', 'NARROWER-THAN': 'wider', 'BROADER-THAN': 'narrower',
                       'NOT-SAME-AS': 'disjoint'}
+# The mappings the content step adds to OCL/MapTypes, from a map type's concept to its relationship code
+CONTENT_STEP = {'SAME-AS': 'equivalent', 'NARROWER-THAN': 'source-is-narrower-than-target',
+                'BROADER-THAN': 'source-is-broader-than-target', 'NOT-SAME-AS': 'not-related-to'}
 
 
 class MapTypeRelationshipsTest(OCLTestCase):
     """
     A map type's relationship is the one OCL/MapTypes gives it, by a SAME-AS mapping from its concept to a code of
-    R5's concept-map-relationship, else the table's, else related-to: with no such mappings, and with the lookup
-    fixture's, every map type of the fixture answers as before. Needs no search index. OpenConceptLab/ocl_issues#2963.
+    R5's concept-map-relationship, else the table's, else related-to: with no such mappings, and with the content
+    step's, every map type of the lookup fixture (and NOT-SAME-AS) answers as before. Needs no search index.
+    OpenConceptLab/ocl_issues#2963.
     """
 
     @classmethod
@@ -1179,10 +1182,9 @@ class MapTypeRelationshipsTest(OCLTestCase):
         self.assertEqual([read[f'map-type-{index}'] for index in range(len(map_types))], translated)
         return dict(zip(map_types, translated))
 
-    def test_every_map_type_answers_the_same_with_or_without_the_fixture_mappings(self):
+    def test_every_map_type_answers_the_same_with_or_without_the_content_step(self):
         with open(os.path.join(LOOKUP_FIXTURES, 'maptypes_fixed.json'), 'r') as lines:
-            map_types = [json.loads(line)['id'] for line in lines]
-        self.assertIn('NOT-SAME-AS', map_types)
+            map_types = [json.loads(line)['id'] for line in lines] + ['NOT-SAME-AS']
         for index, map_type in enumerate(map_types):
             self.mapping(map_type, f'M{index}', f'map-type-{index}')
         expected = {map_type: TABLE_EQUIVALENCES.get(map_type, 'relatedto') for map_type in map_types}
@@ -1190,32 +1192,27 @@ class MapTypeRelationshipsTest(OCLTestCase):
         self.assertEqual(Mapping.map_type_relationships(), {})
         self.assertEqual(self.answers(map_types), expected)
 
-        created = ImportLookupValues.create_mappings(
-            self.map_types_source, os.path.join(LOOKUP_FIXTURES, 'maptype_relationships.json'), self.admin)
-        self.assertEqual(len(created), 4)
+        for map_type, code in CONTENT_STEP.items():
+            self.relationship_mapping(map_type, code)
         Mapping.reset_map_type_relationships()
-        self.assertEqual(Mapping.map_type_relationships(), {
-            'SAME-AS': 'equivalent', 'NARROWER-THAN': 'source-is-narrower-than-target',
-            'BROADER-THAN': 'source-is-broader-than-target', 'NOT-SAME-AS': 'not-related-to'})
+        with self.assertNoLogs('oclapi', 'WARNING'):  # it says what the table says
+            self.assertEqual(Mapping.map_type_relationships(), CONTENT_STEP)
         self.assertEqual(self.answers(map_types), expected)
 
-    def test_the_lookup_fixture_mappings_are_made_once(self):
-        """
-        import_lookup_values makes a fixture mapping only where none has been, and not again one removed on purpose
-        (retired, or dropped from HEAD); one of another map type, or from another source's code, is no reason to skip
-        it.
-        """
-        fixture = os.path.join(LOOKUP_FIXTURES, 'maptype_relationships.json')
-        self.relationship_mapping('SAME-AS', 'equivalent', map_type='RELATED-TO')
-        self.relationship_mapping('SAME-AS', 'equivalent', from_source=self.ciel_source)
-        self.relationship_mapping('BROADER-THAN', 'source-is-broader-than-target', map_type='Same As', retired=True)
-        created = ImportLookupValues.create_mappings(self.map_types_source, fixture, self.admin)
-        self.assertEqual(sorted(mapping.from_concept_code for mapping in created),
-                         ['NARROWER-THAN', 'NOT-SAME-AS', 'SAME-AS'])  # BROADER-THAN's, spelt Same As, was retired
-        self.assertTrue(all(mapping.to_source_url == RELATIONSHIP_SYSTEM for mapping in created))
-        Mapping.objects.filter(id=created[0].id).update(retired=True)
-        Mapping.objects.filter(id=created[1].id).update(is_active=False)
-        self.assertEqual(ImportLookupValues.create_mappings(self.map_types_source, fixture, self.admin), [])
+    def test_the_lookup_fixture_adds_no_relationship_data(self):
+        """A server's start (import_lookup_values) writes no relationship data: that is the content step's."""
+        with open(os.path.join(LOOKUP_FIXTURES, 'maptypes_fixed.json'), 'r') as lines:
+            self.assertNotIn('NOT-SAME-AS', [json.loads(line)['id'] for line in lines])
+        self.assertFalse(os.path.exists(os.path.join(LOOKUP_FIXTURES, 'maptype_relationships.json')))
+
+    def test_a_relationship_that_differs_from_the_table_is_logged(self):
+        """Data that changes a core map type's answer server-wide is logged when read; one the table lacks isn't."""
+        self.relationship_mapping('SAME-AS', 'not-related-to')
+        self.relationship_mapping('MAPS-TO', 'equivalent')
+        with self.assertLogs('oclapi', 'WARNING') as logs:
+            self.assertEqual(Mapping.map_type_relationships(), {'SAME-AS': 'not-related-to', 'MAPS-TO': 'equivalent'})
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('SAME-AS', logs.output[0])
 
     def test_the_relationship_on_map_types_wins_over_the_table(self):
         """
@@ -1236,7 +1233,8 @@ class MapTypeRelationshipsTest(OCLTestCase):
     def test_only_live_same_as_mappings_of_map_types_head_to_a_relationship_count(self):
         """
         Not a retired mapping, one of another map type, one in another source, one from another source's concept, one
-        to another system or to a code that isn't a relationship. One to the relationship code system OCL holds
+        to another system or to a code that isn't a relationship; none while OCL/MapTypes itself is retired or
+        inactive. One to the relationship code system OCL holds
         counts, by its canonical URL.
         """
         hl7 = source(OrganizationFactory(mnemonic='HL7'), 'concept-map-relationship', canonical_url=RELATIONSHIP_SYSTEM)
@@ -1260,6 +1258,11 @@ class MapTypeRelationshipsTest(OCLTestCase):
         self.relationship_mapping('MOVED-FROM', 'equivalent', to_source=hl7, to_source_url=hl7.uri)  # the first wins
         self.assertEqual(Mapping.map_type_relationships(), {
             'MOVED-TO': 'source-is-broader-than-target', 'MOVED-FROM': 'not-related-to', 'MAPS-TO': 'related-to'})
+        for flags in ({'retired': True}, {'is_active': False}):
+            Source.objects.filter(id=self.map_types_source.id).update(**flags)
+            Mapping.reset_map_type_relationships()
+            self.assertEqual(Mapping.map_type_relationships(), {}, flags)
+            Source.objects.filter(id=self.map_types_source.id).update(retired=False, is_active=True)
 
     def test_a_concept_map_write_reads_its_equivalences_by_the_table_alone(self):
         """A map type in OCL/MapTypes spelt as an R4 equivalence doesn't change what that equivalence is stored as."""

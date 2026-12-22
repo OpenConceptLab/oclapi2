@@ -10,7 +10,7 @@ from core.concept_maps.constants import MAP_TYPE_EXTENSION, RESOURCE_TYPE, RELAT
 from core.common.constants import HEAD
 from core.common.serializers import StatusField, IdentifierSerializer, LanguageTagField
 from core.fhir.adapters import r4
-from core.fhir.ops.translate import concept_map_groups, relationship
+from core.fhir.ops.translate import concept_map_groups, relationship, written_relationship
 from core.fhir.resolve import FhirResolver
 from core.fhir.serializers import CanonicalUrlField, FhirRepositorySerializerMixin
 from core.mappings.models import Mapping
@@ -43,12 +43,12 @@ class ConceptMapGroupField(serializers.Field):
             raise serializers.ValidationError(f"The target '{target.get('code')}' has an extension that isn't a list.")
         carried = [item for item in extensions if isinstance(item, dict) and item.get('url') == MAP_TYPE_EXTENSION]
         if not carried:
-            return RELATIONSHIP_MAP_TYPES.get(relationship(equivalence, map_types=False), equivalence)
+            return RELATIONSHIP_MAP_TYPES.get(written_relationship(equivalence), equivalence)
         map_type = carried[0].get('valueString')
         if len(carried) > 1 or not isinstance(map_type, str) or not map_type.strip() or '\x00' in map_type:
             raise serializers.ValidationError(
                 f"A target's '{MAP_TYPE_EXTENSION}' extension must be one, with the map type as valueString.")
-        if equivalence and relationship(map_type) != relationship(equivalence, map_types=False):
+        if equivalence and relationship(map_type) != written_relationship(equivalence):
             raise serializers.ValidationError(
                 f"The map type '{map_type}' of the target '{target.get('code')}' isn't its equivalence "
                 f"'{equivalence}'.")
