@@ -1,6 +1,7 @@
 import ast
 import logging
 from collections import OrderedDict
+from collections.abc import Mapping
 
 from pydash import get
 from rest_framework import serializers
@@ -296,11 +297,14 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         self.context.update(
             supplement=get(data, 'content', get(head, 'content_type')) == CONTENT_TYPE_SUPPLEMENT,
             language=get(data, 'language') or get(head, 'default_locale') or settings.DEFAULT_LOCALE)
-        errors, validated_data, legacy = {}, {}, data.get('revisionDate')
+        errors, validated_data = {}, {}
         try:
             validated_data = super().to_internal_value(data)
         except serializers.ValidationError as error:
+            if not isinstance(data, Mapping):  # not an object: DRF's own error, alone
+                raise
             errors = dict(error.detail)
+        legacy = data.get('revisionDate')
         if 'revisionDate' in data and 'date' not in data and not (legacy == '' and html.is_html_input(data)):
             try:  # a blank form field is left out, as DRF leaves out a blank optional form field
                 validated_data['revision_date'] = self.fields['date'].run_validation(legacy)

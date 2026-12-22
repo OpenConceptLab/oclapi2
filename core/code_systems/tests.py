@@ -254,6 +254,11 @@ class CodeSystemTest(OCLTestCase):
         self.assertFalse(serializer.is_valid())
         self.assertIn('revisionDate', serializer.errors)
         self.assertGreater(len(serializer.errors), 1, serializer.errors)
+        for data in ([], 'text', 7):  # not an object: DRF's own refusal
+            with self.subTest(data):
+                serializer = CodeSystemDetailSerializer(data=data)
+                self.assertFalse(serializer.is_valid())
+                self.assertIn('non_field_errors', serializer.errors)
 
     def test_languages_are_bcp_47_tags_in_fhir_only(self):
         """
