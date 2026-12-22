@@ -101,6 +101,16 @@ def extension_value(element, url):
                  for key, value in ext.items() if key in ('valueCode', 'valueString')), None)
 
 
+
+def map_type_of(target):
+    """A carried target's OCL map type, as a ConceptMap write reads it: the valueString of its one map-type extension,
+    else None (one with another value[x], or two of them, gives none)"""
+    extensions = target.get('extension')
+    carried = [ext for ext in extensions if isinstance(ext, dict) and ext.get('url') == MAP_TYPE_EXTENSION] if \
+        isinstance(extensions, list) else []
+    return carried[0].get('valueString') if len(carried) == 1 else None
+
+
 def says_no_map(target):
     """Whether an R4 target says there is no mapping: unmatched, or with neither a code nor an equivalence. Not one
     that says so under conditions (dependsOn): it's refused where it would match, as any such target is."""
@@ -148,7 +158,7 @@ class MapView:
                 targets.append(Target(
                     mapped.get('code'), mapped.get('display'),
                     mapped.get('relationship') or RELATIONSHIPS.get(mapped.get('equivalence')), mapped.get('comment'),
-                    bool(mapped.get('dependsOn')), extension_value(mapped, MAP_TYPE_EXTENSION)))
+                    bool(mapped.get('dependsOn')), map_type_of(mapped)))
             elements.append(Element(element.get('code'), element.get('display'),
                                     extension_value(element, ELEMENT_COMMENT), no_map, targets))
         return Group(source, item.get('sourceVersion') or source_version, target,

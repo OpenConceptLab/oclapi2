@@ -21,7 +21,10 @@ types as R5-shaped relationships. core.fhir.adapters.r4 writes the answer as an 
   SAME AS and Same As are one. The relationships are core.concept_maps.constants'; result is true when some match isn't
   not-related-to. A match's relationship reads from the code named to the match, so in reverse, where the code named
   is the mapping's target, narrower and broader swap. Each match and ConceptMap target also carries the map type as
-  the mapping stores it, in reverse too: it describes the mapping. With no match, the answer says why (message).
+  the mapping stores it, in reverse too: it describes the mapping, in the mapping's own direction. So a mapping X
+  NARROWER-THAN Y, translated in reverse from Y, gives `narrower` with NARROWER-THAN: X, the match, is narrower than
+  Y. A ConceptMap write refuses a map type that contradicts its target's equivalence. With no match, the answer says
+  why (message).
 - The code's scope, `source` (the value set the code was chosen from; in reverse, which reverses the meaning of
   source and target, `target`), is a precondition: a code outside it has no translation, and one that resolves to no
   value set (or code system) the caller is shown is not found. The other scope narrows nothing: OCL's ConceptMaps
@@ -248,8 +251,8 @@ class Translation:
     def answer(self):
         """
         {'result', 'message', 'matches'}, each match {'relationship', 'concept': {system, code}, 'source',
-        'map_types'}. In this
-        order: the ConceptMap url names, then the code's scope, then the ConceptMap of the code's system.
+        'map_types'}. In this order: the ConceptMap url names, then the code's scope, then the ConceptMap of the code's
+        system.
         """
         request, coding = self.request, self.request.coding
         concept_map, named = self.named_concept_map() if request.url else (None, None)
