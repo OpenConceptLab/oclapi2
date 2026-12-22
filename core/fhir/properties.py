@@ -22,9 +22,9 @@ CodeSystem.filter, and each concept's values its CodeSystem.concept.property and
 import math
 import re
 
+from django.conf import settings
 from pydash import get
 
-from core import settings
 from core.common.fhir_helpers import language_key
 from core.concepts.models import in_order
 from core.fhir.ops.concepts import fhir_code
