@@ -98,10 +98,10 @@ def extension_value(element, url):
 
 def says_no_map(target):
     """Whether an R4 target says there is no mapping: unmatched, or with neither a code nor an equivalence. Not one
-    that says so for its code under conditions (dependsOn): it's refused where it would match, as any such target is."""
-    if target.get('equivalence') == NO_MAP:
-        return not (target.get('code') and target.get('dependsOn'))
-    return not (target.get('code') or target.get('equivalence'))
+    that says so under conditions (dependsOn): it's refused where it would match, as any such target is."""
+    if target.get('dependsOn'):
+        return False
+    return target.get('equivalence') == NO_MAP or not (target.get('code') or target.get('equivalence'))
 
 
 class MapView:
@@ -161,6 +161,11 @@ class MapView:
             return None
         if item.get('valueSet'):
             self.refuse_value_sets(f'ConceptMap.group[{index}].unmapped')
+        stated = [ext for ext in item.get('extension') or [] if ext['url'] == UNMAPPED_RELATIONSHIP]
+        if stated and not extension_value(item, UNMAPPED_RELATIONSHIP):
+            path = f'ConceptMap.group[{index}].unmapped.extension'
+            raise outcomes.InvalidError(f'The ConceptMap {self.canonical} is not valid: {path} must give the '
+                                        'relationship as a code.', expression=path)
         return Unmapped(
             UNMAPPED_MODES.get(item['mode'], item['mode']), item.get('code'), item.get('display'),
             item.get('relationship') or extension_value(item, UNMAPPED_RELATIONSHIP) or RELATED_TO,
@@ -234,7 +239,7 @@ def value_set_reader(context, canonical, container=None):
 
         def in_stored(system, code, version):
             context.refuse_stored_supplements(stored.provider, [system])
-            return stored.matches(system, code, version).result
+            return stored.matches(system, code, version).result if system else None  # of no code system: undecided
         return in_stored
     if value_set is None or not value_set.data.get('compose'):  # undecided
         if value_set is not None:  # given without its definition (an expansion alone)
@@ -374,14 +379,15 @@ class Translation:  # pylint: disable=too-many-instance-attributes
                 self.translate(other_view, concept, origin, depth + 1)
 
     def add_no_map(self, origin, concept, element):
-        key = ('noMap', origin.canonical, concept.system, concept.code)
+        key = ('noMap', origin.canonical, concept.system, concept.version, concept.code)
         if key in self.seen:
             return
         self.seen.add(key)
         comment, unmatched = element.comment or element.no_map, element.no_map if element.comment else None
         self.matched([
             {'name': 'noMap', 'valueBoolean': True},
-            {'name': 'sourceConcept', 'valueCoding': as_coding(concept.system, concept.code, concept.display)},
+            {'name': 'sourceConcept', 'valueCoding': as_coding(
+                concept.system, concept.code, concept.display, concept.version)},
             {'name': 'originMap', 'valueCanonical': origin.canonical},
             *([{'name': 'sourceComment', 'valueString': comment}] if comment else []),
             *([{'name': 'targetComment', 'valueString': unmatched}] if unmatched else [])])
@@ -408,11 +414,11 @@ class Translation:  # pylint: disable=too-many-instance-attributes
             scope, found = self.request.source_scope, (source.system, source.code, group.source_version)
         else:
             scope, found = self.request.target_scope, (system, target.code, group.target_version)
-        if scope and self.in_scope(scope, *found) is False:
+        if scope and found[1] and self.in_scope(scope, *found) is False:
             return
         if target.conditional:
             raise messages.issue('error', 'not-supported', 'not-supported', 'translate_conditional_target',
-                                 concept_map=origin.canonical, code=target.code)
+                                 concept_map=origin.canonical, code=target.code or '')
         key = (source.system, source.version, source.code, system, group.target_version, target.code,
                target.relationship)
         if key in self.seen:
