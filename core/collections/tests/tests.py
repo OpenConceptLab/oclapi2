@@ -15,7 +15,7 @@ from django.core.management import call_command, CommandError
 from django.http import QueryDict
 from django.test import override_settings, tag
 from django.test.utils import CaptureQueriesContext
-from django.db import OperationalError, connection, transaction
+from django.db import OperationalError, IntegrityError, connection, transaction, models
 from django.db.models import F
 from django.utils import timezone
 from mock import patch, Mock, call, PropertyMock
@@ -47,14 +47,15 @@ from core.collections.tests.factories import OrganizationCollectionFactory, Expa
 from core.collections.utils import is_mapping, is_concept, is_version_specified, \
     get_concept_by_expression
 from core.common.constants import OPENMRS_VALIDATION_SCHEMA, ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, \
-    RETIRED_ACCESS_TYPE_EDIT, HEAD
+    RETIRED_ACCESS_TYPE_EDIT, HEAD, SUPER_ADMIN_USER_ID, ALL
 from core.common.tasks import add_references, seed_children_to_new_version, seed_children_to_expansion, \
-    delete_collection, export_collection, collection_version_compare
+    delete_collection, export_collection, collection_version_compare, index_expansion_concepts, index_expansion_mappings
 from core.common.tasks import update_collection_active_concepts_count
 from core.common.tasks import update_collection_active_mappings_count
 from core.common.tasks import update_source_active_concepts_count, update_source_active_mappings_count, \
     update_active_count
 from core.common.search import CustomESSearch
+from core.common.exceptions import BatchIndexingError
 from core.common.tests import OCLTestCase, OCLAPITestCase, OCLAPITransactionTestCase
 from core.common.utils import to_owner_uri, get_falsy_values, drop_version, get_export_key_pattern, \
     to_snake_case, es_to_pks, encode_string
@@ -180,6 +181,39 @@ class CollectionTest(OCLTestCase):
             head.delete(force=True)
         batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [in_head.id]})
 
+    @patch('core.common.models.batch_index_resources')
+    def test_deleting_an_expansion_indexes_its_former_members_again(self, batch_index_resources_mock):
+        """Their documents would keep the deleted expansion's name and URL."""
+        source = OrganizationSourceFactory()
+        concept, kept = ConceptFactory(parent=source), ConceptFactory(parent=source)
+        mapping = MappingFactory(parent=source)
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        expansion.concepts.add(concept, concept.get_latest_version())
+        expansion.mappings.add(mapping)
+        ExpansionFactory(collection_version=collection).concepts.add(kept)  # the version's other expansion stays
+
+        with self.captureOnCommitCallbacks(execute=True):
+            expansion.delete()
+            batch_index_resources_mock.assert_not_called()  # the rows still belong to it until the delete commits
+
+        self.assertFalse(Expansion.objects.filter(id=expansion.id).exists())
+        self.assertEqual(batch_index_resources_mock.call_args_list, [
+            call('concept', {'id__in': sorted({concept.id, concept.get_latest_version().id})}),
+            call('mapping', {'id__in': [mapping.id]}),
+        ])
+
+        # a rolled back delete reindexes nothing
+        batch_index_resources_mock.reset_mock()
+        expansion = ExpansionFactory(collection_version=collection)
+        expansion.concepts.add(concept)
+        expansion_id = expansion.id  # the delete clears it on the instance, rolled back or not
+        with self.captureOnCommitCallbacks(execute=True), self.assertRaises(IntegrityError), transaction.atomic():
+            expansion.delete()
+            raise IntegrityError()
+        self.assertTrue(Expansion.objects.filter(id=expansion_id).exists())
+        batch_index_resources_mock.assert_not_called()
+
     @patch('core.common.models.delete_s3_objects', Mock())
     @patch('core.common.models.batch_index_resources')
     def test_deleting_an_organization_indexes_its_collections_former_members_again(self, batch_index_resources_mock):
@@ -199,6 +233,135 @@ class CollectionTest(OCLTestCase):
             {id_ for call_args in batch_index_resources_mock.call_args_list for id_ in call_args[0][1]['id__in']},
             {concept.id, concept.get_latest_version().id})
         self.assertEqual({call_args[0][0] for call_args in batch_index_resources_mock.call_args_list}, {'concept'})
+
+    @patch('core.common.models.batch_index_resources')
+    def test_soft_deleting_an_expansion_indexes_its_members_again_without_it(self, batch_index_resources_mock):
+        """Their documents leave out an inactive expansion, so they drop it once indexed again."""
+        concept, mapping = ConceptFactory(), MappingFactory()
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        expansion.concepts.add(concept)
+        expansion.mappings.add(mapping)
+        self.assertEqual(ConceptDocument().prepare(concept)['expansion_url'], [expansion.uri])
+        self.assertEqual(MappingDocument().prepare(mapping)['expansion_url'], [expansion.uri])
+
+        with self.captureOnCommitCallbacks(execute=True):
+            expansion.soft_delete()
+            batch_index_resources_mock.assert_not_called()
+
+        self.assertEqual(batch_index_resources_mock.call_args_list, [
+            call('concept', {'id__in': [concept.id]}), call('mapping', {'id__in': [mapping.id]})])
+        concept_document, mapping_document = ConceptDocument().prepare(concept), MappingDocument().prepare(mapping)
+        for document in (concept_document, mapping_document):
+            for field in ('expansion', 'expansion_url', 'collection', 'collection_url', 'collection_version'):
+                self.assertEqual(document[field], [], field)
+
+        # a second soft delete changes nothing; an undelete gives them it back
+        batch_index_resources_mock.reset_mock()
+        with self.captureOnCommitCallbacks(execute=True):
+            expansion.soft_delete()
+        batch_index_resources_mock.assert_not_called()
+        with self.captureOnCommitCallbacks(execute=True):
+            expansion.undelete()
+        self.assertEqual(batch_index_resources_mock.call_args_list, [
+            call('concept', {'id__in': [concept.id]}), call('mapping', {'id__in': [mapping.id]})])
+        self.assertEqual(ConceptDocument().prepare(concept)['expansion_url'], [expansion.uri])
+
+    @patch('core.common.models.BatchIndexRun.refresh', Mock())
+    @patch('core.common.models.BatchIndexRun.bulk')
+    def test_indexing_an_expansion_after_its_soft_delete_commits_writes_none_of_its_tags(self, bulk_mock):
+        """Its index tasks, queued before the delete, would append its tags back to its members' documents."""
+        sent = []
+        bulk_mock.side_effect = lambda doc, actions, parallel: sent.extend(actions)
+        concept, mapping = ConceptFactory(), MappingFactory()
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        expansion.concepts.add(concept)
+        expansion.mappings.add(mapping)
+        loaded = Expansion.objects.get(id=expansion.id)  # as a task already running holds it
+
+        with override_settings(TEST_MODE=False):
+            loaded.batch_index(loaded.concepts.all(), ConceptDocument)
+            self.assertEqual([action['_id'] for action in sent], [concept.id])  # active: its tags are written
+            sent.clear()
+
+            with self.captureOnCommitCallbacks(execute=True), \
+                    patch('core.common.models.batch_index_resources'):
+                expansion.soft_delete()
+
+            with patch.object(Expansion, 'batch_index') as batch_index_mock:
+                index_expansion_concepts(expansion.id)
+                index_expansion_mappings(expansion.id)
+            batch_index_mock.assert_not_called()  # a task that starts now skips it
+
+            with self.captureOnCommitCallbacks() as callbacks:
+                loaded.batch_index(loaded.concepts.all(), ConceptDocument)
+                loaded.batch_index(loaded.mappings.all(), MappingDocument)
+        self.assertEqual(sent, [])  # one that loaded it before writes no batch after
+        self.assertEqual(callbacks, [])  # and, having written nothing, queues no repair
+
+    @patch('core.common.models.BatchIndexRun.refresh', Mock())
+    @patch('core.common.models.batch_index_resources')
+    @patch('core.common.models.BatchIndexRun.bulk')
+    def test_an_expansion_batch_whose_bulk_call_fails_after_its_delete_still_queues_a_repair(
+            self, bulk_mock, batch_index_resources_mock):
+        """Some of its appends may have landed before the failure"""
+        concept = ConceptFactory()
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        expansion.concepts.add(concept)
+
+        def fail_after_the_delete(_, actions, __):
+            list(actions)
+            with self.captureOnCommitCallbacks(execute=True):
+                Expansion.objects.get(id=expansion.id).soft_delete()
+            raise ConnectionError('bulk failed partway')
+
+        bulk_mock.side_effect = fail_after_the_delete
+        batch_index_resources_mock.name = 'core.common.tasks.batch_index_resources'
+        with override_settings(TEST_MODE=False), self.captureOnCommitCallbacks() as callbacks, \
+                self.assertRaises(BatchIndexingError):
+            Expansion.objects.get(id=expansion.id).batch_index(expansion.concepts.all(), ConceptDocument)
+
+        self.assertEqual(len(callbacks), 2)  # the soft delete's own reindex, then the repair
+        batch_index_resources_mock.apply_async.reset_mock()
+        with override_settings(TEST_MODE=False):
+            callbacks[-1]()
+        batch_index_resources_mock.apply_async.assert_called_once_with(
+            ['concept', {'id__in': [concept.id]}], task_id=ANY, queue='indexing', persist_args=True)
+
+    @patch('core.common.models.batch_index_resources')
+    def test_hard_deleting_a_user_indexes_its_collections_former_members_again(self, batch_index_resources_mock):
+        """The cascade from the user skips Collection.delete and Expansion.delete, so the user's delete reindexes."""
+        concept, mapping = ConceptFactory(), MappingFactory()  # another owner's, which outlive the user
+        user = UserProfileFactory()
+        head = UserCollectionFactory(user=user)
+        v1 = UserCollectionFactory(mnemonic=head.mnemonic, user=user, version='v1')
+        ExpansionFactory(collection_version=head).concepts.add(concept)
+        expansion = ExpansionFactory(collection_version=v1)
+        expansion.concepts.add(concept.get_latest_version())
+        expansion.mappings.add(mapping)
+        ExpansionFactory(collection_version=OrganizationCollectionFactory()).concepts.add(ConceptFactory())  # not its
+
+        with self.captureOnCommitCallbacks(execute=True):
+            user.delete()
+            batch_index_resources_mock.assert_not_called()
+
+        self.assertFalse(Expansion.objects.filter(id=expansion.id).exists())
+        self.assertEqual(batch_index_resources_mock.call_args_list, [
+            call('concept', {'id__in': sorted({concept.id, concept.get_latest_version().id})}),
+            call('mapping', {'id__in': [mapping.id]}),
+        ])
+
+        # queued, the Tasks belong to the super admin, as the user is gone
+        batch_index_resources_mock.name = 'core.common.tasks.batch_index_resources'
+        user = UserProfileFactory()
+        ExpansionFactory(collection_version=UserCollectionFactory(user=user)).concepts.add(concept)
+        with override_settings(TEST_MODE=False), self.captureOnCommitCallbacks(execute=True):
+            user.delete()
+        args = ['concept', {'id__in': [concept.id]}]
+        batch_index_resources_mock.apply_async.assert_called_once_with(
+            args, task_id=ANY, queue='indexing', persist_args=True)
+        task = Task.objects.get(id=batch_index_resources_mock.apply_async.call_args.kwargs['task_id'])
+        self.assertEqual(task.created_by_id, SUPER_ADMIN_USER_ID)
 
     @patch('core.common.models.delete_s3_objects')
     def test_delete_head_clears_export_and_external_export_s3_objects_for_all_versions(
@@ -335,6 +498,36 @@ class CollectionTest(OCLTestCase):
 
         self.assertEqual(errors, {concept.uri: "'NoneType' object has no attribute 'foo'"})
 
+    def test_add_expressions_selects_only_the_resource_whose_id_is_also_a_route(self):
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        collection.expansion_uri = expansion.uri
+        collection.save()
+        source = OrganizationSourceFactory()
+        concepts = {code: ConceptFactory(parent=source, mnemonic=code, sources=[source])
+                    for code in ('indexes', 'lookup', 'other')}
+        mappings = {code: MappingFactory(parent=source, mnemonic=code) for code in ('indexes', 'other')}
+
+        _, errors = collection.add_expressions(
+            {'expressions': [f'{source.uri}concepts/indexes/', f'{source.uri}mappings/indexes/']},
+            collection.created_by)
+
+        self.assertEqual(errors, {})
+        self.assertEqual(list(expansion.concepts.all()), [concepts['indexes']])
+        self.assertEqual(list(expansion.mappings.all()), [mappings['indexes']])
+
+        _, errors = collection.add_expressions(
+            {'expressions': [f'{source.uri}concepts/', f'{source.uri}mappings/']}, collection.created_by)
+        self.assertEqual(errors, {})
+        _, errors = collection.add_expressions(
+            {'expressions': [f'{source.uri}concepts/lookup/', f'{source.uri}mappings/indexes/'], 'exclude': True},
+            collection.created_by)
+
+        self.assertEqual(errors, {})
+        self.assertEqual(
+            set(expansion.concepts.values_list('mnemonic', flat=True)), {'indexes', 'other'})
+        self.assertEqual(list(expansion.mappings.all()), [mappings['other']])
+
     def test_add_expressions_openmrs_schema(self):
         collection = OrganizationCollectionFactory(custom_validation_schema=OPENMRS_VALIDATION_SCHEMA)
         expansion = ExpansionFactory(collection_version=collection)
@@ -388,6 +581,119 @@ class CollectionTest(OCLTestCase):
         self.assertEqual(collection.expansion.concepts.first().uri, concept1.uri)
         self.assertEqual(collection.references.first().expression, concept1.uri)
         batch_index_resources_mock.apply_async.assert_called()
+
+    def collection_with_counted_members(self):
+        """A collection with two concepts and a mapping referenced, counted as its expansion holds them"""
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        collection.expansion_uri = expansion.uri
+        collection.save()
+        source = OrganizationSourceFactory()
+        concept1 = ConceptFactory(parent=source)
+        concept2 = ConceptFactory(parent=source)
+        mapping = MappingFactory(from_concept=concept1, to_concept=concept2, parent=source)
+        collection.add_expressions({'expressions': [concept1.uri, concept2.uri, mapping.uri]}, collection.created_by)
+        collection.refresh_from_db()
+        self.assertEqual((collection.active_concepts, collection.active_mappings), (2, 1))
+        return collection, concept1, concept2, mapping
+
+    def assert_counts(self, collection, concepts, mappings):
+        """Stored counts, as saved, are the expansion's"""
+        collection = Collection.objects.get(id=collection.id)
+        self.assertEqual(collection.expansion.concepts.count(), concepts)
+        self.assertEqual(collection.expansion.mappings.count(), mappings)
+        self.assertEqual((collection.active_concepts, collection.active_mappings), (concepts, mappings))
+
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_delete_references_by_expression_recounts(self):
+        collection, _, concept2, mapping = self.collection_with_counted_members()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            collection.delete_references([concept2.uri, mapping.uri])
+
+        self.assert_counts(collection, 1, 0)
+
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_remove_references_by_id_recounts(self):
+        collection, concept1, _, _ = self.collection_with_counted_members()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            collection.remove_references(collection.references.filter(expression=concept1.uri))
+
+        self.assert_counts(collection, 1, 1)
+
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_delete_all_references_recounts(self):
+        collection, _, _, _ = self.collection_with_counted_members()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            collection.delete_references(ALL)
+
+        self.assert_counts(collection, 0, 0)
+
+    def test_remove_references_of_nothing_does_not_recount(self):
+        collection, _, _, _ = self.collection_with_counted_members()
+
+        with patch.object(Collection, 'update_children_counts') as update_children_counts_mock:
+            collection.remove_references(collection.references.none())
+
+        update_children_counts_mock.assert_not_called()
+
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_hard_deleting_a_concept_recounts_the_collections_holding_it(self):
+        collection, _, concept2, _ = self.collection_with_counted_members()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            concept2.delete()
+
+        self.assert_counts(collection, 1, 1)
+
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_hard_deleting_a_mapping_recounts_the_collections_holding_it(self):
+        collection, _, _, mapping = self.collection_with_counted_members()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            mapping.delete()
+
+        self.assert_counts(collection, 2, 0)
+
+    def test_hard_deleting_a_member_of_a_non_default_expansion_does_not_recount(self):
+        collection = OrganizationCollectionFactory()
+        collection.expansion_uri = ExpansionFactory(collection_version=collection).uri
+        collection.save()
+        concept = ConceptFactory()
+        ExpansionFactory(collection_version=collection).concepts.add(concept)
+
+        with patch.object(Collection, 'update_concepts_count') as update_concepts_count_mock, \
+                self.captureOnCommitCallbacks(execute=True):
+            concept.delete()
+
+        update_concepts_count_mock.assert_not_called()
+
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_hard_delete_recounts_a_version_whose_default_became_the_expansion_holding_it_before_the_delete(self):
+        concept = ConceptFactory()
+        collection = OrganizationCollectionFactory()
+        collection.expansion_uri = ExpansionFactory(collection_version=collection).uri
+        collection.save()
+        holder = ExpansionFactory(collection_version=collection)
+        holder.concepts.add(concept)
+        Collection.objects.filter(id=collection.id).update(active_concepts=1)
+        before_members_delete = Expansion.before_members_delete
+
+        def switch_after_the_lookup(resource_type, member_ids):
+            after_delete = before_members_delete(resource_type, member_ids)
+            Collection.objects.filter(id=collection.id).update(expansion_uri=holder.uri)
+            return after_delete
+
+        with patch.object(Expansion, 'before_members_delete', side_effect=switch_after_the_lookup), \
+                self.captureOnCommitCallbacks(execute=True):
+            concept.delete()
+
+        collection.refresh_from_db()
+        self.assertEqual(collection.expansion.id, holder.id)
+        self.assertEqual(collection.expansion.concepts.count(), 0)
+        self.assertEqual(collection.active_concepts, 0)
 
     def test_seed_references(self):
         collection1 = OrganizationCollectionFactory()
@@ -2701,6 +3007,150 @@ class CollectionReferenceTest(OCLTestCase):
                 self.assertFalse(head_expansion.concepts.exists())
                 self.assertFalse(head_expansion.mappings.exists())
 
+    def test_an_inclusion_and_an_exclusion_of_one_address_in_one_request_are_both_saved(self):
+        source = OrganizationSourceFactory()
+        parent = ConceptFactory(parent=source)
+        child = ConceptFactory(parent=source)
+        MappingFactory(parent=source, from_concept=parent, to_concept=child, map_type='SAME-AS')
+        other = ConceptFactory(parent=source)  # stays, so the expansion is seen to be built
+        include = [{'expression': child.uri}, {'expression': other.uri}]
+        exclusions = (
+            ({'expression': child.uri, 'exclude': True}, False, False),  # the same address as written
+            ({'expression': parent.uri, 'exclude': True}, SOURCE_TO_CONCEPTS, 'extensional'),  # reached by a cascade
+        )
+        for exclude, cascade, transform in exclusions:
+            for data in ([*include, exclude], [exclude, *include]):
+                with self.subTest(cascade=cascade, data=data):
+                    head = OrganizationCollectionFactory(version='HEAD')
+                    head_expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+                    head.expansion_uri = head_expansion.uri
+                    head.save()
+
+                    _, errors = head.add_expressions(data, head.created_by, cascade, transform)
+
+                    self.assertEqual(errors, {})
+                    self.assertEqual(
+                        sorted(head.references.filter(expression=child.uri).values_list('include', flat=True)),
+                        [False, True])
+                    # the exclusion applies to what the inclusion selects
+                    self.assertEqual(
+                        list(head_expansion.concepts.values_list('versioned_object_id', flat=True)), [other.id])
+
+    def test_an_include_sent_as_true_and_as_1_is_one_reference(self):
+        uri = ConceptFactory().uri
+        head = OrganizationCollectionFactory(version='HEAD')
+
+        _, errors = head.add_expressions(
+            [{'expression': uri, 'include': True}, {'expression': uri, 'include': 1}], head.created_by)
+
+        self.assertEqual(errors, {})
+        self.assertEqual(head.references.count(), 1)
+
+    def test_an_include_sent_as_1_is_paired_with_its_exclusion_without_auto_expansion(self):
+        uri = ConceptFactory().uri
+        head = OrganizationCollectionFactory(version='HEAD', autoexpand_head=False)
+
+        _, errors = head.add_expressions(
+            [{'expression': uri, 'include': 1}, {'expression': uri, 'exclude': True}], head.created_by)
+
+        self.assertEqual(errors, {})
+        self.assertEqual(head.added_pairs, [[uri, None, None]])
+
+    def test_an_include_value_that_is_not_a_boolean_is_refused_for_its_own_reference(self):
+        source = OrganizationSourceFactory()
+        first, second = ConceptFactory(parent=source), ConceptFactory(parent=source)
+        head = OrganizationCollectionFactory(version='HEAD')
+
+        _, errors = head.add_expressions(
+            [{'expression': first.uri}, {'expression': second.uri, 'include': []}], head.created_by)
+
+        self.assertEqual(list(errors), [second.uri])
+        self.assertEqual(list(head.references.values_list('expression', flat=True)), [first.uri])
+
+    def test_an_exclusions_own_reference_names_the_resource_it_selected_not_one_its_cascade_reached(self):
+        """Its code needs decoding, or matches in another case, and the resource the cascade reaches was made first"""
+        for code, named_as in (('foo%2Fbar', 'foo%252Fbar'), ('Foo', 'foo')):
+            for cascade in (SOURCE_TO_CONCEPTS, {'method': SOURCE_TO_CONCEPTS}):
+                with self.subTest(code=code, cascade=cascade):
+                    source = OrganizationSourceFactory(case_sensitive=code != 'Foo')
+                    target = ConceptFactory(parent=source)
+                    named = ConceptFactory(parent=source, mnemonic=code)
+                    MappingFactory(parent=source, from_concept=named, to_concept=target, map_type='SAME-AS')
+                    head = OrganizationCollectionFactory(version='HEAD')
+
+                    with patch.object(  # codes are matched ignoring case under FHIR's rules only
+                            ExpansionEvaluation, 'fhir_rules', new_callable=PropertyMock, return_value=code == 'Foo'):
+                        _, errors = head.add_expressions(
+                            {'expressions': [f'{source.uri}concepts/{named_as}/'], 'exclude': True},
+                            head.created_by, cascade, 'resourceVersions')
+
+                        self.assertEqual(errors, {})
+                        reference = head.references.filter(reference_type='concepts').exclude(
+                            code=target.mnemonic).get()
+                        latest = named.get_latest_version()
+                        self.assertEqual(
+                            (reference.expression, reference.resource_version), (latest.uri, latest.version))
+
+                        saved = head.references.get(id=reference.id)
+                        saved.fetch_concepts()  # what a later build removes for it
+                        removed = set(saved._concepts.values_list('id', flat=True))  # pylint: disable=protected-access
+                        self.assertIn(latest.id, removed)
+                        self.assertNotIn(target.get_latest_version().id, removed)
+
+    def test_an_exclusions_own_reference_keeps_its_source_when_its_cascade_reaches_the_same_code_in_another(self):
+        other_source = OrganizationSourceFactory()
+        other = ConceptFactory(parent=other_source, mnemonic='X')
+        other_child = ConceptFactory(parent=other_source, mnemonic='Y')
+        source = OrganizationSourceFactory()
+        named = ConceptFactory(parent=source, mnemonic='X')
+        mappings = [
+            MappingFactory(parent=source, from_concept=named, to_concept=other, map_type='SAME-AS'),
+            MappingFactory(parent=other_source, from_concept=other, to_concept=other_child, map_type='SAME-AS'),
+        ]
+        holder = OrganizationCollectionFactory(version='HEAD')
+        holder_expansion = ExpansionFactory(collection_version=holder, mnemonic='autoexpand-HEAD')
+        holder.expansion_uri = holder_expansion.uri
+        holder.save()
+        holder_expansion.concepts.set(
+            [concept.get_latest_version() for concept in (other, other_child, named)])
+        holder_expansion.mappings.set([mapping.get_latest_version() for mapping in mappings])
+
+        reference = CollectionReference(
+            valueset=[holder.uri], code='X', reference_type='concepts', include=False,
+            cascade={'method': SOURCE_TO_CONCEPTS, 'cascade_levels': 1}, transform='resourceVersions')
+        reference.fetch_concepts()
+
+        latest = named.get_latest_version()
+        self.assertEqual((reference.expression, reference.resource_version), (latest.uri, latest.version))
+
+    def test_an_exclusions_own_reference_keeps_the_revision_it_selected_when_its_cascade_reaches_an_older_one(self):
+        source = OrganizationSourceFactory()
+        other = ConceptFactory(parent=source)
+        named = ConceptFactory(parent=source, mnemonic='X')
+        older = named.get_latest_version()
+        errors = Concept.create_new_version_for(
+            named.clone(), {'names': [{'locale': 'en', 'name': 'edited'}]}, named.created_by,
+            create_parent_version=False)
+        self.assertFalse(errors)
+        newer = named.get_latest_version()
+        mappings = [
+            MappingFactory(parent=source, from_concept=named, to_concept=other, map_type='SAME-AS'),
+            MappingFactory(parent=source, from_concept=other, to_concept=named, map_type='SAME-AS'),
+        ]
+        holder = OrganizationCollectionFactory(version='HEAD')
+        holder_expansion = ExpansionFactory(collection_version=holder, mnemonic='autoexpand-HEAD')
+        holder.expansion_uri = holder_expansion.uri
+        holder.save()
+        holder_expansion.concepts.set([older, newer, other.get_latest_version()])
+        holder_expansion.mappings.set([mapping.get_latest_version() for mapping in mappings])
+
+        reference = CollectionReference(
+            valueset=[holder.uri], code='X', reference_type='concepts', include=False,
+            cascade={'method': SOURCE_TO_CONCEPTS, 'cascade_levels': 2}, transform='resourceVersions')
+        reference.fetch_concepts()
+
+        self.assertEqual((reference.expression, reference.resource_version), (newer.uri, newer.version))
+
     def test_generate_references_the_version_a_reference_names_is_the_one_named(self):
         source, _, concept, _, _ = self.source_whose_head_moved_on_since_its_release()
         later = OrganizationSourceFactory(
@@ -2919,6 +3369,54 @@ class CollectionReferenceTest(OCLTestCase):
                 head.references.all().delete()
                 head_expansion.mappings.clear()
                 head_expansion.concepts.clear()
+
+    def test_an_exclusion_with_a_cascade_names_a_renamed_mapping_as_the_release_holds_it(self):
+        """An exclusion names a renamed mapping by its id in the release, as the matching inclusion does"""
+        _, _, concept, _, _, revision = self.release_holding_a_renamed_mapping()
+        for transform in ('extensional', 'resourceVersions'):
+            for locked in (False, True):
+                with self.subTest(transform=transform, locked=locked):
+                    head = OrganizationCollectionFactory(version='HEAD')
+                    head_expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+                    head.expansion_uri = head_expansion.uri
+                    head.save()
+                    if locked:
+                        head_expansion.evaluated_source_versions.add(revision.sources.get(version='v1'))
+                    _, errors = head.add_expressions(
+                        {'expressions': [concept.uri]}, head.created_by, SOURCE_TO_CONCEPTS, transform)
+                    self.assertEqual(errors, {})
+                    self.assertEqual(list(head_expansion.mappings.values_list('id', flat=True)), [revision.id])
+
+                    _, errors = head.add_expressions(
+                        {'expressions': [concept.uri], 'exclude': True},
+                        head.created_by, SOURCE_TO_CONCEPTS, transform)
+
+                    self.assertEqual(errors, {})
+                    self.assertFalse(head_expansion.mappings.exists())
+                    self.assertFalse(head_expansion.concepts.exists())
+                    excluded = head.references.filter(include=False, reference_type='mappings')
+                    # under a lock the exclusion keeps its cascade itself: no mapping reference of its own is saved
+                    self.assertEqual(
+                        list(excluded.values_list('code', flat=True)), [] if locked else ['renamed'])
+                    for reference in excluded:
+                        self.assertIn('/mappings/renamed/', reference.expression)
+
+    def test_an_exclusion_naming_an_older_release_saves_its_renamed_mapping_as_found_there(self):
+        source, _, concept, child, mapping, _ = self.release_holding_a_renamed_mapping()
+        later = OrganizationSourceFactory(
+            organization=source.organization, mnemonic=source.mnemonic, version='v2', released=True)
+        later.concepts.add(concept.get_latest_version(), child.get_latest_version())
+        head = OrganizationCollectionFactory(version='HEAD')
+
+        _, errors = head.add_expressions(
+            {'expressions': [f'{source.uri}v1/concepts/{concept.mnemonic}/'], 'exclude': True},
+            head.created_by, SOURCE_TO_CONCEPTS, 'extensional')
+
+        self.assertEqual(errors, {})
+        reference = head.references.get(reference_type='mappings')
+        self.assertEqual((reference.code, reference.version), ('renamed', 'v1'))
+        self.assertEqual(
+            list(reference.get_mappings().values_list('versioned_object_id', flat=True)), [mapping.id])
 
     def test_cascade_releases_read_a_concepts_id_and_a_mappings_apart(self):
         releases = CascadeReleases(CollectionReference())
@@ -3216,10 +3714,12 @@ class CollectionReferenceTest(OCLTestCase):
             system=source.uri, code=concept.mnemonic, valueset=[unexpanded.uri], include=False,
             created_by=source.created_by)
 
-        added, errors = OrganizationCollectionFactory().add_references([cascading, exclusion], source.created_by)
+        head = OrganizationCollectionFactory()
+        added, errors = head.add_references([cascading, exclusion], source.created_by)
 
         self.assertEqual([reference.id for reference in added], [exclusion.id])
         self.assertEqual(list(errors), [cascading.expression])
+        self.assertEqual(head.added_pairs, [[cascading.expression, errors[cascading.expression], None]])
 
     def test_add_references_records_a_filter_ocl_cant_apply_apart_from_one_that_matched_nothing(self):
         source = OrganizationSourceFactory()
@@ -3623,6 +4123,83 @@ class TasksTest(OCLTestCase):
         # the one that wasn't queued leaves no task behind
         self.assertFalse(Task.objects.filter(id=concepts_apply_async_mock.call_args.kwargs['task_id']).exists())
         self.assertTrue(Task.objects.filter(id=mappings_apply_async_mock.call_args.kwargs['task_id']).exists())
+
+    @patch('core.common.models.get_current_authorized_user', Mock(return_value=None))
+    @patch('core.common.tasks.delete_search_documents.apply_async', Mock())
+    @patch('core.common.tasks.update_source_active_concepts_count.apply_async', Mock())
+    @patch('core.common.tasks.update_collection_active_mappings_count.apply_async')
+    @patch('core.common.tasks.update_collection_active_concepts_count.apply_async')
+    def test_a_purge_recounts_each_collection_version_holding_its_members_once(
+            self, concepts_apply_async_mock, mappings_apply_async_mock):
+        concepts = [ConceptFactory(parent=OrganizationSourceFactory()) for _ in range(3)]
+        holders = []
+        for _ in range(2):
+            collection = OrganizationCollectionFactory()
+            expansion = ExpansionFactory(collection_version=collection)
+            collection.expansion_uri = expansion.uri
+            collection.save()
+            expansion.concepts.add(*concepts)
+            holders.append(collection)
+        ExpansionFactory(collection_version=holders[0]).concepts.add(*concepts)  # not a default: no recount of its own
+
+        with override_settings(TEST_MODE=False), self.captureOnCommitCallbacks(execute=True):
+            Concept.batch_delete(Concept.objects.filter(id__in=[concept.id for concept in concepts]))
+
+        self.assertEqual(
+            sorted(queued.args[0] for queued in concepts_apply_async_mock.call_args_list),
+            sorted((holder.id,) for holder in holders))
+        mappings_apply_async_mock.assert_not_called()
+        self.assertFalse(Concept.objects.filter(id__in=[concept.id for concept in concepts]).exists())
+
+    def test_a_rolled_back_savepoint_drops_its_recounts_and_the_rest_run_once(self):
+        expansions, concepts = {}, {}
+        for name in 'ABC':
+            collection = OrganizationCollectionFactory()
+            expansions[name] = ExpansionFactory(collection_version=collection)
+            collection.expansion_uri = expansions[name].uri
+            collection.save()
+            concepts[name] = ConceptFactory()
+            expansions[name].concepts.add(concepts[name])
+
+        def queue(*names):  # what a hard delete of these expansions' members registers once it has run
+            Expansion.before_members_delete('concepts', [concepts[name].id for name in names])()
+
+        with patch.object(Collection, 'update_concepts_count', autospec=True) as update_concepts_count_mock, \
+                self.captureOnCommitCallbacks(execute=True):
+            queue('A')
+            try:
+                with transaction.atomic():
+                    queue('B')
+                    raise IntegrityError('rolled back')
+            except IntegrityError:
+                pass
+            queue('A', 'C')
+
+        self.assertEqual(
+            sorted(recounted.args[0].id for recounted in update_concepts_count_mock.call_args_list),
+            sorted([expansions['A'].collection_version_id, expansions['C'].collection_version_id]))
+
+    def test_a_rolled_back_savepoint_that_registered_first_does_not_stop_the_later_recounts(self):
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        collection.expansion_uri = expansion.uri
+        collection.save()
+        concept = ConceptFactory()
+        expansion.concepts.add(concept)
+
+        with patch.object(Collection, 'update_concepts_count', autospec=True) as update_concepts_count_mock, \
+                self.captureOnCommitCallbacks(execute=True):
+            try:
+                with transaction.atomic():
+                    Expansion.before_members_delete('concepts', [concept.id])()
+                    raise IntegrityError('rolled back')
+            except IntegrityError:
+                pass
+            Expansion.before_members_delete('concepts', [concept.id])()
+            Expansion.before_members_delete('concepts', [concept.id])()
+
+        self.assertEqual([recounted.args[0].id for recounted in update_concepts_count_mock.call_args_list],
+                         [collection.id])
 
     def test_update_active_count_takes_its_turn_for_an_id_past_32_bits(self):
         # raises if the lock can't take the id
@@ -6293,6 +6870,231 @@ class ExpansionTest(OCLTestCase):
         # a repository's bare URL resolves again on a rebuild
         self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {other_v1.url: other_v2.url})
 
+    def test_resolved_repo_updates_leave_out_what_system_version_names_beside_a_concept_version(self):
+        """A reference to a concept version takes the release its source's other references are evaluated in, so what
+        system-version names is what a rebuild records for both, however the entry names the source. The mix found
+        on staging: versionless concept references, one naming an older release and one a concept version"""
+        source = OrganizationSourceFactory(canonical_url='http://example.org/CodeSystem/named')
+        concepts = [ConceptFactory(parent=source) for _ in range(3)]
+
+        def release(version):
+            repo = OrganizationSourceFactory(
+                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True,
+                canonical_url=source.canonical_url)
+            for concept in concepts:
+                concept.get_latest_version().sources.add(repo)
+            return repo
+
+        v0, v1, v2 = release('v0'), release('v1'), release('v2')
+        # of the source's owner, in whose namespace its canonical URL resolves
+        collection = OrganizationCollectionFactory(organization=source.organization)
+        with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True):
+            collection.add_expressions({'expressions': [
+                f'{source.uri}concepts/{concepts[0].mnemonic}/',
+                f'{source.uri}v0/concepts/{concepts[1].mnemonic}/',
+                concepts[2].get_latest_version().uri,
+            ]}, collection.created_by)
+
+            for mnemonic, parameters, rules, kept in [
+                    ('url', {'system-version': f'{source.uri}|v1'}, (False, True), {v0, v1}),
+                    ('canonical', {'system-version': f'{source.canonical_url}|v1'}, (False, True), {v0, v1}),
+                    ('spaced-key', {'system - version': f'{source.uri}|v1'}, (False, True), {v0, v1}),
+                    # decides the version a reference names too, under FHIR's rules only
+                    ('forced', {'force-system-version': f'{source.uri}|v1'}, (True,), {v1})]:
+                for fhir_rules in rules:
+                    with self.subTest(entry=mnemonic, fhir_rules=fhir_rules), patch.object(
+                            ExpansionEvaluation, 'fhir_rules', new_callable=PropertyMock, return_value=fhir_rules):
+                        expansion = Expansion.persist(
+                            index=False, collection_version=collection, mnemonic=f'{mnemonic}-{fhir_rules}',
+                            parameters=parameters)
+
+                        self.assertEqual(set(expansion.explicit_source_versions.all()), kept)
+                        self.assertEqual(list(expansion.evaluated_source_versions.all()), [v1])
+                        expansion.parameters = parameters  # saving drops the spaces from a key; older rows have them
+                        self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
+
+            # without system-version both are in the latest release, and a release after it is news
+            expansion = Expansion.persist(index=False, collection_version=collection, mnemonic='latest')
+            v3 = release('v3')
+            self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {v2.url: v3.url})
+
+    def test_resolved_repo_updates_keep_news_of_a_source_system_version_doesnt_name(self):
+        named_source, unnamed_source = OrganizationSourceFactory(), OrganizationSourceFactory()
+        concepts = {
+            source: [ConceptFactory(parent=source) for _ in range(2)] for source in (named_source, unnamed_source)}
+
+        def release(source, version):
+            repo = OrganizationSourceFactory(
+                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True)
+            for concept in concepts[source]:
+                concept.get_latest_version().sources.add(repo)
+            return repo
+
+        release(named_source, 'v1')
+        release(named_source, 'v2')
+        unnamed_v1 = release(unnamed_source, 'v1')
+        collection = OrganizationCollectionFactory()
+        with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True):
+            collection.add_expressions({'expressions': [
+                expression for source in (named_source, unnamed_source) for expression in (
+                    f'{source.uri}concepts/{concepts[source][0].mnemonic}/',
+                    concepts[source][1].get_latest_version().uri,
+                )
+            ]}, collection.created_by)
+            expansion = Expansion.persist(
+                index=False, collection_version=collection, mnemonic='named',
+                parameters={'system-version': f'{named_source.uri}|v1'})
+
+            unnamed_v2 = release(unnamed_source, 'v2')
+
+            self.assertEqual(
+                expansion.get_resolved_repo_version_diff_with_latest_updates(), {unnamed_v1.url: unnamed_v2.url})
+
+    def test_resolved_repo_updates_for_concept_version_exclusions_follow_the_build_s_order(self):  # pylint: disable=too-many-locals
+        """A build takes its exclusions in the order they were added, so a concept version exclusion picks among the
+        releases of the includes and of the exclusions before it, and the preview agrees with a rebuild"""
+        def release(source, version, *concepts):
+            repo = OrganizationSourceFactory(
+                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True)
+            for concept in concepts:
+                concept.get_latest_version().sources.add(repo)
+            return repo
+
+        def recorded(expansion):
+            return {
+                version.url for relation in Expansion.REPO_VERSION_RELATIONS
+                for version in getattr(expansion, relation).all()}
+
+        for version_first in (True, False):
+            source = OrganizationSourceFactory()
+            by_version, by_code, kept = (ConceptFactory(parent=source) for _ in range(3))
+            v1, v2 = release(source, 'v1', by_version, by_code, kept), release(source, 'v2', by_version)
+            collection = OrganizationCollectionFactory()
+            exclusions = [by_version.get_latest_version().uri, f'{source.uri}concepts/{by_code.mnemonic}/']
+            with self.subTest(version_first=version_first), patch.object(
+                    CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True):
+                collection.add_expressions({'expressions': [
+                    kept.get_latest_version().uri, by_code.get_latest_version().uri]}, collection.created_by)
+                for expression in exclusions if version_first else reversed(exclusions):
+                    collection.add_expressions({'exclude': True, 'expressions': [expression]}, collection.created_by)
+                # stored out of the order they were added, as updates can leave rows: an unordered scan, by index too,
+                # reads the later one first
+                first, later = collection.references.exclude(include=True).order_by('id')
+                for user in (UserProfileFactory(), first.created_by):
+                    CollectionReference.objects.filter(id=first.id).update(created_by=user)
+                self.assertEqual(list(
+                    collection.references.exclude(include=True).values_list('id', flat=True)), [later.id, first.id])
+                expansion = Expansion.persist(
+                    index=False, collection_version=collection, mnemonic='named',
+                    parameters={'system-version': f'{source.uri}|v1'})
+                # added first, the concept version exclusion has no release of its source to pick among yet
+                self.assertEqual(set(expansion.explicit_source_versions.all()), {v1, v2} if version_first else {v1})
+                members = set(expansion.concepts.values_list('id', flat=True))
+                self.assertEqual(members, {kept.get_latest_version().id})
+                release(source, 'v3')
+
+                before = recorded(expansion)
+                diff = expansion.get_resolved_repo_version_diff_with_latest_updates()
+                self.assertEqual(diff, {})
+                expansion.seed_children(index=False, force_reevaluate=True)
+                self.assertEqual(recorded(expansion), {diff.get(url, url) for url in before})
+                self.assertEqual(set(expansion.concepts.values_list('id', flat=True)), members)
+
+    def test_a_concept_version_exclusion_s_cascade_walks_the_release_its_include_s_walked(self):
+        """Exclusions keep the order they were added in: a concept version exclusion added before a versionless one
+        picks the release its include picked, so its cascade takes out all the include's brought in"""
+        source = OrganizationSourceFactory()
+        concept, target, other = (ConceptFactory(parent=source) for _ in range(3))
+        mapping = MappingFactory(parent=source, from_concept=concept, to_concept=target, map_type='SAME-AS')
+
+        def release(version, *resources):
+            repo = OrganizationSourceFactory(
+                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True)
+            for resource in resources:
+                resource.get_latest_version().sources.add(repo)
+            return repo
+
+        release('v1', concept, target, other)
+        release('v2', concept, target, mapping)
+        collection = OrganizationCollectionFactory()
+        with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True):
+            collection.add_expressions(
+                {'expressions': [concept.get_latest_version().uri]}, collection.created_by, cascade='sourcetoconcepts')
+            collection.add_expressions(
+                {'exclude': True, 'expressions': [concept.get_latest_version().uri]}, collection.created_by,
+                cascade='sourcetoconcepts')
+            collection.add_expressions(
+                {'exclude': True, 'expressions': [f'{source.uri}concepts/{other.mnemonic}/']}, collection.created_by)
+            expansion = Expansion.persist(
+                index=False, collection_version=collection, mnemonic='named',
+                parameters={'system-version': f'{source.uri}|v1'})
+
+            self.assertEqual(list(expansion.concepts.all()), [])
+            self.assertEqual(list(expansion.mappings.all()), [])
+
+    def test_resolved_repo_updates_pick_for_an_include_without_an_exclusion_s_version(self):
+        """A build takes its includes first, so the version forced on an exclusion doesn't count for the release a
+        concept version reference picks"""
+        source = OrganizationSourceFactory()
+        concept, excluded = ConceptFactory(parent=source), ConceptFactory(parent=source)
+
+        def release(version, *concepts):
+            repo = OrganizationSourceFactory(
+                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True)
+            for _concept in concepts:
+                _concept.get_latest_version().sources.add(repo)
+            return repo
+
+        _, v2 = release('v1', concept, excluded), release('v2', concept, excluded)
+        collection = OrganizationCollectionFactory()
+        with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True), \
+                patch.object(ExpansionEvaluation, 'fhir_rules', new_callable=PropertyMock, return_value=True):
+            collection.add_expressions({'expressions': [concept.get_latest_version().uri]}, collection.created_by)
+            collection.add_expressions(
+                {'exclude': True, 'expressions': [f'{source.uri}concepts/{excluded.mnemonic}/']},
+                collection.created_by)
+            self.assertEqual(
+                list(collection.references.filter(include=False).values_list('system', flat=True)), [source.uri])
+            expansion = Expansion.persist(
+                index=False, collection_version=collection, mnemonic='forced',
+                parameters={'force-system-version': f'{source.uri}|v1'})
+            release('v3', excluded)
+
+            self.assertEqual(list(expansion.explicit_source_versions.all()), [v2])
+            self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
+
+    def test_resolved_repo_updates_for_concept_versions_alone_follow_what_the_build_picks(self):
+        """system-version doesn't decide the release a concept version reference picks, so with no versionless
+        reference to its source a rebuild picks the newest release holding it, named or not"""
+        source = OrganizationSourceFactory()
+        concept = ConceptFactory(parent=source)
+
+        def release(version, *concepts):
+            repo = OrganizationSourceFactory(
+                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True)
+            for _concept in concepts:
+                _concept.get_latest_version().sources.add(repo)
+            return repo
+
+        _, v2 = release('v1', concept), release('v2', concept)
+        collection = OrganizationCollectionFactory()
+        with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True):
+            collection.add_expressions({'expressions': [concept.get_latest_version().uri]}, collection.created_by)
+            expansion = Expansion.persist(
+                index=False, collection_version=collection, mnemonic='named',
+                parameters={'system-version': f'{source.uri}|v1'})
+
+            self.assertEqual(list(expansion.explicit_source_versions.all()), [v2])
+            self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
+
+            release('v3')  # without the concept: a rebuild still picks v2
+            self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
+            expansion.seed_children(index=False, force_reevaluate=True)
+            self.assertEqual(list(expansion.explicit_source_versions.all()), [v2])
+
+            v4 = release('v4', concept)  # with it: a rebuild moves to it, which is news
+            self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {v2.url: v4.url})
+
     def test_resolved_repo_updates_leave_out_a_lock_built_expansion_s_value_set_locks(self):
         collection = OrganizationCollectionFactory()
         _, (value_set_v1, value_set_v2) = self._released_versions(OrganizationCollectionFactory, 'v1', 'v2')
@@ -7795,6 +8597,37 @@ class CollectionReferenceExpressionStringParserTest(OCLTestCase):
 
                     collection = f'/{owner}/collections/{repo}/'
                     self.assertEqual(self.get_structure(expression=f'{collection}{suffix}')['valueset'], [collection])
+
+    def test_parse_reads_an_id_that_is_also_the_last_part_of_a_route(self):
+        for owner in ('orgs/MyOrg', 'users/jontest1'):
+            for code in ('indexes', 'cache', 'lookup', 'mapped-sources', 'atom', 'summary', 'export', 'abc'):
+                for reference_type in ('concepts', 'mappings'):
+                    for version in (None, 'v1'):
+                        version_part = f'{version}/' if version else ''
+                        with self.subTest(owner=owner, code=code, reference_type=reference_type, version=version):
+                            source = f'/{owner}/sources/MySource/'
+                            reference = self.get_structure(
+                                expression=f'{source}{version_part}{reference_type}/{code}/')
+                            self.assertEqual(
+                                (reference['system'], reference['version'], reference['reference_type'],
+                                 reference['code'], reference['resource_version']),
+                                (source, version, reference_type, code, None))
+
+                            reference = self.get_structure(
+                                expression=f'{source}{version_part}{reference_type}/{code}/1/')
+                            self.assertEqual((reference['code'], reference['resource_version']), (code, '1'))
+
+                            collection = f'/{owner}/collections/Coll/'
+                            reference = self.get_structure(
+                                expression=f'{collection}{version_part}{reference_type}/{code}/')
+                            self.assertEqual(
+                                (reference['valueset'], reference['reference_type'], reference['code']),
+                                ([f'{collection}|{version}' if version else collection], reference_type, code))
+
+    def test_parse_keeps_a_repo_named_concepts_or_mappings(self):
+        reference = self.get_structure(expression='/orgs/MyOrg/sources/mappings/indexes/')
+
+        self.assertEqual((reference['version'], reference['code']), ('indexes', None))
 
     def test_parse_concept_expressions(self):
         reference = self.get_structure(expression='/concepts/')
@@ -10294,3 +11127,241 @@ class ExpansionPinsTest(OCLTestCase):
         version.refresh_from_db()
         self.assertEqual(version.name, 'edited meanwhile')
         self.assertEqual(version.expansion_uri, version.uri + 'expansions/e1/')
+
+
+class ExpansionDeleteConcurrencyTest(OCLAPITransactionTestCase):
+    """A member joining an expansion while it's deleted, on separate connections. One test per class, as a transaction
+    test's flush removes the fixtures."""
+
+    @patch('core.common.models.batch_index_resources')
+    def test_a_member_joining_after_the_delete_reads_members_fails_to_join(self, batch_index_resources_mock):  # pylint: disable=too-many-locals
+        source = OrganizationSourceFactory()
+        member, joining = ConceptFactory(parent=source), ConceptFactory(parent=source)
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        expansion.concepts.add(member)
+        head = Collection.head
+        members_read, delete_may_go_on = threading.Event(), threading.Event()
+        errors = {}
+
+        def head_once_members_are_read(version):  # read by Expansion.delete between its members and its delete
+            members_read.set()
+            delete_may_go_on.wait(30)
+            return head.fget(version)
+
+        def delete():
+            try:
+                Expansion.objects.get(id=expansion.id).delete()
+            finally:
+                connection.close()
+
+        def join():
+            try:
+                with transaction.atomic():
+                    Expansion.concepts.through.objects.create(expansion_id=expansion.id, concept_id=joining.id)
+            except IntegrityError as ex:
+                errors['join'] = ex
+            finally:
+                connection.close()
+
+        with patch.object(Collection, 'head', property(head_once_members_are_read)):
+            deleting = threading.Thread(target=delete, daemon=True)
+            deleting.start()
+            self.assertTrue(members_read.wait(30))
+            joining_thread = threading.Thread(target=join, daemon=True)
+            joining_thread.start()
+            joining_thread.join(timeout=1)
+            self.assertTrue(joining_thread.is_alive())  # it can't commit while the delete holds the expansion's row
+            delete_may_go_on.set()
+            for thread in (deleting, joining_thread):
+                thread.join(timeout=30)
+            self.assertFalse(deleting.is_alive() or joining_thread.is_alive())
+
+        self.assertFalse(Expansion.objects.filter(id=expansion.id).exists())
+        self.assertIsInstance(errors.get('join'), IntegrityError)  # its expansion is gone by then
+        self.assertFalse(Expansion.concepts.through.objects.filter(concept_id=joining.id).exists())
+        batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [member.id]})
+
+
+class UserDeleteConcurrencyTest(OCLAPITransactionTestCase):
+    """A member joining one of a user's expansions while the user is hard deleted, on separate connections"""
+
+    @patch('core.common.models.batch_index_resources')
+    def test_a_member_joining_after_the_user_delete_reads_members_fails_to_join(self, batch_index_resources_mock):  # pylint: disable=too-many-locals
+        member, joining = ConceptFactory(), ConceptFactory()  # another owner's
+        user = UserProfileFactory()
+        expansion = ExpansionFactory(collection_version=UserCollectionFactory(user=user))
+        expansion.concepts.add(member)
+        model_delete = models.Model.delete
+        members_read, delete_may_go_on = threading.Event(), threading.Event()
+        errors = {}
+
+        def delete_once_members_are_read(instance, *args, **kwargs):  # the cascade, after UserProfile.delete's read
+            if isinstance(instance, UserProfile):
+                members_read.set()
+                delete_may_go_on.wait(30)
+            return model_delete(instance, *args, **kwargs)
+
+        def delete():
+            try:
+                UserProfile.objects.get(id=user.id).delete()
+            finally:
+                connection.close()
+
+        def join():
+            try:
+                with transaction.atomic():
+                    Expansion.concepts.through.objects.create(expansion_id=expansion.id, concept_id=joining.id)
+            except IntegrityError as ex:
+                errors['join'] = ex
+            finally:
+                connection.close()
+
+        with patch.object(models.Model, 'delete', delete_once_members_are_read):
+            deleting = threading.Thread(target=delete, daemon=True)
+            deleting.start()
+            self.assertTrue(members_read.wait(30))
+            joining_thread = threading.Thread(target=join, daemon=True)
+            joining_thread.start()
+            joining_thread.join(timeout=1)
+            self.assertTrue(joining_thread.is_alive())  # it can't commit while the delete holds the expansion's row
+            delete_may_go_on.set()
+            for thread in (deleting, joining_thread):
+                thread.join(timeout=30)
+            self.assertFalse(deleting.is_alive() or joining_thread.is_alive())
+
+        self.assertFalse(UserProfile.objects.filter(id=user.id).exists())
+        self.assertIsInstance(errors.get('join'), IntegrityError)  # its expansion is gone by then
+        self.assertFalse(Expansion.concepts.through.objects.filter(concept_id=joining.id).exists())
+        batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [member.id]})
+
+
+class ExpansionIndexDuringSoftDeleteTest(OCLAPITransactionTestCase):
+    """An expansion's tag write already generated when its soft delete commits, and lands after the delete's reindex"""
+
+    @patch('core.common.models.BatchIndexRun.refresh', Mock())
+    @patch('core.common.models.batch_index_resources')
+    @patch('core.common.models.BatchIndexRun.bulk')
+    def test_a_tag_write_landing_after_the_soft_delete_s_reindex_is_cleaned_up_after_it(
+            self, bulk_mock, batch_index_resources_mock):
+        concept, mapping = ConceptFactory(), MappingFactory()
+        expansion = ExpansionFactory(collection_version=OrganizationCollectionFactory())
+        expansion.concepts.add(concept)
+        expansion.mappings.add(mapping)
+        tags = {}  # (resource, id): the expansion URLs in its search document
+
+        def full_index(args, **_):  # batch_index_resources' task: the documents built from the rows
+            resource, filters = args
+            model, document = (Concept, ConceptDocument) if resource == 'concept' else (Mapping, MappingDocument)
+            for instance in model.objects.filter(**filters):
+                tags[(resource, instance.id)] = set(document().prepare(instance)['expansion_url'])
+
+        def write_after_the_delete(doc, actions, _):  # generated while it's active, applied once it's reindexed
+            actions = list(actions)
+            Expansion.objects.get(id=expansion.id).soft_delete()
+            resource = 'concept' if isinstance(doc, ConceptDocument) else 'mapping'
+            for action in actions:
+                tags.setdefault((resource, action['_id']), set()).update(action['script']['params']['expansion_url'])
+
+        batch_index_resources_mock.name = 'core.common.tasks.batch_index_resources'
+        batch_index_resources_mock.apply_async.side_effect = full_index
+        bulk_mock.side_effect = write_after_the_delete
+        with override_settings(TEST_MODE=False):
+            for key, queryset, document in ((('concept', concept.id), expansion.concepts.all(), ConceptDocument),
+                                            (('mapping', mapping.id), expansion.mappings.all(), MappingDocument)):
+                Expansion.objects.get(id=expansion.id).undelete()
+                bulk_mock.reset_mock()
+                Expansion.objects.get(id=expansion.id).batch_index(queryset, document)
+                bulk_mock.assert_called_once()
+                self.assertEqual(tags[key], set(), key)  # the delete's reindex, then the write, then another reindex
+
+
+class UserDeleteCollectionCreateConcurrencyTest(OCLAPITransactionTestCase):
+    """A collection, its expansion and a member made for a user while it's hard deleted, on separate connections"""
+
+    @patch('core.common.models.batch_index_resources')
+    def test_a_collection_made_after_the_user_delete_reads_members_fails_to_commit(self, batch_index_resources_mock):  # pylint: disable=too-many-locals
+        member, joining = ConceptFactory(), ConceptFactory()  # another owner's
+        user = UserProfileFactory()
+        ExpansionFactory(collection_version=UserCollectionFactory(user=user)).concepts.add(member)
+        model_delete = models.Model.delete
+        members_read, delete_may_go_on = threading.Event(), threading.Event()
+        errors = {}
+
+        def delete_once_members_are_read(instance, *args, **kwargs):  # the cascade, after UserProfile.delete's read
+            if isinstance(instance, UserProfile):
+                members_read.set()
+                delete_may_go_on.wait(30)
+            return model_delete(instance, *args, **kwargs)
+
+        def delete():
+            try:
+                UserProfile.objects.get(id=user.id).delete()
+            finally:
+                connection.close()
+
+        def create():
+            try:
+                with transaction.atomic():
+                    expansion = ExpansionFactory(collection_version=UserCollectionFactory(user_id=user.id))
+                    Expansion.concepts.through.objects.create(expansion_id=expansion.id, concept_id=joining.id)
+            except IntegrityError as ex:
+                errors['create'] = ex
+            finally:
+                connection.close()
+
+        with patch.object(models.Model, 'delete', delete_once_members_are_read):
+            deleting = threading.Thread(target=delete, daemon=True)
+            deleting.start()
+            self.assertTrue(members_read.wait(30))
+            creating = threading.Thread(target=create, daemon=True)
+            creating.start()
+            creating.join(timeout=1)
+            self.assertTrue(creating.is_alive())  # it can't commit while the delete holds the user's row
+            delete_may_go_on.set()
+            for thread in (deleting, creating):
+                thread.join(timeout=30)
+            self.assertFalse(deleting.is_alive() or creating.is_alive())
+
+        self.assertFalse(UserProfile.objects.filter(id=user.id).exists())
+        self.assertIsInstance(errors.get('create'), IntegrityError)  # its user is gone by then
+        self.assertFalse(Expansion.concepts.through.objects.filter(concept_id=joining.id).exists())
+        batch_index_resources_mock.assert_called_once_with('concept', {'id__in': [member.id]})
+
+
+class ExpansionIndexDuringUserDeleteTest(OCLAPITransactionTestCase):
+    """An expansion's tag write already generated when its user's hard delete takes its collection, and lands after
+    the delete's reindex"""
+
+    @patch('core.common.models.BatchIndexRun.refresh', Mock())
+    @patch('core.common.models.batch_index_resources')
+    @patch('core.common.models.BatchIndexRun.bulk')
+    def test_a_tag_write_landing_after_the_user_delete_s_reindex_is_cleaned_up_after_it(
+            self, bulk_mock, batch_index_resources_mock):
+        concept = ConceptFactory()  # another owner's, which outlives the user
+        user = UserProfileFactory()
+        expansion = ExpansionFactory(collection_version=UserCollectionFactory(user=user))
+        expansion.concepts.add(concept)
+        tags = {}  # concept id: the expansion URLs in its search document
+        owners = []
+
+        def full_index(args, task_id, **_):  # batch_index_resources' task: the documents built from the rows
+            owners.append(Task.objects.get(id=task_id).created_by_id)
+            for instance in Concept.objects.filter(**args[1]):
+                tags[instance.id] = set(ConceptDocument().prepare(instance)['expansion_url'])
+
+        def write_after_the_delete(_, actions, __):  # generated while it's there, applied once it's reindexed
+            actions = list(actions)
+            UserProfile.objects.get(id=user.id).delete()
+            for action in actions:
+                tags.setdefault(action['_id'], set()).update(action['script']['params']['expansion_url'])
+
+        batch_index_resources_mock.name = 'core.common.tasks.batch_index_resources'
+        batch_index_resources_mock.apply_async.side_effect = full_index
+        bulk_mock.side_effect = write_after_the_delete
+        with override_settings(TEST_MODE=False):
+            index_expansion_concepts(expansion.id)
+
+        bulk_mock.assert_called_once()
+        self.assertFalse(Expansion.objects.filter(id=expansion.id).exists())
+        self.assertEqual(tags, {concept.id: set()})  # the delete's reindex, then the write, then another reindex
+        self.assertEqual(owners, [SUPER_ADMIN_USER_ID, SUPER_ADMIN_USER_ID])
