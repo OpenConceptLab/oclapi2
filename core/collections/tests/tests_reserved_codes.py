@@ -580,10 +580,12 @@ class ReservedEditsTest(ReservedMembersMixin, OCLTestCase):
                 collection=self.collection, system=CANONICAL, code=f'X{len(calls)}', expression=f'/x/{len(calls)}/')
             return add_references(expansion, references, *args, **kwargs)
         with patch.object(Expansion, 'add_references', another_meanwhile), \
-                patch.object(Expansion, 'mark_health_out_of_date', autospec=True) as out_of_date:
+                patch.object(Expansion, 'mark_health_out_of_date', autospec=True) as out_of_date, \
+                self.assertLogs('oclapi', 'WARNING') as logged:
             self.remove(code='XA')
         self.assertEqual(len(calls), READD_RESERVED_ATTEMPTS)
         out_of_date.assert_called()
+        self.assertIn('kept changing while its reserved codes were worked out again', '\n'.join(logged.output))
 
     def test_a_second_reference_to_all_of_it(self):
         """One entry, with what's excluded from it"""

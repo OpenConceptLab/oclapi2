@@ -146,9 +146,11 @@ class ReservedMembers:
         if reference.can_be_evaluated_at(version):
             return True
         if code is not None:  # its own version holds the code: in a reserved code space, or as a concept
+            if space_of(own, code):
+                return True
             if (own.id, code) not in self.unheld:  # the same for each entry an exclusion is checked against
                 self.unheld[(own.id, code)] = bool(unheld_codes(own, [code]))
-            return bool(space_of(own, code)) or not self.unheld[(own.id, code)]
+            return not self.unheld[(own.id, code)]
         return {space['pattern'] for space in code_spaces(version)} == {space['pattern'] for space in code_spaces(own)}
 
     def remove(self, reference, own, code=None):
