@@ -212,7 +212,8 @@ class EngineContextTest(OCLTestCase):
         self.assertEqual(caught.exception.status_code, 422)
 
     def test_a_threshold_that_is_no_whole_number_is_ignored(self):
-        for threshold, limit in (('5', 5), ('005', 5), ('0' * 5000 + '5', 5), ('0', 100), ('200', 100), ('9' * 5000, 100), ('²', 100),
+        for threshold, limit in (('5', 5), ('005', 5), ('0' * 5000 + '5', 5), ('0', 100),
+                                 ('200', 100), ('9' * 5000, 100), ('²', 100),
                                  ('٣', 100), ('-1', 100), ('x', 100), ('', 100)):
             with self.subTest(threshold[:9]):
                 parameters = FhirParameters([], headers={'X-TOO-COSTLY-THRESHOLD': threshold})
