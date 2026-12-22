@@ -241,34 +241,6 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         self.update_children_counts()
         Expansion.queue_reference_results_refresh(self.id)
 
-    # (commit hook list, {(version id, 'concepts' or 'mappings')}) of the recounts queued in this thread's transaction
-    _queued_recounts = threading.local()
-
-    @classmethod
-    def recount_on_commit(cls, version_ids, resource_type):
-        """Recounts these versions' concepts or mappings once the transaction commits, each once however many deletes
-        in it ask, as a purge hard-deletes its members one by one. Django swaps its hook list on commit and rollback"""
-        if not version_ids:
-            return
-        keys = {(version_id, resource_type) for version_id in version_ids}
-        hooks = transaction.get_connection().run_on_commit
-        queued = getattr(cls._queued_recounts, 'value', None)
-        if queued and queued[0] is hooks:
-            queued[1].update(keys)
-            return
-        cls._queued_recounts.value = (hooks, keys)
-        transaction.on_commit(lambda: cls.recount_queued(keys), robust=True)
-
-    @classmethod
-    def recount_queued(cls, keys):
-        queued = getattr(cls._queued_recounts, 'value', None)
-        if queued and queued[1] is keys:
-            cls._queued_recounts.value = None
-        versions = cls.objects.in_bulk({version_id for version_id, _ in keys})
-        for version_id, resource_type in sorted(keys):
-            if version_id in versions:
-                getattr(versions[version_id], f'update_{resource_type}_count')()
-
     def validate(self, reference):
         max_length = CollectionReference._meta.get_field('version').max_length  # pylint: disable=protected-access
         if len(reference.version or '') > max_length:  # checked here too: without auto-expand nothing else would
@@ -6397,19 +6369,43 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     def before_members_delete(cls, resource_type, member_ids):
         """Expansions holding these concepts or mappings, before a hard delete takes the membership rows. Returns what
         to run once the delete has run: mark the same expansions again on commit, so a recompute that ran between the
-        mark and the delete isn't left current, and recount on commit the collection versions they're the default of"""
+        mark and the delete isn't left current, and recount the collection versions they're the default of by then"""
         expansion_ids = list(cls.objects.filter(
             **{f'{resource_type}__id__in': member_ids}).values_list('id', flat=True).distinct())
         cls.mark_health_not_current(expansion_ids)
-        version_ids = list(cls.objects.filter(
-            id__in=expansion_ids, collection_version__expansion_uri=F('uri')
-        ).values_list('collection_version_id', flat=True).distinct()) if expansion_ids else []
 
         def after_delete():
             if expansion_ids:
-                transaction.on_commit(lambda: cls.mark_health_not_current(expansion_ids))
-            Collection.recount_on_commit(version_ids, resource_type)
+                recount = cls.recount_default_owners_later(expansion_ids, resource_type)
+
+                def committed():
+                    cls.mark_health_not_current(expansion_ids)
+                    recount()
+                transaction.on_commit(committed)
         return after_delete
+
+    # this thread's deletes' recounts: {'ran': once its commit runs them, 'done': {(expansion id, type) recounted}}
+    _recount_batch = threading.local()
+
+    @classmethod
+    def recount_default_owners_later(cls, expansion_ids, resource_type):
+        """What recounts, once members left these expansions and that committed, the collection versions they're the
+        default of then, as a switch may come first. Run from a delete's commit hook, which a rolled back savepoint
+        drops with it. The hooks of a commit share a batch, so each expansion is recounted once however many ask"""
+        batch = getattr(cls._recount_batch, 'value', None)
+        if batch is None or batch['ran']:
+            batch = cls._recount_batch.value = {'ran': False, 'done': set()}
+
+        def recount():
+            batch['ran'] = True
+            ids = [_id for _id in expansion_ids if (_id, resource_type) not in batch['done']]
+            if not ids:
+                return
+            batch['done'].update((_id, resource_type) for _id in ids)
+            for version in Collection.objects.filter(id__in=cls.objects.filter(
+                    id__in=ids, collection_version__expansion_uri=F('uri')).values('collection_version_id')):
+                getattr(version, f'update_{resource_type}_count')()
+        return recount
 
     @classmethod
     def mark_health_out_of_date_for_members(cls, resource_type, member_ids):

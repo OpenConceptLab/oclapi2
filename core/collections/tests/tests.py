@@ -664,10 +664,36 @@ class CollectionTest(OCLTestCase):
         concept = ConceptFactory()
         ExpansionFactory(collection_version=collection).concepts.add(concept)
 
-        with patch.object(Collection, 'update_concepts_count') as update_concepts_count_mock:
+        with patch.object(Collection, 'update_concepts_count') as update_concepts_count_mock, \
+                self.captureOnCommitCallbacks(execute=True):
             concept.delete()
 
         update_concepts_count_mock.assert_not_called()
+
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_hard_delete_recounts_a_version_whose_default_became_the_expansion_holding_it_before_the_delete(self):
+        concept = ConceptFactory()
+        collection = OrganizationCollectionFactory()
+        collection.expansion_uri = ExpansionFactory(collection_version=collection).uri
+        collection.save()
+        holder = ExpansionFactory(collection_version=collection)
+        holder.concepts.add(concept)
+        Collection.objects.filter(id=collection.id).update(active_concepts=1)
+        before_members_delete = Expansion.before_members_delete
+
+        def switch_after_the_lookup(resource_type, member_ids):
+            after_delete = before_members_delete(resource_type, member_ids)
+            Collection.objects.filter(id=collection.id).update(expansion_uri=holder.uri)
+            return after_delete
+
+        with patch.object(Expansion, 'before_members_delete', side_effect=switch_after_the_lookup), \
+                self.captureOnCommitCallbacks(execute=True):
+            concept.delete()
+
+        collection.refresh_from_db()
+        self.assertEqual(collection.expansion.id, holder.id)
+        self.assertEqual(collection.expansion.concepts.count(), 0)
+        self.assertEqual(collection.active_concepts, 0)
 
     def test_seed_references(self):
         collection1 = OrganizationCollectionFactory()
@@ -4125,21 +4151,55 @@ class TasksTest(OCLTestCase):
         mappings_apply_async_mock.assert_not_called()
         self.assertFalse(Concept.objects.filter(id__in=[concept.id for concept in concepts]).exists())
 
-    def test_recount_on_commit_queues_again_after_a_rolled_back_transaction(self):
+    def test_a_rolled_back_savepoint_drops_its_recounts_and_the_rest_run_once(self):
+        expansions, concepts = {}, {}
+        for name in 'ABC':
+            collection = OrganizationCollectionFactory()
+            expansions[name] = ExpansionFactory(collection_version=collection)
+            collection.expansion_uri = expansions[name].uri
+            collection.save()
+            concepts[name] = ConceptFactory()
+            expansions[name].concepts.add(concepts[name])
+
+        def queue(*names):  # what a hard delete of these expansions' members registers once it has run
+            Expansion.before_members_delete('concepts', [concepts[name].id for name in names])()
+
+        with patch.object(Collection, 'update_concepts_count', autospec=True) as update_concepts_count_mock, \
+                self.captureOnCommitCallbacks(execute=True):
+            queue('A')
+            try:
+                with transaction.atomic():
+                    queue('B')
+                    raise IntegrityError('rolled back')
+            except IntegrityError:
+                pass
+            queue('A', 'C')
+
+        self.assertEqual(
+            sorted(recounted.args[0].id for recounted in update_concepts_count_mock.call_args_list),
+            sorted([expansions['A'].collection_version_id, expansions['C'].collection_version_id]))
+
+    def test_a_rolled_back_savepoint_that_registered_first_does_not_stop_the_later_recounts(self):
         collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        collection.expansion_uri = expansion.uri
+        collection.save()
+        concept = ConceptFactory()
+        expansion.concepts.add(concept)
 
-        with patch.object(Collection, 'recount_queued') as recount_queued_mock:
-            with self.captureOnCommitCallbacks(execute=True):
-                try:
-                    with transaction.atomic():
-                        Collection.recount_on_commit([collection.id], 'concepts')
-                        raise IntegrityError('rolled back')
-                except IntegrityError:
-                    pass
-                Collection.recount_on_commit([collection.id], 'concepts')
-                Collection.recount_on_commit([collection.id], 'concepts')
+        with patch.object(Collection, 'update_concepts_count', autospec=True) as update_concepts_count_mock, \
+                self.captureOnCommitCallbacks(execute=True):
+            try:
+                with transaction.atomic():
+                    Expansion.before_members_delete('concepts', [concept.id])()
+                    raise IntegrityError('rolled back')
+            except IntegrityError:
+                pass
+            Expansion.before_members_delete('concepts', [concept.id])()
+            Expansion.before_members_delete('concepts', [concept.id])()
 
-        recount_queued_mock.assert_called_once_with({(collection.id, 'concepts')})
+        self.assertEqual([recounted.args[0].id for recounted in update_concepts_count_mock.call_args_list],
+                         [collection.id])
 
     def test_update_active_count_takes_its_turn_for_an_id_past_32_bits(self):
         # raises if the lock can't take the id
