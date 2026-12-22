@@ -13,7 +13,6 @@ POSTed Parameters resource or a GET query alike), typed, read once when the requ
 Each operation reads what it needs from TxParameters; inputs only one operation reads can be read from `parameters`.
 """
 import re
-from urllib.parse import unquote
 
 from core.fhir.engine import messages
 from core.fhir.engine.languages import LanguageError, Languages
@@ -102,7 +101,6 @@ class TxParameters:  # pylint: disable=too-many-instance-attributes
 
     def __init__(self, parameters, validating=True):
         self.parameters, self.validating = parameters, validating
-        self.refuse_nul()
         self.headers = getattr(parameters, 'headers', None) or {}
         for name, attribute in TEXTS.items():
             setattr(self, attribute, self.text(name))
@@ -120,22 +118,6 @@ class TxParameters:  # pylint: disable=too-many-instance-attributes
             canonical_and_version(value, 'default-valueset-version')
             for value in parameters.getlist('default-valueset-version'))
         self.display_language = self.languages_of(self.text('displayLanguage'))
-
-    def refuse_nul(self):
-        """No text the database may be asked for has a NUL character (percent-encoded or not), which it takes none of.
-        A code with one is left as it is: it's a code nothing defines."""
-        for name, value in self.given():
-            texts = [value]
-            if name.lower().endswith('code'):
-                continue
-            if name.lower().endswith('coding') and isinstance(value, str):  # system|code
-                texts = [value.partition('|')[0]] if '|' in value else []
-            elif isinstance(value, dict):  # a Coding, or a CodeableConcept's
-                codings = value.get('coding') if isinstance(value.get('coding'), list) else [value]
-                texts = [coding.get(part) for coding in codings if isinstance(coding, dict)
-                         for part in ('system', 'version')]
-            if any(isinstance(text, str) and '\x00' in unquote(text) for text in texts):
-                raise ParameterError(f"'{name}' has a NUL character (U+0000), which FHIR does not allow.", name)
 
     # --- reading one input ---
     def text(self, name):

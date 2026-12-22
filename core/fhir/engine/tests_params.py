@@ -28,19 +28,6 @@ def language_value_set(display_language=None, language=None):
     return value_set
 
 
-class NulTest(unittest.TestCase):
-    def test_a_nul_character_is_refused_but_in_a_code(self):
-        for name, value in (('version', '1\x00'), ('url', 'http://x|%00'), ('system-version', f'{SIMPLE}|\x00'),
-                            ('coding', {'code': 'a', 'system': SIMPLE, 'version': '\x00'}), ('coding', 'x\x00|a'),
-                            ('codeableConcept', {'coding': [{'code': 'a'}, {'code': 'b', 'system': '\x00'}]})):
-            with self.subTest(name, value=value), self.assertRaises(ParameterError) as raised:
-                inputs((name, value))
-            self.assertEqual(raised.exception.name, name)
-        for name, value in (('code', 'a\x00'), ('coding', {'code': 'a\x00', 'system': SIMPLE}), ('coding', 'x|a\x00')):
-            with self.subTest(name, value=value):
-                inputs((name, value))
-
-
 class InputsTest(unittest.TestCase):
     def test_what_is_validated(self):
         coding = {'system': SIMPLE, 'code': 'code1', 'display': 'Display 1'}

@@ -114,6 +114,10 @@ class LimitsTest(unittest.TestCase):
             'include': [{'system': SIMPLE, 'concept': [{'code': 'a'}, {'code': 'b'}]}, {'system': SIMPLE}],
             'exclude': [{'system': SIMPLE, 'concept': [{'code': 'c'}]}]}), 3)
 
+    def test_a_value_set_s_expansion_counts(self):
+        self.assert_counts(value_set(expansion={'contains': [
+            {'code': 'a', 'contains': [{'code': 'b'}, {'code': 'c'}]}, {'code': 'd'}]}), 4)
+
     def test_a_concept_map_s_mappings_count(self):
         self.assert_counts({'resourceType': 'ConceptMap', 'group': [
             {'element': [{'code': 'a', 'target': [{'code': 'x'}]}, {'code': 'b', 'noMap': True}]},
@@ -367,6 +371,10 @@ class RequestResourcesTest(unittest.TestCase):
                  'ConceptMap.group[0].unmapped.code'),
                 (value_set(compose={'include': [{'filter': [{'property': 'p', '_op': {'extension': 5}}]}]}),
                  'ValueSet.compose.include[0].filter[0]._op.extension'),
+                (listed(designation=[{'value': 'x', 'additionalUse': 5}]),
+                 'ValueSet.compose.include[0].concept[0].designation[0].additionalUse'),
+                (value_set(expansion={'contains': [{'contains': [{'extension': 5}]}]}),
+                 'ValueSet.expansion.contains[0].contains[0].extension'),
                 ({'resourceType': 'ConceptMap', 'sourceScopeUri': 5}, 'ConceptMap.sourceScopeUri'),
                 ({'resourceType': 'ConceptMap', 'group': [{'unmapped': {'extension': ['x']}}]},
                  'ConceptMap.group[0].unmapped.extension[0]')):
