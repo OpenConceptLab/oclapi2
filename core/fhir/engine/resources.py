@@ -362,6 +362,14 @@ def check_limits(resources, resource_limit, concept_limit, tick=no_check):
                                        'many to process.')
 
 
+def check_inline_types(given):
+    """An inline valueSet or codeSystem is of that type, which decides how it's counted and checked."""
+    for name, value in given:
+        holds = INLINE_TYPES.get(name)
+        if holds and isinstance(value, dict) and value.get('resourceType') not in (None, holds):
+            raise ResourceError(f'{name} must be a {holds} resource.', expression=name)
+
+
 # --- the resources ---
 class TxResource:
     """A carried terminology resource, read as R5 (or a FHIR built-in, or one OCL presents to the engine)."""
@@ -433,10 +441,7 @@ class RequestResources:
         """What a request carries, read as R5 and checked, within the limits, which are checked before any of it is
         read; `check_time` raises once the request is out of time."""
         given = [(name, value) for name, value in parameters.items if name in RESOURCE_INPUTS]
-        for name, value in given:
-            holds = INLINE_TYPES.get(name)
-            if holds and isinstance(value, dict) and value.get('resourceType') not in (None, holds):
-                raise ResourceError(f'{name} must be a {holds} resource.', expression=name)
+        check_inline_types(given)
         tick = every(check_time)
         check_limits([value for _, value in given], resource_limit, concept_limit, tick)
         found, inline, index = [], {}, 0
