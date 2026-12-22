@@ -423,5 +423,33 @@ class AbsoluteUrlTest(unittest.TestCase):
                 self.assertEqual(is_absolute_url(url), expected)
 
 
+class ContainedAndOddTest(unittest.TestCase):
+    """What a resource contains is checked and found as the resource itself is; an odd element is left for the check to
+    name, never read"""
+
+    def test_what_is_not_a_contained_resource_is_named(self):
+        for contained, where in (({}, 'ValueSet.contained'), (['text'], 'ValueSet.contained[0]'),
+                                 ([value_set(), {'id': 'a'}], 'ValueSet.contained[1]')):
+            with self.subTest(contained=contained), self.assertRaises(ResourceError) as raised:
+                check_resource(value_set(contained=contained), 'tx-resource')
+            self.assertEqual(raised.exception.expression, where)
+
+    def test_a_contained_value_set_is_found_from_those_it_contains(self):
+        inner = {'resourceType': 'ValueSet', 'id': 'inner', 'status': 'active'}
+        outer = TxResource(value_set(contained=[{'resourceType': 'CodeSystem', 'id': 'other'}, inner]))
+        self.assertEqual(outer.contained('#inner').data, inner)
+        self.assertEqual(outer.contained('#inner').contained('#inner').data, inner)  # through its container
+        for reference in ('#other', '#none', 'inner', None):
+            with self.subTest(reference=reference):
+                self.assertIsNone(outer.contained(reference))
+
+    def test_only_the_extension_an_r5_element_is_read_from_is_taken(self):
+        kept = {'url': 'http://example.org/other', 'valueCode': 'x'}
+        shaped = r5_shaped(value_set(compose={
+            'extension': [kept, {'url': EXT_COMPOSE_PROPERTY, 'valueString': 'definition'}], 'include': ['text']}))
+        self.assertEqual(shaped['compose'], {'extension': [kept], 'property': ['definition'], 'include': ['text']})
+        self.assertEqual(r5_shaped(code_system(concepts=['text']))['concept'], ['text'])
+
+
 if __name__ == '__main__':
     unittest.main()

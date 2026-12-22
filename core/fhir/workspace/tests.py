@@ -660,6 +660,26 @@ class LoaderTest(WorkspaceTestMixin, OCLTestCase):
                          {'property': 'concept', 'op': 'is-a', 'value': 'root'}]})]
         self.assertEqual({code for _, _, code in self.members(*resources)}, {'root', 'leaf'})
 
+    def test_hierarchy_by_the_child_property(self):
+        """A child nobody defines adds nothing"""
+        url = f'{TEST}/CodeSystem/h'
+        resources = [code_system(url, [
+            {'code': 'a', 'property': [{'code': 'child', 'valueCode': 'b'}, {'code': 'child', 'valueCode': 'none'}]},
+            {'code': 'b', 'property': [{'code': 'child', 'valueCoding': {'code': 'c'}}]}, 'c'],
+            version='1'), value_set(f'{TEST}/ValueSet/v', {'system': url, 'filter': [
+                {'property': 'concept', 'op': 'is-a', 'value': 'a'}]})]
+        self.assertEqual({code for _, _, code in self.members(*resources)}, {'a', 'b', 'c'})
+
+    def test_a_property_value_and_a_reference_s_canonical_as_ocl_keeps_them(self):
+        for value, text in (({'code': 'a'}, 'a'), (True, 'true'), (False, 'false'), (2.0, '2'), (2.5, '2.5'),
+                            ('x', 'x'), (None, None)):
+            with self.subTest(value=value):
+                self.assertEqual(workspace_loader.value_text(value), text)
+        url = f'{TEST}/ValueSet/v'
+        for entry in (url, f'{url}|1.0', None):  # nothing to encode
+            with self.subTest(entry=entry):
+                self.assertEqual(workspace_loader.stored_canonical(entry), entry)
+
     def test_contained_value_sets_are_found_from_their_container(self):
         url = f'{TEST}/CodeSystem/c'
         outer = value_set(f'{TEST}/ValueSet/outer', {'valueSet': ['#inner']}, contained=[
