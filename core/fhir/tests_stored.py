@@ -816,6 +816,59 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
                 self.assertIn('version-error', str(response.data))
                 self.assertIn('VALUESET_VERSION_CHECK', str(response.data))
 
+    def test_a_member_of_a_code_system_the_caller_is_not_shown_leaves_no_trace(self):  # pylint: disable=too-many-locals
+        """A public collection imports one whose members include a private source's: at MOH's base, its member is
+        shown them through the import, in $expand, $validate-code and a $translate scope; anyone else isn't. Read as
+        stored, or evaluated again at request time (its stored expansion recorded reading the other)"""
+        urls = {name: f'http://example.org/fhir/ValueSet/moh-{name}' for name in ('inner', 'outer')}
+        versions = {}
+        for name, url in urls.items():
+            collection(self.moh, f'moh-{name}', canonical_url=url)
+            versions[name] = collection(self.moh, f'moh-{name}', 'v1', released=True, canonical_url=url)
+        CollectionReference(collection=versions['outer'], expression=urls['inner'], valueset=[urls['inner']]).save()
+        members = [self.v1_rows['code1'], self.private_v1.concepts.get(mnemonic='p1')]
+        for name, version in versions.items():
+            expansion = ExpansionFactory(mnemonic=f'autoexpand-moh-{name}', collection_version=version)
+            expansion.concepts.add(*members)
+            version.expansion_uri = expansion.uri
+            version.save()
+        importing = self.importing(urls['outer'])
+        concept_map = {'resourceType': 'ConceptMap', 'url': 'http://example.org/fhir/ConceptMap/scoped', 'version': '1',
+                       'status': 'active', 'sourceScopeUri': IMPORTING, 'group': [{
+                           'source': PRIVATE, 'target': SIMPLE,
+                           'element': [{'code': 'p1', 'target': [{'code': 'code2', 'relationship': 'equivalent'}]}]}]}
+
+        def call(user, resource, operation, parameters):
+            return self.client_for(user).post(f'/orgs/MOH/{resource}/{operation}', {
+                'resourceType': 'Parameters', 'parameter': parameters}, format='json')
+
+        callers = ((None, False), (self.moh_member, True))
+        cases = [(again, user, shown) for again in (False, True) for user, shown in callers]
+        for again, user, shown in cases:
+            if again:
+                Expansion.objects.get(uri=versions['outer'].expansion_uri).evaluated_collection_versions.add(
+                    versions['inner'])
+            with self.subTest(evaluated_again=again, member=shown):
+                expanded = call(user, 'ValueSet', '$expand', [
+                    {'name': 'url', 'valueUri': IMPORTING}, {'name': 'tx-resource', 'resource': importing}])
+                self.assertEqual(expanded.status_code, 200, expanded.data)
+                self.assertEqual(sorted(item['code'] for item in expanded.data['expansion']['contains']),
+                                 ['code1', 'p1'] if shown else ['code1'])
+                self.assertEqual(PRIVATE in str(expanded.data), shown)
+                validated = call(user, 'ValueSet', '$validate-code', [
+                    {'name': 'url', 'valueUri': IMPORTING}, {'name': 'tx-resource', 'resource': importing},
+                    {'name': 'system', 'valueUri': PRIVATE}, {'name': 'code', 'valueCode': 'p1'}])
+                self.assertEqual(validated.status_code, 200, validated.data)
+                self.assertEqual(next(item['valueBoolean'] for item in validated.data['parameter']
+                                      if item['name'] == 'result'), shown)
+                translated = call(user, 'ConceptMap', '$translate', [
+                    {'name': 'url', 'valueUri': concept_map['url']}, {'name': 'system', 'valueUri': PRIVATE},
+                    {'name': 'code', 'valueCode': 'p1'}, {'name': 'tx-resource', 'resource': concept_map},
+                    {'name': 'tx-resource', 'resource': importing}])
+                self.assertEqual(translated.status_code, 200, translated.data)
+                self.assertEqual('code2' in str([item for item in translated.data['parameter']
+                                                 if item['name'] == 'match']), shown)
+
     def test_an_import_evaluated_again_whose_lock_the_caller_is_not_shown_leaves_no_trace(self):
         """It read another value set, so OCL evaluates it again, and locked its reference to OTHER to a release the
         caller isn't shown: that reference finds nothing, answered as not found and leaving no trace, as stored
