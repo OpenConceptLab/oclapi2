@@ -4,6 +4,7 @@ system (core.fhir.engine.api.CodeSystemProvider), and the engine requests that u
 stored code system, and CodeSystem $validate-code of a codeableConcept with several codings.
 OpenConceptLab/ocl_online#452.
 """
+import time
 from unittest.mock import patch
 
 from django.test import override_settings
@@ -13,25 +14,21 @@ from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
 from core.fhir.engine import api
-from core.fhir.engine.context import StoredContent
+from core.fhir.engine.context import StoredContent, StoredRepository, TxContext
+from core.fhir.engine.outcome import Issue
+from core.fhir.engine.params import TxParameters
+from core.fhir.engine.resources import RequestResources
+from core.fhir.parameters import FhirParameters
 from core.fhir.resolve import FhirResolver
 from core.fhir.stored import StoredCodeSystemProvider, StoredValueSet, release_of, stored_code_system_provider
-from core.fhir.tests_ops_hierarchy import HierarchyCorpusMixin, PROPERTIES, SIMPLE
-from core.fhir.tests_search import source
-
-VS = 'http://example.org/fhir/ValueSet/simple-two'
-CARRIED = 'http://example.org/fhir/CodeSystem/carried'
+from core.fhir.tests_ops_hierarchy import HierarchyCorpusMixin, OTHER, PROPERTIES, SIMPLE, release
+from core.collections.models import Expansion
+from core.collections.tests.factories import ExpansionFactory
+from core.fhir.tests_search import collection, source
 
 
 def codes(provider, concepts):
     return [provider.code(concept) for concept in concepts]
-
-
-def used_code_systems(response):
-    """The code system versions an $expand says it used (its used-codesystem parameters): where a member's release is
-    named when its entry names no version."""
-    return [item['valueUri'] for item in response.data['expansion'].get('parameter', [])
-            if item['name'] == 'used-codesystem']
 
 
 @override_settings(FHIR_TX_TIME_LIMIT_MS=600000)  # one provider serves a whole test here; a request's is its own
@@ -105,6 +102,12 @@ class StoredProviderTest(HierarchyCorpusMixin, OCLTestCase):
         with patch('core.fhir.stored.CHUNK', 3):  # read lazily, a chunk at a time, every code once
             self.assertEqual(sorted(codes(provider, provider.iterate_all())), sorted(self.v1_rows))
 
+    def test_a_walk_past_the_request_s_deadline_is_too_costly(self):
+        provider = StoredCodeSystemProvider(self.v1, FhirResolver({}, None), SIMPLE, deadline=time.monotonic() - 1)
+        with self.assertRaises(Issue) as raised:
+            list(provider.iterate_all())
+        self.assertEqual((raised.exception.tx_issue_type, raised.exception.status), ('too-costly', 422))
+
     def test_a_supplement_or_an_ocl_path_is_left_to_the_stored_path(self):
         """The factory declines them."""
         resolver = FhirResolver({}, None)
@@ -157,3 +160,92 @@ class StoredProviderTest(HierarchyCorpusMixin, OCLTestCase):
 
 STORED_VS = 'http://example.org/fhir/ValueSet/stored-two'
 IMPORTING = 'http://example.org/fhir/ValueSet/importing'
+
+
+@override_settings(FHIR_TX_TIME_LIMIT_MS=600000)  # no test depends on how loaded the machine is
+class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
+    """A value set OCL stores (a collection version), as an engine value set imports it: membership one code at a time
+    from its stored expansion, and its stored expansion read into the engine's, bounded."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.two = collection(cls.hl7, 'two', canonical_url=STORED_VS)
+        cls.two_v1 = collection(cls.hl7, 'two', 'v1', released=True, canonical_url=STORED_VS)
+        expansion = ExpansionFactory(mnemonic='autoexpand-v1', collection_version=cls.two_v1)
+        expansion.concepts.add(cls.v2_rows['code2'], cls.v2_rows['code2a'], cls.v2_rows['retired'])
+        cls.two_v1.expansion_uri = expansion.uri
+        cls.two_v1.save()
+        cls.bare = collection(cls.hl7, 'bare', canonical_url='http://example.org/fhir/ValueSet/bare')
+        cls.bare_v1 = collection(cls.hl7, 'bare', 'v1', released=True,
+                                 canonical_url='http://example.org/fhir/ValueSet/bare')
+
+    @staticmethod
+    def importing(url=STORED_VS):
+        return {'resourceType': 'ValueSet', 'url': IMPORTING, 'version': '1', 'status': 'active',
+                'compose': {'include': [{'valueSet': [url]}]}}
+
+    def post(self, operation, parameters):  # pylint: disable=arguments-differ
+        return self.client_for().post(f'/fhir/ValueSet/{operation}',
+                                      {'resourceType': 'Parameters', 'parameter': parameters}, format='json')
+
+    def validate(self, code, url=STORED_VS):
+        response = self.post('$validate-code', [
+            {'name': 'url', 'valueUri': IMPORTING}, {'name': 'system', 'valueUri': SIMPLE},
+            {'name': 'code', 'valueCode': code}, {'name': 'tx-resource', 'resource': self.importing(url)}])
+        self.assertEqual(response.status_code, 200, response.data)
+        return {item['name']: next(value for key, value in item.items() if key != 'name')
+                for item in response.data['parameter'] if item['name'] != 'issues'}
+
+    @staticmethod
+    def context():
+        return TxContext(RequestResources(), TxParameters(FhirParameters()), StoredContent(FhirResolver({}, None)),
+                         600000, 1000, 10000)
+
+    def test_the_stored_value_set(self):
+        stored = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
+        self.assertEqual((stored.url(), stored.version(), stored.status()),
+                         (STORED_VS, 'v1', {'status': 'active', 'standards_status': None, 'experimental': False}))
+        self.assertEqual(stored.systems_for_code('code2'), [SIMPLE])
+        self.assertEqual(stored.systems_for_code('code1'), [])
+        (provider, concept, _), = stored.members(SIMPLE, 'code2a')
+        self.assertEqual((provider.code(concept), provider.version(), provider.display(concept)),
+                         ('code2a', 'v2', 'Display code2a'))
+        self.assertEqual(stored.members(SIMPLE, 'code1'), [])
+
+    def test_whether_it_holds_a_code_system(self):
+        """By the canonical of the repository, or of a release the caller is shown; none without a stored expansion"""
+        stored = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
+        self.assertTrue(stored.holds_system(SIMPLE))
+        self.assertFalse(stored.holds_system(OTHER))
+        bare = StoredValueSet(StoredRepository(self.bare_v1, None), self.context())
+        self.assertEqual((bare.holds_system(SIMPLE), bare.systems_for_code('code2')), (False, []))
+        self.assertEqual(bare.url(), 'http://example.org/fhir/ValueSet/bare')
+
+    def test_a_member_s_version_is_the_release_it_is_reported_in(self):
+        """As the stored expansion reports it: a member only HEAD holds has none."""
+        stored = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
+        (_, _, version), = stored.members(SIMPLE, 'code2a')
+        self.assertEqual(version, 'v2')
+        head_only = ConceptFactory(parent=self.simple, mnemonic='headonly')
+        Expansion.objects.get(uri=self.two_v1.expansion_uri).concepts.add(head_only)
+        (_, concept, version), = stored.members(SIMPLE, 'headonly')
+        self.assertEqual((concept.mnemonic, version), ('headonly', None))
+
+    def test_a_code_s_system_is_its_release_s_canonical(self):
+        """Inferring a coding's system reads the release each member is reported in, as the stored expansion does."""
+        then = source(self.hl7, 'renamed', canonical_url='http://example.org/fhir/CodeSystem/now')
+        then_v1 = source(self.hl7, 'renamed', 'v1', released=True,
+                         canonical_url='http://example.org/fhir/CodeSystem/then')
+        row = release(then_v1, [ConceptFactory(parent=then, mnemonic='moved')], {})['moved']
+        Expansion.objects.get(uri=self.two_v1.expansion_uri).concepts.add(row)
+        stored = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
+        self.assertEqual(stored.systems_for_code('moved'), ['http://example.org/fhir/CodeSystem/then'])
+
+    def test_a_code_s_system_is_inferred_from_an_expansion_that_cannot_be_served(self):
+        """An expansion that names an unresolved reference can't be expanded, but its members are still members."""
+        Expansion.objects.filter(uri=self.two_v1.expansion_uri).update(
+            unresolved_repo_versions=[{'url': 'http://example.org/fhir/CodeSystem/gone', 'version': '1'}])
+        stored = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
+        self.assertEqual(stored.systems_for_code('code2a'), [SIMPLE])
+        self.assertEqual(len(stored.members(SIMPLE, 'code2a')), 1)

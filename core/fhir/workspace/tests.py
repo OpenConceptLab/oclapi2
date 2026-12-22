@@ -8,8 +8,9 @@ from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from mock import patch
 
+from core.collections.constants import REFERENCE_VALUESET_LOOP
 from core.collections.evaluation import EvaluationTooCostly, EvaluationUnavailable, LINK_SEQUENCE_TABLES
-from core.collections.models import Collection
+from core.collections.models import Collection, Expansion
 from core.collections.tests.factories import ExpansionFactory, OrganizationCollectionFactory
 from core.collections.tests.tests_evaluation import row_counts
 from core.common.constants import ACCESS_TYPE_NONE, HEAD
@@ -362,6 +363,83 @@ class WorkspaceStoredValueSetTest(WorkspaceTestMixin, OCLTestCase):
         second = value_set(f'{TEST}/ValueSet/b', {'valueSet': [f'{TEST}/ValueSet/a']}, version='1')
         self.assertEqual(self.members(code_system(url, ['x'], version='1'), second, first, parameters={
             'default-valueset-version': [f'{TEST}/ValueSet/b|1']}), {(url, '1', 'x')})
+
+
+class WorkspaceOwnContentTest(WorkspaceTestMixin, OCLTestCase):
+    """What a request's own content decides: whether a canonical is its own, a code spelled as its code system spells
+    it, one include evaluated alone, and an import that leads back to its value set"""
+
+    def setUp(self):
+        super().setUp()
+        set_toggle(URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE, False)  # as in production
+
+    def test_a_canonical_of_its_own_or_of_ocl_s(self):
+        carried_url, stored_url, supplement = (f'{TEST}/CodeSystem/{name}' for name in ('own', 'stored', 'supplement'))
+        release(stored_url, ['s1'])
+        with self.workspace(
+                code_system(carried_url, ['a'], version='1'),
+                code_system(supplement, ['a'], content='supplement', supplements=carried_url)).open() as workspace:
+            for url, own in ((carried_url, True), (stored_url, False), (supplement, False), (GENDER, True),
+                             (f'{TEST}/CodeSystem/none', False), ('', False), (None, False)):
+                with self.subTest(url=url):
+                    self.assertEqual(workspace.has_own(Source, url), own)
+            self.assertFalse(workspace.has_own(Collection, carried_url))
+
+    def test_a_built_in_ocl_stores_a_copy_of_is_not_its_own(self):
+        release(GENDER, ['stored-gender'])
+        with self.workspace().open() as workspace:
+            self.assertFalse(workspace.has_own(Source, GENDER))
+
+    def test_codes_are_spelled_as_a_carried_code_system_that_ignores_case_spells_them(self):
+        url = f'{TEST}/CodeSystem/folding'
+        folding = code_system(url, ['Straße', 'Weg', 'Platz'], version='1', caseSensitive=False)
+        for include, codes in (
+                ({'concept': [{'code': 'STRASSE'}, {'code': 'weg'}]}, {'Straße', 'Weg'}),
+                ({'filter': [{'property': 'concept', 'op': 'in', 'value': 'STRASSE,weg'}]}, {'Straße', 'Weg'}),
+                ({'filter': [{'property': 'concept', 'op': 'not-in', 'value': 'STRASSE'}]}, {'Weg', 'Platz'}),
+                ({'filter': [{'property': 'concept', 'op': '=', 'value': 'STRASSE'}]}, {'Straße'})):
+            with self.subTest(include=include):
+                members = self.members(folding, value_set(f'{TEST}/ValueSet/v', {'system': url, **include}))
+                self.assertEqual({code for _, _, code in members}, codes)
+
+    def test_one_include_evaluated_alone_for_the_codes_asked_about(self):
+        url = f'{TEST}/CodeSystem/c'
+        both = value_set(f'{TEST}/ValueSet/v', {'system': url, 'version': '1'}, {'system': url, 'version': '2'},
+                         excludes=[{'system': url, 'version': '1', 'concept': [{'code': 'b'}]}])
+        with self.workspace(code_system(url, ['a', 'b', 'c'], version='1'), code_system(url, ['a', 'd'], version='2'),
+                            both).open() as workspace:
+            version = workspace.version_loaded(self.target(workspace, both['url']))
+            first = both['compose']['include'][0]
+
+            def selected(codes, references, **more):
+                return {row[1:] for row in workspace.members(workspace.evaluate(version, references, codes, **more))}
+            self.assertEqual(selected({'a', 'b'}, workspace.item_references(version, first)), {('1', 'a')})
+            self.assertEqual(selected({'a', 'b'}, workspace.item_references(version, first), exclusions=False),
+                             {('1', 'a'), ('1', 'b')})
+            self.assertEqual(selected({'a', 'd'}, workspace.item_references(version, first, at_version='2')),
+                             {('2', 'a'), ('2', 'd')})
+
+    def test_one_include_evaluated_without_its_imports(self):
+        url, listed = f'{TEST}/CodeSystem/c', value_set(f'{TEST}/ValueSet/listed', {
+            'system': f'{TEST}/CodeSystem/c', 'concept': [{'code': 'a'}]})
+        outer = value_set(f'{TEST}/ValueSet/outer', {'system': url, 'valueSet': [listed['url']]})
+        with self.workspace(code_system(url, ['a', 'b'], version='1'), listed, outer).open() as workspace:
+            version, item = workspace.version_loaded(
+                self.target(workspace, outer['url'])), outer['compose']['include'][0]
+            for imports, codes in ((True, {'a'}), (False, {'a', 'b'})):
+                with self.subTest(imports=imports):
+                    expansion = workspace.evaluate(
+                        version, workspace.item_references(version, item, imports=imports), {'a', 'b'})
+                    self.assertEqual({code for _, _, code in workspace.members(expansion)}, codes)
+
+    def test_a_loop_among_the_value_sets_an_expansion_imports_is_invalid(self):
+        url = f'{TEST}/ValueSet/loop'
+        Workspace.refuse_loops(Expansion(unresolved_repo_versions=[
+            {'type': 'reference.valueset', 'reason': 'other', 'url': url}]))
+        with self.assertRaises(WorkspaceInvalid) as raised:
+            Workspace.refuse_loops(Expansion(unresolved_repo_versions=[
+                {'type': 'reference.valueset', 'reason': REFERENCE_VALUESET_LOOP, 'url': url}]))
+        self.assertEqual(raised.exception.value_set, url)
 
 
 class FhirResolutionVersionRulesTest(OCLTestCase):
