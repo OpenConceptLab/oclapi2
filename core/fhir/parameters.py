@@ -110,6 +110,13 @@ class FhirParameters:
             raise outcomes.InvalidError(f"'{name}' must be text.", expression=name)
         return value
 
+    def texts(self, name):
+        """Every value of a repeating text input, empty ones left out; one that isn't text is a 400."""
+        values = [value for value in self.getlist(name) if value not in (None, '')]
+        if not all(isinstance(value, str) for value in values):
+            raise outcomes.InvalidError(f"'{name}' must be text.", expression=name)
+        return values
+
     def required_text(self, name, message):
         """A text input the operation needs: absent or empty, a 400 with `message`."""
         value = self.text(name)

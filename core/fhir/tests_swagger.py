@@ -23,7 +23,8 @@ from core.urls import api_info
 
 BASES = ('/fhir', '/orgs/{org}', '/users/{user}')
 OPERATIONS = {
-    'CodeSystem': ('/$lookup', '/{id}/$lookup', '/$validate-code', '/{id}/$validate-code'),
+    'CodeSystem': ('/$lookup', '/{id}/$lookup', '/$subsumes', '/{id}/$subsumes', '/$validate-code',
+                   '/{id}/$validate-code'),
     'ValueSet': ('/$validate-code', '/{id}/$validate-code', '/$expand', '/{id}/$expand'),
     'ConceptMap': ('/$translate',),
 }
@@ -61,7 +62,7 @@ class FhirSwaggerTest(SimpleTestCase):
     def test_exact_operations_and_routed_methods(self):
         actual, expected = operations_in(self.schema), expected_operations()
         self.assertEqual(set(actual), set(expected))
-        self.assertEqual(len(actual), 78)
+        self.assertEqual(len(actual), 90)
         identifiers = []
         for (method, path), operation in actual.items():
             self.assertFalse(path.endswith('/'), path)
@@ -96,7 +97,8 @@ class FhirSwaggerTest(SimpleTestCase):
 
     def test_operation_parameters_and_bodies(self):
         expected = {
-            'CodeSystem/$lookup': {'system', 'version', 'code', 'coding', 'displayLanguage'},
+            'CodeSystem/$lookup': {'system', 'version', 'code', 'coding', 'displayLanguage', 'property'},
+            'CodeSystem/$subsumes': {'system', 'version', 'codeA', 'codingA', 'codeB', 'codingB'},
             'CodeSystem/$validate-code': {'url', 'version', 'code', 'coding', 'display', 'displayLanguage'},
             'ValueSet/$validate-code': {
                 'url', 'valueSetVersion', 'system', 'systemVersion', 'code', 'coding', 'display', 'displayLanguage'},
@@ -115,6 +117,9 @@ class FhirSwaggerTest(SimpleTestCase):
                     query = {p['name']: p for p in parameters if p['in'] == 'query'}
                     self.assertEqual(set(query), names | {'_format'})
                     self.assertTrue(all('type' in parameter for parameter in query.values()))
+                    if 'property' in query:  # repeated, as FHIR's 0..* property
+                        self.assertEqual((query['property']['type'], query['property']['collectionFormat']),
+                                         ('array', 'multi'))
                     bodies = [p for p in parameters if p['in'] == 'body']
                     self.assertEqual(len(bodies), int(method == 'post'))
                     if bodies:
