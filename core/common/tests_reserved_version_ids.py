@@ -18,6 +18,8 @@ from core.users.models import UserProfile
 from core.users.tests.factories import UserProfileFactory
 
 
+@patch('core.sources.models.index_source_concepts', Mock(__name__='index_source_concepts'))
+@patch('core.sources.models.index_source_mappings', Mock(__name__='index_source_mappings'))
 class ReservedVersionIdsTest(OCLAPITestCase):
     def setUp(self):
         super().setUp()
