@@ -309,6 +309,8 @@ class RequestResourcesTest(unittest.TestCase):
                 (listed(extension=5), 'ValueSet.compose.include[0].concept[0].extension'),
                 (listed(extension=[{'url': 'http://x', 'valueCode': ['a']}]),
                  'ValueSet.compose.include[0].concept[0].extension[0].valueCode'),
+                (code_system(extension=[{'url': 'http://x', 'valueBoolean': 'maybe'}]),
+                 'CodeSystem.extension[0].valueBoolean'),
                 (listed(designation=[{'value': 'x', 'extension': ['x']}]),
                  'ValueSet.compose.include[0].concept[0].designation[0].extension[0]'),
                 (code_system(concepts=[{'code': 'a', 'extension': ['x']}]), 'CodeSystem.concept[0].extension[0]'),
