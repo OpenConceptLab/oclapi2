@@ -46,8 +46,8 @@ def entry_parameters(entry, shared, headers):
 def check_batch_resources(parameters, entries, deadline):
     """
     The terminology resources the whole batch carries (the shared ones once, then each entry's) within the limits; a
-    malformed entry is left to its own answer (what can be counted of what it carries counts). False when the deadline passes first: each
-    entry is then answered too-costly.
+    malformed entry is left to its own answer (what can be counted of what it carries counts). False when the deadline
+    passes first: each entry is then answered too-costly.
     """
     resources = carried(parameters)
     for entry in entries:
