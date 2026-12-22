@@ -172,7 +172,7 @@ def items(spec):
     return {'items': spec}
 
 
-EXTENSIONS = items(fields({'url': CODE, 'valueCode': STRING}, required=('url',)))
+EXTENSIONS = items(fields({'url': CODE, 'valueCode': STRING, 'valueBoolean': BOOLEAN}, required=('url',)))
 DESIGNATION = fields({'language': STRING, 'use': OBJECT, 'value': STRING, 'extension': EXTENSIONS}, required=('value',))
 PROPERTY_VALUE = 'a property value'  # a code and exactly one value[x]
 CONCEPT = fields({'code': CODE, 'display': STRING, 'definition': STRING, 'designation': items(DESIGNATION),
