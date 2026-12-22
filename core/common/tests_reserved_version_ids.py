@@ -81,6 +81,20 @@ class ReservedVersionIdsTest(OCLAPITestCase):
             version.refresh_from_db()
             self.assertEqual(version.version, 'v2')
 
+    def test_an_edit_cannot_change_a_version_id(self):
+        for factory, repo in ((OrganizationCollectionFactory, self.collection),
+                              (OrganizationSourceFactory, self.source)):
+            version = factory(
+                mnemonic=repo.mnemonic, organization=repo.organization, version='v1', created_by=self.admin,
+                updated_by=self.admin)
+            for method in ('put', 'patch'):
+                for body in ({'id': 'v2'}, {'version': 'v3'}):
+                    with self.subTest(f'{repo.resource_type} {method} {body}'):
+                        response = getattr(self.client, method)(
+                            version.uri, body, format='json', HTTP_AUTHORIZATION=f'Token {self.token}')
+                        version.refresh_from_db()
+                        self.assertEqual((response.status_code, version.version), (400, 'v1'), response.data)
+
     def test_an_edit_cannot_make_head_a_version_with_a_reserved_id(self):
         for repo in (self.collection, self.source):
             with self.subTest(repo.resource_type):
