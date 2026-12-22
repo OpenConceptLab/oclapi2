@@ -4,6 +4,7 @@ import logging
 from collections import Counter
 from functools import reduce
 from operator import or_
+import threading
 import time
 from contextlib import nullcontext
 
@@ -239,6 +240,34 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def post_default_expansion_switch(self):
         self.update_children_counts()
         Expansion.queue_reference_results_refresh(self.id)
+
+    # (commit hook list, {(version id, 'concepts' or 'mappings')}) of the recounts queued in this thread's transaction
+    _queued_recounts = threading.local()
+
+    @classmethod
+    def recount_on_commit(cls, version_ids, resource_type):
+        """Recounts these versions' concepts or mappings once the transaction commits, each once however many deletes
+        in it ask, as a purge hard-deletes its members one by one. Django swaps its hook list on commit and rollback"""
+        if not version_ids:
+            return
+        keys = {(version_id, resource_type) for version_id in version_ids}
+        hooks = transaction.get_connection().run_on_commit
+        queued = getattr(cls._queued_recounts, 'value', None)
+        if queued and queued[0] is hooks:
+            queued[1].update(keys)
+            return
+        cls._queued_recounts.value = (hooks, keys)
+        transaction.on_commit(lambda: cls.recount_queued(keys), robust=True)
+
+    @classmethod
+    def recount_queued(cls, keys):
+        queued = getattr(cls._queued_recounts, 'value', None)
+        if queued and queued[1] is keys:
+            cls._queued_recounts.value = None
+        versions = cls.objects.in_bulk({version_id for version_id, _ in keys})
+        for version_id, resource_type in sorted(keys):
+            if version_id in versions:
+                getattr(versions[version_id], f'update_{resource_type}_count')()
 
     def validate(self, reference):
         max_length = CollectionReference._meta.get_field('version').max_length  # pylint: disable=protected-access
@@ -6368,18 +6397,18 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     def before_members_delete(cls, resource_type, member_ids):
         """Expansions holding these concepts or mappings, before a hard delete takes the membership rows. Returns what
         to run once the delete has run: mark the same expansions again on commit, so a recompute that ran between the
-        mark and the delete isn't left current, and recount the collection versions they're the default of"""
+        mark and the delete isn't left current, and recount on commit the collection versions they're the default of"""
         expansion_ids = list(cls.objects.filter(
             **{f'{resource_type}__id__in': member_ids}).values_list('id', flat=True).distinct())
         cls.mark_health_not_current(expansion_ids)
-        versions = list(Collection.objects.filter(
-            expansion_uri__in=cls.objects.filter(id__in=expansion_ids).values('uri'))) if expansion_ids else []
+        version_ids = list(cls.objects.filter(
+            id__in=expansion_ids, collection_version__expansion_uri=F('uri')
+        ).values_list('collection_version_id', flat=True).distinct()) if expansion_ids else []
 
         def after_delete():
             if expansion_ids:
                 transaction.on_commit(lambda: cls.mark_health_not_current(expansion_ids))
-            for version in versions:
-                getattr(version, f'update_{resource_type}_count')()
+            Collection.recount_on_commit(version_ids, resource_type)
         return after_delete
 
     @classmethod

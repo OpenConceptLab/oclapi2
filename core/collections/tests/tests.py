@@ -4098,6 +4098,49 @@ class TasksTest(OCLTestCase):
         self.assertFalse(Task.objects.filter(id=concepts_apply_async_mock.call_args.kwargs['task_id']).exists())
         self.assertTrue(Task.objects.filter(id=mappings_apply_async_mock.call_args.kwargs['task_id']).exists())
 
+    @patch('core.common.models.get_current_authorized_user', Mock(return_value=None))
+    @patch('core.common.tasks.delete_search_documents.apply_async', Mock())
+    @patch('core.common.tasks.update_source_active_concepts_count.apply_async', Mock())
+    @patch('core.common.tasks.update_collection_active_mappings_count.apply_async')
+    @patch('core.common.tasks.update_collection_active_concepts_count.apply_async')
+    def test_a_purge_recounts_each_collection_version_holding_its_members_once(
+            self, concepts_apply_async_mock, mappings_apply_async_mock):
+        concepts = [ConceptFactory(parent=OrganizationSourceFactory()) for _ in range(3)]
+        holders = []
+        for _ in range(2):
+            collection = OrganizationCollectionFactory()
+            expansion = ExpansionFactory(collection_version=collection)
+            collection.expansion_uri = expansion.uri
+            collection.save()
+            expansion.concepts.add(*concepts)
+            holders.append(collection)
+        ExpansionFactory(collection_version=holders[0]).concepts.add(*concepts)  # not a default: no recount of its own
+
+        with override_settings(TEST_MODE=False), self.captureOnCommitCallbacks(execute=True):
+            Concept.batch_delete(Concept.objects.filter(id__in=[concept.id for concept in concepts]))
+
+        self.assertEqual(
+            sorted(queued.args[0] for queued in concepts_apply_async_mock.call_args_list),
+            sorted((holder.id,) for holder in holders))
+        mappings_apply_async_mock.assert_not_called()
+        self.assertFalse(Concept.objects.filter(id__in=[concept.id for concept in concepts]).exists())
+
+    def test_recount_on_commit_queues_again_after_a_rolled_back_transaction(self):
+        collection = OrganizationCollectionFactory()
+
+        with patch.object(Collection, 'recount_queued') as recount_queued_mock:
+            with self.captureOnCommitCallbacks(execute=True):
+                try:
+                    with transaction.atomic():
+                        Collection.recount_on_commit([collection.id], 'concepts')
+                        raise IntegrityError('rolled back')
+                except IntegrityError:
+                    pass
+                Collection.recount_on_commit([collection.id], 'concepts')
+                Collection.recount_on_commit([collection.id], 'concepts')
+
+        recount_queued_mock.assert_called_once_with({(collection.id, 'concepts')})
+
     def test_update_active_count_takes_its_turn_for_an_id_past_32_bits(self):
         # raises if the lock can't take the id
         self.assertIsNone(update_active_count(Collection, 2 ** 31 + 1, 'active_concepts'))
