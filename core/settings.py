@@ -189,6 +189,11 @@ REST_FRAMEWORK = {
         'core.common.renderers.ZippedJSONRenderer',
         'core.common.renderers.FhirRenderer'
     ),
+    'DEFAULT_PARSER_CLASSES': (
+        'core.common.parsers.JSONObjectParser',
+        'rest_framework.parsers.FormParser',
+        'rest_framework.parsers.MultiPartParser',
+    ),
     'COERCE_DECIMAL_TO_STRING': False,
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'DEFAULT_VERSIONING_CLASS': 'rest_framework.versioning.AcceptHeaderVersioning',
