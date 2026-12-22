@@ -7,6 +7,7 @@ holds itself follows the explicit pin, then the evaluated pin, then the newest h
 agree, with the URL registry off and on.
 """
 import re
+from types import SimpleNamespace
 
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
@@ -16,6 +17,9 @@ from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
+from core.fhir.engine.context import StoredContent, StoredRepository
+from core.fhir.resolve import FhirResolver
+from core.fhir.stored import StoredValueSet
 from core.fhir.tests_operation_bounds import unbounded_expansion_reads
 from core.fhir.tests_ops_lookup import OpsCorpusMixin, name
 from core.fhir.tests_search import collection, source
@@ -109,6 +113,16 @@ class ConceptVersionCases(OpsCorpusMixin):
         for version in ('1', '2'):
             self.assertEqual(self.validated(code='A', systemVersion=version)['result'], True)
         self.assertEqual(self.validated(code='A', systemVersion='3')['result'], False)  # not shown
+
+    def test_a_pin_names_the_releases_that_hold_a_versioned_object_member(self):
+        """As a supplement pins one (StoredValueSet.holds_system)"""
+        provider = StoredValueSet(StoredRepository(self.value_set, DEMO_SET), SimpleNamespace(
+            stored=StoredContent(FhirResolver({}, None)), deadline=None))
+        for canonical in (DEMO, None):
+            Source.objects.filter(id=self.demo_v2.id).update(canonical_url=canonical)
+            with self.subTest(canonical):
+                self.assertEqual([provider.holds_system(DEMO, version) for version in ('2', '3', '4')],
+                                 [True, False, False])
 
     def test_a_coding_expand_returns_validates(self):
         for member in self.expanded()['contains']:
