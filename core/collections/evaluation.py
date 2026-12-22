@@ -125,7 +125,9 @@ class ExpansionEvaluation:
         # (code system version id, collection version id): (the supplements applied, the entries named or declared that
         # applied)
         self.supplement_uses = {}
-        self.found_supplements = {}  # (entry named or declared, viewer id): the supplement version it names, or None
+        # (entry named or declared, namespace): the supplement version it names, or None; who may see it is checked
+        # after, so a viewer's key isn't needed
+        self.found_supplements = {}
         self.own_expansion_ids = set()  # those built under it at request time (Expansion.build_at_request_time)
         self.viewable = {}  # (version class, version id, viewer key): what can_view answered while it's open
         # expansion id: (the version parameters, the codes it's narrowed to) it was built under at request time under it

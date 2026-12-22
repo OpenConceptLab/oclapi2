@@ -23,7 +23,7 @@ from elasticsearch_dsl import Q
 from pydash import get, compact, find
 
 from core.collections.constants import (
-    VERSION_TOO_LONG,
+    VERSION_TOO_LONG, READD_RESERVED_ATTEMPTS,
     COLLECTION_TYPE, REFERENCE_ALREADY_EXISTS, CONCEPT_FULLY_SPECIFIED_NAME_UNIQUE_PER_COLLECTION_AND_LOCALE,
     CONCEPT_PREFERRED_NAME_UNIQUE_PER_COLLECTION_AND_LOCALE, COLLECTION_VERSION_TYPE,
     REFERENCE_TYPE_CHOICES, CONCEPT_REFERENCE_TYPE, MAPPING_REFERENCE_TYPE, SOURCE_MAPPINGS, SOURCE_TO_CONCEPTS,
@@ -4217,13 +4217,36 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             ).union(includes.filter(id__in=ReferencedMapping.objects.filter(
                 reference__in=includes, mapping__versioned_object_id__in=selected['mappings']).values('reference_id'))
             ).order_by('id'), *references.exclude(include=True).order_by('id')], is_adding_all=True, only=only)
-        is_current = not (selected.get('reserved') and ExpansionEvaluation().fhir_rules)
-        while not is_current:
+        if not selected.get('reserved'):
+            return
+        if not ExpansionEvaluation().fhir_rules:
+            self.forget_reserved_codes()
+            return
+        for _ in range(READD_RESERVED_ATTEMPTS):
             given = list(references.order_by('id'))  # in the order they were added, as a build reads them
             self.add_references(list(filter(can_hold, given)), is_adding_all=True, only={
                 'concepts': [], 'mappings': [], 'reserved': True})
             # another edit can have added or removed some meanwhile, and its own task finished first
-            is_current = {reference.id for reference in given} == set(references.values_list('id', flat=True))
+            if {reference.id for reference in given} == set(references.values_list('id', flat=True)):
+                return
+        logger.warning('Expansion %s: its references kept changing while its reserved codes were worked out again, '
+                       'so they may be out of date until it is re-evaluated', self.id)
+        self.mark_health_out_of_date()
+
+    def forget_reserved_codes(self):
+        """
+        A removal's re-add under OCL's own rules (the FHIR rules switched off) of an expansion built under FHIR's: its
+        reserved codes can't be worked out again, so it's no longer one built under them, as an edit under OCL's rules
+        leaves it (MemberVersions.decide). It holds none until it's rebuilt (ReservedMembers.reserves), and its health
+        is out of date
+        """
+        fields = {'reserved_codes': [], 'versions_apart': None, 'built_under_fhir_rules': None}
+        if all(getattr(self, name) in (value, None) for name, value in fields.items()):
+            return
+        for name, value in fields.items():
+            setattr(self, name, value)
+        Expansion.objects.filter(id=self.id).update(**fields)
+        self.mark_health_out_of_date()
 
     @staticmethod
     def save_selected(reference, concepts, mappings, only):
