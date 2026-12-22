@@ -304,7 +304,8 @@ class StoredValueSet:
         expander = self.expander(served=False)
         if expander.expansion is None:
             return False
-        shown = Concept.sources.through.objects.filter(source_id__in=self.resolver.viewable_rows(Source).values('id'))
+        shown = Concept.sources.through.objects.filter(  # (a deleted release is one nobody is shown)
+            source_id__in=self.resolver.viewable_rows(Source).filter(is_active=True).values('id'))
         named = Q(source__canonical_url=url)
         if version:
             unnamed = Q(source__canonical_url__isnull=True) | Q(source__canonical_url='')

@@ -307,6 +307,15 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
                 self.assertEqual(provider.holds_system(SIMPLE, 'v2'), held)
                 self.assertFalse(provider.holds_system(SIMPLE, 'v1'))
 
+    def test_a_deleted_release_is_no_release_a_member_is_in(self):
+        provider = StoredValueSet(StoredRepository(self.two_v1, STORED_VS), self.context())
+        for canonical in (SIMPLE, None):
+            Source.objects.filter(id=self.v2.id).update(canonical_url=canonical, is_active=True)
+            with self.subTest(canonical):
+                self.assertTrue(provider.holds_system(SIMPLE, 'v2'))
+                Source.objects.filter(id=self.v2.id).update(is_active=False)
+                self.assertFalse(provider.holds_system(SIMPLE, 'v2'))
+
     def test_a_text_filter_on_a_stored_import_matches_any_name(self):
         importing = {'resourceType': 'ValueSet', 'url': CARRIED_VS, 'version': '1', 'status': 'active',
                      'compose': {'include': [{'valueSet': [STORED_VS]}]}}
