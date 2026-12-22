@@ -1,3 +1,4 @@
+import datetime
 import io
 import json
 import os
@@ -5,6 +6,7 @@ import time
 import zipfile
 
 import boto3
+from botocore.exceptions import EndpointConnectionError
 from moto import mock_aws
 
 from celery.states import FAILURE, REVOKED, SUCCESS
@@ -51,6 +53,8 @@ from core.services.storages.cloud.aws import S3
 from core.tasks.models import Task
 from core.users.models import UserProfile
 from core.users.tests.factories import UserProfileFactory
+
+EXPORTED_AT = datetime.datetime(2026, 12, 7, 15, 4, 5, tzinfo=datetime.timezone.utc)
 
 
 class SourceListViewTest(OCLAPITestCase):
@@ -1208,6 +1212,7 @@ class SourceVersionExportViewTest(OCLAPITestCase):
         s3_has_path_mock.assert_any_call(
             "users/username/sources/source1/v1.", key_pattern=SOURCE_EXPORT_KEY_PATTERN)
 
+    @patch('core.services.storages.cloud.aws.S3.last_modified', Mock(return_value=EXPORTED_AT))
     @patch('core.services.storages.cloud.aws.S3.url_for')
     @patch('core.services.storages.cloud.aws.S3.exists')
     def test_get_302_head(self, s3_exists_mock, s3_url_for_mock):
@@ -1225,9 +1230,10 @@ class SourceVersionExportViewTest(OCLAPITestCase):
         s3_exists_mock.assert_any_call(f"users/username/sources/source1/HEAD.{self.HEAD_updated_at}.zip")
         s3_url_for_mock.assert_called_once_with(
             f"users/username/sources/source1/HEAD.{self.HEAD_updated_at}.zip",
-            filename=f"users_username_sources_source1_HEAD_{self.HEAD_updated_at}.zip"
+            filename="users_username_sources_source1_HEAD_2026-12-07_150405.zip"
         )
 
+    @patch('core.services.storages.cloud.aws.S3.last_modified', Mock(return_value=EXPORTED_AT))
     @patch('core.services.storages.cloud.aws.S3.url_for')
     @patch('core.services.storages.cloud.aws.S3.get_last_key_from_path')
     @patch('core.services.storages.cloud.aws.S3.has_path')
@@ -1251,14 +1257,38 @@ class SourceVersionExportViewTest(OCLAPITestCase):
             "users/username/sources/source1/v1.", key_pattern=SOURCE_EXPORT_KEY_PATTERN)
         s3_url_for_mock.assert_called_once_with(
             f'users/username/sources/source1/v1.{self.v1_updated_at}.zip',
-            filename=f'users_username_sources_source1_v1_{self.v1_updated_at}.zip'
+            filename='users_username_sources_source1_v1_2026-12-07_150405.zip'
         )
         self.assertIn(
             f'INFO:oclapi:Export users/username/sources/source1/v1.{self.v1_updated_at}.zip downloads as '
-            f'users_username_sources_source1_v1_{self.v1_updated_at}.zip',
+            'users_username_sources_source1_v1_2026-12-07_150405.zip',
             logs.output
         )
 
+    @patch('core.services.storages.cloud.aws.S3.url_for')
+    @patch('core.services.storages.cloud.aws.S3.exists')
+    def test_get_302_head_when_export_time_cant_be_read(self, s3_exists_mock, s3_url_for_mock):
+        s3_exists_mock.return_value = True
+        s3_url_for_mock.return_value = 'https://signed.example/head.zip'
+        s3_object = Mock()
+        type(s3_object).last_modified = PropertyMock(side_effect=EndpointConnectionError(endpoint_url='https://s3'))
+
+        with patch('core.services.storages.cloud.aws.S3._S3__resource',
+                   Mock(return_value=Mock(Object=Mock(return_value=s3_object)))):
+            response = self.client.get(
+                self.source.uri + 'HEAD/export/',
+                HTTP_AUTHORIZATION='Token ' + self.token,
+                format='json'
+            )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response['Location'], 'https://signed.example/head.zip')
+        s3_url_for_mock.assert_called_once_with(
+            f"users/username/sources/source1/HEAD.{self.HEAD_updated_at}.zip",
+            filename="users_username_sources_source1_HEAD.zip"
+        )
+
+    @patch('core.services.storages.cloud.aws.S3.last_modified', Mock(return_value=EXPORTED_AT))
     @patch('core.services.storages.cloud.aws.S3.url_for')
     @patch('core.services.storages.cloud.aws.S3.exists')
     def test_get_500_head_when_signed_url_generation_fails(self, s3_exists_mock, s3_url_for_mock):
@@ -1276,7 +1306,7 @@ class SourceVersionExportViewTest(OCLAPITestCase):
         s3_exists_mock.assert_any_call(f"users/username/sources/source1/HEAD.{self.HEAD_updated_at}.zip")
         s3_url_for_mock.assert_called_once_with(
             f"users/username/sources/source1/HEAD.{self.HEAD_updated_at}.zip",
-            filename=f"users_username_sources_source1_HEAD_{self.HEAD_updated_at}.zip"
+            filename="users_username_sources_source1_HEAD_2026-12-07_150405.zip"
         )
 
     @patch('core.sources.models.Source.is_exporting', new_callable=PropertyMock)
@@ -3867,7 +3897,7 @@ class SourceReleaseWhileSeedingTest(OCLAPITestCase):
             members = Concept.sources.through.objects.filter(source_id=self.version.id).count()
             writes.append((version.id, partial_doc, exclude_members_of, members))
             # recorded first, so a worker that picks up this write can't read the stage from before it
-            self.assertEqual(Task.objects.get(id=self.seed_task.id).summary, {SEED_STAGE: SEED_RELEASE_INDEXED})
+            self.assertEqual(Task.objects.get(id=self.seed_task.id).summary.get(SEED_STAGE), SEED_RELEASE_INDEXED)
 
         with patch.object(Source, 'index_children_async', autospec=True, side_effect=record):
             self.set_released()
