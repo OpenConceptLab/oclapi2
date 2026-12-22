@@ -283,9 +283,11 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                 if errors:
                     self._errors.update(errors)
                     return collection
-                # also when its last build failed: a rebuild that couldn't be sent is done by the next update
+                # also when its last build failed and none is running: a rebuild that couldn't be sent is done by the
+                # next update
+                expansion = collection.expansion if collection.expansion_uri else None
                 rebuild = ExpansionParameters.leaves_retired_out(collection) != self.left_out_before or bool(
-                    collection.expansion_uri and collection.expansion.build_failed_at)
+                    expansion and expansion.build_failed_at and not expansion.is_processing)
                 if rebuild:
                     self.refuse_while_rebuilt(collection)
                 rebuild = self.replace_references(collection, validated_data.get('references'), user) or rebuild
