@@ -39,12 +39,21 @@ def part_parameter(name, parts):
     return {'name': name, 'part': [parameter(*part) for part in parts if part[2] is not None]}
 
 
-# The metadata (core.fhir.capabilities) in R4: the service, SVCM 1.5.1's Terminology Repository, which the
-# CapabilityStatement instantiates, and the definitions of the operations and search parameters it lists
+# The metadata (core.fhir.capabilities) in R4: the service, what the CapabilityStatement instantiates (FHIR's
+# terminology server and SVCM 1.5.1's Terminology Repository), the definitions of the operations and search
+# parameters it lists, its features (as application-feature extensions) and its security services
 SERVICE_NAME, SERVICE_TITLE = 'OCLTerminologyService', 'Open Concept Lab FHIR terminology service'
 PUBLISHER = 'Open Concept Lab'
+TERMINOLOGY_SERVER = 'http://hl7.org/fhir/CapabilityStatement/terminology-server'
 SVCM_TERMINOLOGY_REPOSITORY = (
     'https://profiles.ihe.net/ITI/SVCM/CapabilityStatement/IHE.SVCM.TerminologyRepository|1.5.1')
+APPLICATION_FEATURE = 'http://hl7.org/fhir/uv/application-feature/StructureDefinition/feature'
+SECURITY_SERVICES = {
+    'OAuth': {'coding': [{'system': 'http://terminology.hl7.org/CodeSystem/restful-security-service',
+                          'code': 'OAuth', 'display': 'OAuth'}],
+              'text': 'OpenID Connect access token from OCL single sign-on: Authorization: Bearer <token>'},
+    'token': {'text': 'OCL API token: Authorization: Token <token>'},
+}
 OPERATION_DEFINITION = 'http://hl7.org/fhir/OperationDefinition/'
 SYSTEM_OPERATION_DEFINITIONS = {'versions': 'CapabilityStatement-versions'}
 SEARCH_PARAMETER = 'http://hl7.org/fhir/SearchParameter/'
@@ -80,27 +89,41 @@ def operation(name, resource_type=None):
     return {'name': name, 'definition': OPERATION_DEFINITION + definition}
 
 
-def described(resource_type, metadata):
+def feature(definition, value):
+    """An application-feature extension: a feature's definition and its value (a boolean, else a code)."""
+    return {'url': APPLICATION_FEATURE, 'extension': [
+        {'url': 'definition', 'valueCanonical': definition},
+        {'url': 'value', 'valueBoolean' if isinstance(value, bool) else 'valueCode': value}]}
+
+
+def described(resource_type, metadata, extensions=()):
     """What a CapabilityStatement and a TerminologyCapabilities both say of the service, in R4's element order."""
     return {
-        'resourceType': resource_type, 'name': SERVICE_NAME, 'title': SERVICE_TITLE, 'status': 'active',
+        'resourceType': resource_type, **({'extension': list(extensions)} if extensions else {}),
+        'url': metadata['statement'], 'version': metadata['version'],
+        'name': SERVICE_NAME, 'title': SERVICE_TITLE, 'status': 'active',
         'date': metadata['date'], 'publisher': PUBLISHER, 'kind': 'instance', 'software': metadata['software'],
         'implementation': {'description': SERVICE_TITLE, 'url': metadata['url']},
     }
 
 
 def capability_statement(statement):
-    """The CapabilityStatement (core.fhir.capabilities.capability_statement) in R4: fhirVersion 4.0.1, SVCM."""
-    resource = described('CapabilityStatement', statement)
+    """
+    The CapabilityStatement (core.fhir.capabilities.capability_statement) in R4: fhirVersion 4.0.1, a terminology
+    server and SVCM's Terminology Repository.
+    """
+    resource = described('CapabilityStatement', statement, (feature(*item) for item in statement['features']))
     software, implementation = resource.pop('software'), resource.pop('implementation')
-    rest = {'mode': 'server', 'resource': [{
+    rest = {'mode': 'server', 'security': {
+        'cors': statement['security']['cors'],
+        'service': [SECURITY_SERVICES[service] for service in statement['security']['services']]}, 'resource': [{
         'type': item['type'],
         'interaction': [{'code': code} for code in item['interactions']],
         'searchParam': [search_parameter(item['type'], name) for name in item['search_parameters']],
         'operation': [operation(name, item['type']) for name in item['operations']],
     } for item in statement['resources']], 'operation': [operation(name) for name in statement['operations']]}
     return {
-        **resource, 'instantiates': [SVCM_TERMINOLOGY_REPOSITORY], 'software': software,
+        **resource, 'instantiates': [TERMINOLOGY_SERVER, SVCM_TERMINOLOGY_REPOSITORY], 'software': software,
         'implementation': implementation, 'fhirVersion': FHIR_RELEASE, 'format': statement['formats'],
         'rest': [prune(rest)],
     }

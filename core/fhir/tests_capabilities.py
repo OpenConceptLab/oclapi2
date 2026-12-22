@@ -3,7 +3,9 @@ FHIR metadata at the global base /fhir/ and at owner bases: the CapabilityStatem
 that exist (fhirVersion 4.0.1, each resource's interactions, search parameters and operations, $versions, SVCM's
 Terminology Repository, the software), $versions, and TerminologyCapabilities listing the code systems the base shows
 the caller, with the versions it serves and the default one, in a fixed number of queries, with the URL registry
-toggle off and on. OpenConceptLab/ocl_online#451.
+toggle off and on. OpenConceptLab/ocl_online#451. The terminology ecosystem IG's metadata requirements: each
+statement's url and version, the software's release date, a terminology server, the security services, the
+CodeSystemAsParameter and test-cases-version features, and the $expand inputs listed. OpenConceptLab/ocl_online#452.
 """
 import json
 
@@ -22,10 +24,11 @@ from core.common.constants import ACCESS_TYPE_NONE, HEAD
 from core.common.tests import OCLTestCase, OCLAPITransactionTestCase
 from core.concepts.tests.factories import ConceptFactory
 from core.common import fhir_helpers
-from core.fhir import search
+from core.fhir import capabilities as fhir_capabilities, search
 from core.fhir.constants import FHIR_RELEASE, FHIR_VERSION
 from core.fhir.mixins import FhirOperationView
 from core.fhir.negotiation import FhirVersioning
+from core.fhir.ops import expand
 from core.fhir.outcomes import TX_ISSUE_TYPE_SYSTEM
 from core.fhir.resolve import FhirResolver, ServedHead, UnresolvedError, in_namespace, ocl_path
 from core.fhir.tests_ops_lookup import (
@@ -39,6 +42,14 @@ from core.url_registry.tests_resolution import set_registry_toggle
 from core.users.tests.factories import UserProfileFactory
 
 SVCM_REPOSITORY = 'https://profiles.ihe.net/ITI/SVCM/CapabilityStatement/IHE.SVCM.TerminologyRepository|1.5.1'
+TERMINOLOGY_SERVER = 'http://hl7.org/fhir/CapabilityStatement/terminology-server'
+FEATURE = 'http://hl7.org/fhir/uv/application-feature/StructureDefinition/feature'
+CODE_SYSTEM_AS_PARAMETER = 'http://hl7.org/fhir/uv/tx-ecosystem/FeatureDefinition/CodeSystemAsParameter'
+TEST_VERSION = 'http://hl7.org/fhir/uv/tx-tests/FeatureDefinition/test-version'  # as 1.11.0's capstmt.json names it
+# the $expand inputs the IG's TerminologyCapabilities SHALL list (requirements.md, 1.11.0)
+IG_EXPANSION_PARAMETERS = (
+    'activeOnly', 'check-system-version', 'count', 'displayLanguage', 'excludeNested', 'force-system-version',
+    'includeDefinition', 'includeDesignations', 'offset', 'property', 'system-version', 'tx-resource')
 OPERATION_DEFINITION = 'http://hl7.org/fhir/OperationDefinition/'
 CLOSED = 'http://moh.example/fhir/CodeSystem/closed'
 DRAFT = 'http://example.org/fhir/CodeSystem/draft'
@@ -158,17 +169,82 @@ class CapabilityStatementTest(OCLTestCase):
             for side in ('source', 'target'):
                 self.assertTrue(documented[('ConceptMap', f'{side}-uri')].startswith(f'Read as `{side}-system`'))
 
-    def test_it_instantiates_svcms_terminology_repository_and_names_the_software(self):
+    def test_it_instantiates_a_terminology_server_and_svcms_repository_and_names_the_software(self):
         statement = self.statement()
-        self.assertEqual(statement['instantiates'], [SVCM_REPOSITORY])
-        self.assertEqual(statement['software'], {'name': 'OCL API', 'version': __version__})
+        self.assertEqual(statement['instantiates'], [TERMINOLOGY_SERVER, SVCM_REPOSITORY])
+        self.assertEqual(statement['software'], {
+            'name': 'OCL API', 'version': __version__, 'releaseDate': fhir_capabilities.release_date()})
+        self.assertEqual(statement['version'], __version__)
         self.assertEqual(statement['format'], ['application/fhir+json', 'application/fhir+xml'])
         self.assertIn('date', statement)
+
+    def test_the_features_say_codesystems_passed_are_not_used_and_claim_no_test_cases_version(self):
+        def features(statement):
+            return [{item['url']: next(value for key, value in item.items() if key != 'url')
+                     for item in extension['extension']} for extension in statement['extension']]
+
+        for fhir_base in BASES:
+            statement = self.statement(fhir_base)
+            self.assertEqual({extension['url'] for extension in statement['extension']}, {FEATURE})
+            self.assertEqual(features(statement), [{'definition': CODE_SYSTEM_AS_PARAMETER, 'value': False}])
+        with patch.object(fhir_capabilities, 'TEST_CASES_VERSION', '1.11.0'), \
+                patch.object(fhir_capabilities, 'CODE_SYSTEM_AS_PARAMETER', True):
+            statement = self.statement()
+        self.assertEqual(features(statement), [{'definition': TEST_VERSION, 'value': '1.11.0'},
+                                               {'definition': CODE_SYSTEM_AS_PARAMETER, 'value': True}])
+        self.assertEqual(statement['extension'][0]['extension'][1], {'url': 'value', 'valueCode': '1.11.0'})
+        self.assertEqual(statement['extension'][1]['extension'][1], {'url': 'value', 'valueBoolean': True})
+
+    def test_security_names_the_api_token_and_single_sign_on_where_it_is_set_up(self):
+        security = self.statement()['rest'][0]['security']
+        self.assertEqual(security['cors'], True)
+        self.assertEqual([service.get('coding') for service in security['service']], [None])
+        self.assertIn('Authorization: Token', security['service'][0]['text'])
+        with patch('core.fhir.capabilities.AuthService.is_sso_enabled', return_value=True):
+            services = self.statement('/orgs/CIEL')['rest'][0]['security']['service']
+        self.assertEqual([service.get('coding') for service in services], [[{
+            'system': 'http://terminology.hl7.org/CodeSystem/restful-security-service', 'code': 'OAuth',
+            'display': 'OAuth'}], None])
+        with override_settings(CORS_ORIGIN_ALLOW_ALL=False):
+            self.assertEqual(self.statement()['rest'][0]['security']['cors'], False)
+        with override_settings(CORS_ALLOW_ALL_ORIGINS=False):  # the current name wins over the legacy one
+            self.assertEqual(self.statement()['rest'][0]['security']['cors'], False)
+        with override_settings(CORS_ALLOW_ALL_ORIGINS=False, CORS_ALLOWED_ORIGINS=['https://app.example.org']):
+            self.assertEqual(self.statement()['rest'][0]['security']['cors'], True)
+        with override_settings(CORS_URLS_REGEX=r'^/api/'):  # the middleware leaves the FHIR bases out
+            self.assertEqual(self.statement()['rest'][0]['security']['cors'], False)
+        with override_settings(CORS_URLS_REGEX=r'^/orgs/'):
+            self.assertEqual(self.statement('/orgs/CIEL')['rest'][0]['security']['cors'], True)
+        with override_settings(CORS_URLS_REGEX=r'^/fhir/metadata/?$'):  # the metadata alone, not the operations
+            self.assertEqual(self.statement()['rest'][0]['security']['cors'], False)
+        with override_settings(CORS_URLS_REGEX=r'^/fhir/(metadata|CodeSystem|ValueSet|ConceptMap|\$versions)'):
+            self.assertEqual(self.statement()['rest'][0]['security']['cors'], True)
+        # the type-level operations but not the instance-level ones; then no trailing slashes
+        with override_settings(CORS_URLS_REGEX=r'^/fhir/(metadata|\$versions|[A-Za-z]+(/\$[a-z-]+)?)/?$'):
+            self.assertEqual(self.statement()['rest'][0]['security']['cors'], False)
+        with override_settings(CORS_URLS_REGEX=r'^/fhir/(metadata|\$versions|[A-Za-z]+(/[^/]+)?(/\$[a-z-]+)?)$'):
+            self.assertEqual(self.statement()['rest'][0]['security']['cors'], False)
+        with override_settings(CORS_URLS_REGEX=r'^/fhir/(metadata|\$versions|[A-Za-z]+(/[^/]+)?(/\$[a-z-]+)?)/?$'):
+            self.assertEqual(self.statement()['rest'][0]['security']['cors'], True)
+
+    def test_the_release_date_is_the_builds_and_the_same_for_every_process(self):
+        fhir_capabilities.release_date.cache_clear()
+        try:
+            with patch.object(fhir_capabilities, 'API_BUILD_DATE', '2026-11-20T10:00:00+00:00'):
+                self.assertEqual(self.statement()['software']['releaseDate'], '2026-11-20T10:00:00+00:00')
+            fhir_capabilities.release_date.cache_clear()
+            with patch.object(fhir_capabilities, 'API_BUILD_DATE', None), \
+                    patch('core.fhir.capabilities.os.path.getmtime', return_value=1795920000.5), \
+                    patch.object(fhir_capabilities, 'started', side_effect=AssertionError('not the process start')):
+                self.assertEqual(fhir_capabilities.release_date(), '2026-11-29T02:40:00+00:00')
+        finally:
+            fhir_capabilities.release_date.cache_clear()
 
     def test_the_implementation_url_is_the_requests_base(self):
         response = APIClient().get(
             '/orgs/CIEL/metadata', HTTP_HOST='fhir.example.org', HTTP_X_FORWARDED_PROTO='https')
         self.assertEqual(response.data['implementation']['url'], 'https://fhir.example.org/orgs/CIEL')
+        self.assertEqual(response.data['url'], 'https://fhir.example.org/orgs/CIEL/metadata')  # where it's served
         self.assertEqual(self.statement('/users/jdoe')['implementation']['url'], 'http://testserver/users/jdoe')
         self.assertEqual(self.statement()['implementation']['url'], 'http://testserver/fhir')
 
@@ -180,7 +256,9 @@ class CapabilityStatementTest(OCLTestCase):
                 self.assertEqual(response.status_code, 200, (fhir_base, suffix))
                 answer = response.data
                 self.assertEqual(answer['implementation']['url'], f'http://testserver{fhir_base}')
-                self.assertEqual({**answer, 'implementation': None}, {**expected, 'implementation': None}, fhir_base)
+                self.assertEqual(answer['url'], f'http://testserver{fhir_base}/metadata')
+                self.assertEqual({**answer, 'implementation': None, 'url': None},
+                                 {**expected, 'implementation': None, 'url': None}, fhir_base)
         self.assertEqual(APIClient().get('/fhir/').data, expected)
 
     def test_it_parses_as_r4_json_and_xml(self):
@@ -250,7 +328,8 @@ class TheRoutesMakeTheStatementTest(OCLTestCase):
         self.assertEqual(listed_operations(statement), routed_operations())
 
         capabilities = APIClient().get('/fhir/metadata', {'mode': 'terminology'}).data
-        self.assertEqual(capabilities['expansion'], {'paging': True})
+        self.assertEqual(capabilities['expansion'], {
+            'paging': True, 'parameter': [{'name': name} for name in expand.PARAMETERS]})
         self.assertNotIn('translation', capabilities)
 
 
@@ -721,15 +800,20 @@ class TerminologyCapabilitiesCases(OpsCorpusMixin):  # pylint: disable=too-many-
         routed = routed_operations()
         self.assertEqual(capabilities.get('translation'),
                          {'needsMap': False} if ('ConceptMap', 'translate') in routed else None)
-        self.assertEqual(capabilities.get('expansion'),
-                         {'paging': True} if ('ValueSet', 'expand') in routed else None)
+        self.assertEqual(capabilities.get('expansion'), {
+            'paging': True, 'parameter': [{'name': name} for name in expand.PARAMETERS]}
+                         if ('ValueSet', 'expand') in routed else None)
         self.assertNotIn('validateCode', capabilities)
 
     def test_it_describes_the_service_as_the_statement_does(self):
         capabilities = self.capabilities('/orgs/HL7').data
         statement = client_for().get('/orgs/HL7/metadata').data
-        for key in ('status', 'date', 'kind', 'software', 'implementation'):
+        for key in ('version', 'name', 'title', 'status', 'date', 'kind', 'implementation'):
             self.assertEqual(capabilities[key], statement[key], key)
+        self.assertEqual(capabilities['software'], {'name': 'OCL API', 'version': __version__})  # R4's has no date
+        self.assertEqual(statement['software'], {
+            **capabilities['software'], 'releaseDate': fhir_capabilities.release_date()})
+        self.assertEqual(capabilities['url'], 'http://testserver/orgs/HL7/metadata?mode=terminology')
 
     def test_it_parses_as_r4_json_and_xml(self):
         for fhir_base, user in (('/fhir', None), ('/orgs/HL7', self.hl7_member), ('/orgs/no-such-org', None)):
@@ -746,6 +830,37 @@ class TerminologyCapabilitiesCases(OpsCorpusMixin):  # pylint: disable=too-many-
         self.assertEqual([(item.uri, [(version.code, version.isDefault) for version in item.version])
                           for item in listed.codeSystem if item.uri in (CIEL, NAMELESS)],
                          [(NAMELESS, [('v1', True)]), (CIEL, [('v2', True), ('v1', None)])])
+
+
+class RecordingParameters:
+    """Stands in for core.fhir.parameters.FhirParameters: it holds no inputs, and records the names asked for."""
+
+    def __init__(self):
+        self.asked = set()
+
+    def __contains__(self, name):
+        self.asked.add(name)
+        return False
+
+    def text(self, name):
+        self.asked.add(name)
+
+    boolean = whole_number = text
+
+
+class ExpansionParametersTest(SimpleTestCase):
+    def test_the_inputs_listed_are_those_expand_reads_or_satisfies(self):
+        """expansion.parameter is expand's contract: every input its Inputs reads, but those it refuses or takes only
+        when false. Six of the IG's twelve need the request-scoped engine (OpenConceptLab/ocl_online#452)."""
+        parameters = RecordingParameters()
+        expand.Inputs(parameters)
+        self.assertEqual(parameters.asked - set(expand.NOT_SUPPORTED) - set(expand.ONLY_FALSE),
+                         set(expand.PARAMETERS) - set(expand.SELECTORS))
+        self.assertEqual(list(expand.PARAMETERS), sorted(expand.PARAMETERS))
+        self.assertTrue({'url', 'valueSetVersion'} <= set(expand.PARAMETERS))  # read by value_set_version
+        self.assertEqual(sorted(set(IG_EXPANSION_PARAMETERS) - set(expand.PARAMETERS)), [
+            'check-system-version', 'force-system-version', 'includeDefinition', 'property', 'system-version',
+            'tx-resource'])
 
 
 class TerminologyCapabilitiesWithoutRegistryTest(TerminologyCapabilitiesCases, OCLTestCase):
