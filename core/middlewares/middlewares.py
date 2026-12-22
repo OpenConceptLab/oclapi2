@@ -94,11 +94,15 @@ class FixMalformedLimitParamMiddleware(BaseMiddleware):
         return self.get_response(request)
 
 
+MAX_CLIENT_LENGTH = 64  # the header is the caller's to set: a long one isn't written whole to every slow line
+
+
 class SlowRequestLogMiddleware(BaseMiddleware):
     """
     Next to the outermost middleware, so it times the whole request, authentication included. A request taking
     SLOW_REQUEST_LOG_MS or more (0 turns this off) writes one JSON line to the API log, where CloudWatch metric filters
     count slow requests by view. The line has the URL pattern, not the path: a path can carry a user's name or a token.
+    It names the client app from X-OCL-CLIENT (oclmap/<version>, oclweb3/<version>), so a filter can count one app's.
     """
     def __call__(self, request):
         start = time.monotonic()
@@ -126,6 +130,7 @@ class SlowRequestLogMiddleware(BaseMiddleware):
             'method': request.method,
             'status': response.status_code,
             'ms': ms,
+            'client': request.META.get('HTTP_X_OCL_CLIENT', '').strip()[:MAX_CLIENT_LENGTH] or None,
         })
 
 
