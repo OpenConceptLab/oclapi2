@@ -679,6 +679,7 @@ class LoaderTest(WorkspaceTestMixin, OCLTestCase):
         for entry in (url, f'{url}|1.0', None):  # nothing to encode
             with self.subTest(entry=entry):
                 self.assertEqual(workspace_loader.stored_canonical(entry), entry)
+        self.assertEqual(workspace_loader.stored_canonical(f'{url}|1.0.0+build'), f'{url}|1.0.0%2Bbuild')
 
     def test_contained_value_sets_are_found_from_their_container(self):
         url = f'{TEST}/CodeSystem/c'
