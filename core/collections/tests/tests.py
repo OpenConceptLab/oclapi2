@@ -3113,6 +3113,54 @@ class CollectionReferenceTest(OCLTestCase):
                 head_expansion.mappings.clear()
                 head_expansion.concepts.clear()
 
+    def test_an_exclusion_with_a_cascade_names_a_renamed_mapping_as_the_release_holds_it(self):
+        """An exclusion names a renamed mapping by its id in the release, as the matching inclusion does"""
+        _, _, concept, _, _, revision = self.release_holding_a_renamed_mapping()
+        for transform in ('extensional', 'resourceVersions'):
+            for locked in (False, True):
+                with self.subTest(transform=transform, locked=locked):
+                    head = OrganizationCollectionFactory(version='HEAD')
+                    head_expansion = ExpansionFactory(collection_version=head, mnemonic='autoexpand-HEAD')
+                    head.expansion_uri = head_expansion.uri
+                    head.save()
+                    if locked:
+                        head_expansion.evaluated_source_versions.add(revision.sources.get(version='v1'))
+                    _, errors = head.add_expressions(
+                        {'expressions': [concept.uri]}, head.created_by, SOURCE_TO_CONCEPTS, transform)
+                    self.assertEqual(errors, {})
+                    self.assertEqual(list(head_expansion.mappings.values_list('id', flat=True)), [revision.id])
+
+                    _, errors = head.add_expressions(
+                        {'expressions': [concept.uri], 'exclude': True},
+                        head.created_by, SOURCE_TO_CONCEPTS, transform)
+
+                    self.assertEqual(errors, {})
+                    self.assertFalse(head_expansion.mappings.exists())
+                    self.assertFalse(head_expansion.concepts.exists())
+                    excluded = head.references.filter(include=False, reference_type='mappings')
+                    # under a lock the exclusion keeps its cascade itself: no mapping reference of its own is saved
+                    self.assertEqual(
+                        list(excluded.values_list('code', flat=True)), [] if locked else ['renamed'])
+                    for reference in excluded:
+                        self.assertIn('/mappings/renamed/', reference.expression)
+
+    def test_an_exclusion_naming_an_older_release_saves_its_renamed_mapping_as_found_there(self):
+        source, _, concept, child, mapping, _ = self.release_holding_a_renamed_mapping()
+        later = OrganizationSourceFactory(
+            organization=source.organization, mnemonic=source.mnemonic, version='v2', released=True)
+        later.concepts.add(concept.get_latest_version(), child.get_latest_version())
+        head = OrganizationCollectionFactory(version='HEAD')
+
+        _, errors = head.add_expressions(
+            {'expressions': [f'{source.uri}v1/concepts/{concept.mnemonic}/'], 'exclude': True},
+            head.created_by, SOURCE_TO_CONCEPTS, 'extensional')
+
+        self.assertEqual(errors, {})
+        reference = head.references.get(reference_type='mappings')
+        self.assertEqual((reference.code, reference.version), ('renamed', 'v1'))
+        self.assertEqual(
+            list(reference.get_mappings().values_list('versioned_object_id', flat=True)), [mapping.id])
+
     def test_cascade_releases_read_a_concepts_id_and_a_mappings_apart(self):
         releases = CascadeReleases(CollectionReference())
         releases.release_name = 'v1'
