@@ -19,11 +19,7 @@ def compose_errors(compose):
     """
     if not isinstance(compose, dict):
         return ['compose: it must be an object.']
-    errors = modifier_errors('compose', compose)
-    if 'inactive' in compose and not isinstance(compose['inactive'], bool):
-        errors.append('compose.inactive: it must be a boolean.')
-    if isinstance(compose.get('include', []), list) and not compose.get('include'):
-        errors.append('compose.include: a compose includes at least one code system or value set.')
+    errors = modifier_errors('compose', compose) + own_errors(compose)
     for element in ('include', 'exclude'):
         items = compose.get(element) or []
         if not isinstance(items, list):
@@ -54,6 +50,21 @@ def compose_errors(compose):
                     errors.append(
                         f"{path}.filter[{position}]: the filter on '{get(entry, 'property')}' "
                         f"({get(entry, 'op')}) has no value.")
+    return errors
+
+
+def own_errors(compose):
+    """The compose's own: an inactive that isn't a boolean; no include (none, null or empty), or an include that names
+    neither a code system nor a value set (FHIR R4's vsd-1), which would select nothing"""
+    errors = []
+    if 'inactive' in compose and not isinstance(compose['inactive'], bool):
+        errors.append('compose.inactive: it must be a boolean.')
+    includes = compose.get('include')
+    if not includes:
+        errors.append('compose.include: a compose includes at least one code system or value set.')
+    for index, item in enumerate(includes if isinstance(includes, list) else []):
+        if isinstance(item, dict) and not item.get('system') and not item.get('valueSet'):
+            errors.append(f'compose.include[{index}]: it names a code system (system) or value sets (valueSet).')
     return errors
 
 
