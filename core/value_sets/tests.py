@@ -1198,11 +1198,14 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
 
                 with exporting:
                     response = self.update({'inactive': False, 'include': [{'system': 'http://example.org/other'}]})
-                    if busy == 'processing':  # one that only adds is refused too: the build would miss what it adds
-                        added = self.update({**whole, 'exclude': [
-                            {'system': self.source.canonical_url, 'concept': [{'code': 'A'}]}]}, version='3')
-                        self.assertEqual(added.status_code, 400, added.data)
-                        self.assertIn('being processed', str(added.data))
+                    # one that only adds is refused too: the build would miss what it adds, an export list some of it
+                    added = self.update({**whole, 'exclude': [
+                        {'system': self.source.canonical_url, 'concept': [{'code': 'A'}]}]}, version='3')
+                    self.assertEqual(added.status_code, 400, added.data)
+                    self.assertIn('being processed' if busy == 'processing' else 'being exported', str(added.data))
+                    # and one whose compose and rule are as they were goes on, as before
+                    unchanged = self.update(whole, version='4')
+                    self.assertEqual(unchanged.status_code, 200, unchanged.data)
 
                 self.assertEqual(response.status_code, 400, response.data)
                 self.assertIn('being processed' if busy == 'processing' else 'being exported', str(response.data))
@@ -1210,7 +1213,8 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
                 self.assertIsNone(self.head().include_retired)
                 self.assertEqual(self.members(self.head()), {'A', 'R'})
                 self.assertEqual(Expansion.objects.get(id=expansion.id).is_processing, busy == 'processing')
-                self.assertFalse(Collection.objects.filter(user=self.user, mnemonic='vs', version='2').exists())
+                self.assertFalse(Collection.objects.filter(
+                    user=self.user, mnemonic='vs', version__in=['2', '3']).exists())
                 Collection.objects.filter(user=self.user, mnemonic='vs').delete()
 
     def test_a_refused_update_leaves_head_as_it_was(self):

@@ -5615,7 +5615,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         (seed_children_to_expansion with force_reevaluate; keep_locks, keeping the versions it evaluated). The build is
         sent once the caller's transaction commits, so it reads what that transaction wrote. Its refusal, as text, while
         it's already being built or its version is exporting it, and nothing is queued; else None. Its task is the
-        user's who asked for it, as the route's is, else its creator's. A build that can't be sent takes its mark off.
+        user's who asked for it, as the route's is, else its creator's. One that can't be sent is recorded as failed.
         """
         expansions = Expansion.objects.filter(id=self.id)
         # marked in one update, so of two callers only one goes on, and only it can take the mark off
@@ -5645,9 +5645,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             try:
                 seed_children_to_expansion.apply_async(args, queue=task.queue, task_id=task.id, persist_args=True)
             except Exception:
-                # never published: no build would take the mark off, and a rebuild asked for later would be refused
+                # never published: its members are as before the change it was asked for, so it's recorded as a failed
+                # build ($expand and export refuse it until it's re-evaluated), which also takes the mark off
                 task.delete()
-                Expansion.objects.filter(id=self.id, is_processing=True).update(is_processing=False)
+                self.record_build_failed(is_processing=True)
                 raise
             self.record_build_queued()  # only once it's published
         transaction.on_commit(queue_build)

@@ -9,7 +9,7 @@ from rest_framework.fields import CharField, DateField, SerializerMethodField, C
     BooleanField, ListField, URLField
 
 from core.code_systems.serializers import CodeSystemConceptSerializer, TextField
-from core.collections.constants import EXPANSION_IS_PROCESSING
+from core.collections.constants import EXPANSION_IS_PROCESSING, VERSION_IS_EXPORTING
 from core.collections.models import Collection, CollectionReference, Expansion, ExpansionParameters
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.parsers import CollectionReferenceParser
@@ -284,7 +284,7 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                     self._errors.update(errors)
                     return collection
                 rebuild = ExpansionParameters.leaves_retired_out(collection) != self.left_out_before
-                if rebuild or validated_data.get('references') is not None:
+                if rebuild:
                     self.refuse_while_rebuilt(collection)
                 rebuild = self.replace_references(collection, validated_data.get('references'), user) or rebuild
                 if rebuild:
@@ -312,6 +312,8 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         if references is None:
             return False
         new_references, left_out = cls.update_references(head, references)
+        if new_references or left_out:
+            cls.refuse_while_rebuilt(head)
         if left_out:  # first, so a clause re-added differently doesn't meet the one it replaces
             # nothing added again: a removal is followed by HEAD's rebuild
             head.remove_references(head.references.filter(id__in=left_out), readd=False)
@@ -349,14 +351,19 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
     @staticmethod
     def refuse_while_rebuilt(head):
         """
-        Refuses an update that changes HEAD's compose or its rule on retired concepts while HEAD's default expansion is
-        being built: a build reads the references as they were when it began, so what the update adds or removes could
-        be lost. Its row is locked until the update ends, so a rebuild queued meanwhile (queue_rebuild) is seen.
+        Refuses an update that adds or removes HEAD's references, or changes its rule on retired concepts, while HEAD's
+        default expansion is being built or exported: a build reads the references as they were when it began, so what
+        the update changes could be lost, and an export would list some of each. Its row is locked until the update
+        ends, so a rebuild queued meanwhile (queue_rebuild) is seen. An update that changes neither isn't refused.
         """
         expansion = Expansion.objects.select_for_update(no_key=True).filter(
             id=head.expansion.id).first() if head.expansion_uri else None
-        if expansion is not None and expansion.is_processing:
+        if expansion is None:
+            return
+        if expansion.is_processing:
             raise ReferencesRefused({'compose': [EXPANSION_IS_PROCESSING]})
+        if head.is_exporting:
+            raise ReferencesRefused({'compose': [VERSION_IS_EXPORTING]})
 
     @staticmethod
     def queue_rebuild(head, user):
