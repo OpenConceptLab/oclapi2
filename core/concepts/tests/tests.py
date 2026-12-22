@@ -110,11 +110,11 @@ class ConceptViewsAPITest(OCLAPITestCase):
         )
         self.assertEqual(response.status_code, 200)
 
-    def test_post_list_data_404(self):
+    def test_post_list_data_400(self):
         response = self.client.post(
             f'{self.source.uri}concepts/', [], format='json', HTTP_AUTHORIZATION=f"Token {self.admin_token}"
         )
-        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.status_code, 400)
 
     def test_summary_view_collection_kwarg_405(self):
         from core.concepts.views import ConceptSummaryView
