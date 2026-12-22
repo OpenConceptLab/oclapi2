@@ -5609,12 +5609,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         """Still processing with no build recorded as queued (record_build_queued): its build may never have been"""
         return self.is_processing and not self.build_queued_at
 
-    def queue_rebuild(self, keep_locks=False):
+    def queue_rebuild(self, keep_locks=False, user=None):
         """
         Marks it processing and queues its rebuild from scratch, as the API's re-evaluate route does
         (seed_children_to_expansion with force_reevaluate; keep_locks, keeping the versions it evaluated). The build is
         sent once the caller's transaction commits, so it reads what that transaction wrote. Its refusal, as text, while
-        it's already being built or its version is exporting it, and nothing is queued; else None.
+        it's already being built or its version is exporting it, and nothing is queued; else None. Its task is the
+        user's who asked for it, as the route's is, else its creator's. A build that can't be sent takes its mark off.
         """
         expansions = Expansion.objects.filter(id=self.id)
         # marked in one update, so of two callers only one goes on, and only it can take the mark off
@@ -5637,11 +5638,17 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 logger.exception('The rebuild of expansion %s failed', self.id)
             return None
         # its args name the expansion, so has_build_to_run finds it
-        task = Task.new(queue='indexing', username=self.created_by, name=seed_children_to_expansion.__name__,
+        task = Task.new(queue='indexing', user=user or self.created_by, name=seed_children_to_expansion.__name__,
                         args=list(args))
 
         def queue_build():
-            seed_children_to_expansion.apply_async(args, queue=task.queue, task_id=task.id, persist_args=True)
+            try:
+                seed_children_to_expansion.apply_async(args, queue=task.queue, task_id=task.id, persist_args=True)
+            except Exception:
+                # never published: no build would take the mark off, and a rebuild asked for later would be refused
+                task.delete()
+                Expansion.objects.filter(id=self.id, is_processing=True).update(is_processing=False)
+                raise
             self.record_build_queued()  # only once it's published
         transaction.on_commit(queue_build)
         return None

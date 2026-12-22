@@ -9,7 +9,8 @@ from rest_framework.fields import CharField, DateField, SerializerMethodField, C
     BooleanField, ListField, URLField
 
 from core.code_systems.serializers import CodeSystemConceptSerializer, TextField
-from core.collections.models import Collection, CollectionReference, ExpansionParameters
+from core.collections.constants import EXPANSION_IS_PROCESSING
+from core.collections.models import Collection, CollectionReference, Expansion, ExpansionParameters
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.parsers import CollectionReferenceParser
 from core.collections.serializers import CollectionCreateOrUpdateSerializer
@@ -283,9 +284,11 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                     self._errors.update(errors)
                     return collection
                 rebuild = ExpansionParameters.leaves_retired_out(collection) != self.left_out_before
+                if rebuild or validated_data.get('references') is not None:
+                    self.refuse_while_rebuilt(collection)
                 rebuild = self.replace_references(collection, validated_data.get('references'), user) or rebuild
                 if rebuild:
-                    self.queue_rebuild(collection)
+                    self.queue_rebuild(collection, user)
         except ReferencesRefused as ex:
             self._errors.update(ex.errors)
             return instance
@@ -344,7 +347,19 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
             reference.id for references_ in stored.values() for reference in references_ if reference.id not in kept]
 
     @staticmethod
-    def queue_rebuild(head):
+    def refuse_while_rebuilt(head):
+        """
+        Refuses an update that changes HEAD's compose or its rule on retired concepts while HEAD's default expansion is
+        being built: a build reads the references as they were when it began, so what the update adds or removes could
+        be lost. Its row is locked until the update ends, so a rebuild queued meanwhile (queue_rebuild) is seen.
+        """
+        expansion = Expansion.objects.select_for_update(no_key=True).filter(
+            id=head.expansion.id).first() if head.expansion_uri else None
+        if expansion is not None and expansion.is_processing:
+            raise ReferencesRefused({'compose': [EXPANSION_IS_PROCESSING]})
+
+    @staticmethod
+    def queue_rebuild(head, user):
         """
         HEAD's default expansion rebuilt with its version locks, after an update changed its own rule on retired
         concepts or took references away: its members were evaluated before. Queued as the API's re-evaluation is, once
@@ -352,7 +367,7 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         built or exported. A member that leaves moves HEAD's export key, as any removal from an expansion does.
         """
         expansion = head.expansion if head.expansion_uri else None
-        refusal = expansion.queue_rebuild(keep_locks=True) if expansion is not None else None
+        refusal = expansion.queue_rebuild(keep_locks=True, user=user) if expansion is not None else None
         if refusal:
             raise ReferencesRefused({'compose': [refusal]})
 

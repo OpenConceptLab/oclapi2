@@ -1171,14 +1171,15 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
         """Through Expansion.queue_rebuild, keeping its version locks, inside the update's transaction, so a refusal
         undoes the update too; and the references it removed queue no re-add, which the rebuild makes needless"""
         whole = {'include': [{'system': self.source.canonical_url}]}
-        self.assertEqual(self.write({
-            **whole, 'exclude': [{'system': self.source.canonical_url, 'concept': [{'code': 'A'}]}]}).status_code, 201)
+        # the listed code's include is removed: what it selected, A, the whole code system's selects too
+        self.assertEqual(self.write({'include': [
+            *whole['include'], {'system': self.source.canonical_url, 'concept': [{'code': 'A'}]}]}).status_code, 201)
 
         with patch.object(Expansion, 'queue_rebuild', autospec=True, return_value=None) as queue_rebuild, \
                 patch('core.collections.models.readd_references_to_expansion_on_references_removal') as readd:
-            self.assertEqual(self.update({**whole, 'inactive': False}).status_code, 200)
+            self.assertEqual(self.update(whole).status_code, 200)
 
-        queue_rebuild.assert_called_once_with(self.head().expansion, keep_locks=True)
+        queue_rebuild.assert_called_once_with(self.head().expansion, keep_locks=True, user=self.user)
         readd.assert_not_called()
         readd.apply_async.assert_not_called()
 
@@ -1197,6 +1198,11 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
 
                 with exporting:
                     response = self.update({'inactive': False, 'include': [{'system': 'http://example.org/other'}]})
+                    if busy == 'processing':  # one that only adds is refused too: the build would miss what it adds
+                        added = self.update({**whole, 'exclude': [
+                            {'system': self.source.canonical_url, 'concept': [{'code': 'A'}]}]}, version='3')
+                        self.assertEqual(added.status_code, 400, added.data)
+                        self.assertIn('being processed', str(added.data))
 
                 self.assertEqual(response.status_code, 400, response.data)
                 self.assertIn('being processed' if busy == 'processing' else 'being exported', str(response.data))
