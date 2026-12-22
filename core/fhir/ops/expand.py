@@ -52,8 +52,8 @@ from collections import defaultdict
 from functools import cached_property
 
 from django.conf import settings
-from django.db.models import BooleanField, Case, Exists, ExpressionWrapper, F, Func, IntegerField, JSONField, \
-    OuterRef, Q, Subquery, Value, When
+from django.db.models import BooleanField, Case, Exists, ExpressionWrapper, F, FilteredRelation, Func, IntegerField, \
+    JSONField, OuterRef, Q, Subquery, Value, When
 from django.db.models.functions import Coalesce, JSONObject
 from django.db.models.lookups import Regex
 
@@ -391,19 +391,18 @@ class Expander:
         Postgres takes the tables for empty, it could read all of it for each link.
         """
         members = Expansion.concepts.through.objects.filter(expansion_id=self.expansion.id)
-        links = Concept.sources.through.objects.filter(
-            concept_id__in=members.values('concept_id'), source_id__in=self.live_releases().values('id'))
-        newest = [links.filter(source_id__in=versions.through.objects.filter(
-            expansion_id=self.expansion.id).values('source_id')) for versions in (
-                Expansion.explicit_source_versions, Expansion.evaluated_source_versions)] + [links]
-        first, *rest = (holding.annotate(rank=Value(rank)).order_by('concept_id', '-source_id').distinct(
-            'concept_id').values_list('concept_id', 'rank', 'source__version', 'source__canonical_url')
-            for rank, holding in zip((2, 1, 0), newest))
-        best = {}
-        for member, rank, version, url in first.union(*rest, all=True):
-            if member in member_ids and rank > best.get(member, (-1,))[0]:
-                best[member] = (rank, {'version': version, 'url': url})
-        return {member: release for member, (_, release) in best.items()}
+        pins = {  # the expansion's pins of each release, as left joins: a condition in a subquery is checked row by row
+            tier: FilteredRelation(f'source__{related}', condition=Q(**{f'source__{related}__id': self.expansion.id}))
+            for tier, related in (('explicit', 'expansions_explicit_source_versions_set'),
+                                  ('evaluated', 'expansions_evaluated_source_versions_set'))}
+        # one row a member: the release in the highest tier (an explicit pin, an evaluated one, any), the newest in it
+        best = Concept.sources.through.objects.filter(
+            concept_id__in=members.values('concept_id'), source_id__in=self.live_releases().values('id')).annotate(
+            **pins).annotate(tier=Case(When(explicit__isnull=False, then=Value(2)),
+                                       When(evaluated__isnull=False, then=Value(1)), default=Value(0))).order_by(
+            'concept_id', '-tier', '-source_id').distinct('concept_id')
+        return {member: {'version': version, 'url': url} for member, version, url in best.values_list(
+            'concept_id', 'source__version', 'source__canonical_url') if member in member_ids}
 
     def releases(self, members, rows):
         """
