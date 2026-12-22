@@ -1451,7 +1451,8 @@ def readd_references_to_expansion_on_references_removal(expansion_id, removed_re
     expansion = Expansion.objects.filter(id=expansion_id).first()
     if expansion and removed_reference_ids:
         if selected is None:
-            reference_to_readd = expansion.collection_version.references.exclude(id__in=removed_reference_ids)
+            reference_to_readd = expansion.collection_version.references.exclude(
+                id__in=removed_reference_ids).order_by('id')
             expansion.add_references(reference_to_readd, True, True, False)
         else:
             expansion.readd_selected(selected, removed_reference_ids)

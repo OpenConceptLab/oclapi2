@@ -13,7 +13,7 @@ from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError, PermissionDenied, ObjectDoesNotExist
 from django.db import models, transaction, connection
-from django.db.models import UniqueConstraint, F, QuerySet, Max, Exists, OuterRef
+from django.db.models import UniqueConstraint, F, QuerySet, Max, Min, Exists, OuterRef
 from django.db.models.functions import Coalesce, Lower, Upper
 from django.db.models.lookups import In
 from django.utils import timezone
@@ -4130,8 +4130,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         self.add_references([*includes.filter(id__in=ReferencedConcept.objects.filter(
             reference__in=includes, concept__versioned_object_id__in=selected['concepts']).values('reference_id')
         ).union(includes.filter(id__in=ReferencedMapping.objects.filter(
-            reference__in=includes, mapping__versioned_object_id__in=selected['mappings']).values('reference_id'))),
-            *references.exclude(include=True)], is_adding_all=True, only=selected)
+            reference__in=includes, mapping__versioned_object_id__in=selected['mappings']).values('reference_id'))
+        ).order_by('id'), *references.exclude(include=True).order_by('id')], is_adding_all=True, only=selected)
 
     @staticmethod
     def save_selected(reference, concepts, mappings, only):
@@ -4289,7 +4289,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             exclude_ids = [ref.id for ref in exclude_refs]
             given_ids = [*(ref.id for ref in include_refs), *exclude_ids]
             existing_exclude_refs = self.collection_version.references.exclude(
-                include=True).exclude(id__in=exclude_ids)
+                include=True).exclude(id__in=exclude_ids).order_by('id')
             if isinstance(exclude_refs, QuerySet):
                 exclude_refs |= existing_exclude_refs
             else:
@@ -5179,7 +5179,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         swap_head = not version.is_head and bool(self.built_with) and (force_reevaluate or not is_request_time)
         previous_concept_ids = set(self.concepts.values_list('id', flat=True)) if swap_head and index else set()
         previous_mapping_ids = set(self.mappings.values_list('id', flat=True)) if swap_head and index else set()
-        references = version.references if references is None else references
+        # in the order they were added, which its exclusions are evaluated in (and resolved-repo-updates predicts)
+        references = version.references.order_by('id') if references is None else references
         if swap_head:
             references = list(references.all() if isinstance(references, models.Manager) else references)
             for reference in references:
@@ -5937,25 +5938,26 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 resolved[key] = repo_version if repo_version.id else None
             return resolved[key]
 
-        # evaluated_versions as (version, include): a build takes its includes first
+        # evaluated_versions as (version, include, id): a build takes its includes first, then its exclusions in the
+        # order they were added, so an exclusion picks only among those before it
         evaluated_versions, resource_versioned = [], {}
         references = self.collection_version.references.filter(
             models.Q(system__isnull=False) | models.Q(valueset__isnull=False))
         no_resource_version = models.Q(resource_version__isnull=True) | models.Q(resource_version='')
         resolution_on = CollectionReference.is_resource_version_repo_resolution_on()
-        # each distinct way of naming repositories once. Concept or mapping version references are loaded only for
-        # the release pick; without it they keep just what their system or value sets name, as any reference does
+        # each distinct way of naming repositories once, with its first reference. Concept or mapping version references
+        # are loaded only for the release pick; without it they keep what their system or value sets name, as any does
         named = (references.filter(no_resource_version) if resolution_on else references).values_list(
-            'system', 'version', 'namespace', 'valueset', 'include').order_by().distinct()
+            'system', 'version', 'namespace', 'valueset', 'include').annotate(first_id=Min('id')).order_by()
         resource_version_references = references.exclude(no_resource_version).only(
             'system', 'version', 'namespace', 'valueset', 'code', 'resource_version', 'reference_type', 'expression',
             'include'
         ) if resolution_on else []
-        for reference in [
-                *(CollectionReference(
+        for reference, reference_id in [
+                *((CollectionReference(
                     system=system, version=version, namespace=namespace, valueset=valueset, include=include
-                ) for system, version, namespace, valueset, include in named),
-                *resource_version_references]:
+                ), first_id) for system, version, namespace, valueset, include, first_id in named),
+                *((reference, reference.id) for reference in resource_version_references)]:
             namespace = reference.namespace or default_namespace
             for valueset in reference.valueset or []:
                 version = resolve(Collection, valueset, namespace) \
@@ -5977,7 +5979,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             if rule:  # a parameter decides its version, recorded as evaluated
                 if rule.version:
                     kept['evaluated_source_versions'].add(rule.version.id)
-                    evaluated_versions.append((rule.version, reference.include))
+                    evaluated_versions.append((rule.version, reference.include, reference_id))
                 continue
             version = resolve(Source, reference.system, namespace, reference.version or None)
             pinned = pinned_wildcards.get(reference.system_repository) if reference.names_wildcard_version and \
@@ -5999,14 +6001,15 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             picked_from = [
                 entry for entry in system_versions if drop_version(entry.uri) == drop_version(version.uri)
             ] or [version]
-            evaluated_versions.extend((_version, reference.include) for _version in picked_from)
+            evaluated_versions.extend((_version, reference.include, reference_id) for _version in picked_from)
         if resolution_on:
             for latest, references in resource_versioned.values():
                 holders = CollectionReference.get_repo_versions_holding_resource_versions(references, latest)
                 for reference in references:
                     picked = CollectionReference.pick_repo_version_with_resource_version(
                         holders.get(reference.resource_version_key, []), [
-                            _version for _version, include in evaluated_versions if include or not reference.include])
+                            _version for _version, include, evaluated_id in evaluated_versions
+                            if include or (not reference.include and evaluated_id < reference.id)])
                     if picked:
                         kept['explicit_source_versions'].add(picked.id)
         return kept
@@ -6221,7 +6224,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         back. Rolled back, so nothing is saved"""
         version = self.collection_version
         swap_head = bool(self.built_with) and not version.is_head
-        references = list(version.references.all())
+        references = list(version.references.order_by('id'))
         for reference in references:
             reference._async = swap_head  # pylint: disable=protected-access
         with transaction.atomic():
