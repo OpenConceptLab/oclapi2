@@ -2933,6 +2933,30 @@ class CollectionReferenceTest(OCLTestCase):
         self.assertEqual(errors, {})
         self.assertEqual(head.references.count(), 1)
 
+    @patch('core.collections.models.es_to_pks')
+    def test_add_references_skips_a_held_reference_without_evaluating_it(self, es_to_pks_mock):
+        source = OrganizationSourceFactory()
+        ConceptFactory(parent=source)
+        head = OrganizationCollectionFactory(version='HEAD')
+
+        def reference():
+            return CollectionReference(
+                system=source.uri, filter=[{'property': 'q', 'op': '=', 'value': 'foo'}], reference_type='concepts')
+
+        es_to_pks_mock.return_value = []
+        _, errors = head.add_references([reference()], head.created_by, skip_held=True)
+        self.assertEqual(errors, {})
+        self.assertEqual(head.references.count(), 1)
+        self.assertTrue(es_to_pks_mock.called)  # the search is what a held one must not need
+
+        es_to_pks_mock.reset_mock()
+        es_to_pks_mock.side_effect = Exception('search timed out')
+        added, errors = head.add_references([reference()], head.created_by, skip_held=True)
+
+        self.assertEqual((added, errors), ([], {}))
+        self.assertEqual(head.references.count(), 1)
+        es_to_pks_mock.assert_not_called()
+
     def test_an_include_sent_as_1_is_paired_with_its_exclusion_without_auto_expansion(self):
         uri = ConceptFactory().uri
         head = OrganizationCollectionFactory(version='HEAD', autoexpand_head=False)

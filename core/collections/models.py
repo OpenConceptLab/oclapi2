@@ -279,9 +279,9 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                     errors[concept.uri] = {'errors': [*errors1, *errors2]}
         return errors
 
-    def get_held_references(self, reference, *expressions):
-        """Its references of the reference's address, or of any of `expressions`, and direction (include or exclude)"""
-        return self.references.filter(expression__in={reference.expression, *expressions}, include=reference.include)
+    def get_held_references(self, reference):
+        """Its references of the reference's address and direction (include or exclude)"""
+        return self.references.filter(expression=reference.expression, include=reference.include)
 
     def check_concept_uniqueness_in_collection_and_locale_by_name_attribute(
             self, concept, attribute, value, error_message
@@ -413,11 +413,14 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             reference.collection = self
             reference.created_by = user
             reference._async = _async  # pylint: disable=protected-access
-            submitted = reference.expression  # validate can resolve it to another address
+            submitted = reference.expression
+            if skip_held and submitted and self.get_held_references(reference).exists():
+                continue  # before validate evaluates it, which can need a search
             try:
                 reference_errors = self.validate(reference) or self.get_import_loop_errors(reference)
-                if skip_held and reference.expression and self.get_held_references(reference, submitted).exists():
-                    continue
+                if skip_held and reference.expression not in (None, submitted) and \
+                        self.get_held_references(reference).exists():
+                    continue  # validate resolved it to an address held already
                 if not reference_errors:
                     reference.save()
             except Exception as ex:
