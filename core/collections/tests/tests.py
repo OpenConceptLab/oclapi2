@@ -47,7 +47,7 @@ from core.collections.tests.factories import OrganizationCollectionFactory, Expa
 from core.collections.utils import is_mapping, is_concept, is_version_specified, \
     get_concept_by_expression
 from core.common.constants import OPENMRS_VALIDATION_SCHEMA, ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, \
-    RETIRED_ACCESS_TYPE_EDIT, HEAD, SUPER_ADMIN_USER_ID
+    RETIRED_ACCESS_TYPE_EDIT, HEAD, SUPER_ADMIN_USER_ID, ALL
 from core.common.tasks import add_references, seed_children_to_new_version, seed_children_to_expansion, \
     delete_collection, export_collection, collection_version_compare, index_expansion_concepts, index_expansion_mappings
 from core.common.tasks import update_collection_active_concepts_count
@@ -581,6 +581,119 @@ class CollectionTest(OCLTestCase):
         self.assertEqual(collection.expansion.concepts.first().uri, concept1.uri)
         self.assertEqual(collection.references.first().expression, concept1.uri)
         batch_index_resources_mock.apply_async.assert_called()
+
+    def collection_with_counted_members(self):
+        """A collection with two concepts and a mapping referenced, counted as its expansion holds them"""
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        collection.expansion_uri = expansion.uri
+        collection.save()
+        source = OrganizationSourceFactory()
+        concept1 = ConceptFactory(parent=source)
+        concept2 = ConceptFactory(parent=source)
+        mapping = MappingFactory(from_concept=concept1, to_concept=concept2, parent=source)
+        collection.add_expressions({'expressions': [concept1.uri, concept2.uri, mapping.uri]}, collection.created_by)
+        collection.refresh_from_db()
+        self.assertEqual((collection.active_concepts, collection.active_mappings), (2, 1))
+        return collection, concept1, concept2, mapping
+
+    def assert_counts(self, collection, concepts, mappings):
+        """Stored counts, as saved, are the expansion's"""
+        collection = Collection.objects.get(id=collection.id)
+        self.assertEqual(collection.expansion.concepts.count(), concepts)
+        self.assertEqual(collection.expansion.mappings.count(), mappings)
+        self.assertEqual((collection.active_concepts, collection.active_mappings), (concepts, mappings))
+
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_delete_references_by_expression_recounts(self):
+        collection, _, concept2, mapping = self.collection_with_counted_members()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            collection.delete_references([concept2.uri, mapping.uri])
+
+        self.assert_counts(collection, 1, 0)
+
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_remove_references_by_id_recounts(self):
+        collection, concept1, _, _ = self.collection_with_counted_members()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            collection.remove_references(collection.references.filter(expression=concept1.uri))
+
+        self.assert_counts(collection, 1, 1)
+
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_delete_all_references_recounts(self):
+        collection, _, _, _ = self.collection_with_counted_members()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            collection.delete_references(ALL)
+
+        self.assert_counts(collection, 0, 0)
+
+    def test_remove_references_of_nothing_does_not_recount(self):
+        collection, _, _, _ = self.collection_with_counted_members()
+
+        with patch.object(Collection, 'update_children_counts') as update_children_counts_mock:
+            collection.remove_references(collection.references.none())
+
+        update_children_counts_mock.assert_not_called()
+
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_hard_deleting_a_concept_recounts_the_collections_holding_it(self):
+        collection, _, concept2, _ = self.collection_with_counted_members()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            concept2.delete()
+
+        self.assert_counts(collection, 1, 1)
+
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_hard_deleting_a_mapping_recounts_the_collections_holding_it(self):
+        collection, _, _, mapping = self.collection_with_counted_members()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            mapping.delete()
+
+        self.assert_counts(collection, 2, 0)
+
+    def test_hard_deleting_a_member_of_a_non_default_expansion_does_not_recount(self):
+        collection = OrganizationCollectionFactory()
+        collection.expansion_uri = ExpansionFactory(collection_version=collection).uri
+        collection.save()
+        concept = ConceptFactory()
+        ExpansionFactory(collection_version=collection).concepts.add(concept)
+
+        with patch.object(Collection, 'update_concepts_count') as update_concepts_count_mock, \
+                self.captureOnCommitCallbacks(execute=True):
+            concept.delete()
+
+        update_concepts_count_mock.assert_not_called()
+
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_hard_delete_recounts_a_version_whose_default_became_the_expansion_holding_it_before_the_delete(self):
+        concept = ConceptFactory()
+        collection = OrganizationCollectionFactory()
+        collection.expansion_uri = ExpansionFactory(collection_version=collection).uri
+        collection.save()
+        holder = ExpansionFactory(collection_version=collection)
+        holder.concepts.add(concept)
+        Collection.objects.filter(id=collection.id).update(active_concepts=1)
+        before_members_delete = Expansion.before_members_delete
+
+        def switch_after_the_lookup(resource_type, member_ids):
+            after_delete = before_members_delete(resource_type, member_ids)
+            Collection.objects.filter(id=collection.id).update(expansion_uri=holder.uri)
+            return after_delete
+
+        with patch.object(Expansion, 'before_members_delete', side_effect=switch_after_the_lookup), \
+                self.captureOnCommitCallbacks(execute=True):
+            concept.delete()
+
+        collection.refresh_from_db()
+        self.assertEqual(collection.expansion.id, holder.id)
+        self.assertEqual(collection.expansion.concepts.count(), 0)
+        self.assertEqual(collection.active_concepts, 0)
 
     def test_seed_references(self):
         collection1 = OrganizationCollectionFactory()
@@ -4010,6 +4123,83 @@ class TasksTest(OCLTestCase):
         # the one that wasn't queued leaves no task behind
         self.assertFalse(Task.objects.filter(id=concepts_apply_async_mock.call_args.kwargs['task_id']).exists())
         self.assertTrue(Task.objects.filter(id=mappings_apply_async_mock.call_args.kwargs['task_id']).exists())
+
+    @patch('core.common.models.get_current_authorized_user', Mock(return_value=None))
+    @patch('core.common.tasks.delete_search_documents.apply_async', Mock())
+    @patch('core.common.tasks.update_source_active_concepts_count.apply_async', Mock())
+    @patch('core.common.tasks.update_collection_active_mappings_count.apply_async')
+    @patch('core.common.tasks.update_collection_active_concepts_count.apply_async')
+    def test_a_purge_recounts_each_collection_version_holding_its_members_once(
+            self, concepts_apply_async_mock, mappings_apply_async_mock):
+        concepts = [ConceptFactory(parent=OrganizationSourceFactory()) for _ in range(3)]
+        holders = []
+        for _ in range(2):
+            collection = OrganizationCollectionFactory()
+            expansion = ExpansionFactory(collection_version=collection)
+            collection.expansion_uri = expansion.uri
+            collection.save()
+            expansion.concepts.add(*concepts)
+            holders.append(collection)
+        ExpansionFactory(collection_version=holders[0]).concepts.add(*concepts)  # not a default: no recount of its own
+
+        with override_settings(TEST_MODE=False), self.captureOnCommitCallbacks(execute=True):
+            Concept.batch_delete(Concept.objects.filter(id__in=[concept.id for concept in concepts]))
+
+        self.assertEqual(
+            sorted(queued.args[0] for queued in concepts_apply_async_mock.call_args_list),
+            sorted((holder.id,) for holder in holders))
+        mappings_apply_async_mock.assert_not_called()
+        self.assertFalse(Concept.objects.filter(id__in=[concept.id for concept in concepts]).exists())
+
+    def test_a_rolled_back_savepoint_drops_its_recounts_and_the_rest_run_once(self):
+        expansions, concepts = {}, {}
+        for name in 'ABC':
+            collection = OrganizationCollectionFactory()
+            expansions[name] = ExpansionFactory(collection_version=collection)
+            collection.expansion_uri = expansions[name].uri
+            collection.save()
+            concepts[name] = ConceptFactory()
+            expansions[name].concepts.add(concepts[name])
+
+        def queue(*names):  # what a hard delete of these expansions' members registers once it has run
+            Expansion.before_members_delete('concepts', [concepts[name].id for name in names])()
+
+        with patch.object(Collection, 'update_concepts_count', autospec=True) as update_concepts_count_mock, \
+                self.captureOnCommitCallbacks(execute=True):
+            queue('A')
+            try:
+                with transaction.atomic():
+                    queue('B')
+                    raise IntegrityError('rolled back')
+            except IntegrityError:
+                pass
+            queue('A', 'C')
+
+        self.assertEqual(
+            sorted(recounted.args[0].id for recounted in update_concepts_count_mock.call_args_list),
+            sorted([expansions['A'].collection_version_id, expansions['C'].collection_version_id]))
+
+    def test_a_rolled_back_savepoint_that_registered_first_does_not_stop_the_later_recounts(self):
+        collection = OrganizationCollectionFactory()
+        expansion = ExpansionFactory(collection_version=collection)
+        collection.expansion_uri = expansion.uri
+        collection.save()
+        concept = ConceptFactory()
+        expansion.concepts.add(concept)
+
+        with patch.object(Collection, 'update_concepts_count', autospec=True) as update_concepts_count_mock, \
+                self.captureOnCommitCallbacks(execute=True):
+            try:
+                with transaction.atomic():
+                    Expansion.before_members_delete('concepts', [concept.id])()
+                    raise IntegrityError('rolled back')
+            except IntegrityError:
+                pass
+            Expansion.before_members_delete('concepts', [concept.id])()
+            Expansion.before_members_delete('concepts', [concept.id])()
+
+        self.assertEqual([recounted.args[0].id for recounted in update_concepts_count_mock.call_args_list],
+                         [collection.id])
 
     def test_update_active_count_takes_its_turn_for_an_id_past_32_bits(self):
         # raises if the lock can't take the id

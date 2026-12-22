@@ -178,6 +178,27 @@ class ConceptViewsAPITest(OCLAPITestCase):
         )
         self.assertEqual(response.status_code, 404)
 
+    @patch('core.collections.models.batch_index_resources', Mock())
+    def test_db_hard_delete_recounts_the_collections_holding_it(self):
+        concept = ConceptFactory(parent=self.source)
+        collection = OrganizationCollectionFactory()
+        collection.expansion_uri = ExpansionFactory(collection_version=collection).uri
+        collection.save()
+        collection.add_expressions({'expressions': [concept.uri]}, collection.created_by)
+        collection.refresh_from_db()
+        self.assertEqual(collection.active_concepts, 1)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.delete(
+                f'{self.source.uri}concepts/{concept.mnemonic}/?hardDelete=true&db=true',
+                HTTP_AUTHORIZATION=f"Token {self.admin_token}"
+            )
+
+        self.assertEqual(response.status_code, 204)
+        collection.refresh_from_db()
+        self.assertEqual(collection.expansion.concepts.count(), 0)
+        self.assertEqual(collection.active_concepts, 0)
+
     def test_hard_delete_versioned_concept_not_found_404(self):
         from core.concepts.views import ConceptRetrieveUpdateDestroyView
         concept = ConceptFactory(parent=self.source)
