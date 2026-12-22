@@ -35,7 +35,7 @@ from core.sources.constants import SOURCE_TYPE, SOURCE_VERSION_TYPE, HIERARCHY_R
     SEEDED_FROM_REPO_VERSION, SEEDED_FROM_IMPORT, ISOLATED_METADATA_FIELDS, ISOLATED_REQUIRED_METADATA_FIELDS, \
     HIERARCHY_ROOT_CANNOT_BE_DROPPED, ISOLATED_VERSION_NEEDS_ONE_SOURCE_VERSION, DROPPED_CHILDREN_CHUNK_SIZE, \
     ISOLATED_VERSION_TARGET_MISMATCH, CONTENT_TYPE_SUPPLEMENT, SUPPLEMENTS_REQUIRED, SUPPLEMENTS_FORMAT, \
-    SEED_MEMBERS_WRITTEN, SEED_RELEASE_INDEXED, SEED_STAGE
+    SEED_MEMBERS_WRITTEN, SEED_RELEASE_INDEXED, SEED_STAGE, SEED_HEAD_COPIED
 from core.tasks.models import Task
 from core.users.constants import USER_OBJECT_TYPE
 
@@ -499,8 +499,38 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     @staticmethod
     def get_import_target(line):
         """The source an import line names: (owner kind, owner, source mnemonic), read as the importers read it."""
-        owner_type = (line.get('owner_type', '') or '').lower()
+        owner_type = str(line.get('owner_type') or '').lower()  # a malformed one fails its line, not the import
         return 'user' if owner_type == 'user' else 'org', line.get('owner'), line.get('source')
+
+    @staticmethod
+    def get_import_target_uri(target):
+        """The URL of an import target (get_import_target), as the importers look its source up."""
+        owner_kind, owner, source = target
+        return f'/{"users" if owner_kind == "user" else "orgs"}/{owner}/sources/{source}/'
+
+    @staticmethod
+    def get_import_target_uris(lines):
+        """
+        The sources an import's lines write to: those its concept, mapping and version lines name, and the sources its
+        Source lines make, update or delete, by their id.
+        """
+        uris = set()
+        for line in lines:
+            kind = str(line.get('type', '')).lower() if isinstance(line, dict) else None
+            if kind in ('concept', 'mapping', 'source version'):
+                uris.add(Source.get_import_target_uri(Source.get_import_target(line)))
+            elif kind == 'source' and line.get('id') not in (None, ''):  # an id of 0 names source '0'
+                uris.add(Source.get_import_target_uri(Source.get_import_target({**line, 'source': line['id']})))
+        return uris
+
+    @classmethod
+    def get_claimable_uris(cls, uris, user):
+        """Of these sources' URLs, those an import by `user` may claim: sources it can edit, and ones not made yet."""
+        uris = set(uris)
+        if not user:
+            return uris
+        return uris - {
+            source.uri for source in cls.objects.filter(uri__in=uris, version=HEAD) if not source.has_edit_access(user)}
 
     @staticmethod
     def validate_import_targets(version_line, targets):
@@ -811,6 +841,16 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             if latest_released:
                 latest_released.index_children_async(user, {'is_in_latest_source_version': True})
 
+    @staticmethod
+    def get_latest_ids(queryset):
+        """
+        The latest row of each versioned object: the newest, where a race left more than one flagged latest, as
+        get_latest_version picks it.
+        """
+        return list(queryset.filter(is_latest_version=True).order_by(
+            'versioned_object_id', *Concept.LATEST_ROW_ORDER
+        ).distinct('versioned_object_id').values_list('id', flat=True))
+
     def index_concepts_verified(self, was_verified, user=None):
         """
         The latest release's concepts carry its verified flag in search (ocl_issues#3027): setting or clearing its
@@ -834,7 +874,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         if head:
             through_model = Concept.sources.through
             through_model.objects.filter(source_id=self.id).delete()
-            concept_ids = list(head.concepts.filter(is_latest_version=True).values_list('id', flat=True))
+            concept_ids = self.get_latest_ids(head.concepts)
             through_objects = [through_model(source_id=self.id, concept_id=cid) for cid in concept_ids]
             through_model.objects.bulk_create(through_objects, batch_size=5000)
             if index:
@@ -847,7 +887,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         if head:
             through_model = Mapping.sources.through
             through_model.objects.filter(source_id=self.id).delete()
-            mapping_ids = list(head.mappings.filter(is_latest_version=True).values_list('id', flat=True))
+            mapping_ids = self.get_latest_ids(head.mappings)
             through_objects = [through_model(source_id=self.id, mapping_id=mid) for mid in mapping_ids]
             through_model.objects.bulk_create(through_objects, batch_size=5000)
             if index:
@@ -972,7 +1012,7 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
             if not seed_task:
                 # The latest release's walk stops at it: its True write, queued once seeded, restores shared members
                 return partial_doc, exclude_members_of
-            if get(seed_task, 'summary') == {SEED_STAGE: SEED_RELEASE_INDEXED}:
+            if get(seed_task, f'summary.{SEED_STAGE}') == SEED_RELEASE_INDEXED:
                 superseded.record_seed_stage(SEED_MEMBERS_WRITTEN)
         return {key: value for key, value in partial_doc.items() if key != 'is_in_latest_source_version'}, None
 
@@ -1048,11 +1088,23 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
         seed_task = self.get_seed_new_version_task()
         return bool(seed_task and not seed_task.is_success and not get(seed_task.summary, SEED_STAGE))
 
+    @property
+    def has_copied_head(self):
+        """Whether its seed task copied HEAD's members to it, and kept them: a failed one's are copied again"""
+        seed_task = self.get_seed_new_version_task()
+        return bool(seed_task and (get(seed_task.summary, SEED_STAGE) or get(seed_task.summary, SEED_HEAD_COPIED)))
+
+    def record_head_copied(self):
+        """Kept on the seed task with the copy, before its stage, which a release request reads (is_awaiting_members)"""
+        seed_task = self.get_seed_new_version_task()
+        if seed_task:
+            Task.update_summary(seed_task.id, **{SEED_HEAD_COPIED: True})
+
     def record_seed_stage(self, stage):
         """Kept on the seed task, which requests saving a copy of this version loaded earlier can't overwrite."""
         seed_task = self.get_seed_new_version_task()
         if seed_task:
-            Task.objects.filter(id=seed_task.id).update(summary={SEED_STAGE: stage})
+            Task.update_summary(seed_task.id, **{SEED_STAGE: stage})  # keeps SEED_HEAD_COPIED
 
     def get_released_versions_to_unflag(self):
         """
