@@ -13,7 +13,7 @@ from core.collections.models import Collection
 from core.collections.tests.factories import ExpansionFactory, OrganizationCollectionFactory
 from core.collections.tests.tests_evaluation import row_counts
 from core.common.constants import ACCESS_TYPE_NONE, HEAD
-from core.common.tests import OCLTestCase
+from core.common.tests import OCLAPITransactionTestCase, OCLTestCase
 from core.common.tests_side_effects import REFUSING_LOCMEM
 from core.concepts.tests.factories import ConceptFactory
 from core.fhir.constants import FHIR_WORKSPACE_TOGGLE
@@ -120,6 +120,43 @@ class WorkspaceGuardTest(WorkspaceTestMixin, OCLTestCase):
             with self.assertRaises(SideEffectRefused):
                 connections.get_connection().index(index='concepts', document={})
 
+    def test_a_request_that_loads_nothing_writes_nothing(self):
+        url = f'{TEST}/CodeSystem/stored'
+        stored = release(url, ['s1'])
+        with CaptureQueriesContext(connection) as queries, self.workspace().open() as workspace:
+            self.assertEqual(workspace.resolve(Source, url).mnemonic, stored.mnemonic)
+            self.assertFalse(workspace.owns(stored))
+        self.assertEqual([query['sql'] for query in queries.captured_queries if query['sql'].startswith('INSERT')], [])
+
+    def test_a_workspace_opens_once(self):
+        workspace = self.workspace(ig_fixtures.simple())
+        with workspace.open():
+            workspace.resolve(Source, ig_fixtures.simple()['url'])
+        with self.assertRaises(RuntimeError):
+            with workspace.open():
+                raise AssertionError('never opened')
+
+
+class WorkspaceIsolationTest(WorkspaceTestMixin, OCLAPITransactionTestCase):
+    """With no test transaction around it: the workspace's own transaction is the one rolled back"""
+
+    def test_no_other_connection_ever_sees_its_rows(self):
+        before = row_counts()
+        other = connection.copy()
+        self.addCleanup(other.close)
+
+        def seen_elsewhere():
+            with other.cursor() as cursor:
+                cursor.execute("SELECT count(*) FROM organizations WHERE mnemonic LIKE 'fhir-workspace-%'")
+                organizations = cursor.fetchone()[0]
+                cursor.execute('SELECT count(*) FROM sources WHERE canonical_url = %s', [ig_fixtures.simple()['url']])
+                return organizations, cursor.fetchone()[0]
+        with self.workspace(ig_fixtures.simple()).open() as workspace:
+            self.assertTrue(workspace.owns(workspace.resolve(Source, ig_fixtures.simple()['url'])))
+            self.assertEqual(seen_elsewhere(), (0, 0))
+        self.assertEqual(seen_elsewhere(), (0, 0))
+        self.assertEqual(row_counts(), before)
+
 
 class WorkspaceSwitchTest(WorkspaceTestMixin, OCLTestCase):
     def test_toggle_absent_or_off_turns_it_off(self):
@@ -131,6 +168,17 @@ class WorkspaceSwitchTest(WorkspaceTestMixin, OCLTestCase):
                 raise AssertionError('never opened')
         Toggle.objects.filter(name=FHIR_WORKSPACE_TOGGLE).delete()
         self.assertFalse(workspace_on())
+
+    def test_while_off_a_request_that_carries_nothing_opens_no_workspace_either(self):
+        """No transaction (a savepoint, here), no row, no built-in code system: the toggle is all it reads"""
+        set_toggle(FHIR_WORKSPACE_TOGGLE, False)
+        with patch.object(workspace_loader.Loader, 'load_code_system') as load, \
+                CaptureQueriesContext(connection) as queries, self.assertRaises(WorkspaceOff):
+            with self.workspace().open() as workspace:
+                workspace.resolve(Source, GENDER)
+        load.assert_not_called()
+        self.assertEqual(len(queries.captured_queries), 1)
+        self.assertIn('toggles', queries.captured_queries[0]['sql'])
 
 
 class WorkspaceDeadlineTest(WorkspaceTestMixin, OCLTestCase):
