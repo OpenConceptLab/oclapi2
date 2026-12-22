@@ -231,6 +231,8 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
         ident = IdentifierSerializer.include_ocl_identifier(uri, RESOURCE_TYPE, validated_data)
         collection = self.prepare_object(validated_data)
         collection_version = collection.version if collection.version != HEAD else '0.1'
+        if self.refuses_version_id(collection_version):
+            return collection
         collection.version = HEAD
         released = self.as_unreleased_head(collection)
         collection.collection_type = 'ValueSet'
@@ -270,6 +272,8 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
                                             f' {instance.mnemonic}.'})
             return instance
 
+        if self.refuses_version_id(validated_data.get('version', instance.version)):
+            return instance
         user = self.context['request'].user
         try:
             # HEAD's save and its references in one transaction, under HEAD's lock: a refusal leaves both as they were

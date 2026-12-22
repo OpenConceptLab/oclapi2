@@ -125,3 +125,11 @@ class FhirRepositorySerializerMixin:
         head.active_concepts = head.active_mappings = None
         head.last_child_removal_at = None
         return head
+
+    def refuses_version_id(self, version):
+        """Whether the write is refused as its version can't take `version` as its id (a `version` error). Asked before
+        its first save, so a refused write leaves HEAD and its content as they were."""
+        error = self.Meta.model.get_version_id_error(version)
+        if error:
+            self._errors.update({'version': [error]})
+        return bool(error)
