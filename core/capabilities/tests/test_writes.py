@@ -838,8 +838,9 @@ class ImportWriteCheckpointTest(WriteCheckpointTestMixin, OCLAPITestCase):
             package.writestr('concepts.json', json.dumps(self.concept_line(self.source, 'refused')))
             package.writestr('version.json', json.dumps(version_line))
 
+        task = Task.new(queue='bulk_import_root', username=self.user.username, name=Task.IMPORT_IN_SUBTASKS_TASK_NAME)
         result = Importer(
-            'task-id', path, self.user.username, 'Organization', self.org.mnemonic, isolated_version=True).run()
+            task.id, path, self.user.username, 'Organization', self.org.mnemonic, isolated_version=True).run()
 
         self.assertEqual((result['summary']['failed'], result['import_task'], result['subtask_ids']), (1, (), []))
         self.assertEqual((result['summary']['total'], result['summary']['processed']), (2, 1))

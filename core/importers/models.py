@@ -4,7 +4,7 @@ import uuid
 from collections import deque
 from datetime import datetime, timedelta, timezone as dt_timezone
 
-from celery import group
+from celery.result import GroupResult
 from celery.states import PENDING
 from celery.utils.log import get_task_logger
 
@@ -30,11 +30,12 @@ from core.common.models import BatchIndexRun
 from core.common.tasks import bulk_import_parts_inline, delete_organization, batch_index_resources, \
     post_import_update_resource_counts, index_concepts_mapped_codes, get_batch_index_relations, \
     run_deferred_import_indexing
-from core.common.utils import drop_version, is_url_encoded_string, encode_string, to_parent_uri, chunks
+from core.common.utils import drop_version, is_url_encoded_string, encode_string, decode_string, to_parent_uri, chunks
 from core.concepts.models import Concept
 from core.importers.constants import DEFERRED_INDEX_LOCK_KEY, DEFERRED_INDEX_LOCK_SECONDS, \
     DEFERRED_INDEX_MAX_ATTEMPTS, DEFERRED_INDEX_RETRY_SECONDS, DEFERRED_INDEX_FLAGS_SECONDS, \
-    DEFERRED_INDEX_REJECTED_RETRY_SECONDS, DEFERRED_INDEX_RUN_SECONDS, DEFERRED_INDEX_BEAT_SECONDS
+    DEFERRED_INDEX_REJECTED_RETRY_SECONDS, DEFERRED_INDEX_RUN_SECONDS, DEFERRED_INDEX_BEAT_SECONDS, \
+    CONCEPT_IMPORT_ID_MATCHES_MANY
 from core.mappings.models import Mapping
 from core.orgs.models import Organization
 from core.sources.constants import ISOLATED_METADATA_FIELDS, ISOLATED_VERSION_CONTENT_FAILED, \
@@ -85,6 +86,22 @@ class BaseImporter:
             self.set_user()
         if user:
             self.user = user
+
+    def get_import_target_uris(self):
+        return Source.get_import_target_uris(self.input_list)
+
+    def claim_import_targets(self):
+        """
+        Claims the sources this import writes to for its task (Task.claim_import_targets). Returns why it can't run
+        when another import into one of them hasn't finished, else None.
+        """
+        uris = sorted(Source.get_claimable_uris(self.get_import_target_uris(), self.user))
+        refusal = Task.claim_import_targets(get(self, 'self_task_id'), uris, self.user)
+        if refusal:
+            return refusal
+        if self.task and get(self, 'self_task_id'):  # so a later save of the task keeps the claim
+            self.task.import_targets = uris or None
+        return None
 
     def populate_input_list(self):
         if isinstance(self.content, list):
@@ -211,6 +228,22 @@ class BaseResourceImporter:
     @staticmethod
     def get_resource_type():
         raise NotImplementedError()
+
+    @staticmethod
+    def get_line_key(line):  # pylint: disable=unused-argument
+        """
+        What a line writes, for an import to keep lines that write the same resource in one part, run in their order.
+        '' when that isn't known from the line alone.
+        """
+        return ''
+
+    @staticmethod
+    def normalize_code(code):
+        """One form of a code for a line key, however it's written: `A B`, `A%20B` and `a+b` are the same."""
+        code = '' if code is None else str(code)  # an id of 0 is one
+        while (decoded := decode_string(code)) != code:
+            code = decoded
+        return code.lower()
 
     def get(self, attr, default_value=None):
         return self.data.get(attr, default_value)
@@ -363,8 +396,7 @@ class OrganizationImporter(BaseResourceImporter):
                     return None
                 org.updated_by = self.user
                 org.save(update_fields=['updated_by'])
-                delete_organization(org.id)
-                return DELETED
+                return FAILED if delete_organization(org.id) is False else DELETED
             return PERMISSION_DENIED
         return NOT_FOUND
 
@@ -489,7 +521,7 @@ class SourceVersionImporter(BaseResourceImporter):
             refusal = self.get_write_refusal(source)
             if refusal is not None:
                 return refusal
-            errors = Source.persist_new_version(source, self.user)
+            errors = Source.persist_new_version(source, self.user, holds_import_claim=True)
             return errors or CREATED
         return PERMISSION_DENIED
 
@@ -965,6 +997,11 @@ class ConceptImporter(BaseResourceImporter):
     def get_resource_type():
         return 'Concept'
 
+    @staticmethod
+    def get_line_key(line):
+        """Its id, whatever its case, type or encoding. '' without one: the concept it makes is a new one."""
+        return BaseResourceImporter.normalize_code(get(line, 'id'))
+
     def __init__(  # pylint: disable=too-many-arguments
             self, data, user, update_if_exists, skip_hierarchy_tasks=False, cache=None, isolated=False,
             write_refusals=None
@@ -996,8 +1033,19 @@ class ConceptImporter(BaseResourceImporter):
             mnemonic = encode_string(mnemonic, safe='')
         self.queryset = Concept.objects.filter(
             parent__uri=parent_uri, mnemonic=mnemonic, id=F('versioned_object_id')
-        )
+        ).order_by(*Concept.RESOLVE_ORDER)  # the concept the hierarchy step resolves the id to
         return self.queryset
+
+    def get_twins_error(self):
+        """
+        The line's failure when more than one live concept in its source has its id: it can't tell which to write. A
+        retired or dropped duplicate leaves it to the live one (Concept.RESOLVE_ORDER), as the hierarchy step resolves
+        it.
+        """
+        # iterated, not counted: the rows are already read, as get_queryset keeps them
+        if sum(concept.is_active and not concept.retired for concept in self.get_queryset()) > 1:
+            return {'__all__': [CONCEPT_IMPORT_ID_MATCHES_MANY.format(self.get('mnemonic', self.get('id')))]}
+        return None
 
     def parse(self):
         source = self.get_cached_parent_source()
@@ -1032,6 +1080,9 @@ class ConceptImporter(BaseResourceImporter):
             if refusal is not None:
                 return refusal
             if self.version:
+                twins_error = self.get_twins_error()
+                if twins_error:
+                    return twins_error
                 self.instance = self.get_queryset().first().clone()
                 self.instance._counted = None  # pylint: disable=protected-access
                 self.instance._index = False  # pylint: disable=protected-access
@@ -1071,7 +1122,7 @@ class ConceptImporter(BaseResourceImporter):
                     refusal = self.get_write_refusal(parent)
                     if refusal is not None:
                         return refusal
-                    return self.retire_resource(self.get_queryset().first())
+                    return self.get_twins_error() or self.retire_resource(self.get_queryset().first())
                 return PERMISSION_DENIED
             except Exception as ex:
                 return {'errors': ex.args}
@@ -1091,6 +1142,22 @@ class MappingImporter(BaseResourceImporter):
     def get_resource_type():
         return 'Mapping'
 
+    @staticmethod
+    def get_line_key(line):
+        """Its id, or without one its map type and the codes of its two ends, as MappingIdentity matches them."""
+        # an id of 0 is none to the importer, which then matches the mapping by its ends
+        mapping_id = BaseResourceImporter.normalize_code(get(line, 'id')) if get(line, 'id') else ''
+        if mapping_id:
+            return f'id:{mapping_id}'
+        ends = []
+        for end in MappingIdentity.ENDS:
+            url = drop_version(str(get(line, f'{end}_concept_url', '') or ''))
+            code = get(line, f'{end}_concept_code') or (MappingIdentity.last_segment(url) if url.strip('/') else '')
+            ends.append(BaseResourceImporter.normalize_code(code))
+        if not any(ends):
+            return ''
+        return '|'.join(['identity', str(get(line, 'map_type', '') or '').lower(), *ends])
+
     def __init__(  # pylint: disable=too-many-arguments
             self, data, user, update_if_exists, cache=None, isolated=False, write_refusals=None
     ):
@@ -1107,8 +1174,8 @@ class MappingImporter(BaseResourceImporter):
         # (and fetch just that) instead of retaining full Concept instances for the chunk's lifetime.
         cache = self.cache.setdefault('concept_versioned_id_by_uri', {})
         if uri not in cache:
-            cache[uri] = Concept.objects.filter(id=F('versioned_object_id'), uri=uri).values_list(
-                'versioned_object_id', flat=True).first()
+            cache[uri] = Concept.objects.filter(id=F('versioned_object_id'), uri=uri).order_by(
+                *Concept.RESOLVE_ORDER).values_list('versioned_object_id', flat=True).first()
         return cache[uri]
 
     def get_queryset(self):
@@ -1288,11 +1355,14 @@ class ReferenceImporter(BaseResourceImporter):
                         batch_index_resources.apply_async(
                             ('mapping', {'id__in': mapping_ids}), queue='indexing', permanent=False)
                 if errors:
-                    return {
+                    result = {
                         'errors': errors,
                         'added_references_expressions': [ref.expression for ref in
                                                          added_references] if added_references else []
                     }
+                    if collection.added_pairs:  # `errors` holds one refusal per address: each side of a pair here
+                        result['added_pairs'] = collection.get_added_pair_items()
+                    return result
                 return CREATED
             return PERMISSION_DENIED
         return NOT_FOUND
@@ -1687,7 +1757,8 @@ class BulkImportInline(BaseImporter):
 
     def __init__(  # pylint: disable=too-many-arguments
             self, content, username, update_if_exists=False, input_list=None, user=None, set_user=True,
-            self_task_id=None, skip_hierarchy_tasks=False, index=None, isolated_version=False, isolated=False
+            self_task_id=None, skip_hierarchy_tasks=False, index=None, isolated_version=False, isolated=False,
+            prepare=True
     ):
         super().__init__(content, username, update_if_exists, user, not bool(input_list), set_user)
         self.self_task_id = self_task_id
@@ -1730,6 +1801,11 @@ class BulkImportInline(BaseImporter):
         self.last_progress_notified_at = 0
         self.elapsed_seconds = 0
         self.index = should_index_import(index, self.total)
+        if prepare:
+            self.prepare()
+
+    def prepare(self):
+        """What reads the sources before the lines run: after the claim (claim_import_targets), in an import task."""
         self.preflight_isolated_version(Source.get_import_version_line(self.input_list, self.isolated_version))
 
     def preflight_isolated_version(self, version_line):
@@ -1968,7 +2044,7 @@ class BulkImportInline(BaseImporter):
 class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
     def __init__(
             self, content, username, update_if_exists, parallel=None, self_task_id=None, index=None,
-            isolated_version=False
+            isolated_version=False, prepare=True
     ):  # pylint: disable=too-many-arguments
         super().__init__(content, username, update_if_exists, None, False)
         self.isolated_version = isolated_version
@@ -1995,6 +2071,12 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
             self.populate_input_list()
             self.total = len(self.input_list)
         self.index = should_index_import(index, self.total)
+        self.import_target_uris = Source.get_import_target_uris(self.input_list)
+        if prepare:
+            self.prepare()
+
+    def prepare(self):
+        """What reads the sources before the parts run: after the claim (claim_import_targets), in an import task."""
         version_line = Source.get_import_version_line(self.input_list, self.isolated_version)
         if version_line:
             try:
@@ -2011,6 +2093,9 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
 
     def set_task(self):
         self.task = Task.objects.filter(id=self.self_task_id).first()
+
+    def get_import_target_uris(self):
+        return self.import_target_uris
 
     def make_resource_distribution(self):
         for line in self.input_list:
@@ -2061,6 +2146,8 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
             hierarchy_map = {uri: parents for uri, parents in hierarchy_map.items() if uri not in existing}
         self.concept_hierarchy_map = hierarchy_map
 
+    LINE_KEYS = {'concept': ConceptImporter.get_line_key, 'mapping': MappingImporter.get_line_key}
+
     @staticmethod
     def get_resource_id(resource):
         """Normalized (lowercased string) "id" of an input line, '' when absent/blank/null.
@@ -2069,21 +2156,25 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
         CSV/JSON conversion). A missing "id" is legitimate -- the mnemonic is then assigned by Concept.persist_new,
         exactly like for mappings -- so chunking must pass those lines through instead of failing the whole import.
         """
-        return str(get(resource, 'id', '') or '').lower()
+        return ConceptImporter.get_line_key(resource)
 
     @staticmethod
     def chunker_list(seq, size, is_child):  # pylint: disable=too-many-locals
         """
             1. returns n number of sequential chunks from l.
-            2. makes sure concept versions are grouped in single list
+            2. keeps the lines that write one concept or mapping (get_line_key) in a single list, in their order
         """
         sorted_seq = seq
-        is_source_child = False
+        get_key = None
         if is_child:
-            part_type = get(seq, '0.type', '').lower()
-            is_source_child = part_type in ['concept']
-            if is_source_child:
-                sorted_seq = sorted(seq, key=BulkImportParallelRunner.get_resource_id)
+            get_key = BulkImportParallelRunner.LINE_KEYS.get(get(seq, '0.type', '').lower())
+            if get_key:  # each key's lines move up to its first line: others keep their order in the file
+                first, positions = {}, []
+                for index, line in enumerate(seq):
+                    key = get_key(line)
+                    positions.append(first.setdefault(key, index) if key else index)
+                sorted_seq = [seq[index] for index in sorted(range(len(seq)), key=lambda i: (positions[i], i))]
+        is_source_child = bool(get_key)
         quotient, remainder = divmod(len(sorted_seq), size)
         result = []
         for i in range(size):
@@ -2094,13 +2185,13 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
                     result.append(current)
                 continue
             prev = get(result, '-1', None)
-            prev_last_id = BulkImportParallelRunner.get_resource_id(get(prev, '-1', None))
-            current_first_id = BulkImportParallelRunner.get_resource_id(get(current, '0', None))
+            prev_last_id = get_key(get(prev, '-1', None))
+            current_first_id = get_key(get(current, '0', None))
             shift = 0
             # id-less lines are not versions of one another, so they must not be pulled into a single chunk
             if prev_last_id and prev_last_id == current_first_id:
                 for resource in current:
-                    if BulkImportParallelRunner.get_resource_id(resource) == prev_last_id:
+                    if get_key(resource) == prev_last_id:
                         shift += 1
                         result[-1].append(resource)
                     else:
@@ -2158,6 +2249,16 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
             lines += get(result, 'json.created') or []
         return lines
 
+    def get_twin_refused_lines(self):
+        """The lines the parts' tasks refused as naming more than one live concept (get_twins_error)."""
+        lines = []
+        for task in self.tasks:
+            result = task.result if isinstance(task.result, dict) else None
+            lines += [line for line in get(result, 'json.failed') or [] if any(
+                str(error).startswith(CONCEPT_IMPORT_ID_MATCHES_MANY.split('{', maxsplit=1)[0])
+                for error in get(line, 'errors.__all__') or [])]
+        return lines
+
     def reconcile_hierarchy(self):
         # an import-seeded version's hierarchy is rebuilt only by its commit, inside the version's transaction
         if self.isolated_version or self.hierarchy_reconciliation_done or not self.concept_hierarchy_map:
@@ -2165,6 +2266,9 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
         hierarchy_map = self.concept_hierarchy_map
         if not self.update_if_exists:  # only a row that created its concept gives it links, not a skipped duplicate
             hierarchy_map = Concept.get_import_hierarchy_map(self.get_created_lines())
+        else:  # a line refused for its twins writes nothing, its links included
+            refused = Concept.get_import_hierarchy_map(self.get_twin_refused_lines())
+            hierarchy_map = {uri: parents for uri, parents in hierarchy_map.items() if uri not in refused}
         if hierarchy_map:
             user = UserProfile.objects.filter(username=self.username).first()
             Concept.reconcile_import_hierarchy(hierarchy_map, user)
@@ -2380,16 +2484,18 @@ class BulkImportParallelRunner(BaseImporter):  # pragma: no cover
         part_ids = [str(uuid.uuid4()) for _ in chunked_lists]
         # recorded before they're sent: while they wait, the import still has them to finish (children_still_playing)
         self.record_parts(part_ids)
-        jobs = group(
-            bulk_import_parts_inline.s(
-                _list, self.username, self.update_if_exists, self.index, self.isolated_version).set(task_id=part_id)
-            for _list, part_id in zip(chunked_lists, part_ids)
-        )
+        results = []
         try:
-            group_result = jobs.apply_async(queue='concurrent')
+            for _list, part_id in zip(chunked_lists, part_ids):  # one at a time, to know which were sent
+                results.append(bulk_import_parts_inline.s(
+                    _list, self.username, self.update_if_exists, self.index, self.isolated_version
+                ).set(task_id=part_id).apply_async(queue='concurrent'))
         except Exception:
-            self.forget_parts(part_ids)
+            # Those sent keep the import's claim while they run, and so does the one whose send raised: the broker
+            # may have taken it. If it didn't, its row holds the claim until the import is cancelled.
+            self.forget_parts(part_ids[len(results) + 1:])
             raise
+        group_result = GroupResult(str(uuid.uuid4()), results)
         self.groups.append(group_result)
         self.tasks += group_result.results
 
