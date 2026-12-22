@@ -134,6 +134,11 @@ class ConceptMapDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         # Remove fields with 'None' value
         return OrderedDict([(key, rep[key]) for key in rep if rep[key] is not None])
 
+    @property
+    def holds_import_claim(self):
+        """Whether its version's copy of HEAD keeps the source from other imports (persist_new_version)"""
+        return bool(self.context.get('holds_import_claim'))
+
     def create(self, validated_data):
         mappings = validated_data.pop('mappings', [])
         uri = '/'.join([self.context['request'].path.rstrip('/'), validated_data['mnemonic']])
@@ -145,6 +150,8 @@ class ConceptMapDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
 
         user = self.context['request'].user
         version = source.version  # remember version if set
+        if self.refuses_version_id('0.1' if version == HEAD else version):
+            return source
         source.version = HEAD
         released = self.as_unreleased_head(source)
         errors = Source.persist_new(source, user)
@@ -164,7 +171,7 @@ class ConceptMapDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         source.is_latest_version = True
 
         source.id = None  # pylint: disable=invalid-name
-        errors = Source.persist_new_version(source, user)
+        errors = Source.persist_new_version(source, user, holds_import_claim=self.holds_import_claim)
         self._errors.update(errors)
 
         return source
@@ -192,6 +199,8 @@ class ConceptMapDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
                                             f' {instance.mnemonic}.'})
             return instance
 
+        if self.refuses_version_id(validated_data.get('version', instance.version)):
+            return instance
         source, errors = self.update_head(instance, validated_data, SourceCreateOrUpdateSerializer().prepare_object)
         user = self.context['request'].user
 
@@ -222,7 +231,8 @@ class ConceptMapDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
                 new_mapping_serializer.is_valid(raise_exception=True)
                 Mapping.persist_new(new_mapping_serializer.validated_data, user)
 
-        errors = Source.persist_new_version(self.as_new_version(source, instance, validated_data), user)
+        errors = Source.persist_new_version(
+            self.as_new_version(source, instance, validated_data), user, holds_import_claim=self.holds_import_claim)
         self._errors.update(errors)
 
         return source
