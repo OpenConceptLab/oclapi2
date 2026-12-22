@@ -23,7 +23,7 @@ from elasticsearch_dsl import Q
 from pydash import get, compact, find
 
 from core.collections.constants import (
-    VERSION_TOO_LONG,
+    VERSION_TOO_LONG, EXPANSION_IS_PROCESSING, VERSION_IS_EXPORTING,
     COLLECTION_TYPE, REFERENCE_ALREADY_EXISTS, CONCEPT_FULLY_SPECIFIED_NAME_UNIQUE_PER_COLLECTION_AND_LOCALE,
     CONCEPT_PREFERRED_NAME_UNIQUE_PER_COLLECTION_AND_LOCALE, COLLECTION_VERSION_TYPE,
     REFERENCE_TYPE_CHOICES, CONCEPT_REFERENCE_TYPE, MAPPING_REFERENCE_TYPE, SOURCE_MAPPINGS, SOURCE_TO_CONCEPTS,
@@ -550,12 +550,13 @@ class Collection(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
 
         self.remove_references(self.references.filter(expression__in=expressions))
 
-    def remove_references(self, references):
-        """Members and references go in one transaction, so no one sees one gone without the other"""
+    def remove_references(self, references, readd=True):
+        """Members and references go in one transaction, so no one sees one gone without the other. readd=False: a
+        rebuild of its expansion follows, so nothing is added again (Expansion.delete_references)"""
         with CollectionReference.atomic_when_locked():
             expansion = self.expansion if self.expansion_uri else None
             if expansion:
-                expansion.delete_references(references)
+                expansion.delete_references(references, readd=readd)
             is_removed = bool(references.delete()[0])
             if is_removed:  # an export lists references too, even one that has no members
                 self.mark_own_child_removal()
@@ -4172,7 +4173,8 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             return refs.filter(include=True), refs.exclude(include=True)
         return split_list_by_condition(refs, lambda ref: ref.include)
 
-    def delete_references(self, references):
+    def delete_references(self, references, readd=True):
+        """readd=False: what the references kept also select isn't added again, as a rebuild follows (queue_rebuild)"""
         refs, _ = self.to_ref_list_separated(references)
         concept_ids = []
         mapping_ids = []
@@ -4192,12 +4194,13 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         removed_reference_ids = [ref.id for ref in self.to_ref_list(references)]
         readd_args = (self.id, removed_reference_ids)
         readd_task = readd_references_to_expansion_on_references_removal
-        is_readding = bool(concept_ids or mapping_ids)
+        is_readding = readd and bool(concept_ids or mapping_ids)
         if self.versions_apart is not None:
             # built under FHIR's rules: these go in every version, and only these are added again (readd_selected)
             selected = self.with_other_versions(concept_ids, mapping_ids)
             if may_hold(self, refs):
-                is_readding = selected['reserved'] = True
+                selected['reserved'] = True
+                is_readding = readd
             readd_args = (*readd_args, selected)
         readd_record = None
         if is_readding and not is_test_mode and \
@@ -5605,6 +5608,43 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
     def is_build_abandoned(self):
         """Still processing with no build recorded as queued (record_build_queued): its build may never have been"""
         return self.is_processing and not self.build_queued_at
+
+    def queue_rebuild(self, keep_locks=False):
+        """
+        Marks it processing and queues its rebuild from scratch, as the API's re-evaluate route does
+        (seed_children_to_expansion with force_reevaluate; keep_locks, keeping the versions it evaluated). The build is
+        sent once the caller's transaction commits, so it reads what that transaction wrote. Its refusal, as text, while
+        it's already being built or its version is exporting it, and nothing is queued; else None.
+        """
+        expansions = Expansion.objects.filter(id=self.id)
+        # marked in one update, so of two callers only one goes on, and only it can take the mark off
+        if self.is_processing or not expansions.filter(is_processing=False).update(
+                is_processing=True, build_queued_at=None, updated_at=timezone.now()):
+            return EXPANSION_IS_PROCESSING
+        self.is_processing = True
+        # an export being written would list members from before and after: marked first, and the version read after,
+        # as the route does
+        version = Collection.objects.get(id=self.collection_version_id)
+        if version.expansion_uri == self.uri and version.is_exporting:
+            expansions.update(is_processing=False)
+            self.is_processing = False
+            return VERSION_IS_EXPORTING
+        args = (self.id, True, True, True) if keep_locks else (self.id, True, True)
+        if get(settings, 'TEST_MODE', False):
+            try:  # run here, as it's queued: its failure recorded (record_build_failed) and not raised, as on a worker
+                seed_children_to_expansion(*args)
+            except Exception:  # pylint: disable=broad-except
+                logger.exception('The rebuild of expansion %s failed', self.id)
+            return None
+        # its args name the expansion, so has_build_to_run finds it
+        task = Task.new(queue='indexing', username=self.created_by, name=seed_children_to_expansion.__name__,
+                        args=list(args))
+
+        def queue_build():
+            seed_children_to_expansion.apply_async(args, queue=task.queue, task_id=task.id, persist_args=True)
+            self.record_build_queued()  # only once it's published
+        transaction.on_commit(queue_build)
+        return None
 
     def record_build_queued(self):
         """Its build is queued: read by is_reusable_as_automatic. Not once it's ended, so a fast build leaves none"""
