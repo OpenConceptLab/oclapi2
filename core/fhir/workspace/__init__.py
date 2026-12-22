@@ -15,7 +15,7 @@ codeSystem), evaluated by OCL's own expansion model, so carried and stored conte
   then to FHIR's built-ins, only for a canonical OCL stores no copy of.
 - One deadline, from the request's time limit, covers loading, evaluating and answering: each statement gets the time
   left, loops check it, and running out is EvaluationTooCostly.
-- OCL's FHIR_WORKSPACE_TOGGLE turns it off: the FHIR operations answer not-supported for a request that carries
-  content (core.fhir.engine.operations.refuse_when_off), and Workspace.open() refuses one (WorkspaceOff); a request
-  that carries nothing still gets a workspace, as its stored content (and FHIR's built-ins) is read through it.
+- OCL's FHIR_WORKSPACE_TOGGLE turns it off: Workspace.open() refuses (WorkspaceOff) before it opens a transaction or
+  writes a row, for every request; the FHIR operations answer not-supported for one that carries content
+  (core.fhir.engine.operations.refuse_when_off), and every other request is the stored path's.
 """

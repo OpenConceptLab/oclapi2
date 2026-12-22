@@ -170,6 +170,9 @@ class ValueSetParametersTest(unittest.TestCase):
         self.assertEqual(value_set_parameters(value_set),
                          [('displayLanguage', 'it'), ('versionsMatch', 'false'), ('activeOnly', True)])
         self.assertEqual(value_set_parameters(None), [])
+        unnamed = {'extension': [{'url': EXPANSION_PARAMETER, 'extension': [
+            {'url': 'name', 'valueCoding': {'code': 'count'}}, {'url': 'value', 'valueInteger': 1}]}]}
+        self.assertEqual(value_set_parameters(unnamed), [])  # a name is text
 
 
 if __name__ == '__main__':

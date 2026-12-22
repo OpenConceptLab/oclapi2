@@ -5,10 +5,12 @@ extensions read as R5, and finding a resource by canonical and version.
 """
 import copy
 import unittest
+from unittest import mock
 
+from core.fhir.engine import resources
 from core.fhir.engine.resources import (
-    EXT_COMPOSE_PROPERTY, EXT_FILTER_OP, EXT_VERSION_ALGORITHM, RequestResources, ResourceError, TooManyResources,
-    TxResource, carried, check_limits, check_resource, concept_count, is_absolute_url, r5_shaped)
+    CHECK_EVERY, EXT_COMPOSE_PROPERTY, EXT_FILTER_OP, EXT_VERSION_ALGORITHM, RequestResources, ResourceError,
+    TooManyResources, TxResource, carried, check_limits, check_resource, is_absolute_url, r5_shaped)
 from core.fhir.parameters import FhirParameters
 
 SIMPLE = 'http://hl7.org/fhir/test/CodeSystem/simple'
@@ -97,21 +99,76 @@ class CheckResourceTest(unittest.TestCase):
 
 
 class LimitsTest(unittest.TestCase):
-    def test_concepts_count_however_deep(self):
-        concepts = [{'code': 'a', 'concept': [{'code': 'b'}, {'code': 'c', 'concept': [{'code': 'd'}]}]}, {'code': 'e'}]
-        self.assertEqual(concept_count(concepts, 100), 5)
-        self.assertEqual(concept_count(None, 100), 0)
-        with self.assertRaises(ResourceError):
-            concept_count('x', 100)
+    def assert_counts(self, resource, count):
+        """The resource counts `count` towards the concept limit"""
+        check_limits([resource], 9, count)
+        with self.assertRaises(TooManyResources):
+            check_limits([resource], 9, count - 1)
 
-    def test_too_many_resources_or_concepts(self):
+    def test_concepts_count_however_deep(self):
+        self.assert_counts(code_system(concepts=[
+            {'code': 'a', 'concept': [{'code': 'b'}, {'code': 'c', 'concept': [{'code': 'd'}]}]}, {'code': 'e'}]), 5)
+
+    def test_a_value_set_s_listed_concepts_count(self):
+        self.assert_counts(value_set(compose={
+            'include': [{'system': SIMPLE, 'concept': [{'code': 'a'}, {'code': 'b'}]}, {'system': SIMPLE}],
+            'exclude': [{'system': SIMPLE, 'concept': [{'code': 'c'}]}]}), 3)
+
+    def test_a_value_set_s_expansion_counts(self):
+        self.assert_counts(value_set(expansion={'contains': [
+            {'code': 'a', 'contains': [{'code': 'b'}, {'code': 'c'}]}, {'code': 'd'}]}), 4)
+
+    def test_a_concept_map_s_mappings_count(self):
+        self.assert_counts({'resourceType': 'ConceptMap', 'group': [
+            {'element': [{'code': 'a', 'target': [{'code': 'x'}]}, {'code': 'b', 'noMap': True}]},
+            {'element': [{'code': 'a', 'target': [{'code': 'x'}, {'code': 'y'}, {'code': 'z'}]}]}]}, 5)
+
+    def test_contained_resources_count_too(self):
+        self.assert_counts(value_set(contained=[code_system(concepts=[{'code': str(n)} for n in range(11)])]), 11)
+
+    def test_what_is_malformed_counts_as_nothing(self):
+        """The check that reads the resource names what's wrong with it"""
+        for resource in ('x', code_system(concepts='x'), code_system(concepts=['x', {'code': 'a', 'concept': 5}]),
+                         value_set(compose=['x']), value_set(compose={'include': {'concept': 5}}),
+                         value_set(contained=7), {'resourceType': 'ConceptMap', 'group': [5, {'element': [None]}]}):
+            with self.subTest(resource):
+                check_limits([resource], 1, 10)
+
+    def test_too_many_resources(self):
         check_limits([code_system(), value_set()], 2, 10)
-        with self.assertRaises(TooManyResources):
-            check_limits([code_system(), value_set(), value_set()], 2, 10)
-        with self.assertRaises(TooManyResources):
-            check_limits([code_system(concepts=[{'code': str(n)} for n in range(11)])], 2, 10)
-        with self.assertRaises(TooManyResources):  # contained code systems count
-            check_limits([value_set(contained=[code_system(concepts=[{'code': str(n)} for n in range(11)])])], 2, 10)
+        for resources_given in ([code_system(), value_set(), value_set()],
+                                [value_set(contained=[value_set(), value_set()])]):  # contained ones count
+            with self.assertRaises(TooManyResources):
+                check_limits(resources_given, 2, 10)
+
+    def test_contained_resources_are_counted_only_up_to_the_limit(self):
+        read = []
+
+        class Watched(list):
+            """A list that records what's read of it"""
+            def __iter__(self):
+                for item in super().__iter__():
+                    read.append(item)
+                    yield item
+        for item in (value_set(), 5):  # malformed ones count too
+            read.clear()
+            with self.subTest(item), self.assertRaises(TooManyResources):
+                check_limits([value_set(contained=Watched([item] * 1000))], 10, 10)
+            self.assertEqual(len(read), 10)
+
+    def test_a_list_is_counted_without_copying_it(self):
+        class Unsliced(list):
+            """A list that may not be copied"""
+            def __getitem__(self, key):
+                raise AssertionError('copied')
+        self.assert_counts({'resourceType': 'ConceptMap', 'group': [
+            {'element': [{'code': 'a', 'target': Unsliced([{'code': 'x'}, {'code': 'y'}, {'code': 'z'}])}]}]}, 3)
+
+    def test_the_request_s_time_is_checked_as_empty_lists_are_counted(self):
+        many = value_set(compose={'include': [{'system': SIMPLE}] * (2 * CHECK_EVERY)})
+        ticks = mock.Mock()
+        check_limits([many], 1, 10, resources.every(ticks))
+        self.assertEqual(ticks.call_count, 2)
 
 
 class R5ShapedTest(unittest.TestCase):
@@ -172,6 +229,8 @@ class TxResourceTest(unittest.TestCase):
         self.assertEqual(found.contained('#vs2').url, 'http://x/other')  # a sibling, through the container
         self.assertIsNone(outer.contained('#nope'))
         self.assertIsNone(outer.contained('vs1'))
+        other = TxResource(value_set(contained=[{**value_set(), 'resourceType': 'Valueset', 'id': 'vs1'}]))
+        self.assertIsNone(other.contained('#vs1'))  # not counted or checked as a value set, so not read as one
 
 
 class RequestResourcesTest(unittest.TestCase):
@@ -240,6 +299,90 @@ class RequestResourcesTest(unittest.TestCase):
         with self.assertRaises(TooManyResources):
             RequestResources.from_parameters(FhirParameters([('tx-resource', code_system())] * 3), 2, 10000)
 
+    def test_the_limits_come_before_anything_is_copied_or_checked(self):
+        with mock.patch.object(resources, 'copied') as copied, mock.patch.object(resources, 'check_shape') as checked:
+            with self.assertRaises(TooManyResources):
+                RequestResources.from_parameters(FhirParameters([
+                    ('tx-resource', code_system()),
+                    ('tx-resource', code_system(concepts=[{'code': str(n)} for n in range(11)]))]), 100, 10)
+        copied.assert_not_called()
+        checked.assert_not_called()
+
+    def test_the_request_s_time_is_checked_as_a_resource_is_read(self):
+        """What no limit counts (a concept's designations, say) is bounded by the request's time"""
+        class OutOfTime(Exception):
+            """The request has no time left"""
+        many = [{'value': str(n)} for n in range(3 * CHECK_EVERY)]
+        resource = code_system(concepts=[{'code': 'a', 'designation': many}])
+        with mock.patch.object(resources, 'copied', wraps=resources.copied) as copied, \
+                self.assertRaises(OutOfTime):
+            RequestResources.from_parameters(
+                FhirParameters([('tx-resource', resource)]), 100, 10000, mock.Mock(side_effect=[None, OutOfTime()]))
+        self.assertLess(copied.call_count, 6 * CHECK_EVERY)
+        for many_lists in (resource, code_system(concepts=[
+                {'code': str(n), 'designation': [{'value': 'x'}] * 10} for n in range(CHECK_EVERY // 10)])):
+            for reading in (lambda tick, given=many_lists: r5_shaped(given, tick),
+                            lambda tick, given=many_lists: check_resource(given, 'x', tick)):
+                with self.assertRaises(OutOfTime):
+                    reading(resources.every(mock.Mock(side_effect=OutOfTime())))
+
+    def test_an_inline_resource_of_another_type_is_refused_before_it_is_counted(self):
+        listed = value_set(compose={'include': [{'system': SIMPLE, 'concept': [{'code': 'a'}] * 11}]})
+        for name, resource in (('valueSet', {**listed, 'resourceType': 'Valueset'}), ('codeSystem', listed)):
+            with self.subTest(name), self.assertRaises(ResourceError) as raised:
+                RequestResources.from_parameters(FhirParameters([(name, resource)]), 100, 10)
+            self.assertEqual(raised.exception.expression, name)
+
+    def test_a_nul_character_is_refused_wherever_it_is(self):
+        for name, resource in (
+                ('tx-resource', code_system(concepts=[{'code': 'a\x00'}])),
+                ('tx-resource', code_system(concepts=[{'code': 'a', 'display': '\x00'}])),
+                ('tx-resource', code_system(concepts=[{'code': 'a', 'property': [
+                    {'code': 'p', 'valueString': '\x00'}]}])),
+                ('tx-resource', code_system(filter=[{'co\x00de': 'x'}])),
+                ('valueSet', value_set(compose={'include': [{'system': SIMPLE, 'concept': [{'code': '\x00'}]}]}))):
+            with self.subTest(resource):
+                with self.assertRaises(ResourceError) as raised:
+                    self.resources((name, resource))
+                self.assertIn('NUL', str(raised.exception))
+                self.assertEqual(raised.exception.expression, name)
+
+    def test_a_malformed_extension_names_its_element(self):
+        def listed(**concept):
+            return value_set(compose={'include': [{'system': SIMPLE, 'concept': [{'code': 'a', **concept}]}]})
+        concept_map = {'resourceType': 'ConceptMap', 'group': [{'element': [{'code': 'a', 'extension': 5}]}]}
+        for resource, expression in (
+                (listed(extension=['x']), 'ValueSet.compose.include[0].concept[0].extension[0]'),
+                (listed(extension=5), 'ValueSet.compose.include[0].concept[0].extension'),
+                (listed(extension=[{'url': 'http://x', 'valueCode': ['a']}]),
+                 'ValueSet.compose.include[0].concept[0].extension[0].valueCode'),
+                (code_system(extension=[{'url': 'http://x', 'valueBoolean': 'maybe'}]),
+                 'CodeSystem.extension[0].valueBoolean'),
+                (listed(designation=[{'value': 'x', 'extension': ['x']}]),
+                 'ValueSet.compose.include[0].concept[0].designation[0].extension[0]'),
+                (code_system(concepts=[{'code': 'a', 'extension': ['x']}]), 'CodeSystem.concept[0].extension[0]'),
+                (code_system(concepts=[{'code': 'a', 'designation': [{'value': 'x', 'extension': 'x'}]}]),
+                 'CodeSystem.concept[0].designation[0].extension'),
+                (concept_map, 'ConceptMap.group[0].element[0].extension'),
+                (value_set(extension=[{'url': 'http://x', 'extension': 3}]), 'ValueSet.extension[0].extension'),
+                (value_set(extension=[{'url': 'http://x', 'extension': [{'url': ['name']}]}]),
+                 'ValueSet.extension[0].extension[0].url'),
+                ({'resourceType': 'ConceptMap', 'group': [{'unmapped': {'mode': 'fixed', 'code': {}}}]},
+                 'ConceptMap.group[0].unmapped.code'),
+                (value_set(compose={'include': [{'filter': [{'property': 'p', '_op': {'extension': 5}}]}]}),
+                 'ValueSet.compose.include[0].filter[0]._op.extension'),
+                (listed(designation=[{'value': 'x', 'additionalUse': 5}]),
+                 'ValueSet.compose.include[0].concept[0].designation[0].additionalUse'),
+                (value_set(expansion={'contains': [{'contains': [{'extension': 5}]}]}),
+                 'ValueSet.expansion.contains[0].contains[0].extension'),
+                ({'resourceType': 'ConceptMap', 'sourceScopeUri': 5}, 'ConceptMap.sourceScopeUri'),
+                ({'resourceType': 'ConceptMap', 'group': [{'unmapped': {'extension': ['x']}}]},
+                 'ConceptMap.group[0].unmapped.extension[0]')):
+            with self.subTest(expression):
+                with self.assertRaises(ResourceError) as raised:
+                    self.resources(('tx-resource', resource))
+                self.assertEqual(raised.exception.expression, expression)
+
     def test_r4_is_read_as_r5(self):
         found = self.resources(('tx-resource', value_set(
             extension=[{'url': EXT_VERSION_ALGORITHM, 'valueString': 'semver'}])))
@@ -278,6 +421,34 @@ class AbsoluteUrlTest(unittest.TestCase):
                               ('/orgs/CIEL/sources/CIEL/', False), ('#vs1', False), ('', False), (None, False)):
             with self.subTest(url):
                 self.assertEqual(is_absolute_url(url), expected)
+
+
+class ContainedAndOddTest(unittest.TestCase):
+    """What a resource contains is checked and found as the resource itself is; an odd element is left for the check to
+    name, never read"""
+
+    def test_what_is_not_a_contained_resource_is_named(self):
+        for contained, where in (({}, 'ValueSet.contained'), (['text'], 'ValueSet.contained[0]'),
+                                 ([value_set(), {'id': 'a'}], 'ValueSet.contained[1]')):
+            with self.subTest(contained=contained), self.assertRaises(ResourceError) as raised:
+                check_resource(value_set(contained=contained), 'tx-resource')
+            self.assertEqual(raised.exception.expression, where)
+
+    def test_a_contained_value_set_is_found_from_those_it_contains(self):
+        inner = {'resourceType': 'ValueSet', 'id': 'inner', 'status': 'active'}
+        outer = TxResource(value_set(contained=[{'resourceType': 'CodeSystem', 'id': 'other'}, inner]))
+        self.assertEqual(outer.contained('#inner').data, inner)
+        self.assertEqual(outer.contained('#inner').contained('#inner').data, inner)  # through its container
+        for reference in ('#other', '#none', 'inner', None):
+            with self.subTest(reference=reference):
+                self.assertIsNone(outer.contained(reference))
+
+    def test_only_the_extension_an_r5_element_is_read_from_is_taken(self):
+        kept = {'url': 'http://example.org/other', 'valueCode': 'x'}
+        shaped = r5_shaped(value_set(compose={
+            'extension': [kept, {'url': EXT_COMPOSE_PROPERTY, 'valueString': 'definition'}], 'include': ['text']}))
+        self.assertEqual(shaped['compose'], {'extension': [kept], 'property': ['definition'], 'include': ['text']})
+        self.assertEqual(r5_shaped(code_system(concepts=['text']))['concept'], ['text'])
 
 
 if __name__ == '__main__':

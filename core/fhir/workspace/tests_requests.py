@@ -10,8 +10,9 @@ from core.fhir.outcomes import NotSupportedError
 from core.fhir.parameters import FhirParameters
 from core.fhir.resolve import FhirResolver
 from core.fhir.workspace.requests import request_workspace
-from core.fhir.workspace.tests import carried, set_toggle
+from core.fhir.workspace.tests import carried, code_system, set_toggle
 from core.fhir.workspace.workspace import WorkspaceInvalid, WorkspaceUnsupported
+from core.sources.models import Source
 
 
 def request(*items):
@@ -62,6 +63,17 @@ class RequestWorkspaceTest(OCLTestCase):
             with request_workspace(self.context(), request(), FhirResolver({}, None)):
                 raise AssertionError('never opened')
         self.assertEqual(caught.exception.status_code, 422)
+
+    def test_what_ocl_can_t_store_is_not_supported(self):
+        url = 'http://example.org/fhir/CodeSystem/odd'
+        for fields in ({'hierarchyMeaning': 'x' * 51}, {'version': '9' * 5000}, {'version': '1.0.' + '9' * 5000}):
+            context = self.context()
+            context.resources = carried(code_system(url, ['a'], **{'version': '1', **fields}),
+                                        code_system(url, ['a'], version='2'))
+            with self.subTest(list(fields)), self.assertRaises(NotSupportedError) as caught:
+                with request_workspace(context, request(), FhirResolver({}, None)) as workspace:
+                    workspace.resolve(Source, url)
+            self.assertEqual(caught.exception.status_code, 422)
 
     def test_no_time_left_is_too_costly(self):
         with self.assertRaises(Issue) as caught:

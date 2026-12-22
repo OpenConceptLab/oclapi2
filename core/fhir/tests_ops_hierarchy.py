@@ -21,7 +21,7 @@ from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, ConceptDescriptionFactory
-from core.fhir.hierarchy import ancestors
+from core.fhir.hierarchy import ancestors, related
 from core.fhir.properties import CONCEPT_PROPERTIES
 from core.fhir.tests_ops_lookup import OpsCorpusMixin
 from core.fhir.tests_search import source
@@ -267,6 +267,22 @@ class LookupPropertyTest(HierarchyCorpusMixin, OCLTestCase):
                 self.lookup(code=code, property='*')
             return len(context.captured_queries)
         self.assertEqual(queries('code2'), queries('code2a'))  # three children and two
+
+    def test_children_are_read_only_as_far_as_their_code_and_display_need(self):
+        """The rows' extras and comments, and retired names, aren't read; the display is still display_name's."""
+        child = self.v2_rows['code2a']
+        ConceptNameFactory(concept=child, name='Old 2a', locale='en', locale_preferred=True, retired=True)
+        ConceptNameFactory(concept=child, name='Affichage 2a', locale='fr', locale_preferred=True)
+        with CaptureQueriesContext(connection) as context:
+            found = related(self.v2_rows['code2'], self.v2, 'child_concepts')
+            shown = [(row.mnemonic, row.display_name) for row in found]
+        self.assertEqual(len(context.captured_queries), 3)  # the probe, the rows, their names: nothing read again
+        self.assertEqual(shown, [
+            (row.mnemonic, row.display_name) for row in Concept.objects.filter(
+                id__in=[row.id for row in found]).order_by('mnemonic')])
+        self.assertEqual(dict(shown)['code2a'], 'Display code2a')
+        self.assertNotIn('Old 2a', [name.name for row in found for name in row.names.all()])
+        self.assertTrue({'extras', 'comment'} <= found[0].get_deferred_fields())
 
 
 class SubsumesTest(HierarchyCorpusMixin, OCLTestCase):

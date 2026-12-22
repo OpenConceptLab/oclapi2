@@ -516,11 +516,11 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
             if source.is_supplement else set()
         for concept_item in concepts:
             concept_item.update({'parent_id': source.id})
-            existing_concept = source.get_concepts_queryset().filter(mnemonic=concept_item['mnemonic'])
+            existing_concept = source.get_concepts_queryset().filter(mnemonic=concept_item['mnemonic']).first()
             if source.is_supplement and existing_concept and 'extras' in concept_item:
-                concept_item['extras'] = kept_extras(existing_concept.first().extras, concept_item['extras'], managed)
+                concept_item['extras'] = kept_extras(existing_concept.extras, concept_item['extras'], managed)
             concept_serializer = ConceptDetailSerializer(
-                context=self.context, instance=existing_concept.first(), data=concept_item)
+                context=self.context, instance=existing_concept, data=concept_item)
             concept_serializer.is_valid(raise_exception=True)
 
             if existing_concept:

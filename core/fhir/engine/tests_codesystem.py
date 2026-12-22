@@ -8,7 +8,7 @@ import unittest
 
 from core.fhir.engine import ig_fixtures
 from core.fhir.engine.api import Designation
-from core.fhir.engine.codesystem import InMemoryCodeSystem
+from core.fhir.engine.codesystem import InMemoryCodeSystem, value_text
 from core.fhir.engine.languages import Languages
 from core.fhir.engine.resources import TxResource
 
@@ -152,3 +152,12 @@ class HierarchyTest(unittest.TestCase):
         self.assertTrue(system.subsumes(system.locate('a'), system.locate('c')))
         self.assertTrue(system.subsumes(system.locate('c'), system.locate('b')))  # a cycle: each subsumes the other
         self.assertEqual(sorted(codes(system, system.iterate_all())), ['a', 'b', 'c'])
+
+
+class PropertyValueTest(unittest.TestCase):
+    def test_a_property_value_as_text(self):
+        for item, text in (({'valueCoding': {'code': 'a'}}, 'a'), ({'valueBoolean': True}, 'true'),
+                           ({'valueBoolean': False}, 'false'), ({'valueDecimal': 2.0}, '2'),
+                           ({'valueDecimal': 2.5}, '2.5'), ({'valueString': 'x'}, 'x'), ({'code': 'none'}, None)):
+            with self.subTest(item=item):
+                self.assertEqual(value_text(item), text)

@@ -8,12 +8,13 @@ from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from mock import patch
 
+from core.collections.constants import REFERENCE_VALUESET_LOOP
 from core.collections.evaluation import EvaluationTooCostly, EvaluationUnavailable, LINK_SEQUENCE_TABLES
-from core.collections.models import Collection
+from core.collections.models import Collection, Expansion
 from core.collections.tests.factories import ExpansionFactory, OrganizationCollectionFactory
 from core.collections.tests.tests_evaluation import row_counts
 from core.common.constants import ACCESS_TYPE_NONE, HEAD
-from core.common.tests import OCLTestCase, OCLAPITestCase
+from core.common.tests import OCLAPITestCase, OCLAPITransactionTestCase, OCLTestCase
 from core.common.tests_side_effects import REFUSING_LOCMEM
 from core.concepts.tests.factories import ConceptFactory
 from core.fhir.constants import FHIR_WORKSPACE_TOGGLE
@@ -122,6 +123,43 @@ class WorkspaceGuardTest(WorkspaceTestMixin, OCLTestCase):
             with self.assertRaises(SideEffectRefused):
                 connections.get_connection().index(index='concepts', document={})
 
+    def test_a_request_that_loads_nothing_writes_nothing(self):
+        url = f'{TEST}/CodeSystem/stored'
+        stored = release(url, ['s1'])
+        with CaptureQueriesContext(connection) as queries, self.workspace().open() as workspace:
+            self.assertEqual(workspace.resolve(Source, url).mnemonic, stored.mnemonic)
+            self.assertFalse(workspace.owns(stored))
+        self.assertEqual([query['sql'] for query in queries.captured_queries if query['sql'].startswith('INSERT')], [])
+
+    def test_a_workspace_opens_once(self):
+        workspace = self.workspace(ig_fixtures.simple())
+        with workspace.open():
+            workspace.resolve(Source, ig_fixtures.simple()['url'])
+        with self.assertRaises(RuntimeError):
+            with workspace.open():
+                raise AssertionError('never opened')
+
+
+class WorkspaceIsolationTest(WorkspaceTestMixin, OCLAPITransactionTestCase):
+    """With no test transaction around it: the workspace's own transaction is the one rolled back"""
+
+    def test_no_other_connection_ever_sees_its_rows(self):
+        before = row_counts()
+        other = connection.copy()
+        self.addCleanup(other.close)
+
+        def seen_elsewhere():
+            with other.cursor() as cursor:
+                cursor.execute("SELECT count(*) FROM organizations WHERE mnemonic LIKE 'fhir-workspace-%'")
+                organizations = cursor.fetchone()[0]
+                cursor.execute('SELECT count(*) FROM sources WHERE canonical_url = %s', [ig_fixtures.simple()['url']])
+                return organizations, cursor.fetchone()[0]
+        with self.workspace(ig_fixtures.simple()).open() as workspace:
+            self.assertTrue(workspace.owns(workspace.resolve(Source, ig_fixtures.simple()['url'])))
+            self.assertEqual(seen_elsewhere(), (0, 0))
+        self.assertEqual(seen_elsewhere(), (0, 0))
+        self.assertEqual(row_counts(), before)
+
 
 class WorkspaceSwitchTest(WorkspaceTestMixin, OCLTestCase):
     def test_toggle_absent_or_off_turns_it_off(self):
@@ -134,6 +172,17 @@ class WorkspaceSwitchTest(WorkspaceTestMixin, OCLTestCase):
         Toggle.objects.filter(name=FHIR_WORKSPACE_TOGGLE).delete()
         self.assertFalse(workspace_on())
 
+    def test_while_off_a_request_that_carries_nothing_opens_no_workspace_either(self):
+        """No transaction (a savepoint, here), no row, no built-in code system: the toggle is all it reads"""
+        set_toggle(FHIR_WORKSPACE_TOGGLE, False)
+        with patch.object(workspace_loader.Loader, 'load_code_system') as load, \
+                CaptureQueriesContext(connection) as queries, self.assertRaises(WorkspaceOff):
+            with self.workspace().open() as workspace:
+                workspace.resolve(Source, GENDER)
+        load.assert_not_called()
+        self.assertEqual(len(queries.captured_queries), 1)
+        self.assertIn('toggles', queries.captured_queries[0]['sql'])
+
     def test_the_engine_refuses_carried_content_only_while_off(self):
         carrying = FhirParameters([('url', f'{TEST}/ValueSet/simple-all'), ('tx-resource', ig_fixtures.simple())])
         plain = FhirParameters([('url', f'{TEST}/ValueSet/simple-all')])
@@ -144,6 +193,32 @@ class WorkspaceSwitchTest(WorkspaceTestMixin, OCLTestCase):
             operations.refuse_when_off(carrying)
         with self.assertRaises(NotSupportedError):
             operations.run(lambda *args: {}, carrying, FhirResolver({}, None))
+
+    def test_a_stored_codeable_concept_of_several_codings_is_the_engine_s_only_while_on(self):
+        several = FhirParameters([('url', f'{TEST}/ValueSet/stored'), ('codeableConcept', {'coding': [
+            {'system': GENDER, 'code': 'male'}, {'system': GENDER, 'code': 'female'}]})])
+        for resource_type in ('ValueSet', 'CodeSystem'):
+            self.assertTrue(operations.takes_codeable_concept(several, resource_type))
+        set_toggle(FHIR_WORKSPACE_TOGGLE, False)
+        for resource_type in ('ValueSet', 'CodeSystem'):
+            self.assertFalse(operations.takes_codeable_concept(several, resource_type))
+
+
+class EngineContextTest(OCLTestCase):
+    def test_reading_the_resources_is_within_the_request_s_time(self):
+        carrying = FhirParameters([('tx-resource', ig_fixtures.simple())])
+        with override_settings(FHIR_TX_TIME_LIMIT_MS=-1), self.assertRaises(operations.EngineError) as caught:
+            operations.context_for(carrying, FhirResolver({}, None))
+        self.assertEqual(caught.exception.issue.tx_issue_type, 'too-costly')
+        self.assertEqual(caught.exception.status_code, 422)
+
+    def test_a_threshold_that_is_no_whole_number_is_ignored(self):
+        for threshold, limit in (('5', 5), ('005', 5), ('0' * 5000 + '5', 5), ('0', 100),
+                                 ('200', 100), ('9' * 5000, 100), ('²', 100),
+                                 ('٣', 100), ('-1', 100), ('x', 100), ('', 100)):
+            with self.subTest(threshold[:9]):
+                parameters = FhirParameters([], headers={'X-TOO-COSTLY-THRESHOLD': threshold})
+                self.assertEqual(operations.expansion_limit(parameters, 100), limit)
 
 
 class WorkspaceSwitchAPITest(OCLAPITestCase):
@@ -358,6 +433,83 @@ class WorkspaceStoredValueSetTest(WorkspaceTestMixin, OCLTestCase):
             'default-valueset-version': [f'{TEST}/ValueSet/b|1']}), {(url, '1', 'x')})
 
 
+class WorkspaceOwnContentTest(WorkspaceTestMixin, OCLTestCase):
+    """What a request's own content decides: whether a canonical is its own, a code spelled as its code system spells
+    it, one include evaluated alone, and an import that leads back to its value set"""
+
+    def setUp(self):
+        super().setUp()
+        set_toggle(URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE, False)  # as in production
+
+    def test_a_canonical_of_its_own_or_of_ocl_s(self):
+        carried_url, stored_url, supplement = (f'{TEST}/CodeSystem/{name}' for name in ('own', 'stored', 'supplement'))
+        release(stored_url, ['s1'])
+        with self.workspace(
+                code_system(carried_url, ['a'], version='1'),
+                code_system(supplement, ['a'], content='supplement', supplements=carried_url)).open() as workspace:
+            for url, own in ((carried_url, True), (stored_url, False), (supplement, False), (GENDER, True),
+                             (f'{TEST}/CodeSystem/none', False), ('', False), (None, False)):
+                with self.subTest(url=url):
+                    self.assertEqual(workspace.has_own(Source, url), own)
+            self.assertFalse(workspace.has_own(Collection, carried_url))
+
+    def test_a_built_in_ocl_stores_a_copy_of_is_not_its_own(self):
+        release(GENDER, ['stored-gender'])
+        with self.workspace().open() as workspace:
+            self.assertFalse(workspace.has_own(Source, GENDER))
+
+    def test_codes_are_spelled_as_a_carried_code_system_that_ignores_case_spells_them(self):
+        url = f'{TEST}/CodeSystem/folding'
+        folding = code_system(url, ['Straße', 'Weg', 'Platz'], version='1', caseSensitive=False)
+        for include, codes in (
+                ({'concept': [{'code': 'STRASSE'}, {'code': 'weg'}]}, {'Straße', 'Weg'}),
+                ({'filter': [{'property': 'concept', 'op': 'in', 'value': 'STRASSE,weg'}]}, {'Straße', 'Weg'}),
+                ({'filter': [{'property': 'concept', 'op': 'not-in', 'value': 'STRASSE'}]}, {'Weg', 'Platz'}),
+                ({'filter': [{'property': 'concept', 'op': '=', 'value': 'STRASSE'}]}, {'Straße'})):
+            with self.subTest(include=include):
+                members = self.members(folding, value_set(f'{TEST}/ValueSet/v', {'system': url, **include}))
+                self.assertEqual({code for _, _, code in members}, codes)
+
+    def test_one_include_evaluated_alone_for_the_codes_asked_about(self):
+        url = f'{TEST}/CodeSystem/c'
+        both = value_set(f'{TEST}/ValueSet/v', {'system': url, 'version': '1'}, {'system': url, 'version': '2'},
+                         excludes=[{'system': url, 'version': '1', 'concept': [{'code': 'b'}]}])
+        with self.workspace(code_system(url, ['a', 'b', 'c'], version='1'), code_system(url, ['a', 'd'], version='2'),
+                            both).open() as workspace:
+            version = workspace.version_loaded(self.target(workspace, both['url']))
+            first = both['compose']['include'][0]
+
+            def selected(codes, references, **more):
+                return {row[1:] for row in workspace.members(workspace.evaluate(version, references, codes, **more))}
+            self.assertEqual(selected({'a', 'b'}, workspace.item_references(version, first)), {('1', 'a')})
+            self.assertEqual(selected({'a', 'b'}, workspace.item_references(version, first), exclusions=False),
+                             {('1', 'a'), ('1', 'b')})
+            self.assertEqual(selected({'a', 'd'}, workspace.item_references(version, first, at_version='2')),
+                             {('2', 'a'), ('2', 'd')})
+
+    def test_one_include_evaluated_without_its_imports(self):
+        url, listed = f'{TEST}/CodeSystem/c', value_set(f'{TEST}/ValueSet/listed', {
+            'system': f'{TEST}/CodeSystem/c', 'concept': [{'code': 'a'}]})
+        outer = value_set(f'{TEST}/ValueSet/outer', {'system': url, 'valueSet': [listed['url']]})
+        with self.workspace(code_system(url, ['a', 'b'], version='1'), listed, outer).open() as workspace:
+            version, item = workspace.version_loaded(
+                self.target(workspace, outer['url'])), outer['compose']['include'][0]
+            for imports, codes in ((True, {'a'}), (False, {'a', 'b'})):
+                with self.subTest(imports=imports):
+                    expansion = workspace.evaluate(
+                        version, workspace.item_references(version, item, imports=imports), {'a', 'b'})
+                    self.assertEqual({code for _, _, code in workspace.members(expansion)}, codes)
+
+    def test_a_loop_among_the_value_sets_an_expansion_imports_is_invalid(self):
+        url = f'{TEST}/ValueSet/loop'
+        Workspace.refuse_loops(Expansion(unresolved_repo_versions=[
+            {'type': 'reference.valueset', 'reason': 'other', 'url': url}]))
+        with self.assertRaises(WorkspaceInvalid) as raised:
+            Workspace.refuse_loops(Expansion(unresolved_repo_versions=[
+                {'type': 'reference.valueset', 'reason': REFERENCE_VALUESET_LOOP, 'url': url}]))
+        self.assertEqual(raised.exception.value_set, url)
+
+
 class FhirResolutionVersionRulesTest(OCLTestCase):
     """FHIR's version rules on stored content, when the evaluation asks for them"""
 
@@ -520,6 +672,26 @@ class LoaderTest(WorkspaceTestMixin, OCLTestCase):
                      value_set(f'{TEST}/ValueSet/v', {'system': url, 'filter': [
                          {'property': 'concept', 'op': 'is-a', 'value': 'root'}]})]
         self.assertEqual({code for _, _, code in self.members(*resources)}, {'root', 'leaf'})
+
+    def test_hierarchy_by_the_child_property(self):
+        """A child nobody defines adds nothing"""
+        url = f'{TEST}/CodeSystem/h'
+        resources = [code_system(url, [
+            {'code': 'a', 'property': [{'code': 'child', 'valueCode': 'b'}, {'code': 'child', 'valueCode': 'none'}]},
+            {'code': 'b', 'property': [{'code': 'child', 'valueCoding': {'code': 'c'}}]}, 'c'],
+            version='1'), value_set(f'{TEST}/ValueSet/v', {'system': url, 'filter': [
+                {'property': 'concept', 'op': 'is-a', 'value': 'a'}]})]
+        self.assertEqual({code for _, _, code in self.members(*resources)}, {'a', 'b', 'c'})
+
+    def test_a_property_value_and_a_reference_s_canonical_as_ocl_keeps_them(self):
+        for value, text in (({'code': 'a'}, 'a'), (True, 'true'), (False, 'false'), (2.0, '2'), (2.5, '2.5'),
+                            ('x', 'x'), (None, None)):
+            with self.subTest(value=value):
+                self.assertEqual(workspace_loader.value_text(value), text)
+        url = f'{TEST}/ValueSet/v'
+        for entry in (url, f'{url}|1.0', None):  # nothing to encode
+            with self.subTest(entry=entry):
+                self.assertEqual(workspace_loader.stored_canonical(entry), entry)
 
     def test_contained_value_sets_are_found_from_their_container(self):
         url = f'{TEST}/CodeSystem/c'

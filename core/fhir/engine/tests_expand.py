@@ -681,6 +681,92 @@ class NarrowingTest(OCLTestCase):
         self.assertEqual(answer['expansion']['contains'], without['expansion']['contains'])
 
 
+class RefusedAndRepeatedTest(OCLTestCase):
+    """What fails an expansion before it's answered, and what the answer repeats of the value set's own"""
+    INNER = 'http://example.org/ValueSet/inner'
+
+    @staticmethod
+    def inline(*includes, **more):
+        return ('valueSet', {'resourceType': 'ValueSet', 'status': 'active', 'compose': {'include': list(includes)},
+                             **more})
+
+    def refused(self, inputs, resources):
+        with self.assertRaises(Issue) as raised:
+            run(inputs, resources)
+        return raised.exception
+
+    def test_an_import_nobody_has(self):
+        include = {'valueSet': [self.INNER]}
+        issue = self.refused([self.inline(include)], [])
+        self.assertEqual((issue.message_id, issue.code), ('Unable_to_resolve_value_Set_', 'not-found'))
+        pinned = self.refused([self.inline(include), ('default-valueset-version', f'{self.INNER}|2')], [
+            {'resourceType': 'ValueSet', 'url': self.INNER, 'version': '1', 'status': 'active'}])
+        self.assertEqual((pinned.message_id, pinned.code), ('VS_EXP_IMPORT_UNK_PINNED', 'not-found'))
+        self.assertIn('2', pinned.message)
+
+    def test_every_error_of_the_definition_comes_with_the_first(self):
+        issue = self.refused([self.inline({'valueSet': [self.INNER]}, {'valueSet': [f'{self.INNER}-too']})], [])
+        self.assertEqual(len(issue.extra), 1)
+        self.assertIn(f'{self.INNER}-too', issue.extra[0].message)
+
+    def test_a_version_the_check_disagrees_with(self):
+        overload = overload_1()['url']
+        issue = self.refused([self.inline({'system': overload, 'version': '1.0.0'}),
+                              ('check-system-version', f'{overload}|2.0.0')], [overload_1(), overload_2()])
+        self.assertEqual((issue.message_id, issue.tx_issue_type), ('VALUESET_VERSION_CHECK', 'version-error'))
+
+    def test_a_code_system_nobody_has_or_whose_content_is_not_present(self):
+        issue = self.refused([self.inline({'system': 'http://example.org/none'})], [])
+        self.assertEqual(issue.message_id, 'UNKNOWN_CODESYSTEM')
+        absent = dict(simple_full(), content='not-present')
+        issue = self.refused([self.inline({'system': SIMPLE_URL})], [absent])
+        self.assertEqual((issue.code, issue.tx_issue_type), ('business-rule', 'invalid-data'))
+
+    def test_a_modifier_extension_or_a_filter_on_no_code_system(self):
+        issue = self.refused([self.inline({'system': SIMPLE_URL, 'modifierExtension': [
+            {'url': 'http://example.org/unknown', 'valueBoolean': True}]})], [simple_full()])
+        self.assertEqual((issue.message_id, issue.tx_issue_type), ('VALUESET_MODIFIER_EXTENSION_UNKNOWN', 'vs-invalid'))
+        issue = self.refused([self.inline({'filter': [{'property': 'concept', 'op': 'is-a', 'value': 'code1'}]})], [])
+        self.assertEqual(issue.tx_issue_type, 'vs-invalid')
+
+    def test_two_value_sets_that_import_each_other(self):
+        def importing(url, imported):
+            return {'resourceType': 'ValueSet', 'url': url, 'status': 'active',
+                    'compose': {'include': [{'valueSet': [imported]}]}}
+        other = f'{self.INNER}-too'
+        issue = self.refused([('url', self.INNER)], [importing(self.INNER, other), importing(other, self.INNER)])
+        self.assertEqual(issue.tx_issue_type, 'vs-invalid')
+
+    def test_a_listed_code_s_order_label_and_weight_are_properties(self):
+        def extension(name, kind, value):
+            return {'url': f'{expand.SD}/{name}', kind: value}
+        include = {'system': SIMPLE_URL, 'concept': [
+            {'code': 'code1', 'extension': [extension('valueset-conceptOrder', 'valueInteger', 3),
+                                            extension('valueset-label', 'valueString', 'a)'),
+                                            extension('itemWeight', 'valueDecimal', 1.5)]}, {'code': 'code3'}]}
+        answer = run([self.inline(include)], [simple_full()])
+        entries = by_code(answer)
+        self.assertEqual(entries['code1']['property'], [
+            {'code': 'order', 'valueDecimal': 3}, {'code': 'label', 'valueString': 'a)'},
+            {'code': 'weight', 'valueDecimal': 1.5}])
+        self.assertNotIn('property', entries['code3'])
+        self.assertEqual([item['code'] for item in answer['expansion']['property']], ['order', 'label', 'weight'])
+
+    def test_the_value_set_s_own_language_and_expansion_parameters_are_repeated(self):
+        def own(name, value):
+            return {'url': 'http://hl7.org/fhir/tools/StructureDefinition/valueset-expansion-parameter', 'extension': [
+                {'url': 'name', 'valueCode': name}, {'url': 'value', **value}]}
+        given = self.inline({'system': SIMPLE_URL}, language='en', extension=[
+            own('includeDesignations', {'valueBoolean': True}), own('excludeNested', {'valueBoolean': False})])
+        given[1]['compose']['extension'] = given[1].pop('extension')
+        answer = run([given], [simple_full()])
+        self.assertEqual(parameter(answer, 'displayLanguage'), [{'name': 'displayLanguage', 'valueCode': 'en'}])
+        self.assertEqual(parameter(answer, 'includeDesignations'),
+                         [{'name': 'includeDesignations', 'valueBoolean': True}])
+        self.assertEqual(parameter(answer, 'excludeNested'), [])
+        self.assertIn('designation', by_code(answer)['code1'])
+
+
 # these prove counts, not speed: a generous time limit keeps a busy machine from making them too-costly, while a value
 # set built once for each of a billion routes still never finishes
 @override_settings(FHIR_TX_TIME_LIMIT_MS=120000)

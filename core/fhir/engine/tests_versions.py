@@ -75,6 +75,25 @@ class CompareTest(unittest.TestCase):
         self.assertLess(compare('abc', 'abd', 'integer'), 0)
         self.assertLess(compare('1.2', '1.10', 'semver'), 0)
 
+    def test_any_number_of_digits(self):
+        """More digits than int() reads (4,300), in every algorithm that reads numbers."""
+        long, longer = '9' * 5000, '1' + '0' * 5000
+        for algorithm, lower, higher in (
+                ('integer', long, longer), ('integer', f'-{longer}', f'-{long}'), ('natural', f'v{long}', f'v{longer}'),
+                ('semver', f'1.{long}.0', f'1.{longer}.0'), ('semver', f'1.0.0-{long}', f'1.0.0-{longer}'),
+                (None, long, longer), (None, '1.0', long), ('natural', '7', '00' + long)):
+            with self.subTest(f'{algorithm} {lower[:6]} {higher[:6]}'):
+                self.assertLess(compare(lower, higher, algorithm), 0)
+                self.assertGreater(compare(higher, lower, algorithm), 0)
+        self.assertEqual(compare('007', '7', 'natural'), 0)
+
+    def test_a_digit_that_is_not_0_to_9_is_text(self):
+        for odd in ('²', '٣', '1.²', '٣.0.0', '1.0.0-²'):
+            for algorithm in (None, 'semver', 'integer', 'date', 'natural'):
+                with self.subTest(f'{algorithm} {odd}'):
+                    self.assertEqual(compare(odd, '1.0', algorithm), -compare('1.0', odd, algorithm))
+                    self.assertIn(newest([odd, '1.0'], algorithm), (odd, '1.0'))
+
 
 class NewestAndPickTest(unittest.TestCase):
     def test_newest(self):

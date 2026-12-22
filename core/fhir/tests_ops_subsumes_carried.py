@@ -4,9 +4,13 @@ read through their loaded rows, as a stored code system's are), from the HL7 Ter
 and tho subsumption cases (hl7.fhir.uv.tx-ecosystem 1.11.0), over small fixtures written from its CC0 test resources.
 """
 import copy
+import time
 from unittest.mock import patch
 
+from django.test import override_settings
+
 from core.common.tests import OCLTestCase
+from core.fhir.engine import operations
 from core.fhir.engine.ig_fixtures import act_class_part, simple_full
 from core.fhir.engine.operations import EngineError
 from core.fhir.ops import subsumes
@@ -113,3 +117,20 @@ class SupplementTest(CarriedTestCase):
                                      'valueBoolean': True}],
                       'concept': [{'code': 'code1', 'designation': [{'language': 'de', 'value': 'Eins'}]}]}
         self.assertEqual(self.refusal(SIMPLE_URL, 'code2', 'code2a', (simple_full(), supplement)).code, 'not-supported')
+
+
+class ClockTest(CarriedTestCase):
+    def test_a_carried_code_system_is_loaded_and_walked_in_the_engine_s_time_not_a_search_s(self):
+        with patch.object(subsumes, 'within_search_timeout', wraps=subsumes.within_search_timeout) as searched, \
+                patch.object(subsumes, 'stored_outcome', side_effect=AssertionError('the stored path')), \
+                patch.object(operations, 'within_search_timeout', wraps=operations.within_search_timeout) as timed:
+            self.assertEqual(outcome(SIMPLE_URL, 'code2', 'code2a'), 'subsumes')
+        self.assertEqual(searched.call_count, 1)  # deciding which path answers, which may ask what OCL stores
+        (call,) = timed.call_args_list
+        self.assertGreater(call.kwargs['deadline'], time.monotonic())
+        self.assertEqual((call.kwargs['margin'], call.kwargs['parallel_hash']),
+                         (operations.STATEMENT_TIMEOUT_MARGIN, False))
+
+    def test_out_of_time_is_too_costly(self):
+        with override_settings(FHIR_TX_TIME_LIMIT_MS=-1):
+            self.assertEqual(self.refusal(SIMPLE_URL, 'code2', 'code2a').tx_issue_type, 'too-costly')

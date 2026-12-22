@@ -10,7 +10,7 @@ Ecosystem IG's test cases use (the operationoutcome-message-id extension, which 
 
 text(key, **values) writes one; issue(severity, issue_code, tx_type, key, **values) makes the Issue that carries it
 (expression, http_status and extra are the Issue's; every other keyword is a value).
-Each crew adds the messages its operations report in its own section below.
+Each operation's messages are in a section of their own below.
 """
 import string
 from collections import namedtuple
@@ -147,7 +147,7 @@ MESSAGES = {
         OCL_VS_EXP_VERSION_CHECK="Version '{version}' of the code system '{system}' is used, but the parameters of a "
                                  "value set it imports ask for another version",
     ),
-    # --- fhir-clean-validate: $validate-code ---
+    # --- $validate-code ---
     **define(
         coding_not_of_code_system="The coding's system '{system}' is not the code system '{url}' this validates "
                                   "against",
@@ -156,7 +156,7 @@ MESSAGES = {
         codings_not_codings="Each of {name}'s codings must be a Coding",
         coding_not_coding="{name} must be a Coding, its system, version, code and display text",
     ),
-    # --- $expand, $lookup, $subsumes and $translate (fhir-clean-ops) ---
+    # --- $expand, $lookup, $subsumes and $translate ---
     **define(
         lookup_no_code="$lookup needs the code to look up: code and system, or coding",
         lookup_no_system="$lookup needs the code system the code is from: system, or the coding's system",
@@ -174,6 +174,7 @@ MESSAGES = {
                          "$subsumes compares",
         translate_no_concept="$translate needs the concept to translate: sourceCode and sourceSystem, sourceCoding "
                              "or sourceCodeableConcept (in R4: code and system, coding or codeableConcept)",
+        translate_more="Only the first {limit} matches are listed.",
         translate_no_map="No ConceptMap that applies translates '{concept}'",
         translate_no_map_to="No ConceptMap that applies translates '{concept}' into '{target}'",
         translate_map_not_found="The ConceptMap '{concept_map}' could not be found",
