@@ -48,7 +48,7 @@ class Node:  # pylint: disable=too-few-public-methods
 
 
 def link(parent, child):
-    if parent is not child and child not in parent.children:
+    if parent is not child and parent not in child.parents:  # the short list: a parent can have thousands of children
         parent.children.append(child)
         child.parents.append(parent)
 

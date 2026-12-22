@@ -21,7 +21,7 @@ its hierarchy. core.fhir.adapters.r4 writes the answer as R4 Parameters.
 - Errors, as the IG's tests have them: no code is a 400; no system at the type level a 400 (SUBSUMPTION_NO_SYSTEM,
   invalid-data); two code systems or versions a 400; a code system that doesn't resolve a 422 not-found; a code it
   doesn't hold a 404 code-invalid (invalid-code) naming the code and the code system, at the input it came in.
-- Cost: resolution, the two concepts, and two walks up the hierarchy, each a query a concept; all within
+- Cost: resolution, the two concepts, and two walks up the hierarchy, a query a level each; all within
   FHIR_SEARCH_TIMEOUT_MS, past which it's too costly.
 """
 from rest_framework import status
