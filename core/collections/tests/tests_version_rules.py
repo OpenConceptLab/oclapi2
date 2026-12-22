@@ -585,6 +585,20 @@ class ForceAndCheckTest(VersionRulesTestMixin, OCLTestCase):
         self.assertEqual({apart: Expansion.objects.get(id=expansion.id).built_under_fhir_rules
                           for apart, expansion in built.items()}, {True: True, False: True, None: None})
 
+    def test_a_forced_version_s_miss_leaves_a_pinned_reference_to_the_same_version_unresolved(self):
+        """force-system-version doesn't apply to a pinned reference: its miss belongs to the other reference"""
+        CollectionReference(
+            collection=self.collection, system=CODE_SYSTEM, version='1.2.0', code='code1', resource_version='absent',
+            expression=f'{self.source.uri}1.2.0/concepts/code1/absent/').save()
+        self.reference(system=CODE_SYSTEM, version='1.2.0', code='code2')
+        with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True):
+            self.expand(ON, **{'force-system-version': f'{CODE_SYSTEM}|9.9.9'})
+
+        reasons = {reason['code']: reason['count'] for reason in ExpansionHealth(
+            Expansion.objects.get(id=self.expansion.id)).compute()['reasons']}
+        self.assertEqual(reasons.get('unresolved_references'), 1)
+        self.assertEqual(reasons.get('repository_not_found'), 1)
+
     def test_a_failed_check_is_its_own_health_reason(self):
         reference = self.reference(system=CODE_SYSTEM, version='1.2.0')
         self.expand(ON, **self.CHECK)

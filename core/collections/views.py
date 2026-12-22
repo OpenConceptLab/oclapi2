@@ -32,6 +32,7 @@ from core.collections.constants import (
     REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_VALUESET_NOT_FOUND_FMT,
     REFERENCE_VALUESET_NOT_EXPANDED_FMT, REFERENCE_FILTER_NOT_APPLIED, REFERENCE_FILTER_NOT_APPLIED_FMT,
     REFERENCE_ADDED_AFTER_RELEASE_FMT, UNRESOLVED_NOT_IN_RELEASE, UNRESOLVED_NOT_FOUND, UNRESOLVED_REASON_CODES,
+    UNRESOLVED_REPOSITORY_NOT_FOUND, REFERENCE_REPOSITORY_NOT_FOUND_FMT, REFERENCE_FOUND_NOTHING,
     REFERENCE_VALUESET_LOOP, REFERENCE_VALUESET_LOOP_FMT)
 from core.collections.documents import CollectionDocument
 from core.collections.health import ValueSetViewAccess, get_health_for, get_deleted_locks_for
@@ -599,11 +600,19 @@ class CollectionReferencesView(
                 expansion, user, system_version_cache, release_head_cache)
             item['reason'] = UNRESOLVED_NOT_IN_RELEASE if release else UNRESOLVED_REASON_CODES.get(
                 reason, UNRESOLVED_NOT_FOUND)
+            # one OCL couldn't evaluate, as its requester sees it, isn't one that matched nothing
+            if not release and reason == REFERENCE_FOUND_NOTHING and reference.is_repository_not_found_for(
+                    expansion, user, system_version_cache):
+                item['reason'] = UNRESOLVED_REPOSITORY_NOT_FOUND
             if release:
                 item['repo_versions'] = [release.uri]
                 item['message'] = REFERENCE_ADDED_AFTER_RELEASE_FMT.format(
                     collection.name, 'mapping' if reference.is_mapping else 'concept', release.uri,
                     drop_version(release.uri), drop_version(release.uri))
+            elif reason == REFERENCE_FOUND_NOTHING and item['reason'] == UNRESOLVED_REPOSITORY_NOT_FOUND:
+                item['repo_versions'] = [reference.system]
+                item['message'] = REFERENCE_REPOSITORY_NOT_FOUND_FMT.format(
+                    collection.name, reference.named_repository)
             elif reason == REFERENCE_VERSION_NOT_HELD:
                 named_version = reference.resolve_expression_system_version if reference.names_repo_version else None
                 named_version = named_version if named_version and named_version.has_view_access(user) else None

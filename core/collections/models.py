@@ -34,6 +34,7 @@ from core.collections.constants import (
     REFERENCE_NOT_SAVED_VALUESET_NOT_EXPANDED_FMT, REFERENCE_FILTER_NOT_APPLIED, UNRESOLVED_FILTER_TYPE,
     EXPANSION_HEALTH_TOGGLE, EXPANSION_HEALTH_DEBOUNCE_SECONDS, HEALTH_RELEVANT_VERSION_FIELDS,
     VERSION_CHECK_FAILED_TYPE, REFERENCE_VALUESET_LOOP, REFERENCE_NOT_SAVED_VALUESET_LOOP_FMT, UNRESOLVED_ENTRY_IDS,
+    UNRESOLVED_REPOSITORY_NOT_FOUND_MARK,
     REFERENCE_SEARCH_OPTIONS_TOGGLE, SYSTEM_VERSION, FORCE_SYSTEM_VERSION, CHECK_SYSTEM_VERSION,
     DEFAULT_VALUESET_VERSION, PARAMETERS, VERSIONS_MATCH, WILDCARD_SYSTEM_VERSION,
     MEMBERSHIP_BATCH_SIZE, PROPAGATED_TYPES,
@@ -3039,13 +3040,14 @@ class CollectionReference(models.Model):
         }
         return entry if parameter is None else {**entry, 'parameter': parameter}
 
-    def to_unresolved_resource_version(self):
-        return {
+    def to_unresolved_resource_version(self, repository_not_found=False):
+        entry = {
             'url': self.expression,
             'namespace': self.namespace,
             'version': self.resource_version,
             'type': UNRESOLVED_RESOURCE_VERSION_TYPE
         }
+        return {**entry, UNRESOLVED_REPOSITORY_NOT_FOUND_MARK: True} if repository_not_found else entry
 
     @property
     def resource_version_key(self):
@@ -3496,14 +3498,31 @@ class CollectionReference(models.Model):
     def get_evaluated_repo_version_urls(self, expansion, user, system_version_cache=None):
         """URLs of the repository versions its expansion evaluated it in that `user` can view,
         else of the repositories it names. A version its system names that `user` can't view counts as missing."""
-        expansion_cache = {self.collection_id: expansion}
-        named_version = self._get_expression_system_version(system_version_cache) if self.names_repo_version else None
-        system_versions = [] if named_version and not named_version.has_view_access(user) else \
-            self._get_resolved_system_versions(system_version_cache, expansion_cache)
-        versions = [*system_versions, *self._get_resolved_valueset_versions(expansion_cache=expansion_cache)]
+        valueset_versions = self._get_resolved_valueset_versions(expansion_cache={self.collection_id: expansion})
+        versions = [*self.get_viewable_system_versions(expansion, user, system_version_cache), *(
+            version for version in valueset_versions if version.has_view_access(user))]
         valuesets = self.valueset if isinstance(self.valueset, list) else []
-        return [version.uri for version in versions if version.has_view_access(user)] or compact(
-            [self.system, *valuesets])
+        return [version.uri for version in versions] or compact([self.system, *valuesets])
+
+    def get_viewable_system_versions(self, expansion, user, system_version_cache=None):
+        """The versions of its source or collection its expansion evaluated it in that `user` can view. A version its
+        system names that `user` can't view counts as missing."""
+        named_version = self._get_expression_system_version(system_version_cache) if self.names_repo_version else None
+        if named_version and not named_version.has_view_access(user):
+            return []
+        return [
+            version for version in self._get_resolved_system_versions(
+                system_version_cache, {self.collection_id: expansion}) if version.has_view_access(user)]
+
+    def is_repository_not_found_for(self, expansion, user, system_version_cache=None):
+        """Whether OCL couldn't evaluate it for `user`: no version of its source or collection was found that `user`
+        can view, so it answers as one that doesn't exist, not as one that matched nothing"""
+        return bool(self.system) and not self.get_viewable_system_versions(expansion, user, system_version_cache)
+
+    @property
+    def named_repository(self):
+        """Its source or collection as it names it: with the version it states in its version field"""
+        return f'version {self.version} of {self.system}' if self.version else self.system
 
     def get_release_added_after(self, expansion, user, system_version_cache=None, release_head_cache=None):
         """The latest release of its source, when its expansion evaluated it there and its source's HEAD holds
@@ -4502,7 +4521,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                     _mappings = Mapping.objects.filter(id__in=_mappings.values_list('id', flat=True))
                 if resolve_by_resource_version and ref.is_resource_versioned and not ref.unapplied_valuesets and \
                         not ref.is_narrowed_away and not (_mappings if ref.is_mapping else _concepts).exists():
-                    unresolved_repo_versions.append(ref.to_unresolved_resource_version())
+                    # no version of its source found: its own system entry says so, and health counts only that
+                    unresolved_repo_versions.append(
+                        ref.to_unresolved_resource_version(repository_not_found=not ref_system_versions))
                     ref.unresolved_reason = REFERENCE_VERSION_NOT_HELD
                     return kept.wanted(ref.concepts.filter(), ref.mappings.filter())
                 _concepts, _mappings = kept.wanted(_concepts, _mappings)
@@ -5739,9 +5760,53 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             entry.get('type') == 'reference.valueset' and entry.get('parameter') and entry.get('url') == valueset and
             entry.get('namespace') == namespace for entry in self.unresolved_repo_versions or [])
 
+    def mark_resource_versions_without_repository(self, save=False):
+        """Entries a build stored before it marked them: each resource-version entry whose own reference the build also
+        recorded a direct miss of its source for is marked, as a build marks it. Reads only what the build stored; with
+        `save`, keeps the marks, re-reading the stored entries under a lock so a concurrent change isn't lost"""
+        if save:
+            with transaction.atomic():
+                stored = Expansion.objects.select_for_update().filter(id=self.id).values_list(
+                    'unresolved_repo_versions', flat=True).first() or []
+                marked = self.with_resource_versions_without_repository_marked(stored)
+                if marked != stored:
+                    Expansion.objects.filter(id=self.id).update(unresolved_repo_versions=marked)
+        else:
+            marked = self.with_resource_versions_without_repository_marked(self.unresolved_repo_versions or [])
+        self.unresolved_repo_versions = marked
+
+    def with_resource_versions_without_repository_marked(self, entries):
+        def key_of(entry):
+            return entry.get('url'), entry.get('namespace') or None
+
+        unmarked = {
+            key_of(entry) for entry in entries if entry.get('type') == UNRESOLVED_RESOURCE_VERSION_TYPE and
+            not entry.get(UNRESOLVED_REPOSITORY_NOT_FOUND_MARK)}
+        # the misses a reference's own lookup records: not a version parameter's, nor one met through a value set
+        direct = {
+            (entry.get('url'), entry.get('namespace') or None, entry.get('version') or None) for entry in entries
+            if entry.get('type') == 'reference.system' and not entry.get('parameter') and not entry.get('via')}
+        if not unmarked or not direct:
+            return entries
+        owner = self.collection_version.parent_url
+        missing = set()
+        for reference in self.collection_version.references.filter(expression__in={url for url, _ in unmarked}):
+            key = (reference.expression, reference.namespace or None)
+            # one with no namespace of its own was built in its owner's, or in none with the URL registries off then
+            namespaces = [reference.namespace] if reference.namespace else [None, owner]
+            if key in unmarked and reference.system and reference.is_resource_versioned and any(
+                    (reference.system, namespace, reference.version or None) in direct for namespace in namespaces):
+                missing.add(key)
+        return [
+            {**entry, UNRESOLVED_REPOSITORY_NOT_FOUND_MARK: True}
+            if entry.get('type') == UNRESOLVED_RESOURCE_VERSION_TYPE and key_of(entry) in missing else entry
+            for entry in entries]
+
     def is_unresolved_resource_version(self, reference):
-        return reference.is_resource_versioned and reference.to_unresolved_resource_version() in (
-            self.unresolved_repo_versions or [])
+        entry = reference.to_unresolved_resource_version()
+        return reference.is_resource_versioned and any(
+            {key: value for key, value in recorded.items() if key != UNRESOLVED_REPOSITORY_NOT_FOUND_MARK} == entry
+            for recorded in self.unresolved_repo_versions or [])
 
     def get_resolved_repo_version_diff_with_latest_updates(self, access=None):
         """Each recorded repo version a rebuild would move, with what its repository resolves to now. With a reader's

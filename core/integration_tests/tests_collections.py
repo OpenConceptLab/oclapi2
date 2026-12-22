@@ -25,6 +25,7 @@ from core.collections.constants import REFERENCE_VERSION_NOT_HELD, REFERENCE_EXC
     REFERENCE_VALUESET_NOT_EXPANDED, RELEASE_WAITS_FOR_EXPANSION, RELEASE_WAITS_FOR_REBUILD, \
     EXPANSION_PARAMETERS_FROM_HEAD_WITHOUT_DEFAULT, VERSION_EXPANSION_NOT_AN_OBJECT, VERSION_SEED_PENDING, \
     EXPANSION_PARAMETERS_FROM_NOT_FOUND, EXPANSION_PARAMETERS_FROM_PROCESSING, EXPANSION_PARAMETERS_FROM_FAILED
+from core.collections.health import ExpansionHealth
 from core.collections.models import CollectionReference, Collection, Expansion, default_expansion_parameters
 from core.collections.serializers import CollectionVersionExportSerializer, CollectionReferenceDetailSerializer, \
     CollectionVersionDetailSerializer
@@ -1378,6 +1379,38 @@ class CollectionReferencesViewTest(OCLAPITestCase):
             }]
         )
 
+    def test_health_counts_a_pinned_reference_to_a_missing_source_only_as_a_repository_not_found(self):
+        _, old, _ = self._source_with_concept_version_no_release_holds()
+        missing_expression = f'/orgs/nobody/sources/nothing/concepts/c1/{old.version}/'
+
+        # the second is added beside the first, so its counts include the first's
+        for expression, expected in (
+                (old.uri, {'unresolved_references': 1}),
+                (missing_expression, {'unresolved_references': 1, 'repository_not_found': 1})):
+            with self.subTest(expression=expression):
+                self.assertEqual(self._put_with_resolution_on(expression).status_code, 200)
+
+                # computed from the entries the build stored, as the backfill recomputes it
+                expansion = Expansion.objects.get(id=self.collection.expansion.id)
+                reasons = {
+                    reason['code']: reason['count'] for reason in ExpansionHealth(expansion).compute()['reasons']
+                    if reason['code'] in ('unresolved_references', 'repository_not_found')}
+                self.assertEqual(reasons, expected)
+
+    def test_health_counts_a_pinned_reference_to_a_missing_source_as_built_once_the_url_registry_is_on(self):
+        _, old, _ = self._source_with_concept_version_no_release_holds()
+        expression = f'/orgs/nobody/sources/nothing/concepts/c1/{old.version}/'
+        with patch.object(Expansion, 'get_system_version_namespace', new=staticmethod(lambda owner_url: None)):
+            self.assertEqual(self._put_with_resolution_on(expression).status_code, 200)
+
+        # recomputed from what the build stored, under the namespace the registry now gives its reference
+        expansion = Expansion.objects.get(id=self.collection.expansion.id)
+        with patch.object(Expansion, 'get_system_version_namespace', new=staticmethod(lambda owner_url: owner_url)):
+            reasons = {
+                reason['code']: reason['count'] for reason in ExpansionHealth(expansion).compute()['reasons']
+                if reason['code'] in ('unresolved_references', 'repository_not_found')}
+        self.assertEqual(reasons, {'repository_not_found': 1})
+
     def test_put_200_pinned_reference_naming_a_version_that_does_not_hold_it_names_that_version(self):
         _, old, v2 = self._source_with_concept_version_no_release_holds()
         expression = f'{v2.uri}concepts/c1/{old.version}/'
@@ -1640,6 +1673,17 @@ class CollectionReferencesViewTest(OCLAPITestCase):
                        f'no concepts or mappings in {repo_version}'
         }
 
+    def _repository_not_found_item(self, expression, repository, named=None):
+        return {
+            'added': True,
+            'resolved': False,
+            'reason': 'repository_not_found',
+            'expression': expression,
+            'repo_versions': [repository],
+            'message': f'The reference is saved in collection {self.collection.name}, but it adds nothing: '
+                       f'{named or repository} could not be found'
+        }
+
     def _added_after_release_item(self, expression, release, resource_type='concept'):
         return {
             'added': True,
@@ -1722,16 +1766,21 @@ class CollectionReferencesViewTest(OCLAPITestCase):
 
     def test_put_200_reference_to_a_repository_the_requester_cannot_view_answers_like_a_missing_one(self):
         source, concept, _ = self._private_source_with_empty_release()
-        missing_expression = '/orgs/nobody/sources/nothing/concepts/c1/'
+        missing_uri = '/orgs/nobody/sources/nothing/'
+        missing_expression = f'{missing_uri}concepts/c1/'
+        missing_version_expression = f'{missing_uri}v1/concepts/c2/'
 
-        response = self._put_expressions([concept.uri, missing_expression])
+        response = self._put_expressions([concept.uri, missing_expression, missing_version_expression])
 
         self.assertEqual(response.status_code, 200)
+        # OCL couldn't evaluate these: not answered as references that matched nothing
         self.assertCountEqual(
             list(response.data),
             [
-                self._resolved_to_nothing_item(concept.uri, source.uri),
-                self._resolved_to_nothing_item(missing_expression, '/orgs/nobody/sources/nothing/')
+                self._repository_not_found_item(concept.uri, source.uri),
+                self._repository_not_found_item(missing_expression, missing_uri),
+                self._repository_not_found_item(
+                    missing_version_expression, missing_uri, named=f'version v1 of {missing_uri}'),
             ]
         )
 
