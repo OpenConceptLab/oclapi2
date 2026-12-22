@@ -4286,8 +4286,6 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
             # resource-versioned references last, so they can reuse the lock the others set
             include_refs = sorted(
                 include_refs, key=lambda ref: ref.can_resolve_to_repo_version_with_resource_version)
-            exclude_refs = sorted(
-                exclude_refs, key=lambda ref: ref.can_resolve_to_repo_version_with_resource_version)
         pinned_refs = [
             ref for ref in [*include_refs, *exclude_refs] if ref.can_resolve_to_repo_version_with_resource_version
         ] if resolve_by_resource_version else []

@@ -6566,34 +6566,6 @@ class ExpansionTest(OCLTestCase):
             self.assertEqual(
                 expansion.get_resolved_repo_version_diff_with_latest_updates(), {unnamed_v1.url: unnamed_v2.url})
 
-    def test_resolved_repo_updates_for_concept_version_exclusions_follow_what_the_build_picks(self):
-        """A build takes its concept version exclusions last, as it does its inclusions, so one added first picks
-        among the releases the other exclusions are evaluated in"""
-        source = OrganizationSourceFactory()
-        by_version, by_code = ConceptFactory(parent=source), ConceptFactory(parent=source)
-
-        def release(version, *concepts):
-            repo = OrganizationSourceFactory(
-                mnemonic=source.mnemonic, organization=source.organization, version=version, released=True)
-            for concept in concepts:
-                concept.get_latest_version().sources.add(repo)
-            return repo
-
-        v1 = release('v1', by_version, by_code)
-        release('v2', by_version, by_code)
-        collection = OrganizationCollectionFactory()
-        with patch.object(CollectionReference, 'is_resource_version_repo_resolution_on', return_value=True):
-            for expression in (by_version.get_latest_version().uri, f'{source.uri}concepts/{by_code.mnemonic}/'):
-                collection.add_expressions(
-                    {'exclude': True, 'expressions': [expression]}, collection.created_by)
-            expansion = Expansion.persist(
-                index=False, collection_version=collection, mnemonic='named',
-                parameters={'system-version': f'{source.uri}|v1'})
-            release('v3', by_code)
-
-            self.assertEqual(list(expansion.explicit_source_versions.all()), [v1])
-            self.assertEqual(expansion.get_resolved_repo_version_diff_with_latest_updates(), {})
-
     def test_resolved_repo_updates_pick_for_an_include_without_an_exclusion_s_version(self):
         """A build takes its includes first, so the version forced on an exclusion doesn't count for the release a
         concept version reference picks"""
