@@ -25,6 +25,8 @@ class NulTest(SimpleTestCase):
     def test_in_a_parameters_resource(self):
         for name, value in (
                 ('coding', {'valueCoding': {'code': 'a', 'version': '\x00'}}),
+                ('coding', {'valueCoding': {'code': '\x00', 'coding': []}}),
+                ('coding', {'valueCoding': {'code': '\x00', 'resourceType': 'x'}}),
                 ('codeableConcept', {'valueCodeableConcept': {'coding': [{'code': 'a'}, {'system': '%00'}]}}),
                 ('system-version', {'valueUri': f'{SYSTEM}|\x00'})):
             with self.subTest(name):
@@ -33,6 +35,7 @@ class NulTest(SimpleTestCase):
 
     def test_a_code_or_free_text_that_spells_one_is_read_as_written(self):
         items = FhirParameters.from_resource({'parameter': [
-            {'name': 'code', 'valueCode': 'a%00'}, {'name': 'display', 'valueString': '100%00'},
+            {'name': 'code', 'valueCode': 'a%00'}, {'name': 'codeA', 'valueCode': 'a%00'},
+            {'name': 'codingB', 'valueString': f'{SYSTEM}|a%00'}, {'name': 'display', 'valueString': '100%00'},
             {'name': 'coding', 'valueCoding': {'code': 'a%00', 'system': SYSTEM}}]}).items
-        self.assertEqual([name for name, _ in items], ['code', 'display', 'coding'])
+        self.assertEqual([name for name, _ in items], ['code', 'codeA', 'codingB', 'display', 'coding'])

@@ -7,21 +7,23 @@ from core.fhir import outcomes
 from core.fhir.constants import CONTROL_PARAMETERS
 
 
-AS_WRITTEN = ('code', 'coding', 'display', 'filter')  # inputs whose %00 is three characters, not an encoded NUL
+# the inputs whose %00 is three characters, not an encoded NUL (codeA and codingB are $subsumes')
+AS_WRITTEN = re.compile('(code|coding)[ab]?$|display$|filter$', re.IGNORECASE)
 
 
 def refuse_nul(name, value):
     """
     A 400 naming the input when a text of it has a NUL character (U+0000): FHIR's text has none, and the database can't
-    be asked for one. One percent-encoded counts too, but in a code or free text. A resource (one the request carries,
-    or a batch's validation) is left to what reads it.
+    be asked for one. One percent-encoded counts too, but in a code or free text. Of a Coding or a CodeableConcept, the
+    parts a Coding has are read, whatever else it holds; a resource's content is left to what reads it.
     """
     texts = [(str(name or ''), value)]
-    if isinstance(value, dict) and 'resourceType' not in value:  # a Coding, or a CodeableConcept's
-        codings = value['coding'] if isinstance(value.get('coding'), list) else [value]
-        texts = [item for coding in codings if isinstance(coding, dict) for item in coding.items()]
+    if isinstance(value, dict):
+        codings = [value, *(value['coding'] if isinstance(value.get('coding'), list) else [])]
+        texts = [(part, coding.get(part)) for coding in codings if isinstance(coding, dict)
+                 for part in ('system', 'version', 'code', 'display')]
     for key, text in texts:
-        if isinstance(text, str) and '\x00' in (text if key.lower().endswith(AS_WRITTEN) else unquote(text)):
+        if isinstance(text, str) and '\x00' in (text if AS_WRITTEN.search(key) else unquote(text)):
             raise outcomes.InvalidError(f"'{name}' has a NUL character (U+0000), which FHIR does not allow.",
                                         expression=name)
 
