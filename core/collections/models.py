@@ -67,7 +67,7 @@ from core.common.utils import drop_version, to_owner_uri, generate_temp_version,
     get_resource_class_from_resource_name, to_snake_case, \
     es_to_pks, id_batches, split_list_by_condition, decode_string, is_canonical_uri, encode_string, \
     get_truthy_values, get_falsy_values, get_current_authorized_user, to_camel_case, to_parent_kwargs_from_uri, \
-    is_versioned_uri, split_canonical, to_parent_uri, is_unreadable_canonical
+    is_versioned_uri, split_canonical, to_parent_uri, is_unreadable_canonical, chunks
 from core.common.utils import is_version_wildcard, version_matches, newest_version, fhir_spelling, holdable, \
     to_database_upper
 from core.concepts.constants import LOCALES_FULLY_SPECIFIED
@@ -2175,40 +2175,52 @@ class CollectionReference(models.Model):
 
     def _apply_cascade(self, concept_queryset, mapping_queryset, system_version, valueset_versions):
         cascade_params = self.get_concept_cascade_params(system_version or valueset_versions[0])
-        concept_ids = set()
-        mapping_ids = set()
-        traversed = []
-        viewable_by_version = {}
-        walk_versions = self.get_cascade_walk_versions(concept_queryset, cascade_params['repo_version'])
+        concept_ids = set(concept_queryset.values_list('id', flat=True))
+        mapping_ids = set(mapping_queryset.values_list('id', flat=True))
 
-        for concept in concept_queryset:
-            concept_uri = drop_version(concept.uri)
-            if concept_uri in traversed:
-                continue
-            traversed.append(concept_uri)
-            repo_version = self._get_viewable_cascade_version(walk_versions.get(concept.id), viewable_by_version)
-            result = concept.cascade(**{**cascade_params, 'repo_version': repo_version})
-            concept_ids.update(set(result['concepts'].values_list('id', flat=True)))
-            mapping_ids.update(set(result['mappings'].values_list('id', flat=True)))
-
-        concept_ids.update(set(concept_queryset.values_list('id', flat=True)))
-        mapping_ids.update(set(mapping_queryset.values_list('id', flat=True)))
+        for repo_version, start_ids in self._get_cascade_starts(concept_queryset, cascade_params['repo_version']):
+            reached_concept_ids, reached_mapping_ids = Concept.cascade_from_each(
+                start_ids, **{**cascade_params, 'repo_version': repo_version})
+            concept_ids |= reached_concept_ids
+            mapping_ids |= reached_mapping_ids
 
         return Concept.objects.filter(id__in=concept_ids), Mapping.objects.filter(id__in=mapping_ids)
+
+    def _get_cascade_starts(self, concepts, repo_version):
+        """[(a repo version, the ids of the concepts whose cascade walks it)]: of the rows selected of one concept,
+        the first. One with no version to walk (_get_viewable_cascade_version) is left out: it adds only itself"""
+        walk_versions = self.get_cascade_walk_versions(concepts, repo_version)
+        viewable_by_version = {}
+        traversed = set()
+        starts = {}
+        for concept_id, uri in concepts.values_list('id', 'uri'):
+            concept_uri = drop_version(uri)
+            if concept_uri in traversed:
+                continue
+            traversed.add(concept_uri)
+            walked = self._get_viewable_cascade_version(walk_versions.get(concept_id), viewable_by_version)
+            if walked:
+                starts.setdefault((walked.__class__.__name__, walked.id), (walked, []))[1].append(concept_id)
+        return list(starts.values())
 
     @staticmethod
     def get_cascade_walk_versions(concepts, repo_version):
         """{concept id: the repo version a cascade from it walks}: `repo_version` (the reference's system or value set
         version), or for a label (its cascade's source_version) the one source version with that label that holds the
-        concept, read for all of them in one query. None for a concept no such version, or more than one, holds"""
+        concept, read for all of them together. None for a concept no such version, or more than one, holds"""
+        from core.sources.models import Source
         ids = list(concepts.values_list('id', flat=True))
         if not isinstance(repo_version, str):
             return dict.fromkeys(ids, repo_version or None)
         holders = {}
-        for held in Concept.sources.through.objects.filter(
-                concept_id__in=ids, source__version=decode_string(repo_version)).select_related('source'):
-            holders.setdefault(held.concept_id, []).append(held.source)
-        return {concept_id: versions[0] if len(versions) == 1 else None for concept_id, versions in holders.items()}
+        held = Concept.sources.through.objects.filter(source__version=decode_string(repo_version))
+        for batch in chunks(ids, Concept.CASCADE_BATCH_SIZE):
+            for concept_id, source_id in held.filter(concept_id__in=batch).values_list('concept_id', 'source_id'):
+                holders.setdefault(concept_id, []).append(source_id)
+        versions = Source.objects.in_bulk({source_ids[0] for source_ids in holders.values()})
+        return {
+            concept_id: versions.get(source_ids[0]) if len(source_ids) == 1 else None
+            for concept_id, source_ids in holders.items()}
 
     def _get_viewable_cascade_version(self, repo_version, viewable_by_version):
         """The repo version a cascade from a concept walks (get_cascade_walk_versions), if the reference's viewer can

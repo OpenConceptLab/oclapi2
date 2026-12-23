@@ -5,6 +5,7 @@ from itertools import product
 from django.db import connection
 from django.db.models import F
 from django.test.utils import CaptureQueriesContext
+from mock import patch
 
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory
 from core.common.constants import HEAD, ALL
@@ -216,3 +217,179 @@ class CascadeWalkTest(OCLTestCase):
                 self.walk_concept_by_concept(
                     concepts[4 if reverse else 0], repo_version, levels, is_collection=is_collection, **options),
                 (repo_version, options, levels))
+
+
+class CascadeFromEachTest(OCLTestCase):
+    """What a cascade from each of several concepts reaches, together, is what their own walks reach."""
+
+    def setUp(self):
+        super().setUp()
+        self.source = OrganizationSourceFactory()
+        self.release = OrganizationSourceFactory(
+            version='v1', mnemonic=self.source.mnemonic, organization=self.source.organization)
+        self.heads = [ConceptFactory(parent=self.source, mnemonic=f'c{index}') for index in range(8)]
+        self.latest = [concept.get_latest_version() for concept in self.heads]
+        for row in self.latest:
+            row.sources.add(self.release)
+        for child, parents in ((1, [0]), (2, [0]), (3, [1, 2]), (4, [3]), (0, [4]), (5, [2])):  # a cycle, two parents
+            for row in (self.heads[child], self.latest[child]):
+                row.parent_concepts.add(*(self.heads[parent] for parent in parents))
+        Concept.objects.filter(versioned_object_id=self.heads[5].id).update(retired=True)
+        self.mappings = [
+            MappingFactory(
+                parent=self.source, from_concept=self.heads[start], to_concept=end, map_type=map_type,
+                sources=[self.release])
+            for start, end, map_type in (
+                (1, self.heads[6], 'Q-AND-A'), (6, self.heads[7], 'CONCEPT-SET'), (5, self.heads[7], 'Q-AND-A'),
+                (2, ConceptFactory(), 'SAME-AS'))]
+        self.collection = collection_holding(self.heads)
+        self.collection.expansion.mappings.add(*self.mappings)
+        self.walks = ((self.source, self.heads), (self.release, self.latest), (self.collection, self.heads))
+
+    def assert_reaches_what_each_does(self, starts, repo_version, is_one_walk=True, **options):
+        concept_ids, mapping_ids = set(), set()
+        for start in starts:
+            result = start.cascade(repo_version=repo_version, **options)
+            concept_ids.update(ids(result['concepts']))
+            mapping_ids.update(ids(result['mappings']))
+
+        with patch.object(Concept, 'cascade', autospec=True, side_effect=Concept.cascade) as cascade_mock:
+            reached = Concept.cascade_from_each([start.id for start in starts], repo_version, **options)
+
+        message = (repo_version, options)
+        self.assertEqual(reached, (concept_ids, mapping_ids), message)
+        self.assertEqual(cascade_mock.call_count, 0 if is_one_walk else len(starts), message)
+        return reached
+
+    def test_from_several_concepts(self):
+        reached = self.assert_reaches_what_each_does(
+            [self.heads[0], self.heads[6]], self.source, cascade_levels=1, max_results=None)
+        self.assertEqual(
+            reached, ({self.heads[index].id for index in (0, 1, 2, 6, 7)}, {self.mappings[1].id}))
+
+        for (repo_version, rows), reverse, include_retired, levels in product(
+                self.walks, (False, True), (False, True), (0, 1, 2, ALL)):
+            self.assert_reaches_what_each_does(
+                [rows[index] for index in (1, 2, 6)], repo_version, max_results=None, cascade_levels=levels,
+                reverse=reverse, include_retired=include_retired)
+
+    def test_with_each_option(self):
+        for (repo_version, rows), levels, options in product(self.walks, (1, ALL), (
+                {'source_to_concepts': False}, {'source_mappings': False}, {'cascade_mappings': False},
+                {'cascade_hierarchy': False}, {'map_types': 'Q-AND-A'}, {'exclude_map_types': 'Q-AND-A,SAME-AS'},
+                {'map_types': 'Q-AND-A', 'return_map_types': None}, {'return_map_types': 'SAME-AS'},
+                {'return_map_types': False})):
+            self.assert_reaches_what_each_does(
+                [rows[index] for index in (0, 1, 6)], repo_version, max_results=None, cascade_levels=levels, **options)
+
+    def test_max_results_caps_each_walk(self):
+        starts = [self.heads[0], self.heads[6]]
+
+        concept_ids, _ = self.assert_reaches_what_each_does(starts, self.source, is_one_walk=False, max_results=3)
+        self.assertEqual(concept_ids, {self.heads[index].id for index in (0, 1, 2, 6, 7)})  # cut after one level
+
+        self.assert_reaches_what_each_does(starts, self.source, is_one_walk=False)  # the default cap
+        self.assert_reaches_what_each_does(starts, self.source, max_results=1, cascade_levels=1)
+
+    def test_what_the_omit_repo_holds(self):
+        omit = collection_holding([self.heads[1], self.heads[5]])
+        omit.expansion.mappings.add(self.mappings[1])
+        for (repo_version, rows), levels in product(self.walks, (1, ALL)):
+            options = {'max_results': None, 'cascade_levels': levels, 'omit_if_exists_in': omit.uri}
+            concept_ids, mapping_ids = self.assert_reaches_what_each_does(
+                [rows[index] for index in (0, 1, 6)], repo_version, **options)
+            # c1 adds only itself: neither its mapping nor, from elsewhere, c1 again
+            self.assertEqual(
+                concept_ids, {rows[index].id for index in ((0, 1, 2, 6, 7) if levels == 1 else (0, 1, 2, 3, 4, 6, 7))})
+            self.assertEqual(mapping_ids, set() if levels == 1 else {self.mappings[3].id})
+
+            self.assertEqual(
+                self.assert_reaches_what_each_does([rows[1], rows[5]], repo_version, **options),
+                ({rows[1].id, rows[5].id}, set()))
+
+    def test_a_level_read_in_batches(self):
+        with patch.object(Concept, 'CASCADE_BATCH_SIZE', 2):
+            for (repo_version, rows), reverse, levels in product(self.walks, (False, True), (1, 2, ALL)):
+                self.assert_reaches_what_each_does(
+                    rows, repo_version, max_results=None, cascade_levels=levels, reverse=reverse)
+                self.assert_reaches_what_each_does(
+                    [rows[0], rows[1], rows[5]], repo_version, max_results=None, cascade_levels=levels,
+                    reverse=reverse, omit_if_exists_in=collection_holding([self.heads[1]]).uri)
+
+    def test_latest_versions_at_a_source_s_head(self):
+        """The walks reach the HEAD rows of concepts others start from at their latest version"""
+        for reverse, levels in product((False, True), (1, 2, ALL)):
+            concept_ids, _ = self.assert_reaches_what_each_does(
+                [self.latest[index] for index in (0, 1, 3)], self.source, max_results=None, cascade_levels=levels,
+                reverse=reverse)
+            self.assertIn(self.heads[1].id, concept_ids)
+
+    def test_an_older_row_of_a_concept_another_walk_reaches(self):
+        older = ConceptFactory(
+            parent=self.source, mnemonic='c1', version='older', versioned_object=self.heads[1],
+            is_latest_version=False)
+        starts = [self.heads[0], older]
+
+        self.assert_reaches_what_each_does(starts, self.source, is_one_walk=False, max_results=None)
+        self.assert_reaches_what_each_does(starts, self.source, max_results=None, cascade_levels=1)
+
+    def test_a_latest_version_a_newer_one_has_replaced(self):
+        """The HEAD row's links are then the newer one's, which the row it started from doesn't read"""
+        newer = ConceptFactory(
+            parent=self.source, mnemonic='c1', version='newer', versioned_object=self.heads[1], is_latest_version=True)
+        only_newers_child = ConceptFactory(parent=self.source)
+        only_newers_child.parent_concepts.add(newer)
+
+        concept_ids, _ = self.assert_reaches_what_each_does(
+            [self.heads[0], self.latest[1]], self.source, is_one_walk=False, max_results=None)
+        self.assertIn(only_newers_child.id, concept_ids)
+
+    def test_another_row_of_a_concept_it_starts_from(self):
+        """A collection holds two rows of c1, and only one has a mapping: the walk from c0 reaches it"""
+        collection = collection_holding([self.heads[0], self.heads[1], self.latest[1], self.heads[7]])
+        collection.expansion.mappings.add(MappingFactory(
+            parent=self.source, from_concept=self.latest[1], to_concept=self.heads[7], map_type='Q-AND-A'))
+
+        concept_ids, _ = self.assert_reaches_what_each_does(
+            [self.heads[0], self.heads[1]], collection, is_one_walk=False, max_results=None)
+        self.assertIn(self.heads[7].id, concept_ids)
+
+    def test_two_rows_of_a_concept_reached_from_different_ones(self):
+        """The second row, further away, has the mapping: a walk that expanded only the first would miss it"""
+        near, far, between, reached, target = (
+            ConceptFactory(parent=self.source, mnemonic=code) for code in ('near', 'far', 'between', 'reached', 'to'))
+        first, second = (
+            ConceptFactory(
+                parent=self.source, mnemonic='reached', version=version, versioned_object=reached,
+                is_latest_version=False)
+            for version in ('first', 'second'))
+        first.parent_concepts.add(near)
+        between.parent_concepts.add(far)
+        second.parent_concepts.add(between)
+        collection = collection_holding([near, far, between, first, second, target])
+        collection.expansion.mappings.add(MappingFactory(
+            parent=self.source, from_concept=second, to_concept=target, map_type='Q-AND-A'))
+
+        concept_ids, _ = self.assert_reaches_what_each_does(
+            [near, far], collection, is_one_walk=False, max_results=None)
+        self.assertEqual(
+            concept_ids, {concept.id for concept in (near, far, between, first, second, target)})
+
+    def test_queries_do_not_grow_with_the_concepts_it_starts_from(self):
+        source = OrganizationSourceFactory()
+        starts = [ConceptFactory(parent=source) for _ in range(12)]
+        for start in starts:
+            child = ConceptFactory(parent=source)
+            child.parent_concepts.add(start)
+            MappingFactory(
+                parent=source, from_concept=start, to_concept=ConceptFactory(parent=source), map_type='Q-AND-A')
+
+        for levels in (1, ALL):
+            queries = []
+            for count in (2, 12):
+                with CaptureQueriesContext(connection) as context:
+                    concept_ids, mapping_ids = Concept.cascade_from_each(
+                        [start.id for start in starts[:count]], source, cascade_levels=levels, max_results=None)
+                self.assertEqual((len(concept_ids), len(mapping_ids)), (count * 3, count))
+                queries.append(len(context))
+            self.assertEqual(queries[0], queries[1], levels)
