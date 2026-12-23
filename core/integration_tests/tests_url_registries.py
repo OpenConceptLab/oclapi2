@@ -1,6 +1,7 @@
 from rest_framework.exceptions import ErrorDetail
 
 from django.test import tag
+from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLAPITestCase
 from core.orgs.tests.factories import OrganizationFactory
 from core.url_registry.factories import GlobalURLRegistryFactory, OrganizationURLRegistryFactory, UserURLRegistryFactory
@@ -304,21 +305,73 @@ class URLRegistriesViewTest(OCLAPITestCase):
         viewer = UserProfileFactory(username='ur-viewer')
         owner = UserProfileFactory(username='ur-owner')
         owner_org = OrganizationFactory(mnemonic='ur-owner-org')
+        # private, and named as the public one but for case, which the index's owner doesn't tell apart
+        private_twin = OrganizationFactory(mnemonic='UR-Owner-Org', public_access=ACCESS_TYPE_NONE)
         viewer_org = OrganizationFactory(mnemonic='ur-viewer-org')
         owner_org.members.add(owner)
+        private_twin.members.add(owner)
         viewer_org.members.add(viewer)
         OrganizationURLRegistryFactory(name='owner-reg', organization=owner_org)
+        OrganizationURLRegistryFactory(name='private-reg', organization=private_twin)
         OrganizationURLRegistryFactory(name='viewer-reg', organization=viewer_org)
         URLRegistryDocument().update(list(URLRegistry.objects.filter(organization__isnull=False)), refresh=True)
         headers = {'HTTP_AUTHORIZATION': f'Token {viewer.get_token()}'}
 
-        for suffix in ['', '?sortAsc=last_update']:
+        owner_headers = {'HTTP_AUTHORIZATION': f'Token {owner.get_token()}'}
+
+        for suffix in ['', '?sortAsc=last_update', '?q=reg']:
             response = self.client.get(f'/users/ur-owner/orgs/url-registry/{suffix}', **headers)
             self.assertEqual(response.status_code, 200)
-            self.assertEqual([item['name'] for item in response.data], ['owner-reg'])
+            self.assertEqual([item['name'] for item in response.data], ['owner-reg'], suffix)
+            response = self.client.head(f'/users/ur-owner/orgs/url-registry/{suffix}', **headers)
+            self.assertEqual(response.headers['num_found'], '1', suffix)
 
             response = self.client.get(f'/user/orgs/url-registry/{suffix}', **headers)
             self.assertEqual([item['name'] for item in response.data], ['viewer-reg'])
+
+            response = self.client.get(f'/users/ur-owner/orgs/url-registry/{suffix}', **owner_headers)
+            self.assertEqual(sorted(item['name'] for item in response.data), ['owner-reg', 'private-reg'], suffix)
+
+        response = self.client.get('/users/ur-owner/orgs/url-registry/?q=reg&facetsOnly=true', **headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([count for _, count, _ in response.data['facets']['fields']['is_active']], [1])
+
+    def test_private_org_search(self):
+        URLRegistryDocument._index.delete(ignore=404)  # pylint: disable=protected-access
+        URLRegistryDocument.init()
+        org = OrganizationFactory(mnemonic='ur-private-org', public_access=ACCESS_TYPE_NONE)
+        member = UserProfileFactory(username='ur-private-member', organizations=[org])
+        outsider = UserProfileFactory(username='ur-private-outsider')
+        OrganizationURLRegistryFactory(name='private-reg', organization=org)
+        URLRegistryDocument().update(list(URLRegistry.objects.filter(organization=org)), refresh=True)
+        url = '/orgs/ur-private-org/url-registry/?q=private'
+
+        self.assertEqual(self.client.get(url).status_code, 401)
+        self.assertEqual(self.client.get(url, HTTP_AUTHORIZATION=f'Token {outsider.get_token()}').status_code, 403)
+        for user in (member, UserProfileFactory(username='ur-private-staff', is_staff=True)):
+            response = self.client.get(url, HTTP_AUTHORIZATION=f'Token {user.get_token()}')
+            self.assertEqual(response.status_code, 200, user)
+            self.assertEqual([item['name'] for item in response.data], ['private-reg'], user)
+
+    def test_a_public_orgs_search_leaves_out_its_private_case_twin(self):
+        URLRegistryDocument._index.delete(ignore=404)  # pylint: disable=protected-access
+        URLRegistryDocument.init()
+        public = OrganizationFactory(mnemonic='ur-twin')
+        private = OrganizationFactory(mnemonic='UR-Twin', public_access=ACCESS_TYPE_NONE)
+        OrganizationURLRegistryFactory(name='public-reg', organization=public)
+        OrganizationURLRegistryFactory(name='private-reg', organization=private)
+        URLRegistryDocument().update(list(URLRegistry.objects.filter(organization__isnull=False)), refresh=True)
+
+        for suffix in ['?q=reg', '?sortAsc=last_update']:
+            response = self.client.get('/orgs/ur-twin/url-registry/' + suffix)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual([item['name'] for item in response.data], ['public-reg'], suffix)
+            response = self.client.head('/orgs/ur-twin/url-registry/' + suffix)
+            self.assertEqual(response.headers['num_found'], '1', suffix)
+        self.assertEqual(self.client.get('/orgs/UR-TWIN/url-registry/?q=reg').status_code, 404)
+        response = self.client.get('/orgs/ur-twin/url-registry/?q=reg&facetsOnly=true')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([count for _, count, _ in response.data['facets']['fields']['is_active']], [1])
 
 
 class URLRegistryViewTest(OCLAPITestCase):

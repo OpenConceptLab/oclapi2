@@ -37,6 +37,7 @@ from core.sources.views import SourceListView
 from core.tasks.models import Task
 from core.url_registry.factories import GlobalURLRegistryFactory, OrganizationURLRegistryFactory, UserURLRegistryFactory
 from core.url_registry.models import URLRegistry
+from core.url_registry.tests_resolution import set_registry_toggle
 from core.users.documents import UserProfileDocument
 from core.users.models import UserProfile
 from core.users.tests.factories import UserProfileFactory
@@ -771,6 +772,99 @@ class UserOrganizationListAccessTest(AccessTestMixin, OCLAPITestCase):
         self.assertEqual(self.list_orgs(self.member.uri + 'orgs/', self.staff), all_orgs)
         self.assertEqual(
             self.list_orgs(self.member.uri + 'orgs/', self.other_member), all_orgs)
+
+
+class PrivateOrganizationURLRegistryAccessTest(AccessTestMixin, OCLAPITestCase):
+    """A private org's URL registry answers as the org itself does: 401 signed out, 403 to all but its members and
+    staff, whatever the route or the query."""
+    def setUp(self):
+        super().setUp()
+        self.private_org = OrganizationFactory(public_access=ACCESS_TYPE_NONE)
+        self.member.organizations.add(self.private_org)
+        self.entry = OrganizationURLRegistryFactory(organization=self.private_org, name='private')
+        self.base = self.private_org.uri + 'url-registry/'
+        self.reads = [
+            ('get', self.base, None), ('head', self.base, None), ('get', f'{self.base}{self.entry.id}/', None),
+            ('post', self.base + '$lookup/', {'url': self.entry.url})]
+
+    def test_signed_out_and_others_are_refused_as_by_the_org(self):
+        refusals = [*self.reads, ('get', self.base + '?q=private', None), ('get', self.base + '?facetsOnly=true', None),
+                    ('head', self.base + '?q=private', None)]
+        for user, status_code in [(None, 401), (self.outsider, 403), (self.admin, 403)]:
+            self.assertEqual(self.request('get', self.private_org.uri, user).status_code, status_code, user)
+            for method, url, data in refusals:
+                response = self.request(method, url, user, data)
+                self.assertEqual(response.status_code, status_code, (user, method, url))
+                self.assertNotIn('num_found', response, (user, method, url))
+                self.assertNotIn(self.entry.url, str(response.data), (user, method, url))
+
+    def test_members_and_staff_read_it(self):
+        staff = UserProfileFactory(is_staff=True)  # self.staff created the org, so is a member of it
+        self.assertFalse(self.private_org.is_member(staff))
+        for user in (self.member, staff):
+            self.assertEqual(self.request('get', self.private_org.uri, user).status_code, 200)
+            for method, url, data in self.reads:
+                self.assertEqual(self.request(method, url, user, data).status_code, 200, (user, method, url))
+            response = self.request('get', self.base, user)
+            self.assertEqual([entry['name'] for entry in response.data], ['private'], user)
+
+    def test_a_public_or_missing_org_answers_as_before(self):
+        OrganizationURLRegistryFactory(organization=self.org, name='public')
+        response = self.request('get', self.org.uri + 'url-registry/')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([entry['name'] for entry in response.data], ['public'])
+        self.assertEqual(self.request('get', '/orgs/no-such-org/url-registry/').status_code, 404)
+        self.org.is_active = False
+        self.org.save()
+        for user in (None, self.member, self.staff):
+            self.assertEqual(self.request('get', self.org.uri).status_code, 404, user)
+            self.assertEqual(self.request('get', self.org.uri + 'url-registry/', user).status_code, 404, user)
+
+    def test_a_persons_orgs_registry_has_what_the_reader_can_view(self):
+        OrganizationURLRegistryFactory(organization=self.org, name='public')
+        url = self.member.uri + 'orgs/url-registry/'
+        for method, query in itertools.product(('get', 'head'), ('', '?q=private', '?facetsOnly=true')):
+            response = self.request(method, url + query)
+            self.assertEqual(response.status_code, 401, (method, query))
+            self.assertNotIn('num_found', response, (method, query))
+
+        staff = UserProfileFactory(is_staff=True)
+        for user, expected in [
+                (self.outsider, ['public']), (self.member, ['private', 'public']), (staff, ['private', 'public'])]:
+            response = self.request('get', url, user)
+            self.assertEqual(response.status_code, 200, user)
+            self.assertEqual(sorted(entry['name'] for entry in response.data), expected, user)
+
+        self.org.is_active = False
+        self.org.save()
+        response = self.request('get', url, self.member)
+        self.assertEqual([entry['name'] for entry in response.data], ['private'])
+
+    def test_resolve_reference_names_an_entry_only_to_those_who_can_view_the_org(self):
+        set_registry_toggle(True)
+        source = OrganizationSourceFactory(organization=self.org, canonical_url='https://example.org/resolved')
+        entries = [
+            OrganizationURLRegistryFactory(organization=self.private_org, url=url, namespace=self.org.uri)
+            for url in (source.canonical_url, 'https://example.org/unresolved')]
+        data = [{'url': entry.url, 'namespace': self.private_org.uri} for entry in entries]
+        staff = UserProfileFactory(is_staff=True)
+
+        for user, named in [(self.outsider, False), (self.member, True), (staff, True)]:
+            response = self.request('post', '/$resolveReference/', user, data)
+            self.assertEqual(response.status_code, 200, user)
+            self.assertEqual([result['resolved'] for result in response.data], [True, False], user)
+            self.assertEqual(
+                [result['url_registry_entry'] for result in response.data],
+                [entry.relative_uri if named else None for entry in entries], user)
+
+    def test_a_name_that_differs_only_in_case_is_no_org(self):
+        base = f'/orgs/{self.private_org.mnemonic.upper()}/url-registry/'
+        self.assertNotEqual(base, self.base)
+        for method, url in [('get', base), ('head', base), ('get', base + '?q=private'), ('head', base + '?q=private'),
+                            ('get', base + '?facetsOnly=true')]:
+            response = self.request(method, url)
+            self.assertEqual(response.status_code, 404, (method, url))
+            self.assertNotIn('num_found', response, (method, url))
 
 
 class OrganizationMemberListAccessMixin(AccessTestMixin):
