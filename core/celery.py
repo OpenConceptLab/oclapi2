@@ -45,11 +45,23 @@ app.conf.CELERYBEAT_SCHEDULE = {
         'task': 'core.common.tasks.rerun_indexing_job',
         'schedule': timedelta(minutes=15),
     },
+    'fail-lost-tasks': {
+        'task': 'core.common.tasks.fail_lost_tasks',
+        'schedule': timedelta(minutes=15),
+    },
+    'report-stuck-work': {
+        'task': 'core.common.tasks.report_stuck_work',
+        'schedule': timedelta(hours=1),
+    },
     'deferred-import-indexing': {  # does nothing outside IMPORT_INDEX_WINDOW
         'task': 'core.common.tasks.run_deferred_import_indexing',
         'schedule': timedelta(minutes=10),
         # dropped if the indexing workers can't start it before the next one is sent, so they don't pile up
         'options': {'expire_seconds': 9 * 60},
+    },
+    'delete-search-documents': {  # what a delete's own drain missed: ES failed, or it was never queued
+        'task': 'core.common.tasks.delete_search_documents',
+        'schedule': timedelta(minutes=5),
     },
     'sync-keycloak-groups': {
         'task': 'core.common.tasks.sync_keycloak_groups',

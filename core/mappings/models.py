@@ -127,8 +127,12 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
         'id_lowercase': {'sortable': True, 'filterable': False, 'exact': False},
         'last_update': {'sortable': True, 'filterable': False, 'facet': False, 'default': 'desc'},
         'updated_by': {'sortable': False, 'filterable': False, 'facet': True},
-        'from_concept': {'sortable': False, 'filterable': True, 'facet': True, 'exact': True},
-        'to_concept': {'sortable': False, 'filterable': True, 'facet': True, 'exact': True},
+        'from_concept': {
+            'sortable': False, 'filterable': True, 'facet': True, 'exact': True, 'filter_field': 'from_concept_code'
+        },
+        'to_concept': {
+            'sortable': False, 'filterable': True, 'facet': True, 'exact': True, 'filter_field': 'to_concept_code'
+        },
         'retired': {'sortable': False, 'filterable': True, 'facet': True},
         'map_type': {'sortable': True, 'filterable': True, 'facet': True, 'exact': False},
         'source': {'sortable': True, 'filterable': True, 'facet': True, 'exact': False},
@@ -380,8 +384,9 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
             if concept_cache is not None and expr in concept_cache:
                 concept = concept_cache[expr]
             else:
-                concept = Concept.objects.filter(
-                    uri=expr).first() or Concept.objects.filter(uri=encode_string(expr, safe='/')).first()
+                concepts = Concept.objects.order_by(*Concept.RESOLVE_ORDER)  # as an import's concept line does
+                concept = concepts.filter(uri=expr).first() or concepts.filter(
+                    uri=encode_string(expr, safe='/')).first()
                 if concept_cache is not None:
                     concept_cache[expr] = concept
             if concept and (concept.id in linked_concept_ids or can_view(concept.parent)):

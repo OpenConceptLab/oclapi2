@@ -71,7 +71,8 @@ class CollectionVersionsAccessTest(PrivateRepoReadAccessBaseTest):
             expansion = ExpansionFactory(collection_version=collection)
             expansion.concepts.add(self.public_concept, self.public_concept.get_latest_version())
             expansion.mappings.add(self.mapping, self.mapping.get_latest_version())
-            collection.refresh_from_db()
+            collection.expansion_uri = expansion.uri
+            collection.save()
             self.collection_urls[mnemonic] = collection.uri
 
     def get(self, url, user):

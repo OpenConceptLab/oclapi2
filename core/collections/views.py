@@ -25,17 +25,18 @@ from core.collections.constants import (
     INCLUDE_REFERENCES_PARAM, CONCEPT_VERSION_ADDED_TO_COLLECTION,
     MAPPING_VERSION_ADDED_TO_COLLECTION, CONCEPT_ADDED_TO_COLLECTION_FMT, MAPPING_ADDED_TO_COLLECTION_FMT,
     DELETE_FAILURE, DELETE_SUCCESS, NO_MATCH, VERSION_ALREADY_EXISTS,
-    SOURCE_MAPPINGS,
+    SOURCE_MAPPINGS, VERSION_SEED_PENDING,
     UNKNOWN_REFERENCE_ADDED_TO_COLLECTION_FMT, TRANSFORM_TO_RESOURCE_VERSIONS, TRANSFORM_TO_EXTENSIONAL,
     REFERENCE_RESOLVED_TO_NOTHING_FMT, REFERENCE_VERSION_NOT_HELD_FMT, REFERENCE_VERSION_NOT_HELD,
     REFERENCE_NAMED_VERSION_NOT_HELD_FMT, REFERENCE_EXCLUDED_BY_PARAMETERS_FMT, REFERENCE_EXCLUDED_BY_PARAMETERS,
     REFERENCE_VALUESET_NOT_FOUND, REFERENCE_VALUESET_NOT_EXPANDED, REFERENCE_VALUESET_NOT_FOUND_FMT,
     REFERENCE_VALUESET_NOT_EXPANDED_FMT, REFERENCE_FILTER_NOT_APPLIED, REFERENCE_FILTER_NOT_APPLIED_FMT,
     REFERENCE_ADDED_AFTER_RELEASE_FMT, UNRESOLVED_NOT_IN_RELEASE, UNRESOLVED_NOT_FOUND, UNRESOLVED_REASON_CODES,
+    UNRESOLVED_REPOSITORY_NOT_FOUND, REFERENCE_REPOSITORY_NOT_FOUND_FMT, REFERENCE_FOUND_NOTHING,
     REFERENCE_VALUESET_LOOP, REFERENCE_VALUESET_LOOP_FMT)
 from core.collections.documents import CollectionDocument
 from core.collections.health import ValueSetViewAccess, get_health_for, get_deleted_locks_for
-from core.collections.models import Collection, CollectionReference, Expansion, ExpansionParameters
+from core.collections.models import Collection, CollectionReference, Expansion
 from core.collections.search import CollectionFacetedSearch
 from core.collections.serializers import (
     CollectionDetailSerializer, CollectionListSerializer,
@@ -548,6 +549,7 @@ class CollectionReferencesView(
 
         added_references = CollectionReference.objects.filter(
             id__in=added_references_ids) if added_references_ids else []
+        pairs = result[4] if len(result) > 4 else []
 
         added_expressions = set()
         added_original_expressions = set()
@@ -568,6 +570,11 @@ class CollectionReferencesView(
         results = []
         unresolved_items = self.get_unresolved_items(
             collection, added_references, unresolved_reasons, self.request.user)
+
+        results += self.create_pair_items(added_references, pairs, unresolved_items)
+        paired = {pair[0] for pair in pairs}
+        added_original_expressions -= paired
+        added_expressions -= paired  # answered above: never another address's success
 
         for expression in added_original_expressions:
             response_item = self.create_response_item(added_expressions, errors, expression, unresolved_items)
@@ -599,11 +606,19 @@ class CollectionReferencesView(
                 expansion, user, system_version_cache, release_head_cache)
             item['reason'] = UNRESOLVED_NOT_IN_RELEASE if release else UNRESOLVED_REASON_CODES.get(
                 reason, UNRESOLVED_NOT_FOUND)
+            # one OCL couldn't evaluate, as its requester sees it, isn't one that matched nothing
+            if not release and reason == REFERENCE_FOUND_NOTHING and reference.is_repository_not_found_for(
+                    expansion, user, system_version_cache):
+                item['reason'] = UNRESOLVED_REPOSITORY_NOT_FOUND
             if release:
                 item['repo_versions'] = [release.uri]
                 item['message'] = REFERENCE_ADDED_AFTER_RELEASE_FMT.format(
                     collection.name, 'mapping' if reference.is_mapping else 'concept', release.uri,
                     drop_version(release.uri), drop_version(release.uri))
+            elif reason == REFERENCE_FOUND_NOTHING and item['reason'] == UNRESOLVED_REPOSITORY_NOT_FOUND:
+                item['repo_versions'] = [reference.system]
+                item['message'] = REFERENCE_REPOSITORY_NOT_FOUND_FMT.format(
+                    collection.name, reference.named_repository)
             elif reason == REFERENCE_VERSION_NOT_HELD:
                 named_version = reference.resolve_expression_system_version if reference.names_repo_version else None
                 named_version = named_version if named_version and named_version.has_view_access(user) else None
@@ -635,6 +650,22 @@ class CollectionReferencesView(
             items[reference.expression] = item
         return items
 
+    def create_pair_items(self, added_references, pairs, unresolved_items):
+        """An item for the inclusion and one for the exclusion of each address a request held both of, marked by
+        `exclude`"""
+        items = []
+        for expression, include_error, exclude_error in pairs:
+            for include, error in ((True, include_error), (False, exclude_error)):
+                if error:
+                    item = self.create_error_message({expression: error}, expression)
+                elif any(ref.expression == expression and ref.include == include for ref in added_references):
+                    item = self.create_success_message(
+                        {expression}, expression, unresolved_items if include else {})
+                else:
+                    continue
+                items.append({**item, 'exclude': not include})
+        return items
+
     def create_response_item(self, added_expressions, errors, expression, unresolved_items):
         adding_expression_failed = len(errors) > 0 and expression in errors
         if adding_expression_failed:
@@ -642,7 +673,8 @@ class CollectionReferencesView(
         return self.create_success_message(added_expressions, expression, unresolved_items)
 
     def create_success_message(self, added_expressions, expression, unresolved_items):
-        references = list(filter(lambda expr: expr.startswith(expression), added_expressions))
+        references = [expression] if expression in added_expressions else list(
+            filter(lambda expr: expr.startswith(expression), added_expressions))
         if len(references) < 1:
             return None
 
@@ -711,38 +743,44 @@ class CollectionReferencesPreview(CollectionBaseView):
             raise Http400()
         return data, cascade, transform
 
+    def generate_references(self, collection):
+        data, cascade, transform = self.get_data()
+        generated = []
+        for reference in collection.parse_expressions(
+                data, self.request.user, cascade, transform, collection=collection):
+            reference.expression = reference.build_expression()
+            generated += reference.generate_references()
+        return generated
+
     def get_preview(self):
         from core.concepts.serializers import ConceptListSerializer
         from core.mappings.serializers import MappingListSerializer
 
         collection = self.get_object()
-        data, cascade, transform = self.get_data()
         label_context = {'user': self.request.user}  # whose source versions the concepts and mappings name
         results = []
-        for reference in collection.parse_expressions(
-                data, self.request.user, cascade, transform, collection=collection):
-            reference.expression = reference.build_expression()
-            for ref in CollectionReference.dedupe_by_expression(reference.generate_references()):
-                ref.collection = collection
-                ref.evaluate()
-                concepts = ref._concepts  # pylint: disable=protected-access
-                mappings = ref._mappings  # pylint: disable=protected-access
-                has_concepts = concepts.exists() if concepts is not None else False
-                has_mappings = mappings.exists() if mappings is not None else False
-                results.append(
-                    {
-                        'reference': ref.expression,
-                        'concepts': ConceptListSerializer(
-                            concepts.order_by('mnemonic')[:25], many=True, context=label_context
-                        ).data if has_concepts else [],
-                        'mappings': MappingListSerializer(
-                            mappings.order_by('mnemonic')[:25], many=True, context=label_context
-                        ).data if has_mappings else [],
-                        'concepts_count': concepts.count() if has_concepts else 0,
-                        'mappings_count': mappings.count() if has_mappings else 0,
-                        'exclude': not ref.include
-                    }
-                )
+        # as add_references saves them: one reference for each address and direction, the last of them
+        for ref in CollectionReference.dedupe_by_expression(self.generate_references(collection)):
+            ref.collection = collection
+            ref.evaluate()
+            concepts = ref._concepts  # pylint: disable=protected-access
+            mappings = ref._mappings  # pylint: disable=protected-access
+            has_concepts = concepts.exists() if concepts is not None else False
+            has_mappings = mappings.exists() if mappings is not None else False
+            results.append(
+                {
+                    'reference': ref.expression,
+                    'concepts': ConceptListSerializer(
+                        concepts.order_by('mnemonic')[:25], many=True, context=label_context
+                    ).data if has_concepts else [],
+                    'mappings': MappingListSerializer(
+                        mappings.order_by('mnemonic')[:25], many=True, context=label_context
+                    ).data if has_mappings else [],
+                    'concepts_count': concepts.count() if has_concepts else 0,
+                    'mappings_count': mappings.count() if has_mappings else 0,
+                    'exclude': not ref.include
+                }
+            )
         return Response(results)
 
     def post(self, request, **kwargs):  # pylint: disable=unused-argument
@@ -1016,8 +1054,11 @@ class CollectionVersionRetrieveUpdateDestroyView(CollectionBaseView, RetrieveAPI
                 serializer.validated_data.get('released') and not was_released else None
             if waits_for:
                 return Response({'detail': waits_for}, status=status.HTTP_409_CONFLICT)
+            had_default = self.object.expansion_uri
             self.object = serializer.save(force_update=True)
             if serializer.is_valid():
+                if self.object.expansion_uri != had_default:
+                    self.object.forget_changelog()
                 if self.object.released and not was_released:
                     from core.events.models import Event
                     self.object.record_event(Event.RELEASED)
@@ -1105,45 +1146,17 @@ class CollectionVersionExpansionsView(ExpansionsCSVMixin, CollectionBaseView, Li
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         version = self.get_object()
-        errors = self.get_system_version_errors(serializer.validated_data.get('parameters'), version)
-        if errors:
-            return Response({'parameters': {ExpansionParameters.INCLUDE_SYSTEM: errors}},
-                            status=status.HTTP_400_BAD_REQUEST)
-        user = request.user
+        if version.is_seeding_references:  # built now, it would hold none of the references still to be copied
+            raise Http409(VERSION_SEED_PENDING)
         try:
             expansion = version.cascade_children_to_expansion(
-                expansion_data={**serializer.validated_data, 'created_by_id': user.id, 'updated_by_id': user.id},
-                index=True,
-                sync=self.sync
-            )
+                expansion_data=serializer.get_expansion_data(version, request.user), index=True, sync=self.sync)
         except DjangoValidationError as ex:
             return Response(ex.message_dict, status=status.HTTP_400_BAD_REQUEST)
         headers = self.get_success_headers(serializer.validated_data)
         return Response(
             self.get_response_serializer_class()(expansion, context={'request': request}).data,
             status=status.HTTP_201_CREATED, headers=headers)
-
-    @staticmethod
-    def get_system_version_errors(parameters, version):
-        """As FHIR's $expand, system-version may name only one version of a source."""
-        value = get(parameters, ExpansionParameters.INCLUDE_SYSTEM)
-        if value is None or value == '':
-            return []
-        if not isinstance(value, str):
-            return ['Must be a comma-separated string of canonical URLs (url|version) or repository version URLs.']
-        unreadable = Expansion.get_unreadable_system_version_entries(value)
-        if unreadable:
-            return [
-                f"Cannot read {entry}. Use at most one | (write a | in a version as %7C) and no NUL character."
-                for entry in unreadable
-            ]
-        conflicts = Expansion.get_system_version_conflicts(
-            value, Expansion.get_system_version_namespace(version.parent_url))
-        return [
-            f"Names more than one version of {repo_url}: {', '.join(entries)}. "
-            "Use only one version of a source in system-version."
-            for repo_url, entries in conflicts.items()
-        ]
 
 
 class CollectionExpansionsView(ExpansionsCSVMixin, CollectionBaseView, ListWithHeadersMixin):
@@ -1247,7 +1260,9 @@ class CollectionVersionExpansionReEvaluateView(CollectionVersionExpansionBaseVie
             expansions.update(is_processing=False)
             return Response({'detail': 'Collection version is being exported'}, status=status.HTTP_409_CONFLICT)
 
-        result = self.perform_task(seed_children_to_expansion, (obj.id, True, True), queue='indexing')
+        # its args name the expansion, so a check for a build of it still to run finds this one
+        result = self.perform_task(
+            seed_children_to_expansion, (obj.id, True, True), queue='indexing', persist_args=True)
 
         if isinstance(result, Response):
             return result
@@ -1747,16 +1762,24 @@ class AbstractCollectionVersionsDiffView(BaseAPIView, TaskMixin):
         except:  # pylint: disable=bare-except
             return 0
 
+    def get_summary(self):
+        """How many rows of each section a changelog keeps, when it's asked as a summary: ?summary=<rows>"""
+        try:
+            return max(int(self.request.query_params.get('summary') or self.request.data.get('summary') or 0), 0)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
     def get_format_type(self):
         return self.request.query_params.get('output', 'json')
 
     def post(self, _, **kwargs):  # pylint: disable=unused-argument
         version1, version2 = self.get_objects()
         format_type = self.get_format_type() if self.changelog else 'json'
-        result = self.perform_task(
-            collection_version_compare,
-            (version1.uri, version2.uri, self.changelog, self.get_verbosity(), format_type)
-        )
+        task_args = (version1.uri, version2.uri, self.changelog, self.get_verbosity(), format_type)
+        summary = self.get_summary()
+        if summary:  # only then, so a worker that is older than this still takes an ordinary call
+            task_args += (False, summary)
+        result = self.perform_task(collection_version_compare, task_args)
 
         if isinstance(result, Response):
             return result

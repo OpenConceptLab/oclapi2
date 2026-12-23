@@ -79,6 +79,10 @@ class SSOUnlinkedAccountRefused(SSOSignInRefused):
         )
 
 
+class StaleReplayRefused(Exception):
+    """A task not run again from a message that had already started, long after it was due (AsyncTask)"""
+
+
 class BatchIndexingError(Exception):
     """
     Raised once a batched ES indexing run has attempted every batch and one or more failed (ocl_online#241).
@@ -101,3 +105,7 @@ class UnpaginatedListLimitReached(APIException):
                       f'{requested:,}. Page through it with limit and page.',
             'error_code': 'list_unpaginated_limit_reached', 'limit': limit, 'requested': requested,
         }
+
+
+class ImportRefused(Exception):
+    """An import that can't run, as another import writes to one of its sources: its task fails with this message."""

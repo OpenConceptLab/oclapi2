@@ -6,7 +6,7 @@ from json import JSONDecodeError
 
 from billiard.exceptions import WorkerLostError
 from celery import chord, current_task, signature
-from celery.states import REVOKED, STARTED
+from celery.states import REVOKED, STARTED, READY_STATES
 from celery.utils.log import get_task_logger
 from dateutil.relativedelta import relativedelta
 from django.apps import apps
@@ -20,13 +20,13 @@ from django.db.models import Exists, OuterRef
 from django.template.loader import render_to_string
 from django.utils import timezone
 from django_elasticsearch_dsl.registries import registry
+from django_redis import get_redis_connection
 from pydash import get, compact
 
 from core.celery import app
 from core.common import ERRBIT_LOGGER
-from core.collections.constants import VERSION_EXPANSION_LOCK
 from core.common.constants import CONFIRM_EMAIL_ADDRESS_MAIL_SUBJECT, PASSWORD_RESET_MAIL_SUBJECT
-from core.common.exceptions import BatchIndexingError
+from core.common.exceptions import BatchIndexingError, StaleReplayRefused
 from core.common.utils import write_export_file, web_url, get_resource_class_from_resource_name, get_export_service, \
     get_date_range_label
 from core.concepts.embeddings import sync_concept_vectors
@@ -35,6 +35,8 @@ from core.reports.models import ResourceUsageReport
 from core.sources.constants import SEED_MEMBERS_WRITTEN
 from core.side_effects import refuse
 from core.tasks.models import QueueOnceCustomTask, OneQueuedCopyTask, Task, HandOffTask
+from core.tasks.constants import UNMARKED_BUILD_REPLAY_MESSAGE
+from core.tasks.utils import get_stuck_work_lines, STUCK_WORK_PREFIX
 
 logger = get_task_logger(__name__)
 
@@ -53,14 +55,17 @@ def delete_organization(org_id):
 
     if not org:
         logger.info('Not found org %s', org_id)
-        return
+        return None
 
     try:
         logger.info('Found org %s.  Beginning purge...', org.mnemonic)
         org.delete(sync=True)
         logger.info('Purge complete!')
+        return True
     except Exception as ex:
-        logger.info('Org delete failed for %s with exception %s', org.mnemonic, ex.args)
+        logger.error('Org delete failed for %s with exception %s', org.mnemonic, ex.args)
+        ERRBIT_LOGGER.log(ex)
+        return False
 
 
 @app.task(base=QueueOnceCustomTask)
@@ -113,7 +118,11 @@ def delete_collection(collection_id):
         return False
 
 
-@app.task(base=QueueOnceCustomTask, bind=True)
+EXPORT_ONCE = {'timeout': settings.EXPORT_ONCE_TIMEOUT_SECONDS}
+IMPORT_ONCE = {'timeout': settings.IMPORT_ONCE_TIMEOUT_SECONDS}
+
+
+@app.task(base=QueueOnceCustomTask, bind=True, once=EXPORT_ONCE)
 def export_source(self, version_id):
     start_time = time.time()
     from core.sources.models import Source
@@ -141,7 +150,7 @@ def export_source(self, version_id):
         version.remove_processing(self.request.id)
 
 
-@app.task(base=QueueOnceCustomTask, bind=True)
+@app.task(base=QueueOnceCustomTask, bind=True, once=EXPORT_ONCE)
 def export_collection(self, version_id):
     start_time = time.time()
     from core.collections.models import Collection
@@ -207,7 +216,10 @@ def add_references(  # pylint: disable=too-many-arguments,too-many-locals
     unresolved = [
         [reference.id, reference.unresolved_reason] for reference in added_references
         if reference.include and reference.unresolved_reason]
-    return [reference.id for reference in added_references], errors, unresolved
+    added_ids = [reference.id for reference in added_references]
+    if collection.added_pairs:  # the 4th is the refusal's place
+        return [added_ids, errors, unresolved, None, collection.added_pairs]
+    return added_ids, errors, unresolved
 
 
 # QueueOnce, as export_source: its after_return replaces AsyncTask's, which stores a result as str(), so the
@@ -262,6 +274,17 @@ def handle_m2m_changed(app_name, model_name, instance_id, action):
             __handle_pre_delete(instance)
 
 
+@app.task(ignore_result=True, base=OneQueuedCopyTask)
+def delete_search_documents():
+    """
+    Deletes the search documents of deleted rows, as their deletes recorded them (SearchDocumentDelete.drain). Queued
+    once a delete commits, and by beat every few minutes for what failed or was never queued. While one copy waits to
+    run, the next ones aren't queued; copies that run at once each skip the rows another holds.
+    """
+    from core.common.models import SearchDocumentDelete
+    return SearchDocumentDelete.drain()
+
+
 @app.task(ignore_result=True)
 def handle_pre_delete(app_name, model_name, instance_id):
     __handle_pre_delete(apps.get_model(app_name, model_name).objects.filter(id=instance_id).first())
@@ -297,21 +320,26 @@ def __run_search_index_command(command, app_names=None):
             index._name = name  # pylint: disable=protected-access
 
 
-@app.task(base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0})
+@app.task(base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0}, once=IMPORT_ONCE, refuse_stale_replay=True)
 def bulk_import(to_import, username, update_if_exists):
     from core.importers.models import BulkImport
     return BulkImport(content=to_import, username=username, update_if_exists=update_if_exists).run()
 
 
-@app.task(base=QueueOnceCustomTask, bind=True, retry_kwargs={'max_retries': 0})
+@app.task(
+    base=QueueOnceCustomTask, bind=True, retry_kwargs={'max_retries': 0}, once=IMPORT_ONCE, refuse_stale_replay=True)
 def bulk_import_parallel_inline(  # pylint: disable=too-many-arguments
         self, to_import, username, update_if_exists, threads=5, index=None, isolated_version=False):
     from core.importers.models import BulkImportParallelRunner
     try:
         importer = BulkImportParallelRunner(
             content=to_import, username=username, update_if_exists=update_if_exists,
-            parallel=threads, self_task_id=self.request.id, index=index, isolated_version=isolated_version
-        )
+            parallel=threads, self_task_id=self.request.id, index=index, isolated_version=isolated_version,
+            prepare=False)
+        refusal = importer.claim_import_targets()
+        if refusal:
+            Task.refuse_import(self.request.id, refusal)
+        importer.prepare()
     except JSONDecodeError as ex:
         return {'error': f"Invalid JSON ({ex.msg})"}
     except ValidationError as ex:
@@ -319,28 +347,38 @@ def bulk_import_parallel_inline(  # pylint: disable=too-many-arguments
     return importer.run()
 
 
-@app.task(bind=True, base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0})
+@app.task(
+    bind=True, base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0}, once=IMPORT_ONCE, refuse_stale_replay=True)
 def bulk_import_inline(  # pylint: disable=too-many-arguments
         self, to_import, username, update_if_exists, index=None, isolated_version=False):
     from core.importers.models import BulkImportInline
-    return BulkImportInline(
+    importer = BulkImportInline(
         content=to_import, username=username, update_if_exists=update_if_exists, index=index,
-        isolated_version=isolated_version, self_task_id=self.request.id).run()
+        isolated_version=isolated_version, self_task_id=self.request.id, prepare=False)
+    refusal = importer.claim_import_targets()
+    if refusal:
+        Task.refuse_import(self.request.id, refusal)
+    importer.prepare()
+    return importer.run()
 
 
 # pylint: disable=too-many-arguments
-@app.task(bind=True, base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0})
+@app.task(
+    bind=True, base=QueueOnceCustomTask, retry_kwargs={'max_retries': 0}, once=IMPORT_ONCE, refuse_stale_replay=True)
 def bulk_import_new(  # pylint: disable=too-many-arguments
         self, path, username, owner_type, owner, import_type='default', index=None, isolated_version=False,
         update_if_exists=True):
     from core.importers.importer import Importer
     task_id = self.request.id
+    task = Task.objects.filter(id=task_id).first()
+    if task and task.has_import_plan:  # a message sent again: its import already queued its subtasks
+        self.ignore(task)
     return Importer(
         task_id, path, username, owner_type, owner, import_type, index, isolated_version, update_if_exists).run()
 
 
 # pylint: disable=too-many-arguments
-@app.task(retry_kwargs={'max_retries': 0}, compression='gzip')
+@app.task(retry_kwargs={'max_retries': 0}, compression='gzip', refuse_stale_replay=True)
 def bulk_import_subtask(  # pylint: disable=too-many-arguments
         path, username, owner_type, owner, resource_type, files, index=True, isolated=False, isolated_version=False,
         previous_subtask_ids=None, import_task_id=None, update_if_exists=True):
@@ -350,15 +388,18 @@ def bulk_import_subtask(  # pylint: disable=too-many-arguments
         previous_subtask_ids, import_task_id, update_if_exists).run()
 
 
-@app.task(retry_kwargs={'max_retries': 0}, compression='gzip')
+@app.task(retry_kwargs={'max_retries': 0}, compression='gzip', refuse_stale_replay=True)
 def bulk_import_queue(task_queue):
     """
     Schedules an import's next group of subtasks and, after the last group, import_finisher, the end of the queue. That
-    also runs when a group, or this task, fails, since no later group is scheduled then.
+    also runs when a group, or this task, fails, since no later group is scheduled then. Nothing runs of an import that
+    was given up before this started it (Task.start_import_subtasks).
     """
     tasks = task_queue.pop(0)
     if not task_queue:
         return signature(tasks).apply_async()
+    if not Task.start_import_subtasks(signature(task_queue[-1]).args[0]):  # import_finisher's argument
+        return None
     return chord(
         tasks, bulk_import_queue.si(task_queue).on_error(signature(task_queue[-1]))).apply_async(queue='concurrent')
 
@@ -383,7 +424,7 @@ def import_finisher(self, task_id):
         import_task.finish(task)
 
 
-@app.task(bind=True, retry_kwargs={'max_retries': 0})
+@app.task(bind=True, retry_kwargs={'max_retries': 0}, refuse_stale_replay=True)
 def bulk_import_parts_inline(self, input_list, username, update_if_exists, index=True, isolated=False):  # pylint: disable=too-many-arguments
     from core.importers.models import BulkImportInline
     return BulkImportInline(
@@ -433,7 +474,7 @@ def send_user_reset_password_email(user_id):
     return mail if get(settings, 'TEST_MODE', False) else res
 
 
-@app.task(bind=True)
+@app.task(bind=True, refuse_stale_replay=True)
 def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False, expansion=None):  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches,too-many-statements
     changelog_task = None
     autoexpand = True
@@ -454,8 +495,9 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
         task_id = self.request.id
         try:
             instance.add_processing(task_id)
+            has_copied_head = is_source and instance.has_copied_head  # as a message sent again finds it
             # Compute snapshot and checksums async (moved from persist_new_version for faster HTTP response)
-            head = instance.head
+            head = None if has_copied_head else instance.head  # a resent message keeps HEAD's as it was copied
             if head:
                 if is_source:
                     from core.sources.serializers import SourceDetailSerializer
@@ -467,16 +509,18 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
             instance.get_checksums(recalculate=True)
             if is_collection and not expansion and task_id:
                 expansion = get(Task.objects.filter(id=task_id).values_list('kwargs', flat=True).first(), 'expansion')
-            choice = instance.get_expansion_choice(expansion) if is_collection else None
-            seed_from_head = bool(choice) and instance.seed_from_head_expansion(lock=choice == VERSION_EXPANSION_LOCK)
-            if not seed_from_head:
-                instance.seed_references()
+            if is_collection and isinstance(expansion, str):  # a deprecated choice older code queued
+                expansion = instance.get_legacy_expansion_data(expansion)
+            instance.seed_references()
             if is_source:
                 # Together, so a doc rebuilt meanwhile never sees the release hold a concept without its mappings: it
                 # would get an entry with no codes for the release, which the append below keeps (MappedCodes)
                 with transaction.atomic():
-                    instance.seed_concepts(index=False)
-                    instance.seed_mappings(index=False)
+                    if not has_copied_head:  # a message sent again doesn't copy HEAD as it is now
+                        instance.seed_concepts(index=False)
+                        instance.seed_mappings(index=False)
+                        instance.record_head_copied()
+                    Task.release_import_targets(task_id)  # HEAD is copied: an import may write to it again
                 instance.update_children_counts(sync)
                 # Recorded before released is read below, so a release request is read there, indexes the release
                 # itself on seeing this stage (persist_changes), or both. Both only repeats the same writes.
@@ -502,8 +546,9 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
                     from core.collections.models import Expansion
                     Expansion.mark_health_not_current_for_repository(instance)
             elif autoexpand:
-                if not seed_from_head:
-                    instance.cascade_children_to_expansion(index=True, sync=sync)
+                # what an expansion create is given, made once the references are copied; else its automatic one
+                instance.cascade_children_to_expansion(
+                    expansion_data=dict(expansion) if isinstance(expansion, dict) else None, index=True, sync=sync)
                 instance.update_children_counts(sync)
 
             if export:
@@ -512,22 +557,29 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
                 db_connection.on_commit(
                     lambda: instance.queue_export(instance.updated_by), robust=db_connection.in_atomic_block)
 
-                prev_version = instance.prev_version
-                if prev_version:
-                    Task.queue_on_commit(
-                        changelog_task, (prev_version.uri, instance.uri, True, 4, 'json', True),
-                        user=instance.updated_by, persist_args=True)
+                if is_collection:
+                    if instance.compares_now:
+                        instance.queue_changelog()
+                else:
+                    prev_version = instance.prev_version
+                    if prev_version:
+                        Task.queue_on_commit(
+                            changelog_task, (prev_version.uri, instance.uri, True, 4, 'json', True),
+                            user=instance.updated_by, persist_args=True)
         finally:
             instance.remove_processing(task_id)
 
 
-@app.task
+@app.task(refuse_stale_replay=True)
 def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False):
     from core.collections.models import Expansion
     # queued before a new expansion commits: read once that's ended, and marked started as before_start couldn't
     Expansion.wait_until_committed(expansion_id)
     Task.mark_started(seed_children_to_expansion.request.id)
     expansion = Expansion.objects.filter(id=expansion_id).first()
+    if expansion and seed_children_to_expansion.request.get('is_replay') and not expansion.is_processing:
+        # its build was given up on meanwhile, so the API's checks before sending it, as for an export, are gone
+        raise StaleReplayRefused(UNMARKED_BUILD_REPLAY_MESSAGE)
     if expansion:
         was_default = expansion.is_default
         try:
@@ -550,6 +602,10 @@ def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False)
         if default and was_default != (default.id == expansion.id):
             # switched while it was built, so the build wrote the references' results, or didn't, as it began
             default.refresh_reference_results()
+        if default and default.id == expansion.id and not seed_children_to_expansion.request.called_directly:
+            # a queued build of a version's default: its seed left the changelog to it (Collection.compares_now), and
+            # what was compared from its members before it was built is out of date
+            default.collection_version.forget_changelog(compares=True)
 
 
 @app.task(ignore_result=True)
@@ -641,13 +697,17 @@ def process_hierarchy_for_new_concept(concept_id, initial_version_id, parent_con
     if initial_version_id:
         initial_version = Concept.objects.filter(id=initial_version_id).first()
 
-    parent_concepts = Concept.objects.filter(uri__in=parent_concept_uris)
-    concept._parent_concepts = parent_concepts  # pylint: disable=protected-access
-    concept.set_parent_concepts_from_uris(create_parent_version=create_parent_version)
+    # all or nothing, so a retry starts from what the failed attempt found
+    with transaction.atomic():
+        if create_parent_version:  # read the parents once they're locked, or a sibling's version of one is lost
+            Concept.lock_hierarchy_concepts(parent_concept_uris)
+        parent_concepts = Concept.get_hierarchy_concepts(parent_concept_uris)
+        concept._parent_concepts = parent_concepts  # pylint: disable=protected-access
+        concept.set_parent_concepts_from_uris(create_parent_version=create_parent_version)
 
-    if initial_version:
-        initial_version._parent_concepts = parent_concepts  # pylint: disable=protected-access
-        initial_version.set_parent_concepts_from_uris(create_parent_version=False)
+        if initial_version:
+            initial_version._parent_concepts = parent_concepts  # pylint: disable=protected-access
+            initial_version.set_parent_concepts_from_uris(create_parent_version=False)
 
 
 @app.task(
@@ -671,17 +731,27 @@ def process_hierarchy_for_concept_version(
         prev_version = Concept.objects.filter(id=prev_version_id).first()
         old_parents = prev_version.parent_concept_urls
 
-    parent_concepts = Concept.objects.filter(
-        uri__in=parent_concept_uris) if parent_concept_uris else Concept.objects.none()
-    latest_version._parent_concepts = parent_concepts  # pylint: disable=protected-access
-    latest_version.set_parent_concepts_from_uris(create_parent_version)
-    latest_version.versioned_object.parent_concepts.set(latest_version.parent_concepts.all())
+    # all or nothing, so a retry starts from what the failed attempt found
+    with transaction.atomic():
+        # every parent it may version, at once: two tasks that swap parents would else wait for each other
+        Concept.lock_hierarchy_concepts([
+            *(parent_concept_uris or [] if create_parent_version else []),
+            *(uri for uri in old_parents or [] if uri not in (parent_concept_uris or []))])
+        # an older version's task, run late, links only its version: the newer one's task did the rest
+        is_latest = latest_version.lock_if_latest()
+        parent_concepts = Concept.get_hierarchy_concepts(parent_concept_uris)
+        latest_version._parent_concepts = parent_concepts  # pylint: disable=protected-access
+        latest_version.set_parent_concepts_from_uris(create_parent_version and is_latest)
+        if not parent_concepts:  # a sibling's task may have linked it to a parent it no longer has
+            latest_version.parent_concepts.clear()
+        if is_latest:
+            latest_version.versioned_object.parent_concepts.set(latest_version.parent_concepts.all())
 
-    if prev_version:
-        removed_parent_urls = [
-            url for url in old_parents if url not in list(latest_version.parent_concept_urls)
-        ]
-        latest_version.create_new_versions_for_removed_parents(removed_parent_urls)
+        if prev_version:
+            removed_parent_urls = [
+                url for url in old_parents if url not in list(latest_version.parent_concept_urls)
+            ]
+            latest_version.create_new_versions_for_removed_parents(removed_parent_urls)
 
 
 @app.task(
@@ -794,7 +864,7 @@ def batch_index_with_summary(index_func, *args, **kwargs):
 @app.task(ignore_result=True, base=QueueOnceCustomTask)
 def index_expansion_concepts(expansion_id, count=None, concept_ids=None):  # pylint: disable=unused-argument
     from core.collections.models import Expansion
-    expansion = Expansion.objects.filter(id=expansion_id).first()
+    expansion = Expansion.objects.filter(id=expansion_id, is_active=True).first()
     if expansion:
         from core.concepts.documents import ConceptDocument
         from core.concepts.models import Concept
@@ -812,7 +882,7 @@ def index_expansion_concepts(expansion_id, count=None, concept_ids=None):  # pyl
 @app.task(ignore_result=True, base=QueueOnceCustomTask)
 def index_expansion_mappings(expansion_id, count=None, mapping_ids=None):  # pylint: disable=unused-argument
     from core.collections.models import Expansion
-    expansion = Expansion.objects.filter(id=expansion_id).first()
+    expansion = Expansion.objects.filter(id=expansion_id, is_active=True).first()
     if expansion:
         from core.mappings.documents import MappingDocument
         from core.mappings.models import Mapping
@@ -859,6 +929,7 @@ def index_source_concepts(  # pylint: disable=too-many-arguments,too-many-locals
     source = Source.objects.filter(id=source_id).first()
     if source:
         partial_doc, exclude_members_of = source.current_release_write(partial_doc, exclude_members_of)
+        partial_doc = source.with_verified(partial_doc)
     if source and partial_doc != {}:
         prefetch = ['sources', 'names', 'descriptions'] if should_prefetch else []
         select_related = [
@@ -1380,7 +1451,8 @@ def readd_references_to_expansion_on_references_removal(expansion_id, removed_re
     expansion = Expansion.objects.filter(id=expansion_id).first()
     if expansion and removed_reference_ids:
         if selected is None:
-            reference_to_readd = expansion.collection_version.references.exclude(id__in=removed_reference_ids)
+            reference_to_readd = expansion.collection_version.references.exclude(
+                id__in=removed_reference_ids).order_by('id')
             expansion.add_references(reference_to_readd, True, True, False)
         else:
             expansion.readd_selected(selected, removed_reference_ids)
@@ -1413,28 +1485,131 @@ def expire_stale_auto_match_runs():
     AutomatchRun.expire_stale()
 
 
+def get_live_workers():
+    """Each worker that answers, with the names of the queues it consumes: answering is itself the proof of life"""
+    inspector = app.control.inspect(timeout=INDEXING_JOB_INSPECT_TIMEOUT)
+    return {
+        worker: {queue.get('name') for queue in queues or []}
+        for worker, queues in (inspector.active_queues() or {}).items()
+    }
+
+
 def get_live_indexing_task_ids():
     """
     Task ids currently held by the indexing workers -- executing, prefetched or scheduled.
     Returns None when no indexing worker answers, i.e. liveness could not be established at all.
     """
-    inspector = app.control.inspect(timeout=INDEXING_JOB_INSPECT_TIMEOUT)
-    workers = [
-        worker for worker, queues in (inspector.active_queues() or {}).items()
-        if any(queue.get('name') == INDEXING_QUEUE for queue in queues or [])
-    ]
-    if not workers:  # answering active_queues is itself the proof of life
+    workers = [worker for worker, queues in get_live_workers().items() if INDEXING_QUEUE in queues]
+    if not workers:
         return None
+    return get_held_task_ids(workers)
 
-    inspector = app.control.inspect(destination=workers, timeout=INDEXING_JOB_INSPECT_TIMEOUT)
+
+def get_held_task_ids(workers):
+    """Task ids these workers hold -- executing, prefetched or scheduled"""
+    return get_worker_holdings(workers)[0]
+
+
+def get_worker_holdings(workers):
+    """
+    The task ids these workers hold -- executing, prefetched or scheduled -- and the workers that said which tasks
+    they're executing: only those say for sure that they aren't running one
+    """
+    inspector = app.control.inspect(destination=list(workers), timeout=INDEXING_JOB_INSPECT_TIMEOUT)
+    active = inspector.active() or {}
     task_ids = set()
-    for reply in (inspector.active(), inspector.reserved(), inspector.scheduled()):
+    for reply in (active, inspector.reserved(), inspector.scheduled()):
         for tasks in (reply or {}).values():
             for entry in tasks or []:
                 task_id = entry.get('id') or get(entry, 'request.id')  # scheduled nests under request
                 if task_id:
                     task_ids.add(task_id)
-    return task_ids
+    return task_ids, set(active)
+
+
+def is_worker_alive(worker):
+    """Whether the worker answers a ping given LOST_TASK_PING_TIMEOUT_SECONDS: a busy one may miss inspect's timeout"""
+    return bool(app.control.ping(destination=[worker], timeout=settings.LOST_TASK_PING_TIMEOUT_SECONDS))
+
+
+SILENT_WORKER_KEY = 'silent_worker:{}'
+SILENT_WORKER_MARK_SECONDS = 25 * 60  # past the next fail_lost_tasks run, 15 min on, not the one after
+
+
+def was_silent_before(worker):
+    """Marks the worker as missing a ping in this sweep, and says whether it did in the one before; False if unknown"""
+    key = SILENT_WORKER_KEY.format(worker)
+    try:
+        pipeline = get_redis_connection('default').pipeline()
+        pipeline.exists(key)
+        pipeline.set(key, 1, ex=SILENT_WORKER_MARK_SECONDS)
+        was_silent, _ = pipeline.execute()
+    except Exception as ex:  # pylint: disable=broad-except
+        logger.warning('Could not mark worker %s silent: %s', worker, ex)
+        return False
+    return bool(was_silent)
+
+
+def is_no_longer_held(owner, answered, alive):
+    """
+    Whether there's proof that no worker runs a task no answering worker listed: its owner, the worker its result
+    names, said what it runs, or missed a long ping in this sweep and the one before. One that's draining after a stop,
+    or lost the broker a while, can miss one and still run it. Anything less, such as a reply missed, proves nothing.
+    """
+    if owner in answered:
+        return True
+    if owner not in alive:
+        alive[owner] = is_worker_alive(owner) or not was_silent_before(owner)
+    return not alive[owner]
+
+
+@app.task(ignore_result=True)
+def fail_lost_tasks():
+    """
+    Fails the tasks, other than indexing jobs (rerun_indexing_job), left STARTED by a worker that died mid-task: no
+    answering worker holds them, and their owner is gone (is_no_longer_held). One with no owner on record is only
+    reported. Then fails expansions that no build will end.
+    """
+    workers = get_live_workers()
+    if workers:
+        held_task_ids, answered = get_worker_holdings(workers)
+        alive = {}
+        failed = 0
+        #  No .iterator(): a server-side cursor doesn't survive pgbouncer's transaction pooling.
+        for task in Task.get_lost_candidates(held_task_ids, INDEXING_QUEUE):
+            if failed >= settings.LOST_TASK_BATCH_SIZE:
+                break
+            if task.children_still_playing().exists():
+                continue
+            state, owner = task.get_result_state()
+            if state in READY_STATES:  # it ended; only its row missed it
+                continue
+            if not owner:
+                # a worker that missed every reply may run it: reported, never failed
+                logger.warning(
+                    '%s task %s (%s) STARTED at %s, held by no answering worker, has no worker on record',
+                    STUCK_WORK_PREFIX, task.id, task.name, task.started_at.isoformat())
+                continue
+            if not is_no_longer_held(owner, answered, alive):
+                continue
+            try:
+                if task.fail_as_lost(owner):
+                    failed += 1
+                    logger.warning('fail_lost_tasks: %s (%s) on %s was lost', task.id, task.name, owner)
+            except Exception as ex:  # pylint: disable=broad-except
+                logger.error('fail_lost_tasks: failed to end %s: %s', task.id, ex)
+    else:
+        logger.warning('fail_lost_tasks: no worker answered, skipping the task sweep')
+
+    from core.collections.models import Expansion
+    Expansion.fail_abandoned_builds()
+
+
+@app.task(ignore_result=True)
+def report_stuck_work():
+    """Logs the expansions processing and export tasks running for over STUCK_WORK_SECONDS, a line each"""
+    for line in get_stuck_work_lines():
+        logger.warning(line)
 
 
 @app.task(ignore_result=True)
@@ -1468,20 +1643,21 @@ def rerun_indexing_job():
 
 
 @app.task(base=QueueOnceCustomTask)
-def source_version_compare(version1_uri, version2_uri, is_changelog, verbosity, format_type='json', save_both=False):
+def source_version_compare(  # pylint: disable=too-many-arguments
+        version1_uri, version2_uri, is_changelog, verbosity, format_type='json', save_both=False, summary=None):
     from core.sources.models import Source
     if save_both:
         return 1 if Source.save_changelog_and_comparison(version1_uri, version2_uri) else 0
-    return Source.run_diff(version1_uri, version2_uri, is_changelog, verbosity, format_type)
+    return Source.run_diff(version1_uri, version2_uri, is_changelog, verbosity, format_type, summary)
 
 
 @app.task(base=QueueOnceCustomTask)
 def collection_version_compare(
-        version1_uri, version2_uri, is_changelog, verbosity, format_type='json', save_both=False):
+        version1_uri, version2_uri, is_changelog, verbosity, format_type='json', save_both=False, summary=None):
     from core.collections.models import Collection
     if save_both:
         return 1 if Collection.save_changelog_and_comparison(version1_uri, version2_uri) else 0
-    return Collection.run_diff(version1_uri, version2_uri, is_changelog, verbosity, format_type)
+    return Collection.run_diff(version1_uri, version2_uri, is_changelog, verbosity, format_type, summary)
 
 
 @app.task(base=QueueOnceCustomTask)

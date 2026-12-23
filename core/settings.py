@@ -566,6 +566,7 @@ CELERY_TASK_ROUTES = {
     'core.common.tasks.handle_save': {'queue': 'indexing'},
     'core.common.tasks.handle_m2m_changed': {'queue': 'indexing'},
     'core.common.tasks.handle_pre_delete': {'queue': 'indexing'},
+    'core.common.tasks.delete_search_documents': {'queue': 'indexing'},
     'core.common.tasks.populate_indexes': {'queue': 'indexing'},
     'core.common.tasks.rebuild_indexes': {'queue': 'indexing'},
     'core.common.tasks.run_deferred_import_indexing': {'queue': 'indexing'},
@@ -640,6 +641,27 @@ CELERY_ONCE = {
         'settings': {}
 }
 CELERYBEAT_HEALTHCHECK_KEY = 'celery_beat_healthcheck'
+# A task started this long ago that no live worker holds is lost (fail_lost_tasks); an expansion this long processing
+# with no build left to run is failed
+LOST_TASK_GRACE_SECONDS = int(os.environ.get('LOST_TASK_GRACE_SECONDS', 15 * 60))
+# How long the worker that started such a task gets to answer a ping before it counts as gone
+LOST_TASK_PING_TIMEOUT_SECONDS = int(os.environ.get('LOST_TASK_PING_TIMEOUT_SECONDS', 30))
+LOST_TASK_BATCH_SIZE = int(os.environ.get('LOST_TASK_BATCH_SIZE', 50))
+# A build task naming no expansion, as queued before builds named theirs, counts as a build of any for this long
+UNNAMED_BUILD_MAX_AGE_SECONDS = int(os.environ.get('UNNAMED_BUILD_MAX_AGE_SECONDS', 24 * 60 * 60))
+# How long a collection export waits for its default expansion to build before it fails
+EXPORT_EXPANSION_WAIT_SECONDS = int(os.environ.get('EXPORT_EXPANSION_WAIT_SECONDS', 2 * 60 * 60))
+# Expansions processing and export tasks running longer than this are reported as stuck (report_stuck_work)
+STUCK_WORK_SECONDS = int(os.environ.get('STUCK_WORK_SECONDS', 60 * 60))
+# A task that starts this long after it was due is logged as late (LATE_TASK_PREFIX), so a log metric can alarm on it
+TASK_LATE_START_SECONDS = int(os.environ.get('TASK_LATE_START_SECONDS', 60 * 60))
+# A task unsafe to repeat late (refuse_stale_replay) isn't run again from a message that already started this long
+# after it was due, as when the broker redelivers it once its worker was killed
+TASK_REPLAY_MAX_AGE_SECONDS = int(os.environ.get('TASK_REPLAY_MAX_AGE_SECONDS', 60 * 60))
+# How long an export's or an import's once-lock holds off a duplicate: past its run, queue wait included. A lost
+# task's lock is freed sooner (fail_lost_tasks)
+EXPORT_ONCE_TIMEOUT_SECONDS = int(os.environ.get('EXPORT_ONCE_TIMEOUT_SECONDS', 6 * 60 * 60))
+IMPORT_ONCE_TIMEOUT_SECONDS = int(os.environ.get('IMPORT_ONCE_TIMEOUT_SECONDS', 24 * 60 * 60))
 ELASTICSEARCH_DSL_PARALLEL = True
 ELASTICSEARCH_DSL_AUTO_REFRESH = True
 ELASTICSEARCH_DSL_AUTOSYNC = True

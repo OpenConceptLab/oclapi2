@@ -2,7 +2,6 @@ import re
 
 HEAD = 'HEAD'
 TEMP = '--TEMP--'
-SERIALIZATION_RETRY_ATTEMPTS = 20
 TEMP_PREFIX = f"{TEMP}-"
 
 
@@ -44,6 +43,8 @@ LAST_LOGIN_BEFORE_PARAM = 'lastLoginBefore'
 DATE_JOINED_SINCE_PARAM = 'dateJoinedSince'
 DATE_JOINED_BEFORE_PARAM = 'dateJoinedBefore'
 RELEASED_PARAM = 'released'
+OWNER_URL_PARAM = 'ownerUrl'
+ANY_CONCEPT_VERSION_PARAM = 'anyConceptVersion'
 PROCESSING_PARAM = 'processing'
 ISO_639_1 = 'ISO 639-1'
 NA = 'n/a'
@@ -126,6 +127,12 @@ MAX_PINS_ALLOWED = 4
 CONFIRM_EMAIL_ADDRESS_MAIL_SUBJECT = "Confirm E-mail Address"
 PASSWORD_RESET_MAIL_SUBJECT = "Password Reset E-mail"
 LATEST = 'latest'
+# the literal routes after a repository's URL, which a version id would be read as
+RESERVED_VERSION_IDS = frozenset((
+    'atom', 'client-configs', 'concepts', 'expansions', 'extras', 'filters', 'hierarchy', LATEST, 'logo',
+    'mapped-sources', 'mappings', 'properties', 'references', 'summary', 'versions'))
+VERSION_ID_IS_RESERVED = "'{}' can't be a version id: it is a route under the repository's URL."
+VERSION_ID_CANNOT_CHANGE = "A version's id can't be changed."
 VERSION_HEADER = 'X-OCL-API-VERSION'
 REQUEST_USER_HEADER = 'X-OCL-REQUEST-USER'
 RESPONSE_TIME_HEADER = 'X-OCL-RESPONSE-TIME'

@@ -2,7 +2,9 @@ import logging
 import re
 import threading
 import time
+import uuid
 from contextlib import nullcontext
+from datetime import timezone as dt_timezone
 from urllib.parse import quote
 
 from celery.result import AsyncResult
@@ -15,12 +17,13 @@ from django.contrib.postgres.fields import ArrayField
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
-from django.db import models, IntegrityError, OperationalError, transaction
-from django.db.models import Value, Q, Count, Func, Exists, OuterRef
+from django.db import models, IntegrityError, transaction
+from django.db.models import Value, Q, Count, Func, Exists, OuterRef, Subquery
 from django.db.models.expressions import CombinedExpression, F
 from django.utils import timezone
 from django.utils.functional import cached_property
 from django.utils.text import get_valid_filename
+from django_elasticsearch_dsl.apps import DEDConfig
 from django_elasticsearch_dsl.registries import registry
 from django_elasticsearch_dsl.signals import RealTimeSignalProcessor
 from elasticsearch import ApiError, TransportError
@@ -38,7 +41,7 @@ from core.common.utils import reverse_resource, reverse_resource_version, parse_
     normalize_public_access, get_export_key_pattern, EXPORT_KEY_TIMESTAMP_PATTERN, is_unreadable_canonical
 from core.common.utils import to_owner_uri, chunks
 from core.common.utils import is_version_wildcard, version_matches, newest_version
-from core.common.constants import VERSION_UNCOPYABLE_EXTRAS, SERIALIZATION_RETRY_ATTEMPTS, REINDEX_CHUNK_SIZE
+from core.common.constants import VERSION_UNCOPYABLE_EXTRAS, REINDEX_CHUNK_SIZE
 from core.settings import DEFAULT_LOCALE
 from core.side_effects import refuse, is_refusing
 from . import ERRBIT_LOGGER
@@ -49,7 +52,8 @@ from .constants import (
     HEAD, PERSIST_NEW_ERROR_MESSAGE, SOURCE_PARENT_CANNOT_BE_NONE, PARENT_RESOURCE_CANNOT_BE_NONE,
     CREATOR_CANNOT_BE_NONE, CANNOT_DELETE_ONLY_VERSION, OPENMRS_VALIDATION_SCHEMA, VALIDATION_SCHEMAS,
     DEFAULT_VALIDATION_SCHEMA, ES_REQUEST_TIMEOUT, UPDATED_BY_USERNAME_PARAM, ES_RETRYABLE_ERROR_TYPES,
-    INDEX_BATCH_SIZE, RETIRED_ACCESS_TYPE_EDIT, ROLE_CHOICES)
+    INDEX_BATCH_SIZE, RETIRED_ACCESS_TYPE_EDIT, ROLE_CHOICES, RESERVED_VERSION_IDS, VERSION_ID_IS_RESERVED,
+    VERSION_ID_CANNOT_CHANGE)
 from .es import ESScript
 from .exceptions import Http400, BatchIndexingError
 from .fields import URIField
@@ -455,19 +459,24 @@ class BaseModel(models.Model):
         if partial_doc:
             version = partial_doc.get('_append_source_version')
             flag = partial_doc.get('is_in_latest_source_version')
-            flag_only = set(partial_doc) <= {'_append_source_version', 'is_in_latest_source_version'}
+            flag_only = set(partial_doc) <= {'_append_source_version', 'is_in_latest_source_version', 'verified'}
             if version or (flag is not None and flag_only):
                 # Scripted, never upserted: a doc missing from ES is full-indexed, not stubbed with flags only
                 return BaseModel.batch_index_source_version_append(
-                    queryset, document, version, flag, single_batch, bool(parallel)
+                    queryset, document, version, flag, single_batch, bool(parallel), partial_doc.get('verified')
                 )
             return BaseModel.batch_index_partial(queryset, document, single_batch, partial_doc, bool(parallel))
         return BaseModel.batch_index_full(
             single_batch, queryset, document, prefetch, select_related, bool(parallel), refresh)
 
     @staticmethod
+    def document_has_field(document, field):
+        return field in document._doc_type.mapping  # pylint: disable=protected-access
+
+    @staticmethod
     def batch_index_source_version_append(  # pylint: disable=too-many-arguments
-            queryset, document, version=None, is_in_latest_source_version=None, single_batch=False, parallel=True
+            queryset, document, version=None, is_in_latest_source_version=None, single_batch=False, parallel=True,
+            verified=None
     ):
         """
         Partial-update: append `version` (if given) to each resource's `source_version` list, and optionally
@@ -483,6 +492,8 @@ class BaseModel(models.Model):
             params['version'] = version
         if is_in_latest_source_version is not None:
             params['is_in_latest_source_version'] = is_in_latest_source_version
+        if verified is not None and BaseModel.document_has_field(document, 'verified'):  # concepts only
+            params['verified'] = verified
 
         def get_actions(batch_ids):
             for rid in batch_ids:
@@ -542,11 +553,13 @@ class BaseModel(models.Model):
         return run.finish()
 
     @staticmethod
-    def batch_index_partial_by_ids(  # pylint: disable=too-many-arguments
-            queryset, document, get_actions, single_batch=False, parallel=True, on_bulk_error=None, refresh=None
+    def batch_index_partial_by_ids(  # pylint: disable=too-many-arguments,too-many-locals
+            queryset, document, get_actions, single_batch=False, parallel=True, on_bulk_error=None, refresh=None,
+            after_batch=None
     ):
         """
-        Shared batching loop. get_actions(batch_ids) must yield ES action dicts.
+        Shared batching loop. get_actions(batch_ids) must yield ES action dicts. after_batch(batch_ids), if given, is
+        called once each batch's bulk write has returned, whether or not it failed.
 
         A BulkIndexError still left after BatchIndexRun's retries goes to `on_bulk_error` (default:
         full_index_missing_docs_or_raise). Every batch is attempted; if any failed, raises BatchIndexingError
@@ -567,6 +580,9 @@ class BaseModel(models.Model):
                     BaseModel.full_index_missing_docs_or_raise(err, queryset, document)
                 else:
                     on_bulk_error(err)
+            finally:
+                if after_batch:
+                    after_batch(ids)
 
         if single_batch:
             run.attempt(0, list(queryset.all().values_list('id', flat=True)), index_batch)
@@ -735,6 +751,7 @@ class VersionedModel(BaseResourceModel):
     released = models.BooleanField(default=False, blank=True, null=True)
     retired = models.BooleanField(default=False)
     is_latest_version = models.BooleanField(default=True)
+    LATEST_ROW_ORDER = ('-is_active', '-created_at', '-id')  # of rows flagged latest, where a race left more than one
     name = models.TextField()
     full_name = models.TextField(null=True, blank=True)
     default_locale = models.TextField(default=DEFAULT_LOCALE, blank=True)
@@ -810,7 +827,7 @@ class VersionedModel(BaseResourceModel):
         return cls.objects.filter(**{cls.mnemonic_attr: mnemonic, **filters}, version=version).first()
 
     def get_latest_version(self):
-        return self.active_versions.filter(is_latest_version=True).order_by('-created_at').first()
+        return self.active_versions.filter(is_latest_version=True).order_by(*self.LATEST_ROW_ORDER).first()
 
     def get_last_version(self):
         return self.active_versions.order_by('-created_at').first()
@@ -978,6 +995,9 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
 
     def save(self, *args, force_insert=False, force_update=False, using=None, update_fields=None):
         tracks_changes = hasattr(self, 'get_dirty_fields')  # sources and collections
+        if self.released or (tracks_changes and not self._state.adding and self.VERIFIED_OVERRIDES_FIELDS & set(
+                self.get_dirty_fields())):  # pylint: disable=no-member
+            transaction.on_commit(self.forget_anonymous_verified_overrides, robust=True)
         if not force_insert and not self._state.adding and self.pk is not None and tracks_changes and (
                 'last_child_removal_at' not in self.get_dirty_fields()):  # pylint: disable=no-member
             # written by its own update unless this instance set it, so a save from an older copy can't undo a mark
@@ -1156,8 +1176,10 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             organization_id=self.organization_id, user_id=self.user_id
         ).order_by('-created_at')
 
-    def delete(self, using=None, keep_parents=False, force=False, sync=False):  # pylint: disable=arguments-differ
+    def delete(  # pylint: disable=arguments-differ,too-many-locals
+            self, using=None, keep_parents=False, force=False, sync=False):
         from core.collections.models import Expansion
+        head = self.head if self.released and not self.is_head else None
         other_versions = list(self.versions.exclude(id=self.id)) if self.is_head else []
         deleting = {self.id, *(version.id for version in other_versions)}
         export_paths = self.get_export_paths_to_delete(deleting)
@@ -1193,6 +1215,9 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         self.delete_export_paths(export_paths, sync)
         self.post_delete_actions()
         self.relink_url_registry_entries(registry_entry_ids, canonical_urls - {None, ''})
+        if head:  # its verified flag in search follows its latest release, which this one may have been
+            transaction.on_commit(head.index, robust=True)
+        transaction.on_commit(self.forget_anonymous_verified_overrides, robust=True)
 
     def queue_children_reindex(self, concept_ids, mapping_ids, user=None):
         """
@@ -1201,8 +1226,12 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         indexing queue, with its arguments saved so it can be rerun; a chunk that can't be queued is left as a failed
         Task. user: who the Tasks belong to (and can cancel them), by default this repository's last editor.
         """
+        self.queue_resources_reindex(concept_ids, mapping_ids, user or self.updated_by)
+
+    @staticmethod
+    def queue_resources_reindex(concept_ids, mapping_ids, user):
+        """queue_children_reindex, for a caller with no repository to name: user, who the Tasks belong to, must exist"""
         from core.tasks.models import Task
-        user = user or self.updated_by
         for resource, ids in (('concept', concept_ids), ('mapping', mapping_ids)):
             for chunk in chunks(sorted(ids), REINDEX_CHUNK_SIZE):
                 args = [resource, {'id__in': chunk}]
@@ -1323,14 +1352,14 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         """The Celery task that writes its export"""
         raise NotImplementedError
 
-    def queue_export(self, user=None):
+    def queue_export(self, user=None, retry=0):
         """
         Queues a new export of this version, with its id stored on the task so get_export_task finds it. False when one
-        is already queued or being made
+        is already queued or being made. retry: how many exports of it were lost before this one
         """
         from core.tasks.models import Task
         export_task = self.get_export_task_function()
-        task = Task.new(queue='default', user=user, name=export_task.__name__)
+        task = Task.new(queue='default', user=user, name=export_task.__name__, retry=retry)
         try:
             export_task.apply_async((self.id,), queue=task.queue, task_id=task.id, persist_args=True)
             return True
@@ -1508,6 +1537,83 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
         return list(cls.objects.filter(
             ~viewable, is_active=True, public_access__in=cls.PUBLIC_ACCESS_VALUES).values_list('id', flat=True))
 
+    @classmethod
+    def get_verified_overrides_for(cls, user):
+        """
+        The repositories (HEAD ids) `user` sees verified otherwise than the index flags them, as (those verified to
+        them only, those unverified to them only). The index flags a repository by its newest release (is_verified),
+        while a list says it of the newest release the requester can view (get_latest_viewable_release): they differ
+        only for a public repository of someone else's with a release that isn't public. None for staff, who can
+        view every version.
+        """
+        if get(user, 'is_staff'):
+            return None
+        if not get(user, 'is_authenticated'):  # the same for every anonymous requester, so read once and kept
+            key = cls.get_anonymous_verified_overrides_key()
+            overrides = cls.read_verified_overrides_cache(lambda: cache.get(key)) if key else None
+            if overrides is None:
+                overrides = cls.query_verified_overrides(user)
+                if key:
+                    cls.read_verified_overrides_cache(
+                        lambda: cache.set(key, overrides, timeout=cls.VERIFIED_OVERRIDES_TIMEOUT))
+            return overrides
+        return cls.query_verified_overrides(user)
+
+    # the anonymous answer of get_verified_overrides_for is kept under a generation that any version's save or delete
+    # drops, so an answer still being computed during a change lands on a key nobody reads (as RepoCache's summaries)
+    VERIFIED_OVERRIDES_GENERATION_KEY = 'verified_overrides:generation'
+    VERIFIED_OVERRIDES_TIMEOUT = 60 * 60  # a change that bypasses save (a bulk update) shows within this
+    VERIFIED_OVERRIDES_FIELDS = {'released', 'public_access', 'verification', 'retired', 'is_active'}  # what it reads
+
+    @classmethod
+    def get_anonymous_verified_overrides_key(cls):
+        """None when the cache doesn't answer. The generation is read before the overrides are computed."""
+        def read():
+            generation = cache.get(cls.VERIFIED_OVERRIDES_GENERATION_KEY)
+            if generation is None:
+                cache.add(cls.VERIFIED_OVERRIDES_GENERATION_KEY, uuid.uuid4().hex,
+                          timeout=cls.VERIFIED_OVERRIDES_TIMEOUT)
+                generation = cache.get(cls.VERIFIED_OVERRIDES_GENERATION_KEY)  # another request's, if it was first
+            return generation
+        generation = cls.read_verified_overrides_cache(read)
+        return f'verified_overrides:{cls.OBJECT_TYPE}:anonymous:{generation}' if generation else None
+
+    @staticmethod
+    def forget_anonymous_verified_overrides():
+        ConceptContainerModel.read_verified_overrides_cache(
+            lambda: cache.delete(ConceptContainerModel.VERIFIED_OVERRIDES_GENERATION_KEY))
+
+    @staticmethod
+    def read_verified_overrides_cache(call):
+        """The search goes on without the cache when it doesn't answer"""
+        try:
+            return call()
+        except Exception:  # pylint: disable=broad-except
+            logger.warning('Could not use the verified overrides cache', exc_info=True)
+            return None
+
+    @classmethod
+    def query_verified_overrides(cls, user):
+        """get_verified_overrides_for's answer, from the database, for a requester who isn't staff"""
+        # A version shares its mnemonic and owner with its HEAD. One of organization_id and user_id is NULL, and
+        # NULL never equals, so the OR matches on the owner that is set.
+        releases = cls.objects.filter(
+            Q(mnemonic=OuterRef('mnemonic')) & (
+                Q(organization_id=OuterRef('organization_id')) | Q(user_id=OuterRef('user_id'))),
+            is_active=True, released=True, retired=False).order_by('-created_at')
+        public = Q(public_access__in=cls.PUBLIC_ACCESS_VALUES)
+        heads = cls.objects.filter(public, Exists(releases.exclude(public)), version=HEAD, is_active=True)
+        if get(user, 'is_authenticated'):
+            heads = heads.exclude(user_id=user.id).exclude(organization_id__in=user.organizations.values('id'))
+        verified, unverified = [], []
+        for head_id, indexed, viewed in heads.annotate(
+                _indexed=Subquery(releases.values('verification')[:1]),
+                _viewed=Subquery(releases.filter(public).values('verification')[:1])
+        ).values_list('id', '_indexed', '_viewed'):
+            if bool(indexed) != bool(viewed):
+                (verified if viewed else unverified).append(head_id)
+        return verified, unverified
+
     def get_viewable_versions(self, user):
         """Its repository's versions that `user` can view."""
         return self.get_viewable(self.versions, user)
@@ -1625,14 +1731,29 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 errors['non_field_errors'] = PERSIST_NEW_ERROR_MESSAGE.format(cls.__name__)
         return errors
 
+    @staticmethod
+    def get_version_id_error(version):
+        """Why a new version can't take `version` as its id, or None: an id named as a route is read as that route"""
+        return VERSION_ID_IS_RESERVED.format(version) if version in RESERVED_VERSION_IDS else None
+
+    def get_version_id_change_error(self, stored_version):
+        """Why an edit can't save this row over its stored one with id `stored_version`, or None: an id is fixed once
+        made, so an edit can't rename a version, or make HEAD one"""
+        return VERSION_ID_CANNOT_CHANGE if self.version != stored_version else None
+
     @classmethod
     def persist_new_version(cls, obj, user=None, **kwargs):
         """Persist a repository version and schedule its children snapshot."""
         errors = {}
+        version_error = cls.get_version_id_error(obj.version)
+        if version_error:
+            errors['version'] = [version_error]
+            return errors
 
         obj.is_active = True
         sync = kwargs.pop('sync', False)
         expansion = kwargs.pop('expansion', None)
+        holds_import_claim = kwargs.pop('holds_import_claim', False)
         if user:
             obj.created_by = user
             obj.updated_by = user
@@ -1642,41 +1763,23 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
             errors[repo_resource_name.lower()] = 'Version Head not found.'
             return errors
 
-        is_test_mode = get(settings, 'TEST_MODE', False)
-        # a synchronous seed from HEAD runs in this transaction, so it needs this transaction's snapshot
-        is_repeatable_read = sync and not is_test_mode and not transaction.get_connection().in_atomic_block and \
-            bool(obj.get_expansion_choice(expansion))
-        attempts = SERIALIZATION_RETRY_ATTEMPTS if is_repeatable_read else 1
-        for attempt in range(1, attempts + 1):
-            try:
-                cls.persist_new_version_in_transaction(
-                    obj, head, user, sync, is_repeatable_read, expansion, **kwargs)
-                break
-            except OperationalError as ex:
-                if attempt == attempts or not cls.is_serialization_failure(ex):
-                    raise
-                # rolled back, so start again as an unsaved version
-                obj.id = None
-                obj._state.adding = True  # pylint: disable=protected-access
-
+        cls.persist_new_version_in_transaction(obj, head, user, sync, expansion, holds_import_claim, **kwargs)
         return errors
 
     @classmethod
     def persist_new_version_in_transaction(  # pylint: disable=too-many-arguments
-            cls, obj, head, user, sync, is_repeatable_read, expansion=None, **kwargs):
+            cls, obj, head, user, sync, expansion=None, holds_import_claim=False, **kwargs):
+        """`expansion`: what an expansion create is given (Collection.cascade_children_to_expansion), for its seed to
+        make once its references are copied. holds_import_claim: the copy of HEAD claims it for the import that made
+        the version (Task.claim_import_targets), until it's copied, so another import can't write to it first."""
         is_test_mode = get(settings, 'TEST_MODE', False)
         with transaction.atomic():
-            if is_repeatable_read:
-                with transaction.get_connection().cursor() as cursor:
-                    cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
             # Serialize version creation with destructive child operations on the HEAD repository.
             head = cls.objects.select_for_update().get(id=head.id)
             obj.apply_version_metadata_to_head(head)
             obj.update_version_data(head)
             obj.store_blank_access_as_none()  # a HEAD stored blank before blanks were stored as None
             obj.save(**kwargs)
-            # the default is settled while HEAD is locked, so a queued task can't see another HEAD
-            expansion = obj.get_expansion_choice(expansion) or expansion
 
             if obj.id:
                 obj.sibling_versions.update(is_latest_version=False)
@@ -1686,13 +1789,14 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 seed_children_to_new_version(*task_args, expansion=expansion)
             else:
                 from core.tasks.models import Task
-                # the choice rides on the task record, so a worker on older code still takes the message
+                # the expansion rides on the task record, so a worker on older code still takes the message
                 task = Task.new(
                     queue='default',
                     user=user,
                     name=seed_children_to_new_version.__name__,
                     args=task_args,
                     kwargs={'expansion': expansion} if expansion else None,
+                    import_targets=[head.uri] if holds_import_claim else None,
                 )
 
                 # Mark the version as processing before the response goes out
@@ -1709,15 +1813,8 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
 
                 transaction.on_commit(enqueue_seed_task)
 
-    @staticmethod
-    def is_serialization_failure(ex):
-        return getattr(ex.__cause__, 'pgcode', None) == '40001'
-
     def index_resources_for_self_as_latest_released(self, only_update=False):  # pylint: disable=unused-argument
         pass
-
-    def get_expansion_choice(self, expansion=None):  # pylint: disable=unused-argument
-        return None
 
     def store_blank_access_as_none(self):
         """A blank access is private (public_can_view): it's stored as None, the value the lists read as private"""
@@ -1786,6 +1883,9 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                     obj.full_clean()
                 except ValidationError as ex:
                     errors.update(get(ex, 'message_dict', {}) or get(ex, 'error_dict', {}))
+                version_error = obj.get_version_id_change_error(original_repo.version)
+                if version_error:
+                    errors['version'] = [version_error]
 
                 if errors:
                     return errors
@@ -1865,6 +1965,11 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 failed_concept_validations.append(concept_validation_error)
 
         return failed_concept_validations
+
+    @property
+    def is_verified(self):
+        """A version is verified by its own record, a repository (its HEAD) by the one of its latest release."""
+        return bool(get(self.get_latest_released_version() if self.is_head else self, 'verification'))
 
     def update_version_data(self, head):
         self.description = self.description or head.description
@@ -1979,6 +2084,12 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 finished_ids.add(task_id)
         except Exception:  # pylint: disable=broad-except
             finished_ids = set()
+        unresolved_ids = [process_id for process_id in valid_ids if process_id not in finished_ids]
+        if unresolved_ids:
+            # its result expired, or its worker died (fail_lost_tasks): its row says it ended
+            from core.tasks.models import Task
+            finished_ids.update(Task.objects.filter(
+                id__in=unresolved_ids, state__in=Task.FINISHED_STATES).values_list('id', flat=True))
 
         still_processing = False
         for process_id in valid_ids:
@@ -2137,26 +2248,48 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
     def get_export_download_name(self, export_path):
         """
         Name a client saves the export under, set on the signed URL:
-        [owner-type]_[owner]_[repo-type]_[repo]_[repo-version]_[expansion]_[lastUpdated].zip
-        lastUpdated is read from the storage key, so the name matches the export's content. A key without one
-        right after this version's prefix gets no name (None), and the download keeps its storage name. Characters
-        that aren't safe in a filename become '-'.
+        [owner-type]_[owner]_[repo-type]_[repo]_[repo-version]_[expansion]_[date].zip
+        date (UTC) is a released version's release time (get_released_at), else when the export was written to
+        storage; never the content's last change the key carries. It's left out when neither can be read: a migrated
+        key's write time is the copy's, so a release is never dated by it. A key without a timestamp right after this
+        version's prefix isn't this version's export: it gets no name (None), and the download keeps its storage name.
+        Characters that aren't safe in a filename become '-'.
         """
         # current (2026-09-30_123456) or legacy (20260930123456) key timestamp
-        match = re.fullmatch(
+        is_own_key = re.fullmatch(
             re.escape(self.get_version_export_path(suffix=None)) + EXPORT_KEY_TIMESTAMP_PATTERN, export_path
         ) or re.fullmatch(
             re.escape(self.get_legacy_version_export_path(suffix=None)) + EXPORT_KEY_TIMESTAMP_PATTERN, export_path)
-        if not match:
+        if not is_own_key:
             return None
 
         parts = (get(self, 'expansion_uri') or self.uri).strip('/').split('/')
         # the uri percent-encodes the version, HEAD's uri has none and an expansion uri follows it with 'expansions',
         # so the version comes from the model
         parts[4:6] = [self.version]
-        year, month, day, time_of_day = match.groups()
-        parts.append(f'{year}-{month}-{day}_{time_of_day}')
+        if self.released and not self.is_head:
+            dated_at = self.get_released_at()
+        else:
+            dated_at = get_export_service().last_modified(export_path)
+        if dated_at:
+            if timezone.is_aware(dated_at):
+                dated_at = dated_at.astimezone(dt_timezone.utc)
+            parts.append(dated_at.strftime('%Y-%m-%d_%H%M%S'))
         return '_'.join(re.sub(r'[^A-Za-z0-9._@-]+', '-', part) for part in parts) + '.zip'
+
+    def get_released_at(self):
+        """
+        When this version was last released: its latest Released event, else its Created event if it was created
+        released (only sources record one). None when neither was recorded. revision_date can't serve: a new version
+        takes HEAD's. A Created event timed exactly at created_at is seed_events' backfill, whose snapshot is from
+        the deploy, not the creation, so only a later one counts.
+        """
+        from core.events.models import Event
+        events = Event.objects.filter(
+            referenced_object_url=self.uri, created_at__gte=self.created_at).order_by('-created_at')
+        return events.filter(event_type=Event.RELEASED).values_list('created_at', flat=True).first() or events.filter(
+            event_type=Event.CREATED, created_at__gt=self.created_at, _referenced_object__released=True
+        ).values_list('created_at', flat=True).first()
 
     def has_export(self):
         service = get_export_service()
@@ -2495,6 +2628,150 @@ def on_commit_reaching_write(instance, send):
     connection.on_commit(call, robust=connection.in_atomic_block)
 
 
+class SearchDocumentDelete(models.Model):
+    """
+    A deleted row whose search documents are still to be deleted. Written in the delete's own transaction, so a
+    committed delete can't lose its documents' cleanup, even if its process ends right after, and a rolled back one
+    leaves none. drain() deletes the documents and then the rows: queued once the delete commits, and every few
+    minutes by beat for what that missed. A row ES fails stays, counted in attempts, for the next drain.
+    One commit hook a transaction, not one a row: Django pops its hooks from the front of a list.
+    """
+    class Meta:
+        db_table = 'search_document_deletes'
+
+    id = models.BigAutoField(primary_key=True)
+    app_label = models.CharField(max_length=100)
+    model_name = models.CharField(max_length=100)
+    resource_id = models.BigIntegerField()
+    attempts = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    CHUNK_SIZE = 1000
+    MAX_REPORTED_IDS = 20
+    _local = threading.local()
+
+    @classmethod
+    def get_queued_hooks(cls):
+        """{database: the commit hook list a drain is queued from}; Django swaps it on commit and rollback"""
+        if not hasattr(cls._local, 'hooks'):
+            cls._local.hooks = {}
+        return cls._local.hooks
+
+    @classmethod
+    def add(cls, instance):
+        using = instance._state.db or 'default'  # pylint: disable=protected-access
+        meta = instance._meta  # pylint: disable=protected-access
+        cls.objects.using(using).create(app_label=meta.app_label, model_name=meta.model_name, resource_id=instance.pk)
+        connection = transaction.get_connection(using)
+        hooks = cls.get_queued_hooks()
+        if hooks.get(using) is not connection.run_on_commit:
+            hooks[using] = connection.run_on_commit
+            connection.on_commit(lambda: cls.queue_drain(using), robust=True)
+
+    @classmethod
+    def queue_drain(cls, using):
+        from core.common.tasks import delete_search_documents
+        cls.get_queued_hooks().pop(using, None)
+        try:
+            delete_search_documents.apply_async(queue='indexing')
+        except Exception as ex:  # pylint: disable=broad-except
+            logger.warning('Could not queue the search document deletes, beat drains them: %s', ex)
+
+    @classmethod
+    def drain(cls):
+        """
+        Every pending row, CHUNK_SIZE at a time, each chunk in a transaction that skips rows another drain holds. Rows
+        whose documents are gone (or ES never had) are deleted; the rest count an attempt and go to Errbit. A failure of
+        one model or index fails its rows only, so later ones still drain; ES unreachable or rejecting requests ends the
+        run. Returns {'deleted': n, 'failed': n}.
+        """
+        summary = {'deleted': 0, 'failed': 0}
+        last_id = 0
+        while True:
+            with transaction.atomic():
+                rows = list(cls.objects.select_for_update(skip_locked=True).filter(
+                    id__gt=last_id).order_by('id')[:cls.CHUNK_SIZE])
+                if not rows:
+                    return summary
+                last_id = rows[-1].id
+                unavailable = None
+                try:
+                    failed, errors = cls.delete_documents(rows)
+                except Exception as ex:  # pylint: disable=broad-except
+                    failed, errors, unavailable = rows, [ex], ex
+                failed_ids = {row.id for row in failed}
+                cls.objects.filter(id__in=[row.id for row in rows if row.id not in failed_ids]).delete()
+                if failed:
+                    cls.objects.filter(id__in=failed_ids).update(attempts=F('attempts') + 1)
+                    cls.report(failed, errors)
+            summary['deleted'] += len(rows) - len(failed)
+            summary['failed'] += len(failed)
+            if unavailable:
+                return summary
+
+    @classmethod
+    def delete_documents(cls, rows):
+        """
+        Deletes these rows' documents. Returns the rows ES failed for, but not one whose document it didn't have, and
+        the errors that failed a model's rows as a whole. Raises what shows ES can't take requests now
+        (is_es_unavailable), which no later row would get past either.
+        """
+        from django.apps import apps
+        by_model = {}
+        for row in rows:
+            by_model.setdefault((row.app_label, row.model_name), {})[row.resource_id] = row
+        failed, errors = [], []
+        for (app_label, model_name), model_rows in by_model.items():
+            try:
+                failed_ids = set()
+                for document in registry.get_documents([apps.get_model(app_label, model_name)]):
+                    if not document.django.ignore_signals:
+                        failed_ids |= cls.delete_from(document, sorted(model_rows))
+            except Exception as ex:  # pylint: disable=broad-except
+                if cls.is_es_unavailable(ex):
+                    raise
+                failed_ids = set(model_rows)
+                errors.append(ex)
+            failed += [model_rows[_id] for _id in sorted(failed_ids) if _id in model_rows]
+        return failed, errors
+
+    @staticmethod
+    def is_es_unavailable(ex):
+        """ES unreachable, or rejecting requests for now (overloaded, read-only)"""
+        return isinstance(ex, (TransportError, ConnectionError)) or BatchIndexRun.is_rejected(ex)
+
+    @staticmethod
+    def delete_from(document, ids):
+        """Deletes these documents from its index. Returns the ids ES failed to delete, not one it didn't have"""
+        doc = document()
+        index_name = doc._index._name  # pylint: disable=protected-access
+        try:
+            BatchIndexRun.bulk(
+                doc, ({'_op_type': 'delete', '_index': index_name, '_id': _id} for _id in ids), parallel=False,
+                refresh=doc.django.auto_refresh)
+        except BulkIndexError as ex:
+            failed = set()
+            for error in ex.errors:
+                details = BatchIndexRun.get_error_details(error)
+                if details['status'] == 404:
+                    continue
+                if details['id'] is None:  # can't tell which: every one counts
+                    return set(ids)
+                failed.add(int(details['id']))
+            return failed
+        return set()
+
+    @classmethod
+    def report(cls, rows, errors=()):
+        ids = [f'{row.app_label}.{row.model_name}:{row.resource_id}' for row in rows[:cls.MAX_REPORTED_IDS]]
+        message = (f'Search documents of {len(rows)} deleted row(s) could not be deleted, after up to '
+                   f'{max(row.attempts for row in rows) + 1} attempt(s), first {len(ids)}: {ids}')
+        if errors:
+            message += ': ' + '; '.join(BatchIndexRun.describe(error) for error in errors[:3])
+        logger.error(message)
+        ERRBIT_LOGGER.log(BatchIndexingError(message))
+
+
 class CelerySignalProcessor(RealTimeSignalProcessor):
     """Indexes what's saved, once committed. Not while side effects are refused (core.side_effects): what a
     request-time evaluation saves is rolled back, so it's skipped quietly, not refused row by row"""
@@ -2518,3 +2795,12 @@ class CelerySignalProcessor(RealTimeSignalProcessor):
             else:
                 handle_m2m_changed.apply_async(
                     (instance.app_name, instance.model_name, instance.id, action), queue='indexing', permanent=False)
+
+    def handle_delete(self, sender, instance, **kwargs):
+        """Deletes the row's documents once the delete commits (SearchDocumentDelete), not at once inside it"""
+        if is_refusing() or instance.__class__ not in registry.get_models() or not DEDConfig.autosync_enabled():
+            return
+        if get(settings, 'TEST_MODE', False):
+            super().handle_delete(sender, instance, **kwargs)
+        else:
+            SearchDocumentDelete.add(instance)

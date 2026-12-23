@@ -18,7 +18,8 @@ from core.collections.health import (
 from core.collections.constants import EXPANSION_HEALTH_RECHECK_WINDOW_SECONDS
 from core.collections.evaluation import ExpansionEvaluation
 from core.collections.models import Collection, CollectionReference, Expansion
-from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
+from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory, \
+    parameters_from_head
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW, HEAD
 from core.common.tasks import seed_children_to_new_version, recheck_expansion_health, compute_expansion_health
 from core.common.tests import OCLTestCase, OCLAPITestCase
@@ -95,7 +96,7 @@ class ExpansionHealthTest(OCLTestCase):
         self.assertEqual(health['reasons'], [])
         self.assertEqual(health['members']['concepts'][RELEASE], 1)
         # a literal, so a change of rules has to bump it knowingly
-        self.assertEqual(health['rules_version'], 8)
+        self.assertEqual(health['rules_version'], 9)
 
     def test_member_of_head_makes_the_expansion_head_resolved(self):
         concept = ConceptFactory(parent=self.source)
@@ -401,13 +402,13 @@ class ExpansionHealthTest(OCLTestCase):
             'url': unexpanded.uri, 'namespace': None, 'version_urls': [unexpanded.uri],
             'reference_ids': [reference.id], 'entries': 1}])
 
-        # recorded for the URL in another namespace, it matches no reference: still an unresolved one
+        # recorded for the URL in another namespace, it matches no reference: still one OCL couldn't evaluate
         self.expansion.unresolved_repo_versions = [{
             'url': unexpanded.uri, 'namespace': '/orgs/other/', 'type': 'reference.valueset',
             'reason': 'valueset_not_expanded'}]
         self.expansion.save()
 
-        self.assertEqual(self.reason_codes(self.health()), {'unresolved_references': 1})
+        self.assertEqual(self.reason_codes(self.health()), {'repository_not_found': 1})
 
     def test_a_filter_ocl_cant_apply_is_counted_apart_from_unresolved_references(self):
         concept = ConceptFactory(parent=self.source)
@@ -420,7 +421,7 @@ class ExpansionHealthTest(OCLTestCase):
             {'url': '/orgs/nobody/sources/nothing/', 'type': 'reference.system'}]
         self.expansion.save()
 
-        self.assertEqual(self.reason_codes(self.health()), {'filter_not_applied': 1, 'unresolved_references': 1})
+        self.assertEqual(self.reason_codes(self.health()), {'filter_not_applied': 1, 'repository_not_found': 1})
 
     def test_repository_recorded_at_two_versions_by_unversioned_references_is_a_duplicate(self):
         concept = ConceptFactory(parent=self.source)
@@ -682,7 +683,7 @@ class ExpansionHealthTest(OCLTestCase):
         self.assertEqual(health['state'], HEALTHY)
         self.assertEqual(health['multiple_named_versions'], [self.source.uri])
 
-    def test_unresolved_references_and_system_version_parameters_are_counted_apart(self):
+    def test_repositories_not_found_and_system_version_parameters_are_counted_apart(self):
         concept = ConceptFactory(parent=self.source)
         version = concept.get_latest_version()
         self.expansion.evaluated_source_versions.add(self.release('v1', version))
@@ -695,7 +696,29 @@ class ExpansionHealthTest(OCLTestCase):
         self.expansion.save()
 
         self.assertEqual(
-            self.reason_codes(self.health()), {'unresolved_references': 2, 'system_version_unresolved': 1})
+            self.reason_codes(self.health()), {'repository_not_found': 2, 'system_version_unresolved': 1})
+
+    def test_only_a_reference_ocl_evaluated_that_matched_nothing_is_an_unresolved_reference(self):
+        concept = ConceptFactory(parent=self.source)
+        version = concept.get_latest_version()
+        self.expansion.evaluated_source_versions.add(self.release('v1', version))
+        self.reference(concept, version)
+        self.expansion.unresolved_repo_versions = [
+            {'url': f'{self.source.uri}concepts/{concept.mnemonic}/9/', 'namespace': None, 'version': '9',
+             'type': 'reference.resource_version'},
+            {'url': '/orgs/nobody/sources/nothing/', 'namespace': None, 'version': None, 'type': 'reference.system'},
+            {'url': self.source.uri, 'namespace': None, 'version': 'v9', 'type': 'reference.system',
+             'parameter': f'{self.source.uri}|v9'},
+            {'url': '/orgs/nobody/collections/nothing/', 'namespace': None, 'type': 'reference.valueset'},
+        ]
+        self.expansion.save()
+
+        health = self.health()
+        self.assertEqual(self.reason_codes(health), {'unresolved_references': 1, 'repository_not_found': 3})
+        self.assertEqual(health['state'], UNHEALTHY)
+        self.assertEqual(
+            [reason['code'] for reason in health['reasons']],
+            ['unresolved_references', 'repository_not_found'])
 
     def test_expansion_without_members_is_empty(self):
         health = self.health()
@@ -754,17 +777,63 @@ class ExpansionHealthTest(OCLTestCase):
             'url': other.uri, 'namespace': None, 'version_urls': [other_release.uri], 'reference_ids': [reference.id],
             'entries': 0}])
 
-    def test_a_hidden_value_set_s_entries_read_as_unresolved_references_in_their_usual_place(self):
+    def test_a_pinned_reference_whose_repository_was_not_found_is_not_also_an_unresolved_reference(self):
+        concept = ConceptFactory(parent=self.source)
+        version = concept.get_latest_version()
+        self.expansion.evaluated_source_versions.add(self.release('v1', version))
+        self.reference(concept, version)
+        missing = '/orgs/nobody/sources/nothing/'
+        pinned = CollectionReference(
+            expression=f'{missing}v2/concepts/c1/9/', collection=self.collection, system=missing, version='v2',
+            code='c1', resource_version='9')
+        pinned.save()
+        # another of the same source whose version was found: evaluated, so still unresolved
+        found = CollectionReference(
+            expression=f'{missing}v1/concepts/c2/9/', collection=self.collection, system=missing, version='v1',
+            code='c2', resource_version='9')
+        found.save()
+        # as a build with resource-version resolution on stores them: the pinned one's entry marked by its own miss
+        self.expansion.unresolved_repo_versions = [
+            {'url': missing, 'namespace': pinned.resolution_namespace, 'version': 'v2', 'type': 'reference.system'},
+            {'url': pinned.expression, 'namespace': None, 'version': '9', 'type': 'reference.resource_version',
+             'repository_not_found': True},
+            {'url': found.expression, 'namespace': None, 'version': '9', 'type': 'reference.resource_version'},
+        ]
+        self.expansion.save()
+
+        self.assertEqual(self.reason_codes(self.health()), {
+            'resource_versioned_references': 2, 'unresolved_references': 1, 'repository_not_found': 1})
+        # the mark is OCL's own: its readers get the entry as before
+        self.assertNotIn('repository_not_found', self.expansion.get_unresolved_repo_versions_for(None)[1])
+        self.assertTrue(self.expansion.is_unresolved_resource_version(pinned))
+
+        # stored before builds marked it: no entry is paired by what it names, so both count, as they did
+        del self.expansion.unresolved_repo_versions[1]['repository_not_found']
+        self.expansion.save()
+        self.assertEqual(self.reason_codes(self.health()), {
+            'resource_versioned_references': 2, 'unresolved_references': 2, 'repository_not_found': 1})
+
+    def test_a_hidden_value_set_s_entries_read_as_a_repository_not_found_in_its_usual_place(self):
         access = Mock(is_staff=False, can_view_url=Mock(return_value=False))
-        health = {'state': UNHEALTHY, 'head_resolved_repositories': [], 'reasons': [
+        health = {'state': UNHEALTHY, 'head_resolved_repositories': [], 'rules_version': RULES_VERSION, 'reasons': [
             {'code': 'resource_versioned_references', 'count': 1},
+            {'code': 'unresolved_references', 'count': 1},
             {'code': 'filter_not_applied', 'count': 1},
             {'code': 'value_set_without_expansion', 'count': 1, 'value_sets': [
                 {'url': '/orgs/a/collections/b/', 'namespace': None, 'version_urls': ['/orgs/a/collections/b/v1/'],
                  'reference_ids': [1], 'entries': 1}]}]}
 
+        reasons = get_health_for(health, access)['reasons']
         self.assertEqual(
-            [reason['code'] for reason in get_health_for(health, access)['reasons']],
+            [(reason['code'], reason['count']) for reason in reasons],
+            [('resource_versioned_references', 1), ('unresolved_references', 1), ('repository_not_found', 1),
+             ('filter_not_applied', 1)])
+
+        # health stored under rules that counted both together reads as it was stored
+        older = {**health, 'rules_version': 8, 'reasons': [
+            reason for reason in health['reasons'] if reason['code'] != 'unresolved_references']}
+        self.assertEqual(
+            [reason['code'] for reason in get_health_for(older, access)['reasons']],
             ['resource_versioned_references', 'unresolved_references', 'filter_not_applied'])
 
     def test_a_hidden_value_set_that_leaves_only_information_is_not_a_problem(self):
@@ -1330,7 +1399,7 @@ class ExpansionHealthStorageTest(OCLTestCase):
         self.assertTrue(expansion.health_is_current)
         # computed from what the seed saved, the reference it couldn't resolve among it
         reasons = {reason['code']: reason['count'] for reason in expansion.health['reasons']}
-        self.assertEqual(reasons.get('unresolved_references'), 1)
+        self.assertEqual(reasons.get('repository_not_found'), 1)
 
     def test_dropping_unseen_children_from_head_recomputes_the_expansions_holding_them(self):
         concept = ConceptFactory()
@@ -1471,7 +1540,7 @@ class ExpansionHealthStorageTest(OCLTestCase):
         expansion = Expansion.objects.get(id=self.expansion.id)
         expansion.add_references([reference], index=False)
         expansion.mark_health_out_of_date()
-        self.assertEqual([reason['code'] for reason in self.stored()[0]['reasons']], ['unresolved_references'])
+        self.assertEqual([reason['code'] for reason in self.stored()[0]['reasons']], ['repository_not_found'])
 
         self.collection.delete_references([expression])
 
@@ -1914,7 +1983,7 @@ class ExpansionHealthVisibilityTest(OCLAPITestCase):
         self.assertEqual(count_queries(expansions_url), one_expansion)
         self.assertEqual(count_queries(self.collection.uri + 'versions/'), one_version)
 
-    def test_a_hidden_value_set_s_unresolved_entry_counts_as_unresolved(self):
+    def test_a_hidden_value_set_s_unresolved_entry_counts_as_a_repository_not_found(self):
         """A build records an entry for an unexpanded value set; to a reader who can't view it, it's not found"""
         reference = self.collection.references.get(valueset=[self.private_release.uri])
         Expansion.objects.filter(id=self.expansion.id).update(unresolved_repo_versions=[{
@@ -1930,7 +1999,7 @@ class ExpansionHealthVisibilityTest(OCLAPITestCase):
                 if can_view:
                     self.assertEqual(codes, {'value_set_without_expansion': 1})
                 else:
-                    self.assertEqual(codes, {'unresolved_references': 1})
+                    self.assertEqual(codes, {'repository_not_found': 1})
                     self.assertNotIn('reason', data['unresolved_repo_versions'][0])
 
     def test_an_entry_is_shown_only_to_a_reader_who_can_view_every_version_the_build_recorded_for_it(self):
@@ -1957,7 +2026,7 @@ class ExpansionHealthVisibilityTest(OCLAPITestCase):
             with self.subTest(reader=get(reader, 'username', 'anonymous')):
                 data = self.get(self.expansion.uri, reader)
                 self.assertEqual(
-                    self.reason_count(data['health'], 'unresolved_references'), 0 if can_view else 1)
+                    self.reason_count(data['health'], 'repository_not_found'), 0 if can_view else 1)
                 # counted once: not also under the one resolved version an outsider can view
                 self.assertEqual(self.reason_count(data['health']), 2 if can_view else 0)
                 self.assertEqual('reason' in data['unresolved_repo_versions'][0], can_view)
@@ -2137,12 +2206,12 @@ class ExpansionHealthOwnerOrgReleaseTest(OCLAPITestCase):
 
     @patch('core.common.models.delete_s3_objects', Mock())
     @patch('core.common.tasks.export_collection')
-    def test_a_locked_seed_names_a_private_release_in_its_parameters_only_to_readers_who_can_view_it(self, _):
+    def test_parameters_from_head_name_a_private_release_only_to_readers_who_can_view_it(self, _):
         self.org.members.add(self.owner)
         self.expansion.evaluated_source_versions.add(self.release)
         collection_v1 = UserCollectionFactory(
             user=self.owner, mnemonic=self.collection.mnemonic, version='v1', released=True)
-        self.assertTrue(collection_v1.seed_from_head_expansion(index=False))
+        collection_v1.cascade_children_to_expansion(expansion_data=parameters_from_head(collection_v1), index=False)
         expansion = collection_v1.expansions.get()
         entry = f'{self.release.versioned_object_url}|{self.release.version}'
         self.assertIn(entry, expansion.parameters['system-version'])
@@ -2180,6 +2249,14 @@ class ExpansionHealthOwnerOrgReleaseTest(OCLAPITestCase):
             f'{source_uri}|v1', f'{value_set.uri}|v1', self.release.uri, f'{canonical}|v1', value_set_release.uri]
 
         self.assert_parameters_shown(self.expansion, self.collection, private, [public.uri])
+
+        # the version a wildcard reference keeps (wildcard-system-version), as the only parameter naming it
+        parameters = self.expansion.parameters
+        Expansion.objects.filter(id=self.expansion.id).update(
+            parameters={'wildcard-system-version': f'{canonical}|v1,{public.uri}'})
+        self.expansion.refresh_from_db()
+        self.assert_parameters_shown(self.expansion, self.collection, [f'{canonical}|v1'], [public.uri])
+        Expansion.objects.filter(id=self.expansion.id).update(parameters=parameters)
 
         # gone, its entries no longer resolve: still named only to whom may know it
         self.release.delete()

@@ -1,3 +1,4 @@
+import datetime
 import io
 import json
 import os
@@ -5,6 +6,7 @@ import time
 import zipfile
 
 import boto3
+from botocore.exceptions import EndpointConnectionError
 from moto import mock_aws
 
 from celery.states import FAILURE, REVOKED, SUCCESS
@@ -51,6 +53,8 @@ from core.services.storages.cloud.aws import S3
 from core.tasks.models import Task
 from core.users.models import UserProfile
 from core.users.tests.factories import UserProfileFactory
+
+EXPORTED_AT = datetime.datetime(2026, 12, 7, 15, 4, 5, tzinfo=datetime.timezone.utc)
 
 
 class SourceListViewTest(OCLAPITestCase):
@@ -1208,6 +1212,7 @@ class SourceVersionExportViewTest(OCLAPITestCase):
         s3_has_path_mock.assert_any_call(
             "users/username/sources/source1/v1.", key_pattern=SOURCE_EXPORT_KEY_PATTERN)
 
+    @patch('core.services.storages.cloud.aws.S3.last_modified', Mock(return_value=EXPORTED_AT))
     @patch('core.services.storages.cloud.aws.S3.url_for')
     @patch('core.services.storages.cloud.aws.S3.exists')
     def test_get_302_head(self, s3_exists_mock, s3_url_for_mock):
@@ -1225,9 +1230,10 @@ class SourceVersionExportViewTest(OCLAPITestCase):
         s3_exists_mock.assert_any_call(f"users/username/sources/source1/HEAD.{self.HEAD_updated_at}.zip")
         s3_url_for_mock.assert_called_once_with(
             f"users/username/sources/source1/HEAD.{self.HEAD_updated_at}.zip",
-            filename=f"users_username_sources_source1_HEAD_{self.HEAD_updated_at}.zip"
+            filename="users_username_sources_source1_HEAD_2026-12-07_150405.zip"
         )
 
+    @patch('core.services.storages.cloud.aws.S3.last_modified', Mock(return_value=EXPORTED_AT))
     @patch('core.services.storages.cloud.aws.S3.url_for')
     @patch('core.services.storages.cloud.aws.S3.get_last_key_from_path')
     @patch('core.services.storages.cloud.aws.S3.has_path')
@@ -1251,14 +1257,38 @@ class SourceVersionExportViewTest(OCLAPITestCase):
             "users/username/sources/source1/v1.", key_pattern=SOURCE_EXPORT_KEY_PATTERN)
         s3_url_for_mock.assert_called_once_with(
             f'users/username/sources/source1/v1.{self.v1_updated_at}.zip',
-            filename=f'users_username_sources_source1_v1_{self.v1_updated_at}.zip'
+            filename='users_username_sources_source1_v1_2026-12-07_150405.zip'
         )
         self.assertIn(
             f'INFO:oclapi:Export users/username/sources/source1/v1.{self.v1_updated_at}.zip downloads as '
-            f'users_username_sources_source1_v1_{self.v1_updated_at}.zip',
+            'users_username_sources_source1_v1_2026-12-07_150405.zip',
             logs.output
         )
 
+    @patch('core.services.storages.cloud.aws.S3.url_for')
+    @patch('core.services.storages.cloud.aws.S3.exists')
+    def test_get_302_head_when_export_time_cant_be_read(self, s3_exists_mock, s3_url_for_mock):
+        s3_exists_mock.return_value = True
+        s3_url_for_mock.return_value = 'https://signed.example/head.zip'
+        s3_object = Mock()
+        type(s3_object).last_modified = PropertyMock(side_effect=EndpointConnectionError(endpoint_url='https://s3'))
+
+        with patch('core.services.storages.cloud.aws.S3._S3__resource',
+                   Mock(return_value=Mock(Object=Mock(return_value=s3_object)))):
+            response = self.client.get(
+                self.source.uri + 'HEAD/export/',
+                HTTP_AUTHORIZATION='Token ' + self.token,
+                format='json'
+            )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response['Location'], 'https://signed.example/head.zip')
+        s3_url_for_mock.assert_called_once_with(
+            f"users/username/sources/source1/HEAD.{self.HEAD_updated_at}.zip",
+            filename="users_username_sources_source1_HEAD.zip"
+        )
+
+    @patch('core.services.storages.cloud.aws.S3.last_modified', Mock(return_value=EXPORTED_AT))
     @patch('core.services.storages.cloud.aws.S3.url_for')
     @patch('core.services.storages.cloud.aws.S3.exists')
     def test_get_500_head_when_signed_url_generation_fails(self, s3_exists_mock, s3_url_for_mock):
@@ -1276,7 +1306,7 @@ class SourceVersionExportViewTest(OCLAPITestCase):
         s3_exists_mock.assert_any_call(f"users/username/sources/source1/HEAD.{self.HEAD_updated_at}.zip")
         s3_url_for_mock.assert_called_once_with(
             f"users/username/sources/source1/HEAD.{self.HEAD_updated_at}.zip",
-            filename=f"users_username_sources_source1_HEAD_{self.HEAD_updated_at}.zip"
+            filename="users_username_sources_source1_HEAD_2026-12-07_150405.zip"
         )
 
     @patch('core.sources.models.Source.is_exporting', new_callable=PropertyMock)
@@ -3145,6 +3175,75 @@ class SourceVersionsChangelogOutputViewTest(OCLAPITestCase):
                 retired_mapping = response.data['mappings']['changed_retired']['mapping-retired']
                 self.assertEqual(retired_mapping['external_id'], data['mapping_retired_v2'].external_id)
 
+    def test_a_summary_keeps_the_counts_and_the_first_rows_without_changing_what_is_saved(self):
+        data = self._build_changelog_output_fixture()
+        token = data['source'].created_by.get_token()
+        extra = [ConceptFactory(parent=data['source'], mnemonic=f'extra{i}') for i in range(3)]
+        data['source_v2'].concepts.add(*extra)
+        for concept in extra:
+            concept.set_checksums()
+
+        def post(query):
+            return self.client.post(
+                f'/sources/$changelog/?inline=true&verbosity=4{query}',
+                {'version1': data['source_v1'].uri, 'version2': data['source_v2'].uri},
+                HTTP_AUTHORIZATION=f'Token {token}', format='json')
+
+        summary = post('&summary=1').data  # the first request is the one that saves the changelog
+        full = post('').data
+
+        self.assertNotIn('summary', full['meta'])
+        self.assertEqual(len(full['concepts']['new']), 3)
+        counts = summary['meta']['summary']
+        self.assertEqual(counts['limit'], 1)
+        for resource in ('concepts', 'mappings'):
+            self.assertEqual(
+                counts[resource], {section: len(rows) for section, rows in full[resource].items()})
+            for section, rows in summary[resource].items():
+                self.assertEqual(list(rows), sorted(full[resource][section])[:1])
+        self.assertEqual(list(summary['concepts']['new']), ['extra0'])
+        self.assertEqual(post('&summary=not-a-number').data, full)
+        self.assertEqual(post('&summary=0').data, full)
+        self.assertEqual(post('&summary=1&output=').data['meta']['summary']['limit'], 1)
+
+    def test_a_task_without_a_summary_gets_the_arguments_it_always_did(self):
+        data = self._build_changelog_output_fixture()
+        token = data['source'].created_by.get_token()
+
+        with patch('core.tasks.mixins.TaskMixin.perform_task', return_value={}) as perform_task:
+            for query, extra_args in (('', ()), ('&summary=2', (False, 2))):
+                self.client.post(
+                    f'/sources/$changelog/?inline=true&verbosity=4{query}',
+                    {'version1': data['source_v1'].uri, 'version2': data['source_v2'].uri},
+                    HTTP_AUTHORIZATION=f'Token {token}', format='json')
+                self.assertEqual(
+                    perform_task.call_args.args[1],
+                    (data['source_v1'].uri, data['source_v2'].uri, True, 4, 'json') + extra_args)
+
+    def test_a_summary_too_big_to_be_a_number_is_no_summary(self):
+        data = self._build_changelog_output_fixture()
+        token = data['source'].created_by.get_token()
+        body = '{"version1": "%s", "version2": "%s", "summary": 1e999}' % (  # pylint: disable=consider-using-f-string
+            data['source_v1'].uri, data['source_v2'].uri)
+
+        response = self.client.post(
+            '/sources/$changelog/?inline=true', body, content_type='application/json',
+            HTTP_AUTHORIZATION=f'Token {token}')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn('summary', response.data['meta'])
+
+    def test_a_summary_is_not_asked_of_markdown_output(self):
+        data = self._build_changelog_output_fixture()
+        token = data['source'].created_by.get_token()
+
+        response = self.client.post(
+            '/sources/$changelog/?inline=true&output=markdown&summary=1',
+            {'version1': data['source_v1'].uri, 'version2': data['source_v2'].uri},
+            HTTP_AUTHORIZATION=f'Token {token}', format='json')
+
+        self.assertEqual(set(response.data.keys()), {'markdown'})
+
     def test_markdown_output_for_all_verbosity_levels(self):
         data = self._build_changelog_output_fixture()
         token = data['source'].created_by.get_token()
@@ -3798,7 +3897,7 @@ class SourceReleaseWhileSeedingTest(OCLAPITestCase):
             members = Concept.sources.through.objects.filter(source_id=self.version.id).count()
             writes.append((version.id, partial_doc, exclude_members_of, members))
             # recorded first, so a worker that picks up this write can't read the stage from before it
-            self.assertEqual(Task.objects.get(id=self.seed_task.id).summary, {SEED_STAGE: SEED_RELEASE_INDEXED})
+            self.assertEqual(Task.objects.get(id=self.seed_task.id).summary.get(SEED_STAGE), SEED_RELEASE_INDEXED)
 
         with patch.object(Source, 'index_children_async', autospec=True, side_effect=record):
             self.set_released()

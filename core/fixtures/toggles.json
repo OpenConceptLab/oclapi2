@@ -130,7 +130,7 @@
       "demo": false,
       "staging": true,
       "who_staging": false,
-      "production": false
+      "production": true
     }
   }
 ]

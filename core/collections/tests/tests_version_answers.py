@@ -257,10 +257,13 @@ class DefaultValueSetVersionPreviewTest(VersionAnswersTestCase):
         self.add(system=self.source.uri, valueset=[VALUE_SET])
         self.assertEqual(self.members(), {'code1'})
 
-    def test_without_the_rules_its_latest_release(self):
+    def test_without_the_rules_the_version_given_too(self):
+        """A build applies default-valueset-version under OCL's rules too, so the preview does"""
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
         self.give(**{'default-valueset-version': f'{VALUE_SET}|1.0.0'})
-        self.assertEqual(self.preview(), {'code2'})
+        self.assertEqual(self.preview(), {'code1'})
+        self.add(system=self.source.uri, valueset=[VALUE_SET])
+        self.assertEqual(self.members(), {'code1'})
 
 
 class TransformTest(VersionAnswersTestCase):
@@ -294,7 +297,8 @@ class TransformTest(VersionAnswersTestCase):
     def test_without_the_rules(self):
         set_toggle(EXPANSION_FHIR_RULES_TOGGLE, False)
         self.give(**FORCED)
-        self.assertEqual({code for code, _ in self.add_transformed()}, {'code1', 'code2', 'code3'})  # as at HEAD
+        # the version it names, 1.2.0, where code2 isn't (its mapping is in 1.0.0 only)
+        self.assertEqual({code for code, _ in self.add_transformed()}, {'code1', 'code3'})
 
 
 class ConversionPreviewTest(VersionAnswersTestCase):

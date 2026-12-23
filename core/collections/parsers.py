@@ -102,12 +102,16 @@ class CollectionReferenceParser(CollectionReferenceAbstractParser):
                 # under a lock, generated as a dict cascade is (generate_references), so both resolve within it
                 collection_reference.cascade = self.cascade
             elif should_cascade_now and collection_reference.code:
-                uris = collection_reference.get_related_uris()
+                # in a collection, one that will be generated (generate_references) names what it reaches itself, as the
+                # release holds them: the addresses read here would only add a second, HEAD's, for a renamed resource
+                will_generate = bool(self.collection) and collection_reference.should_generate_multiple_references()
+                uris = [] if will_generate else collection_reference.get_related_uris()
                 for uri in uris:
                     existing_uris = [collection_reference.expression, drop_version(collection_reference.expression)]
                     if uri not in existing_uris and drop_version(uri) not in existing_uris:
                         parser = CollectionReferenceExpressionStringParser(
                             uri, self.transform, evaluation=self.evaluation)
+                        parser.include = collection_reference.include
                         parser.parse()
                         _reference = parser.to_reference_structure()[0]
                         _reference['valueset'] = self.get_formatted_valueset(_reference.get('valueset'))
@@ -192,6 +196,7 @@ class CollectionReferenceExpandedStructureParser(CollectionReferenceAbstractPars
             if not code and not system and not system_version and not valueset and 'expression' in expression:
                 parser = CollectionReferenceExpressionStringParser(
                     expression['expression'], self.transform, self.cascade, self.user, evaluation=self.evaluation)
+                parser.include = self.get_include_value(expression)
                 parser.parse()
                 parser.to_reference_structure()
                 self.references += parser.references
@@ -263,12 +268,14 @@ class CollectionReferenceSourceAllExpressionParser(CollectionReferenceAbstractPa
 
     def parse(self):
         self.set_expression_string()
-        if self.expression.get('concepts') == ALL:
-            self.parsers.append(CollectionReferenceExpressionStringParser(
-                self.expression_str + 'concepts/', self.transform, self.cascade, self.user, evaluation=self.evaluation))
-        if self.expression.get('mappings') == ALL:
-            self.parsers.append(CollectionReferenceExpressionStringParser(
-                self.expression_str + 'mappings/', self.transform, self.cascade, self.user, evaluation=self.evaluation))
+        include = self.get_include_value(self.expression)
+        for attr in ['concepts', 'mappings']:
+            if self.expression.get(attr) == ALL:
+                parser = CollectionReferenceExpressionStringParser(
+                    self.expression_str + attr + '/', self.transform, self.cascade, self.user,
+                    evaluation=self.evaluation)
+                parser.include = include
+                self.parsers.append(parser)
         for parser in self.parsers:
             parser.parse()
 
@@ -279,6 +286,7 @@ class CollectionReferenceExpressionStringParser(CollectionReferenceAbstractParse
     2. This only works for OCL relative uris
     3. Accepts only string expressions
     """
+    MEMBER_TYPES = {CONCEPT_REFERENCE_TYPE: 'concept', MAPPING_REFERENCE_TYPE: 'mapping'}
 
     def __init__(self, expression, transform=None, cascade=None, user=None, evaluation=None):  # pylint: disable=too-many-arguments
         super().__init__(expression, transform, cascade, user, evaluation=evaluation)
@@ -377,11 +385,30 @@ class CollectionReferenceExpressionStringParser(CollectionReferenceAbstractParse
     def check_unknown_expression(self):
         self.is_unknown = not self.kwargs
 
-    def resolve_expression(self):
+    @staticmethod
+    def resolve_path(path):
         try:
-            self.kwargs = resolve(self.expression.split('?')[0]).kwargs
+            return resolve(path)
         except:  # pylint: disable=bare-except
-            self.kwargs = False
+            return None
+
+    def resolve_expression(self):
+        path = self.expression.split('?')[0]
+        match = self.resolve_path(path)
+        self.kwargs = match.kwargs if match else False
+        if self.kwargs:
+            self.read_member_named_as_a_route(path)
+
+    def read_member_named_as_a_route(self, path):
+        """An id that is also a route's last part (indexes, cache, lookup...) resolves to that route, with no id:
+        in an address under a repo's concepts or mappings, the last part is the id"""
+        parts = path.rstrip('/').rsplit('/', 2)
+        member = self.MEMBER_TYPES.get(parts[1]) if len(parts) == 3 else None
+        if not member or member in self.kwargs:
+            return
+        list_match = self.resolve_path(f'{parts[0]}/{parts[1]}/')
+        if list_match and list_match.url_name == f'{member}-list':
+            self.kwargs = {**list_match.kwargs, member: parts[2]}
 
     def parse(self):
         self.resolve_expression()
