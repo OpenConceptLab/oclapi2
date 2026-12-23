@@ -890,6 +890,9 @@ class ConceptTest(OCLTestCase):
                 [{'index': 0, 'score': 0.5}, {'index': True, 'score': 0.5}],
                 [{'index': 0, 'score': 0.5}, {'index': 1, 'score': float('inf')}],
                 [{'index': 0, 'score': 0.5}, {'index': 1, 'score': float('nan')}],
+                [{'index': 0, 'score': 0.5}, {'index': 1, 'score': 3.2}],
+                [{'index': 0, 'score': 0.5}, {'index': 1, 'score': -0.1}],
+                [{'index': 0, 'score': 0.5}, {'index': 1, 'score': 10 ** 400}],
                 [{'index': 0, 'score': 0.5}, {'index': 1, 'score': '0.5'}],
                 [{'index': 0, 'score': 0.5}, {'index': 1, 'score': True}],
                 [{'index': 0, 'score': 0.5}, {'index': 1}],
@@ -1047,16 +1050,18 @@ class ConceptTest(OCLTestCase):
                 self.assertEqual(len(received), 2)
                 self.assertIsNone(RerankEndpointStatus.local_down_until)
 
+    @patch.object(Reranker, 'DOWN_AFTER_TIMEOUT_SECONDS', 0.1)
     @patch.object(Reranker, '_get_encoder_state')
     def test_reranker_lets_one_request_retry_the_endpoint_when_its_retry_time_comes(self, get_encoder_state_mock):
         get_encoder_state_mock.return_value = self._encoder_state(0.6)
         healthy = threading.Event()
+        hang = self._hang()
 
         def answer(handler, payload):
             if healthy.is_set():
                 self._score_texts_by({'A': 0.9})(handler, payload)
             else:
-                self._fail(503)(handler, payload)
+                hang(handler, payload)
         url, received = self._start_rerank_endpoint(answer)
 
         with self._endpoint_settings(url, RERANKER_SERVICE_RETRY_SECONDS=0.2):
@@ -1064,7 +1069,7 @@ class ConceptTest(OCLTestCase):
             self.assertEqual(self._rank_with_endpoint()[0], [0.6])
             self.assertEqual(len(received), 0)
 
-            time.sleep(0.25)  # retry time: the one request that retries it gets a 503, so it's skipped again
+            time.sleep(0.25)  # retry time: the one request that retries it hangs, so it's skipped again
             self.assertEqual(RerankEndpointStatus.check(probe_seconds=5)[0], RerankEndpointStatus.PROBE)
             self.assertEqual(RerankEndpointStatus.check(probe_seconds=5)[0], RerankEndpointStatus.DOWN)
             RerankEndpointStatus.local_probe_until = 0.0  # as if that probe were abandoned and its claim ran out
@@ -1079,6 +1084,52 @@ class ConceptTest(OCLTestCase):
             self.assertIsNone(RerankEndpointStatus.local_down_until)
             self.assertEqual(self._rank_with_endpoint()[0], [0.9])
             self.assertEqual(len(received), 3)
+
+    @patch.object(Reranker, 'DOWN_AFTER_TIMEOUT_SECONDS', 0.5)
+    @patch.object(Reranker, '_get_encoder_state')
+    def test_reranker_retry_that_times_out_starts_a_new_cooldown_in_redis(self, get_encoder_state_mock):
+        get_encoder_state_mock.return_value = self._encoder_state(0.6)
+        url, received = self._start_rerank_endpoint(self._hang())
+        client = fakeredis.FakeRedis()
+        client.set(RerankEndpointStatus.DOWN_KEY, repr(time.time() - 1))  # its retry time has come
+
+        with patch.object(RerankEndpointStatus, '_get_shared_client', return_value=client), \
+                self._endpoint_settings(url, RERANKER_SERVICE_RETRY_SECONDS=30):
+            self.assertEqual(self._rank_with_endpoint(budget_seconds=1)[0], [0.6])  # the claim is in whole seconds
+            self.assertEqual(len(received), 1)
+            self.assertGreater(float(client.get(RerankEndpointStatus.DOWN_KEY)), time.time() + 25)
+
+            scores, seconds = self._rank_with_endpoint(budget_seconds=1)
+            self.assertEqual(scores, [0.6])
+            self.assertLess(seconds, 0.5)
+            self.assertEqual(len(received), 1)
+
+    @patch.object(Reranker, '_get_encoder_state')
+    def test_reranker_doesnt_skip_an_endpoint_that_answers_an_error_or_drops_a_connection(
+            self, get_encoder_state_mock):
+        get_encoder_state_mock.return_value = self._encoder_state(0.6)
+
+        def drop(*_):
+            """Closes the connection without answering."""
+        for name, answer in [('503', self._fail(503)), ('413', self._fail(413)), ('dropped', drop)]:
+            for retrying in [False, True]:
+                url, received = self._start_rerank_endpoint(answer)
+                RerankEndpointStatus.reset()
+                if retrying:
+                    RerankEndpointStatus.local_down_until = time.time() - 1
+                with self.subTest(answer=name, retrying=retrying), self._endpoint_settings(url):
+                    self.assertEqual(self._rank_with_endpoint(budget_seconds=5)[0], [0.6])
+                    self.assertEqual(len(received), 1)
+                    self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), (RerankEndpointStatus.UP, None))
+
+    @patch.object(Reranker, '_get_encoder_state')
+    def test_reranker_skips_an_endpoint_it_cant_connect_to(self, get_encoder_state_mock):
+        get_encoder_state_mock.return_value = self._encoder_state(0.6)
+        with socket.socket() as unused:
+            unused.bind(('127.0.0.1', 0))  # bound but not listening, so connections are refused
+            with self._endpoint_settings(f'http://127.0.0.1:{unused.getsockname()[1]}'):
+                self.assertEqual(self._rank_with_endpoint(budget_seconds=5)[0], [0.6])
+        self.assertEqual(RerankEndpointStatus.check(probe_seconds=5), (RerankEndpointStatus.DOWN, None))
 
     def test_rerank_endpoint_status_is_shared_through_redis(self):
         client = fakeredis.FakeRedis()
@@ -1118,6 +1169,7 @@ class ConceptTest(OCLTestCase):
 
                 # nor does its failure shorten or replace that newer cooldown
                 RerankEndpointStatus.mark_down(stale_probe)
+                time.sleep(0.06)  # past the cooldown the stale failure would have set
                 self.assertEqual(RerankEndpointStatus.check(probe_seconds=5)[0], RerankEndpointStatus.DOWN)
 
     def test_rerank_endpoint_probe_isnt_claimed_from_a_stale_read(self):
@@ -1168,14 +1220,16 @@ class ConceptTest(OCLTestCase):
             else:
                 time.sleep(0.35)
                 self._score_texts_by({'A': 0.9, 'B': 0.8})(handler, payload)
-        url, received = self._start_rerank_endpoint(answer)
+        for retrying in [False, True]:
+            url, received = self._start_rerank_endpoint(answer)
+            RerankEndpointStatus.local_down_until = time.time() - 1 if retrying else None
+            with self.subTest(retrying=retrying), self._endpoint_settings(
+                    url, RERANKER_SERVICE_BATCH_SIZE=1, RERANKER_SERVICE_RETRY_SECONDS=30):
+                Reranker(budget=RerankBudget(seconds=1.0)).rerank(  # C starts at ~0.7 s, with ~0.3 s left
+                    hits=[{'name': 'A'}, {'name': 'B'}, {'name': 'C'}], txt='a')
 
-        with self._endpoint_settings(url, RERANKER_SERVICE_BATCH_SIZE=1, RERANKER_SERVICE_RETRY_SECONDS=30):
-            Reranker(budget=RerankBudget(seconds=1.0)).rerank(  # C starts at ~0.7 s, with ~0.3 s left
-                hits=[{'name': 'A'}, {'name': 'B'}, {'name': 'C'}], txt='a')
-
-        self.assertEqual(len(received), 3)
-        self.assertIsNone(RerankEndpointStatus.local_down_until)
+                self.assertEqual(len(received), 3)
+                self.assertIsNone(RerankEndpointStatus.local_down_until)
 
     def test_reranker_describes_an_endpoint_error_without_its_text(self):
         error = aiohttp.ClientResponseError(Mock(), (), status=401, message='Bearer secret was rejected')
@@ -1206,7 +1260,8 @@ class ConceptTest(OCLTestCase):
         for url, token in [
                 ('https://abc.endpoints.huggingface.cloud/rerank', ''), ('abc.endpoints.huggingface.cloud', ''),
                 ('ftp://reranker', ''), ('http://abc.endpoints.huggingface.cloud', 'secret'),
-                ('https://example.org/proxy?region=us', ''), ('https://example.org/proxy#rerank', '')]:
+                ('https://example.org/proxy?region=us', ''), ('https://example.org/proxy#rerank', ''),
+                ('https://example.org/?', ''), ('https://example.org/proxy#', '')]:
             with self.assertRaises(ImproperlyConfigured):
                 get_reranker_service_url(url, token)
 

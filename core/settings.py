@@ -101,7 +101,7 @@ def get_reranker_service_url(url, token):
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ('http', 'https') or not parsed.hostname:
         raise ImproperlyConfigured(f'RERANKER_SERVICE_URL must be an http(s) URL, not {url!r}.')
-    if parsed.query or parsed.fragment or parsed.params:
+    if '?' in url or '#' in url or parsed.params:  # even a bare one, which parses as empty
         raise ImproperlyConfigured('RERANKER_SERVICE_URL is a base URL: no query string or fragment.')
     if parsed.path.endswith('/rerank'):
         raise ImproperlyConfigured('RERANKER_SERVICE_URL is the base URL: leave out /rerank, which is added to it.')
@@ -784,17 +784,18 @@ RERANKER_SIGMOID_MODEL_PREFIXES = [
     if value.strip()
 ]
 # The reranker model: the one the rerank endpoint serves, or loaded in-process (unless NO_ENCODER) when there's none
-ENCODER_MODEL_NAME = os.environ.get('RERANKER_MODEL_NAME', 'BAAI/bge-reranker-v2-m3')
+ENCODER_MODEL_NAME = (os.environ.get('RERANKER_MODEL_NAME') or '').strip() or 'BAAI/bge-reranker-v2-m3'
 ENCODER = None
 # A rerank endpoint's base URL (no /rerank) in the TEI format, e.g. a Hugging Face Inference Endpoint; unset reranks
 # in-process. TEI truncates at the model's limit, in-process at 128 tokens, so scores match only on shorter texts.
-RERANKER_SERVICE_TOKEN = os.environ.get('RERANKER_SERVICE_TOKEN', '')
+RERANKER_SERVICE_TOKEN = os.environ.get('RERANKER_SERVICE_TOKEN', '').strip()
 RERANKER_SERVICE_URL = get_reranker_service_url(os.environ.get('RERANKER_SERVICE_URL'), RERANKER_SERVICE_TOKEN)
 # An API request's time for the rerank endpoint, across its batches and rows, before it stops calling it
 RERANKER_SERVICE_BUDGET_SECONDS = get_positive_number_from_env('RERANKER_SERVICE_BUDGET_SECONDS', 20.0)
 # Texts per endpoint request; TEI refuses more than its --max-client-batch-size (32 by default)
 RERANKER_SERVICE_BATCH_SIZE = get_positive_number_from_env('RERANKER_SERVICE_BATCH_SIZE', 32, int)
-# After the endpoint times out or can't be reached, requests skip it this long, then one request tries it again
+# After the endpoint hangs or can't be reached, requests skip it this long, then one request tries it again. Keep it
+# above the budget, or a call from before an outage can time out after a retry succeeded and start another skip.
 RERANKER_SERVICE_RETRY_SECONDS = get_positive_number_from_env('RERANKER_SERVICE_RETRY_SECONDS', 30.0)
 # The model concept vectors are encoded with. Each concept doc records it, and a vector is only reused while it's
 # unchanged (OpenConceptLab/ocl_online#247), so it's set even where the model isn't loaded.

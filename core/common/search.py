@@ -538,7 +538,7 @@ class RerankScoreCache:
 
 class RerankEndpointStatus:
     """
-    Whether the rerank endpoint is down. After it times out or can't be reached, requests skip it for
+    Whether the rerank endpoint is down. After it hangs or can't be reached, requests skip it for
     RERANKER_SERVICE_RETRY_SECONDS, then one request, the probe, tries it again. Shared through Redis; a cooldown
     Redis couldn't record is kept in this process until it ends. A probe's outcome applies only to the cooldown it
     claimed, so a stale probe never clears a newer one.
@@ -546,6 +546,8 @@ class RerankEndpointStatus:
     UP, DOWN, PROBE = 'up', 'down', 'probe'
     DOWN_KEY = 'rerank_endpoint:down_until'
     PROBE_KEY = 'rerank_endpoint:probe'
+    # a probe's claim outlives the probe's own timeout by this much, so its outcome still counts
+    CLAIM_MARGIN_SECONDS = 10
     local_down_until = None
     local_probe_token = None
     local_probe_until = 0.0
@@ -594,7 +596,7 @@ class RerankEndpointStatus:
 
     @classmethod
     def mark_up(cls, probe):
-        """A probe succeeded: use it again, unless the cooldown it claimed has since been replaced."""
+        """The endpoint isn't hung after all: use it again, unless the cooldown it claimed has since been replaced."""
         if probe[0] == 'shared':
             client = cls._get_shared_client()
             if client is not None and not refuse('cache write', 'rerank endpoint status'):
@@ -629,7 +631,8 @@ class RerankEndpointStatus:
         token = uuid.uuid4().hex
         claimed = cls._apply_shared(
             client, ('shared', observed, None),
-            lambda pipeline: pipeline.set(cls.PROBE_KEY, token, ex=max(1, math.ceil(probe_seconds))))
+            lambda pipeline: pipeline.set(
+                cls.PROBE_KEY, token, ex=math.ceil(probe_seconds) + cls.CLAIM_MARGIN_SECONDS))
         return (cls.PROBE, ('shared', observed, token)) if claimed else (cls.DOWN, None)
 
     @classmethod
@@ -662,7 +665,8 @@ class RerankEndpointStatus:
             if now < cls.local_down_until or (cls.local_probe_token is not None and now < cls.local_probe_until):
                 return cls.DOWN, None
             token = uuid.uuid4().hex
-            cls.local_probe_token, cls.local_probe_until = token, now + probe_seconds
+            cls.local_probe_token = token
+            cls.local_probe_until = now + probe_seconds + cls.CLAIM_MARGIN_SECONDS
             return cls.PROBE, ('local', cls.local_down_until, token)
 
     @classmethod
@@ -856,15 +860,14 @@ class Reranker:
         self.call_started_at = started_at
         try:
             answers = asyncio.run(self._fetch_from_service(txt, batches, remaining))
-        except (TimeoutError, aiohttp.ClientConnectionError) as ex:
+        except Exception as ex:
             # a timeout counts only if the unanswered call itself had long enough, not just the request
-            if probe or not isinstance(ex, TimeoutError) or \
-                    time.monotonic() - self.call_started_at >= self.DOWN_AFTER_TIMEOUT_SECONDS:
+            hung = isinstance(ex, TimeoutError) and \
+                time.monotonic() - self.call_started_at >= self.DOWN_AFTER_TIMEOUT_SECONDS
+            if hung or isinstance(ex, aiohttp.ClientConnectorError):
                 RerankEndpointStatus.mark_down(probe)
-            raise
-        except Exception:
-            if probe:  # its retry failed some other way: skip it again
-                RerankEndpointStatus.mark_down(probe)
+            elif probe:  # an error answer, a dropped connection or a short last batch: it isn't hung
+                RerankEndpointStatus.mark_up(probe)
             raise
         finally:
             self.budget.spend(time.monotonic() - started_at)
@@ -880,7 +883,7 @@ class Reranker:
 
     @staticmethod
     def _read_batch_scores(answer, size):
-        """A batch's scores in the order of its texts, or ValueError unless each text has one finite score."""
+        """A batch's scores in the order of its texts, or ValueError unless each text has one score from 0 to 1."""
         if not isinstance(answer, list) or len(answer) != size:
             raise ValueError('The rerank endpoint did not score every text.')
         scores = [None] * size
@@ -888,7 +891,7 @@ class Reranker:
             index, score = get(item, 'index'), get(item, 'score')
             if type(index) is not int or not 0 <= index < size or scores[index] is not None:  # pylint: disable=unidiomatic-typecheck
                 raise ValueError('The rerank endpoint answered with an invalid index.')
-            if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
+            if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 1:
                 raise ValueError('The rerank endpoint answered with an invalid score.')
             scores[index] = float(score)
         return scores
