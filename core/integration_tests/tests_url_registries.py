@@ -266,13 +266,17 @@ class URLRegistriesViewTest(OCLAPITestCase):
         self.assertEqual(response.data[0]['id'], user_registry.id)
 
         response = self.client.get(user_registry.owner.uri + 'orgs/url-registry/')
+        self.assertEqual(response.status_code, 401)
+
+        headers = {'HTTP_AUTHORIZATION': f"Token {user_registry.user.get_token()}"}
+        response = self.client.get(user_registry.owner.uri + 'orgs/url-registry/', **headers)
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(response.data), 0)
 
         org_registry.organization.members.add(user_registry.user)
 
-        response = self.client.get(user_registry.owner.uri + 'orgs/url-registry/')
+        response = self.client.get(user_registry.owner.uri + 'orgs/url-registry/', **headers)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(response.data), 1)
         self.assertEqual(response.data[0]['name'], 'org')

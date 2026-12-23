@@ -87,6 +87,7 @@ from core.common.tasks import convert_references
 from core.tasks.serializers import TaskBriefSerializer
 from core.toggles.models import Toggle
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
+from core.users.models import UserProfile
 
 logger = logging.getLogger('oclapi')
 
@@ -1656,6 +1657,13 @@ class ReferenceExpressionResolveView(APIView):
         namespace = self.request.query_params.get('namespace')
         return namespace if namespace and Toggle.get(URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE) else None
 
+    def get_registry_entry_url(self, entry):
+        """An org's registry entry is named only to those its registry answers: see URLRegistryBaseView.initial"""
+        org = get(entry, 'organization')
+        if org and not (org.is_active and UserProfile.can_user_view(self.request.user, org)):
+            return None
+        return get(entry, 'relative_uri')
+
     def get_results(self):
         data = self.request.data
         if not isinstance(data, list):
@@ -1671,7 +1679,7 @@ class ReferenceExpressionResolveView(APIView):
                     **ReferenceExpressionResolveSerializer(instance).data,
                     'request': expression,
                     'resolution_url': instance.resolution_url,
-                    'url_registry_entry': get(registry_entry, 'relative_uri')
+                    'url_registry_entry': self.get_registry_entry_url(registry_entry)
                 }
                 if instance.id and not instance.has_view_access(self.request.user):
                     result['resolved'] = False  # a repo the requester can't view is reported as unresolved
