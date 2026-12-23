@@ -499,21 +499,22 @@ class CollectionReferencesView(
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
-        expressions_field = 'references' if request.data.get('references') else 'expressions'
-        expressions = request.data.get(expressions_field)
-        reference_ids = request.data.get("ids")
-        if not expressions and not reference_ids:
-            return Response(status=status.HTTP_400_BAD_REQUEST)
-
+        # every field sent is checked, an empty one too, so nothing is deleted unless all of them are valid
         errors = {}
-        if expressions and expressions != ALL and not (
-                isinstance(expressions, list) and all(isinstance(expression, str) for expression in expressions)):
-            errors[expressions_field] = [f'a list of expressions, or "{ALL}"']
-        if reference_ids and not (
-                isinstance(reference_ids, list) and all(str(_id).isdecimal() for _id in reference_ids)):
+        for field in ('references', 'expressions'):
+            value = request.data.get(field, [])
+            if value != ALL and not (
+                    isinstance(value, list) and all(isinstance(expression, str) for expression in value)):
+                errors[field] = [f'a list of expressions, or "{ALL}"']
+        reference_ids = request.data.get('ids', [])
+        if not isinstance(reference_ids, list) or not all(str(_id).isdecimal() for _id in reference_ids):
             errors['ids'] = ['a list of reference ids']
         if errors:
             return Response(errors, status=status.HTTP_400_BAD_REQUEST)
+
+        expressions = request.data.get('references') or request.data.get('expressions')
+        if not expressions and not reference_ids:
+            return Response(status=status.HTTP_400_BAD_REQUEST)
 
         if self.should_cascade_mappings() and expressions != ALL and expressions:
             expressions += instance.get_cascaded_mapping_uris_from_concept_expressions(expressions)

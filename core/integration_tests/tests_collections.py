@@ -882,6 +882,46 @@ class CollectionReferencesViewTest(OCLAPITestCase):
 
         self.assertEqual(self.collection.references.count(), 1)
 
+    def test_delete_400_deletes_nothing_when_only_one_field_is_valid(self):
+        expressions = [self.reference.expression]
+        ids = [self.reference.id]
+        expressions_error = ['a list of expressions, or "*"']
+        ids_error = ['a list of reference ids']
+        for data, errors in (
+                *(({'expressions': expressions, 'ids': value}, {'ids': ids_error})
+                  for value in ({}, False, None, '', 0, ['foo'])),
+                *(({'ids': ids, field: value}, {field: expressions_error})
+                  for field in ('references', 'expressions') for value in ({}, False, None, '', 0, [5])),
+                *(({'expressions': expressions, 'references': value}, {'references': expressions_error})
+                  for value in ({}, False, None, '', 0, [5])),
+                ({'references': expressions, 'expressions': 5}, {'expressions': expressions_error}),
+                ({'expressions': '*', 'ids': {}}, {'ids': ids_error}),
+                ({'expressions': 5, 'ids': 5}, {'expressions': expressions_error, 'ids': ids_error}),
+        ):
+            with self.subTest(data=data):
+                response = self.client.delete(
+                    self.collection.uri + 'references/',
+                    data,
+                    HTTP_AUTHORIZATION='Token ' + self.token,
+                    format='json'
+                )
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data, errors)
+                self.assertEqual(list(self.collection.references.values_list('id', flat=True)), ids)
+
+    @patch('core.collections.models.batch_index_resources', Mock(apply_async=Mock()))
+    def test_delete_204_with_an_empty_list_in_another_field(self):
+        response = self.client.delete(
+            self.collection.uri + 'references/',
+            {'references': [], 'expressions': [self.reference.expression], 'ids': []},
+            HTTP_AUTHORIZATION='Token ' + self.token,
+            format='json'
+        )
+
+        self.assertEqual(response.status_code, 204)
+        self.assertEqual(self.collection.references.count(), 0)
+
     @patch('core.collections.models.batch_index_resources', Mock(apply_async=Mock()))
     def test_delete_204_ids_as_text(self):
         response = self.client.delete(
