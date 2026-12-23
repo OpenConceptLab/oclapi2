@@ -9,6 +9,8 @@ an outer expansion holds tells whether it was read (code1) or evaluated again.
 """
 from unittest.mock import patch
 
+from django.db import transaction
+
 from core.collections.constants import (
     EXPANSION_FHIR_RULES_TOGGLE, REFERENCE_VALUESET_LOOP, VERSION_CHECK_FAILED_TYPE, VERSION_EXPANSION_LOCK)
 from core.collections.evaluation import ExpansionEvaluation
@@ -22,6 +24,7 @@ from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
 from core.concepts.tests.factories import ConceptFactory
 from core.mappings.tests.factories import MappingFactory
+from core.sources.constants import CONTENT_TYPE_SUPPLEMENT
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.users.models import UserProfile
@@ -104,6 +107,39 @@ class ParametersReachImportsTest(ImportsTestMixin, OCLTestCase):
     def test_without_parameters_the_stored_expansion_is_read(self):
         self.assertEqual(self.build(on()), {'code1'})
         self.assertEqual(self.build(off()), {'code1'})
+
+    def test_a_supplement_that_applies_to_a_version_it_used_evaluates_it_again(self):
+        """A filter on a property a supplement declares reads its values, which the stored expansion, built without
+        them, didn't: one named by the request, or declared by the imported version, that applies to a source version
+        the stored expansion used evaluates it again; one of another code system doesn't"""
+        supplement = 'http://example.org/CodeSystem/supplement'
+        head = OrganizationSourceFactory(
+            organization=self.organization, canonical_url=supplement, content_type=CONTENT_TYPE_SUPPLEMENT,
+            supplements=CODE_SYSTEM)
+        OrganizationSourceFactory(
+            mnemonic=head.mnemonic, organization=self.organization, version='1', released=True,
+            canonical_url=supplement, content_type=CONTENT_TYPE_SUPPLEMENT, supplements=CODE_SYSTEM)
+        other = OrganizationSourceFactory(
+            organization=self.organization, canonical_url=f'{supplement}-other', content_type=CONTENT_TYPE_SUPPLEMENT,
+            supplements=OTHER_SYSTEM)
+        OrganizationSourceFactory(
+            mnemonic=other.mnemonic, organization=self.organization, version='1', released=True,
+            canonical_url=f'{supplement}-other', content_type=CONTENT_TYPE_SUPPLEMENT, supplements=OTHER_SYSTEM)
+
+        self.assertEqual(self.build(ExpansionEvaluation(fhir_rules=True, supplements=[f'{supplement}-other'])),
+                         {'code1'})
+        self.assertNotEqual(self.build(ExpansionEvaluation(fhir_rules=True, supplements=[supplement])), {'code1'})
+        self.value_set_version.declared_supplements = [supplement]
+        self.value_set_version.save()
+        self.assertNotEqual(self.build(on()), {'code1'})
+        self.assertEqual(self.build(off()), {'code1'})  # OCL's own rules read it as it always has
+
+        # and so when it recorded no version: what its references resolve to is what it used
+        self.value_set_version.expansion.evaluated_source_versions.clear()
+        self.assertNotEqual(self.build(on()), {'code1'})
+        self.value_set_version.declared_supplements = [f'{supplement}-other']
+        self.value_set_version.save()
+        self.assertEqual(self.build(on()), {'code1'})
 
     def test_system_version_naming_another_version_evaluates_it_again(self):
         """The IG's vs-expand-stale-import: the import's own expansion doesn't count"""
@@ -588,6 +624,45 @@ class ReadAsItIsTest(ImportsTestMixin, OCLTestCase):
             self.assertEqual(set(built.concepts.values_list('mnemonic', flat=True)), {'code1', 'code2'})
             self.assertIn(built.id, evaluation.built)
         self.assertEqual(evaluation.built, {})
+
+    def test_a_locks_deleted_version_falls_back_in_every_value_set_below(self):
+        """The lock's and an imported lock's version was deleted since: through a value set built without a lock too,
+        the code system falls back to the version the innermost recorded"""
+        lock = {'system-version': f'{CODE_SYSTEM}|9.0.0'}
+        inner_url = 'http://example.org/ValueSet/inner'
+        inner = self.value_set(inner_url, [{'system': CODE_SYSTEM}], ['code1'], evaluated=[self.v100])
+        Expansion.objects.filter(id=inner.expansion.id).update(built_with=VERSION_EXPANSION_LOCK, parameters=lock)
+        self.value_set(VALUE_SET, [{'valueset': [inner_url]}], ['code1'], collections=[inner])
+        self.expansion.built_with = VERSION_EXPANSION_LOCK
+        for url in (inner_url, VALUE_SET):
+            with self.subTest(url), transaction.atomic():
+                self.import_reference(url)
+                self.assertEqual(self.build(on(), **lock), {'code1', 'code2'})
+                transaction.set_rollback(True)
+
+    def test_a_locks_version_that_never_existed_stays_unresolved_in_imports(self):
+        """The lock's last build recorded that its entry left a reference of the imported value set unresolved"""
+        lock = {'system-version': f'{CODE_SYSTEM}|9.0.0'}
+        self.imported()
+        self.import_reference()
+        self.expansion.built_with = VERSION_EXPANSION_LOCK
+        missed = {'url': CODE_SYSTEM, 'version': None, 'namespace': None, 'parameter': lock['system-version'],
+                  'via': VALUE_SET}
+        for entries in ([], [{**missed, 'type': 'reference.valueset'}]):  # a value set's parameter may read the same
+            self.expansion.unresolved_repo_versions = entries
+            self.assertEqual(self.build(on(), **lock), {'code1', 'code2'})
+        self.expansion.unresolved_repo_versions = [{**missed, 'type': 'reference.system'}]
+        for _ in range(2):  # and the rebuild records it again
+            self.assertEqual(self.build(on(), **lock), set())
+
+    def test_the_first_of_two_entries_that_read_alike_in_an_import_decides_whether_it_falls_back(self):
+        value_set = self.imported()
+        entries = ['http://example.org/a|9', 'http://example.org/b|9']
+        for falls_back, expected in (({entries[0]}, {'same'}), ({entries[1]}, set())):
+            imports = ValueSetImports(
+                on(), self.collection, {'system-version': ','.join(entries)}, falls_back=falls_back)
+            with patch.object(ValueSetImports, 'in_namespace', return_value='same'):
+                self.assertEqual(imports.falls_back_in(value_set), expected)
 
     def test_parameters_come_ahead_of_the_imports_own(self):
         value_set = self.imported()

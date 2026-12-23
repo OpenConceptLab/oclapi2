@@ -1,5 +1,10 @@
 RESOURCE_TYPE = 'ConceptMap'
 
+# OCL's extension carrying a mapping's map type exactly as OCL stores it (valueString), beside the equivalence that
+# reads it: on a ConceptMap's group.element.target and on a $translate match (OpenConceptLab/ocl_issues#2960). A
+# ConceptMap written with it stores that map type, so one read and written back keeps every map type, custom ones too.
+MAP_TYPE_EXTENSION = 'https://openconceptlab.org/fhir/StructureDefinition/map-type'
+
 # ConceptMap relationships as FHIR R5 names them (http://hl7.org/fhir/concept-map-relationship): the version-neutral
 # form, which an adapter writes as its version's codes (core.fhir.adapters.r4: R4's equivalence)
 EQUIVALENT = 'equivalent'
@@ -7,10 +12,21 @@ RELATED_TO = 'related-to'
 SOURCE_IS_NARROWER = 'source-is-narrower-than-target'
 SOURCE_IS_BROADER = 'source-is-broader-than-target'
 NOT_RELATED_TO = 'not-related-to'
+RELATIONSHIPS = (EQUIVALENT, RELATED_TO, SOURCE_IS_NARROWER, SOURCE_IS_BROADER, NOT_RELATED_TO)
+# The code system of those codes, by its canonical URL
+RELATIONSHIP_SYSTEM = 'http://hl7.org/fhir/concept-map-relationship'
 
-# The relationship of each OCL map type, the map type spelt as core.fhir.ops.translate.map_type_key spells it (upper
-# case, hyphens for spaces, trimmed), so SAME-AS, SAME AS and Same As are one (design D27). Any other map type is
-# RELATED_TO. A mapping says its from concept is NARROWER-THAN (or BROADER-THAN) its to concept.
+# The relationship of each OCL map type, as data: a SAME-AS mapping from its concept in OCL/MapTypes (HEAD) to its code
+# in RELATIONSHIP_SYSTEM (core.mappings.models.Mapping.map_type_relationships). A map type with none has its
+# relationship in MAP_TYPE_RELATIONSHIPS, else RELATED_TO.
+MAP_TYPES_URI = '/orgs/OCL/sources/MapTypes/'
+# How long a process keeps the relationships it read from OCL/MapTypes before it reads them again, in seconds
+MAP_TYPE_RELATIONSHIPS_TIMEOUT = 300
+
+# The relationship of each OCL map type that OCL/MapTypes gives none, the map type spelt as core.common.utils.
+# map_type_key spells it (upper case, hyphens for spaces, trimmed), so SAME-AS, SAME AS and Same As are one (design
+# D27). Any other map type is RELATED_TO. A mapping says its from concept is NARROWER-THAN (or BROADER-THAN) its to
+# concept.
 MAP_TYPE_RELATIONSHIPS = {
     'SAME-AS': EQUIVALENT,
     'NARROWER-THAN': SOURCE_IS_NARROWER,

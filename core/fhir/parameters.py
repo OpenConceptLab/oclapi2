@@ -1,9 +1,32 @@
 """Typed FHIR operation parameters from query strings and Parameters resources."""
 import re
 from collections import namedtuple
+from urllib.parse import unquote
 
 from core.fhir import outcomes
 from core.fhir.constants import CONTROL_PARAMETERS
+
+
+# the inputs whose %00 is three characters, not an encoded NUL (codeA and codingB are $subsumes')
+AS_WRITTEN = re.compile('(code|coding)[ab]?$|display$|filter$', re.IGNORECASE)
+
+
+def refuse_nul(name, value):
+    """
+    A 400 naming the input when a text of it has a NUL character (U+0000): FHIR's text has none, and the database can't
+    be asked for one. One percent-encoded counts too, but in a code or free text. Of a Coding or a CodeableConcept, the
+    parts a Coding has are read, whatever else it holds; a resource's content is left to what reads it.
+    """
+    texts = [(str(name or ''), value)]
+    if isinstance(value, dict):
+        codings = [value, *(value['coding'] if isinstance(value.get('coding'), list) else [])]
+        texts = [(part, coding.get(part)) for coding in codings if isinstance(coding, dict)
+                 for part in ('system', 'version', 'code', 'display')]
+        texts += [('coding', coding) for coding in codings if isinstance(coding, str)]  # a system|code token
+    for key, text in texts:
+        if isinstance(text, str) and '\x00' in (text if AS_WRITTEN.search(key) else unquote(text)):
+            raise outcomes.InvalidError(f"'{name}' has a NUL character (U+0000), which FHIR does not allow.",
+                                        expression=name)
 
 
 def parameter_value(parameter):
@@ -66,21 +89,36 @@ class FhirParameters:
     value of a name: None when it's absent or empty, a 400 naming the input when it isn't of the type.
     """
 
-    def __init__(self, items=()):
+    def __init__(self, items=(), headers=None):
         self.items = list(items)
+        # the request headers an operation reads (Accept-Language; X-TOO-COSTLY-THRESHOLD, which can only lower the
+        # engine's expansion limit), by name
+        self.headers = headers or {}
 
     @classmethod
     def from_resource(cls, resource):
-        return cls((item.get('name'), parameter_value(item)) for item in resource.get('parameter') or [])
+        return cls(cls.checked((item.get('name'), parameter_value(item)) for item in resource.get('parameter') or []))
+
+    @staticmethod
+    def checked(items):
+        """The inputs as given, none with a NUL character."""
+        items = list(items)
+        for name, value in items:
+            refuse_nul(name, value)
+        return items
+
+    READ_HEADERS = ('Accept-Language', 'X-TOO-COSTLY-THRESHOLD')
 
     @classmethod
     def from_request(cls, request):
         items = cls.body_items(request.data) if request.method in ('POST', 'PUT') else []
-        return cls(items + cls.query_items(request.query_params))
+        headers = {name: request.headers[name] for name in cls.READ_HEADERS if request.headers.get(name)}
+        return cls(items + cls.query_items(request.query_params), headers)
 
-    @staticmethod
-    def query_items(query):
-        return [(name, value) for name, values in query.lists() if name not in CONTROL_PARAMETERS for value in values]
+    @classmethod
+    def query_items(cls, query):
+        return cls.checked(
+            (name, value) for name, values in query.lists() if name not in CONTROL_PARAMETERS for value in values)
 
     @classmethod
     def body_items(cls, data):
@@ -109,6 +147,13 @@ class FhirParameters:
         if not isinstance(value, str):
             raise outcomes.InvalidError(f"'{name}' must be text.", expression=name)
         return value
+
+    def texts(self, name):
+        """Every value of a repeating text input, empty ones left out; one that isn't text is a 400."""
+        values = [value for value in self.getlist(name) if value not in (None, '')]
+        if not all(isinstance(value, str) for value in values):
+            raise outcomes.InvalidError(f"'{name}' must be text.", expression=name)
+        return values
 
     def required_text(self, name, message):
         """A text input the operation needs: absent or empty, a 400 with `message`."""

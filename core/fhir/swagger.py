@@ -67,6 +67,18 @@ URL = query('url', 'Canonical URL or OCL path of the target resource; may includ
 VALUE_SET_VERSION = query('valueSetVersion', 'Business version of the value set.')
 LANGUAGE = query('displayLanguage', 'Preferred language for the returned display, when a name in it exists.')
 DISPLAY = query('display', 'Display to validate against the concept\'s names, ignoring case.' + NOT_WITH_CODING)
+PROPERTY = query(
+    'property', 'A property to return: definition, designation, parent, child, or one the code system declares '
+                '(as its CodeSystem.property lists them); * returns them all. Repeat it for several. Without it, the '
+                'designations and inactive are returned.', openapi.TYPE_ARRAY, items=openapi.Items(openapi.TYPE_STRING),
+    collection_format='multi')
+
+
+def subsumes_inputs(letter):
+    """One side of $subsumes: its code, or its coding."""
+    return [query(f'code{letter}', f'Code {letter}; alternatively supply coding{letter}.'),
+            query(f'coding{letter}', f'Code {letter} as a system|code token, in place of code{letter}. A GET token '
+                                     'carries no version: send one inside a POSTed valueCoding.')]
 
 
 def coding(replaces, applies=''):
@@ -80,7 +92,11 @@ OPERATION_PARAMETERS = {
         LOOKUP_SYSTEM, VERSION, CODE,
         coding('code and system', ' version still selects the code system version; at an instance, a separate '
                                   'system must still name it.'),
-        LANGUAGE],
+        LANGUAGE, PROPERTY],
+    ('CodeSystem', '$subsumes'): [
+        query('system', 'Canonical URL or OCL path of the code system both codes are from; the codings\' system '
+                        'otherwise. At an instance it must name that code system.'),
+        VERSION, *subsumes_inputs('A'), *subsumes_inputs('B')],
     ('CodeSystem', '$validate-code'): [
         URL, VERSION, CODE,
         coding('code and display', ' url and version still name the code system validated against.'),
@@ -119,8 +135,16 @@ OPERATION_PARAMETERS = {
 }
 OPERATION_DESCRIPTIONS = {
     ('CodeSystem', '$lookup'): (
-        'Look up a code', 'Returns the code\'s display, names and inactive flag, including retired concepts. '
+        'Look up a code', 'Returns the code\'s display, names and inactive flag, including retired concepts, and the '
+        'properties asked for: its definition, parents and children, and the code system\'s own properties. '
         'A code and, at type level, its system are required (or supply coding).', (400, 404, 422)),
+    ('CodeSystem', '$subsumes'): (
+        'Test the subsumption of two codes',
+        'Returns the outcome equivalent, subsumes, subsumed-by or not-subsumed, from the code system\'s hierarchy '
+        '(its parent and child links, as $cascade follows them, not mappings). Both codes and, at type '
+        'level, the system are required (or supply codings). An unknown code returns 404; a hierarchy too deep to '
+        'walk returns 422.',
+        (400, 404, 422)),
     ('CodeSystem', '$validate-code'): (
         'Validate a code in a code system',
         'Checks the code and optional display in url (or coding.system). A code and a target system are required. '

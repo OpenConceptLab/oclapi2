@@ -3,8 +3,8 @@ CodeSystem/$lookup (SVCM ITI-98, FHIR R4 $lookup) at the global base /fhir/ and 
 type and instance levels: the code system resolved as core.fhir.resolve does (released versions only, the newest the
 caller is shown unless one is named, public only at /fhir/), with the URL registry toggle off and on; name, version
 (the one resolved), display, code, system, abstract, designations and the inactive property; retired codes found and
-flagged; displayLanguage; FHIRsmith's errors; a code system the caller isn't shown answers as a missing one; a fixed
-number of queries. OpenConceptLab/ocl_online#451.
+flagged; displayLanguage; errors as OperationOutcomes with the IG's tx-issue-type codes; a code system the caller
+isn't shown answers as a missing one; a fixed number of queries. OpenConceptLab/ocl_online#451.
 """
 import json
 
@@ -253,6 +253,9 @@ class LookupCases(OpsCorpusMixin):
 
     def test_errors(self):
         self.assert_outcome(self.lookup(system=CIEL, code='nope'), 404, 'not-found', 'invalid-code')
+        for name_, value in (('code', '117053\x00'), ('version', 'v1\x00'), ('version', 'v1%00')):
+            response = self.lookup(**{'system': CIEL, 'code': '117053', name_: value})
+            self.assertEqual((response.status_code, response.data['issue'][0]['expression']), (400, [name_]))
         self.assertNotIn('expression', self.lookup(system=CIEL, code='nope').data['issue'][0])
         for params in ({'system': UNKNOWN, 'code': '1'}, {'system': CIEL, 'code': '117053', 'version': 'nope'}):
             response = self.lookup(**params)

@@ -10,8 +10,8 @@ valid, with what OCL knows about it. core.fhir.adapters.r4 writes the answer as 
   display; `display` must be one of the concept's names (ignoring case); a retired concept is valid but flagged
   inactive, with a warning. The code system is the instance, else url (and version), else a coding's system; a
   coding of another system is result false (invalid-data). A code system that doesn't resolve answers result false
-  with a not-found issue and x-caused-by-unknown-system, as FHIRsmith does, with or without a code. Then a code is
-  required (400), and a url.
+  with a not-found issue and x-caused-by-unknown-system, as the IG's test cases have it, with or without a code. Then a
+  code is required (400), and a url.
 - ValueSet: membership is the resolved version's default expansion: the code, from a concept whose code system is
   `system` (and `systemVersion`), in a code system version the caller is shown, released or not. The version
   answered is a live release the caller is shown that holds the member's row: the expansion's explicit pin, then
@@ -20,21 +20,31 @@ valid, with what OCL knows about it. core.fhir.adapters.r4 writes the answer as 
   or an unreleased version). Not a member: result false (not-in-vs), with what the code system itself says of the code
   (unknown system, unknown code, or its display). A value set that doesn't resolve is a 422 not-found OperationOutcome.
   Without url (and not at the instance level), the code is checked in its code system alone, as OCL has always answered.
-- Issues carry FHIRsmith's message ids (operationoutcome-message-id) and expressions, so clients and the parity
-  suite compare them by kind; `message` joins their texts.
+- Issues carry the message ids of the IG's test cases (operationoutcome-message-id) and expressions, so clients and
+  the parity suite compare them by kind; `message` joins their texts.
+- A request that carries terminology resources (tx-resource, an inline valueSet or codeSystem) is answered by the
+  request-scoped engine (core.fhir.engine), except that a url naming a stored value set none of them has comes back
+  here. The engine reads stored code systems and value sets through core.fhir.stored, so a codeableConcept with
+  several codings is the engine's too, at the type level, by the IG's rules for one (which coding decides, the issues
+  for each); at the instance level, or while FHIR_WORKSPACE_TOGGLE is off, it's refused. Every other request is
+  answered here, as before.
 - Cost: a fixed number of queries whatever the size of the code system or value set.
 """
 from django.db.models import Case, Exists, IntegerField, OuterRef, Q, Value, When
 from rest_framework import status
 
+from core.collections.filters import codes_ignore_case
 from core.collections.models import Expansion
 from core.common.constants import HEAD
 from core.common.fhir_helpers import to_ocl_path
 from core.concepts.models import Concept
 from core.fhir import outcomes
+from core.fhir.engine import messages, operations as engine, validate as engine_validate
+from core.fhir.engine.context import StoredRepository
+from core.fhir.engine.designations import INACTIVE as INACTIVE_STATUSES, designation_status
 from core.fhir.ops.concepts import (
-    code_q, coded_input, display_of, fhir_code, find_concept, has_name, instance_version, is_system_of, mismatch,
-    system_of)
+    code_q, coded_input, display_of, fhir_code, find_concept, has_name, instance_version, is_system_of, listed_concepts,
+    listed_entry, mismatch, system_of)
 from core.fhir.ops.lookup import code_system_version
 from core.fhir.resolve import UnresolvedError
 from core.sources.models import Source
@@ -50,11 +60,12 @@ def issue(coding, part, kind, message_id, message):
                           tx_issue_type=tx_issue_type, message_id=message_id)
 
 
-# kind: (severity, issue type, tx-issue-type), as FHIRsmith reports each
+# kind: (severity, issue type, tx-issue-type), as the IG's test cases report each
 KINDS = {
     'unknown-system': ('error', 'not-found', 'not-found'),
     'unknown-code': ('error', 'code-invalid', 'invalid-code'),
     'wrong-display': ('error', 'invalid', 'invalid-display'),
+    'inactive-display': ('error', 'invalid', 'display-comment'),
     'inactive': ('warning', 'business-rule', 'code-comment'),
     'not-in-value-set': ('error', 'code-invalid', 'not-in-vs'),
     'other-system': ('error', 'invalid', 'invalid-data'),
@@ -98,23 +109,53 @@ def unknown_code(coding, system, version):
                  f"Unknown code '{fhir_code(coding.code)}' in the CodeSystem '{system}' version '{version}'")
 
 
-def found(coding, concept, version, language):
+def found(coding, concept, version, language, listed=None, value_set=None):  # pylint: disable=too-many-arguments
     """
     The answer for a code its code system (or value set) holds: its version, display and inactive flag, with the issues
-    of a display that isn't one of its names and of a retired concept.
+    of a display that isn't one of its names and of a retired concept. With the value set's own entry for the code
+    (`listed`, core.fhir.ops.concepts.listed_entry, of `value_set`), its designations are displays too, as the engine
+    reads a carried value set's entry (core.fhir.engine.validate): an active one is right, and one whose status is
+    inactive (deprecated, withdrawn, retired) is no longer correct (INACTIVE_DISPLAY_FOUND); and a code it marks
+    deprecated (valueset-deprecated, or a standards-status of deprecated or withdrawn) has a warning.
     """
     display = display_of(concept, language)
     issues = []
     if coding.display and not has_name(concept, coding.display):
-        issues.append(issue(
-            coding, 'display', 'wrong-display', 'Display_Name_for__should_be_one_of__instead_of',
-            f"Wrong Display Name '{coding.display}' for {coding.system}#{fhir_code(coding.code)}: it should be one of "
-            f"the concept's names, such as '{display}'"))
+        designation = listed_designation(listed, coding.display)
+        standing = designation_status(designation.get('extension') or []) if designation is not None else None
+        if designation is None:
+            issues.append(issue(
+                coding, 'display', 'wrong-display', 'Display_Name_for__should_be_one_of__instead_of',
+                f"Wrong Display Name '{coding.display}' for {coding.system}#{fhir_code(coding.code)}: it should be one "
+                f"of the concept's names, such as '{display}'"))
+        elif standing in INACTIVE_STATUSES:
+            issues.append(issue(coding, 'display', 'inactive-display', 'INACTIVE_DISPLAY_FOUND', messages.text(
+                'INACTIVE_DISPLAY_FOUND', display=coding.display, code=fhir_code(coding.code), status=standing,
+                correct=display)))
     if concept.retired:
         issues.append(issue(coding, 'code', 'inactive', 'INACTIVE_CONCEPT_FOUND',
                             f"The concept '{fhir_code(coding.code)}' has a status of inactive and its use should be "
                             "reviewed"))
+    deprecated = engine_validate.deprecation_in(listed)
+    if deprecated:
+        issues.append(issue(coding, 'code', 'inactive', 'CONCEPT_DEPRECATED_IN_VALUESET', messages.text(
+            'CONCEPT_DEPRECATED_IN_VALUESET', code=fhir_code(coding.code), system=coding.system,
+            value_set=value_set_name(value_set), status=deprecated)))
     return answer(coding, issues, version=version, display=display, inactive=concept.retired or None)
+
+
+def listed_designation(listed, display):
+    """The designation a value set lists a code with whose value is the display (ignoring case, as has_name): an active
+    one before one whose status is inactive, as the engine checks a display; None when none is"""
+    matching = [item for item in (listed or {}).get('designation') or [] if isinstance(item.get('value'), str) and
+                item['value'].casefold() == display.casefold()]
+    return next((item for item in matching if designation_status(item.get('extension') or []) not in INACTIVE_STATUSES),
+                matching[0] if matching else None)
+
+
+def value_set_name(value_set):
+    """How the answer names a value set version: canonical|version"""
+    return f"{system_of(value_set, value_set.uri)}|{value_set.version}"
 
 
 def in_code_system(coding, version, language):
@@ -127,8 +168,27 @@ def in_code_system(coding, version, language):
     return found(coding, concept, version.version, language)
 
 
+def value_set_taken(parameters, resolver):
+    """
+    Whether the engine answers a ValueSet $validate-code (core.fhir.engine.operations.takes): it is about the value
+    set its url or inline valueSet names; with neither, about the code system its code is validated in.
+    """
+    if parameters.get('url') or isinstance(parameters.get('valueSet'), dict):
+        return engine.takes(parameters, resolver, 'ValueSet', [parameters.get('url')], inline='valueSet')
+    return engine.takes(parameters, resolver, 'CodeSystem', engine.coding_systems(parameters))
+
+
 def validate_code_system(parameters, resolver, instance_id=None):
     """Validate a code in its system; resolve the system before requiring a code."""
+    targets = [parameters.get('url')] if parameters.get('url') else engine.coding_systems(parameters)
+    if not instance_id and (engine.takes(parameters, resolver, 'CodeSystem', targets,
+                                         inline='codeSystem')
+                            or engine.takes_codeable_concept(parameters, 'CodeSystem')):
+        engine_answer = engine.run(engine_validate.validate_code_system, parameters, resolver)
+        if not isinstance(engine_answer, StoredRepository):
+            return engine_answer
+        parameters = engine.for_stored_path(parameters, engine_answer, 'version')
+    engine.refuse_supplements_on_stored(parameters)
     coding = coded_input(parameters, 'url', 'version')
     # the code system validated against: the instance, else url and version, else the coding's
     target = coding._replace(
@@ -198,6 +258,7 @@ def member(value_set, coding, resolver):
         code_q('mnemonic', coding.code), concepts_named, resolver.shown_concepts(), is_active=True).values_list(
         'id', 'versioned_object_id'))
     concept_ids = list(Expansion.concepts.through.objects.filter(
+        resolver.selected_shown(OuterRef('concept_id'), OuterRef('expansion_id')),
         expansion__uri=value_set.expansion_uri, concept_id__in=concepts).values_list('concept_id', flat=True))
     if not concept_ids:
         return None
@@ -260,6 +321,13 @@ def value_set_version(parameters, resolver, instance_id):
 
 def validate_value_set(parameters, resolver, instance_id=None):
     """Validate value set membership for the resolver's caller; require a code and system first."""
+    if not instance_id and (value_set_taken(parameters, resolver)
+                            or engine.takes_codeable_concept(parameters, 'ValueSet')):
+        engine_answer = engine.run(engine_validate.validate_value_set, parameters, resolver)
+        if not isinstance(engine_answer, StoredRepository):
+            return engine_answer
+        parameters = engine.for_stored_path(parameters, engine_answer, 'valueSetVersion')
+    engine.refuse_supplements_on_stored(parameters)
     coding = coded_input(parameters, 'system', 'systemVersion')
     coding.require('code', 'A code to validate is required.')
     coding.require('system', 'system is required with a code: the code system the code is from.')
@@ -272,12 +340,17 @@ def validate_value_set(parameters, resolver, instance_id=None):
 
     value_set = value_set_version(parameters, resolver, instance_id)
     hit = member(value_set, coding, resolver)
-    return found(coding, *hit, language) if hit else not_a_member(coding, value_set, resolver, language)
+    if not hit:
+        return not_a_member(coding, value_set, resolver, language)
+    code, ignore_case = fhir_code(hit[0].mnemonic), codes_ignore_case(hit[0].parent)
+    listed = listed_entry(listed_concepts(value_set, None if ignore_case else {code}), coding.system, code, hit[1],
+                          ignore_case)
+    return found(coding, *hit, language, listed=listed, value_set=value_set)
 
 
 def not_a_member(coding, value_set, resolver, language):
     """A code outside the value set: not-in-vs, with what its code system says of it."""
-    name = f"{system_of(value_set, value_set.uri)}|{value_set.version}"
+    name = value_set_name(value_set)
     outside = issue(coding, 'code', 'not-in-value-set', 'None_of_the_provided_codes_are_in_the_value_set_one',
                     f"The provided code '{coding.system}#{fhir_code(coding.code)}' was not found in the value set "
                     f"'{name}'")

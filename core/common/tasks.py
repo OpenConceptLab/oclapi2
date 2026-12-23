@@ -571,7 +571,9 @@ def seed_children_to_new_version(self, resource, obj_id, export=True, sync=False
 
 
 @app.task(refuse_stale_replay=True)
-def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False):
+def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False, keep_locks=False):
+    """keep_locks: rebuilt keeping the versions it evaluated (Expansion.add_references), as an update of HEAD's value
+    set asks (Expansion.queue_rebuild); passed only when set, so the args stay as older code queues and reads them"""
     from core.collections.models import Expansion
     # queued before a new expansion commits: read once that's ended, and marked started as before_start couldn't
     Expansion.wait_until_committed(expansion_id)
@@ -583,7 +585,7 @@ def seed_children_to_expansion(expansion_id, index=True, force_reevaluate=False)
     if expansion:
         was_default = expansion.is_default
         try:
-            expansion.seed_children(index=index, force_reevaluate=force_reevaluate)
+            expansion.seed_children(index=index, force_reevaluate=force_reevaluate, keep_locks=keep_locks)
         except Exception:
             try:
                 expansion.record_build_failed()

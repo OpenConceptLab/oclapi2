@@ -37,7 +37,8 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
   supported only when false (ONLY_FALSE: an expansion has no definitions, and doesn't record which of its codes are
   post-coordinated), or a 400 not-supported naming it (NOT_SUPPORTED): an inline value set, a context, a date, code
   system versions and designations would each need an expansion computed for the request, and OCL serves the ones it
-  stores. Names that aren't $expand inputs are ignored, as _format is.
+  stores. Names that aren't $expand inputs are ignored, as _format is. TerminologyCapabilities lists the value set's
+  selectors, the inputs read and those satisfied (listed_parameters), so it changes as this contract does.
 - Cost: a fixed number of queries whatever the size of the expansion; for members whose rows no release holds,
   links of each repository's newest live release the caller is shown are read as a set, then older holding releases
   probed per member only for those still unresolved. Full concepts and names are read for the page alone. A filtered
@@ -45,6 +46,9 @@ version the request names. core.fhir.adapters.r4 writes the answer as an R4 Valu
   apart reads its members, and what selected each, once (Expander.entries), and everything comes from those. All queries
   within FHIR_SEARCH_TIMEOUT_MS together, past which the expansion is too costly (422), and of one snapshot of the
   database: what is saved meanwhile is in all of the answer or in none of it.
+- A request that carries terminology resources (tx-resource, an inline valueSet) is answered by the request-scoped
+  engine (core.fhir.engine.expand), which computes the expansion for the request; a url naming a stored value set that
+  none of them has comes back here. Every other request is answered here, as before.
 """
 import re
 from collections import defaultdict
@@ -57,17 +61,21 @@ from django.db.models.functions import Coalesce, JSONObject
 from django.db.models.lookups import Regex
 
 from core.collections.constants import UNRESOLVED_RESOURCE_VERSION_TYPE, REFERENCE_VALUESET_NOT_EXPANDED, \
-    UNRESOLVED_FILTER_TYPE
+    UNRESOLVED_FILTER_TYPE, VERSION_CHECK_FAILED_TYPE
+from core.collections.filters import codes_ignore_case
 from core.collections.models import Collection, Expansion, ConceptMembership
 from core.collections.utils import is_mapping
 from core.common.constants import HEAD
-from core.common.serializers import IdentifierSerializer
 from core.concepts.models import Concept, ConceptName
 from core.fhir import outcomes
 from core.fhir.constants import EXPANSION_TOO_COSTLY
-from core.fhir.ops.concepts import designations, display_of, fhir_code
+from core.fhir.engine import operations as engine
+from core.fhir.engine.context import StoredRepository
+from core.fhir.engine.expand import ECHOED_EXTENSIONS
+from core.fhir.ops.concepts import code_system, listed_concepts, listed_entry, stored_member, with_listed
 from core.fhir.ops.validate_code import value_set_version
 from core.fhir.search import within_search_timeout
+from core.value_sets.constants import RESOURCE_TYPE as VALUE_SET
 from core.sources.models import Source
 
 WORD = re.compile(r'\w+')
@@ -101,6 +109,13 @@ ONLY_FALSE = {  # boolean R4 $expand inputs supported when false
                               'which of its codes are post-coordinated.',
 }
 SATISFIED = ('excludeNested', 'excludeNotForUI')  # booleans every stored expansion meets
+SELECTORS = ('url', 'valueSetVersion')  # what names the value set at the type level (value_set_version)
+READ = ('filter', 'displayLanguage', 'includeDesignations', 'activeOnly', 'offset', 'count')  # what Inputs reads
+# What a request that carries terminology resources can also give: the request-scoped engine (core.fhir.engine) reads
+# them, for the value sets and code systems the request carries
+ENGINE_READ = (
+    'tx-resource', 'valueSet', 'system-version', 'check-system-version', 'force-system-version',
+    'default-valueset-version', 'includeDefinition', 'property', 'designation')
 # a reference an expansion couldn't resolve, by its type: (message id, message) without and with a version named. A
 # pinned concept or mapping (reference.resource_version) gets OCL's own ids: HL7's have none for a version of a
 # concept, or for a mapping
@@ -123,6 +138,16 @@ UNRESOLVED = {
          "A definition for CodeSystem '{url}' version '{version}' could not be found, so the value set cannot be "
          "expanded")),
 }
+
+
+def listed_parameters():
+    """
+    The inputs TerminologyCapabilities lists in expansion.parameter (core.fhir.capabilities): those that name the
+    value set, those that shape the answer, those every stored expansion meets, and those the engine reads, while
+    FHIR_WORKSPACE_TOGGLE is on. Not ONLY_FALSE's for a stored expansion, nor NOT_SUPPORTED's, unless the engine reads
+    them.
+    """
+    return sorted({*SELECTORS, *READ, *SATISFIED, *(ENGINE_READ if engine.workspace_on() else ())})
 
 
 class Inputs:  # pylint: disable=too-few-public-methods
@@ -226,7 +251,14 @@ def name_has_word(word):
 
 
 def expand(parameters, resolver, instance_id=None):
-    """Expand the named value set for the resolver's base and caller."""
+    """Expand the named value set for the resolver's base and caller: the engine's expansion for a request that carries
+    terminology resources, unless the value set it names is a stored one."""
+    if not instance_id and engine.takes(parameters, resolver, 'ValueSet', [parameters.get('url')], inline='valueSet'):
+        engine_answer = engine.run_expand(parameters, resolver)
+        if not isinstance(engine_answer, StoredRepository):
+            return engine_answer
+        parameters = engine.for_stored_path(parameters, engine_answer, 'valueSetVersion')
+    engine.refuse_supplements_on_stored(parameters)
     inputs = Inputs(parameters)
     if not instance_id and not parameters.text('url'):
         raise outcomes.InvalidError('url is required: the value set to expand.', expression='url')
@@ -238,7 +270,7 @@ def expand(parameters, resolver, instance_id=None):
 def stored_expansion(value_set, resolver):
     """
     The value set version's default stored expansion, when it is one that can be served; else the 422 why not, as the
-    request's base (the resolver's) shows it to its caller.
+    request's base (the resolver's) shows it to its caller (first_shown).
     """
     name = f'{value_set.canonical_url or value_set.uri}|{value_set.version}'
     expansion = Expansion.objects.filter(uri=value_set.expansion_uri).only(
@@ -254,16 +286,35 @@ def stored_expansion(value_set, resolver):
         raise outcomes.ProcessingError(
             f'The expansion of the value set {name} failed to build, so it may be incomplete: re-evaluate it.')
     if expansion.unresolved_repo_versions:
-        raise unresolved(as_shown(
-            expansion.get_unresolved_repo_versions_for(resolver.user)[0], expansion, value_set, resolver), value_set)
+        entry = first_shown(expansion, value_set, resolver, zip(
+            expansion.get_unresolved_repo_versions_for(resolver.user), expansion.unresolved_repo_versions))
+        if entry is not None:
+            raise unresolved(entry, value_set)
     return expansion
 
 
-def as_shown(entry, expansion, value_set, resolver):
+def first_shown(expansion, value_set, resolver, entries):
+    """
+    The first of the value set version's expansion's unresolved `entries` ((as OCL gives it to the caller, as recorded)
+    for each) as the request's base shows it to the caller (as_shown), past those it leaves no trace of; None when none
+    is left.
+    """
+    shown = (as_shown(entry, recorded, expansion, value_set, resolver) for entry, recorded in entries)
+    return next((entry for entry in shown if entry is not None), None)
+
+
+def as_shown(entry, recorded, expansion, value_set, resolver):  # pylint: disable=too-many-arguments
     """
     An unresolved entry of the value set version's expansion, as OCL gives it to the caller
-    (Expansion.get_unresolved_repo_versions_for), as the request's base shows it, so that its 422 reads the same for
-    what the base hides from the caller as for what doesn't exist:
+    (Expansion.get_unresolved_repo_versions_for) and as the expansion `recorded` it, as the request's base shows it, so
+    that its 422 reads the same for what the base hides from the caller as for what doesn't exist; None for one it
+    leaves no trace of:
+    - a failed version check of a code system version the base doesn't show the caller leaves no trace, whatever
+      route it came by: the reference kept its members, which are hidden too. Its version is the one it used, by the id
+      OCL recorded (not by its URL and label, which another repository's version may share, or a HEAD that has moved
+      may no longer resolve); one recorded without it is shown to no one;
+    - one recorded through value set versions the base doesn't show the caller keeps only its type, as OCL's own
+      reading leaves one for a reader who can't view its route (and keeps the ids OCL records from the entry it gives);
     - a value set that couldn't be applied keeps why only when the base shows the caller each version of it the
       expansion recorded that its URL may name (Expansion.get_recorded_valueset_versions); else it answers as one
       not found;
@@ -273,8 +324,15 @@ def as_shown(entry, expansion, value_set, resolver):
     At /fhir/ only public content is shown, whatever the caller's access to private content elsewhere.
     """
     kind = entry.get('type')
+    if kind == VERSION_CHECK_FAILED_TYPE and not resolver.viewable_rows(Source).filter(
+            id=recorded.get('version_id')).exists():
+        return None
+    route = set(recorded.get('via_versions') or [])
+    if route and resolver.viewable_rows(Collection).filter(id__in=route).count() < len(route):
+        return {'type': kind}
     if kind == 'reference.valueset' and entry.get('reason'):
-        ids = {version.id for version in expansion.get_recorded_valueset_versions(entry)}
+        ids = {version.id for version in expansion.get_recorded_valueset_versions(entry)} if expansion is not None \
+            else set()
         if not ids or resolver.viewable_rows(Collection).filter(id__in=ids).count() < len(ids):
             return {key: value for key, value in entry.items() if key != 'reason'}
     elif kind in (UNRESOLVED_RESOURCE_VERSION_TYPE, UNRESOLVED_FILTER_TYPE):
@@ -313,17 +371,6 @@ def unresolved(reference, value_set):
                                   message_id=message_id, status_code=422)
 
 
-def code_system(canonical_url, uri, release=None):
-    """
-    (system, version) of a member of the repository with this canonical URL and OCL path, reported in `release`
-    ({version, url}, or None): the release's own canonical URL, else the repository's, else its OCL path as a
-    CodeSystem (/orgs/{org}/CodeSystem/{id}/), as a read names the release; and the release's version.
-    """
-    release = release or {}
-    system = release.get('url') or canonical_url or IdentifierSerializer.convert_ocl_uri_to_fhir_url(uri, 'CodeSystem')
-    return system, release.get('version')
-
-
 class Expander:
     """One $expand: the value set version, its stored expansion, and the members the caller is shown."""
 
@@ -332,6 +379,9 @@ class Expander:
         self.value_set = value_set_version(parameters, resolver, instance_id)
         self.expansion = stored_expansion(self.value_set, resolver)
         self.resolver = resolver
+        self.ignoring_case = set()  # the systems of the page's members whose codes match ignoring case
+        # whether the value set may list codes with details (listed_concepts): one created through FHIR
+        self.lists_details = getattr(self.value_set, 'collection_type', None) == VALUE_SET
 
     @cached_property
     def shown_condition(self):
@@ -342,6 +392,13 @@ class Expander:
         """The expansion's concepts the caller is shown: not deleted, of a code system they are shown, in a version of
         it they are shown. Its members, unless it keeps versions apart: then `entries`"""
         return Concept.objects.filter(self.shown_condition, expansion_set=self.expansion.id, is_active=True)
+
+    def members(self):
+        """The expansion's concepts that are its members for the caller, for a look at some of them: where it keeps
+        versions apart, what selected each is checked row by row. The whole of it is read with `entries`"""
+        rows = self.shown_rows()
+        return rows.filter(self.resolver.selected_shown(OuterRef('id'), self.expansion.id)) if \
+            self.expansion.versions_apart else rows
 
     def matching(self):
         """The shown rows activeOnly and filter keep."""
@@ -375,6 +432,38 @@ class Expander:
             release=JSONObject(version='source__version', url='source__canonical_url')).values('release')[:1],
             output_field=JSONField()) for holding in (pinned, links.order_by('-source_id'))),
             output_field=JSONField())
+
+    def direct_releases(self, member_ids):
+        """
+        {member id: release} of the rows `member_ids` names that a live release the caller is shown holds, as release()
+        picks it, for all of them in one statement. Links are read by the expansion, not by the rows shown, which a
+        large expansion takes longer to check; rows not named are passed over. The concepts table isn't joined: where
+        Postgres takes the tables for empty, it could read all of it for each link.
+        """
+        members = Expansion.concepts.through.objects.filter(expansion_id=self.expansion.id)
+        explicit, evaluated = self.pinned_versions()
+        # one row a member: the release in the highest tier (an explicit pin, an evaluated one, any), the newest in it.
+        # The pins are given as ids: a condition in a subquery is checked row by row
+        best = Concept.sources.through.objects.filter(
+            concept_id__in=members.values('concept_id'), source_id__in=self.live_releases().values('id')).annotate(
+            tier=Case(When(source_id__in=explicit, then=Value(2)), When(source_id__in=evaluated, then=Value(1)),
+                      default=Value(0))).order_by('concept_id', '-tier', '-source_id').distinct('concept_id')
+        return {member: {'version': version, 'url': url} for member, version, url in best.values_list(
+            'concept_id', 'source__version', 'source__canonical_url') if member in member_ids}
+
+    def pinned_versions(self):
+        """(ids of the live releases the caller is shown that the expansion pins explicitly, ids of those it evaluated
+        as pinned), one statement: an expansion has a few. Only releases direct_releases reads, so a pin of one the
+        caller isn't shown leaves no trace"""
+        relations = {'explicit': Expansion.explicit_source_versions, 'evaluated': Expansion.evaluated_source_versions}
+        shown = self.live_releases().values('id')
+        pins = (relation.through.objects.filter(expansion_id=self.expansion.id, source_id__in=shown).annotate(
+            kind=Value(kind)).values_list('kind', 'source_id') for kind, relation in relations.items())
+        found = {'explicit': [], 'evaluated': []}
+        for kind, source_id in next(pins).union(*pins, all=True):
+            found[kind].append(source_id)
+        # never empty (no id is -1), so the statement keeps its shape
+        return [-1] + found['explicit'], [-1] + found['evaluated']
 
     def releases(self, members, rows):
         """
@@ -415,8 +504,10 @@ class Expander:
     @cached_property
     def rows(self):
         """(id, versioned-object id, parent id, release, the parent's canonical URL and URI) of each shown row"""
-        return list(self.shown_rows().annotate(release=self.release()).values_list(
-            'id', 'versioned_object_id', 'parent_id', 'release', 'parent__canonical_url', 'parent__uri').order_by())
+        rows = list(self.shown_rows().values_list(
+            'id', 'versioned_object_id', 'parent_id', 'parent__canonical_url', 'parent__uri').order_by())
+        releases = self.direct_releases({row[0] for row in rows})
+        return [(member, root, parent, releases.get(member), url, uri) for member, root, parent, url, uri in rows]
 
     @cached_property
     def selected_releases(self):
@@ -434,8 +525,8 @@ class Expander:
         An expansion that keeps versions apart: one entry for each concept the caller is shown and each live release
         they're shown that selected it; none for a concept only other releases selected; and one for a concept no
         release they're shown selected (HEAD did, beside releases they aren't shown or none, or its version was
-        deleted), by its newest version, reported as any other member is. (concept id, source version id or None) in a
-        fixed order, before activeOnly and filter. None for any other expansion.
+        deleted: FhirResolver.selected_at_head), by its newest version, reported as any other member is. (concept id,
+        source version id or None) in a fixed order, before activeOnly and filter. None for any other expansion.
 
         The rows and what selected them are read in one plain statement each, and compared here. In SQL each row would
         be compared with the others, which takes a large expansion longer than a request may. They're of one snapshot
@@ -485,18 +576,18 @@ class Expander:
         page = Concept.objects.filter(id__in=ids)
         concepts = page.annotate(release=self.release()).select_related('parent').only(
             'id', 'mnemonic', 'retired', 'parent_id', 'versioned_object_id', 'parent__canonical_url', 'parent__uri',
-            'parent__default_locale', 'parent__supported_locales').prefetch_related('names').order_by('id')
+            'parent__default_locale', 'parent__supported_locales', 'parent__case_sensitive',
+            'parent__version').prefetch_related(
+                'names').order_by('id')
         releases = self.releases(page, (
             (concept.id, concept.versioned_object_id, concept.parent_id, concept.release) for concept in concepts))
 
         def member(concept, release):
             parent = concept.parent
             system, version = code_system(parent.canonical_url, parent.uri, release)
-            return {
-                'system': system, 'version': version, 'code': fhir_code(concept.mnemonic),
-                'display': display_of(concept, self.inputs.language), 'inactive': concept.retired or None,
-                'designations': designations(concept) if self.inputs.designations else None,
-            }
+            if self.lists_details and codes_ignore_case(parent):  # how with_listed matches a listed code
+                self.ignoring_case.add(system)
+            return stored_member(concept, system, version, self.inputs.language, self.inputs.designations)
         if entries is None:
             return [member(concept, releases[concept.id]) for concept in concepts]
         by_id = {concept.id: concept for concept in concepts}
@@ -515,9 +606,12 @@ class Expander:
         elif self.inputs.filter:
             ids = list(matching.order_by('id').values_list('id', flat=True))
             total = len(ids)
-        else:
+        elif self.inputs.active_only:
             total = matching.count()
             ids = matching.order_by('id').values('id')
+        else:  # every row used() reads matches
+            ids = sorted(row[0] for row in self.rows)
+            total = len(ids)
         used = self.used()
         if not self.inputs.count:
             contains = []
@@ -528,5 +622,19 @@ class Expander:
             contains = self.page(ids[offset:offset + self.inputs.count])
         return {
             'value_set': self.value_set, 'identifier': self.expansion.uri, 'timestamp': self.expansion.created_at,
-            'total': total, 'offset': offset, 'parameters': self.inputs.echo, 'used': used, 'contains': contains,
+            'total': total, 'offset': offset, 'parameters': self.inputs.echo, 'used': used,
+            'contains': self.with_listed(contains),
         }
+
+    def with_listed(self, members):
+        """
+        The page's members with the value set's own entry for each code it lists (core.fhir.ops.concepts.with_listed):
+        the extensions an expansion repeats on a code (ECHOED_EXTENSIONS), and with includeDesignations its
+        designations after the concept's names, as $expand of a carried value set writes them (core.fhir.engine.expand).
+        One query, for the page's codes (all listed codes when one of its code systems ignores case).
+        """
+        codes = None if self.ignoring_case else {member['code'] for member in members}  # any case: all of them
+        listed = listed_concepts(self.value_set, codes) if members else {}
+        return [with_listed(member, listed_entry(
+            listed, member['system'], member['code'], member['version'], member['system'] in self.ignoring_case),
+            self.inputs.designations, ECHOED_EXTENSIONS) for member in members] if listed else members

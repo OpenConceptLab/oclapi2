@@ -18,21 +18,27 @@ types as R5-shaped relationships. core.fhir.adapters.r4 writes the answer as an 
   that repository if the caller is shown it, whether it has a canonical URL or not; the answer names it as above. A
   ValueSet or collections path names a value set, not a source.
 - Map types (design D27): case, spaces, hyphens, underscores and surrounding whitespace don't matter, so SAME-AS,
-  SAME AS and Same As are one. The relationships are core.concept_maps.constants'; result is true when some match isn't
-  not-related-to. A match's relationship reads from the code named to the match, so in reverse, where the code named
-  is the mapping's target, narrower and broader swap. With no match, the answer says why (message).
+  SAME AS and Same As are one. A map type's relationship is the one OCL/MapTypes gives it, else core.concept_maps.
+  constants' (relationship); result is true when some match isn't not-related-to. A match's relationship reads from
+  the code named to the match, so in reverse, where the code named is the mapping's target, narrower and broader
+  swap. Each match and ConceptMap target also carries the map type as the mapping stores it, in reverse too: it
+  describes the mapping, in the mapping's own direction. So a mapping X NARROWER-THAN Y, translated in reverse from
+  Y, gives `narrower` with NARROWER-THAN: X, the match, is narrower than Y. A ConceptMap write refuses a map type that
+  contradicts its target's equivalence. With no match, the answer says why (message).
 - The code's scope, `source` (the value set the code was chosen from; in reverse, which reverses the meaning of
   source and target, `target`), is a precondition: a code outside it has no translation, and one that resolves to no
   value set (or code system) the caller is shown is not found. The other scope narrows nothing: OCL's ConceptMaps
-  declare no scope, so it selects no map (as FHIRsmith reads OCL's maps); `targetsystem` narrows.
+  declare no scope, so it selects no map; `targetsystem` narrows.
 - The code's `version` (or its coding's) keeps the mappings of that version of its system, and those of none
   (from_source_version; in reverse, to_source_version).
   `conceptMap` (an inline map) and `dependency` aren't supported.
 - Cost: a fixed number of queries whatever the number of mappings (resolution, the sources the systems name, the ids
   of the release's mappings of the code, then those mappings, with whether the caller is shown their sources); at
   most FHIR_TRANSLATE_MATCH_LIMIT matches. Its statements are bounded as a search's are (too long is too costly, a 422).
+- A request that carries terminology resources (tx-resource) is the request-scoped engine's
+  (core.fhir.engine.translate), which translates with the ConceptMaps it carries; it hands back to this path a url
+  naming a ConceptMap OCL stores, and a code with no map in the request whose code system OCL stores.
 """
-import re
 from collections import namedtuple
 from functools import cached_property, reduce
 from operator import or_
@@ -44,11 +50,14 @@ from django.db.models import Case, Exists, F, OuterRef, Q, When
 from core.collections.models import Expansion
 from core.concepts.models import Concept
 from core.common.fhir_helpers import repository_prefixes
+from core.common.utils import map_type_key
 from core.common.serializers import IdentifierSerializer
 from core.concept_maps.constants import (
     MAP_TYPE_RELATIONSHIPS, NOT_RELATED_TO, RELATED_TO, RESOURCE_TYPE, REVERSED_RELATIONSHIPS)
 from core.fhir import outcomes
 from core.fhir.constants import TRANSLATION_TOO_COSTLY
+from core.fhir.engine import messages, operations as engine, translate as engine_translate
+from core.fhir.engine.context import StoredRepository
 from core.fhir.ops.concepts import fhir_code, stored_codes
 from core.fhir.parameters import Coding
 from core.fhir.resolve import UnresolvedError
@@ -62,18 +71,22 @@ IMPLICIT_VALUE_SET = '?fhir_vs'  # {code system}?fhir_vs: every code of the code
 Request = namedtuple('Request', 'coding url concept_map_version scope scope_name targetsystem reverse')
 
 
-def map_type_key(map_type):
-    """A map type as MAP_TYPE_RELATIONSHIPS spells it: upper case, a run of spaces, hyphens and underscores a hyphen."""
-    return re.sub(r'[\s_-]+', '-', (map_type or '').strip().upper()).strip('-')
-
-
 def relationship(map_type, reverse=False):
     """
-    The relationship an OCL map type is (design D27): MAP_TYPE_RELATIONSHIPS', else related-to. reverse reads it from
-    the mapping's target to its source, as a reverse translation answers it, relative to the code named (its target).
+    The relationship an OCL map type is (design D27): the one OCL/MapTypes gives it (Mapping.map_type_relationships),
+    else written_relationship's. reverse reads it from the mapping's target to its source, as a reverse translation
+    answers it, relative to the code named (its target).
     """
-    found = MAP_TYPE_RELATIONSHIPS.get(map_type_key(map_type), RELATED_TO)
+    found = Mapping.map_type_relationships().get(map_type_key(map_type)) or written_relationship(map_type)
     return REVERSED_RELATIONSHIPS.get(found, found) if reverse else found
+
+
+def written_relationship(code):
+    """
+    The relationship a code written in FHIR is (an R4 equivalence, or a map type spelt as one): MAP_TYPE_RELATIONSHIPS',
+    else related-to. The table alone, so no map type in OCL/MapTypes may change what a written code means.
+    """
+    return MAP_TYPE_RELATIONSHIPS.get(map_type_key(code), RELATED_TO)
 
 
 def side_system(canonical, url, uri=None):
@@ -166,7 +179,7 @@ def concept_map_groups(concept_map, resolver):
     """
     (groups, whether there were more): a ConceptMap version's live mappings, at most FHIR_CONCEPT_MAP_MAPPING_LIMIT,
     grouped by the systems their sides are shown as (MappingSide.system), with one element per code and each target's
-    relationship. Whether a source is shown is a subquery of the one statement.
+    relationship and map type as stored. Whether a source is shown is a subquery of the one statement.
     """
     limit = settings.FHIR_CONCEPT_MAP_MAPPING_LIMIT
     mappings = TO.with_shown(FROM.with_shown(concept_map.get_active_mappings(), resolver), resolver)
@@ -179,8 +192,9 @@ def concept_map_groups(concept_map, resolver):
         if (key, code) not in elements:
             elements[(key, code)] = {'code': code, 'target': []}
             group['element'].append(elements[(key, code)])
-        elements[(key, code)]['target'].append(
-            {'code': fhir_code(row[TO.concept_code]), 'relationship': relationship(row['map_type'])})
+        elements[(key, code)]['target'].append({
+            'code': fhir_code(row[TO.concept_code]), 'relationship': relationship(row['map_type']),
+            'map_types': [row['map_type']]})
     return list(groups.values()), len(rows) > limit
 
 
@@ -191,11 +205,12 @@ def scope_system(scope):
 
 def holds(value_set, code, sources, resolver):
     """
-    Whether a value set's default expansion holds the code as an active concept of one of the `sources`, in a row the
-    base shows the caller (FhirResolver.shown_concepts, as stored $expand lists members): from the code's concepts, each
-    looked up in the expansion, rather than from the expansion's members.
+    Whether a value set's default expansion holds the code as an active concept of one of the `sources`, as a member
+    the base shows the caller (FhirResolver.shown_concepts and selected_shown, as stored $expand lists members): from
+    the code's concepts, each looked up in the expansion, rather than from the expansion's members.
     """
     return bool(value_set.expansion_uri and sources) and Expansion.concepts.through.objects.filter(
+        resolver.selected_shown(OuterRef('concept_id'), OuterRef('expansion_id')),
         expansion__uri=value_set.expansion_uri, concept_id__in=Concept.objects.filter(
             resolver.shown_concepts(), mnemonic__in=stored_codes(code), parent_id__in=sources,
             is_active=True).values('id')).exists()
@@ -239,8 +254,9 @@ class Translation:
 
     def answer(self):
         """
-        {'result', 'message', 'matches'}, each match {'relationship', 'concept': {system, code}, 'source'}. In
-        FHIRsmith's order: the ConceptMap url names, then the code's scope, then the ConceptMap of the code's system.
+        {'result', 'message', 'matches'}, each match {'relationship', 'concept': {system, code}, 'source',
+        'map_types'}. In this order: the ConceptMap url names, then the code's scope, then the ConceptMap of the code's
+        system.
         """
         request, coding = self.request, self.request.coding
         concept_map, named = self.named_concept_map() if request.url else (None, None)
@@ -256,7 +272,7 @@ class Translation:
             into = f" {'from' if request.reverse else 'to'} '{request.targetsystem}'" if request.targetsystem else ''
             return self.no_match(f"ConceptMap '{named}' has no mapping {'to' if request.reverse else 'from'} "
                                  f"'{coding.system}#{coding.code}'{into}")
-        message = f'Only the first {settings.FHIR_TRANSLATE_MATCH_LIMIT} matches are listed.' if more else None
+        message = messages.text('translate_more', limit=settings.FHIR_TRANSLATE_MATCH_LIMIT) if more else None
         return {'result': any(match['relationship'] != NOT_RELATED_TO for match in matches), 'message': message,
                 'matches': matches}
 
@@ -310,8 +326,8 @@ class Translation:
         implicit value set, named any way named_sources reads (its canonical URL or a source's OCL path, of a repository
         the caller is shown); a value set (a ValueSet or collections path is one) it is a member of (its default
         expansion), as a concept of a source the caller is shown as the code's system, as the matches are; not another
-        code system. Neither one the caller is shown, nor ?fhir_vs of no system, is a 404 naming the parameter, as
-        FHIRsmith answers a scope it can't find.
+        code system. Neither one the caller is shown, nor ?fhir_vs of no system, is a 404 naming the parameter: a
+        scope that isn't found.
         """
         scope, name, coding = self.request.scope, self.request.scope_name, self.request.coding
         system = scope_system(scope)
@@ -358,7 +374,9 @@ class Translation:
     def matches(self, concept_map, named):
         """
         (the matches, whether there were more than FHIR_TRANSLATE_MATCH_LIMIT), in mapping order, each match once: the
-        sources the systems name, the mappings' ids, then the first limit + 1 of those mappings.
+        sources the systems name, the mappings' ids, then the first limit + 1 of those mappings. A match carries the
+        map types of its mappings, each once, exactly as they store them (in reverse too, where only its relationship
+        is read the other way): mappings to one code by one relationship are one match, as without them.
         """
         limit = settings.FHIR_TRANSLATE_MATCH_LIMIT
         near, far = (TO, FROM) if self.request.reverse else (FROM, TO)
@@ -369,14 +387,34 @@ class Translation:
         for row in rows:
             code = fhir_code(row[far.concept_code])
             match = (far.system(row), code, relationship(row['map_type'], self.request.reverse))
-            matches.setdefault(match, {
-                'relationship': match[2], 'concept': {'system': match[0], 'code': match[1]}, 'source': named})
+            found = matches.setdefault(match, {
+                'relationship': match[2], 'concept': {'system': match[0], 'code': match[1]}, 'source': named,
+                'map_types': []})
+            if row['map_type'] not in found['map_types']:
+                found['map_types'].append(row['map_type'])
         return list(matches.values())[:limit], len(ids) > limit
+
+
+def translation_taken(parameters, resolver):
+    """
+    Whether the engine answers a $translate (core.fhir.engine.operations.takes): it is about the concept map its url
+    names; with none, about the maps the request carries, so it's the engine's when the request carries one. One that
+    carries only a global supplement is the stored path's, which refuses it (refuse_supplements_on_stored).
+    """
+    if parameters.get('url'):
+        return engine.takes(parameters, resolver, 'ConceptMap', [parameters.get('url')])
+    return engine.applies(parameters) and bool(engine.top_level(parameters, 'ConceptMap'))
 
 
 def translate(parameters, resolver, _instance_id=None):
     """
     A $translate's answer (Translation.answer) for its FhirParameters, for the resolver's caller, its statements
-    bounded as a search's are (a cancelled one is too costly). It has no instance level.
+    bounded as a search's are (a cancelled one is too costly); the engine's for a request that carries terminology
+    resources, unless it hands the request back. It has no instance level.
     """
+    if translation_taken(parameters, resolver):
+        engine_answer = engine.run(engine_translate.translate, parameters, resolver)
+        if not isinstance(engine_answer, StoredRepository):
+            return engine_answer
+    engine.refuse_supplements_on_stored(parameters)
     return within_search_timeout(lambda: Translation(parameters, resolver).answer(), TRANSLATION_TOO_COSTLY)
