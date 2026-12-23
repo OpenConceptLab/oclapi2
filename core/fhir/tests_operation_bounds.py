@@ -73,7 +73,7 @@ def unbounded_expansion_reads(queries, expansion_id):
     """
     The statements a $expand runs that read concept rows or their names other than those of the expansion named, or
     more than 1,000 of them at once: each must be limited to that expansion (in the statement or in the subquery that
-    chooses its page), or name its rows by id.
+    chooses its page), or name its rows by id (itself or in its subquery).
     """
     unbounded = []
     for query in queries:
@@ -83,7 +83,8 @@ def unbounded_expansion_reads(queries, expansion_id):
         alias = re.search(r'"collection_expansions_concepts" ([A-Z]\d+) ON', sql)
         table = f'(?:"collection_expansions_concepts"|{alias[1]})' if alias else '"collection_expansions_concepts"'
         expansion = re.search(rf'{table}\."expansion_id" = {expansion_id}\b', sql)
-        named = NAMED_ROWS.search(sql) or re.search(r'"concept_id" IN \(\d', sql)
+        named = NAMED_ROWS.search(sql) or re.search(r'"concept_id" IN \(\d', sql) or re.search(  # their roots' rows:
+            r'"versioned_object_id" IN \(SELECT [^()]*? FROM "concepts" ([A-Z]\d+) WHERE \1\."id" IN \(\d', sql)
         if not (expansion or named) or any(int(limit) > 1000 for limit in re.findall(r'LIMIT (\d+)', sql)):
             unbounded.append(sql)
     return unbounded
@@ -295,6 +296,21 @@ class FhirOperationBoundsTest(OCLTestCase):
                 self.assertEqual(unbounded_reads(queries), [], msg)
                 self.assertEqual(response.status_code, 400, msg)
         self.assertEqual({name: mock.call_count for name, mock in mocks.items()}, dict.fromkeys(mocks, 0))
+
+    def test_a_subquery_bounds_a_read_only_by_naming_concept_rows(self):
+        """unbounded_expansion_reads: ids named in a subquery bound a read only when they're of its concept rows"""
+        read = 'SELECT "concepts"."id" FROM "concepts" WHERE "concepts"."versioned_object_id" IN ({})'
+        self.assertEqual(unbounded_expansion_reads([{'sql': read.format(
+            'SELECT U0."versioned_object_id" FROM "concepts" U0 WHERE U0."id" IN (21)')}], 1), [])
+        other = read.format('SELECT U0."versioned_object_id" FROM "concepts" U0 INNER JOIN "sources" V0 ON '
+                            '(U0."parent_id" = V0."id") WHERE V0."id" IN (21)')
+        self.assertEqual(unbounded_expansion_reads([{'sql': other}], 1), [other])
+        sibling = read.format('SELECT U0."versioned_object_id" FROM "concepts" U0') + \
+            ' AND "concepts"."parent_id" IN (SELECT U0."id" FROM "sources" U0 WHERE U0."id" IN (21))'
+        self.assertEqual(unbounded_expansion_reads([{'sql': sibling}], 1), [sibling])
+        unrelated = ('SELECT "concepts"."id" FROM "concepts" '
+                     'WHERE EXISTS(SELECT 1 FROM "concepts" U0 WHERE U0."id" IN (21))')
+        self.assertEqual(unbounded_expansion_reads([{'sql': unrelated}], 1), [unrelated])
 
     def test_expand_reads_only_the_expansion_named(self):
         """$expand reads the concepts of the stored expansion its value set names, a page of them at a time; without

@@ -12,6 +12,8 @@ SEED_MEMBERS_WRITTEN = 'members_written'
 SEED_HEAD_COPIED = 'head_copied'  # before its stage: HEAD is copied, and isn't copied again
 SEED_RELEASE_INDEXED = 'release_indexed'
 CONTENT_TYPE_SUPPLEMENT = 'supplement'
+# a supplement that defines codes in its code system's reserved code spaces (core.sources.reserved_codes)
+SUPPLEMENT_TYPE_EXTENSION_CODES = 'extension-codes'
 SUPPLEMENTS_REQUIRED = 'A supplement must name the code system it supplements.'
 SUPPLEMENTS_FORMAT = 'Enter the canonical URL of the code system, optionally followed by |version.'
 SEEDED_FROM_REPO_VERSION = 'repo_version'
