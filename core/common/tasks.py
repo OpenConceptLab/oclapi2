@@ -34,7 +34,7 @@ from core.importers.constants import DEFERRED_INDEX_QUEUED_SECONDS
 from core.reports.models import ResourceUsageReport
 from core.sources.constants import SEED_MEMBERS_WRITTEN
 from core.side_effects import refuse
-from core.tasks.models import QueueOnceCustomTask, OneQueuedCopyTask, Task, HandOffTask
+from core.tasks.models import QueueOnceCustomTask, OneQueuedCopyTask, Task, HandOffTask, IndexTask
 from core.tasks.constants import UNMARKED_BUILD_REPLAY_MESSAGE
 from core.tasks.utils import get_stuck_work_lines, STUCK_WORK_PREFIX
 
@@ -259,12 +259,12 @@ def __handle_pre_delete(instance):
         registry.delete_related(instance)
 
 
-@app.task(ignore_result=True)
+@app.task(base=IndexTask, ignore_result=True)
 def handle_save(app_name, model_name, instance_id):
     __handle_save(apps.get_model(app_name, model_name).objects.filter(id=instance_id).first())
 
 
-@app.task(ignore_result=True)
+@app.task(base=IndexTask, ignore_result=True)
 def handle_m2m_changed(app_name, model_name, instance_id, action):
     instance = apps.get_model(app_name, model_name).objects.filter(id=instance_id).first()
     if instance:
@@ -784,10 +784,7 @@ def delete_concept(concept_id):  # pragma: no cover
     return 1
 
 
-@app.task(
-    ignore_result=True, autoretry_for=(WorkerLostError, ), retry_kwargs={'max_retries': 2, 'countdown': 2},
-    acks_late=True, reject_on_worker_lost=True
-)
+@app.task(base=IndexTask, ignore_result=True)
 def batch_index_resources(resource, filters, update_indexed=False, refresh=None):
     model = get_resource_class_from_resource_name(resource)
     if isinstance(filters, str):
@@ -823,10 +820,7 @@ def get_batch_index_relations(model):
     return {}
 
 
-@app.task(
-    ignore_result=True, autoretry_for=(WorkerLostError, ), retry_kwargs={'max_retries': 2, 'countdown': 2},
-    acks_late=True, reject_on_worker_lost=True
-)
+@app.task(base=IndexTask, ignore_result=True)
 def index_concepts_mapped_codes(concept_ids):
     from core.concepts.models import Concept
     Concept.index_mapped_codes(Concept.objects.filter(id__in=concept_ids))
@@ -1058,7 +1052,8 @@ def index_in_parts(*parts):
         return summary
     if all(isinstance(ex, BatchIndexingError) for ex in failures):
         raise BatchIndexingError(
-            '; '.join(str(ex) for ex in failures), summary, any(ex.rejected for ex in failures)) from failures[0]
+            '; '.join(str(ex) for ex in failures), summary, any(ex.rejected for ex in failures),
+            transient=all(ex.transient for ex in failures)) from failures[0]
     raise next(ex for ex in failures if not isinstance(ex, BatchIndexingError))
 
 
@@ -1610,6 +1605,29 @@ def report_stuck_work():
     """Logs the expansions processing and export tasks running for over STUCK_WORK_SECONDS, a line each"""
     for line in get_stuck_work_lines():
         logger.warning(line)
+
+
+@app.task(ignore_result=True)
+def redrive_failed_index_tasks():
+    """
+    Sends again the search index writes that failed for a reason that can pass (Task.failed_index_tasks), up to
+    INDEX_TASK_REDRIVE_BATCH_SIZE a run. Skipped while the search index or every indexing worker is down, when they'd
+    only fail again.
+    """
+    from elasticsearch_dsl.connections import connections
+    if not Task.failed_index_tasks().exists():
+        return 0
+    try:
+        reachable = connections.get_connection().ping()
+    except Exception:  # pylint: disable=broad-except
+        reachable = False
+    if not reachable:
+        logger.warning('redrive_failed_index_tasks: the search index is unreachable, skipping')
+        return 0
+    if get_live_indexing_task_ids() is None:
+        logger.warning('redrive_failed_index_tasks: no indexing worker answered, skipping')
+        return 0
+    return Task.redrive_failed_index_tasks(settings.INDEX_TASK_REDRIVE_BATCH_SIZE)
 
 
 @app.task(ignore_result=True)

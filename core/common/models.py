@@ -7,8 +7,8 @@ from contextlib import nullcontext
 from datetime import timezone as dt_timezone
 from urllib.parse import quote
 
+from billiard.exceptions import WorkerLostError
 from celery.result import AsyncResult
-from celery.states import FAILURE
 from celery_once import AlreadyQueued
 from django.conf import settings
 from django.contrib.contenttypes.fields import GenericRelation
@@ -28,7 +28,9 @@ from django_elasticsearch_dsl.registries import registry
 from django_elasticsearch_dsl.signals import RealTimeSignalProcessor
 from elasticsearch import ApiError, TransportError
 from elasticsearch.helpers import BulkIndexError, parallel_bulk, streaming_bulk
+from kombu.exceptions import OperationalError as KombuOperationalError
 from pydash import get
+from redis.exceptions import RedisError
 
 from core.capabilities.constants import WRITE_ACTION_PUBLISH
 from core.capabilities.writes import check_make_private, check_publish
@@ -52,8 +54,8 @@ from .constants import (
     HEAD, PERSIST_NEW_ERROR_MESSAGE, SOURCE_PARENT_CANNOT_BE_NONE, PARENT_RESOURCE_CANNOT_BE_NONE,
     CREATOR_CANNOT_BE_NONE, CANNOT_DELETE_ONLY_VERSION, OPENMRS_VALIDATION_SCHEMA, VALIDATION_SCHEMAS,
     DEFAULT_VALIDATION_SCHEMA, ES_REQUEST_TIMEOUT, UPDATED_BY_USERNAME_PARAM, ES_RETRYABLE_ERROR_TYPES,
-    INDEX_BATCH_SIZE, RETIRED_ACCESS_TYPE_EDIT, ROLE_CHOICES, RESERVED_VERSION_IDS, VERSION_ID_IS_RESERVED,
-    VERSION_ID_CANNOT_CHANGE)
+    ES_TRANSIENT_STATUSES, INDEX_BATCH_SIZE, RETIRED_ACCESS_TYPE_EDIT, ROLE_CHOICES, RESERVED_VERSION_IDS,
+    VERSION_ID_IS_RESERVED, VERSION_ID_CANNOT_CHANGE)
 from .es import ESScript
 from .exceptions import Http400, BatchIndexingError
 from .fields import URIField
@@ -89,6 +91,7 @@ class BatchIndexRun:
         self.docs = 0
         self.failed_docs = 0
         self.rejected_batches = 0
+        self.lasting_batches = 0  # failed for a reason that won't pass, such as a document ES won't take
         self.es_rejecting = False
 
     @property
@@ -124,6 +127,21 @@ class BatchIndexRun:
         if isinstance(ex, ApiError):
             return ex.status_code == 429 or ex.error in ES_RETRYABLE_ERROR_TYPES
         return isinstance(ex, BatchIndexingError) and ex.rejected
+
+    @classmethod
+    def is_transient(cls, ex):
+        """Whether an index write failed for a reason that can pass, so it's worth sending again later: ES unreachable,
+        timed out, busy or refusing writes, or a broker or worker lost; not a document ES won't take"""
+        if isinstance(ex, (TransportError, WorkerLostError, KombuOperationalError, RedisError)):
+            return True
+        if isinstance(ex, BulkIndexError):
+            return bool(ex.errors) and all(
+                cls.is_rejected_error(error) or cls.get_error_details(error)['status'] in ES_TRANSIENT_STATUSES
+                for error in ex.errors)
+        if isinstance(ex, ApiError):
+            return ex.status_code in ES_TRANSIENT_STATUSES or cls.is_rejected(ex)
+        # a run's own verdict: one that ES rejected for now may also hold a document it won't take
+        return isinstance(ex, BatchIndexingError) and ex.transient
 
     @staticmethod
     def bulk(doc, actions, parallel=True, **kwargs):
@@ -182,6 +200,8 @@ class BatchIndexRun:
             self.es_rejecting = self.is_rejected(ex)
             if self.es_rejecting:
                 self.rejected_batches += 1
+            if not self.is_transient(ex):
+                self.lasting_batches += 1
             self.failed_batches += 1
             if isinstance(ex, BulkIndexError):
                 failed_docs = len(ex.errors)
@@ -211,7 +231,8 @@ class BatchIndexRun:
                        f'and {self.failed_docs} of {self.docs} document(s) failed to index')
             if self.rejected_batches:
                 message += f', {self.rejected_batches} batch(es) still rejected by Elasticsearch after retries'
-            raise BatchIndexingError(message, self.summary, bool(self.rejected_batches))
+            raise BatchIndexingError(
+                message, self.summary, bool(self.rejected_batches), transient=not self.lasting_batches)
         return self.summary
 
 
@@ -450,6 +471,20 @@ class BaseModel(models.Model):
             criteria = criteria | Q(**{f'{attr}': decode_string(value) if decode else value})
 
         return criteria
+
+    @staticmethod
+    def queue_index_resources(resource, filters, *args, **options):
+        """
+        Indexes the concepts or mappings `filters` selects (batch_index_resources) once the caller's transaction
+        commits, at once outside one, so the task reads them as committed and a rollback sends nothing. A send the
+        broker refuses is recorded as a failed Task (Task.send_index) and logged. In tests, at once and inline.
+        """
+        task_args = (resource, filters, *args)
+        if get(settings, 'TEST_MODE', False):
+            batch_index_resources(*task_args)
+            return
+        from core.tasks.models import Task
+        transaction.on_commit(lambda: Task.send_index(batch_index_resources, task_args, **options), robust=True)
 
     @staticmethod
     def batch_index(    # pylint: disable=too-many-arguments
@@ -1242,9 +1277,7 @@ class ConceptContainerModel(VersionedModel, ChecksumModel):
                 try:
                     batch_index_resources.apply_async(args, task_id=task.id, queue='indexing', persist_args=True)
                 except Exception as ex:  # pylint: disable=broad-except
-                    task.state = FAILURE
-                    task.finished_at = timezone.now()
-                    task.record_exception(ex)
+                    Task.record_index_failure(batch_index_resources.name, task.id, args, ex)
 
     def unlink_url_registry_entries(self, repo_ids):
         """
@@ -2773,8 +2806,10 @@ class SearchDocumentDelete(models.Model):
 
 
 class CelerySignalProcessor(RealTimeSignalProcessor):
-    """Indexes what's saved, once committed. Not while side effects are refused (core.side_effects): what a
-    request-time evaluation saves is rolled back, so it's skipped quietly, not refused row by row"""
+    """Indexes what's saved, and what an m2m change touches, once committed: a rollback sends nothing, and the task
+    reads the rows as committed. A send the broker refuses is recorded as a failed Task (Task.send_index). Not while
+    side effects are refused (core.side_effects): what a request-time evaluation saves is rolled back, so it's
+    skipped quietly, not refused row by row"""
     def handle_save(self, sender, instance, **kwargs):
         if is_refusing():
             return
@@ -2782,9 +2817,9 @@ class CelerySignalProcessor(RealTimeSignalProcessor):
             if get(settings, 'TEST_MODE', False):
                 handle_save(instance.app_name, instance.model_name, instance.id)
             else:
+                from core.tasks.models import Task
                 args = (instance.app_name, instance.model_name, instance.id)  # once committed: the row as saved
-                on_commit_reaching_write(
-                    instance, lambda: handle_save.apply_async(args, queue='indexing', permanent=False))
+                on_commit_reaching_write(instance, lambda: Task.send_index(handle_save, args))
 
     def handle_m2m_changed(self, sender, instance, action, **kwargs):
         if is_refusing():
@@ -2793,8 +2828,9 @@ class CelerySignalProcessor(RealTimeSignalProcessor):
             if get(settings, 'TEST_MODE', False):
                 handle_m2m_changed(instance.app_name, instance.model_name, instance.id, action)
             else:
-                handle_m2m_changed.apply_async(
-                    (instance.app_name, instance.model_name, instance.id, action), queue='indexing', permanent=False)
+                from core.tasks.models import Task
+                args = (instance.app_name, instance.model_name, instance.id, action)
+                on_commit_reaching_write(instance, lambda: Task.send_index(handle_m2m_changed, args))
 
     def handle_delete(self, sender, instance, **kwargs):
         """Deletes the row's documents once the delete commits (SearchDocumentDelete), not at once inside it"""

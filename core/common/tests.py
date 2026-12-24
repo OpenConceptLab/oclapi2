@@ -1678,7 +1678,7 @@ class HeadExportSnapshotTest(OCLTestCase):
             sorted(entry['version'] for entry in exported['concepts']), sorted(concept.version for concept in concepts))
 
     @patch('core.common.utils.EXPORT_BATCH_SIZE', 2)
-    @patch('core.collections.models.batch_index_resources', Mock())
+    @patch('core.common.models.batch_index_resources', Mock())
     def test_collection_head_references_changed_between_pages(self):
         collection = OrganizationCollectionFactory()
         expansion = ExpansionFactory(collection_version=collection)

@@ -115,7 +115,9 @@ class BulkIndexGuardTest(SimpleTestCase):
                 processor.handle_m2m_changed(None, Indexed(), 'post_add')
             for called in (save_task.apply_async, m2m_task.apply_async, on_commit, logger.error):
                 called.assert_not_called()
-            processor.handle_m2m_changed(None, Indexed(), 'post_add')  # outside the guard: queued
+            processor.handle_m2m_changed(None, Indexed(), 'post_add')  # outside the guard: queued once committed
+            on_commit.assert_called_once()
+            on_commit.call_args[0][1]()
         m2m_task.apply_async.assert_called_once()
 
 
