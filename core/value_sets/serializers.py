@@ -229,19 +229,11 @@ class ValueSetDetailSerializer(FhirRepositorySerializerMixin, serializers.ModelS
             self._errors.update(errors)
             return collection
 
-        # Update references
+        # Update references: those HEAD holds already, by resolved address and direction, are kept as they are
         new_references = validated_data.get('references', [])
-        existing_references = []
-        for reference in collection.references.all():
-            for new_reference in new_references:
-                if reference.expression == new_reference.expression:
-                    existing_references.append(new_reference)
-
-        new_references = [reference for reference in new_references if reference not in existing_references]
-
         if new_references:
             with CollectionReference.atomic_when_locked():
-                _, errors = collection.add_references(new_references, user)
+                _, errors = collection.add_references(new_references, user, skip_held=True)
             if errors:
                 self._errors.update(errors)
                 return collection

@@ -475,6 +475,130 @@ class ValueSetTest(OCLAPITestCase):
         self.assertEqual(len(resource['compose']['include'][1]['concept']), 1)
         self.assertEqual(resource['compose']['include'][1]['concept'][0]['code'], self.concept_2.mnemonic)
 
+    def put_compose(self, version, include, exclude=None):
+        """PUTs the org value set c1 as `version`, with a compose of these concepts of the org source's v2."""
+        def concepts(items):
+            return [{
+                'system': 'http://some/url', 'version': self.org_source_v2.version,
+                'concept': [{'code': concept.mnemonic} for concept in items]}]
+        compose = {'include': concepts(include)}
+        if exclude:
+            compose['exclude'] = concepts(exclude)
+        response = self.client.put(
+            f'/orgs/{self.org.mnemonic}/ValueSet/c1/',
+            HTTP_AUTHORIZATION='Token ' + self.user_token,
+            data={'resourceType': 'ValueSet', 'id': 'c1', 'version': version, 'url': 'http://c1.com',
+                  'status': 'draft', 'name': 'collection1', 'compose': compose},
+            format='json'
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        return response
+
+    def head_references(self):
+        return sorted(self.collection.references.values_list('code', 'include'))
+
+    def expanded_codes(self, version):
+        return sorted(Collection.objects.get(
+            organization=self.org, mnemonic='c1', version=version).expansion.concepts.values_list(
+                'mnemonic', flat=True))
+
+    def reset_value_set(self, autoexpand_head=True):
+        """HEAD with no references and v1 as its only version, both with this auto-expansion."""
+        self.collection.references.all().delete()
+        versions = Collection.objects.filter(organization=self.org, mnemonic='c1')
+        versions.exclude(id__in=[self.collection.id, self.collection_v1.id]).delete()
+        versions.update(autoexpand_head=autoexpand_head)  # an update takes it from the version it reads
+
+    def test_update_adds_an_exclusion_of_an_address_head_already_includes(self):
+        self.org.members.add(self.user)  # changing an org's value set needs membership
+        code_1, code_2 = self.concept_1.mnemonic, self.concept_2.mnemonic
+        for autoexpand_head in (True, False):  # HEAD saves resolved addresses, or them as submitted
+            with self.subTest(autoexpand_head=autoexpand_head):
+                self.reset_value_set(autoexpand_head)
+                self.put_compose('v2', [self.concept_1, self.concept_2])
+                self.assertEqual(self.head_references(), [(code_1, True), (code_2, True)])
+                self.assertEqual(self.expanded_codes('v2'), [code_1, code_2])
+
+                self.put_compose('v3', [self.concept_1, self.concept_2], [self.concept_1])
+
+                self.assertEqual(self.head_references(), [(code_1, False), (code_1, True), (code_2, True)])
+                self.assertEqual(self.expanded_codes('v3'), [code_2])
+
+                # the same compose again saves nothing new
+                self.put_compose('v4', [self.concept_1, self.concept_2], [self.concept_1])
+
+                self.assertEqual(self.head_references(), [(code_1, False), (code_1, True), (code_2, True)])
+                self.assertEqual(self.expanded_codes('v4'), [code_2])
+                self.assertEqual(Collection.objects.get(id=self.collection.id).autoexpand_head, autoexpand_head)
+                submitted = [
+                    expression.startswith('http://some/url|v2/concepts/')
+                    for expression in self.collection.references.values_list('expression', flat=True)]
+                self.assertEqual(submitted, [not autoexpand_head] * 3)
+
+    def test_update_adds_an_inclusion_of_an_address_head_already_excludes(self):
+        self.org.members.add(self.user)  # changing an org's value set needs membership
+        code_1, code_2 = self.concept_1.mnemonic, self.concept_2.mnemonic
+        for exclude in ([], [self.concept_1]):  # the held exclusion left out, or sent again
+            with self.subTest(exclude=exclude):
+                self.reset_value_set()
+                self.put_compose('v2', [self.concept_2], [self.concept_1])
+                self.assertEqual(self.head_references(), [(code_1, False), (code_2, True)])
+
+                self.put_compose('v3', [self.concept_1, self.concept_2], exclude)
+
+                self.assertEqual(self.head_references(), [(code_1, False), (code_1, True), (code_2, True)])
+                self.assertEqual(self.expanded_codes('v3'), [code_2])
+
+    def test_update_keeps_an_inclusion_head_holds_as_submitted_without_a_transform(self):
+        self.org.members.add(self.user)  # changing an org's value set needs membership
+        code_1, code_2 = self.concept_1.mnemonic, self.concept_2.mnemonic
+        expression = f'http://some/url|v2/concepts/{code_1}/'
+        self.collection.add_references([CollectionReference(
+            expression=expression, collection=self.collection, code=code_1, system='http://some/url', version='v2')])
+        self.assertEqual(list(self.collection.references.values_list('expression', flat=True)), [expression])
+
+        self.put_compose('v2', [self.concept_1, self.concept_2])
+
+        self.assertEqual(self.head_references(), [(code_1, True), (code_2, True)])
+        self.assertTrue(self.collection.references.filter(expression=expression).exists())
+        self.assertEqual(self.expanded_codes('v2'), [code_1, code_2])
+
+    def test_update_without_one_side_of_a_pair_keeps_both(self):
+        self.org.members.add(self.user)  # changing an org's value set needs membership
+        code_1, code_2 = self.concept_1.mnemonic, self.concept_2.mnemonic
+        self.put_compose('v2', [self.concept_1, self.concept_2])
+        self.put_compose('v3', [self.concept_1, self.concept_2], [self.concept_1])
+        pair = [(code_1, False), (code_1, True), (code_2, True)]
+        self.assertEqual(self.head_references(), pair)
+
+        # an update adds what's new and removes nothing, whichever side it leaves out
+        self.put_compose('v4', [self.concept_1, self.concept_2])
+        self.put_compose('v5', [self.concept_2], [self.concept_1])
+
+        self.assertEqual(self.head_references(), pair)
+        self.assertEqual(self.expanded_codes('v4'), [code_2])
+        self.assertEqual(self.expanded_codes('v5'), [code_2])
+
+    def test_update_with_a_new_inclusion_and_exclusion_of_one_address_saves_both(self):
+        self.org.members.add(self.user)  # changing an org's value set needs membership
+        code_1, code_2 = self.concept_1.mnemonic, self.concept_2.mnemonic
+        self.put_compose('v2', [self.concept_2])
+
+        self.put_compose('v3', [self.concept_1, self.concept_2], [self.concept_1])
+
+        self.assertEqual(self.head_references(), [(code_1, False), (code_1, True), (code_2, True)])
+        self.assertEqual(self.expanded_codes('v3'), [code_2])
+
+    def test_update_swaps_an_inclusion_for_an_exclusion_of_its_address(self):
+        self.org.members.add(self.user)  # changing an org's value set needs membership
+        code_1, code_2 = self.concept_1.mnemonic, self.concept_2.mnemonic
+        self.put_compose('v2', [self.concept_1, self.concept_2])
+
+        self.put_compose('v3', [self.concept_2], [self.concept_1])
+
+        self.assertEqual(self.head_references(), [(code_1, False), (code_1, True), (code_2, True)])
+        self.assertEqual(self.expanded_codes('v3'), [code_2])
+
     def release_system(self):
         """FHIR shows code systems with a release: the org source's v2 is one."""
         Source.objects.filter(id=self.org_source_v2.id).update(released=True)
