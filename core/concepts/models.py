@@ -231,6 +231,10 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
     LATEST_SOURCE_VERSION_FIELDS = ('latest_source_version', 'property')  # property: get_parent_source_version
     # of the concepts an id or URL in a source names, the one it resolves to: the live one, else the lowest id
     RESOLVE_ORDER = ('-is_active', 'retired', 'id')
+    CASCADE_BATCH_SIZE = 5000  # rows a cascade reads or steps from in one query
+    # past this many concepts, one query for their children scans every hierarchy link, so a walk that keeps every
+    # child reads the links by id instead (children_by_id)
+    CHILDREN_IN_ONE_QUERY_LIMIT = 100
 
     class Meta:
         db_table = 'concepts'
@@ -1486,17 +1490,19 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         return Concept.get_level_hierarchy_queryset([self], relation, repo_version, filters)
 
     @staticmethod
-    def get_level_hierarchy_queryset(concepts, relation, repo_version, filters):
+    def get_level_hierarchy_queryset(concepts, relation, repo_version, filters, children_by_id=False):
         """
         $cascade's hierarchy step from a whole level of concepts at once, among the repo version's concepts
         (`filters`): HEAD rows at a source's HEAD, otherwise matched by concept (get_version_hierarchy_queryset). It
-        answers with what each concept's own step would, together, in one query.
+        answers with what each concept's own step would, together, in one query, unless children_by_id
+        (get_level_version_hierarchy_queryset).
         """
         is_collection = repo_version.is_collection
         if repo_version.is_head and not is_collection:
             return Concept.get_level_hierarchy_related_queryset(concepts, relation).filter(**filters)
         return Concept.get_level_version_hierarchy_queryset(  # deleted rows are no part of a version's hierarchy here
-            concepts, relation, Concept.objects.filter(**filters, is_active=True), as_at_head=is_collection)
+            concepts, relation, Concept.objects.filter(**filters, is_active=True), as_at_head=is_collection,
+            children_by_id=children_by_id)
 
     @staticmethod
     def get_level_hierarchy_ids(concepts):
@@ -1678,9 +1684,12 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         return Concept.get_level_version_hierarchy_queryset([self], relation, members, as_at_head)
 
     @staticmethod
-    def get_level_version_hierarchy_queryset(concepts, relation, members, as_at_head=False):
-        """get_version_hierarchy_queryset among `members` from a whole level of concepts at once: what each one's own
-        step answers, together"""
+    def get_level_version_hierarchy_queryset(concepts, relation, members, as_at_head=False, children_by_id=False):
+        """
+        get_version_hierarchy_queryset among `members` from a whole level of concepts at once: what each one's own
+        step answers, together. children_by_id reads a large level's child links here, all of them, whatever limits
+        the queryset later: only for a walk that keeps every child.
+        """
         versioned_object_ids = {concept.versioned_object_id for concept in concepts}
         if relation == 'parent_concepts':
             own_rows = members.filter(versioned_object_id__in=versioned_object_ids)
@@ -1695,22 +1704,36 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                 linking_rows = parts[0].union(*parts[1:], all=True)
             return members.filter(versioned_object_id__in=HierarchicalConcepts.objects.filter(
                 child_id__in=linking_rows).values('parent__versioned_object_id'))
-        links = HierarchicalConcepts.objects.filter(parent__versioned_object_id__in=versioned_object_ids)
-        linking_rows = links.values('child_id')
-        if as_at_head:  # the rows whose links these are, as get_level_hierarchy_ids reads them
-            # a HEAD row's are its newest active latest version's: a link whose child row is an active latest version
-            # with no newer one (two with one created_at both count). A join and NOT EXISTS, which reads the latest
-            # versions only, not a subquery per link: a wide LOINC parent has links from every row of each child.
-            newer_latest = Concept.objects.filter(
-                versioned_object_id=OuterRef('child__versioned_object_id'), is_latest_version=True, is_active=True,
-                created_at__gt=OuterRef('child__created_at'))
-            linking_rows = linking_rows.union(
-                Concept.objects.filter(is_latest_version=True, versioned_object_id__in=links.filter(
-                    child_id=F('child__versioned_object_id')).values('child_id')).values('id'),
-                links.filter(child__is_latest_version=True, child__is_active=True).filter(
-                    ~Exists(newer_latest)).values('child__versioned_object_id'),
-                all=True)
-        return members.filter(id__in=linking_rows)
+        if not children_by_id or len(versioned_object_ids) <= Concept.CHILDREN_IN_ONE_QUERY_LIMIT:
+            return members.filter(id__in=Concept.get_linking_child_ids(
+                HierarchicalConcepts.objects.filter(parent__versioned_object_id__in=versioned_object_ids), as_at_head))
+        parent_ids = list(Concept.objects.filter(
+            versioned_object_id__in=versioned_object_ids).values_list('id', flat=True))
+        child_ids = set()
+        for batch in chunks(parent_ids, Concept.CASCADE_BATCH_SIZE):
+            child_ids.update(Concept.get_linking_child_ids(
+                HierarchicalConcepts.objects.filter(parent_id__in=batch), as_at_head))
+        return members.filter(id__in=child_ids)
+
+    @staticmethod
+    def get_linking_child_ids(links, as_at_head=False):
+        """The ids of the rows whose own links these are: each link's child row, or with as_at_head, the rows
+        get_level_hierarchy_ids reads the link for"""
+        child_ids = links.values_list('child_id', flat=True)
+        if not as_at_head:
+            return child_ids
+        # a HEAD row's are its newest active latest version's: a link whose child row is an active latest version
+        # with no newer one (two with one created_at both count). A join and NOT EXISTS, which reads the latest
+        # versions only, not a subquery per link: a wide LOINC parent has links from every row of each child.
+        newer_latest = Concept.objects.filter(
+            versioned_object_id=OuterRef('child__versioned_object_id'), is_latest_version=True, is_active=True,
+            created_at__gt=OuterRef('child__created_at'))
+        return child_ids.union(
+            Concept.objects.filter(is_latest_version=True, versioned_object_id__in=links.filter(
+                child_id=F('child__versioned_object_id')).values('child_id')).values_list('id', flat=True),
+            links.filter(child__is_latest_version=True, child__is_active=True).filter(
+                ~Exists(newer_latest)).values_list('child__versioned_object_id', flat=True),
+            all=True)
 
     @staticmethod
     def newest_latest_version_id(versioned_object_id):
@@ -1768,8 +1791,9 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
 
         return None
 
-    def __get_omit_from_version_criteria(self, omit_if_exists_in, equivalency_map_types_criteria=None):
-        repo_version = self.__get_omit_from_version(omit_if_exists_in)
+    @staticmethod
+    def __get_omit_from_version_criteria(omit_if_exists_in, equivalency_map_types_criteria=None):
+        repo_version = Concept.__get_omit_from_version(omit_if_exists_in)
         concepts_criteria = Q()
         mappings_criteria = Q()
         if repo_version:
@@ -1832,85 +1856,150 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         first) and says it was truncated ($clone uses it to know it is over its budget).
         """
         from core.mappings.models import Mapping
-        empty_result = {'concepts': Concept.objects.none(), 'mappings': Mapping.objects.none()}
-        result = {'concepts': Concept.objects.filter(id=self.id), 'mappings': Mapping.objects.none()}
-
-        if cascade_levels == 0:
-            return result if include_self else empty_result
-
-        if not repo_version:
-            return result if include_self else empty_result
-
-        mappings_criteria = self._get_cascade_mappings_criteria(map_types, exclude_map_types)
-        return_map_types_criteria = self._get_return_map_types_criteria(return_map_types, mappings_criteria)
-        equivalency_map_types_criteria = self._get_equivalency_map_types_criteria(equivalency_map_types)
-        omit_concepts_criteria, omit_mappings_criteria = self.__get_omit_from_version_criteria(
-            omit_if_exists_in, equivalency_map_types_criteria)
-
-        if omit_concepts_criteria and Concept.objects.filter(omit_concepts_criteria).filter(
-                versioned_object_id=self.versioned_object_id).exists():
-            return result if include_self else empty_result
+        only_self = {
+            'concepts': Concept.objects.filter(id=self.id) if include_self else Concept.objects.none(),
+            'mappings': Mapping.objects.none()
+        }
+        if cascade_levels == 0 or not repo_version:
+            return only_self
 
         if isinstance(repo_version, str):  # assumes its cascaded under source version, usage via collection-reference
             source_versions = self.sources.filter(version=decode_string(repo_version))
             if source_versions.count() != 1:
-                return result if include_self else empty_result
+                return only_self
             repo_version = source_versions.first()
-            is_collection = False
-        else:
-            from core.collections.models import Collection
-            is_collection = repo_version.__class__ == Collection
 
-        cascaded = set()  # the versioned objects walked
-        truncated = False
-        concept_ids = {self.id}
-        mapping_ids = set()
+        walk = Concept.walk_cascade(
+            [self.id], repo_version, map_types=map_types, exclude_map_types=exclude_map_types,
+            return_map_types=return_map_types, equivalency_map_types=equivalency_map_types,
+            cascade_levels=cascade_levels, omit_if_exists_in=omit_if_exists_in, max_results=max_results,
+            max_results_strict=max_results_strict, source_mappings=source_mappings,
+            source_to_concepts=source_to_concepts, cascade_mappings=cascade_mappings,
+            cascade_hierarchy=cascade_hierarchy, include_retired=include_retired, reverse=reverse, expansion=expansion)
+        if not walk['started']:
+            return only_self
+        return {
+            'concepts': Concept.objects.filter(id__in=walk['concept_ids']),
+            'mappings': Mapping.objects.filter(id__in=walk['mapping_ids']).order_by('map_type', 'sort_weight'),
+            'truncated': walk['truncated']
+        }
 
-        def build_result():
-            result['concepts'] = Concept.objects.filter(id__in=concept_ids).exclude(omit_concepts_criteria)
-            result['mappings'] = Mapping.objects.filter(id__in=mapping_ids).exclude(
-                omit_mappings_criteria).order_by('map_type', 'sort_weight')
+    @staticmethod
+    def cascade_from_each(concept_ids, repo_version, cascade_levels=ALL, max_results=1000, **kwargs):
+        """
+        (concept ids, mapping ids): what `cascade` from each of these rows, one per concept, answers, together. One
+        walk from all of them where that can't change the answer: for one level, which max_results never cuts, or with
+        no max_results. Otherwise a walk from each, as max_results caps each walk on its own.
+        """
+        concept_ids = list(concept_ids)
+        if len(concept_ids) > 1 and (cascade_levels in (0, 1) or max_results is None):
+            walk = Concept.walk_cascade(
+                concept_ids, repo_version, cascade_levels=cascade_levels, max_results=None, **kwargs)
+            if walk:
+                return walk['concept_ids'], walk['mapping_ids']
 
-        def count():
-            return result['concepts'].count() + result['mappings'].count()
+        reached_concept_ids, reached_mapping_ids = set(), set()
+        for concept in Concept.get_cascade_rows(concept_ids):
+            result = concept.cascade(
+                repo_version=repo_version, cascade_levels=cascade_levels, max_results=max_results, **kwargs)
+            reached_concept_ids.update(result['concepts'].values_list('id', flat=True))
+            reached_mapping_ids.update(result['mappings'].values_list('id', flat=True))
+        return reached_concept_ids, reached_mapping_ids
+
+    @staticmethod
+    def walk_cascade(  # pylint: disable=too-many-arguments,too-many-locals
+            start_ids, repo_version, map_types=None, exclude_map_types=None, return_map_types=ALL,
+            equivalency_map_types=None, cascade_levels=ALL, omit_if_exists_in=None, max_results=None,
+            max_results_strict=False, **step_options
+    ):
+        """
+        The walk of `cascade`, from one row or from several at once: {'concept_ids', 'mapping_ids', 'truncated',
+        'started': whether any start is walked}. A start the omit repo holds isn't, and adds only itself. Each concept
+        is walked once, at its shortest distance from any start, so several starts reach what their own walks reach
+        together. None when that may not hold: they reach a second row of a concept (may_walks_differ).
+        `max_results` caps the whole walk.
+        """
+        from core.collections.models import Collection
+        mappings_criteria = Concept._get_cascade_mappings_criteria(map_types, exclude_map_types)
+        omit_concepts_criteria, omit_mappings_criteria = Concept.__get_omit_from_version_criteria(
+            omit_if_exists_in, Concept._get_equivalency_map_types_criteria(equivalency_map_types))
+        is_strict = max_results_strict and max_results is not None
+        step_options = {
+            **step_options, 'children_by_id': len(start_ids) > 1 and not is_strict,
+            'repo_version': repo_version, 'is_collection': repo_version.__class__ == Collection,
+            'mappings_criteria': mappings_criteria,
+            'return_map_types_criteria': Concept._get_return_map_types_criteria(return_map_types, mappings_criteria)
+        }
+        concept_ids, mapping_ids = set(start_ids), set()
+        new_ids = set(start_ids)
+        if omit_concepts_criteria:
+            for batch in chunks(sorted(start_ids), Concept.CASCADE_BATCH_SIZE):
+                new_ids.difference_update(
+                    Concept.objects.filter(omit_concepts_criteria).filter(id__in=batch).values_list('id', flat=True))
+        started, truncated = bool(new_ids), False
+        starts = {}  # versioned object id: the row it started from
+        walked = set()  # the versioned objects walked
 
         level = cascade_levels
-        while level == ALL or level > 0:
-            if cascaded and max_results is not None and count() >= max_results:
+        while new_ids and (level == ALL or level > 0):
+            if walked and max_results is not None and len(concept_ids) + len(mapping_ids) >= max_results:
                 break  # not strict: the levels walked so far, however far past max_results the last took them
-            frontier = list(result['concepts'].exclude(versioned_object_id__in=cascaded))
+            rows = list(Concept.get_cascade_rows(new_ids))
+            if len(start_ids) > 1 and Concept.may_walks_differ(rows, walked, starts):
+                return None
+            frontier = [row for row in rows if row.versioned_object_id not in walked]
             if not frontier:
                 break
-            step = Concept.get_level_cascaded_resources(
-                frontier, repo_version=repo_version,
-                source_mappings=source_mappings, source_to_concepts=source_to_concepts,
-                mappings_criteria=mappings_criteria, cascade_mappings=cascade_mappings,
-                cascade_hierarchy=cascade_hierarchy,
-                include_retired=include_retired, reverse=reverse, is_collection=is_collection,
-                return_map_types_criteria=return_map_types_criteria, expansion=expansion
-            )
-            cascaded.update(concept.versioned_object_id for concept in frontier)
-            if max_results_strict and max_results is not None:
-                # this level's new entries, mappings first, as in the hierarchy view; no more than there's room for
-                room = max(max_results - count(), 0)
-                new_mapping_ids = list(step['mappings'].exclude(omit_mappings_criteria).exclude(
-                    id__in=mapping_ids).order_by('id').values_list('id', flat=True)[:room])
-                new_concept_ids = Concept.get_reached_ids(
-                    step, omit_concepts_criteria, concept_ids, room - len(new_mapping_ids))
-                mapping_ids.update(new_mapping_ids)
-                concept_ids.update(new_concept_ids)
-                build_result()
-                if len(new_mapping_ids) + len(new_concept_ids) >= room:
-                    truncated = True  # it reached max_results: a wider level, or one more, is left out
-                    break
-            else:
-                concept_ids.update(Concept.get_reached_ids(step))
-                mapping_ids.update(step['mappings'].values_list('id', flat=True))
-                build_result()
+            starts = starts or {row.versioned_object_id: row for row in frontier}
+            walked.update(row.versioned_object_id for row in frontier)
+            new_ids = set()
+            # a strict walk is cut by id across the whole level, so it's never read in batches
+            for batch in chunks(frontier, len(frontier) if is_strict else Concept.CASCADE_BATCH_SIZE):
+                step = Concept.get_level_cascaded_resources(batch, **step_options)
+                mappings = step['mappings'].exclude(omit_mappings_criteria)
+                if is_strict:
+                    # this level's new entries, mappings first, as in the hierarchy view; no more than there's room for
+                    room = max(max_results - len(concept_ids) - len(mapping_ids), 0)
+                    new_mapping_ids = list(mappings.exclude(
+                        id__in=mapping_ids).order_by('id').values_list('id', flat=True)[:room])
+                    new_ids.update(Concept.get_reached_ids(
+                        step, omit_concepts_criteria, concept_ids, room - len(new_mapping_ids)))
+                    mapping_ids.update(new_mapping_ids)
+                    truncated = len(new_mapping_ids) + len(new_ids) >= room  # a wider level, or one more, is left out
+                else:
+                    new_ids.update(Concept.get_reached_ids(step, omit_concepts_criteria))
+                    mapping_ids.update(mappings.values_list('id', flat=True))
+            new_ids -= concept_ids
+            concept_ids |= new_ids
+            if truncated:
+                break
             level = level if level == ALL else level - 1
 
-        result['truncated'] = truncated
-        return result
+        return {'concept_ids': concept_ids, 'mapping_ids': mapping_ids, 'truncated': truncated, 'started': started}
+
+    @staticmethod
+    def get_cascade_rows(concept_ids):
+        """These rows, in batches, with only the fields a cascade reads"""
+        for batch in chunks(sorted(concept_ids), Concept.CASCADE_BATCH_SIZE):
+            yield from Concept.objects.filter(id__in=batch).only('id', 'versioned_object_id', 'is_latest_version')
+
+    @staticmethod
+    def may_walks_differ(rows, walked, starts):
+        """
+        Whether, once a walk from several starts reaches these rows, a walk from each may answer otherwise. Each walks
+        the first row of a concept it reaches, so two may walk different rows of one. That's no different for the HEAD
+        row of a concept started from at another row, if its step reads no links or mappings the start's doesn't.
+        """
+        frontier = [row for row in rows if row.versioned_object_id not in walked]
+        if len({row.versioned_object_id for row in frontier}) < len(frontier):
+            return True
+        repeated = [row for row in rows if row.versioned_object_id in walked]
+        if any(not row.is_versioned_object or row.versioned_object_id not in starts for row in repeated):
+            return True
+        return any(
+            not Concept.get_level_hierarchy_ids(batch) <= Concept.get_level_hierarchy_ids(
+                [starts[row.versioned_object_id] for row in batch])
+            for batch in chunks(repeated, Concept.CASCADE_BATCH_SIZE))
 
     def cascade_as_hierarchy(  # pylint: disable=too-many-arguments,too-many-locals,unused-argument,too-many-statements,too-many-branches
             self, repo_version=None, source_mappings=True, source_to_concepts=True,
@@ -2028,7 +2117,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
     def get_level_cascaded_resources(  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches
             concepts, repo_version, is_collection=False, reverse=False, expansion=None, source_mappings=True,
             source_to_concepts=True, mappings_criteria=None, cascade_mappings=True, cascade_hierarchy=True,
-            include_retired=False, include_self=True, return_map_types_criteria=None
+            include_retired=False, include_self=True, return_map_types_criteria=None, children_by_id=False
     ):
         """
         $cascade's step from a whole level of concepts at once, in one query per kind: what each concept's own step
@@ -2036,7 +2125,7 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
         'mappings', 'parts': all it reaches, part by part (get_reached_ids)}. Forward: the mappings from them and their
         children; reverse: the mappings to them and their parents. In a source version, a mapping reaches the
         version's rows of a concept in the source it starts from; in a collection version, the members of `expansion`
-        (by default its default one).
+        (by default its default one). children_by_id: see get_level_version_hierarchy_queryset.
         """
         from core.mappings.models import Mapping
         ids = {concept.id for concept in concepts}
@@ -2070,7 +2159,8 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
             if cascade_hierarchy:
                 hierarchy_queryset = Concept.get_level_hierarchy_queryset(
                     concepts, 'parent_concepts' if reverse else 'child_concepts', repo_version,
-                    {'expansion_set': expansion} if is_collection else {'sources': repo_version})
+                    {'expansion_set': expansion} if is_collection else {'sources': repo_version},
+                    children_by_id=children_by_id)
                 if not include_retired:
                     hierarchy_queryset = hierarchy_queryset.filter(retired=False)
                 result['parts'].append(hierarchy_queryset)
