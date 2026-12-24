@@ -105,14 +105,14 @@ class CascadeLevelStepTest(OCLTestCase):
             self.assertEqual(concepts, {heads['child'].id, heads['other'].id, heads['parent'].id, heads['top'].id})
 
     @staticmethod
-    def children_of(level, repo_version):
+    def children_of(level, repo_version, **kwargs):
         return set(Concept.get_level_hierarchy_queryset(
             level, 'child_concepts', repo_version,
-            {'expansion_set': repo_version.expansion} if repo_version.is_collection else {'sources': repo_version}
-        ).values_list('id', flat=True))
+            {'expansion_set': repo_version.expansion} if repo_version.is_collection else {'sources': repo_version},
+            **kwargs).values_list('id', flat=True))
 
     def test_the_children_of_a_large_level_are_those_of_a_small_one(self):  # pylint: disable=too-many-locals
-        """Past CHILDREN_IN_ONE_QUERY_LIMIT, the links are read by id, in batches, not by joining every link"""
+        """Past CHILDREN_IN_ONE_QUERY_LIMIT, children_by_id reads the links by id, in batches, not by a join"""
         _, release, rows = release_with_a_link_to_an_older_row()
         source = OrganizationSourceFactory()
         tops = [ConceptFactory(parent=source) for _ in range(3)]
@@ -136,7 +136,7 @@ class CascadeLevelStepTest(OCLTestCase):
                 with patch.object(Concept, 'CHILDREN_IN_ONE_QUERY_LIMIT', len(level) - 1), \
                         patch.object(Concept, 'CASCADE_BATCH_SIZE', batch_size), \
                         CaptureQueriesContext(connection) as context:
-                    self.assertEqual(self.children_of(level, repo_version), expected)
+                    self.assertEqual(self.children_of(level, repo_version, children_by_id=True), expected)
                 reads_by_id = sum('"parent_id" IN (' in query['sql'] for query in context.captured_queries)
                 self.assertGreaterEqual(reads_by_id, 2 if batch_size == 2 else 1)
 
@@ -190,6 +190,28 @@ class CascadeWalkTest(OCLTestCase):
         self.assertTrue(reads_of_children(context.captured_queries))
         for sql in reads_of_children(context.captured_queries):
             self.assertIn('LIMIT 5', sql)
+
+    def test_a_strict_walk_of_a_large_level_reads_no_more_than_fits(self):
+        source = OrganizationSourceFactory()
+        root = ConceptFactory(parent=source)
+        children = [ConceptFactory(parent=source) for _ in range(3)]
+        for child in children:
+            child.parent_concepts.add(root)
+        grandchildren = [ConceptFactory(parent=source) for _ in range(6)]
+        for index, grandchild in enumerate(grandchildren):
+            grandchild.parent_concepts.add(children[index % 3])
+        collection = collection_holding([root, *children, *grandchildren])
+
+        with patch.object(Concept, 'CHILDREN_IN_ONE_QUERY_LIMIT', 1), CaptureQueriesContext(connection) as context:
+            result = root.cascade(repo_version=collection, max_results=5, max_results_strict=True)  # room for one more
+
+        self.assertTrue(result['truncated'])
+        self.assertEqual(ids(result['concepts']), sorted(each.id for each in (root, *children, grandchildren[0])))
+        reads_of_links = [
+            query['sql'] for query in context.captured_queries if 'concepts_hierarchicalconcepts' in query['sql']]
+        self.assertEqual(len(reads_of_links), 2)  # one per level
+        for sql in reads_of_links:
+            self.assertRegex(sql, r'LIMIT \d+$')  # its own, not the one an EXISTS in it has
 
     def test_a_deep_chain_is_walked_without_a_frame_per_level(self):
         source = OrganizationSourceFactory()
@@ -308,6 +330,18 @@ class CascadeFromEachTest(OCLTestCase):
             self.assert_reaches_what_each_does(
                 [rows[index] for index in (1, 2, 6)], repo_version, max_results=None, cascade_levels=levels,
                 reverse=reverse, include_retired=include_retired)
+
+    def test_only_a_walk_from_several_concepts_reads_a_large_level_by_id(self):
+        def reads_by_id(starts):
+            with CaptureQueriesContext(connection) as context:
+                Concept.cascade_from_each([start.id for start in starts], repo_version, max_results=None)
+            return sum('"parent_id" IN (' in query['sql'] for query in context.captured_queries)
+
+        for repo_version, rows in self.walks[1:]:  # a source's HEAD always reads them by id
+            with patch.object(Concept, 'CHILDREN_IN_ONE_QUERY_LIMIT', 1):
+                self.assert_reaches_what_each_does([rows[0], rows[1], rows[6]], repo_version, max_results=None)
+                self.assertGreater(reads_by_id([rows[0], rows[1], rows[6]]), 0)
+                self.assertEqual(reads_by_id([rows[0]]), 0)
 
     def test_with_each_option(self):
         for (repo_version, rows), levels, options in product(self.walks, (1, ALL), (
