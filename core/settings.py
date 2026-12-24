@@ -10,7 +10,9 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/3.0/ref/settings/
 """
 
+import math
 import os
+import urllib.parse
 
 from corsheaders.defaults import default_headers
 from django.core.exceptions import ImproperlyConfigured
@@ -75,6 +77,37 @@ else:
 # When set, ES_SYNC overrides the environment's default, e.g. for Celery workers
 if os.environ.get('ES_SYNC', '').strip():
     ES_SYNC = os.environ['ES_SYNC'].strip().lower() == 'true'
+
+
+def get_positive_number_from_env(name, default, cast=float):
+    """A positive, finite number from the environment; unset or blank means the default."""
+    value = (os.environ.get(name) or '').strip()
+    if not value:
+        return default
+    try:
+        number = cast(value)
+    except ValueError as ex:
+        raise ImproperlyConfigured(f'{name} must be a number, not {value!r}.') from ex
+    if not math.isfinite(number) or number <= 0:
+        raise ImproperlyConfigured(f'{name} must be a positive number, not {value!r}.')
+    return number
+
+
+def get_reranker_service_url(url, token):
+    """The rerank endpoint's base URL, checked so a mistake fails at startup rather than silently on every call."""
+    url = (url or '').strip().rstrip('/')
+    if not url:
+        return ''
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        raise ImproperlyConfigured(f'RERANKER_SERVICE_URL must be an http(s) URL, not {url!r}.')
+    if '?' in url or '#' in url or parsed.params:  # even a bare one, which parses as empty
+        raise ImproperlyConfigured('RERANKER_SERVICE_URL is a base URL: no query string or fragment.')
+    if parsed.path.endswith('/rerank'):
+        raise ImproperlyConfigured('RERANKER_SERVICE_URL is the base URL: leave out /rerank, which is added to it.')
+    if token and parsed.scheme == 'http' and parsed.hostname not in ('localhost', '127.0.0.1', '::1'):
+        raise ImproperlyConfigured('RERANKER_SERVICE_URL must use https when RERANKER_SERVICE_TOKEN is set.')
+    return url
 
 
 def get_set_from_env(name):
@@ -773,15 +806,19 @@ RERANKER_SIGMOID_MODEL_PREFIXES = [
     if value.strip()
 ]
 # The reranker model: the one the rerank endpoint serves, or loaded in-process (unless NO_ENCODER) when there's none
-ENCODER_MODEL_NAME = os.environ.get('RERANKER_MODEL_NAME', 'BAAI/bge-reranker-v2-m3')
+ENCODER_MODEL_NAME = (os.environ.get('RERANKER_MODEL_NAME') or '').strip() or 'BAAI/bge-reranker-v2-m3'
 ENCODER = None
-# A rerank endpoint in the TEI /rerank format, e.g. a Hugging Face Inference Endpoint. Unset reranks in-process.
-RERANKER_SERVICE_URL = os.environ.get('RERANKER_SERVICE_URL', '').rstrip('/')
-RERANKER_SERVICE_TOKEN = os.environ.get('RERANKER_SERVICE_TOKEN', '')
+# A rerank endpoint's base URL (no /rerank) in the TEI format, e.g. a Hugging Face Inference Endpoint; unset reranks
+# in-process. TEI truncates at the model's limit, in-process at 128 tokens, so scores match only on shorter texts.
+RERANKER_SERVICE_TOKEN = os.environ.get('RERANKER_SERVICE_TOKEN', '').strip()
+RERANKER_SERVICE_URL = get_reranker_service_url(os.environ.get('RERANKER_SERVICE_URL'), RERANKER_SERVICE_TOKEN)
 # An API request's time for the rerank endpoint, across its batches and rows, before it stops calling it
-RERANKER_SERVICE_BUDGET_SECONDS = float(os.environ.get('RERANKER_SERVICE_BUDGET_SECONDS', 20))
+RERANKER_SERVICE_BUDGET_SECONDS = get_positive_number_from_env('RERANKER_SERVICE_BUDGET_SECONDS', 20.0)
 # Texts per endpoint request; TEI refuses more than its --max-client-batch-size (32 by default)
-RERANKER_SERVICE_BATCH_SIZE = int(os.environ.get('RERANKER_SERVICE_BATCH_SIZE', 32))
+RERANKER_SERVICE_BATCH_SIZE = get_positive_number_from_env('RERANKER_SERVICE_BATCH_SIZE', 32, int)
+# After the endpoint hangs or can't be reached, requests skip it this long, then one request tries it again. Keep it
+# above the budget, or a call from before an outage can time out after a retry succeeded and start another skip.
+RERANKER_SERVICE_RETRY_SECONDS = get_positive_number_from_env('RERANKER_SERVICE_RETRY_SECONDS', 30.0)
 # The model concept vectors are encoded with. Each concept doc records it, and a vector is only reused while it's
 # unchanged (OpenConceptLab/ocl_online#247), so it's set even where the model isn't loaded.
 LM_MODEL_NAME = 'all-MiniLM-L6-v2'
