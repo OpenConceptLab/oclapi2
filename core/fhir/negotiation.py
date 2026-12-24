@@ -8,11 +8,12 @@ from django.http import HttpResponse
 from django.utils.http import parse_header_parameters
 from rest_framework.exceptions import NotAcceptable, UnsupportedMediaType
 from rest_framework.negotiation import DefaultContentNegotiation
-from rest_framework.parsers import BaseParser, FormParser, JSONParser, MultiPartParser
+from rest_framework.parsers import BaseParser, FormParser, MultiPartParser
 from rest_framework.renderers import BaseRenderer, JSONRenderer
 from rest_framework.utils.mediatypes import _MediaType
 from rest_framework.versioning import AcceptHeaderVersioning
 
+from core.common.parsers import JSONObjectParser
 from core.fhir import outcomes
 from core.fhir.constants import (
     ACCEPTED_FHIR_VERSIONS, FHIR_JSON, FHIR_VERSION, FHIR_XML, FORMAT_PARAMETERS, MEDIA_TYPE_ALIASES)
@@ -119,7 +120,7 @@ class FhirVersioning(AcceptHeaderVersioning):
         return self.default_version
 
 
-class FhirJsonParser(JSONParser):
+class FhirJsonParser(JSONObjectParser):
     media_type = FHIR_JSON
 
 
@@ -144,7 +145,7 @@ class FhirXmlRenderer(BaseRenderer):
         return to_xml(data)
 
 
-PARSER_CLASSES = (FhirJsonParser, JSONParser, FhirXmlParser, FormParser, MultiPartParser)
+PARSER_CLASSES = (FhirJsonParser, JSONObjectParser, FhirXmlParser, FormParser, MultiPartParser)
 RENDERER_CLASSES = (FhirJsonRenderer, JSONRenderer, FhirXmlRenderer)
 
 

@@ -57,6 +57,7 @@ from core.common.mixins import (
     ConceptDictionaryCreateMixin, ListWithHeadersMixin, ConceptDictionaryUpdateMixin,
     ConceptContainerExportMixin,
     ConceptContainerProcessingMixin, RepoLatestVersionMixin, RepoVersionListMixin)
+from core.common.parsers import ANY_JSON_PARSER_CLASSES
 from core.common.permissions import (
     CanViewConceptDictionary, CanEditConceptDictionary, HasAccessToVersionedObject,
     CanViewConceptDictionaryVersion, CanEditConceptDictionaryVersion
@@ -499,8 +500,20 @@ class CollectionReferencesView(
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
-        expressions = request.data.get("references") or request.data.get("expressions")
-        reference_ids = request.data.get("ids")
+        # every field sent is checked, an empty one too, so nothing is deleted unless all of them are valid
+        errors = {}
+        for field in ('references', 'expressions'):
+            value = request.data.get(field, [])
+            if value != ALL and not (
+                    isinstance(value, list) and all(isinstance(expression, str) for expression in value)):
+                errors[field] = [f'a list of expressions, or "{ALL}"']
+        reference_ids = request.data.get('ids', [])
+        if not isinstance(reference_ids, list) or not all(str(_id).isdecimal() for _id in reference_ids):
+            errors['ids'] = ['a list of reference ids']
+        if errors:
+            return Response(errors, status=status.HTTP_400_BAD_REQUEST)
+
+        expressions = request.data.get('references') or request.data.get('expressions')
         if not expressions and not reference_ids:
             return Response(status=status.HTTP_400_BAD_REQUEST)
 
@@ -515,7 +528,7 @@ class CollectionReferencesView(
         return Response({'message': OK_MESSAGE}, status=status.HTTP_204_NO_CONTENT)
 
     def get_data(self):
-        cascade = get(self.request, 'data.cascade', None) or self.request.query_params.get('cascade', '').lower()
+        cascade = get(self.request.data, 'cascade') or self.request.query_params.get('cascade', '').lower()
         transform = self.request.query_params.get('transformReferences', '').lower()
         data = get(self.request.data, 'data')
         if isinstance(data, dict) and all(not data.get(key) for key in data.keys() if key not in ['exclude']):
@@ -737,7 +750,7 @@ class CollectionReferencesPreview(CollectionBaseView):
         return CollectionReferenceSerializer
 
     def get_data(self):
-        cascade = get(self.request, 'data.cascade', None) or self.request.query_params.get('cascade', '').lower()
+        cascade = get(self.request.data, 'cascade') or self.request.query_params.get('cascade', '').lower()
         transform = self.request.query_params.get('transformReferences', '').lower()
         data = get(self.request.data, 'data')
         if isinstance(data, dict) and all(not data.get(key) for key in data.keys() if key not in ['exclude']):
@@ -1642,6 +1655,7 @@ class CollectionClientConfigsView(CollectionBaseView, ResourceClientConfigsView)
 
 
 class ReferenceExpressionResolveView(APIView):
+    parser_classes = ANY_JSON_PARSER_CLASSES
     serializer_class = ReferenceExpressionResolveSerializer
 
     def get_throttles(self):

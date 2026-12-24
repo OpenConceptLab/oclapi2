@@ -1540,7 +1540,7 @@ class ConceptRetrieveUpdateDestroyViewTest(OCLAPITestCase):
 
         response = self.client.put(
             extra_url('tao'),
-            {'tao': None},
+            {'foo': 'te-ching'},
             HTTP_AUTHORIZATION='Token ' + self.token,
             format='json'
         )

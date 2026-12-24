@@ -9,7 +9,6 @@ from rest_framework.permissions import IsAdminUser
 from rest_framework.response import Response
 
 from core.common.constants import HEAD, ACCESS_TYPE_NONE, LIST_DEFAULT_LIMIT
-from core.common.exceptions import Http400
 from core.common.mixins import ListWithHeadersMixin, ConceptDictionaryMixin
 from core.common.swagger_parameters import (
     q_param, limit_param, sort_desc_param, page_param, sort_asc_param, verbose_param,
@@ -157,8 +156,6 @@ class MappingListView(MappingBaseView, ListWithHeadersMixin, CreateModelMixin):
             raise Http404()
         self.check_object_permissions(request, self.parent_resource)
         data = request.data.dict() if isinstance(request.data, QueryDict) else request.data
-        if isinstance(data, list):
-            raise Http400()
         serializer = self.get_serializer(data={
             **data, 'parent_id': self.parent_resource.id
         })
