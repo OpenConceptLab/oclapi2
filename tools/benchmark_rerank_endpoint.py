@@ -166,6 +166,21 @@ class EndpointError(Exception):
     pass
 
 
+def read_batch_scores(answer, size):
+    """A batch's scores in the order of its texts, or EndpointError for an answer the API's client would refuse."""
+    if not isinstance(answer, list) or len(answer) != size:
+        raise EndpointError('incomplete answer')
+    scores = [None] * size
+    for item in answer:
+        index, score = (item.get('index'), item.get('score')) if isinstance(item, dict) else (None, None)
+        if type(index) is not int or not 0 <= index < size or scores[index] is not None:  # pylint: disable=unidiomatic-typecheck
+            raise EndpointError('invalid index in the answer')
+        if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 1:
+            raise EndpointError('invalid score in the answer')
+        scores[index] = float(score)
+    return scores
+
+
 class Endpoint:
     """Calls the endpoint as the API's client does: batches one after another, a new connection per ranking."""
     def __init__(self, batch_size, timeout):
@@ -199,14 +214,12 @@ class Endpoint:
                             if response.status != 200:
                                 raise EndpointError(f'HTTP {response.status}')
                             answer = await response.json(content_type=None)
-                        if sorted(item['index'] for item in answer) != list(range(len(batch))):
-                            raise EndpointError('incomplete answer')
-                        scores.update({batch[item['index']]: float(item['score']) for item in answer})
+                        scores.update(zip(batch, read_batch_scores(answer, len(batch))))
         except TimeoutError as ex:
             raise EndpointError(f'no answer in {self.timeout:g} s') from ex
         except aiohttp.ClientError as ex:
             raise EndpointError(type(ex).__name__) from ex
-        except (ValueError, KeyError, TypeError) as ex:
+        except ValueError as ex:
             raise EndpointError('unreadable answer') from ex
         return scores
 
