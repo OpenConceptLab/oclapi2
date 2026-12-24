@@ -232,6 +232,8 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
     # of the concepts an id or URL in a source names, the one it resolves to: the live one, else the lowest id
     RESOLVE_ORDER = ('-is_active', 'retired', 'id')
     CASCADE_BATCH_SIZE = 5000  # rows a cascade reads or steps from in one query
+    # past this many concepts, one query for their children scans every hierarchy link: links are read by id instead
+    CHILDREN_IN_ONE_QUERY_LIMIT = 100
 
     class Meta:
         db_table = 'concepts'
@@ -1696,22 +1698,36 @@ class Concept(ConceptValidationMixin, SourceChildMixin, VersionedModel):  # pyli
                 linking_rows = parts[0].union(*parts[1:], all=True)
             return members.filter(versioned_object_id__in=HierarchicalConcepts.objects.filter(
                 child_id__in=linking_rows).values('parent__versioned_object_id'))
-        links = HierarchicalConcepts.objects.filter(parent__versioned_object_id__in=versioned_object_ids)
-        linking_rows = links.values('child_id')
-        if as_at_head:  # the rows whose links these are, as get_level_hierarchy_ids reads them
-            # a HEAD row's are its newest active latest version's: a link whose child row is an active latest version
-            # with no newer one (two with one created_at both count). A join and NOT EXISTS, which reads the latest
-            # versions only, not a subquery per link: a wide LOINC parent has links from every row of each child.
-            newer_latest = Concept.objects.filter(
-                versioned_object_id=OuterRef('child__versioned_object_id'), is_latest_version=True, is_active=True,
-                created_at__gt=OuterRef('child__created_at'))
-            linking_rows = linking_rows.union(
-                Concept.objects.filter(is_latest_version=True, versioned_object_id__in=links.filter(
-                    child_id=F('child__versioned_object_id')).values('child_id')).values('id'),
-                links.filter(child__is_latest_version=True, child__is_active=True).filter(
-                    ~Exists(newer_latest)).values('child__versioned_object_id'),
-                all=True)
-        return members.filter(id__in=linking_rows)
+        if len(versioned_object_ids) <= Concept.CHILDREN_IN_ONE_QUERY_LIMIT:
+            return members.filter(id__in=Concept.get_linking_child_ids(
+                HierarchicalConcepts.objects.filter(parent__versioned_object_id__in=versioned_object_ids), as_at_head))
+        parent_ids = list(Concept.objects.filter(
+            versioned_object_id__in=versioned_object_ids).values_list('id', flat=True))
+        child_ids = set()
+        for batch in chunks(parent_ids, Concept.CASCADE_BATCH_SIZE):
+            child_ids.update(Concept.get_linking_child_ids(
+                HierarchicalConcepts.objects.filter(parent_id__in=batch), as_at_head))
+        return members.filter(id__in=child_ids)
+
+    @staticmethod
+    def get_linking_child_ids(links, as_at_head=False):
+        """The ids of the rows whose own links these are: each link's child row, or with as_at_head, the rows
+        get_level_hierarchy_ids reads the link for"""
+        child_ids = links.values_list('child_id', flat=True)
+        if not as_at_head:
+            return child_ids
+        # a HEAD row's are its newest active latest version's: a link whose child row is an active latest version
+        # with no newer one (two with one created_at both count). A join and NOT EXISTS, which reads the latest
+        # versions only, not a subquery per link: a wide LOINC parent has links from every row of each child.
+        newer_latest = Concept.objects.filter(
+            versioned_object_id=OuterRef('child__versioned_object_id'), is_latest_version=True, is_active=True,
+            created_at__gt=OuterRef('child__created_at'))
+        return child_ids.union(
+            Concept.objects.filter(is_latest_version=True, versioned_object_id__in=links.filter(
+                child_id=F('child__versioned_object_id')).values('child_id')).values_list('id', flat=True),
+            links.filter(child__is_latest_version=True, child__is_active=True).filter(
+                ~Exists(newer_latest)).values_list('child__versioned_object_id', flat=True),
+            all=True)
 
     @staticmethod
     def newest_latest_version_id(versioned_object_id):

@@ -104,6 +104,42 @@ class CascadeLevelStepTest(OCLTestCase):
                 [heads['child'], heads['other']], collection, is_collection=True, reverse=True)
             self.assertEqual(concepts, {heads['child'].id, heads['other'].id, heads['parent'].id, heads['top'].id})
 
+    @staticmethod
+    def children_of(level, repo_version):
+        return set(Concept.get_level_hierarchy_queryset(
+            level, 'child_concepts', repo_version,
+            {'expansion_set': repo_version.expansion} if repo_version.is_collection else {'sources': repo_version}
+        ).values_list('id', flat=True))
+
+    def test_the_children_of_a_large_level_are_those_of_a_small_one(self):  # pylint: disable=too-many-locals
+        """Past CHILDREN_IN_ONE_QUERY_LIMIT, the links are read by id, in batches, not by joining every link"""
+        _, release, rows = release_with_a_link_to_an_older_row()
+        source = OrganizationSourceFactory()
+        tops = [ConceptFactory(parent=source) for _ in range(3)]
+        children = [ConceptFactory(parent=source) for _ in range(5)]
+        older = ConceptFactory(
+            parent=source, mnemonic=children[2].mnemonic, version='older', versioned_object=children[2],
+            is_latest_version=False)
+        for child, parent in (
+                (children[0], tops[0]), (children[1].get_latest_version(), tops[0].get_latest_version()),
+                (older, tops[1]), (children[3].get_latest_version(), tops[2]), (children[4], children[0])):
+            child.parent_concepts.add(parent)
+        every_row = [*tops, *children, older, *(child.get_latest_version() for child in children)]
+
+        for level, repo_version in (
+                (list(rows.values()), release), (tops, collection_holding(every_row)),
+                (tops, collection_holding(every_row, 'v1')), (tops, collection_holding([*tops, *children])),
+                ([*tops, children[0]], collection_holding([*tops, *(each.get_latest_version() for each in children)]))):
+            expected = self.children_of(level, repo_version)
+            self.assertTrue(expected)
+            for batch_size in (2, 5000):
+                with patch.object(Concept, 'CHILDREN_IN_ONE_QUERY_LIMIT', len(level) - 1), \
+                        patch.object(Concept, 'CASCADE_BATCH_SIZE', batch_size), \
+                        CaptureQueriesContext(connection) as context:
+                    self.assertEqual(self.children_of(level, repo_version), expected)
+                reads_by_id = sum('"parent_id" IN (' in query['sql'] for query in context.captured_queries)
+                self.assertGreaterEqual(reads_by_id, 2 if batch_size == 2 else 1)
+
 
 class CascadeWalkTest(OCLTestCase):
     def test_a_strict_walk_keeps_the_nearest_entries(self):
