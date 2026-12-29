@@ -1,9 +1,11 @@
 import ast
 import logging
 from collections import OrderedDict
+from collections.abc import Mapping
 
 from pydash import get
 from rest_framework import serializers
+from rest_framework.utils import html
 from rest_framework.fields import CharField, BooleanField, SerializerMethodField, ChoiceField, \
     DateTimeField
 
@@ -18,7 +20,7 @@ from core.concepts.serializers import ConceptDetailSerializer
 from core.fhir import search as fhir_search
 from core.fhir.properties import (
     R4_FILTER_OPERATORS, code_system_filters, declarations, definition_of, property_values, standard_meaning)
-from core.fhir.serializers import CanonicalUrlField, FhirRepositorySerializerMixin, TitleField
+from core.fhir.serializers import CanonicalUrlField, FhirDateTimeField, FhirRepositorySerializerMixin, TitleField
 from core.sources.constants import CONTENT_TYPE_SUPPLEMENT
 from core.sources.models import Source
 from core.sources.serializers import SourceCreateOrUpdateSerializer
@@ -374,7 +376,7 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
     versionNeeded = BooleanField(source='version_needed', required=False)
     collectionReference = CharField(source='collection_reference', required=False)
     hierarchyMeaning = CharField(source='hierarchy_meaning', required=False)
-    revisionDate = DateTimeField(source='revision_date', required=False)
+    date = FhirDateTimeField(source='revision_date', required=False)
     text = TextField(required=False)
 
     class Meta:
@@ -382,7 +384,7 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         fields = ('resourceType', 'extension', 'url', 'title', 'status', 'id', 'language', 'count', 'content',
                   'supplements', 'property', 'meta',
                   'version', 'identifier', 'contact', 'jurisdiction', 'name', 'description', 'publisher', 'purpose',
-                  'copyright', 'revisionDate', 'experimental', 'caseSensitive', 'compositional', 'versionNeeded',
+                  'copyright', 'date', 'experimental', 'caseSensitive', 'compositional', 'versionNeeded',
                   'collectionReference', 'hierarchyMeaning', 'filter', 'concept', 'text')
 
     @staticmethod
@@ -394,7 +396,8 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         Its concepts are written as the code system says (CodeSystemConceptField): whether it's a supplement, its
         language, and the codes it declares the standard inactive property under. An update that doesn't say keeps
         HEAD's, which it saves onto (update_head): its property declarations included, so a concept's value under an
-        inactive code HEAD declares is read as inactive.
+        inactive code HEAD declares is read as inactive. Its date is FHIR's `date`;
+        `revisionDate`, the name OCL used before, is still read when `date` isn't given.
         """
         head = get(self.instance, 'head')
         supplement = get(data, 'content', get(head, 'content_type')) == CONTENT_TYPE_SUPPLEMENT
@@ -404,7 +407,21 @@ class CodeSystemDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         self.context.update(
             supplement=supplement, language=get(data, 'language') or get(head, 'default_locale') or unsaid,
             inactive_codes=inactive_codes(declared), **{ALLOWS_ANY_LANGUAGE: supplement})
-        ret = super().to_internal_value(data)
+        errors, ret = {}, {}
+        try:
+            ret = super().to_internal_value(data)
+        except serializers.ValidationError as error:
+            if not isinstance(data, Mapping):  # not an object: DRF's own error, alone
+                raise
+            errors = dict(error.detail)
+        legacy = data.get('revisionDate')
+        if 'revisionDate' in data and 'date' not in data and not (legacy == '' and html.is_html_input(data)):
+            try:  # a blank form field is left out, as DRF leaves out a blank optional form field
+                ret['revision_date'] = self.fields['date'].run_validation(legacy)
+            except serializers.ValidationError as error:
+                errors['revisionDate'] = error.detail  # with the other fields' errors, not after them
+        if errors:
+            raise serializers.ValidationError(errors)
         if supplement and isinstance(get(data, 'property'), list):
             # a FHIR write keeps a supplement's declarations, and their values on its concepts; one that says nothing
             # of them keeps those stored
