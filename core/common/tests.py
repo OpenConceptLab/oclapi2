@@ -43,7 +43,7 @@ from core.collections.tests.factories import ExpansionFactory, OrganizationColle
     UserCollectionFactory
 from core.common.cache import RefusingWrites
 from core.common.checksums import VersionCompareMixin, ChecksumDiff, COMPARE_RULES, summarize_changelog
-from core.common.constants import HEAD
+from core.common.constants import HEAD, ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
 from core.common.es import ESScript
 from core.common.exceptions import BatchIndexingError, DeactivatedAccountLoginRefused
 from core.common.models import BaseModel, INDEXING_SETTINGS
@@ -1707,6 +1707,46 @@ class HeadExportSnapshotTest(OCLTestCase):
         self.assertEqual(collection.expansion.concepts.count(), 4)
 
 
+class ExportLinkedNamesTest(OCLTestCase):
+    """
+    An export is one file for all its readers, so it looks up the names of public concepts and of those it holds itself.
+    What's saved on a mapping is always in it.
+    """
+    @staticmethod
+    def concept(source, name):
+        return ConceptFactory(
+            parent=source, public_access=source.public_access,
+            names=[ConceptNameFactory.build(name=name, locale_preferred=True)])
+
+    def exported_names(self, source, from_concept, to_concept, **saved):
+        mapping = MappingFactory(parent=source, from_concept=from_concept, to_concept=to_concept)
+        Mapping.objects.filter(versioned_object_id=mapping.id).update(
+            **{'from_concept_name': None, 'to_concept_name': None, **saved})
+        exported, _ = HeadExportSnapshotTest.export(source)
+        data = next(item for item in exported['mappings'] if item['id'] == mapping.mnemonic)
+        return [data.get(field) for field in (
+            'from_concept_name', 'from_concept_name_resolved', 'to_concept_name', 'to_concept_name_resolved')]
+
+    def test_export_of_a_public_source(self):
+        source = OrganizationSourceFactory(public_access=ACCESS_TYPE_VIEW)
+        public = self.concept(source, 'Public name')
+        private = self.concept(OrganizationSourceFactory(public_access=ACCESS_TYPE_NONE), 'Private name')
+
+        self.assertEqual(self.exported_names(source, public, private), [None, 'Public name', None, None])
+        self.assertEqual(self.exported_names(source, private, public), [None, None, None, 'Public name'])
+        self.assertEqual(
+            self.exported_names(source, public, private, to_concept_name='Saved name'),
+            [None, 'Public name', 'Saved name', None])
+
+    def test_export_of_a_private_source(self):
+        source = OrganizationSourceFactory(public_access=ACCESS_TYPE_NONE)
+        held = self.concept(source, 'Held name')
+        private = self.concept(OrganizationSourceFactory(public_access=ACCESS_TYPE_NONE), 'Private name')
+
+        self.assertEqual(self.exported_names(source, held, private), [None, 'Held name', None, None])
+        self.assertEqual(self.exported_names(source, private, held), [None, None, None, 'Held name'])
+
+
 class HeadExportSnapshotTransactionTest(OCLAPITransactionTestCase):
     def test_snapshot_reads_in_one_read_only_repeatable_read_transaction(self):
         """
@@ -2944,7 +2984,7 @@ class TaskTest(OCLTestCase):
         mapping_batch_index_mock.assert_called_once_with(
             ANY, MappingDocument, refresh=None,
             select_related=['parent', 'parent__organization', 'parent__user', 'created_by', 'updated_by',
-                            'from_concept', 'to_concept', 'from_source', 'to_source'])
+                            'from_concept__parent', 'to_concept__parent', 'from_source', 'to_source'])
 
     @patch('core.concepts.models.Concept.index_mapped_codes')
     def test_index_concepts_mapped_codes(self, index_mapped_codes_mock):

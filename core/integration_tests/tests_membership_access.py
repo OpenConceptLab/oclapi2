@@ -331,8 +331,8 @@ class ReleaseLabelCacheTest(PublicReleaseMixin, OCLAPITestCase):
                         {(True, 'v1' if user else None)})
 
     def test_a_cached_page_s_labels_are_read_again_in_one_query(self):
-        """Mappings and the concepts they embed alike."""
-        url = self.public_release.uri + 'mappings/?lookupConcepts=true'
+        """Concepts and the mappings they embed alike."""
+        url = self.public_release.uri + 'concepts/?includeMappings=true'
         self.labels(url)
         with CaptureQueriesContext(connection) as queries:
             self.assertIn('v1', self.labels(url, self.member))

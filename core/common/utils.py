@@ -487,6 +487,7 @@ def _write_export_file(
                         mapping_version.is_latest_version = True
                 if written_mappings:
                     out.write(', ')
+                Mapping.load_export_links(mapping_versions, concepts_qs)
                 data = mapping_serializer_class(mapping_versions, many=True).data
                 mapping_string = json.dumps(data, cls=encoders.JSONEncoder)
                 out.write(mapping_string[1:-1])

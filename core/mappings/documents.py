@@ -1,7 +1,6 @@
 from django.conf import settings
 from django_elasticsearch_dsl import Document, fields
 from django_elasticsearch_dsl.registries import registry
-from pydash import get
 
 from core.common.utils import jsonify_safe, flatten_extras, decode_string
 from core.mappings.models import Mapping
@@ -104,8 +103,7 @@ class MappingDocument(Document):
 
     @staticmethod
     def prepare_from_concept(instance):
-        from_concept_name = get(instance, 'from_concept_name') or get(instance, 'from_concept.display_name')
-        return [instance.from_concept_code, from_concept_name]
+        return [instance.from_concept_code, instance.get_from_concept_name()]
 
     @staticmethod
     def prepare_to_concept(instance):

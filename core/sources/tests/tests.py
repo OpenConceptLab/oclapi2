@@ -2962,6 +2962,24 @@ class IndexSourcePublicAccessTaskTest(OCLTestCase):
         source.refresh_from_db()
         self.assertEqual(source._background_process_ids, [])  # pylint: disable=protected-access
 
+    @patch('core.sources.models.Source.batch_index')
+    @patch('core.sources.models.Source.index_names_in_mappings')
+    def test_updates_its_names_in_mappings_then_its_own_docs(self, index_names_mock, batch_index_mock):
+        calls = Mock()
+        calls.attach_mock(index_names_mock, 'names')
+        calls.attach_mock(batch_index_mock, 'docs')
+        source = OrganizationSourceFactory(public_access=ACCESS_TYPE_NONE)
+
+        self.run_task(source.id)
+
+        self.assertEqual([mock_call[0] for mock_call in calls.mock_calls], ['names', 'docs', 'docs'])
+
+        batch_index_mock.reset_mock()
+        index_names_mock.side_effect = BatchIndexingError('ES down', {})
+        with self.assertRaises(BatchIndexingError):
+            self.run_task(source.id)
+        self.assertEqual(batch_index_mock.call_count, 2)  # its own docs are updated all the same
+
     @patch('core.sources.models.Source.batch_index', side_effect=BatchIndexingError('ES down', {}))
     def test_stays_processing_when_it_will_be_retried(self, _):
         source = OrganizationSourceFactory()

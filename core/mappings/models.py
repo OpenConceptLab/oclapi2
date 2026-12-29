@@ -248,8 +248,89 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
     def to_source_shorthand(self):
         return self.get_to_source() and f"{self.to_source_owner_mnemonic}:{self.to_source_name}"
 
+    def get_from_concept_name(self):
+        return self.from_concept_name or self.get_public_concept_name('from_concept')
+
     def get_to_concept_name(self):
-        return self.to_concept_name or get(self, 'to_concept.display_name')
+        return self.to_concept_name or self.get_public_concept_name('to_concept')
+
+    def get_public_concept_name(self, link):
+        """The current name of the concept at `link` (from_concept or to_concept), None unless anyone can view it."""
+        concept = getattr(self, link)
+        return concept.display_name if concept and concept.parent.is_publicly_viewable else None
+
+    @classmethod
+    def load_list_fields(cls, instances, fields, collection=None, user=None):
+        super().load_list_fields(instances, fields, collection, user)
+        cls.load_viewable_links(instances, user)
+
+    @classmethod
+    def load_viewable_links(cls, instances, user):
+        """Sets each row's _viewable_source_ids: those `user` can view of the sources it links, in one query for all."""
+        source_ids = {source_id for instance in instances for source_id in (
+            instance.from_source_id, instance.to_source_id,
+            get(instance, 'from_concept.parent_id'), get(instance, 'to_concept.parent_id')) if source_id}
+        source_model = cls._meta.get_field('parent').related_model
+        viewable = set(source_model.get_viewable(
+            source_model.objects.filter(id__in=source_ids), user).values_list('id', flat=True)) if source_ids else set()
+        for instance in instances:
+            instance._viewable_source_ids = viewable  # pylint: disable=protected-access
+
+    @classmethod
+    def load_export_links(cls, instances, concept_members):
+        """
+        load_viewable_links for an export, one file for all its readers: they can view public concepts, and those the
+        export itself holds (`concept_members`: its rows of the concepts' through table).
+        """
+        cls.load_viewable_links(instances, None)
+        private_ids = {
+            getattr(instance, link).versioned_object_id
+            for instance in instances for link in ('from_concept', 'to_concept')
+            if getattr(instance, link) and not instance.is_link_viewable(link)}
+        held_ids = set()
+        if private_ids:
+            for row in concept_members.filter(concept__versioned_object_id__in=private_ids).values_list(
+                    'concept_id', 'concept__versioned_object_id'):
+                held_ids.update(row)
+        for instance in instances:
+            instance._exported_concept_ids = held_ids  # pylint: disable=protected-access
+
+    def is_link_viewable(self, link):
+        """
+        Whether the requester can view what `link` (from_concept, to_concept, from_source or to_source) names: a concept
+        as its source. False for no link, and before load_viewable_links.
+        """
+        viewable_ids = getattr(self, '_viewable_source_ids', ())
+        if link.endswith('_source'):
+            return getattr(self, f'{link}_id') in viewable_ids
+        concept = getattr(self, link)
+        return bool(concept) and (
+            concept.parent_id in viewable_ids or concept.id in getattr(self, '_exported_concept_ids', ()))
+
+    def get_looked_up_name(self, link):
+        """The current name of the concept at `link`, None for a requester who can't view it (is_link_viewable)."""
+        return getattr(self, link).display_name if self.is_link_viewable(link) else None
+
+    @classmethod
+    def batch_index_linked_names(cls, queryset):
+        """Updates only the names in these mappings' docs (from_concept, to_concept)."""
+        document = cls.get_search_document()
+
+        def get_actions(ids):
+            for mapping in cls.objects.filter(id__in=ids).select_related(
+                    'from_concept__parent', 'to_concept__parent'
+            ).prefetch_related('from_concept__names', 'to_concept__names'):
+                yield {
+                    '_op_type': 'update',
+                    '_index': document._index._name,  # pylint: disable=protected-access
+                    '_id': mapping.id,
+                    'doc': {
+                        'from_concept': document.prepare_from_concept(mapping),
+                        'to_concept': document.prepare_to_concept(mapping),
+                    },
+                }
+
+        return cls.batch_index_partial_by_ids(queryset, document, get_actions)
 
     def get_to_concept_code(self):
         return self.to_concept_code or get(self, 'to_concept.mnemonic')

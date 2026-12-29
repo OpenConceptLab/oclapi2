@@ -313,7 +313,7 @@ class ConceptAbstractSerializer(SourceVersionFieldMixin, AbstractResourceSeriali
         request = get(context, 'request')
         preloaded = getattr(obj, '_preloaded_mappings', None)
         if preloaded is not None and self.preloads_direct_mappings():
-            child = self.mapping_serializer_class()()
+            child = self.mapping_serializer_class()(context=get_requester_context(self.context))
             return [child.to_representation(mapping) for mapping in preloaded]
         map_types = compact((request.query_params.get('mapTypes', '') or '').split(','))
         target_repo_urls = compact((request.query_params.get('targetRepoUrls', '') or '').split(','))
@@ -564,10 +564,9 @@ class ConceptMinimalSerializerRecursive(ConceptAbstractSerializer):
                 obj.cascaded_entries['concepts'], many=True, context=self.context).data
 
             from core.mappings.serializers import MappingMinimalSerializer, MappingReverseMinimalSerializer
-            if get(self, 'context.request.query_params.reverse') in TRUTHY:
-                result += MappingReverseMinimalSerializer(obj.cascaded_entries['mappings'], many=True).data
-            else:
-                result += MappingMinimalSerializer(obj.cascaded_entries['mappings'], many=True).data
+            is_reverse = get(self, 'context.request.query_params.reverse') in TRUTHY
+            result += (MappingReverseMinimalSerializer if is_reverse else MappingMinimalSerializer)(
+                obj.cascaded_entries['mappings'], many=True, context=get_requester_context(self.context)).data
 
         return result
 
