@@ -122,6 +122,7 @@ class ConceptMapDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
         if self.refuses_version_id('0.1' if version == HEAD else version):
             return source
         source.version = HEAD
+        released = self.as_unreleased_head(source)
         errors = Source.persist_new(source, user)
         if errors:
             self._errors.update(errors)
@@ -135,6 +136,7 @@ class ConceptMapDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
 
         # Create new version
         source.version = '0.1' if version == HEAD else version
+        source.released = released
         source.is_latest_version = True
 
         source.id = None  # pylint: disable=invalid-name
@@ -166,26 +168,10 @@ class ConceptMapDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
                                             f' {instance.mnemonic}.'})
             return instance
 
-        source = SourceCreateOrUpdateSerializer().prepare_object(validated_data, instance)
-
-        # Preserve version specific values
-        source_version = source.version
-        source_released = source.released
-        if self.refuses_version_id(source_version):
+        if self.refuses_version_id(validated_data.get('version', instance.version)):
             return instance
-
+        source, errors = self.update_head(instance, validated_data, SourceCreateOrUpdateSerializer().prepare_object)
         user = self.context['request'].user
-
-        # Update HEAD first
-        # Determine existing source ID
-        source_head = source.head
-        source.id = source_head.id
-        source.version = HEAD
-        source.released = False  # HEAD must never be released
-        source.custom_validation_schema = source_head.custom_validation_schema
-
-        # a private HEAD stays private, as in CodeSystemDetailSerializer.update
-        errors = Source.persist_changes(source, user, None, keep_private=True)
 
         if errors:
             self._errors.update(errors)
@@ -214,12 +200,8 @@ class ConceptMapDetailSerializer(FhirRepositorySerializerMixin, serializers.Mode
                 new_mapping_serializer.is_valid(raise_exception=True)
                 Mapping.persist_new(new_mapping_serializer.validated_data, user)
 
-        source.id = None
-        source.version = source_version
-        source.released = source_released
-        source.is_latest_version = True
-
-        errors = Source.persist_new_version(source, user, holds_import_claim=self.holds_import_claim)
+        errors = Source.persist_new_version(
+            self.as_new_version(source, instance, validated_data), user, holds_import_claim=self.holds_import_claim)
         self._errors.update(errors)
 
         return source
