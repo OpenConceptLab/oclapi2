@@ -491,16 +491,15 @@ class Translation:  # pylint: disable=too-many-instance-attributes
     def errors(self):
         """An error parameter for each listed target code its code system, a complete one, doesn't define: the codes of
         each code system are looked up together."""
-        codes, defined = {}, {}
+        codes = {}  # each source version (it may be named with its version and without): its resolution and codes
         for _, resolution, code in self.listed:
             if resolution.provider.content_mode() == 'complete':
-                codes.setdefault(id(resolution), (resolution, []))[1].append(code)
-        for key, (resolution, asked) in codes.items():
-            defined[key] = defined_codes(self.context.workspace, resolution, asked)
+                codes.setdefault(resolution.source_version.id, (resolution, []))[1].append(code)
+        defined = {key: defined_codes(self.context.workspace, *asked) for key, asked in codes.items()}
         return [{'name': 'error', 'valueString': messages.text('translate_target_code_invalid', code=code,
                                                                system=system)}
                 for system, resolution, code in self.listed
-                if id(resolution) in defined and code not in defined[id(resolution)]]
+                if code not in defined.get(resolution.source_version.id, [code])]
 
     def answer(self, views):
         with suppress(EnoughMatches):

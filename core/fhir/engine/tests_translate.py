@@ -530,6 +530,18 @@ class SizeTest(OCLTestCase):
             return len(context.captured_queries)
         self.assertEqual(asked(2), asked(6))
 
+    def test_a_target_code_system_named_with_its_version_and_without_is_read_once(self):
+        resources = self.wide(1)
+        versioned = copy.deepcopy(resources[2]['group'][0])
+        versioned['target'] = f"{TARGET}|{resources[1]['version']}"
+        versioned['element'][0]['target'][0]['code'] = 'other'
+        resources[2]['group'].append(versioned)
+        with patch.object(translate, 'defined_codes', wraps=translate.defined_codes) as looked_up:
+            answer = run(self.INPUTS, resources)
+        self.assertEqual([parts(match)['concept']['code'] for match in named(answer, 'match')], ['wide-0', 'other'])
+        self.assertEqual(len(named(answer, 'error')), 2)
+        self.assertEqual(looked_up.call_count, 1)
+
     def test_a_target_code_in_another_case_is_defined_where_case_doesnt_matter(self):
         for case_sensitive, errors in ((True, 1), (False, 0)):
             resources = self.wide(1)
