@@ -18,7 +18,7 @@ from pydash import get, compact
 
 from core.collections.constants import HEALTH_RELEVANT_VERSION_FIELDS
 from core.common.checksums import VersionCompareMixin
-from core.common.constants import HEAD, LATEST, VERSION_UNCOPYABLE_EXTRAS, BULK_INDEXING_PRIORITY, REINDEX_CHUNK_SIZE
+from core.common.constants import HEAD, LATEST, VERSION_UNCOPYABLE_EXTRAS, BULK_INDEXING_PRIORITY
 from core.common.fields import URIField
 from core.common.models import ConceptContainerModel, on_commit_reaching_write
 from core.common.tasks import update_mappings_source, index_source_concepts, index_source_mappings, \
@@ -960,16 +960,19 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
     def index_names_in_mappings(self):
         """
         Updates the docs of the mappings, in any source, that look up the name of one of this source's concepts: a doc
-        holds such a name only while anyone can view the concept.
+        holds such a name only while anyone can view the concept. One pass per end, as a query on both would walk the
+        whole table for a small source; each is attempted, a page of ids at a time.
         """
         from core.mappings.models import Mapping
-        ids = set()
-        for end in ('from', 'to'):
-            ids.update(Mapping.objects.filter(
-                Q(**{f'{end}_concept_name__isnull': True}) | Q(**{f'{end}_concept_name': ''}),
-                **{f'{end}_concept__parent_id': self.id}).values_list('id', flat=True))
-        for chunk in chunks(sorted(ids), REINDEX_CHUNK_SIZE):
-            Mapping.batch_index_linked_names(Mapping.objects.filter(id__in=chunk))
+
+        def looks_up(end):
+            return Q(**{f'{end}_concept__parent_id': self.id}) & (
+                Q(**{f'{end}_concept_name__isnull': True}) | Q(**{f'{end}_concept_name': ''}))
+
+        try:
+            Mapping.batch_index_linked_names(Mapping.objects.filter(looks_up('from')))
+        finally:
+            Mapping.batch_index_linked_names(Mapping.objects.filter(looks_up('to')).exclude(looks_up('from')))
 
     def index_public_access_async(self, user=None):
         """

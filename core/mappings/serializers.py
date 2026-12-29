@@ -26,8 +26,9 @@ class LinkedAccessMixin:
     LINKS = ('from_concept', 'to_concept', 'from_source', 'to_source')
 
     def to_representation(self, instance):
-        if not hasattr(instance, '_viewable_source_ids'):  # else loaded for the whole page by load_list_fields
-            Mapping.load_viewable_links([instance], get_requester_context(self.context)['user'])
+        user = get_requester_context(self.context)['user']
+        if not instance.has_viewable_links_for(user):  # else loaded for the whole page by load_list_fields
+            Mapping.load_viewable_links([instance], user)
         data = super().to_representation(instance)
         for link in self.LINKS:
             if link in data and not instance.is_link_viewable(link):

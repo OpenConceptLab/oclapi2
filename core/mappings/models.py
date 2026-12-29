@@ -266,7 +266,10 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
 
     @classmethod
     def load_viewable_links(cls, instances, user):
-        """Sets each row's _viewable_source_ids: those `user` can view of the sources it links, in one query for all."""
+        """
+        Sets each row's _viewable_source_ids: those `user` can view of the sources it links, in one query for all. They
+        are that user's only (has_viewable_links_for).
+        """
         source_ids = {source_id for instance in instances for source_id in (
             instance.from_source_id, instance.to_source_id,
             get(instance, 'from_concept.parent_id'), get(instance, 'to_concept.parent_id')) if source_id}
@@ -275,6 +278,12 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
             source_model.objects.filter(id__in=source_ids), user).values_list('id', flat=True)) if source_ids else set()
         for instance in instances:
             instance._viewable_source_ids = viewable  # pylint: disable=protected-access
+            instance._links_loaded_for = get(user, 'id')  # pylint: disable=protected-access
+            instance._exported_names = {}  # pylint: disable=protected-access
+
+    def has_viewable_links_for(self, user):
+        """Whether load_viewable_links ran for this user: signed out, or none, is the same as anonymous."""
+        return hasattr(self, '_links_loaded_for') and self._links_loaded_for == get(user, 'id')
 
     @classmethod
     def load_export_links(cls, instances, exported_names):

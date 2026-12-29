@@ -1,6 +1,7 @@
 import json
 import uuid
 
+from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
 from django.db import connection
 from django.test import tag, override_settings
@@ -8,11 +9,13 @@ from django.test.utils import CaptureQueriesContext
 from mock import patch
 
 from core.common.constants import ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
+from core.common.exceptions import BatchIndexingError
 from core.common.tests import OCLAPITestCase
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
 from core.integration_tests.tests_access_control import AccessTestMixin
 from core.mappings.documents import MappingDocument
 from core.mappings.models import Mapping
+from core.mappings.serializers import MappingDetailSerializer, MappingListSerializer, MappingMinimalSerializer
 from core.mappings.tests.factories import MappingFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
@@ -151,6 +154,31 @@ class MappingLookupAccessTest(MappingLookupMixin, OCLAPITestCase):
         Source.objects.filter(id=self.private_source.id).update(public_access=ACCESS_TYPE_VIEW)
         self.assertEqual(self.get_json(self.to_mapping.uri)['to_concept_name_resolved'], self.name)
 
+    def test_one_instance_serialized_for_several_requesters(self):
+        """Each gets their own answer, whether it was loaded for one mapping or for a list, or for an export"""
+        mapping = Mapping.objects.get(id=self.to_mapping.id)
+        for serializer in (MappingListSerializer, MappingDetailSerializer, MappingMinimalSerializer):
+            field = 'cascade_target_concept_name' if serializer is MappingMinimalSerializer else \
+                'to_concept_name_resolved'
+            for user, name in [(self.member, self.name), (None, None), (self.member, self.name),
+                               (self.outsider, None), (AnonymousUser(), None), (self.staff, self.name)]:
+                with self.subTest(serializer=serializer.__name__, user=user):
+                    self.assertEqual(serializer(mapping, context={'user': user}).data[field], name)
+                    self.assertEqual(serializer([mapping], many=True, context={'user': user}).data[0][field], name)
+
+        Mapping.load_export_links([mapping], {self.private_concept.id: hash(self.name)})
+        self.assertEqual(mapping.get_looked_up_name('to_concept'), self.name)
+        self.assertIsNone(
+            MappingListSerializer(mapping, context={'user': self.outsider}).data['to_concept_name_resolved'])
+
+    def test_access_is_loaded_once_for_a_requester(self):
+        mapping = Mapping.objects.get(id=self.to_mapping.id)
+        for user in (None, self.member):
+            Mapping.load_viewable_links([mapping], user)
+            with self.subTest(user=user), patch.object(Mapping, 'load_viewable_links') as load_mock:
+                self.assertTrue(MappingListSerializer(mapping, context={'user': user}).data)
+                load_mock.assert_not_called()
+
     def test_a_list_checks_access_in_the_same_number_of_queries_for_more_rows(self):
         def count(url, user):
             with CaptureQueriesContext(connection) as queries:
@@ -262,25 +290,52 @@ class MappingLookupDocumentTest(MappingLookupMixin, OCLAPITestCase):
         public = [self.concept.mnemonic, self.public_name]
         self.assertEqual(self.documents(), [(public, named), (named, public)])
 
-    @patch('core.mappings.models.Mapping.batch_index_partial_by_ids')
-    def test_a_source_s_names_are_updated_in_the_mappings_that_look_them_up(self, batch_index_mock):
+    def index_names(self, fail_on=()):
+        """Runs index_names_in_mappings with pages of 2 ids; each page's bulk actions. Page numbers in fail_on fail."""
+        pages = []
+
+        def bulk(_, actions, *__, **___):
+            pages.append(list(actions))
+            if len(pages) in fail_on:
+                raise ConnectionError('search is down')
+
+        with override_settings(TEST_MODE=False), patch('core.common.models.INDEX_BATCH_SIZE', 2), \
+                patch('core.common.models.BatchIndexRun.refresh'), \
+                patch('core.common.models.BatchIndexRun.bulk', side_effect=bulk):
+            try:
+                self.private_source.index_names_in_mappings()
+                self.assertFalse(fail_on)
+            except BatchIndexingError:
+                self.assertTrue(fail_on)
+        return pages
+
+    def test_a_source_s_names_are_updated_once_in_each_mapping_that_looks_them_up(self):
+        other = self.create_concept(self.private_source, 'Other', public_access=ACCESS_TYPE_NONE)
+        both_ends = self.create_mapping(self.private_concept, other)
+        half_saved = self.create_mapping(self.private_concept, other, from_concept_name=self.saved_name)
         saved = self.create_mapping(self.concept, self.private_concept, to_concept_name=self.saved_name)
         unlinked = self.create_mapping(self.concept, self.concept)
+        expected = set(Mapping.objects.filter(versioned_object_id__in=[
+            mapping.id for mapping in (self.to_mapping, self.from_mapping, both_ends, half_saved)
+        ]).values_list('id', flat=True))
 
-        self.private_source.index_names_in_mappings()
+        pages = self.index_names()
 
-        batch_index_mock.assert_called_once()
-        queryset, document, get_actions = batch_index_mock.call_args.args
-        ids = set(queryset.values_list('id', flat=True))
-        self.assertEqual(document, MappingDocument)
-        self.assertTrue({self.to_mapping.id, self.from_mapping.id}.issubset(ids))
-        self.assertFalse({saved.id, unlinked.id} & ids)
+        ids = [action['_id'] for page in pages for action in page]
+        self.assertGreater(len(pages), 2)
+        self.assertLessEqual(max(map(len, pages)), 2)
+        self.assertEqual(sorted(ids), sorted(expected))  # each once
+        self.assertFalse({saved.id, unlinked.id} & set(ids))
+        for page in range(1, len(pages) + 1):
+            with self.subTest(failed_page=page):  # every other page is still sent
+                self.assertEqual(len(self.index_names(fail_on=(page, ))), len(pages))
 
+    def test_the_names_updated_follow_the_source_s_access(self):
         code, public = self.private_concept.mnemonic, [self.concept.mnemonic, self.public_name]
         for public_access, name in [(ACCESS_TYPE_NONE, None), (ACCESS_TYPE_VIEW, self.name)]:
             Source.objects.filter(id=self.private_source.id).update(public_access=public_access)
             with self.subTest(public_access=public_access):
-                actions = {action['_id']: action for action in get_actions([self.to_mapping.id, self.from_mapping.id])}
+                actions = {action['_id']: action for page in self.index_names() for action in page}
                 self.assertEqual({action['_op_type'] for action in actions.values()}, {'update'})
                 self.assertEqual(
                     actions[self.to_mapping.id]['doc'], {'from_concept': public, 'to_concept': [code, name]})
