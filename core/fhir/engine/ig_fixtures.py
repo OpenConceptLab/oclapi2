@@ -974,3 +974,9 @@ class NothingStored:  # pylint: disable=too-few-public-methods
     @staticmethod
     def shown_concepts():
         return Q(pk__in=[])  # no stored row
+
+
+def engine_context(parameters, validating=True):
+    """The TxContext the engine builds for a request (core.fhir.engine.operations.context_for), with nothing stored."""
+    from core.fhir.engine import operations
+    return operations.context_for(parameters, NothingStored(), validating=validating)

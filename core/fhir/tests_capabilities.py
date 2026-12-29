@@ -25,7 +25,7 @@ from core.common.tests import OCLTestCase, OCLAPITransactionTestCase
 from core.concepts.tests.factories import ConceptFactory
 from core.common import fhir_helpers
 from core.fhir import capabilities as fhir_capabilities, search
-from core.fhir.constants import FHIR_RELEASE, FHIR_VERSION
+from core.fhir.constants import FHIR_RELEASE, FHIR_VERSION, FHIR_WORKSPACE_TOGGLE
 from core.fhir.mixins import FhirOperationView
 from core.fhir.negotiation import FhirVersioning
 from core.fhir.ops import expand
@@ -37,6 +37,7 @@ from core.fhir.tests_search import source
 from core.fhir.utils import is_fhir_path
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.models import Source
+from core.toggles.models import Toggle
 from core.url_registry.factories import OrganizationURLRegistryFactory
 from core.url_registry.tests_resolution import set_registry_toggle
 from core.users.tests.factories import UserProfileFactory
@@ -329,7 +330,7 @@ class TheRoutesMakeTheStatementTest(OCLTestCase):
 
         capabilities = APIClient().get('/fhir/metadata', {'mode': 'terminology'}).data
         self.assertEqual(capabilities['expansion'], {
-            'paging': True, 'parameter': [{'name': name} for name in expand.PARAMETERS]})
+            'paging': True, 'parameter': [{'name': name} for name in expand.listed_parameters()]})
         self.assertNotIn('translation', capabilities)
 
 
@@ -777,8 +778,9 @@ class TerminologyCapabilitiesCases(OpsCorpusMixin):  # pylint: disable=too-many-
 
     def test_a_fixed_number_of_queries(self):
         """
-        The toggle, the versions search shows, the HEADs (with the registry on, its entries too); at an owner base, the
-        owner and the caller's rights over it first: whatever the number of code systems.
+        The registry's toggle, the versions search shows, the HEADs (with the registry on, its entries too), the
+        workspace's toggle; at an owner base, the owner and the caller's rights over it first: whatever the number of
+        code systems.
         """
         registry = 1 if self.registry else 0
 
@@ -786,13 +788,13 @@ class TerminologyCapabilitiesCases(OpsCorpusMixin):  # pylint: disable=too-many-
             with self.assertNumQueries(expected + registry):
                 return len(self.capabilities(fhir_base, user).data.get('codeSystem', []))
 
-        found = [count(3), count(4, '/orgs/HL7'), count(5, '/orgs/HL7', self.hl7_member)]
+        found = [count(4), count(5, '/orgs/HL7'), count(6, '/orgs/HL7', self.hl7_member)]
         for number in range(30):
             url = f'http://example.org/fhir/CodeSystem/many-{number}'
             source(self.hl7, f'many-{number}', canonical_url=url)
             for version in ('v1', 'v2'):
                 source(self.hl7, f'many-{number}', version, released=True, canonical_url=url)
-        self.assertEqual([count(3), count(4, '/orgs/HL7'), count(5, '/orgs/HL7', self.hl7_member)], [
+        self.assertEqual([count(4), count(5, '/orgs/HL7'), count(6, '/orgs/HL7', self.hl7_member)], [
             found[0] + 30, found[1] + 30, found[2] + 30])
 
     def test_the_blocks_are_the_routed_operations(self):
@@ -801,9 +803,19 @@ class TerminologyCapabilitiesCases(OpsCorpusMixin):  # pylint: disable=too-many-
         self.assertEqual(capabilities.get('translation'),
                          {'needsMap': False} if ('ConceptMap', 'translate') in routed else None)
         self.assertEqual(capabilities.get('expansion'), {
-            'paging': True, 'parameter': [{'name': name} for name in expand.PARAMETERS]}
+            'paging': True, 'parameter': [{'name': name} for name in expand.listed_parameters()]}
                          if ('ValueSet', 'expand') in routed else None)
         self.assertNotIn('validateCode', capabilities)
+
+    def test_the_engine_s_inputs_are_listed_only_while_the_workspace_toggle_is_on(self):
+        def listed():
+            return {item['name'] for item in self.capabilities().data['expansion']['parameter']}
+        self.assertTrue(set(expand.ENGINE_READ) <= listed())
+        toggle = Toggle.objects.filter(name=FHIR_WORKSPACE_TOGGLE)
+        toggle.update(dev=False)
+        self.assertEqual(listed(), {*expand.SELECTORS, *expand.READ, *expand.SATISFIED})
+        toggle.delete()
+        self.assertEqual(listed(), {*expand.SELECTORS, *expand.READ, *expand.SATISFIED})
 
     def test_it_describes_the_service_as_the_statement_does(self):
         capabilities = self.capabilities('/orgs/HL7').data
@@ -848,19 +860,20 @@ class RecordingParameters:
     boolean = whole_number = text
 
 
+@patch('core.fhir.engine.operations.workspace_on', return_value=True)
 class ExpansionParametersTest(SimpleTestCase):
-    def test_the_inputs_listed_are_those_expand_reads_or_satisfies(self):
+    def test_the_inputs_listed_are_those_expand_reads_or_satisfies(self, _):
         """expansion.parameter is expand's contract: every input its Inputs reads, but those it refuses or takes only
-        when false. Six of the IG's twelve need the request-scoped engine (OpenConceptLab/ocl_online#452)."""
+        when false, and those the request-scoped engine reads for a request that carries terminology resources; with
+        them, all twelve of the IG's."""
         parameters = RecordingParameters()
         expand.Inputs(parameters)
-        self.assertEqual(parameters.asked - set(expand.NOT_SUPPORTED) - set(expand.ONLY_FALSE),
-                         set(expand.PARAMETERS) - set(expand.SELECTORS))
-        self.assertEqual(list(expand.PARAMETERS), sorted(expand.PARAMETERS))
-        self.assertTrue({'url', 'valueSetVersion'} <= set(expand.PARAMETERS))  # read by value_set_version
-        self.assertEqual(sorted(set(IG_EXPANSION_PARAMETERS) - set(expand.PARAMETERS)), [
-            'check-system-version', 'force-system-version', 'includeDefinition', 'property', 'system-version',
-            'tx-resource'])
+        listed = expand.listed_parameters()
+        stored = parameters.asked - set(expand.NOT_SUPPORTED) - set(expand.ONLY_FALSE)
+        self.assertEqual(stored | set(expand.ENGINE_READ), set(listed) - set(expand.SELECTORS))
+        self.assertEqual(listed, sorted(listed))
+        self.assertTrue({'url', 'valueSetVersion'} <= set(listed))  # read by value_set_version
+        self.assertEqual(sorted(set(IG_EXPANSION_PARAMETERS) - set(listed)), [])
 
 
 class TerminologyCapabilitiesWithoutRegistryTest(TerminologyCapabilitiesCases, OCLTestCase):

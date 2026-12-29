@@ -3,6 +3,7 @@ Tests for the engine's issues (core.fhir.engine.outcome): each one as the HL7 Te
 be written (severity, code, details.coding from tx-issue-type, details.text, expression, the message id), and a
 request's issues as one OperationOutcome.
 """
+import pickle
 import unittest
 
 from core.fhir.engine.outcome import Issue, Issues, MESSAGE_ID, TX_ISSUE_TYPE
@@ -45,6 +46,14 @@ class IssueTest(unittest.TestCase):
         issue = Issue('error', 'code-invalid', 'not-in-vs', "The code 'a' is not in the value set 'b'",
                       expression=('code',))
         self.assertEqual((issue.severity, issue.code, issue.expression), ('error', 'code-invalid', ['code']))
+
+    def test_pickled_it_is_the_same_issue(self):
+        """As a parallel test run sends a failure on to name the test it's from"""
+        issue = Issue('error', 'too-costly', 'too-costly', 'Too slow.', expression='url', message_id='TOO_SLOW',
+                      status=400, extra=['more'])
+        again = pickle.loads(pickle.dumps(issue))
+        self.assertIsInstance(again, Issue)
+        self.assertEqual((str(again), vars(again)), (str(issue), vars(issue)))
 
 
 class IssuesTest(unittest.TestCase):
