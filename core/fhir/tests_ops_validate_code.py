@@ -1,17 +1,18 @@
 """
 CodeSystem/$validate-code and ValueSet/$validate-code (SVCM ITI-99, FHIR R4 $validate-code) at the global base /fhir/
 and at owner bases, GET and POST, at the type and instance levels, with the URL registry toggle off and on: the
-answer's code, system, version used and display; FHIRsmith's issues and message ids (unknown system or version, unknown
-code, wrong display, inactive, not in the value set); value set membership from the resolved release's default
-expansion; a value set that doesn't resolve is a 422 OperationOutcome; whatever the caller isn't shown answers as
-missing; a fixed number of queries. OpenConceptLab/ocl_online#451.
+answer's code, system, version used and display; the issues and message ids of the HL7 Terminology Ecosystem IG's test
+cases (unknown system or version, unknown code, wrong display, inactive, not in the value set); value set membership
+from the resolved release's default expansion; a value set that doesn't resolve is a 422 OperationOutcome; whatever the
+caller isn't shown answers as missing; a fixed number of queries; a CodeableConcept of several codings answered by the
+request-scoped engine. OpenConceptLab/ocl_online#451, OpenConceptLab/ocl_online#452.
 """
 import re
 
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 
-from core.collections.models import Collection
+from core.collections.models import Collection, ConceptMembership, Expansion
 from core.collections.tests.factories import ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
@@ -134,10 +135,18 @@ class ValidateCodeCases(OpsCorpusMixin):
         response = self.post('$validate-code', [{'name': 'codeableConcept', 'valueCodeableConcept': {
             'coding': [{'system': CIEL, 'code': '117053', 'display': 'Infectious enteritis'}]}}])
         self.assertTrue(self.answer(response)['result'])
+        # several codings: the request-scoped engine answers, by the IG's rules for a CodeableConcept (valid when a
+        # coding validates and nothing is wrong with the others)
         response = self.post('$validate-code', [{'name': 'codeableConcept', 'valueCodeableConcept': {
             'coding': [{'system': CIEL, 'code': '117053'}, {'system': ICD10, 'code': 'S20.4'}]}}])
-        self.assert_outcome(response, 400, 'not-supported', 'not-supported')
-        self.assertEqual(response.data['issue'][0]['expression'], ['codeableConcept'])
+        answer = self.answer(response)
+        self.assertEqual((answer['result'], answer['code'], answer['system']), (True, '117053', CIEL))
+        response = self.post('$validate-code', [{'name': 'codeableConcept', 'valueCodeableConcept': {
+            'coding': [{'system': CIEL, 'code': '117053'}, {'system': ICD10, 'code': 'X99.99'}]}}])
+        answer = self.answer(response)
+        self.assertFalse(answer['result'])
+        self.assertEqual(answer['issues'], [
+            'error|code-invalid|invalid-code|CodeableConcept.coding[1].code|Unknown_Code_in_Version'])
         for parameter, expression in (({'name': 'url', 'valueBoolean': True}, 'url'),
                                       ({'name': 'coding', 'valueCoding': {'system': CIEL, 'code': 7}}, 'coding')):
             response = self.post('$validate-code', [parameter, {'name': 'code', 'valueCode': '117053'}])
@@ -440,6 +449,42 @@ class ValidateCodeCases(OpsCorpusMixin):
         self.assertEqual(answered(), missing)
         self.assertTrue(self.answer(self.validate_in(
             base='/orgs/Acme', user=self.admin, url=FEVERS, system=CIEL, code='117054'))['result'])
+
+    def test_a_member_kept_apart_only_in_a_release_the_caller_is_not_shown_answers_as_a_missing_code(self):
+        """An expansion that keeps versions apart selected a row only in a release the caller isn't shown, though a
+        release they are shown holds it too: the code answers as one the value set doesn't have, as stored $expand
+        lists no member for it"""
+        hidden = source(self.ciel_org, 'CIEL', 'v3', released=True, canonical_url=CIEL, public_access=ACCESS_TYPE_NONE)
+        row = ConceptFactory(parent=self.ciel, mnemonic='117055', sources=[self.ciel_v2, hidden],
+                             names=[name('Kept apart', preferred=True)])
+        expansion = self.fevers_v1.expansion
+        Expansion.objects.filter(id=expansion.id).update(versions_apart=True)
+
+        def answered():  # the answer, and the statements run, ids aside
+            with CaptureQueriesContext(connection) as context:
+                content = self.validate_in(url=FEVERS, system=CIEL, code='117055').content
+            return content, [re.sub(r'\b\d+\b', 'N', query['sql']) for query in context.captured_queries]
+
+        missing = answered()
+        expansion.concepts.add(row)
+        ConceptMembership.objects.create(expansion=expansion, concept=row, source_version=hidden)
+        self.assertEqual(answered(), missing)
+        self.assertTrue(self.answer(self.validate_in(
+            base='/orgs/Acme', user=self.admin, url=FEVERS, system=CIEL, code='117055'))['result'])
+
+    def test_a_member_kept_apart_at_head_too_or_by_a_build_under_other_rules_is_a_member(self):
+        """A row the expansion selected at HEAD as well as in a release the caller isn't shown is HEAD's member to
+        them; and memberships a build under other rules left (versions no longer kept apart) are read by none"""
+        hidden = source(self.ciel_org, 'CIEL', 'v3', released=True, canonical_url=CIEL, public_access=ACCESS_TYPE_NONE)
+        row = ConceptFactory(parent=self.ciel, mnemonic='117056', sources=[self.ciel_v2, hidden])
+        expansion = self.fevers_v1.expansion
+        expansion.concepts.add(row)
+        ConceptMembership.objects.create(expansion=expansion, concept=row, source_version=hidden)
+        self.assertTrue(self.answer(self.validate_in(url=FEVERS, system=CIEL, code='117056'))['result'])
+        Expansion.objects.filter(id=expansion.id).update(versions_apart=True)
+        self.assertFalse(self.answer(self.validate_in(url=FEVERS, system=CIEL, code='117056'))['result'])
+        ConceptMembership.objects.create(expansion=expansion, concept=row, source_version=self.ciel)
+        self.assertTrue(self.answer(self.validate_in(url=FEVERS, system=CIEL, code='117056'))['result'])
 
     def test_a_value_set_that_does_not_resolve_is_a_422(self):
         response = self.validate_in(url='http://example.org/no-such-value-set', system=CIEL, code='117053')

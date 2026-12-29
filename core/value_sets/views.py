@@ -4,6 +4,7 @@ from core.collections.views import CollectionListView, CollectionRetrieveUpdateD
 from core.common.constants import HEAD
 from core.fhir.adapters import r4
 from core.fhir.mixins import FhirOperationView, FhirReadMixin, FhirSearchMixin, FhirViewMixin
+from core.fhir.ops.batch_validate import value_set_batch
 from core.fhir.ops.expand import expand
 from core.fhir.ops.validate_code import validate_value_set
 from core.fhir.utils import namespace_of
@@ -28,6 +29,13 @@ class ValueSetValidateCodeView(FhirOperationView):
     instance = 'collection'
     operation = staticmethod(validate_value_set)
     adapter = staticmethod(r4.validate_code_parameters)
+
+
+class ValueSetBatchValidateCodeView(FhirOperationView):
+    """ValueSet/$batch-validate-code: core.fhir.ops.batch_validate. Its validations are resources, so POST only."""
+    http_method_names = ['post', 'options']
+    operation = staticmethod(value_set_batch)
+    adapter = staticmethod(r4.batch_validate_parameters)
 
 
 class ValueSetRetrieveUpdateView(FhirViewMixin, FhirReadMixin, CollectionRetrieveUpdateDestroyView):

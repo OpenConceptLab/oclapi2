@@ -204,6 +204,19 @@ class EngineOverStoredTest(HierarchyCorpusMixin, OCLTestCase):
                 values[parameter['name']] = next(value for key, value in parameter.items() if key != 'name')
         return values
 
+    def test_a_tx_resource_value_set_over_a_stored_code_system(self):
+        value_set = {'resourceType': 'ValueSet', 'url': VS, 'version': '1', 'status': 'active', 'compose': {
+            'include': [{'system': SIMPLE, 'version': 'v1', 'filter': [
+                {'property': 'concept', 'op': 'is-a', 'value': 'code2a'}]}]}}
+        request = [{'name': 'url', 'valueUri': VS}, {'name': 'tx-resource', 'resource': value_set}]
+        inside = self.answer(self.validate(request + [
+            {'name': 'system', 'valueUri': SIMPLE}, {'name': 'code', 'valueCode': 'multi'}]))
+        self.assertEqual((inside['result'], inside['code'], inside['system'], inside['version'], inside['display']),
+                         (True, 'multi', SIMPLE, 'v1', 'Display multi'))
+        outside = self.answer(self.validate(request + [
+            {'name': 'system', 'valueUri': SIMPLE}, {'name': 'code', 'valueCode': 'code1'}]))
+        self.assertFalse(outside['result'])
+
     def test_an_engine_expansion_of_a_stored_code_system(self):
         """Whole, paged, and filtered, as the engine walks a provider."""
         def expand(include, *more):
@@ -255,6 +268,56 @@ class EngineOverStoredTest(HierarchyCorpusMixin, OCLTestCase):
         value_set['compose']['include'][0]['filter'] = [{'property': 'concept', 'op': 'regex', 'value': 'code2.*'}]
         self.assertEqual(expanded(), sorted(code for code in self.v1_rows if code.startswith('code2')))
 
+    def test_a_codeable_concept_of_several_codings_on_a_stored_code_system(self):
+        def validate(*codings, url=SIMPLE):
+            return self.answer(self.validate(
+                [{'name': 'url', 'valueUri': url},
+                 {'name': 'codeableConcept', 'valueCodeableConcept': {'coding': list(codings)}}], 'CodeSystem'))
+
+        good = validate({'system': SIMPLE, 'code': 'code2'}, {'system': SIMPLE, 'code': 'code1'})
+        self.assertEqual((good['result'], good['code'], good['system'], good['version']), (True, 'code2', SIMPLE, 'v2'))
+        self.assertIn('codeableConcept', good)
+        bad = validate({'system': SIMPLE, 'code': 'nope'}, {'system': SIMPLE, 'code': 'code1'})
+        self.assertFalse(bad['result'])
+        self.assertIn('error|invalid-code|CodeableConcept.coding[0].code', bad['issues'])
+        self.assertEqual(bad['code'], 'code1')
+        retired = validate({'system': SIMPLE, 'code': 'code1'}, {'system': SIMPLE, 'code': 'retired'})
+        self.assertTrue(retired['result'])
+
+    def test_a_code_system_named_by_its_ocl_path_with_a_tx_resource_answers_as_the_stored_path(self):
+        """The provider declines it, and the engine hands it back to the stored path."""
+        path = '/orgs/HL7/CodeSystem/simple/'
+        unrelated = {'resourceType': 'CodeSystem', 'url': 'http://example.org/unrelated', 'status': 'active',
+                     'content': 'complete', 'concept': [{'code': 'x'}]}
+        parameters = [{'name': 'url', 'valueUri': path},
+                      {'name': 'coding', 'valueCoding': {'system': path, 'code': 'code2'}}]
+        without = self.validate(parameters, 'CodeSystem')
+        with_tx = self.validate(parameters + [{'name': 'tx-resource', 'resource': unrelated}], 'CodeSystem')
+        self.assertTrue(self.answer(without)['result'])
+        self.assertEqual(self.answer(with_tx), self.answer(without))
+
+    def test_one_coding_and_the_instance_level_keep_the_stored_path(self):
+        single = self.validate([{'name': 'url', 'valueUri': SIMPLE}, {
+            'name': 'codeableConcept', 'valueCodeableConcept': {'coding': [{'system': SIMPLE, 'code': 'code2'}]}}],
+            'CodeSystem')
+        self.assertNotIn('codeableConcept', self.answer(single))
+        several = {'name': 'codeableConcept', 'valueCodeableConcept': {'coding': [
+            {'system': SIMPLE, 'code': 'code2'}, {'system': SIMPLE, 'code': 'code1'}]}}
+        response = self.client_for().post(f'/fhir/CodeSystem/{self.v1.id}/$validate-code',
+                                          {'resourceType': 'Parameters', 'parameter': [several]}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data['issue'][0]['code'], 'not-supported')
+
+    def test_what_the_caller_is_not_shown_is_unknown_to_the_engine(self):
+        answer = self.answer(self.validate([
+            {'name': 'url', 'valueUri': 'http://example.org/fhir/CodeSystem/private'},
+            {'name': 'codeableConcept', 'valueCodeableConcept': {'coding': [
+                {'system': 'http://example.org/fhir/CodeSystem/private', 'code': 'p1'},
+                {'system': 'http://example.org/fhir/CodeSystem/private', 'code': 'p2'}]}}], 'CodeSystem'))
+        self.assertFalse(answer['result'])
+        self.assertTrue(any('|not-found|' in issue for issue in answer['issues']), answer['issues'])
+        self.assertNotIn('display', answer)
+
 
 STORED_VS = 'http://example.org/fhir/ValueSet/stored-two'
 IMPORTING = 'http://example.org/fhir/ValueSet/importing'
@@ -294,6 +357,43 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual(response.status_code, 200, response.data)
         return {item['name']: next(value for key, value in item.items() if key != 'name')
                 for item in response.data['parameter'] if item['name'] != 'issues'}
+
+    def test_membership_of_an_imported_stored_value_set(self):
+        member = self.validate('code2a')
+        self.assertEqual((member['result'], member['code'], member['system'], member['display']),
+                         (True, 'code2a', SIMPLE, 'Display code2a'))
+        self.assertEqual(member['version'], 'v2')
+        self.assertFalse(self.validate('code1')['result'])
+        retired = self.validate('retired')
+        self.assertEqual((retired['result'], retired.get('inactive')), (True, True))
+        # a collection with no stored expansion has no members, as the stored path answers
+        self.assertFalse(self.validate('code2a', 'http://example.org/fhir/ValueSet/bare')['result'])
+
+    def test_a_codeable_concept_of_several_codings_against_a_stored_value_set(self):
+        """The engine's rules, with the stored value set's checker as the top-level one."""
+        def validate(*codings):
+            response = self.post('$validate-code', [
+                {'name': 'url', 'valueUri': STORED_VS},
+                {'name': 'codeableConcept', 'valueCodeableConcept': {'coding': list(codings)}}])
+            self.assertEqual(response.status_code, 200, response.data)
+            values = {item['name']: next(value for key, value in item.items() if key != 'name')
+                      for item in response.data['parameter']}
+            values['issues'] = sorted(
+                f"{item['severity']}|{item['details']['coding'][0]['code']}|{','.join(item.get('expression', []))}"
+                for item in (values.get('issues') or {}).get('issue', []))
+            return values
+
+        first_out = validate({'system': SIMPLE, 'code': 'code1'}, {'system': SIMPLE, 'code': 'code2a'})
+        self.assertEqual((first_out['result'], first_out['code'], first_out['version']), (True, 'code2a', 'v2'))
+        self.assertIn('information|this-code-not-in-vs|CodeableConcept.coding[0].code', first_out['issues'])
+        self.assertIn('codeableConcept', first_out)
+        none_in = validate({'system': SIMPLE, 'code': 'code1'}, {'system': SIMPLE, 'code': 'code3'})
+        self.assertFalse(none_in['result'])
+        self.assertIn('error|not-in-vs|', none_in['issues'])
+        # one coding keeps the stored path, as OpenConceptLab/ocl_online#451 answers it
+        single = self.post('$validate-code', [{'name': 'url', 'valueUri': STORED_VS}, {
+            'name': 'codeableConcept', 'valueCodeableConcept': {'coding': [{'system': SIMPLE, 'code': 'code2a'}]}}])
+        self.assertNotIn('codeableConcept', [item['name'] for item in single.data['parameter']])
 
     @staticmethod
     def context():
@@ -364,6 +464,17 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual({(item['system'], item.get('version')) for item in contains}, {(SIMPLE, None)})
         self.assertEqual(used_code_systems(response), [f'{SIMPLE}|v2'])
 
+    def test_a_member_is_validated_with_its_release_s_declarations(self):
+        """A status alias the release declares and HEAD doesn't reaches validation."""
+        self.v2.properties = [{'code': 'lifecycle', 'type': 'code',
+                               'uri': 'http://hl7.org/fhir/concept-properties#status'}]
+        self.v2.save()
+        self.simple.properties = []
+        self.simple.save()
+        Concept.objects.filter(id=self.v2_rows['code2a'].id).update(extras={'lifecycle': 'deprecated'})
+        member = self.validate('code2a')
+        self.assertEqual((member['result'], member.get('status')), (True, 'deprecated'))
+
     def test_an_imported_stored_expansion_with_active_only(self):
         """The request's activeOnly applies to the stored members, as stored $expand applies it. The engine
         expands an import without the request's text filter, which applies to the expansion as a whole."""
@@ -432,6 +543,29 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual(stored.status_code, 200, stored.data)
         self.assertEqual([(item['code'], item['version']) for item in stored.data['expansion']['contains']],
                          [('code1', 'v1')])
+
+    def test_an_imported_value_set_that_leads_back_to_itself_is_invalid(self):
+        """Two stored value sets that import each other (each recorded reading the other, so OCL evaluates them
+        again): OCL's evaluation finds the loop (ValueSetImports), and FHIR answers vs-invalid"""
+        urls = {name: f'http://example.org/fhir/ValueSet/{name}' for name in ('first', 'second')}
+        versions = {}
+        for name, url in urls.items():
+            collection(self.hl7, name, canonical_url=url)
+            versions[name] = collection(self.hl7, name, 'v1', released=True, canonical_url=url)
+        for name, other in (('first', 'second'), ('second', 'first')):
+            CollectionReference(collection=versions[name], expression=urls[other], valueset=[urls[other]]).save()
+            expansion = ExpansionFactory(mnemonic=f'autoexpand-{name}', collection_version=versions[name])
+            expansion.concepts.add(self.v2_rows['code2'])
+            expansion.evaluated_collection_versions.add(versions[other])
+            versions[name].expansion_uri = expansion.uri
+            versions[name].save()
+        for operation, more in (('$expand', []), ('$validate-code', [
+                {'name': 'system', 'valueUri': SIMPLE}, {'name': 'code', 'valueCode': 'code2'}])):
+            with self.subTest(operation):
+                response = self.post(operation, [{'name': 'url', 'valueUri': IMPORTING}, {
+                    'name': 'tx-resource', 'resource': self.importing(urls['first'])}, *more])
+                self.assertEqual(response.status_code // 100, 4, response.data)
+                self.assertIn('vs-invalid', str(response.data))
 
     def stored_importing(  # pylint: disable=too-many-arguments
             self, name, references, unresolved=(), members=(), evaluated=(), explicit=()):
@@ -870,6 +1004,30 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual([item['code'] for item in response.data['expansion']['contains']], ['code1'])
         self.assertEqual(used_code_systems(response), [f'{SIMPLE}|v1'])
+
+    def test_codes_or_filters_with_no_code_system_are_refused(self):
+        """FHIR R4's vsd-2: an include or exclude that imports a value set and lists codes or filters, but names no
+        code system, is refused before anything is evaluated, by $expand and $validate-code alike, so what the
+        imported value set holds (members the caller isn't shown among them) decides nothing"""
+        hidden = ConceptFactory(parent=self.private, mnemonic='code2')
+        Expansion.objects.get(uri=self.two_v1.expansion_uri).concepts.add(hidden)
+        parts = {'filter': {'filter': [{'property': 'concept', 'op': 'is-a', 'value': 'code2'}]},
+                 'concept': {'concept': [{'code': 'code2'}]}}
+        for kind, listed in parts.items():
+            for role in ('include', 'exclude'):
+                compose = {'include': [{'valueSet': [STORED_VS], **listed}] if role == 'include' else [
+                    {'valueSet': [STORED_VS]}], **({'exclude': [{'valueSet': [STORED_VS], **listed}]} if
+                                                   role == 'exclude' else {})}
+                value_set = {**self.importing(), 'compose': compose}
+                with self.subTest(kind=kind, role=role):
+                    for operation, more in (('$expand', []), ('$validate-code', [
+                            {'name': 'system', 'valueUri': SIMPLE}, {'name': 'code', 'valueCode': 'code2'}])):
+                        response = self.post(operation, [{'name': 'url', 'valueUri': IMPORTING},
+                                                         {'name': 'tx-resource', 'resource': value_set}, *more])
+                        self.assertIn(response.status_code, (400, 422), response.data)
+                        self.assertIn('vs-invalid', str(response.data))
+                        self.assertIn(f'ValueSet.compose.{role}[0]', str(response.data))
+                        self.assertNotIn(PRIVATE, str(response.data))
 
     def test_an_imported_member_is_reported_in_a_live_release_never_a_draft(self):
         """A draft version holding the same row doesn't label it, as stored $expand doesn't"""
