@@ -253,6 +253,9 @@ class LookupCases(OpsCorpusMixin):
 
     def test_errors(self):
         self.assert_outcome(self.lookup(system=CIEL, code='nope'), 404, 'not-found', 'invalid-code')
+        for name_, value in (('code', '117053\x00'), ('version', 'v1\x00'), ('version', 'v1%00')):
+            response = self.lookup(**{'system': CIEL, 'code': '117053', name_: value})
+            self.assertEqual((response.status_code, response.data['issue'][0]['expression']), (400, [name_]))
         self.assertNotIn('expression', self.lookup(system=CIEL, code='nope').data['issue'][0])
         for params in ({'system': UNKNOWN, 'code': '1'}, {'system': CIEL, 'code': '117053', 'version': 'nope'}):
             response = self.lookup(**params)
