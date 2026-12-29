@@ -1722,6 +1722,7 @@ class ExportLinkedNamesTest(OCLTestCase):
         mapping = MappingFactory(parent=source, from_concept=from_concept, to_concept=to_concept)
         Mapping.objects.filter(versioned_object_id=mapping.id).update(
             **{'from_concept_name': None, 'to_concept_name': None, **saved})
+        mapping.refresh_from_db()
         exported, _ = HeadExportSnapshotTest.export(source)
         data = next(item for item in exported['mappings'] if item['id'] == mapping.mnemonic)
         return [data.get(field) for field in (

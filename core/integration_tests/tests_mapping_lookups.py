@@ -53,8 +53,9 @@ class MappingLookupMixin(AccessTestMixin):
         mapping = MappingFactory(parent=self.source, from_concept=from_concept, to_concept=to_concept)
         self.add_to_release(mapping)
         Mapping.objects.filter(versioned_object_id=mapping.id).update(**{
-            'from_concept_name': None, 'to_concept_name': None, 'from_source': from_concept.parent,
-            'to_source': to_concept.parent, **saved})
+            'from_concept_name': None, 'to_concept_name': None,
+            'from_concept_code': from_concept.mnemonic, 'to_concept_code': to_concept.mnemonic,
+            'from_source': from_concept.parent, 'to_source': to_concept.parent, **saved})
         mapping.refresh_from_db()
         return mapping
 
@@ -161,13 +162,15 @@ class MappingLookupAccessTest(MappingLookupMixin, OCLAPITestCase):
         users = (None, self.member)
         for url in urls:
             for user in users:
-                self.get_json(url, user)  # whatever is loaded once only
+                self.get_json(url, user)  # a row's first read saves its checksums, a user's makes their token
         before = {(url, user): count(url, user) for url in urls for user in users}
         for index in range(4):
             source = OrganizationSourceFactory(organization=self.org, public_access=ACCESS_TYPE_NONE)
             concept = self.create_concept(source, f'{self.name}{index}', public_access=ACCESS_TYPE_NONE)
             self.create_mapping(self.concept, concept)
             self.create_mapping(concept, self.concept)
+        for url in urls:
+            self.get_json(url)
         for (url, user), (rows, queries) in before.items():
             with self.subTest(url=url, user=user):
                 more_rows, more_queries = count(url, user)
