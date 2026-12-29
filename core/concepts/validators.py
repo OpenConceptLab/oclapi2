@@ -82,7 +82,9 @@ class BasicConceptValidator(BaseConceptValidator):
 
     @staticmethod
     def must_have_at_least_one_name(concept):
-        if concept.saved_unsaved_names:
+        """A concept needs a name, but a code system supplement's: it may add only properties or extensions to its
+        code (core.sources.supplements)"""
+        if concept.saved_unsaved_names or (concept.parent_id and concept.parent.is_supplement):
             return
 
         raise ValidationError({'names': [BASIC_NAMES_CANNOT_BE_EMPTY]})  # pragma: no cover

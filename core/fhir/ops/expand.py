@@ -376,6 +376,38 @@ class Expander:
             output_field=JSONField()) for holding in (pinned, links.order_by('-source_id'))),
             output_field=JSONField())
 
+    def direct_releases(self, member_ids):
+        """
+        {member id: release} of the rows `member_ids` names that a live release the caller is shown holds, as release()
+        picks it, for all of them in one statement. Links are read by the expansion, not by the rows shown, which a
+        large expansion takes longer to check; rows not named are passed over. The concepts table isn't joined: where
+        Postgres takes the tables for empty, it could read all of it for each link.
+        """
+        members = Expansion.concepts.through.objects.filter(expansion_id=self.expansion.id)
+        explicit, evaluated = self.pinned_versions()
+        # one row a member: the release in the highest tier (an explicit pin, an evaluated one, any), the newest in it.
+        # The pins are given as ids: a condition in a subquery is checked row by row
+        best = Concept.sources.through.objects.filter(
+            concept_id__in=members.values('concept_id'), source_id__in=self.live_releases().values('id')).annotate(
+            tier=Case(When(source_id__in=explicit, then=Value(2)), When(source_id__in=evaluated, then=Value(1)),
+                      default=Value(0))).order_by('concept_id', '-tier', '-source_id').distinct('concept_id')
+        return {member: {'version': version, 'url': url} for member, version, url in best.values_list(
+            'concept_id', 'source__version', 'source__canonical_url') if member in member_ids}
+
+    def pinned_versions(self):
+        """(ids of the live releases the caller is shown that the expansion pins explicitly, ids of those it evaluated
+        as pinned), one statement: an expansion has a few. Only releases direct_releases reads, so a pin of one the
+        caller isn't shown leaves no trace"""
+        relations = {'explicit': Expansion.explicit_source_versions, 'evaluated': Expansion.evaluated_source_versions}
+        shown = self.live_releases().values('id')
+        pins = (relation.through.objects.filter(expansion_id=self.expansion.id, source_id__in=shown).annotate(
+            kind=Value(kind)).values_list('kind', 'source_id') for kind, relation in relations.items())
+        found = {'explicit': [], 'evaluated': []}
+        for kind, source_id in next(pins).union(*pins, all=True):
+            found[kind].append(source_id)
+        # never empty (no id is -1), so the statement keeps its shape
+        return [-1] + found['explicit'], [-1] + found['evaluated']
+
     def releases(self, members, rows):
         """
         {member id: release} from (id, versioned-object id, parent id, direct release) rows of `members`.
@@ -415,8 +447,10 @@ class Expander:
     @cached_property
     def rows(self):
         """(id, versioned-object id, parent id, release, the parent's canonical URL and URI) of each shown row"""
-        return list(self.shown_rows().annotate(release=self.release()).values_list(
-            'id', 'versioned_object_id', 'parent_id', 'release', 'parent__canonical_url', 'parent__uri').order_by())
+        rows = list(self.shown_rows().values_list(
+            'id', 'versioned_object_id', 'parent_id', 'parent__canonical_url', 'parent__uri').order_by())
+        releases = self.direct_releases({row[0] for row in rows})
+        return [(member, root, parent, releases.get(member), url, uri) for member, root, parent, url, uri in rows]
 
     @cached_property
     def selected_releases(self):
@@ -515,9 +549,12 @@ class Expander:
         elif self.inputs.filter:
             ids = list(matching.order_by('id').values_list('id', flat=True))
             total = len(ids)
-        else:
+        elif self.inputs.active_only:
             total = matching.count()
             ids = matching.order_by('id').values('id')
+        else:  # every row used() reads matches
+            ids = sorted(row[0] for row in self.rows)
+            total = len(ids)
         used = self.used()
         if not self.inputs.count:
             contains = []
