@@ -963,6 +963,95 @@ def act_class_part():
                                       {'code': 'subsumedBy', 'valueCode': 'DOCCLIN'}]}]}
 
 
+# --- fhir-c-codes: reserved code spaces and extension-codes supplements (extension-codes/) ---
+EC_BASE = f'{TEST}/CodeSystem/ec-base'
+RESERVED_CODE_SPACE = 'http://hl7.org/fhir/StructureDefinition/codesystem-reservedCodeSpace'
+SUPPLEMENT_TYPE = 'http://hl7.org/fhir/StructureDefinition/codesystem-supplement-type'
+SUPPLEMENT_GLOBAL = 'http://hl7.org/fhir/StructureDefinition/codesystem-supplement-global'
+
+
+@fresh
+def ec_base():
+    """codesystem-ec-base.json: A1 and A2, and two reserved code spaces: X.+ (no default display) and Z.+ (Local
+    Code)."""
+    return {
+        'resourceType': 'CodeSystem', 'id': 'ec-base', 'url': EC_BASE, 'version': '1.0.0', 'name': 'ExtensionCodesBase',
+        'title': 'Extension Codes Base', 'status': 'active', 'language': 'en', 'caseSensitive': True,
+        'content': 'complete',
+        'extension': [
+            {'url': RESERVED_CODE_SPACE, 'extension': [
+                {'url': 'reservedCodeSpace', 'valueString': 'X.+'},
+                {'url': 'description', 'valueMarkdown': 'Codes that start with X are reserved for users to define'}]},
+            {'url': RESERVED_CODE_SPACE, 'extension': [
+                {'url': 'reservedCodeSpace', 'valueString': 'Z.+'},
+                {'url': 'description', 'valueMarkdown': 'Codes that start with Z are reserved for local use'},
+                {'url': 'default-display', 'valueString': 'Local Code'}]}],
+        'concept': [{'code': 'A1', 'display': 'Code A1'}, {'code': 'A2', 'display': 'Code A2'}]}
+
+
+def ec_supplement(variant='global'):
+    """codesystem-ec-global.json (global: XG1, XG2 and a display for A2) or codesystem-ec-local.json (XL1, XL2)."""
+    flags = [{'url': SUPPLEMENT_TYPE, 'valueCode': 'extension-codes'}]
+    if variant == 'global':
+        flags.append({'url': SUPPLEMENT_GLOBAL, 'valueBoolean': True})
+        concepts = [{'code': 'XG1', 'display': 'Global Code One'}, {'code': 'XG2', 'display': 'Global Code Two'},
+                    {'code': 'A2', 'display': 'Code A2 (from the supplement)'}]
+    else:
+        concepts = [{'code': 'XL1', 'display': 'Local Code One'}, {'code': 'XL2', 'display': 'Local Code Two'}]
+    return {
+        'resourceType': 'CodeSystem', 'id': f'ec-{variant}', 'url': f'{TEST}/CodeSystem/ec-{variant}',
+        'version': '1.0.0', 'status': 'active', 'language': 'en', 'content': 'supplement',
+        'supplements': f'{EC_BASE}|1.0.0', 'extension': flags, 'concept': concepts}
+
+
+def ec_value_set(name, include):
+    """valueset-ec-<name>.json: one include of ec-base (`include`, its concept or filter)."""
+    return {'resourceType': 'ValueSet', 'id': f'ec-{name}', 'url': f'{TEST}/ValueSet/ec-{name}', 'version': '1.0.0',
+            'status': 'active', 'compose': {'include': [{'system': EC_BASE, **copy.deepcopy(include)}]}}
+
+
+EC_VALUE_SETS = {
+    'all': {},
+    'listed': {'concept': [{'code': 'A1'}, {'code': 'X99'}]},
+    'concept-in': {'filter': [{'property': 'concept', 'op': 'in', 'value': 'A1,X99'}]},
+    'concept-not-in': {'filter': [{'property': 'concept', 'op': 'not-in', 'value': 'A1'}]},
+    'code-not-in': {'filter': [{'property': 'code', 'op': 'not-in', 'value': 'A1'}]},
+    'is-not-a': {'filter': [{'property': 'concept', 'op': 'is-not-a', 'value': 'A1'}]},
+    'regex': {'filter': [{'property': 'code', 'op': 'regex', 'value': 'X.*'}]},
+}
+
+
+# --- fhir-c-codes: supplement properties in filters (extensions/) ---
+EXTENSIONS_SUPPLEMENT = f'{TEST}/CodeSystem/supplement'
+
+
+@fresh
+def extensions_supplement():
+    """extensions/codesystem-supplement.json, trimmed to its properties: prop1, which code5 has as value1."""
+    return {
+        'resourceType': 'CodeSystem', 'language': 'en', 'id': 'supplement', 'url': EXTENSIONS_SUPPLEMENT,
+        'version': '0.1.1', 'status': 'active', 'caseSensitive': True, 'content': 'supplement',
+        'supplements': f'{TEST}/CodeSystem/extensions',
+        'property': [{'code': 'prop1', 'uri': f'{TEST}/CodeSystem/property1', 'type': 'string'}],
+        'concept': [{'code': code} for code in ('code1', 'code2', 'code3', 'code4')] + [
+            {'code': 'code5', 'property': [{'code': 'prop1', 'valueString': 'value1'}]}, {'code': 'code6'}]}
+
+
+def supplement_prop_value_set(with_base_filter=False):
+    """valueset-extensions-supplement-prop.json, or with_base_filter -prop-base.json: declares the supplement
+    (valueset-supplement) and filters on its property prop1 = value1 (after concept in code4,code5)."""
+    filters = [{'property': 'prop1', 'op': '=', 'value': 'value1'}]
+    if with_base_filter:
+        filters.insert(0, {'property': 'concept', 'op': 'in', 'value': 'code4,code5'})
+    name = 'extensions-supplement-prop' + ('-base' if with_base_filter else '')
+    return {
+        'resourceType': 'ValueSet', 'id': name, 'url': f'{TEST}/ValueSet/{name}', 'version': '5.0.0',
+        'status': 'active', 'extension': [{
+            'url': 'http://hl7.org/fhir/StructureDefinition/valueset-supplement',
+            'valueCanonical': f'{EXTENSIONS_SUPPLEMENT}|0.1.1'}],
+        'compose': {'include': [{'system': f'{TEST}/CodeSystem/extensions', 'filter': filters}]}}
+
+
 class NothingStored:  # pylint: disable=too-few-public-methods
     """A resolver for engine tests with no stored content: every canonical a request doesn't carry is unknown."""
     user = None

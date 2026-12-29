@@ -24,7 +24,7 @@ types as R5-shaped relationships. core.fhir.adapters.r4 writes the answer as an 
 - The code's scope, `source` (the value set the code was chosen from; in reverse, which reverses the meaning of
   source and target, `target`), is a precondition: a code outside it has no translation, and one that resolves to no
   value set (or code system) the caller is shown is not found. The other scope narrows nothing: OCL's ConceptMaps
-  declare no scope, so it selects no map (as FHIRsmith reads OCL's maps); `targetsystem` narrows.
+  declare no scope, so it selects no map; `targetsystem` narrows.
 - The code's `version` (or its coding's) keeps the mappings of that version of its system, and those of none
   (from_source_version; in reverse, to_source_version).
   `conceptMap` (an inline map) and `dependency` aren't supported.
@@ -245,8 +245,8 @@ class Translation:
 
     def answer(self):
         """
-        {'result', 'message', 'matches'}, each match {'relationship', 'concept': {system, code}, 'source'}. In
-        FHIRsmith's order: the ConceptMap url names, then the code's scope, then the ConceptMap of the code's system.
+        {'result', 'message', 'matches'}, each match {'relationship', 'concept': {system, code}, 'source'}. In this
+        order: the ConceptMap url names, then the code's scope, then the ConceptMap of the code's system.
         """
         request, coding = self.request, self.request.coding
         concept_map, named = self.named_concept_map() if request.url else (None, None)
@@ -316,8 +316,8 @@ class Translation:
         implicit value set, named any way named_sources reads (its canonical URL or a source's OCL path, of a repository
         the caller is shown); a value set (a ValueSet or collections path is one) it is a member of (its default
         expansion), as a concept of a source the caller is shown as the code's system, as the matches are; not another
-        code system. Neither one the caller is shown, nor ?fhir_vs of no system, is a 404 naming the parameter, as
-        FHIRsmith answers a scope it can't find.
+        code system. Neither one the caller is shown, nor ?fhir_vs of no system, is a 404 naming the parameter: a
+        scope that isn't found.
         """
         scope, name, coding = self.request.scope, self.request.scope_name, self.request.coding
         system = scope_system(scope)

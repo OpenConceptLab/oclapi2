@@ -14,9 +14,10 @@ request's workspace (core.fhir.engine.definition.code_system_resolution).
   version are listed (rules_used), for $expand to echo; a check that only agreed with a version stated isn't.
 - A code system that can't be used says why (unknown, an unknown version with the versions known, a supplement,
   content not-present or example) and CodeSystemResolution.issue() words it.
-- Supplements are out of scope, and refused wherever they would be used, never ignored (refuse_supplements): one
-  named by useSupplement or a value set's valueset-supplement extension (not found, the IG's
-  VALUESET_SUPPLEMENT_MISSING; carried, not supported), and a carried global supplement of a code system in play.
+- Where supplements don't apply yet ($subsumes, $translate, content read as stored), they're refused, never ignored
+  (refuse_supplements, refuse_stored_supplements): one named by useSupplement or a value set's valueset-supplement
+  extension (not found, the IG's VALUESET_SUPPLEMENT_MISSING; carried, not supported), and a carried global
+  supplement of a code system in play. Elsewhere they apply (core.fhir.engine.supplemented).
 - Limits are the server's fixed FHIR_TX_* settings, the same for every caller. The request's deadline bounds the
   stored providers made for it too.
 """
@@ -201,14 +202,15 @@ class TxContext:  # pylint: disable=too-many-instance-attributes
         """
         Refuse a carried global supplement of a code system (of one of `named`, when given) that a stored value set's
         expansion (its api.ValueSetProvider) holds members of: the engine reads those members as they're stored, and
-        would ignore it. One query a supplement, whatever the expansion's size; any release of the code system counts.
+        would ignore it. One query a supplement, whatever the expansion's size; any release of the code system counts,
+        but one a supplement pinned to a version (or wildcard) doesn't name.
         """
         if provider is None:
             return
         named = {split(system, None)[0] for system in named if system}
         for resource in self.resources.all('CodeSystem'):
-            target = split(resource.supplements, None)[0] if is_global_supplement(resource) else None
-            if target and (not named or target in named) and provider.holds_system(target):
+            target, pin = split(resource.supplements, None) if is_global_supplement(resource) else (None, None)
+            if target and (not named or target in named) and provider.holds_system(target, pin):
                 raise messages.issue('error', 'not-supported', 'not-supported', 'supplement_not_supported',
                                      supplement=resource.canonical, system=resource.supplements)
 

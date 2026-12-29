@@ -26,6 +26,7 @@ Whether a value set holds a code, as OCL's own evaluation answers it over the re
   are checked against is read through its stored expansion.
 """
 from collections import namedtuple
+from functools import cached_property
 
 from core.collections.constants import CONCEPT_REFERENCE_TYPE
 from core.collections.models import Collection
@@ -36,7 +37,9 @@ from core.fhir.engine.definition import DefinitionReader, StoredImport, ValueSet
     filter_refusal, has_code, unique
 from core.fhir.engine.outcome import Issue
 from core.fhir.parameters import Coding
+from core.fhir.ops.concepts import fhir_code, listed_concepts, listed_entry
 from core.fhir.stored import StoredCodeSystemProvider, StoredValueSet, release_of, value_set_status
+from core.fhir.engine.supplemented import refuse_on_stored
 from core.fhir.workspace.readers import readers_of
 from core.fhir.workspace.workspace import stored_forms
 
@@ -592,9 +595,18 @@ class StoredMembership:
         if not found:
             return Membership(False, [], [])
         concept, release = found
-        provider = StoredCodeSystemProvider(release_of(concept, release), self.context.stored.resolver, system,
-                                            self.context.deadline)
-        return Membership(True, [Member(system, release, code, provider, provider.own(concept), None, None)], [])
+        version = release_of(concept, release)
+        if self.context.workspace is not None:  # read as stored: a supplement that would apply is refused
+            refuse_on_stored(self.context.workspace, version, system=system)
+        provider = StoredCodeSystemProvider(version, self.context.stored.resolver, system, self.context.deadline)
+        listed = listed_entry(
+            self.listed, system, fhir_code(concept.mnemonic), release, not provider.is_case_sensitive())
+        return Membership(True, [Member(system, release, code, provider, provider.own(concept), listed, None)], [])
+
+    @cached_property
+    def listed(self):
+        """The value set's own entries for the codes it lists (listed_concepts), as a carried one's has them"""
+        return listed_concepts(self.collection_version)
 
     def unresolved(self, expansion, system, code):
         """
@@ -635,9 +647,13 @@ class StoredMembership:
     def evaluated_matches(self, expansion, system, code, version):
         """Membership of the code in the import's evaluation: a member in each release OCL's evaluation selected it in
         (with a coding's own version, only in that one, as the stored expansion is read), read as $expand reads its
-        members (core.fhir.workspace.readers: a row without a concept there, such as a reserved code's, is none)"""
-        members = read_members(self.workspace, self.context.deadline, system,
-                               held_in(self.workspace, expansion, system, code, version))
+        members (core.fhir.workspace.readers: a row without a concept there, such as a reserved code's, is none), with
+        the value set's own entry for it, and a supplement that would apply to its release refused, as when the stored
+        expansion is read"""
+        members = [member._replace(vs_concept=listed_entry(
+            self.listed, system, member.row.code, member.version, not member.provider.is_case_sensitive()))
+            for member in read_members(self.workspace, self.context.deadline, system,
+                                       held_in(self.workspace, expansion, system, code, version))]
         return Membership(bool(members), members, [])
 
     def systems_for_code(self, code):
@@ -660,9 +676,14 @@ def held_in(workspace, expansion, system, code, version):
 
 def read_members(workspace, deadline, system, rows):
     """A Member of `system` for each of an evaluation's MemberRows, read as $expand reads its members
-    (core.fhir.workspace.readers: a row without a concept there, such as a reserved code's, is none)"""
-    return [Member(system, read.version, read.provider.code(read.concept), read.provider, read.concept, None, None,
-                   read.row) for read in readers_of(workspace, deadline).members(rows)]
+    (core.fhir.workspace.readers: a row without a concept there, such as a reserved code's, is none); a supplement
+    that would apply to a stored release is refused, as when a stored expansion is read"""
+    members = []
+    for read in readers_of(workspace, deadline).members(rows):
+        refuse_on_stored(workspace, getattr(read.provider, 'repository_version', None), system=system)
+        members.append(Member(system, read.version, read.provider.code(read.concept), read.provider, read.concept,
+                              None, None, read.row))
+    return members
 
 
 def is_stored(imported):
