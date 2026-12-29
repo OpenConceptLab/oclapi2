@@ -7,6 +7,10 @@ EXPANSION_TOO_COSTLY = ('The expansion would take too long to answer. Narrow it,
 TRANSLATION_TOO_COSTLY = ('The translation would take too long to answer. Narrow it, for example with url, version or '
                           'targetsystem.')
 CODE_SYSTEMS_TOO_COSTLY = 'The list of code systems would take too long to answer.'
+LOOKUP_TOO_COSTLY = ('The properties asked for would take too long to answer. Ask for fewer, or without parent and '
+                     'child.')
+SUBSUMPTION_TOO_COSTLY = ('The subsumption test would take too long to answer: the codes have more ancestors than '
+                          'this server walks.')
 
 FHIR_VERSION = '4.0'  # the fhirVersion MIME parameter, and what $versions answers
 FHIR_RELEASE = '4.0.1'  # CapabilityStatement.fhirVersion

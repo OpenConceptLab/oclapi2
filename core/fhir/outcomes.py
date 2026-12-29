@@ -221,6 +221,11 @@ class NotFoundError(FhirError):
     default_detail = 'The resource was not found.'
 
 
+class CodeInvalidError(NotFoundError):
+    """A code its code system doesn't hold, where the operation has no answer without it ($subsumes)."""
+    issue_code = 'code-invalid'
+
+
 class InvalidError(FhirError):
     status_code = status.HTTP_400_BAD_REQUEST
     issue_code = 'invalid'
