@@ -21,11 +21,12 @@ as_r4() writes it with R4's.
   state one, and with a target system named, its other side is that system. A code is compared with the map's as its
   code system compares codes (ignoring case when it isn't case-sensitive). Its elements for the code give the
   matches, each with its relationship (R4's equivalence read as R5's relationship), its target concept, the source
-  concept, the map entered (originMap, url|version), and the element's and target's comments; an element that says it
-  has no mapping (noMap; R4: a target whose equivalence is unmatched, or with neither a code nor an equivalence) gives
-  a match with noMap, the unmatched target's comment and no concept. With no element for the code, the group's unmapped
-  answers: fixed (its code), use-source-code (R4: provided; the code itself) or other-map (the translation delegated to
-  that map, whose matches stay the entering map's; used-conceptmap names it).
+  concept, the map entered (originMap, url|version), and the element's and target's comments, and the target's OCL
+  map type when it carries OCL's map-type extension (MAP_TYPE_EXTENSION), as a stored map's matches do; an element
+  that says it has no mapping (noMap; R4: a target whose equivalence is unmatched, or with neither a code nor an
+  equivalence) gives a match with noMap, the unmatched target's comment and no concept. With no element for the code,
+  the group's unmapped answers: fixed (its code), use-source-code (R4: provided; the code itself) or other-map (the
+  translation delegated to that map, whose matches stay the entering map's; used-conceptmap names it).
 - A match's Codings carry the versions its group states. A supplement the request, a scope value set (or one it
   imports) or a target code system would use is refused; a scope #id is the value set its ConceptMap contains.
 - Each target concept is checked against its code system: unknown, the match carries a note; known and complete, a
@@ -43,7 +44,7 @@ from django.conf import settings
 
 from core.collections.models import Collection
 from core.concept_maps.constants import (
-    EQUIVALENT, NOT_RELATED_TO, RELATED_TO, SOURCE_IS_BROADER, SOURCE_IS_NARROWER)
+    EQUIVALENT, MAP_TYPE_EXTENSION, NOT_RELATED_TO, RELATED_TO, SOURCE_IS_BROADER, SOURCE_IS_NARROWER)
 from core.fhir import outcomes
 from core.fhir.engine import messages
 from core.fhir.engine.context import StoredRepository
@@ -78,7 +79,7 @@ TARGET_SIDE = {'code': ('targetCode', 'targetcode'), 'system': ('targetSystem', 
 MAX_DELEGATION = 10  # other-map hops followed for one code before the chain counts as circular
 
 Concept = namedtuple('Concept', 'system code version display')
-Target = namedtuple('Target', 'code display relationship comment conditional', defaults=(False,))
+Target = namedtuple('Target', 'code display relationship comment conditional map_type', defaults=(False, None))
 Element = namedtuple('Element', 'code display comment no_map targets')  # no_map: its comment, '' for none; else None
 Unmapped = namedtuple('Unmapped', 'mode code display relationship other_map')
 Group = namedtuple('Group', 'source source_version target target_version elements unmapped')
@@ -91,9 +92,23 @@ def canonical_parts(value):
 
 
 def extension_value(element, url):
-    """The text of an element's first extension with this url (a code or a string), or None."""
-    return next((value for ext in element.get('extension') or [] if isinstance(ext, dict) and ext.get('url') == url
+    """The text of an element's first extension with this url (a code or a string), or None (none for an
+    extension that isn't a list)."""
+    extensions = element.get('extension')
+    if not isinstance(extensions, list):
+        return None
+    return next((value for ext in extensions if isinstance(ext, dict) and ext.get('url') == url
                  for key, value in ext.items() if key in ('valueCode', 'valueString')), None)
+
+
+
+def map_type_of(target):
+    """A carried target's OCL map type, as a ConceptMap write reads it: the valueString of its one map-type extension,
+    else None (one with another value[x], or two of them, gives none)"""
+    extensions = target.get('extension')
+    carried = [ext for ext in extensions if isinstance(ext, dict) and ext.get('url') == MAP_TYPE_EXTENSION] if \
+        isinstance(extensions, list) else []
+    return carried[0].get('valueString') if len(carried) == 1 else None
 
 
 def says_no_map(target):
@@ -143,7 +158,7 @@ class MapView:
                 targets.append(Target(
                     mapped.get('code'), mapped.get('display'),
                     mapped.get('relationship') or RELATIONSHIPS.get(mapped.get('equivalence')), mapped.get('comment'),
-                    bool(mapped.get('dependsOn'))))
+                    bool(mapped.get('dependsOn')), map_type_of(mapped)))
             elements.append(Element(element.get('code'), element.get('display'),
                                     extension_value(element, ELEMENT_COMMENT), no_map, targets))
         return Group(source, item.get('sourceVersion') or source_version, target,
@@ -279,6 +294,7 @@ class Translation:  # pylint: disable=too-many-instance-attributes
         self.matches, self.errors, self.used_maps, self.seen, self.matchers = [], [], [], set(), {}
         # what many matches ask about, worked out once: the scopes' value sets, and the target code systems
         self.scopes, self.targets = {}, {}
+        self.made = {}  # each match add() made, by its key, with the map it came from (None past the cap)
         self.result, self.more = False, False  # whether some match maps to a concept; whether some aren't listed
 
     def in_scope(self, scope, system, code, version, container=None):  # pylint: disable=too-many-arguments
@@ -421,9 +437,11 @@ class Translation:  # pylint: disable=too-many-instance-attributes
                                  concept_map=origin.canonical, code=target.code or '')
         key = (source.system, source.version, source.code, system, group.target_version, target.code,
                target.relationship)
-        if key in self.seen:
+        if key in self.made:  # the same target again: from the same map, its map type is the match's too
+            origin_map, match = self.made[key]
+            if match is not None and origin_map == origin.canonical:
+                self.with_map_type(match, target.map_type)
             return
-        self.seen.add(key)
         parts = [
             {'name': 'relationship', 'valueCode': target.relationship} if target.relationship else None,
             {'name': 'concept', 'valueCoding': as_coding(system, target.code, target.display, group.target_version)},
@@ -435,9 +453,20 @@ class Translation:  # pylint: disable=too-many-instance-attributes
         ]
         resolution = self.target_system(system, group.target_version)  # its refusals come before the match counts
         match = self.matched([part for part in parts if part])
-        note = self.check_target(system, resolution, target.code) if match else None
+        self.made[key] = (origin.canonical, match)
+        if match is None:
+            return
+        note = self.check_target(system, resolution, target.code)
         if note:
             match['part'].append(note)
+        self.with_map_type(match, target.map_type)
+
+    @staticmethod
+    def with_map_type(match, map_type):
+        """The match carries the target's OCL map type in OCL's map-type extension, once, as a stored match does."""
+        extension = {'url': MAP_TYPE_EXTENSION, 'valueString': map_type}
+        if isinstance(map_type, str) and map_type.strip() and extension not in match.get('extension', []):
+            match.setdefault('extension', []).append(extension)
 
     def target_system(self, system, version):
         """The resolution of a target code system, once a request; a supplement it would use is refused."""
