@@ -96,7 +96,7 @@ def lookup(parameters, resolver, instance_id=None):  # pylint: disable=too-many-
         properties = [{'code': 'inactive', 'valueBoolean': bool(concept.retired)}]
     else:  # within the database time an operation may take, as the hierarchy is read
         properties = within_search_timeout(lambda: property_values(
-            concept, version, None if ALL_PROPERTIES in wanted else wanted, related), LOOKUP_TOO_COSTLY)
+            concept, version, None if ALL_PROPERTIES in wanted else wanted, related, language), LOOKUP_TOO_COSTLY)
     return {
         'name': version.name, 'version': version.version,
         'display': display_of(concept, language) or fhir_code(concept.mnemonic),

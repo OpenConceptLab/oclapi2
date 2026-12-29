@@ -14,6 +14,7 @@ Each operation reads what it needs from TxParameters; inputs only one operation 
 """
 import re
 
+from core.fhir.constants import RESOURCE_INPUTS
 from core.fhir.engine import messages
 from core.fhir.engine.languages import LanguageError, Languages
 
@@ -21,7 +22,6 @@ EXPANSION_PARAMETERS = (
     'http://hl7.org/fhir/StructureDefinition/valueset-expansion-parameter',
     'http://hl7.org/fhir/tools/StructureDefinition/valueset-expansion-parameter',
 )
-RESOURCE_INPUTS = ('tx-resource', 'valueSet', 'codeSystem')
 TEXTS = {'url': 'url', 'valueSetVersion': 'value_set_version', 'code': 'code', 'system': 'system',
          'version': 'version', 'systemVersion': 'system_version', 'display': 'display', 'filter': 'filter'}
 FLAGS = {'inferSystem': 'infer_system', 'activeOnly': 'active_only',

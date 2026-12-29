@@ -5661,19 +5661,9 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         it's already being built or its version is exporting it, and nothing is queued; else None. Its task is the
         user's who asked for it, as the route's is, else its creator's. One that can't be sent is recorded as failed.
         """
-        expansions = Expansion.objects.filter(id=self.id)
-        # marked in one update, so of two callers only one goes on, and only it can take the mark off
-        if self.is_processing or not expansions.filter(is_processing=False).update(
-                is_processing=True, build_queued_at=None, updated_at=timezone.now()):
-            return EXPANSION_IS_PROCESSING
-        self.is_processing = True
-        # an export being written would list members from before and after: marked first, and the version read after,
-        # as the route does
-        version = Collection.objects.get(id=self.collection_version_id)
-        if version.expansion_uri == self.uri and version.is_exporting:
-            expansions.update(is_processing=False)
-            self.is_processing = False
-            return VERSION_IS_EXPORTING
+        refusal = self.mark_for_rebuild()
+        if refusal:
+            return refusal
         args = (self.id, True, True, True) if keep_locks else (self.id, True, True)
         if get(settings, 'TEST_MODE', False):
             try:  # run here, as it's queued: its failure recorded (record_build_failed) and not raised, as on a worker
@@ -5696,6 +5686,29 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 raise
             self.record_build_queued()  # only once it's published
         transaction.on_commit(queue_build)
+        return None
+
+    def mark_for_rebuild(self):
+        """Marks it processing, for a rebuild its caller then sends (queue_rebuild, the re-evaluate route). Its refusal,
+        as text, while it's already being built or its version is exporting it, and it isn't marked; else None."""
+        expansions = Expansion.objects.filter(id=self.id)
+        # marked in one update, so of two callers only one goes on, and only it can take the mark off
+        if self.is_processing or not expansions.filter(is_processing=False).update(
+                is_processing=True, build_queued_at=None, updated_at=timezone.now()):
+            return EXPANSION_IS_PROCESSING
+        # an export being written would list members from before and after, and be uploaded after the clean-up. Marked
+        # first, and the version read after: an export marks itself before it waits for the expansion, so one of the
+        # two sees the other
+        try:
+            version = Collection.objects.get(id=self.collection_version_id)
+            exporting = version.expansion_uri == self.uri and version.is_exporting
+        except Exception:
+            expansions.update(is_processing=False)
+            raise
+        if exporting:
+            expansions.update(is_processing=False)
+            return VERSION_IS_EXPORTING
+        self.is_processing = True
         return None
 
     def record_build_queued(self):

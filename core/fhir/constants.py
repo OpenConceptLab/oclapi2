@@ -34,6 +34,7 @@ MEDIA_TYPE_ALIASES = {
 FORMAT_PARAMETERS = ('_format', 'format')
 # Protocol parameters: they choose the response format, and are never operation or search input
 CONTROL_PARAMETERS = frozenset({'_format', 'format', '_pretty'})
+RESOURCE_INPUTS = ('tx-resource', 'valueSet', 'codeSystem')  # the operation inputs that carry a resource
 RESOURCE_TYPES = ('CodeSystem', 'ValueSet', 'ConceptMap')
 OWNER_BASE_PATHS = ('metadata', '$versions')  # what an owner base answers besides its resource types
 

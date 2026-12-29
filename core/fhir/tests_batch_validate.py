@@ -12,12 +12,18 @@ from django.test import override_settings
 from rest_framework.test import APIClient
 
 from core.common.tests import OCLTestCase
+from core.concepts.tests.factories import ConceptFactory
+from core.fhir.constants import FHIR_WORKSPACE_TOGGLE
 from core.fhir.ops import batch_validate, validate_code
 from core.fhir.outcomes import MESSAGE_ID_EXTENSION
 from core.fhir.parameters import FhirParameters
+from core.fhir.workspace.tests import set_toggle
+from core.sources.tests.factories import OrganizationSourceFactory
+from core.url_registry.tests_resolution import set_registry_toggle
 
 SIMPLE = 'http://hl7.org/fhir/test/CodeSystem/simple'
 UNKNOWN = 'http://hl7.org/fhir/test/CodeSystem/unknown'
+STORED = 'http://example.org/fhir/CodeSystem/stored'
 VS_URL = 'urn:uuid:80458796-b204-4d17-ac1c-8443dd8cb35b'
 CS_SIMPLE = {
     'resourceType': 'CodeSystem', 'url': SIMPLE, 'version': '0.1.0', 'status': 'active', 'language': 'en',
@@ -128,6 +134,36 @@ class BatchValidateCodeTest(OCLTestCase):
         bad, good = answers(response)
         self.assertEqual(bad[0], 'OperationOutcome')
         self.assertTrue(good[1]['result'])
+
+    def test_an_entry_of_several_codings_on_stored_content_is_a_400_of_its_own_while_the_workspace_is_off(self):
+        """With FHIR_WORKSPACE_TOGGLE off, the stored path answers, one coding an entry: the entry is refused, not the
+        batch"""
+        set_toggle(FHIR_WORKSPACE_TOGGLE, False)
+        set_registry_toggle(False)
+        source = OrganizationSourceFactory(canonical_url=STORED)
+        release = OrganizationSourceFactory(
+            mnemonic=source.mnemonic, organization=source.organization, version='1', released=True,
+            canonical_url=STORED)
+        for code in ('a', 'b'):
+            ConceptFactory(parent=source, mnemonic=code, sources=[release])
+
+        def concept(*codes):
+            return validation({'name': 'codeableConcept', 'valueCodeableConcept': {
+                'coding': [{'system': STORED, 'code': code} for code in codes]}})
+        response = self.batch(
+            'CodeSystem', {'name': 'url', 'valueUri': STORED}, concept('a', 'b'), concept('b'))
+        self.assertEqual(response.status_code, 200, response.data)
+        several, one = answers(response)
+        self.assertEqual(several[0], 'OperationOutcome')
+        self.assertEqual(several[2], [('error', 'not-supported', (
+            'A codeableConcept is supported with one coding: send each coding on its own.'))])
+        self.assertTrue(one[1]['result'], one)
+        # sent on its own, that entry is the 400
+        alone = APIClient().post('/fhir/CodeSystem/$validate-code', json.dumps({
+            'resourceType': 'Parameters', 'parameter': [
+                {'name': 'url', 'valueUri': STORED}, *concept('a', 'b')['resource']['parameter']]}),
+            content_type='application/fhir+json')
+        self.assertEqual(alone.status_code, 400, alone.data)
 
     @override_settings(FHIR_TX_BATCH_LIMIT=2)
     def test_more_validations_than_the_server_takes_are_too_costly(self):

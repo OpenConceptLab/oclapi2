@@ -4,7 +4,7 @@ from collections import namedtuple
 from urllib.parse import unquote
 
 from core.fhir import outcomes
-from core.fhir.constants import CONTROL_PARAMETERS
+from core.fhir.constants import CONTROL_PARAMETERS, RESOURCE_INPUTS
 
 
 # the inputs whose %00 is three characters, not an encoded NUL (codeA and codingB are $subsumes')
@@ -15,8 +15,11 @@ def refuse_nul(name, value):
     """
     A 400 naming the input when a text of it has a NUL character (U+0000): FHIR's text has none, and the database can't
     be asked for one. One percent-encoded counts too, but in a code or free text. Of a Coding or a CodeableConcept, the
-    parts a Coding has are read, whatever else it holds; a resource's content is left to what reads it.
+    parts a Coding has are read, whatever else it holds. A resource the request carries (RESOURCE_INPUTS) isn't read
+    here: what reads it checks all its text (core.fhir.engine.resources).
     """
+    if name in RESOURCE_INPUTS and isinstance(value, dict):
+        return
     texts = [(str(name or ''), value)]
     if isinstance(value, dict):
         codings = [value, *(value['coding'] if isinstance(value.get('coding'), list) else [])]

@@ -6,7 +6,9 @@ global supplement that would be used is refused, never ignored. OpenConceptLab/o
 import time
 from unittest.mock import patch
 
+from django.db import connection
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 
 from core.collections.evaluation import STATEMENT_TIMEOUT_MARGIN
 from core.collections.tests.factories import ExpansionFactory
@@ -199,6 +201,28 @@ class CarriedBesideStoredTest(HierarchyCorpusMixin, OCLTestCase):
                                                         {'code': 'y', 'equivalence': 'equivalent'}]}]}]}
         self.same_with_and_without('ConceptMap', '$translate', [
             {'name': 'system', 'valueUri': SIMPLE}, {'name': 'code', 'valueCode': 'code2'}], unrelated)
+
+    def test_the_target_codes_a_carried_map_gives_in_a_stored_code_system_are_looked_up_together(self):
+        def translate(codes):
+            concept_map = {'resourceType': 'ConceptMap', 'url': 'http://example.org/fhir/ConceptMap/to-stored',
+                           'status': 'active', 'group': [{
+                               'source': 'http://example.org/a', 'target': SIMPLE, 'element': [{'code': 'x', 'target': [
+                                   {'code': code, 'equivalence': 'equivalent'} for code in codes]}]}]}
+            with CaptureQueriesContext(connection) as context:
+                response = self.call('ConceptMap', '$translate', [
+                    {'name': 'system', 'valueUri': 'http://example.org/a'}, {'name': 'code', 'valueCode': 'x'},
+                    *carried(concept_map)])
+            self.assertEqual(response.status_code, 200, response.data)
+            given = response.data['parameter']
+            self.assertEqual(len([item for item in given if item['name'] == 'match']), len(codes))
+            return len(context.captured_queries), [item['valueString'] for item in given if item['name'] == 'error']
+
+        few, errors = translate(['code2', 'nope'])
+        many, more_errors = translate(['nope', 'code2', 'code2a', 'code1', 'code3', 'retired', 'neither'])
+        self.assertEqual([len(errors), len(more_errors)], [1, 2])
+        self.assertIn('nope', more_errors[0])
+        self.assertIn('neither', more_errors[1])
+        self.assertEqual(many, few)
 
     def test_several_codings_naming_their_code_system_by_its_ocl_path_keep_the_stored_path_s_answer(self):
         path = '/orgs/HL7/CodeSystem/simple/'

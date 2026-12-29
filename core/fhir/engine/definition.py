@@ -43,6 +43,7 @@ from core.fhir.engine.context import NOT_PROCESSED, CodeSystemResolution, Stored
 from core.fhir.engine.outcome import Issues
 from core.fhir.engine.params import value_set_parameters
 from core.fhir.engine.resources import is_absolute_url
+from core.fhir.ops.concepts import held_codes
 from core.fhir.workspace.readers import Readers, readers_of
 from core.fhir.workspace.workspace import stored_forms
 from core.sources.models import Source
@@ -180,6 +181,17 @@ def located(workspace, resolution, code):
     found = None if row is not None and workspace.carried_resource(row) is not None and \
         not has_code(workspace, row, code, provider) else provider.locate(code)
     return found if found is not None else provider.reserved(code)
+
+
+def defined_codes(workspace, resolution, codes):
+    """Those of these codes that a code system resolution's reader has a concept for, or that are in one of its reserved
+    code spaces (as located finds each), with OCL's rows of them all read in one query."""
+    row, provider = resolution.source_version, resolution.provider
+    if workspace.carried_resource(row) is not None:
+        found = Readers.held_carried(row, provider, codes)
+    else:
+        found = held_codes(row, codes)
+    return found | {code for code in set(codes) - found if provider.reserved(code) is not None}
 
 
 def has_code(workspace, version, code, provider=None):
