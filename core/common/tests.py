@@ -348,6 +348,10 @@ class OCLAPITransactionTestCase(APITransactionTestCase, BaseTestCase):
         org = Organization.objects.get(id=1)
         org.members.add(1)
 
+    def setUp(self):
+        super().setUp()
+        Mapping.reset_map_type_relationships({})  # none, as read: query counts don't hang on an earlier test's read
+
 
 class OCLAPITestCase(APITestCase, BaseTestCase):
     @classmethod
@@ -366,6 +370,7 @@ class OCLAPITestCase(APITestCase, BaseTestCase):
         super().setUp()
         self.maxDiff = None
         set_current_user(lambda self: None)  # an earlier test's request leaves its user on the thread
+        Mapping.reset_map_type_relationships({})  # none, as read: query counts don't hang on an earlier test's read
 
 
 class OCLTestCase(TestCase, BaseTestCase):
@@ -390,6 +395,7 @@ class OCLTestCase(TestCase, BaseTestCase):
         super().setUp()
         self.maxDiff = None
         set_current_user(lambda self: None)  # an earlier test's request leaves its user on the thread
+        Mapping.reset_map_type_relationships({})  # none, as read: query counts don't hang on an earlier test's read
 
 
 class IdentifierSerializerTest(OCLTestCase):
