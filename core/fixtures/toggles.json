@@ -92,6 +92,18 @@
     }
   },
   {
+    "pk": 13,
+    "model": "toggles.toggle",
+    "fields": {
+      "is_active": true,
+      "name": "FHIR_WORKSPACE_TOGGLE",
+      "dev": true,
+      "qa": true,
+      "staging": true,
+      "production": false
+    }
+  },
+  {
     "pk": 14,
     "model": "toggles.toggle",
     "fields": {

@@ -42,12 +42,13 @@ from urllib.parse import quote_plus
 from django.db.models import Case, Exists, OuterRef, Q, Subquery, Value, When
 from django.db.models.functions import Coalesce
 
-from core.collections.models import Collection, Expansion
+from core.collections.models import Collection, ConceptMembership, Expansion
 from core.common.constants import HEAD
 from core.common.fhir_helpers import REPOSITORY_KINDS, to_fhir_path, to_ocl_path
 from core.common.mixins import SourceContainerMixin
 from core.common.models import BaseModel, ReferenceResolution
-from core.common.utils import canonical_url_to_url_and_version, decode_string, is_canonical_uri, to_parent_uri
+from core.common.utils import canonical_url_to_url_and_version, decode_string, is_canonical_uri, to_parent_uri, \
+    is_version_wildcard, version_matches, version_order_key, newest_version
 from core.concepts.models import Concept
 from core.fhir.outcomes import NotFoundError
 from core.fhir.utils import namespace_of
@@ -91,11 +92,16 @@ class FhirResolution(ReferenceResolution):
       repository the caller isn't shown never stands in for one they are (FHIR's global base).
     - `shown` (a callable): a HEAD it refuses resolves to nothing before any version of it is read, so a repository the
       caller isn't shown costs what one that doesn't exist does.
+    - `version_rules` (an expansion evaluation's, core.collections.evaluation): a wildcard named names the newest
+      release it matches, and with none named a repository that declares a version algorithm has its newest release
+      by it, as ReferenceResolution has them (VersionedModel.get_newest_released_version), among the releases
+      `releases` (a callable: a HEAD's Q on its releases) lets the caller see, so one they aren't shown never wins.
     The version found carries its repository's (HEAD's) access and canonical URL; `head` is the HEAD it found, if any.
     """
 
-    def __init__(self, repo_type, heads=None, shown=None):
+    def __init__(self, repo_type, heads=None, shown=None, version_rules=False, releases=None):  # pylint: disable=too-many-arguments
         self.repo_type, self.heads, self.shown = repo_type, heads, shown
+        self.version_rules, self.releases = version_rules, releases
         self.head = None
 
     def repository(self, criteria):
@@ -121,15 +127,37 @@ class FhirResolution(ReferenceResolution):
             if self.shown and not self.shown(repository):
                 return None
         if version:
-            found = repository.active_versions.filter(version=decode_string(version)).first()
+            version = decode_string(version)
+            if self.version_rules and is_version_wildcard(version):
+                found = self.newest_release(repository, version)
+            else:
+                found = repository.active_versions.filter(version=version).first()
         elif repository.is_head:
-            found = repository.get_latest_released_version(exclude_head=True)
+            if self.version_rules and repository.declared_version_algorithm:
+                found = self.newest_release(repository)
+            else:
+                found = repository.get_latest_released_version(exclude_head=True)
         else:
             found = repository
         if found and self.head:
             found.repository_public_access = self.head.public_access
             found.repository_canonical_url = self.head.canonical_url
         return found
+
+    def newest_release(self, repository, spec=None):
+        """As VersionedModel.get_newest_released_version, among the releases `releases` lets the caller see: the
+        newest live release `spec` names (any, without one), by the declared version algorithm, else the most recently
+        created"""
+        releases = repository.released_versions.filter(retired=False).exclude(version=HEAD)
+        if self.releases is not None:
+            releases = releases.filter(self.releases(repository))
+        named = [(version_id, version) for version_id, version in releases.order_by('-created_at').values_list(
+            'id', 'version') if version_matches(spec, version)]
+        algorithm = repository.declared_version_algorithm
+        if named and algorithm:
+            chosen = newest_version([version for _, version in named], algorithm)
+            named = [row for row in named if row[1] == chosen]
+        return releases.filter(id=named[0][0]).first() if named else None
 
     def unresolved(self):
         return self.repo_type()
@@ -166,11 +194,11 @@ class FhirResolver:
         return {'organization_id' if self.kwargs.get('org') else 'user_id': self.owner.id}, \
             self.owner.has_edit_access(self.user)
 
-    def resolve(self, resource_type, url, version=None, expression=None):
+    def resolve(self, resource_type, url, version=None, expression=None, version_rules=False):  # pylint: disable=too-many-arguments,too-many-locals
         """
         The repository version a FHIR request names: `url` (a canonical URL, or an OCL path such as
-        /orgs/{org}/CodeSystem/{id}/) and `version`. Raises UnresolvedError, whose `expression` is the parameter the
-        url came in.
+        /orgs/{org}/CodeSystem/{id}/) and `version`, under FHIR's version rules when `version_rules` (FhirResolution).
+        Raises UnresolvedError, whose `expression` is the parameter the url came in.
         """
         lookup_url, in_path, named, conflicting = self.versions_named(url, version)
         error = UnresolvedError(resource_type, lookup_url, named or in_path, expression)
@@ -178,7 +206,8 @@ class FhirResolver:
             raise error
         repo_type = REPO_TYPES[resource_type]
         resolution = FhirResolution(
-            repo_type, heads=None if self.namespace else shown_heads(repo_type), shown=self.is_visible)
+            repo_type, heads=None if self.namespace else shown_heads(repo_type), shown=self.is_visible,
+            version_rules=version_rules, releases=self.releases_shown)
         # the version as named (HTTP has decoded the query already), so the shared resolver, which decodes it again,
         # reads it back as it is stored: 2.0+build stays 2.0+build
         instance, entry = repo_type.resolve_reference_expression(
@@ -188,7 +217,12 @@ class FhirResolver:
         shown = bool(instance.id) and self.is_shown(instance)
         if named and self.holders_pick(instance, entry, resolution.head) and not (
                 shown and (instance.is_head or instance.released)):
-            instance, shown = self.holders_release(repo_type, instance, named) or (instance, shown)
+            if version_rules and is_version_wildcard(named):  # the release the wildcard picks among the holders
+                held = self.held_wildcard(repo_type, instance.resolution_url, named)
+                if held and held.id != instance.id:
+                    instance, shown = held, self.is_shown(held)
+            else:
+                instance, shown = self.holders_release(repo_type, instance, named) or (instance, shown)
         if not shown:
             raise error
         return instance
@@ -219,6 +253,42 @@ class FhirResolver:
         held = self.held_version(repo_type, instance.resolution_url, version)
         return (held, self.is_shown(held)) if held and held.id != instance.id else None
 
+    def held_wildcard(self, repo_type, url, spec):
+        """
+        Under the version rules, the release a wildcard names among the repositories with the canonical URL `url` the
+        base shows the caller (at an owner base, the owner's): the newest live release it matches that the caller is
+        shown, of the lowest-id one holding one, by its declared version algorithm, else the most recently created;
+        None without one. Its repository's access and canonical URL are set on it, as held_version sets them.
+        """
+        shown = self.shown_q()
+        heads = repo_type.objects.filter(
+            shown, canonical_url=url, version=HEAD, is_active=True, retired=False, **self.owner_filter())
+        for head in heads.order_by('id'):
+            releases = head.released_versions.filter(shown, retired=False).exclude(version=HEAD)
+            named = [(release_id, version) for release_id, version in releases.order_by('-created_at').values_list(
+                'id', 'version') if version_matches(spec, version)]
+            if named:
+                algorithm = head.declared_version_algorithm
+                if algorithm:  # the newest first, by the algorithm (else they're newest created first)
+                    key = version_order_key([version for _, version in named], algorithm)
+                    named = sorted(named, key=lambda row, order=key: order(row[1]), reverse=True)
+                # the first still live: one retired or gone since it was read gives way to the next
+                held = next((row for row in (releases.filter(id=release_id).first() for release_id, _ in named)
+                             if row is not None and version_matches(spec, row.version)), None)
+                if held is None:
+                    continue
+                held.is_fqdn, held.resolution_url, held.repository_canonical_url = True, url, url
+                held.repository_public_access = head.public_access
+                held.canonical_url = held.canonical_url or url
+                return held
+        return None
+
+    def owner_filter(self):
+        """At an owner base, the filter on the owner's rows by URI; {} at the global base"""
+        if not self.namespace:
+            return {}
+        return {'organization__uri' if self.namespace.startswith('/orgs/') else 'user__uri': self.namespace}
+
     def held_version(self, repo_type, url, version):
         """
         The version named `version` the base shows the caller among the repositories with the canonical URL `url` it
@@ -230,9 +300,7 @@ class FhirResolver:
         out in it.
         """
         shown = self.shown_q()
-        owner = {}
-        if self.namespace:
-            owner = {'organization__uri' if self.namespace.startswith('/orgs/') else 'user__uri': self.namespace}
+        owner = self.owner_filter()
         same_repository = Q(organization_id=OuterRef('organization_id')) | Q(user_id=OuterRef('user_id'))
         live = repo_type.objects.filter(
             shown, same_repository, mnemonic=OuterRef('mnemonic'), is_active=True, released=True,
@@ -262,7 +330,16 @@ class FhirResolver:
         anyone; at an owner base the same, or any of the owner's versions to those who may view its private repositories
         (staff, the org's members, the user).
         """
-        access = instance.repository_public_access
+        return self.visible_with(instance, instance.repository_public_access)
+
+    def shows_content(self, instance):
+        """is_visible for any repository version, one the base didn't find itself too (a saved lock's, say): its
+        repository's access read from its active HEAD"""
+        access = instance.repository_public_access if hasattr(instance, 'repository_public_access') else getattr(
+            instance.head, 'public_access', None)
+        return self.visible_with(instance, access)
+
+    def visible_with(self, instance, access):
         if access is None:
             return False
         return (instance.public_can_view and BaseModel.is_public_access(access)) or self.may_view_private(instance)
@@ -280,6 +357,11 @@ class FhirResolver:
         if not self.may_view_private(instance):
             live = live.filter(public_access__in=PUBLIC_ACCESS)
         return live.exists()
+
+    def releases_shown(self, head):
+        """Q for the releases of a repository (its HEAD) the base shows the caller: public ones, or any to those who may
+        view the owner's private repositories (has_release's rule)"""
+        return Q() if self.may_view_private(head) else Q(public_access__in=PUBLIC_ACCESS)
 
     def may_view_private(self, instance):
         """At an owner base, whether the caller may view the private repositories of a version's owner."""
@@ -348,6 +430,31 @@ class FhirResolver:
             Exists(held.filter(source__is_active=True)),
             ~Exists(held.filter(Exists(shown.filter(id=OuterRef('source_id'))))), expansion_set=expansion_id)
         return Exists(shown.filter(id=OuterRef('parent_id'))) & ~Exists(hidden.filter(id=OuterRef('id')))
+
+    def selected_shown(self, concept, expansion):
+        """
+        The condition that the expansion `expansion` (its id, or an OuterRef to it) selected the concept row `concept`
+        (an OuterRef to its id) as stored $expand lists members to the caller: always where it doesn't keep versions
+        apart (memberships a build under other rules left are read by none); where it does
+        (MemberVersions), in a live release the base shows them, or at HEAD (selected_at_head).
+        """
+        memberships = ConceptMembership.objects.filter(concept_id=concept, expansion_id=expansion)
+        releases = self.viewable_rows(Source).filter(is_active=True, released=True, retired=False).exclude(version=HEAD)
+        return ~Exists(Expansion.objects.filter(id=expansion, versions_apart=True)) | Exists(
+            memberships.filter(Exists(releases.filter(id=OuterRef('source_version_id'))))) | self.selected_at_head(
+            concept, expansion)
+
+    def selected_at_head(self, concept, expansion):
+        """
+        The condition that, of the active versions the base shows the caller, the expansion `expansion` selected the
+        concept row `concept` in none but HEAD: HEAD selected it, beside versions they aren't shown (or inactive) or
+        none, or no version did (its versions deleted). One only versions they aren't shown selected leaves no trace.
+        """
+        memberships = ConceptMembership.objects.filter(concept_id=concept, expansion_id=expansion)
+        releases = memberships.exclude(source_version__version=HEAD)
+        shown = self.viewable_rows(Source).filter(is_active=True)
+        return ~Exists(releases.filter(Exists(shown.filter(id=OuterRef('source_version_id'))))) & (
+            Exists(memberships.filter(source_version__version=HEAD)) | ~Exists(releases))
 
     def visible_versions(self, resource_type):
         """
