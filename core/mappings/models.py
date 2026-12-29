@@ -277,23 +277,38 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
             instance._viewable_source_ids = viewable  # pylint: disable=protected-access
 
     @classmethod
-    def load_export_links(cls, instances, concept_members):
+    def load_export_links(cls, instances, exported_names):
         """
-        load_viewable_links for an export, one file for all its readers: they can view public concepts, and those the
-        export itself holds (`concept_members`: its rows of the concepts' through table).
+        load_viewable_links for an export, one file for all its readers: they can view public concepts. Of others it
+        looks up only a name it has written itself: `exported_names` is {row id: hash of the name it was written with}.
         """
         cls.load_viewable_links(instances, None)
         private_ids = {
-            getattr(instance, link).versioned_object_id
-            for instance in instances for link in ('from_concept', 'to_concept')
-            if getattr(instance, link) and not instance.is_link_viewable(link)}
-        held_ids = set()
-        if private_ids:
-            for row in concept_members.filter(concept__versioned_object_id__in=private_ids).values_list(
-                    'concept_id', 'concept__versioned_object_id'):
-                held_ids.update(row)
+            getattr(instance, link).id for instance in instances for link in ('from_concept', 'to_concept')
+            if getattr(instance, link) and not instance.is_link_viewable(link)} if exported_names else set()
+        names = cls.get_exported_names(private_ids, exported_names) if private_ids else {}
         for instance in instances:
-            instance._exported_concept_ids = held_ids  # pylint: disable=protected-access
+            instance._exported_names = names  # pylint: disable=protected-access
+
+    @classmethod
+    def get_exported_names(cls, concept_ids, exported_names):
+        """
+        {concept id: the name an export holds for it}: its own row's if that's exported, else its exported versions'
+        if they all agree. None for a row renamed since it was written, as the name it was written with is gone.
+        """
+        concept_model = cls._meta.get_field('to_concept').related_model
+        held = {concept_id: {concept_id} for concept_id in concept_ids if concept_id in exported_names}
+        for row_id, concept_id in concept_model.objects.filter(
+                versioned_object_id__in=concept_ids - held.keys()).values_list('id', 'versioned_object_id'):
+            if row_id in exported_names:
+                held.setdefault(concept_id, set()).add(row_id)
+        names = {}
+        for row in concept_model.objects.filter(
+                id__in=set().union(*held.values())).select_related('parent').prefetch_related('names'):
+            name = row.display_name
+            names[row.id] = name if hash(name) == exported_names[row.id] else None
+        found = {concept_id: {names.get(row_id) for row_id in row_ids} for concept_id, row_ids in held.items()}
+        return {concept_id: values.pop() for concept_id, values in found.items() if len(values) == 1}
 
     def is_link_viewable(self, link):
         """
@@ -304,12 +319,17 @@ class Mapping(MappingValidationMixin, SourceChildMixin, VersionedModel):
         if link.endswith('_source'):
             return getattr(self, f'{link}_id') in viewable_ids
         concept = getattr(self, link)
-        return bool(concept) and (
-            concept.parent_id in viewable_ids or concept.id in getattr(self, '_exported_concept_ids', ()))
+        return bool(concept) and concept.parent_id in viewable_ids
 
     def get_looked_up_name(self, link):
-        """The current name of the concept at `link`, None for a requester who can't view it (is_link_viewable)."""
-        return getattr(self, link).display_name if self.is_link_viewable(link) else None
+        """
+        The current name of the concept at `link`. For a requester who can't view it (is_link_viewable) None, or in an
+        export the name that holds for it (load_export_links).
+        """
+        concept = getattr(self, link)
+        if self.is_link_viewable(link):
+            return concept.display_name
+        return getattr(self, '_exported_names', {}).get(get(concept, 'id'))
 
     @classmethod
     def batch_index_linked_names(cls, queryset):
