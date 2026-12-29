@@ -17,11 +17,13 @@ version the request names. core.fhir.adapters.r4 writes the answer as R4 Paramet
   definition, in the display language, else its code system's, else the default locale, else any.
   `displayLanguage` picks the display among the concept's names in that language; a concept without names is
   displayed by its code.
-- Errors, as FHIRsmith answers them: no code, or no system at the type level, is a 400; a code system that doesn't
-  resolve is a 422 not-found, a code it doesn't hold a 404 (tx-issue-type invalid-code).
+- Errors: no code, or no system at the type level, is a 400; a code system that doesn't resolve is a 422
+  not-found, a code it doesn't hold a 404 (tx-issue-type invalid-code).
 - Cost: a fixed number of queries whatever the size of the code system: resolution, the concept, its names, and as
   asked for, its descriptions, and its parents and children ($cascade's step, a probe and two queries each; more than
   FHIR_LOOKUP_RELATED_LIMIT of either is too costly, a 422), the properties within FHIR_SEARCH_TIMEOUT_MS.
+- A type-level request that carries terminology resources (tx-resource) is the request-scoped engine's
+  (core.fhir.engine.lookup), which hands back to this path a code system OCL stores that it has no provider for.
 """
 from rest_framework import status
 
@@ -29,6 +31,8 @@ from core.common.fhir_helpers import language_key
 
 from core.fhir import outcomes
 from core.fhir.constants import LOOKUP_TOO_COSTLY
+from core.fhir.engine import lookup as engine_lookup, operations as engine
+from core.fhir.engine.context import StoredRepository
 from core.fhir.hierarchy import related
 from core.fhir.ops.concepts import (
     coded_input, find_concept, display_of, designations, fhir_code, instance_version, mismatch, system_of)
@@ -56,8 +60,14 @@ def designations_asked(concept, wanted):
     return [item for item in designations(concept) if language_key(item['language']) in languages]
 
 
-def lookup(parameters, resolver, instance_id=None):
-    """$lookup for the resolver's base and caller, optionally on an instance."""
+def lookup(parameters, resolver, instance_id=None):  # pylint: disable=too-many-locals
+    """$lookup for the resolver's base and caller, optionally on an instance; the engine's for a request that carries
+    terminology resources, unless it hands the request back."""
+    if not instance_id and engine.takes(parameters, resolver, 'CodeSystem', engine.coding_systems(parameters)):
+        engine_answer = engine.run(engine_lookup.lookup, parameters, resolver)
+        if not isinstance(engine_answer, StoredRepository):
+            return engine_answer
+    engine.refuse_supplements_on_stored(parameters)
     coding = coded_input(parameters, 'system', 'version')
     target = coding._replace(version=parameters.text('version') or coding.version)
     code = coding.require('code', '$lookup needs the code to look up.')
