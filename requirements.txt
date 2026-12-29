@@ -13,6 +13,7 @@ moto==5.0.27
 python-dateutil==2.8.2
 certifi==2026.10.19
 requests==2.33.0
+aiohttp==3.14.5
 factory_boy==3.3.0
 # Celery
 celery[redis]==5.4.0

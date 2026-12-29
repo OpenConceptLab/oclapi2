@@ -1,9 +1,10 @@
 from django.http import Http404
 from drf_yasg import openapi
 from drf_yasg.utils import swagger_auto_schema
+from elasticsearch_dsl import Q
 from rest_framework import status
 from rest_framework.generics import CreateAPIView, RetrieveUpdateDestroyAPIView, get_object_or_404
-from rest_framework.permissions import IsAuthenticatedOrReadOnly
+from rest_framework.permissions import IsAuthenticatedOrReadOnly, IsAuthenticated
 from rest_framework.response import Response
 
 from core.common.exceptions import Http400
@@ -24,8 +25,23 @@ class URLRegistryBaseView(BaseAPIView):
     queryset = URLRegistry.objects.filter(is_active=True)
     parent_resource = None
     parent_resource_type = None
+    owner_org = None
     default_filters = {'is_active': True}
     facet_class = URLRegistryFacetedSearch
+
+    def initial(self, request, *args, **kwargs):
+        """An org's entries answer as the org itself does: 404 if there's no active org of that exact name, and if it's
+        private, 401 signed out and 403 to all but its members and staff. Checked here, as a search or a count reads no
+        queryset."""
+        super().initial(request, *args, **kwargs)
+        from core.orgs.models import Organization
+        from core.users.models import UserProfile
+        if 'org' in kwargs:
+            self.owner_org = Organization.objects.filter(mnemonic=kwargs['org'], is_active=True).first()
+            if not self.owner_org:
+                raise Http404()
+            if not UserProfile.can_user_view(request.user, self.owner_org):
+                self.permission_denied(request)
 
     def set_parent_resource(self):
         from core.orgs.models import Organization
@@ -74,6 +90,16 @@ class URLRegistriesView(URLRegistryBaseView, ListWithHeadersMixin, CreateAPIView
     def get(self, request, *args, **kwargs):
         return self.list(request, *args, **kwargs)
 
+    def get_search_visibility_criteria(self):
+        # the index's owner is lowercased, so an org whose name differs only in case would match it too: owner_url
+        # keeps the case
+        if self.owner_org:
+            return Q('term', owner_url=self.owner_org.uri)
+        return super().get_search_visibility_criteria()
+
+    def get_viewable_hits(self, hits):
+        return hits.filter(organization=self.owner_org)
+
     def create(self, request, *args, **kwargs):
         self.set_parent_resource()
         if not CanEditURLRegistryEntry.can_edit_entries_of(request, self, self.parent_resource):
@@ -86,10 +112,23 @@ class URLRegistriesView(URLRegistryBaseView, ListWithHeadersMixin, CreateAPIView
 
 
 class OrganizationURLRegistryListView(URLRegistriesView):
-    def get_queryset(self):
-        self.set_parent_resource()
+    """The entries of the user's orgs that the requester can view, for those signed in."""
+    permission_classes = (IsAuthenticated, CanEditURLRegistryEntry)
 
-        return self.queryset.filter(organization__members__username=self.parent_resource.username)
+    def get_viewable_orgs(self):
+        from core.orgs.models import Organization
+        self.set_parent_resource()
+        return Organization.get_viewable(self.parent_resource.organizations.filter(is_active=True), self.request.user)
+
+    def get_queryset(self):
+        return self.queryset.filter(organization__in=self.get_viewable_orgs())
+
+    def get_search_visibility_criteria(self):
+        # owner_url keeps the name's case, so an org whose name differs only in case is another org
+        return Q('terms', owner_url=list(self.get_viewable_orgs().values_list('uri', flat=True)))
+
+    def get_viewable_hits(self, hits):
+        return hits.filter(organization__in=self.get_viewable_orgs())
 
 
 class URLRegistryView(URLRegistryBaseView, RetrieveUpdateDestroyAPIView):

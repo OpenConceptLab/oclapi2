@@ -1,6 +1,7 @@
 import csv
 import io
 import json
+import threading
 import uuid
 import zipfile
 from unittest.mock import patch, Mock
@@ -33,8 +34,9 @@ from core.collections.views import CollectionVersionResourceRetrieveView
 from core.collections.tests.factories import OrganizationCollectionFactory, ExpansionFactory, UserCollectionFactory
 from core.common.constants import ACCESS_TYPE_NONE, OPENMRS_VALIDATION_SCHEMA, HEAD
 from core.common.mixins import FACETS_CACHE_SUFFIX
+from core.common.search import Reranker, RerankerUnavailable
 from core.common.tests import OCLAPITestCase, PREVIEW_GROUP_NAME
-from core.concepts.constants import CONCEPT_HARD_DELETE_REQUIRES_HEAD_ONLY
+from core.concepts.constants import CONCEPT_HARD_DELETE_REQUIRES_HEAD_ONLY, HEADER_RERANKED
 from core.concepts.documents import ConceptDocument
 from core.concepts.models import Concept
 from core.concepts.search import ConceptFuzzySearch
@@ -5397,6 +5399,44 @@ class MetadataToConceptsListViewTest(CapacityRedisMockMixin, OCLAPITestCase):
         self.assertEqual(results[-1]['search_meta']['search_rerank_score'], 0.4)
         self.assertEqual(response[HEADER_DECISION], 'admitted')  # reranked match is a heavy call
 
+    def test_post_200_reranker_reranks_only_rows_with_a_name(self):
+        with patch('core.common.search.Reranker') as reranker_mock:
+            reranker_mock.return_value.rerank.side_effect = lambda hits, **_: [
+                {**hit, 'search_rerank_score': 0.5} for hit in hits]
+            response = self.match(
+                {'rows': [{'name': 'Malaria Fever'}, {'id': 'malaria-match'}]}, query='?limit=10&reranker=true')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [call.kwargs['txt'] for call in reranker_mock.return_value.rerank.call_args_list], ['Malaria Fever'])
+        self.assertNotIn(HEADER_RERANKED, response)
+        unreranked = [result['search_meta']['search_normalized_score'] for result in response.data[1]['results']]
+        self.assertTrue(unreranked)
+        self.assertEqual(unreranked, sorted(unreranked, reverse=True))
+
+    def test_post_200_falls_back_unreranked_when_reranking_is_unavailable(self):
+        with patch('core.common.search.Reranker') as reranker_mock:
+            reranker_mock.return_value.rerank.side_effect = RerankerUnavailable('endpoint down')
+            response = self.match({'rows': [{'name': 'Malaria Fever'}]}, query='?limit=10&reranker=true')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response[HEADER_RERANKED], 'false')
+        scores = [result['search_meta']['search_normalized_score'] for result in response.data[0]['results']]
+        self.assertTrue(scores)
+        self.assertEqual(scores, sorted(scores, reverse=True))
+
+    def test_post_200_reranker_with_an_empty_encoder_model_uses_the_endpoint(self):
+        with override_settings(RERANKER_SERVICE_URL='http://reranker', RERANKER_SCORE_CACHE_SECONDS=0), \
+                patch.object(Reranker, '_get_encoder_state',
+                             return_value={'encoder': None, 'predict_lock': threading.Lock()}), \
+                patch.object(Reranker, '_predict_with_service',
+                             side_effect=lambda txt, docs: [0.5] * len(docs)) as predict_mock:
+            response = self.match({'rows': [{'name': 'Malaria'}]}, query='?limit=10&reranker=true&encoder_model=')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(HEADER_RERANKED, response)
+        predict_mock.assert_called()
+
     def test_post_429_heavy_call_refused_by_capacity_limit(self):
         save_config({'mode': 'enforce', 'enforce_for': 'all', 'per_user': {'preview': 0}})
 
@@ -5575,6 +5615,43 @@ class RerankConceptsListViewTest(CapacityRedisMockMixin, OCLAPITestCase):
 
             self.assertEqual(response.status_code, 400)
             self.assertEqual(response.data['detail'], str(error))
+
+    def test_match_without_reranking_says_so_to_a_cross_origin_browser(self):
+        def match_without_reranking(view, *_):
+            view.rerank_skipped = True
+            return []
+
+        with patch.object(
+                MetadataToConceptsListView, 'filter_queryset', autospec=True, side_effect=match_without_reranking):
+            response = self.client.post(
+                '/concepts/$match/?semantic=true&reranker=true',
+                {'rows': [{'name': 'malaria'}], 'target_repo_url': '/orgs/org/sources/src/'}, format='json',
+                HTTP_AUTHORIZATION='Token ' + self.user.get_token(), HTTP_ORIGIN='https://app.openconceptlab.org')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response[HEADER_RERANKED], 'false')
+        self.assertIn(HEADER_RERANKED, response['Access-Control-Expose-Headers'])
+
+    @patch('core.concepts.views.Reranker')
+    def test_post_503_when_reranking_is_unavailable(self, reranker_mock):
+        reranker_mock.return_value.rerank.side_effect = RerankerUnavailable('endpoint down')
+
+        response = self.rerank()
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.data['detail'], 'Reranking is unavailable right now. Please try again shortly.')
+        self.assertEqual(response['Retry-After'], '30')
+
+    def test_post_200_with_an_empty_encoder_model_uses_the_endpoint(self):
+        with override_settings(RERANKER_SERVICE_URL='http://reranker', RERANKER_SCORE_CACHE_SECONDS=0), \
+                patch.object(Reranker, '_get_encoder_state',
+                             return_value={'encoder': None, 'predict_lock': threading.Lock()}), \
+                patch.object(Reranker, '_predict_with_service',
+                             side_effect=lambda txt, docs: [0.5] * len(docs)) as predict_mock:
+            response = self.rerank({'encoder_model': ''})
+
+        self.assertEqual(response.status_code, 200)
+        predict_mock.assert_called()
 
     @patch('core.concepts.views.ERRBIT_LOGGER')
     @patch('core.concepts.views.Reranker')
