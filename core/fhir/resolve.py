@@ -417,12 +417,12 @@ class FhirResolver:
         the largest ones, so above ROWS_CHECKED rows the same rows are found with joins, which run in parallel: their
         code system is shown, and an active version that holds the row is shown, or no active version holds it. The
         joins start from the expansion's rows and group their links: with an EXISTS on each row, Postgres can read
-        every link OCL stores, when its statistics count too few concepts in them. Past some size it reads them all
-        for the joins too, once a statement, and such statistics lower that size (production's, in December 2026: at
-        about half a million rows). It also expects far too few rows of the grouping, so check the plan of a statement
-        built on this. A smaller expansion stays row by row: joins are no faster there, and Postgres nests them
-        without end where it has recorded the tables as empty (a test's can be, as its rows are in an open
-        transaction).
+        every link OCL stores, when its statistics count too few concepts in them. A large enough
+        expansion makes the joins read every link too, though only once per statement, and those statistics lower the
+        size at which that happens (on production, in December 2026, to about half a million rows). Postgres also
+        expects far too few rows from the grouping, so check the plan of any statement built on this. A smaller
+        expansion stays row by row: joins are no faster there, and Postgres nests them without end where it has
+        recorded the tables as empty (a test's can be, as its rows are in an open transaction).
         """
         members = Expansion.concepts.through.objects.filter(expansion_id=expansion_id)
         if members[:ROWS_CHECKED + 1].count() <= ROWS_CHECKED:

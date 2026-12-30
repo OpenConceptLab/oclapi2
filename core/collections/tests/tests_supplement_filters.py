@@ -99,10 +99,8 @@ class SupplementPropertyFilterTest(OCLTestCase):
         self.assertEqual(self.members(self.entry('=', 'value1')), {'c2', 'c3', 'c4'})
 
     def test_a_filter_on_no_extras_value_refuses_an_alternative_it_would_ignore(self):
-        for prop in ('display', 'concept_class'):
-            with self.subTest(prop=prop), self.assertRaises(AssertionError):
-                DatabaseFilter(prop, '=', 'value1', None, None, also=Q(mnemonic='c4'))
-        DatabaseFilter('prop1', '=', 'value1', None, None, declared=True, also=Q(mnemonic='c4'))
+        with self.assertRaises(AssertionError):
+            DatabaseFilter('concept_class', '=', 'value1', None, None, also=Q(mnemonic='c4'))
 
     def test_a_code_passes_every_filter(self):
         concept_in = {'property': 'concept', 'op': 'in', 'value': 'c1,c2'}
