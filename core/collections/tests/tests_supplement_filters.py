@@ -122,7 +122,8 @@ class SupplementPropertyFilterTest(OCLTestCase):
         for case_sensitive in (True, False):
             Source.objects.filter(mnemonic=self.base.mnemonic).update(case_sensitive=case_sensitive)
             for filters in ([self.entry('=', 'value1')],
-                            [self.entry('=', 'value1'), self.entry('in', 'value1,other'), self.entry('exists', 'true')]):
+                            [self.entry('=', 'value1'), self.entry('in', 'value1,other'),
+                             self.entry('exists', 'true')]):
                 with self.subTest(filters=len(filters), case_sensitive=case_sensitive):
                     CollectionReference.objects.filter(collection=self.collection).delete()
                     with CaptureQueriesContext(connection) as queries:
