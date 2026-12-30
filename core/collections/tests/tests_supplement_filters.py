@@ -4,6 +4,7 @@ supplement declares selects by the supplement's values as well as the code syste
 them. Under OCL's own rules, and with no supplement in use, a filter is applied as before.
 """
 from django.db import connection
+from django.test.utils import CaptureQueriesContext
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE
 from core.collections.evaluation import ExpansionEvaluation
@@ -12,6 +13,7 @@ from core.collections.tests.factories import OrganizationCollectionFactory
 from core.common.tests import OCLTestCase
 from core.concepts.tests.factories import ConceptFactory
 from core.sources.constants import CONTENT_TYPE_SUPPLEMENT
+from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
 from core.toggles.models import Toggle
 from core.url_registry.constants import URL_REGISTRY_IN_RESOLVE_REFERENCE_TOGGLE
@@ -89,17 +91,46 @@ class SupplementPropertyFilterTest(OCLTestCase):
         self.assertEqual(self.members(concept_in, self.entry('=', 'value1'), codes={'c2'}), {'c2'})
 
     def test_each_op_reads_the_code_systems_values_and_the_supplements(self):
-        expected = {
-            ('in', 'value1,other'): {'c1', 'c2', 'c3'},
-            ('not-in', 'value1'): {'c1', 'c4'},
-            ('exists', 'true'): {'c1', 'c2', 'c3'},
-            ('exists', 'false'): {'c4'},
-            ('regex', 'val.*'): {'c2', 'c3'},
+        """The supplement gives C4 the value too: that's c4's only where the code system ignores case"""
+        spelled = ConceptFactory(parent=self.supplement.head, mnemonic='C4', concept_class='', datatype='', names=[],
+                                 extras={'prop1': 'value1'})
+        spelled.get_latest_version().sources.add(self.supplement)
+        expected = {  # what each op selects of the others, and whether it selects a concept that has value1
+            ('=', 'value1'): ({'c2', 'c3'}, True),
+            ('in', 'value1,other'): ({'c1', 'c2', 'c3'}, True),
+            ('not-in', 'value1'): ({'c1'}, False),
+            ('exists', 'true'): ({'c1', 'c2', 'c3'}, True),
+            ('exists', 'false'): (set(), False),
+            ('regex', 'val.*'): ({'c2', 'c3'}, True),
         }
-        for (op, value), codes in expected.items():
-            with self.subTest(op=op, value=value):
-                CollectionReference.objects.filter(collection=self.collection).delete()
-                self.assertEqual(self.members(self.entry(op, value)), codes)
+        for case_sensitive in (True, False):
+            Source.objects.filter(mnemonic=self.base.mnemonic).update(case_sensitive=case_sensitive)
+            for (op, value), (others, selects_the_value) in expected.items():
+                with self.subTest(op=op, value=value, case_sensitive=case_sensitive):
+                    CollectionReference.objects.filter(collection=self.collection).delete()
+                    self.assertEqual(self.members(self.entry(op, value)),
+                                     others | ({'c4'} if selects_the_value != case_sensitive else set()))
+
+    def test_a_code_passes_each_filter_the_supplement_answers(self):
+        self.assertEqual(self.members(self.entry('in', 'value1,other'), self.entry('regex', 'o.*')), {'c1'})
+        CollectionReference.objects.filter(collection=self.collection).delete()
+        self.assertEqual(self.members(self.entry('regex', 'o.*'), self.entry('=', 'value1')), set())
+
+    def test_filters_a_supplement_answers_read_the_code_system_once_however_many(self):
+        """Its codes are a condition on the same rows. As an alternative to a subquery of them, PostgreSQL reads every
+        concept OCL stores, and each filter repeats the ones before it"""
+        for case_sensitive in (True, False):
+            Source.objects.filter(mnemonic=self.base.mnemonic).update(case_sensitive=case_sensitive)
+            for filters in ([self.entry('=', 'value1')],
+                            [self.entry('=', 'value1'), self.entry('in', 'value1,other'),
+                             self.entry('exists', 'true')]):
+                with self.subTest(filters=len(filters), case_sensitive=case_sensitive):
+                    CollectionReference.objects.filter(collection=self.collection).delete()
+                    with CaptureQueriesContext(connection) as queries:
+                        self.assertEqual(self.members(*filters), {'c2', 'c3'})
+                    selecting = [query['sql'] for query in queries if "IN ('c2')" in query['sql']]
+                    self.assertTrue(selecting)
+                    self.assertEqual({sql.count(f'"source_id" = {self.base.id}') for sql in selecting}, {1})
 
     def test_with_no_supplement_in_use_a_property_nothing_declares_selects_nothing(self):
         self.assertEqual(self.members(self.entry('=', 'value1'), declared=False), set())
