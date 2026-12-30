@@ -4,10 +4,12 @@ supplement declares selects by the supplement's values as well as the code syste
 them. Under OCL's own rules, and with no supplement in use, a filter is applied as before.
 """
 from django.db import connection
+from django.db.models import Q
 from django.test.utils import CaptureQueriesContext
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE
 from core.collections.evaluation import ExpansionEvaluation
+from core.collections.filters import DatabaseFilter
 from core.collections.models import CollectionReference, Expansion
 from core.collections.tests.factories import OrganizationCollectionFactory
 from core.common.tests import OCLTestCase
@@ -55,13 +57,14 @@ class SupplementPropertyFilterTest(OCLTestCase):
             for code, extras in (('c1', {'prop1': 'other'}), ('c2', {'prop1': 'value1'}))])
         self.collection = OrganizationCollectionFactory(declared_supplements=[f'{SUPPLEMENT}|0.1.1'])
 
-    def members(self, *filters, codes=None, fhir_rules=True, supplements=(), declared=True):
-        """The codes the collection's one reference, with these filter entries, selects"""
+    def members(self, *filters, codes=None, fhir_rules=True, supplements=(), declared=True, version=None):
+        """The codes the collection's one reference, with these filter entries, selects (in the code system's newest
+        release, or `version`)"""
         if not declared:
             self.collection.declared_supplements = []
             self.collection.save()
         CollectionReference(
-            collection=self.collection, system=BASE, expression=BASE, filter=list(filters)).save()
+            collection=self.collection, system=BASE, version=version, expression=BASE, filter=list(filters)).save()
         with ExpansionEvaluation(fhir_rules=fhir_rules, supplements=supplements).at_request_time(
                 seconds=30) as evaluation:
             with evaluation.narrowed_to(codes):
@@ -78,6 +81,28 @@ class SupplementPropertyFilterTest(OCLTestCase):
     def test_a_named_supplement_counts_as_a_declared_one_does(self):
         self.assertEqual(self.members(self.entry('=', 'value1'), supplements=[SUPPLEMENT], declared=False),
                          {'c2', 'c3'})
+
+    def test_in_head_the_supplements_values_count_too(self):
+        ConceptFactory(parent=self.base.head, mnemonic='c5', extras={'prop1': 'value1'})  # in no release
+
+        self.assertEqual(self.members(self.entry('=', 'value1'), version='HEAD'), {'c2', 'c3', 'c5'})
+
+    def test_each_supplement_in_use_gives_its_own_codes_the_value(self):
+        second = OrganizationSourceFactory(
+            canonical_url=f'{SUPPLEMENT}-2', content_type=CONTENT_TYPE_SUPPLEMENT, supplements=BASE,
+            properties=[{'code': 'prop1', 'type': 'string'}])
+        release(second, '1.0.0', [ConceptFactory(
+            parent=second, mnemonic='c4', concept_class='', datatype='', names=[], extras={'prop1': 'value1'})])
+        self.collection.declared_supplements += [f'{SUPPLEMENT}-2|1.0.0']
+        self.collection.save()
+
+        self.assertEqual(self.members(self.entry('=', 'value1')), {'c2', 'c3', 'c4'})
+
+    def test_a_filter_on_no_extras_value_refuses_an_alternative_it_would_ignore(self):
+        for prop in ('display', 'concept_class'):
+            with self.subTest(prop=prop), self.assertRaises(AssertionError):
+                DatabaseFilter(prop, '=', 'value1', None, None, also=Q(mnemonic='c4'))
+        DatabaseFilter('prop1', '=', 'value1', None, None, declared=True, also=Q(mnemonic='c4'))
 
     def test_a_code_passes_every_filter(self):
         concept_in = {'property': 'concept', 'op': 'in', 'value': 'c1,c2'}

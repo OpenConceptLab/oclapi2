@@ -199,7 +199,7 @@ class DatabaseFilter:
     case-sensitive. `declared`: the property is one the source declares, read as Concept.properties reads it, even
     when OCL has a field of that name. `also`: a Q for concepts that =, in, exists true or regex on an extras value
     selects as well, tested with the entry on each row: as an alternative to a subquery, PostgreSQL would read every
-    concept for it.
+    concept for it. Only an entry on an extras value takes one.
     """
 
     # pylint: disable-next=too-many-arguments
@@ -213,6 +213,7 @@ class DatabaseFilter:
             self.extras_key = prop[len(EXTRAS_PREFIX):]
         elif declared:
             self.extras_key, self.fallback_field = prop, DECLARED_FALLBACK_FIELDS.get(prop.lower())
+        assert also is None or self.extras_key is not None, f'{prop} is not an extras value: `also` would be ignored'
 
     @property
     def values(self):
