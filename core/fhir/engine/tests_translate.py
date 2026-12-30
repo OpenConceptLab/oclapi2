@@ -511,7 +511,6 @@ class SizeTest(OCLTestCase):
         self.assertEqual((memberships.call_count, resolved.call_count), once)
         self.assertEqual([call.args[2] for call in resolved.call_args_list].count(TARGET), 1)
 
-
     def test_the_listed_target_codes_are_looked_up_together(self):
         """One read of the target code system's rows, however many matches: and each code it doesn't define is said, in
         the matches' order"""

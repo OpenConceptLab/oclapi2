@@ -29,12 +29,12 @@ from core.fhir.resolve import UnresolvedError
 from core.fhir.search import within_search_timeout
 from core.fhir.workspace.workspace import workspace_on
 
-RESOURCE_INPUTS = ('valueSet', 'codeSystem')
+INLINE_INPUTS = ('valueSet', 'codeSystem')
 
 
 def applies(parameters):
     """Whether the request carries terminology resources for the engine."""
-    return 'tx-resource' in parameters or any(isinstance(parameters.get(name), dict) for name in RESOURCE_INPUTS)
+    return 'tx-resource' in parameters or any(isinstance(parameters.get(name), dict) for name in INLINE_INPUTS)
 
 
 def canonical(url):
@@ -115,7 +115,7 @@ def refuse_supplements_on_stored(parameters):
 
 def carried_at_top(parameters):
     """What the request carries at the top: each tx-resource and inline valueSet or codeSystem, as given."""
-    return [value for key, value in parameters.items if key == 'tx-resource' or key in RESOURCE_INPUTS]
+    return [value for key, value in parameters.items if key == 'tx-resource' or key in INLINE_INPUTS]
 
 
 def top_level(parameters, resource_type):

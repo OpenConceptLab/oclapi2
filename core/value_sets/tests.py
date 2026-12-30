@@ -1252,6 +1252,13 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
                 self.assertEqual(self.members(Collection.objects.get(
                     user=self.user, mnemonic='vs', version='2')), {'R'})
 
+                before = list(self.head().references.order_by('id').values_list('id', flat=True))
+                response = self.update({'include': listed, 'exclude': listed[:1]}, version='3')
+
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertEqual(list(self.head().references.order_by('id').values_list('id', flat=True)), before)
+                self.assertEqual(self.references('3'), self.references('2'))
+
     def test_sending_the_same_compose_again_adds_nothing(self):
         system = self.source.canonical_url
         compose = {'include': [{'system': system}, {'system': system, 'version': '1', 'concept': [{'code': 'R'}]}],

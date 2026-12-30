@@ -56,6 +56,14 @@ class TxOperationsTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual(found['display']['valueString'], 'Display 2a')
         self.assertEqual(found['property']['part'][1], {'name': 'value', 'valueCode': 'code2'})
 
+    def test_a_carried_code_system_s_version_may_spell_a_nul(self):
+        """'%00' in it is three characters, not a NUL to refuse (core.fhir.parameters.refuse_nul)"""
+        response = self.post('$lookup', [
+            *carried({**ig_fixtures.simple_full(), 'version': '1%00'}), parameter('system', valueUri=SIMPLE),
+            parameter('code', valueCode='code2a')])
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.by_name(response)['version']['valueString'], '1%00')
+
     def test_lookup_of_an_unknown_code_is_not_found(self):
         response = self.post('$lookup', [
             *carried(ig_fixtures.simple_full()), parameter('system', valueUri=SIMPLE),
