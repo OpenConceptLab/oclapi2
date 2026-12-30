@@ -713,10 +713,10 @@ class ExpandCases(OpsCorpusMixin):
         self.assertEqual(answered(), before)
 
     def test_the_rows_shown_of_a_large_expansion_are_found_with_joins_alone(self):
-        """A statement over a whole expansion can read tens of thousands of rows. A condition the planner can't turn
-        into a join or a hash table (a SubPlan) is checked row by row, and keeps the statement out of parallel workers.
-        The links to versions are reached from the expansion's rows, never as a table of their own, all of which
-        Postgres could read"""
+        """A statement over a whole expansion can read tens of thousands of rows. A condition the planner can neither
+        turn into a join nor hash (a SubPlan, not a hashed one) is checked row by row, and keeps the statement out of
+        parallel workers. The links to versions are reached from the expansion's rows: read as a table of their own,
+        Postgres could read all of them"""
         with patch('core.fhir.resolve.ROWS_CHECKED', 0), CaptureQueriesContext(connection) as context:
             self.expansion(self.expand(url=FEVERS, count='0', activeOnly='true'))  # the total in a statement of its own
         rows = ' FROM "concepts" INNER JOIN'

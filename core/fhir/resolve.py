@@ -413,13 +413,13 @@ class FhirResolver:
 
     def shown_members(self, expansion_id):
         """
-        shown_concepts, for statements over a whole expansion's concepts. Row by row, in one process, it takes the
-        largest ones past the time an answer has, so in an expansion of more than ROWS_CHECKED rows the same rows are
-        found with joins, which run in parallel: their code system is shown, and of the active versions that hold them
-        one is shown, or there are none. The links to versions are read from the expansion's rows and grouped: asked
-        as whether a row has such a link, Postgres reads every link OCL stores where its statistics count too few
-        concepts in them. In a smaller expansion that is no faster, and Postgres nests the joins without end where it
-        has recorded the tables as empty (a test's are, once autovacuum passes: its rows are in an open transaction).
+        shown_concepts, for statements over a whole expansion's concepts. Row by row, in one process, it's too slow for
+        the largest ones, so above ROWS_CHECKED rows the same rows are found with joins, which run in parallel: their
+        code system is shown, and an active version that holds the row is shown, or no active version holds it. The
+        joins start from the expansion's rows and group their links: with an EXISTS on each row, Postgres can read
+        every link OCL stores, when its statistics count too few concepts in them. A smaller expansion stays row by
+        row: joins are no faster there, and Postgres nests them without end where it has recorded the tables as empty
+        (a test's can be, as its rows are in an open transaction).
         """
         members = Expansion.concepts.through.objects.filter(expansion_id=expansion_id)
         if members[:ROWS_CHECKED + 1].count() <= ROWS_CHECKED:
