@@ -30,7 +30,9 @@ from core.common.constants import HEAD, ACCESS_TYPE_NONE, INCLUDE_FACETS, \
     SEARCH_STATS_ONLY, INCLUDE_SEARCH_STATS, UPDATED_BY_USERNAME_PARAM, CHECKSUM_STANDARD_HEADER, \
     CHECKSUM_SMART_HEADER, SEARCH_LATEST_REPO_VERSION, SAME_STANDARD_CHECKSUM_ERROR, ACCESS_TYPE_VIEW, \
     INCLUDE_PARENT_CONCEPTS, INCLUDE_CHILD_CONCEPTS, INCLUDE_PARENT_CONCEPT_URLS, INCLUDE_CHILD_CONCEPT_URLS, \
-    INCLUDE_HIERARCHY_PATH, INCLUDE_SUMMARY, INDEX_BATCH_SIZE, MAX_ROOTS_IN_QUERY
+    INCLUDE_HIERARCHY_PATH, INCLUDE_SUMMARY, INDEX_BATCH_SIZE, MAX_ROOTS_IN_QUERY, MAPPING_LOOKUP_CONCEPTS, \
+    MAPPING_LOOKUP_FROM_CONCEPT, MAPPING_LOOKUP_TO_CONCEPT, MAPPING_LOOKUP_SOURCES, MAPPING_LOOKUP_FROM_SOURCE, \
+    MAPPING_LOOKUP_TO_SOURCE
 from core.common.es import ESScript
 from core.common.permissions import HasPrivateAccess, HasOwnership, CanViewConceptDictionary, \
     CanViewConceptDictionaryVersion, CanEditConceptDictionary
@@ -46,7 +48,8 @@ logger = logging.getLogger('oclapi')
 TRUTHY = get_truthy_values()
 PER_REQUESTER_LIST_PARAMS = (
     INCLUDE_PARENT_CONCEPTS, INCLUDE_CHILD_CONCEPTS, INCLUDE_PARENT_CONCEPT_URLS, INCLUDE_CHILD_CONCEPT_URLS,
-    INCLUDE_HIERARCHY_PATH, INCLUDE_SUMMARY)
+    INCLUDE_HIERARCHY_PATH, INCLUDE_SUMMARY, MAPPING_LOOKUP_CONCEPTS, MAPPING_LOOKUP_FROM_CONCEPT,
+    MAPPING_LOOKUP_TO_CONCEPT, MAPPING_LOOKUP_SOURCES, MAPPING_LOOKUP_FROM_SOURCE, MAPPING_LOOKUP_TO_SOURCE)
 MAX_UNPAGINATED_RESULTS = 1000  # `Compress` lists; above this, users.list_unpaginated (ocl_online#230)
 FACETS_CACHE_SUFFIX = '#for-anyone'  # a facetsOnly answer's cache key ends with it
 
@@ -197,7 +200,7 @@ class ListWithHeadersMixin(ListModelMixin):
 
     def __can_cache(self):
         # facets/search-stats are header driven and change the response shape, but are not part of the cache key;
-        # hierarchy concepts, URLs, paths and summary counts are filtered per requester, so they can't be shared
+        # hierarchy concepts, URLs, paths, summary counts and mapping lookups are per requester, so they can't be shared
         # so are collection facets, which match through the collection versions the requester can view
         params = self.request.query_params
         collection_facets = get(self, 'collection_facets', ())
@@ -229,13 +232,15 @@ class ListWithHeadersMixin(ListModelMixin):
         A cached page as this requester sees it: the latest_source_version of each concept and mapping on it, embedded
         ones too (EMBEDDED_RESOURCE_FIELDS), names only a version the requester can view, so it's read again for them,
         in one query. One whose kind or uuid isn't known names none. A concept's verified_source_version too, in one
-        more query when some concept on the page is verified (`verified` itself is the same for every requester).
+        more query when some concept on the page is verified (`verified` itself is the same for every requester), and
+        the concept names its mappings look up (label_linked_names).
         """
         from core.concepts.models import Concept
         from core.mappings.models import Mapping
         models_by_kind = {Concept.OBJECT_TYPE: Concept, Mapping.OBJECT_TYPE: Mapping}
         labelled = {}
         verified = []
+        mappings = []
 
         def collect(items):
             for item in items if isinstance(items, list) else [items]:
@@ -243,6 +248,8 @@ class ListWithHeadersMixin(ListModelMixin):
                     continue
                 if 'verified_source_version' in item and item.get('type') == Concept.OBJECT_TYPE:
                     verified.append(item)
+                if item.get('type') == Mapping.OBJECT_TYPE:
+                    mappings.append(item)
                 if 'latest_source_version' in item:
                     kind = item.get('type') if item.get('type') in models_by_kind else None
                     labelled.setdefault(kind, []).append(item)
@@ -256,7 +263,44 @@ class ListWithHeadersMixin(ListModelMixin):
             for item in items:
                 item['latest_source_version'] = names.get((kind, to_int(item.get('uuid'), None)))
         self.label_verified_source_versions(verified)
+        self.label_linked_names(mappings)
         return data
+
+    # the fields of a listed mapping that hold a name it looks up, and the concept each is of
+    LINKED_NAME_FIELDS = {
+        'from_concept_name_resolved': 'from_concept', 'to_concept_name_resolved': 'to_concept',
+        'cascade_target_concept_name': 'to_concept'}
+
+    def label_linked_names(self, items):
+        """
+        The concept names cached mappings look up, only those this requester can view now: two queries for the page, and
+        the names themselves only where it was cached for someone who couldn't view them.
+        """
+        from core.mappings.models import Mapping
+        items = [item for item in items if any(field in item for field in self.LINKED_NAME_FIELDS)]
+        if not items:
+            return
+        keys = {id(item): to_int(item.get('uuid'), None) or item.get('version_url') for item in items}  # brief: no uuid
+        rows = list(Mapping.objects.filter(
+            Q(id__in={key for key in keys.values() if isinstance(key, int)}) |
+            Q(uri__in={key for key in keys.values() if isinstance(key, str)})
+        ).select_related('from_concept', 'to_concept'))
+        Mapping.load_viewable_links(rows, self.request.user)
+        rows_by_key = {**{row.id: row for row in rows}, **{row.uri: row for row in rows}}
+        unnamed = []
+        for item in items:
+            row = rows_by_key.get(keys[id(item)])
+            for field in item.keys() & self.LINKED_NAME_FIELDS.keys():
+                link = self.LINKED_NAME_FIELDS[field]
+                if not row or not row.is_link_viewable(link):
+                    item[field] = get(row, 'to_concept_name') if field == 'cascade_target_concept_name' else None
+                elif not item[field]:
+                    unnamed.append((item, field, row, link))
+        prefetch_related_objects(
+            [row for _, _, row, _ in unnamed],
+            'from_concept__parent', 'to_concept__parent', 'from_concept__names', 'to_concept__names')
+        for item, field, row, link in unnamed:
+            item[field] = row.get_looked_up_name(link)
 
     def label_verified_source_versions(self, items):
         """Each cached concept's verified_source_version, as get_verified_source_version reads it for this requester"""

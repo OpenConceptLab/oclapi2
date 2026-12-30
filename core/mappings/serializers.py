@@ -8,7 +8,7 @@ from core.common.constants import MAPPING_LOOKUP_CONCEPTS, MAPPING_LOOKUP_SOURCE
     INCLUDE_SOURCE_VERSIONS, INCLUDE_COLLECTION_VERSIONS, INCLUDE_VERBOSE_REFERENCES
 from core.common.fields import EncodedDecodedCharField
 from core.common.serializers import AbstractResourceSerializer, SourceChildPageSerializer, \
-    SourceVersionFieldMixin, CollectionVersionsMixin, get_collection_in_scope
+    SourceVersionFieldMixin, CollectionVersionsMixin, get_collection_in_scope, get_requester_context
 from core.common.utils import get_truthy_values
 from core.concepts.serializers import ConceptDetailSerializer
 from core.mappings.models import Mapping
@@ -18,7 +18,33 @@ from core.sources.serializers import SourceListSerializer, SourceDetailSerialize
 TRUTHY = get_truthy_values()
 
 
-class AbstractMappingSerializer(SourceVersionFieldMixin, AbstractResourceSerializer):
+class LinkedAccessMixin:
+    """
+    What a mapping looks up from the concepts and sources it links is empty for a requester who can't view them. What's
+    saved on the mapping itself always shows.
+    """
+    LINKS = ('from_concept', 'to_concept', 'from_source', 'to_source')
+
+    def to_representation(self, instance):
+        user = get_requester_context(self.context)['user']
+        if not instance.has_viewable_links_for(user):  # else loaded for the whole page by load_list_fields
+            Mapping.load_viewable_links([instance], user)
+        data = super().to_representation(instance)
+        for link in self.LINKS:
+            if link in data and not instance.is_link_viewable(link):
+                data[link] = None
+        return data
+
+    @staticmethod
+    def get_from_concept_name_resolved(obj):
+        return obj.get_looked_up_name('from_concept')
+
+    @staticmethod
+    def get_to_concept_name_resolved(obj):
+        return obj.get_looked_up_name('to_concept')
+
+
+class AbstractMappingSerializer(LinkedAccessMixin, SourceVersionFieldMixin, AbstractResourceSerializer):
     from_concept = SerializerMethodField()
     to_concept = SerializerMethodField()
     from_source = SourceListSerializer()
@@ -113,8 +139,8 @@ class MappingListSerializer(AbstractMappingSerializer):
     url = CharField(required=False, source='versioned_object_url')
     version = CharField(read_only=True)
     version_created_on = DateTimeField(source='created_at', read_only=True)
-    from_concept_name_resolved = CharField(source='from_concept.display_name', read_only=True)
-    to_concept_name_resolved = CharField(source='to_concept.display_name', read_only=True)
+    from_concept_name_resolved = SerializerMethodField()
+    to_concept_name_resolved = SerializerMethodField()
     to_concept_code = EncodedDecodedCharField(required=False)
     from_concept_code = EncodedDecodedCharField(required=False)
     sort_weight = FloatField(required=False, allow_null=True)
@@ -191,6 +217,7 @@ class MappingMinimalSerializer(AbstractMappingSerializer):
 
     class Meta:
         model = Mapping
+        list_serializer_class = SourceChildPageSerializer
         fields = AbstractMappingSerializer.Meta.fields + (
             'id', 'type', 'map_type', 'url', 'version_url', 'to_concept_code', 'to_concept_url',
             'cascade_target_concept_code', 'cascade_target_concept_url', 'cascade_target_source_owner',
@@ -200,7 +227,7 @@ class MappingMinimalSerializer(AbstractMappingSerializer):
 
     @staticmethod
     def get_cascade_target_concept_name(obj):
-        return obj.to_concept_name or get(obj, 'to_concept.display_name')
+        return obj.to_concept_name or obj.get_looked_up_name('to_concept')
 
 
 
@@ -208,7 +235,7 @@ class EmbeddedMappingMinimalSerializer(MappingMinimalSerializer):
     """A release's mapping embedded in its concept: url names the mapping, as the full form's does, not the revision."""
     url = CharField(source='versioned_object_url', read_only=True)
 
-class MappingReverseMinimalSerializer(ModelSerializer):
+class MappingReverseMinimalSerializer(LinkedAccessMixin, ModelSerializer):
     id = CharField(source='mnemonic', read_only=True)
     type = CharField(source='resource_type', read_only=True)
     url = CharField(source='uri', read_only=True)
@@ -222,6 +249,7 @@ class MappingReverseMinimalSerializer(ModelSerializer):
 
     class Meta:
         model = Mapping
+        list_serializer_class = SourceChildPageSerializer
         fields = (
             'id', 'type', 'map_type', 'url', 'version_url', 'from_concept_code', 'from_concept_url',
             'cascade_target_concept_code', 'cascade_target_concept_url', 'cascade_target_source_owner',
@@ -231,7 +259,7 @@ class MappingReverseMinimalSerializer(ModelSerializer):
 
     @staticmethod
     def get_cascade_target_concept_name(obj):
-        return obj.from_concept_name or get(obj, 'from_concept.display_name')
+        return obj.from_concept_name or obj.get_looked_up_name('from_concept')
 
     @staticmethod
     def get_checksums(obj):
@@ -277,7 +305,7 @@ class MappingDetailSerializer(MappingListSerializer):
         return instance
 
 
-class MappingVersionExportSerializer(ModelSerializer):
+class MappingVersionExportSerializer(LinkedAccessMixin, ModelSerializer):
     type = CharField(source='resource_type', read_only=True)
     uuid = CharField(source='id', read_only=True)
     id = CharField(source='mnemonic', required=False)
@@ -295,8 +323,8 @@ class MappingVersionExportSerializer(ModelSerializer):
     version_updated_by = CharField(source='updated_by.username', read_only=True)
     to_concept_code = EncodedDecodedCharField(required=False)
     from_concept_code = EncodedDecodedCharField(required=False)
-    from_concept_name_resolved = CharField(source='from_concept.display_name', read_only=True)
-    to_concept_name_resolved = CharField(source='to_concept.display_name', read_only=True)
+    from_concept_name_resolved = SerializerMethodField()
+    to_concept_name_resolved = SerializerMethodField()
     checksums = SerializerMethodField()
 
     class Meta:

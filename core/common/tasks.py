@@ -821,7 +821,8 @@ def get_batch_index_relations(model):
     if model is Concept:
         return {'prefetch': ['names'], 'select_related': select_related}
     if model is Mapping:
-        return {'select_related': [*select_related, 'from_concept', 'to_concept', 'from_source', 'to_source']}
+        return {'select_related': [
+            *select_related, 'from_concept__parent', 'to_concept__parent', 'from_source', 'to_source']}
     return {}
 
 
@@ -1185,8 +1186,9 @@ def index_dropped_source_children(source_id, concept_ids, mapping_ids, recount=T
 )
 def index_source_public_access(self, source_id):
     """
-    Sets public_can_view on a source's concept and mapping docs from its current public_access, with retries; the
-    source shows as processing meanwhile. Not queued once, so each public_access change gets its own run.
+    Sets public_can_view on a source's concept and mapping docs from its current public_access, then its concepts' names
+    in the docs of the mappings that link them. Retried from the start; the source shows as processing meanwhile. Not
+    queued once, so each public_access change gets its own run.
     """
     from core.sources.models import Source
     from core.concepts.documents import ConceptDocument
@@ -1198,8 +1200,11 @@ def index_source_public_access(self, source_id):
     source.add_processing(task_id)
     try:
         partial_doc = {'public_can_view': source.public_can_view}
-        batch_index_with_summary(source.batch_index, source.concepts_set, ConceptDocument, partial_doc=partial_doc)
-        batch_index_with_summary(source.batch_index, source.mappings_set, MappingDocument, partial_doc=partial_doc)
+        try:
+            batch_index_with_summary(source.batch_index, source.concepts_set, ConceptDocument, partial_doc=partial_doc)
+            batch_index_with_summary(source.batch_index, source.mappings_set, MappingDocument, partial_doc=partial_doc)
+        finally:  # last: a large source's names can be in millions of docs
+            source.index_names_in_mappings()
     except Exception:
         if self.request.retries < self.max_retries:
             raise

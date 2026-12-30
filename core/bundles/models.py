@@ -190,7 +190,7 @@ class Bundle:
         self.truncated = self.root.cascade_truncated
         from core.concepts.serializers import ConceptMinimalSerializerRecursive
         self.entries = ConceptMinimalSerializerRecursive(
-            self.root, context={'request': {'query_params': self.params}}).data
+            self.root, context={'request': {'query_params': self.params}, 'user': self.user}).data
 
     def set_entries(self):
         context = {'user': self.user}

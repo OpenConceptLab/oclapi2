@@ -409,6 +409,7 @@ def _write_export_file(
             'parent_concepts', 'child_concepts',
             'versioned_object__parent_concepts', 'versioned_object__child_concepts']
         written_concepts = False
+        private_names = {}  # {row id: hash of the name written} of private concepts, for the mappings that link them
         start = 0
         for batch_ids in concept_batches:
             logger.info(f'Serializing concepts {start + 1:d} - {start + len(batch_ids):d}...')
@@ -433,6 +434,9 @@ def _write_export_file(
                 concept_string = json.dumps(data, cls=encoders.JSONEncoder)
                 out.write(concept_string[1:-1])
                 written_concepts = True
+                private_names.update({
+                    concept_version.id: hash(concept_version.display_name) for concept_version in concept_versions
+                    if not concept_version.parent.is_publicly_viewable})
             start += batch_size
 
         if written_concepts:
@@ -487,6 +491,7 @@ def _write_export_file(
                         mapping_version.is_latest_version = True
                 if written_mappings:
                     out.write(', ')
+                Mapping.load_export_links(mapping_versions, private_names)
                 data = mapping_serializer_class(mapping_versions, many=True).data
                 mapping_string = json.dumps(data, cls=encoders.JSONEncoder)
                 out.write(mapping_string[1:-1])

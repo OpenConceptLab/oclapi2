@@ -959,6 +959,23 @@ class Source(DirtyFieldsMixin, VersionCompareMixin, ConceptContainerModel):
                 index_concepts_mapped_codes.apply_async((chunk,), queue='indexing', permanent=False)
         transaction.on_commit(queue)
 
+    def index_names_in_mappings(self):
+        """
+        Updates the docs of the mappings, in any source, that look up the name of one of this source's concepts: a doc
+        holds such a name only while anyone can view the concept. One pass per end, as a query on both would walk the
+        whole table for a small source; each is attempted, a page of ids at a time.
+        """
+        from core.mappings.models import Mapping
+
+        def looks_up(end):
+            return Q(**{f'{end}_concept__parent_id': self.id}) & (
+                Q(**{f'{end}_concept_name__isnull': True}) | Q(**{f'{end}_concept_name': ''}))
+
+        try:
+            Mapping.batch_index_linked_names(Mapping.objects.filter(looks_up('from')))
+        finally:
+            Mapping.batch_index_linked_names(Mapping.objects.filter(looks_up('to')).exclude(looks_up('from')))
+
     def index_public_access_async(self, user=None):
         """
         Queues the public_can_view re-index of this source's docs once the change is committed, marking the source

@@ -33,6 +33,7 @@ from django.utils import timezone
 from elastic_transport import Transport
 from elasticsearch_dsl import Search, connections as es_connections
 from mock.mock import call
+from pydash import compact
 from requests import ConnectTimeout
 from requests.auth import HTTPBasicAuth
 from rest_framework.exceptions import ValidationError
@@ -43,7 +44,7 @@ from core.collections.tests.factories import ExpansionFactory, OrganizationColle
     UserCollectionFactory
 from core.common.cache import RefusingWrites
 from core.common.checksums import VersionCompareMixin, ChecksumDiff, COMPARE_RULES, summarize_changelog
-from core.common.constants import HEAD
+from core.common.constants import HEAD, ACCESS_TYPE_NONE, ACCESS_TYPE_VIEW
 from core.common.es import ESScript
 from core.common.exceptions import BatchIndexingError, DeactivatedAccountLoginRefused
 from core.common.models import BaseModel, INDEXING_SETTINGS
@@ -1713,6 +1714,195 @@ class HeadExportSnapshotTest(OCLTestCase):
         self.assertEqual(collection.expansion.concepts.count(), 4)
 
 
+class ExportLinkedNamesTest(OCLTestCase):
+    """
+    An export is one file for all its readers, so it looks up the names of public concepts and of those it holds itself.
+    What's saved on a mapping is always in it.
+    """
+    @staticmethod
+    def concept(source, name):
+        return ConceptFactory(
+            parent=source, public_access=source.public_access,
+            names=[ConceptNameFactory.build(name=name, locale_preferred=True)])
+
+    def exported_names(self, source, from_concept, to_concept, **saved):
+        mapping = MappingFactory(parent=source, from_concept=from_concept, to_concept=to_concept)
+        Mapping.objects.filter(versioned_object_id=mapping.id).update(
+            **{'from_concept_name': None, 'to_concept_name': None, **saved})
+        mapping.refresh_from_db()
+        exported, _ = HeadExportSnapshotTest.export(source)
+        data = next(item for item in exported['mappings'] if item['id'] == mapping.mnemonic)
+        return [data.get(field) for field in (
+            'from_concept_name', 'from_concept_name_resolved', 'to_concept_name', 'to_concept_name_resolved')]
+
+    def test_export_of_a_public_source(self):
+        source = OrganizationSourceFactory(public_access=ACCESS_TYPE_VIEW)
+        public = self.concept(source, 'Public name')
+        private = self.concept(OrganizationSourceFactory(public_access=ACCESS_TYPE_NONE), 'Private name')
+
+        self.assertEqual(self.exported_names(source, public, private), [None, 'Public name', None, None])
+        self.assertEqual(self.exported_names(source, private, public), [None, None, None, 'Public name'])
+        self.assertEqual(
+            self.exported_names(source, public, private, to_concept_name='Saved name'),
+            [None, 'Public name', 'Saved name', None])
+
+    def test_export_of_a_private_source(self):
+        source = OrganizationSourceFactory(public_access=ACCESS_TYPE_NONE)
+        held = self.concept(source, 'Held name')
+        private = self.concept(OrganizationSourceFactory(public_access=ACCESS_TYPE_NONE), 'Private name')
+
+        self.assertEqual(self.exported_names(source, held, private), [None, 'Held name', None, None])
+        self.assertEqual(self.exported_names(source, private, held), [None, None, None, 'Held name'])
+
+    def linked_both_ways(self, concept, **saved):
+        """A mapping to `concept` and one from it, with no saved names: a public source's, for a collection to hold."""
+        source = OrganizationSourceFactory(public_access=ACCESS_TYPE_VIEW)
+        other = self.concept(source, 'Public name')
+        mappings = [MappingFactory(parent=source, from_concept=other, to_concept=concept),
+                    MappingFactory(parent=source, from_concept=concept, to_concept=other)]
+        Mapping.objects.filter(versioned_object_id__in=[mapping.id for mapping in mappings]).update(
+            **{'from_concept_name': None, 'to_concept_name': None, **saved})
+        return [mapping.get_latest_version() for mapping in mappings]
+
+    @staticmethod
+    def collection(concepts, mappings, **kwargs):
+        """A public collection version whose expansion holds exactly these rows."""
+        collection = OrganizationCollectionFactory(public_access=ACCESS_TYPE_VIEW, **kwargs)
+        expansion = ExpansionFactory(collection_version=collection)
+        collection.expansion_uri = expansion.uri
+        collection.save()
+        expansion.concepts.set(concepts)
+        expansion.mappings.set(mappings)
+        return collection
+
+    def names_in_export(self, version, on_log=None):
+        """
+        (the names an export looks up for its concept linked to and from, its concepts' names): one it looks up from a
+        private concept is always one of its own concepts' names.
+        """
+        exported, _ = HeadExportSnapshotTest.export(version, on_log)
+        self.assertEqual(len(exported['mappings']), 2)
+        to_mapping, from_mapping = sorted(exported['mappings'], key=lambda item: int(item['versioned_object_id']))
+        looked_up = [to_mapping['to_concept_name_resolved'], from_mapping['from_concept_name_resolved']]
+        written = [concept['display_name'] for concept in exported['concepts']]
+        self.assertTrue(set(compact(looked_up)).issubset(written), (looked_up, written))
+        return looked_up, written
+
+    def private_concept(self, name='First name'):
+        return self.concept(OrganizationSourceFactory(public_access=ACCESS_TYPE_NONE), name)
+
+    @staticmethod
+    def rename(concept):
+        HeadExportSnapshotTest.edit_concept(concept)
+        return f'edited {concept.mnemonic}'
+
+    def test_a_held_version_gives_its_own_name(self):
+        for kwargs in ({}, {'version': 'v1', 'released': True}):
+            with self.subTest(**kwargs):
+                concept = self.private_concept()
+                held = concept.get_latest_version()
+                collection = self.collection([held], self.linked_both_ways(concept), **kwargs)
+                self.assertEqual(self.names_in_export(collection), (['First name'] * 2, ['First name']))
+                self.rename(concept)
+                self.assertEqual(self.names_in_export(collection), (['First name'] * 2, ['First name']))
+
+    def test_a_source_release_gives_its_own_version_s_name(self):
+        source = OrganizationSourceFactory(public_access=ACCESS_TYPE_NONE)
+        concept, other = self.concept(source, 'First name'), self.concept(source, 'Other name')
+        mappings = [MappingFactory(parent=source, from_concept=other, to_concept=concept),
+                    MappingFactory(parent=source, from_concept=concept, to_concept=other)]
+        release = OrganizationSourceFactory(
+            organization=source.organization, mnemonic=source.mnemonic, version='v1', released=True,
+            public_access=ACCESS_TYPE_NONE)
+        for resource in (concept, *mappings):
+            resource.get_latest_version().sources.add(release)
+        self.rename(concept)
+        self.assertEqual(self.names_in_export(release), (['First name'] * 2, ['First name']))
+
+    def test_a_source_s_head_edited_during_its_export(self):
+        source = OrganizationSourceFactory(public_access=ACCESS_TYPE_NONE)
+        concept = self.concept(source, 'First name')
+        mappings = [MappingFactory(parent=source, from_concept=self.private_concept(), to_concept=concept),
+                    MappingFactory(parent=source, from_concept=concept, to_concept=self.private_concept())]
+        self.assertEqual(len(mappings), 2)
+        self.assertEqual(
+            self.names_in_export(source, HeadExportSnapshotTest.on_page(
+                {'Serializing mappings 1 - 2...': lambda: self.rename(concept)})),
+            (['First name'] * 2, ['First name']))
+        name = f'edited {concept.mnemonic}'
+        self.assertEqual(self.names_in_export(source), ([name] * 2, [name]))
+
+    def test_a_collection_s_head_holding_a_concept_edited_during_its_export(self):
+        """It holds the concept's current row: once that's renamed, the name written is gone, so none is looked up"""
+        for message, concept_name, looked_up in [
+                ('Serializing concepts 1 - 1...', 'new', 'new'), ('Serializing mappings 1 - 2...', 'First name', None)]:
+            with self.subTest(message=message):
+                concept = self.private_concept()
+                name = f'edited {concept.mnemonic}'
+                collection = self.collection([concept], self.linked_both_ways(concept))
+                self.assertEqual(
+                    self.names_in_export(collection, HeadExportSnapshotTest.on_page(
+                        {message: lambda: self.rename(concept)})),  # pylint: disable=cell-var-from-loop
+                    ([name if looked_up else None] * 2, [name if concept_name == 'new' else concept_name]))
+
+    def test_a_concept_that_leaves_or_joins_a_collection_s_head_during_its_export(self):
+        concept = self.private_concept()
+        held = concept.get_latest_version()
+        collection = self.collection([held], self.linked_both_ways(concept))
+        self.assertEqual(
+            self.names_in_export(collection, HeadExportSnapshotTest.on_page(
+                {'Serializing mappings 1 - 2...': lambda: collection.expansion.concepts.remove(held)})),
+            (['First name'] * 2, ['First name']))
+        self.assertEqual(
+            self.names_in_export(collection, HeadExportSnapshotTest.on_page(
+                {'Serializing mappings 1 - 2...': lambda: collection.expansion.concepts.add(held)})),
+            ([None] * 2, []))
+
+    def test_versions_that_agree_give_their_name_and_others_none(self):
+        concept = self.private_concept()
+        first = concept.get_latest_version()
+        mappings = self.linked_both_ways(concept)
+        self.rename(concept)
+        second = concept.get_latest_version()
+        name = f'edited {concept.mnemonic}'
+        errors = Concept.create_new_version_for(
+            concept.clone(), {'datatype': 'Numeric', 'names': [{'locale': 'en', 'name': name}]}, concept.created_by)
+        self.assertFalse(errors)
+        third = concept.get_latest_version()
+        for held, looked_up in [
+                ([], None), ([first], 'First name'), ([first, second], None), ([second, first], None),
+                ([second, third], name), ([first, concept], name)]:  # the last holds the linked row itself
+            with self.subTest(held=[row.version for row in held]):
+                self.assertEqual(self.names_in_export(self.collection(held, mappings))[0], [looked_up] * 2)
+
+    def test_a_link_to_a_version_takes_that_version_s_name_only(self):
+        concept = self.private_concept()
+        first = concept.get_latest_version()
+        self.rename(concept)
+        second = concept.get_latest_version()
+        mappings = self.linked_both_ways(first)
+        self.assertEqual(self.names_in_export(self.collection([first, second], mappings))[0], ['First name'] * 2)
+        self.assertEqual(self.names_in_export(self.collection([second], mappings))[0], [None] * 2)
+
+    def test_a_saved_name_shows_whatever_the_export_holds(self):
+        concept = self.private_concept()
+        mappings = self.linked_both_ways(concept, from_concept_name='Saved from', to_concept_name='Saved to')
+        self.rename(concept)
+        exported, _ = HeadExportSnapshotTest.export(self.collection([], mappings))
+        for item in exported['mappings']:
+            self.assertEqual([item['from_concept_name'], item['to_concept_name']], ['Saved from', 'Saved to'])
+
+    def test_a_batch_takes_the_same_number_of_queries_for_more_links(self):
+        concepts = [self.private_concept(f'Name {index}') for index in range(4)]
+        held = [concept.get_latest_version() for concept in concepts]
+        exported_names = {row.id: hash(row.display_name) for row in held}
+        ids = [mapping.id for concept in concepts for mapping in self.linked_both_ways(concept)]
+        for count in (2, 8):
+            mappings = list(Mapping.objects.filter(id__in=ids[:count]).select_related('from_concept', 'to_concept'))
+            with self.subTest(count=count), self.assertNumQueries(4):
+                Mapping.load_export_links(mappings, exported_names)
+
+
 class HeadExportSnapshotTransactionTest(OCLAPITransactionTestCase):
     def test_snapshot_reads_in_one_read_only_repeatable_read_transaction(self):
         """
@@ -2950,7 +3140,7 @@ class TaskTest(OCLTestCase):
         mapping_batch_index_mock.assert_called_once_with(
             ANY, MappingDocument, refresh=None,
             select_related=['parent', 'parent__organization', 'parent__user', 'created_by', 'updated_by',
-                            'from_concept', 'to_concept', 'from_source', 'to_source'])
+                            'from_concept__parent', 'to_concept__parent', 'from_source', 'to_source'])
 
     @patch('core.concepts.models.Concept.index_mapped_codes')
     def test_index_concepts_mapped_codes(self, index_mapped_codes_mock):

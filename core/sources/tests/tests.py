@@ -2962,6 +2962,38 @@ class IndexSourcePublicAccessTaskTest(OCLTestCase):
         source.refresh_from_db()
         self.assertEqual(source._background_process_ids, [])  # pylint: disable=protected-access
 
+    @patch('core.sources.models.Source.batch_index')
+    @patch('core.sources.models.Source.index_names_in_mappings')
+    def test_updates_its_own_docs_then_its_names_in_mappings(self, index_names_mock, batch_index_mock):
+        calls = Mock()
+        calls.attach_mock(index_names_mock, 'names')
+        calls.attach_mock(batch_index_mock, 'docs')
+        source = OrganizationSourceFactory(public_access=ACCESS_TYPE_NONE)
+
+        self.run_task(source.id)
+
+        self.assertEqual([mock_call[0] for mock_call in calls.mock_calls], ['docs', 'docs', 'names'])
+
+    @patch('core.sources.models.Source.batch_index')
+    @patch('core.sources.models.Source.index_names_in_mappings')
+    def test_a_failure_in_its_own_docs_or_names_still_runs_the_other_and_is_retried(
+            self, index_names_mock, batch_index_mock):
+        source = OrganizationSourceFactory()
+        last = index_source_public_access.max_retries
+        for failing in (index_names_mock, batch_index_mock):
+            for retries, processing in [(0, ['public-access-task']), (last, [])]:
+                index_names_mock.reset_mock(side_effect=True)
+                batch_index_mock.reset_mock(side_effect=True)
+                failing.side_effect = BatchIndexingError('ES down', {})
+                with self.subTest(names=failing is index_names_mock, retries=retries):
+                    with self.assertRaises(BatchIndexingError):
+                        self.run_task(source.id, retries=retries)
+                    index_names_mock.assert_called_once_with()
+                    batch_index_mock.assert_called()
+                    source.refresh_from_db()
+                    self.assertEqual(
+                        source._background_process_ids, processing)  # pylint: disable=protected-access
+
     @patch('core.sources.models.Source.batch_index', side_effect=BatchIndexingError('ES down', {}))
     def test_stays_processing_when_it_will_be_retried(self, _):
         source = OrganizationSourceFactory()
