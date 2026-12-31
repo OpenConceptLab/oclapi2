@@ -480,7 +480,8 @@ class Expander:
         newest = Source.objects.filter(id__in={parent for _, parent in missing.values()}).annotate(
             newest=Subquery(newest.values('id')[:1])).values_list('newest', flat=True)
         held = dict(Concept.sources.through.objects.filter(
-            source_id__in=[version for version in newest if version], concept__is_active=True,
+            source_id__in=self.live_releases().filter(id__in=[version for version in newest if version]).values('id'),
+            concept__is_active=True,
             concept__versioned_object_id__in={root for root, _ in missing.values() if root}).annotate(
             release=JSONObject(version='source__version', url='source__canonical_url')).values_list(
             'concept__versioned_object_id', 'release'))

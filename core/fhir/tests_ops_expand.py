@@ -716,9 +716,8 @@ class ExpandCases(OpsCorpusMixin):
             self.assertIn('concept_id = concepts.id', ' '.join(plan[number + 1:number + 3]))
 
     def test_all_members_are_read_when_their_tables_are_recorded_as_empty(self):
-        """A test's rows are in an open transaction, so autovacuum can record its tables as empty while it runs.
-        Postgres then nests joins it thinks are of nothing: with the rows shown found by more of them, the statements
-        over all members take seconds for a hundred and don't end for more"""
+        """A test's rows are in an open transaction, so autovacuum can record its tables as empty while it runs. All
+        members are still read in time"""
         for number in range(100):
             self.fevers_v1.expansion.concepts.add(ConceptFactory(
                 parent=self.ciel, mnemonic=f'x{number}', sources=[self.ciel, self.ciel_v2]))
