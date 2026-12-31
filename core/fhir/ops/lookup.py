@@ -30,7 +30,7 @@ from rest_framework import status
 from core.common.fhir_helpers import language_key
 
 from core.fhir import outcomes
-from core.fhir.constants import LOOKUP_TOO_COSTLY
+from core.fhir.constants import LOOKUP_TOO_COSTLY, PROPERTIES_TOO_COSTLY
 from core.fhir.engine import lookup as engine_lookup, operations as engine
 from core.fhir.engine.context import StoredRepository
 from core.fhir.hierarchy import related
@@ -68,7 +68,9 @@ def lookup(parameters, resolver, instance_id=None):
         if not isinstance(engine_answer, StoredRepository):
             return engine_answer
     engine.refuse_supplements_on_stored(parameters)
-    return within_search_timeout(lambda: stored_lookup(parameters, resolver, instance_id), LOOKUP_TOO_COSTLY)
+    return within_search_timeout(
+        lambda: stored_lookup(parameters, resolver, instance_id),
+        PROPERTIES_TOO_COSTLY if parameters.texts('property') else LOOKUP_TOO_COSTLY)
 
 
 def stored_lookup(parameters, resolver, instance_id):  # pylint: disable=too-many-locals

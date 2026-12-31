@@ -191,6 +191,21 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
         held[1].release()
         self.assertFalse(acquire(self.user).refused)  # its one
 
+    def test_a_kept_slot_is_kept_for_its_caller_s_own_time(self):
+        """However it was refused, and whoever is refused after it"""
+        self.fill()
+        self.configure(fhir={'quick_ms': 0})
+        first, later = UserProfileFactory(), UserProfileFactory()
+        self.run_heavy(first)
+        gate = FhirGate(self.request(first))
+        until = self.redis.zscore(gate.waiting_key, first.id)
+        self.assertTrue(15 < until - time.time() <= 20)
+        self.run_heavy(later)
+        self.assertEqual(self.redis.zscore(gate.waiting_key, first.id), until)
+        self.redis.zadd(gate.waiting_key, {first.id: time.time() - 1})
+        self.assertEqual(gate.acquire().limits['fhir_user'], 1)  # for the later one
+        self.assertEqual(FhirGate(self.request(later)).acquire().limits['fhir_user'], 2)
+
     def test_callers_who_are_not_signed_in_count_as_one_for_the_slots(self):
         held = [FhirGate(self.request(AnonymousUser())).acquire() for _ in range(2)]
         self.gates += held

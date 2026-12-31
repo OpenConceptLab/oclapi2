@@ -582,7 +582,7 @@ class FhirGate(CapacityGate):
 
     @property
     def waiting_key(self):
-        """The callers this task told to wait lately"""
+        """The callers this task refused lately, each until its own time"""
         return lane_key(FHIR_WAITING, get_task_id())
 
     @property
@@ -598,9 +598,11 @@ class FhirGate(CapacityGate):
 
     def get_lanes(self):
         """The task's slots, and this caller's: all of them, but one less while another caller waits for one. So no
-        one keeps the others out, and one who's alone isn't held back. Those not signed in count as one caller."""
+        one keeps the others out, and one who's alone isn't held back (with one slot in all, there's none to keep).
+        Those not signed in count as one caller."""
         per_task, caller = self.config['fhir']['per_task'], str(self.request.user.id)
-        waiting = self.ask_redis(lambda: RedisLanes.get_client().smembers(self.waiting_key), ())
+        waiting = self.ask_redis(
+            lambda: RedisLanes.get_client().zrangebyscore(self.waiting_key, time.time(), '+inf'), ())
         others = {member.decode() if isinstance(member, bytes) else member for member in waiting} - {caller}
         return [(LANE_FHIR_TASK, lane_key(LANE_FHIR_TASK, get_task_id()), per_task),
                 (LANE_FHIR_USER, lane_key(LANE_FHIR_USER, get_task_id(), caller),
@@ -637,9 +639,18 @@ class FhirGate(CapacityGate):
             if self.wait_key:
                 client.set(self.wait_key, 1, ex=self.retry_after, nx=True)
             client.set(self.busy_key, 1, ex=self.retry_after)
-            client.sadd(self.waiting_key, str(self.request.user.id))
-            client.expire(self.waiting_key, 2 * self.retry_after + 10)  # (until a long one ends, and it's back)
         self.ask_redis(tell)
+
+    def keep_a_slot(self):
+        """For this caller, refused: no other has every slot until a long request has ended and this one is back"""
+        def keep():
+            seconds = 2 * self.retry_after + 10
+            pipeline = RedisLanes.get_client().pipeline()
+            pipeline.zremrangebyscore(self.waiting_key, '-inf', time.time())
+            pipeline.zadd(self.waiting_key, {str(self.request.user.id): time.time() + seconds})
+            pipeline.expire(self.waiting_key, seconds)
+            pipeline.execute()
+        self.ask_redis(keep)
 
     def ask_redis(self, operation, default=None):
         try:

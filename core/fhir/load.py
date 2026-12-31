@@ -68,6 +68,7 @@ def within_capacity(request, answer):
         if gate.refused:
             if tried:
                 gate.tell_to_wait()
+            gate.keep_a_slot()
             raise outcomes.BusyError(gate.retry_after)
         return answer()
     finally:
