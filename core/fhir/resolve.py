@@ -39,7 +39,7 @@ from collections import namedtuple
 from functools import cached_property
 from urllib.parse import quote_plus
 
-from django.db.models import Case, Count, Exists, OuterRef, Q, Subquery, Value, When
+from django.db.models import Case, Exists, OuterRef, Q, Subquery, Value, When
 from django.db.models.functions import Coalesce
 
 from core.collections.models import Collection, ConceptMembership, Expansion
@@ -49,6 +49,7 @@ from core.common.mixins import SourceContainerMixin
 from core.common.models import BaseModel, ReferenceResolution
 from core.common.utils import canonical_url_to_url_and_version, decode_string, is_canonical_uri, to_parent_uri, \
     is_version_wildcard, version_matches, version_order_key, newest_version
+from core.concepts.models import Concept
 from core.fhir.outcomes import NotFoundError
 from core.fhir.utils import namespace_of
 from core.sources.models import Source
@@ -413,23 +414,22 @@ class FhirResolver:
 
     def shown_members(self, expansion_id):
         """
-        shown_concepts, for statements over a whole expansion's concepts. Row by row, in one process, it's too slow for
-        the largest ones, so above ROWS_CHECKED rows the same rows are found with joins, which run in parallel: their
-        code system is shown, and an active version that holds the row is shown, or no active version holds it. The
-        joins start from the expansion's rows and group their links: with an EXISTS on each row, Postgres can read
-        every link OCL stores, when its statistics count too few concepts in them. A smaller expansion stays row by
-        row: joins are no faster there, and Postgres nests them without end where it has recorded the tables as empty
-        (a test's can be, as its rows are in an open transaction).
+        shown_concepts, for statements over a whole expansion's concepts. Row by row, in one process, it takes the
+        largest ones past the time an answer has, so in an expansion of more than ROWS_CHECKED rows the same rows are
+        found with joins, which run in parallel: their code system is shown, and they aren't among the expansion's rows
+        that active versions hold and none of them is shown. In a smaller one that is no faster, and Postgres nests the
+        joins without end where it has recorded the tables as empty (a test's are, once autovacuum passes: its rows are
+        in an open transaction).
         """
-        members = Expansion.concepts.through.objects.filter(expansion_id=expansion_id)
-        if members[:ROWS_CHECKED + 1].count() <= ROWS_CHECKED:
+        if Expansion.concepts.through.objects.filter(
+                expansion_id=expansion_id)[:ROWS_CHECKED + 1].count() <= ROWS_CHECKED:
             return self.shown_concepts()
         shown = self.viewable_rows(Source).filter(is_active=True)
-        rows = members.values('concept_id').annotate(
-            holding=Count('concept__sources', filter=Q(concept__sources__is_active=True)),
-            holding_shown=Count('concept__sources', filter=Q(concept__sources__in=shown.values('id')))
-        ).filter(Q(holding_shown__gt=0) | Q(holding=0)).values('concept_id')
-        return Exists(shown.filter(id=OuterRef('parent_id'))) & Q(id__in=rows)
+        held = Source.concepts.through.objects.filter(concept_id=OuterRef('id'))
+        hidden = Concept.objects.filter(
+            Exists(held.filter(source__is_active=True)),
+            ~Exists(held.filter(Exists(shown.filter(id=OuterRef('source_id'))))), expansion_set=expansion_id)
+        return Exists(shown.filter(id=OuterRef('parent_id'))) & ~Exists(hidden.filter(id=OuterRef('id')))
 
     def selected_shown(self, concept, expansion):
         """
