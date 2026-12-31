@@ -34,6 +34,7 @@ from core.common.constants import SEARCH_PARAM, LIST_DEFAULT_LIMIT, CSV_DEFAULT_
 from core.common.exceptions import Http400
 from core.common.mixins import PathWalkerMixin, SourceChildMixin
 from core.common.models import ConceptContainerModel
+from core.common.parsers import ANY_JSON_PARSER_CLASSES
 from core.common.permissions import CanViewConceptDictionary
 from core.common.search import CustomESSearch, EXACT_OWNER_FIELD
 from core.common.serializers import RootSerializer
@@ -2088,7 +2089,7 @@ class SourceChildExtraRetrieveUpdateDestroyView(SourceChildExtrasBaseView, Retri
     def update(self, request, **kwargs):  # pylint: disable=arguments-differ
         key = kwargs.get('extra')
         value = request.data.get(key)
-        if not value:
+        if key not in request.data:
             return Response([MUST_SPECIFY_EXTRA_PARAM_IN_BODY.format(key)], status=status.HTTP_400_BAD_REQUEST)
 
         new_version = self.get_object().clone()
@@ -2264,7 +2265,7 @@ class ConceptContainerExtraRetrieveUpdateDestroyView(RetrieveUpdateDestroyAPIVie
     def update(self, request, **kwargs):  # pylint: disable=arguments-differ
         key = kwargs.get('extra')
         value = request.data.get(key)
-        if not value:
+        if key not in request.data:
             return Response([MUST_SPECIFY_EXTRA_PARAM_IN_BODY.format(key)], status=status.HTTP_400_BAD_REQUEST)
 
         instance = self.get_object()
@@ -2291,6 +2292,7 @@ class ConceptContainerExtraRetrieveUpdateDestroyView(RetrieveUpdateDestroyAPIVie
 
 class AbstractChecksumView(APIView):
     permission_classes = (IsAuthenticated,)
+    parser_classes = ANY_JSON_PARSER_CLASSES
     smart = False
 
     def get_throttles(self):

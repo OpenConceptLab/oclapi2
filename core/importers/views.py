@@ -14,12 +14,13 @@ from ocldev.oclcsvtojsonconverter import OclStandardCsvToJsonConverter
 from pydash import get
 from rest_framework import status
 from rest_framework.exceptions import APIException
-from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
+from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from core.common.constants import DEPRECATED_API_HEADER
+from core.common.parsers import JSONObjectParser
 from core.common.throttling import ThrottleUtil
 from core.common.views import BaseAPIView
 from core.common.tasks import bulk_import_new
@@ -198,7 +199,7 @@ class BulkImportParallelInlineView(APIView):
 
     def get_parsers(self):
         if 'application/json' in [self.request.META.get('CONTENT_TYPE')]:
-            return [JSONParser()]
+            return [JSONObjectParser()]
         if self.request.method == 'POST':
             return [MultiPartParser(), FormParser()]
         return super().get_parsers()
@@ -212,8 +213,6 @@ class BulkImportParallelInlineView(APIView):
     )
     def post(self, request, import_queue=None):
         check_request_body_size(request, any_owner=True)
-        if isinstance(request.data, list):
-            return Response({'exception': "Invalid input."}, status=status.HTTP_400_BAD_REQUEST)
         size_bytes = check_import_payload(request, any_owner=True)
         parallel_threads = sanitize_import_threads(request.user, request.data.get('parallel'))
         is_upload = 'file' in request.data

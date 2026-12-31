@@ -4963,7 +4963,7 @@ class BulkImportViewTest(OCLAPITestCase):
         )
 
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.data, {'exception': "Invalid input."})
+        self.assertEqual(response.data, {'detail': 'Send a JSON object.'})
 
     @patch('core.importers.views.queue_bulk_import')
     def test_post_409(self, queue_bulk_import_mock):

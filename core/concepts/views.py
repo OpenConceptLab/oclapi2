@@ -330,7 +330,7 @@ class ConceptListView(ConceptHierarchyMixin, ConceptBaseView, ListWithHeadersMix
 
     def post(self, request, **_):
         self.set_parent_resource()
-        if not self.parent_resource or isinstance(request.data, list):
+        if not self.parent_resource:
             raise Http404()
         self.check_object_permissions(request, self.parent_resource)
         concept_id = get(request.data, 'id') or generate_temp_version()
