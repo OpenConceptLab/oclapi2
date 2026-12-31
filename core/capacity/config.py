@@ -32,6 +32,11 @@ DEFAULTS = {
     'reserve_single_row': 1,  # cluster slots only single-row $match calls may use, so interactive calls don't wait
     'tiers': {TIER_STAFF: 4, TIER_CORE: 4, TIER_EARLY_ACCESS: 3, TIER_PREVIEW: 2},  # ceilings, not reservations
     'per_user': {TIER_STAFF: 4, TIER_CORE: 3, TIER_EARLY_ACCESS: 2, TIER_PREVIEW: 1},
+    'fhir': {  # FHIR's operations and searches (core.fhir.load), whoever sends them; the settings above aren't theirs
+        'mode': MODE_ENFORCE,
+        'per_task': 2,  # on each API task: half its workers
+        'quick_ms': 500,  # how long one may run when they're all taken
+    },
     'lease_seconds': 60,  # a call's lease expires this long after its last renewal, so a dead worker's frees
     'renew_seconds': 20,
     'max_hold_seconds': 900,  # stop renewing after this, in case a call never finishes
@@ -174,6 +179,8 @@ def get_config():
             config = copy.deepcopy(_cache['config'] or get_defaults())
             if config['mode'] == MODE_ENFORCE:
                 config['mode'] = MODE_SHADOW
+            if config['fhir']['mode'] == MODE_ENFORCE:
+                config['fhir']['mode'] = MODE_SHADOW
         _cache['config'] = config
         _cache['expires_at'] = now + settings.CAPACITY_CONFIG_CACHE_SECONDS
     return config

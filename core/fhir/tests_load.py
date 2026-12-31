@@ -1,0 +1,181 @@
+"""Only a few heavy FHIR requests run at once on an API task (core.fhir.load), whoever sends them."""
+import time
+from unittest.mock import patch
+
+import redis
+from django.test import RequestFactory, override_settings
+
+from core.capacity.limiter import FhirGate, RedisLanes
+from core.capacity.tests.tests import CapacityTestMixin
+from core.common.tests import OCLAPITestCase
+from core.fhir import load, outcomes
+from core.users.tests.factories import UserProfileFactory
+
+
+class FhirLoadTestMixin(CapacityTestMixin):
+    def setUp(self):
+        super().setUp()
+        self.user = UserProfileFactory()
+        self.configure(fhir={'quick_ms': 50})
+
+    def request(self, user=None):
+        request = RequestFactory().get('/fhir/ValueSet/$expand')
+        request.user = user or self.user
+        return request
+
+    def fill(self, count=2):
+        """Heavy requests of others, running: they hold this many slots"""
+        gates = [FhirGate(self.request(UserProfileFactory())).acquire() for _ in range(count)]
+        self.gates += gates
+        return gates
+
+
+def heavy():
+    """An operation that runs until its time limit, as core.fhir's do"""
+    deadline = load.deadline_in(100)
+    while time.monotonic() < deadline:
+        time.sleep(0.005)
+    raise outcomes.TooCostlyError()
+
+
+class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
+    def run_heavy(self, user=None):
+        """How a heavy request ends, and after how long"""
+        started = time.monotonic()
+        with self.assertRaises(outcomes.FhirError) as caught:
+            load.within_capacity(self.request(user), heavy)
+        return caught.exception, time.monotonic() - started
+
+    def test_one_with_a_slot_has_its_full_time(self):
+        self.fill(1)
+        error, seconds = self.run_heavy()
+        self.assertIsInstance(error, outcomes.TooCostlyError)
+        self.assertGreaterEqual(seconds, 0.1)
+        self.assertEqual(self.lines(), [])  # no log line for one that found a slot
+        self.assertFalse(FhirGate(self.request()).acquire().refused)  # it gave its slot back
+
+    def test_a_quick_one_is_answered_with_every_slot_taken(self):
+        self.fill()
+        for _ in range(5):
+            self.assertEqual(load.within_capacity(self.request(), lambda: 'answered'), 'answered')
+        self.assertEqual(self.lines(), [])
+
+    def test_its_own_error_within_the_quick_time_is_its_answer(self):
+        self.fill()
+
+        def invalid():
+            raise outcomes.InvalidError()
+        with self.assertRaises(outcomes.InvalidError):
+            load.within_capacity(self.request(), invalid)
+
+    def test_a_heavy_one_is_told_to_try_again(self):
+        self.fill()
+        error, seconds = self.run_heavy()
+        self.assertIsInstance(error, outcomes.BusyError)
+        self.assertLess(seconds, 0.1)
+        status, outcome, headers = outcomes.outcome_for_exception(error)
+        self.assertEqual((status, headers), (429, {'Retry-After': '5'}))
+        self.assertEqual(outcome['issue'][0]['code'], 'throttled')
+        self.assertIn('try again in 5 seconds', outcome['issue'][0]['details']['text'])
+        line, = self.lines()
+        self.assertEqual(
+            {key: line[key] for key in ('decision', 'endpoint', 'tier', 'fhir_task_in_flight', 'fhir_task_limit')},
+            {'decision': 'refused', 'endpoint': 'fhir $expand', 'tier': None, 'fhir_task_in_flight': 2,
+             'fhir_task_limit': 2})
+
+    def test_until_then_its_caller_is_told_so_at_once(self):
+        gates = self.fill()
+        self.run_heavy()
+        with patch('core.fhir.load.quick_answer') as quick_answer:
+            self.assertIsInstance(self.run_heavy()[0], outcomes.BusyError)
+        quick_answer.assert_not_called()
+        # another caller isn't, and nor is this one once a slot is free
+        self.assertEqual(load.within_capacity(self.request(UserProfileFactory()), lambda: 'answered'), 'answered')
+        gates[0].release()
+        self.assertEqual(load.within_capacity(self.request(), lambda: 'answered'), 'answered')
+
+    def test_while_a_task_is_busy_one_at_a_time_runs_without_a_slot(self):
+        """However many callers there are, so a worker stays free"""
+        self.fill()
+
+        def another():
+            return load.within_capacity(self.request(UserProfileFactory()), lambda: 'answered')
+        self.assertEqual(load.within_capacity(self.request(), another), 'answered')  # not busy: both run
+        self.run_heavy(UserProfileFactory())
+        with self.assertRaises(outcomes.BusyError):
+            load.within_capacity(self.request(), another)
+        self.assertEqual([another(), another()], ['answered', 'answered'])  # each gives its turn back
+        with override_settings(CAPACITY_TASK_ID='another-task'):
+            self.fill()
+            self.assertEqual(load.within_capacity(self.request(), another), 'answered')
+
+    def test_the_wait_ends(self):
+        self.fill()
+        self.run_heavy()
+        gate = FhirGate(self.request())
+        for key in (gate.wait_key, gate.busy_key):
+            self.assertTrue(0 < self.redis.ttl(key) <= 5)
+            self.redis.delete(key)
+        self.assertEqual(load.within_capacity(self.request(), lambda: 'answered'), 'answered')
+
+    def test_a_heavy_one_runs_again_when_a_slot_came_free(self):
+        gates, runs = self.fill(), []
+
+        def answer():
+            runs.append(load.DEADLINE.get())
+            if len(runs) == 1:
+                gates[0].release()
+                heavy()
+            return 'answered'
+        self.assertEqual(load.within_capacity(self.request(), answer), 'answered')
+        self.assertIsNotNone(runs[0])
+        self.assertIsNone(runs[1])
+
+    def test_an_answer_after_the_quick_time_is_not_taken(self):
+        """A batch answers the validations it had time for, and the rest as too costly"""
+        self.fill()
+
+        def late():
+            time.sleep(0.06)
+            return 'a part'
+        with self.assertRaises(outcomes.BusyError):
+            load.within_capacity(self.request(), late)
+
+    def test_staff_and_tiers_change_nothing(self):
+        self.fill()
+        self.user.is_staff = True
+        self.assertIsInstance(self.run_heavy()[0], outcomes.BusyError)
+
+    def test_shadow_and_off_refuse_nothing(self):
+        for mode in ('shadow', 'off'):
+            with self.subTest(mode=mode):
+                self.fill()
+                self.configure(fhir={'mode': mode})
+                self.assertIsInstance(self.run_heavy()[0], outcomes.TooCostlyError)
+        self.assertEqual([line['decision'] for line in self.lines()], ['shadow-refused'])
+
+    def test_without_redis_nothing_is_refused(self):
+        self.fill()
+        with patch.object(RedisLanes, 'run_script', side_effect=redis.ConnectionError('down')):
+            self.assertIsInstance(self.run_heavy()[0], outcomes.TooCostlyError)
+
+    def test_every_time_limit_ends_at_the_quick_deadline(self):
+        now = time.monotonic()
+        with load.by_deadline(now + 1):
+            self.assertEqual(load.deadline_in(5000, now), now + 1)
+            self.assertEqual(load.deadline_in(500, now), now + 0.5)
+        self.assertEqual(load.deadline_in(5000, now), now + 5)
+
+
+@override_settings(CAPACITY_TASK_ID='task-a')
+class FhirLoadViewsTest(FhirLoadTestMixin, OCLAPITestCase):
+    def test_an_operation_and_a_search_answer_an_outcome_and_when_to_try_again(self):
+        self.fill()
+        for path, runs in (('/fhir/ValueSet/$expand?url=http://x.org/vs', 'core.value_sets.views.ValueSetExpandView'
+                                                                         '.get_fhir_parameters'),
+                           ('/fhir/CodeSystem/', 'core.fhir.mixins.search_bundle')):
+            with self.subTest(path=path), patch(runs, side_effect=lambda *_: heavy()):
+                response = self.client.get(path, HTTP_AUTHORIZATION=f'Token {UserProfileFactory().get_token()}')
+                self.assertEqual(response.status_code, 429)
+                self.assertEqual(response.headers['Retry-After'], '5')
+                self.assertEqual(response.json()['resourceType'], 'OperationOutcome')

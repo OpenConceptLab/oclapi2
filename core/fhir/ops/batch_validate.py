@@ -22,6 +22,7 @@ from django.conf import settings
 from core.fhir import outcomes
 from core.fhir.engine.operations import BATCH_DEADLINE, BATCH_STORED
 from core.fhir.engine.resources import TooManyResources, carried, check_limits, every
+from core.fhir.load import deadline_in
 from core.fhir.ops.validate_code import validate_code_system, validate_value_set
 from core.fhir.parameters import FhirParameters
 
@@ -81,7 +82,7 @@ def batch(parameters, resolver, code_system):
         raise outcomes.TooCostlyError(
             f'The batch has {len(entries)} validations; at most {settings.FHIR_TX_BATCH_LIMIT} are processed.',
             tx_issue_type='too-costly')
-    deadline = time.monotonic() + settings.FHIR_TX_TIME_LIMIT_MS / 1000  # counting the resources counts too
+    deadline = deadline_in(settings.FHIR_TX_TIME_LIMIT_MS)  # counting the resources counts too
     if not check_batch_resources(parameters, entries, deadline):
         too_late = outcomes.outcome_for_exception(outcomes.TooCostlyError(TOO_LATE, tx_issue_type='too-costly'))[1]
         return {'validations': [{'outcome': too_late} for _ in entries]}

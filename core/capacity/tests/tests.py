@@ -26,7 +26,7 @@ from core.capacity.constants import (
     LOG_EVENT, CONFIG_LOG_EVENT, SOURCE_COMMAND, TIER_CORE, TIER_EARLY_ACCESS, TIER_PREVIEW)
 from core.capacity import logs
 from core.capacity.limiter import (
-    RedisLanes, CapacityGate, LeaseRenewer, get_tier, get_queue_ms, lane_key, get_task_id, build_redis_client,
+    RedisLanes, CapacityGate, FhirGate, LeaseRenewer, get_tier, get_queue_ms, lane_key, get_task_id, build_redis_client,
     get_status)
 from core.capacity.models import CapacityConfig, GroupCapacityTier
 from core.capacity.threads import RedisThread
@@ -53,6 +53,13 @@ def make_user(group=None, tier=None, **kwargs):
     if tier:
         user.groups.add(get_tier_group(tier))
     return user
+
+
+def unconfirmed_defaults():
+    """The defaults as used when the stored config can't be read: nothing is refused"""
+    defaults = get_defaults()
+    defaults['fhir']['mode'] = 'shadow'
+    return defaults
 
 
 class CapacityTestMixin:
@@ -114,6 +121,7 @@ class CapacityConfigTest(OCLTestCase):
         self.assertEqual(defaults['tiers'], {'staff': 4, 'core': 4, 'early_access': 3, 'preview': 2})
         self.assertEqual(defaults['per_user'], {'staff': 4, 'core': 3, 'early_access': 2, 'preview': 1})
         self.assertEqual(defaults['reserve_single_row'], 1)
+        self.assertEqual(defaults['fhir'], {'mode': 'enforce', 'per_task': 2, 'quick_ms': 500})
 
     def test_default_mode_comes_from_settings(self):
         with override_settings(CAPACITY_LIMIT_MODE='off'):
@@ -231,7 +239,7 @@ class CapacityConfigTest(OCLTestCase):
     def test_get_config_keeps_the_last_known_config_when_the_database_fails(self):
         with patch('core.capacity.config.get_current', side_effect=Exception('db down')):
             with self.assertLogs('oclapi', level='WARNING'):
-                self.assertEqual(get_config(), get_defaults())
+                self.assertEqual(get_config(), unconfirmed_defaults())
 
         save_config({'es2_knn': 1, 'mode': 'enforce'})
         get_config()
@@ -241,6 +249,7 @@ class CapacityConfigTest(OCLTestCase):
                 config = get_config()
         self.assertEqual(config['es2_knn'], 1)
         self.assertEqual(config['mode'], 'shadow')  # never refuse on a config that couldn't be confirmed
+        self.assertEqual(config['fhir']['mode'], 'shadow')
         clear_cache()
         self.assertEqual(get_config()['mode'], 'enforce')
 
@@ -781,6 +790,7 @@ class CapacityGateTest(CapacityTestMixin, OCLTestCase):
             'tier': 'preview', 'user_id': user.id, 'scope': LANE_USER, 'full': [LANE_USER],
             'in_flight': 2, 'limit': 3, 'task_in_flight': 2, 'task_limit': 2, 'es2_knn_in_flight': 2,
             'es2_knn_limit': 3, 'tier_in_flight': 2, 'tier_limit': 2, 'user_in_flight': 2, 'user_limit': 1,
+            'fhir_task_in_flight': None, 'fhir_task_limit': None,
             'suggested': 1, 'retry_after': 5, 'lease_lost': None, 'error': None, 'task': get_task_id(),
             'request_source': 'automatch', 'algorithm_id': 'ocl-semantic', 'automatch_run_id': '77',
         })
@@ -794,7 +804,10 @@ class CapacityGateTest(CapacityTestMixin, OCLTestCase):
         self.assertEqual(self.limiter_emit.call_count, 1)
 
     def test_status(self):
+        request = RequestFactory().get('/fhir/ValueSet/$expand')
+        request.user = make_user()
         with override_settings(CAPACITY_TASK_ID='task-a'):
+            self.gates.append(FhirGate(request).acquire())
             gate = self.acquire(make_user(tier=TIER_PREVIEW))
             self.acquire(make_user(tier=TIER_CORE), semantic=False, reranker=True)
 
@@ -807,6 +820,7 @@ class CapacityGateTest(CapacityTestMixin, OCLTestCase):
         self.assertEqual(state['tiers']['preview'], {'in_flight': 1, 'limit': 2})
         self.assertEqual(state['tiers']['core'], {'in_flight': 1, 'limit': 4})
         self.assertEqual(state['users'][str(gate.request.user.id)], {'in_flight': 1})
+        self.assertEqual(state['fhir'], {'mode': 'enforce', 'tasks': {'task-a': {'in_flight': 1, 'limit': 2}}})
 
         with patch.object(RedisLanes, 'find_keys', side_effect=redis.ConnectionError('down')):
             self.assertEqual(get_status()['redis'], 'ConnectionError: down')
@@ -1189,5 +1203,5 @@ class CapacityConfigReadTimeoutTest(TransactionTestCase):
             clear_cache()
 
         self.assertLess(elapsed, 2)
-        self.assertEqual(config, get_defaults())
+        self.assertEqual(config, unconfirmed_defaults())
         self.assertEqual(get_config(), get_defaults())  # and the connection still works

@@ -249,11 +249,23 @@ class ProcessingError(FhirError):
     issue_code = 'processing'
 
 
+class BusyError(FhirError):
+    """No room for a heavy request now (core.fhir.load); `wait`, the seconds to wait before trying again."""
+    status_code = status.HTTP_429_TOO_MANY_REQUESTS
+    issue_code = 'throttled'
+
+    def __init__(self, wait):
+        super().__init__(f'The server is busy with other large requests. Please try again in {wait} seconds.')
+        self.wait = wait
+
+
 def outcome_for_exception(exc):
     """(status, OperationOutcome, headers) for an exception raised while answering a FHIR request."""
     headers = {}
     if isinstance(exc, FhirError):
         status_code, outcome = exc.status_code, exc.outcome()
+        if isinstance(exc, BusyError):
+            headers['Retry-After'] = str(exc.wait)
     elif isinstance(exc, (Http404, exceptions.NotFound)):
         status_code = 404
         outcome = operation_outcome(issue('not-found', str(getattr(exc, 'detail', exc)) or status_text(404)))

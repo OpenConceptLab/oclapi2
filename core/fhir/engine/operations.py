@@ -24,6 +24,7 @@ from core.fhir.engine.context import (
 from core.fhir.engine.outcome import Issue
 from core.fhir.engine.params import ParameterError, TxParameters
 from core.fhir.engine.resources import RequestResources, ResourceError, TooManyResources, is_absolute_url
+from core.fhir.load import deadline_in
 from core.fhir.parameters import FhirParameters
 from core.fhir.resolve import UnresolvedError
 from core.fhir.search import within_search_timeout
@@ -183,7 +184,7 @@ BATCH_STORED = ContextVar('fhir_tx_batch_stored', default=None)
 
 def deadline_from(start, time_limit_ms):
     """A request's deadline: its time limit from when it started, and never past its batch's."""
-    own = start + time_limit_ms / 1000
+    own = deadline_in(time_limit_ms, start)
     batch = BATCH_DEADLINE.get()
     return own if batch is None else min(own, batch)
 

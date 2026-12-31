@@ -6,6 +6,7 @@ from rest_framework.views import APIView
 
 from core.common.throttling import FhirMinuteThrottle
 from core.fhir import outcomes
+from core.fhir.load import within_capacity
 from core.fhir.negotiation import FhirContentNegotiation, FhirVersioning, PARSER_CLASSES, RENDERER_CLASSES
 from core.fhir.parameters import FhirParameters
 from core.fhir.resolve import FhirResolver
@@ -63,9 +64,8 @@ class FhirOperationView(FhirViewMixin, APIView):
     instance = None
 
     def get(self, request, *args, **kwargs):  # pylint: disable=unused-argument
-        answer = self.operation(  # pylint: disable=not-callable
-            self.get_fhir_parameters(), self.get_fhir_resolver(), kwargs.get(self.instance))
-        return Response(self.adapter(answer))  # pylint: disable=not-callable
+        return Response(within_capacity(request, lambda: self.adapter(self.operation(  # pylint: disable=not-callable
+            self.get_fhir_parameters(), self.get_fhir_resolver(), kwargs.get(self.instance)))))
 
     post = get
 
@@ -84,7 +84,8 @@ class FhirSearchMixin(FhirRepositoryViewMixin):
 
     def get(self, request, *args, **kwargs):  # pylint: disable=unused-argument
         """The searchset Bundle, in at most FHIR_SEARCH_TIMEOUT_MS of database time."""
-        return Response(within_search_timeout(lambda: search_bundle(self)))
+        return Response(within_capacity(
+            request, lambda: within_search_timeout(lambda: search_bundle(self))))
 
     head = get
 

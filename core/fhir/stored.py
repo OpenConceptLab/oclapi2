@@ -28,6 +28,7 @@ from core.fhir.engine import api, messages
 from core.fhir.engine.context import StoredContent
 from core.fhir.engine.designations import DesignationUse
 from core.fhir.engine.resources import is_absolute_url
+from core.fhir.load import deadline_in
 from core.fhir.ops.concepts import code_q, display_of, fhir_code, locate_concept, system_of
 from core.fhir.parameters import Coding, FhirParameters
 from core.fhir.properties import declarations, definition_of, property_values, recorded_value, standard_meaning
@@ -63,7 +64,7 @@ class StoredCodeSystemProvider(api.CodeSystemProvider):  # pylint: disable=too-m
 
     def __init__(self, version, resolver=None, url=None, deadline=None):
         self.repository_version, self.resolver, self.url = version, resolver, url
-        own = time.monotonic() + settings.FHIR_TX_TIME_LIMIT_MS / 1000
+        own = deadline_in(settings.FHIR_TX_TIME_LIMIT_MS)
         self.deadline = own if deadline is None else min(own, deadline)
 
     def timed(self, concepts):

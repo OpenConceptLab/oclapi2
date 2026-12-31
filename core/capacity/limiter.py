@@ -1,8 +1,8 @@
 """
 The capacity limit on heavy calls (OpenConceptLab/ocl_online#275): semantic `$match` (kNN searches and/or the
-in-request rerank) and `$rerank`. It caps how many run at once across all users, to protect the API workers and
-Elasticsearch. It isn't a quota: it charges nothing, and a call it refuses (in enforce mode only) is asked to retry
-shortly.
+in-request rerank) and `$rerank`; and, in a lane of their own, FHIR's operations and searches (FhirGate). It caps how
+many run at once across all users, to protect the API workers and Elasticsearch. It isn't a quota: it charges nothing,
+and a call it refuses (in enforce mode only) is asked to retry shortly.
 
 Each lane is a Redis sorted set of leases: member = a random token per call, score = the lease's expiry in ms by
 Redis's own clock, so the API tasks' clocks don't matter. A call takes a lease in every lane that applies to it, in
@@ -35,7 +35,8 @@ from rest_framework.response import Response
 from core.capacity.config import get_config
 from core.capacity.constants import (
     TIERS, DEFAULT_TIER, MODE_OFF, MODE_ENFORCE, ENFORCE_FOR_ALL, CAPACITY_AWARE_METADATA_KEY, TIER_STAFF,
-    LANE_API_HEAVY, LANE_API_HEAVY_TASK, LANE_ES2_KNN, LANE_TIER, LANE_USER,
+    LANE_API_HEAVY, LANE_API_HEAVY_TASK, LANE_ES2_KNN, LANE_TIER, LANE_USER, LANE_FHIR_TASK, FHIR_WAIT,
+    FHIR_BUSY, FHIR_TURN,
     DECISION_ADMITTED, DECISION_SHADOW_REFUSED, DECISION_REFUSED, DECISION_UNAVAILABLE, ENDPOINT_MATCH,
     HEADER_DECISION, HEADER_LIMIT, HEADER_IN_FLIGHT, HEADER_TIER, HEADER_TIER_LIMIT, HEADER_TIER_IN_FLIGHT,
     HEADER_SUGGESTED_CONCURRENCY, CAPACITY_EXCEEDED_ERROR_CODE, LOG_EVENT, REDIS_KEY_PREFIX)
@@ -328,6 +329,10 @@ class CapacityGate:
         self.released_at = None
 
     @property
+    def mode(self):
+        return self.config['mode']
+
+    @property
     def refused(self):
         return self.decision == DECISION_REFUSED
 
@@ -357,10 +362,10 @@ class CapacityGate:
         self.started_at = time.monotonic()
         try:
             self.config = get_config()
-            if self.config['mode'] == MODE_OFF:
+            if self.mode == MODE_OFF:
                 return self
             self.queue_ms = get_queue_ms(self.request)
-            self.tier = get_tier(self.request.user)
+            self.tier = self.read_tier()
             self.lanes = self.get_lanes()
             self.enforced = self.is_enforced()
             if not RedisLanes.is_available():
@@ -386,6 +391,9 @@ class CapacityGate:
                 self.decision, self.retry_after = DECISION_UNAVAILABLE, None
         return self
 
+    def read_tier(self):
+        return get_tier(self.request.user)
+
     def get_lanes(self):
         config = self.config
         cluster = config['api_heavy']['cluster']
@@ -402,7 +410,7 @@ class CapacityGate:
         return lanes
 
     def is_enforced(self):
-        if self.config['mode'] != MODE_ENFORCE:
+        if self.mode != MODE_ENFORCE:
             return False
         if self.config['enforce_for'] == ENFORCE_FOR_ALL:
             return True
@@ -507,7 +515,7 @@ class CapacityGate:
         emit({
             'event': LOG_EVENT,
             'decision': self.decision,
-            'mode': self.config['mode'],
+            'mode': self.mode,
             'enforced': self.enforced,
             'endpoint': self.endpoint,
             'semantic': self.semantic,
@@ -523,6 +531,7 @@ class CapacityGate:
             **lane_fields(LANE_ES2_KNN, 'es2_knn_'),
             **lane_fields(LANE_TIER, 'tier_'),
             **lane_fields(LANE_USER, 'user_'),
+            **lane_fields(LANE_FHIR_TASK, 'fhir_task_'),
             'suggested': self.get_suggested_concurrency(),
             'retry_after': self.retry_after,
             'held_ms': int((self.released_at - self.started_at) * 1000) if self.holding else None,
@@ -535,6 +544,90 @@ class CapacityGate:
             'automatch_run_id': str(metadata.get('automatch_run_id') or '')[:20] or None,
             'cid': get_cid(),
         })
+
+
+class FhirGate(CapacityGate):
+    """
+    Admission for one FHIR operation or search (core.fhir.load.within_capacity): a slot of its API task's FHIR lane.
+    By load only: the lane, its limit and its mode (`fhir` in the config) are the same for every caller.
+    """
+    def __init__(self, request):
+        super().__init__(request, endpoint=f'fhir {request.path.rstrip("/").rsplit("/", 1)[-1]}'[:60])
+        self.has_turn = False
+
+    @property
+    def mode(self):
+        return self.config['fhir']['mode']
+
+    @property
+    def quick_ms(self):
+        return self.config['fhir']['quick_ms']
+
+    @property
+    def wait_key(self):
+        """Set while this caller is told to wait"""
+        return lane_key(FHIR_WAIT, self.request.user.id)
+
+    @property
+    def busy_key(self):
+        """Set while anyone was told to wait by this task"""
+        return lane_key(FHIR_BUSY, get_task_id())
+
+    @property
+    def turn_key(self):
+        """Held by the one request that runs without a slot on this task while it's busy"""
+        return lane_key(FHIR_TURN, get_task_id())
+
+    def read_tier(self):
+        return None
+
+    def is_enforced(self):
+        return self.mode == MODE_ENFORCE
+
+    def get_lanes(self):
+        return [(LANE_FHIR_TASK, lane_key(LANE_FHIR_TASK, get_task_id()), self.config['fhir']['per_task'])]
+
+    def get_suggested_concurrency(self):
+        return None
+
+    def may_try(self):
+        """
+        Whether a request that found no slot may run for `quick_ms`: not one whose caller was told to wait; and while
+        the task is busy, one at a time, so that a worker stays free. True if Redis can't say. end_try() follows.
+        """
+        def ask():
+            client = RedisLanes.get_client()
+            if client.exists(self.wait_key):
+                return False
+            if client.exists(self.busy_key):
+                self.has_turn = bool(client.set(self.turn_key, self.token, px=2 * self.quick_ms + 1, nx=True))
+                return self.has_turn
+            return True
+        return self.ask_redis(ask, True)
+
+    def end_try(self, failed):
+        """After its quick run: gives its turn back. One that wasn't done starts its caller's wait, and the task is
+        busy for as long; a wait that has started isn't made longer."""
+        def tell():
+            client = RedisLanes.get_client()
+            if self.has_turn:
+                client.delete(self.turn_key)
+            if failed:
+                client.set(self.wait_key, 1, ex=self.retry_after, nx=True)
+                client.set(self.busy_key, 1, ex=self.retry_after)
+        if self.has_turn or failed:
+            self.ask_redis(tell)
+
+    def ask_redis(self, operation, default=None):
+        try:
+            return RedisLanes.call(operation) if RedisLanes.is_available() else default
+        except Exception as ex:
+            self.record_error(ex)
+            return default
+
+    def log(self):
+        if self.full or self.error:  # not a line for every FHIR request
+            super().log()
 
 
 class CapacityLimitMixin:
@@ -563,8 +656,10 @@ def get_status(config=None):
     try:
         task_keys = RedisLanes.find_keys(LANE_API_HEAVY_TASK)
         user_keys = RedisLanes.find_keys(LANE_USER)
+        fhir_keys = RedisLanes.find_keys(LANE_FHIR_TASK)
         tier_keys = [lane_key(LANE_TIER, tier) for tier in TIERS]
-        keys = [lane_key(LANE_API_HEAVY), lane_key(LANE_ES2_KNN), *tier_keys, *task_keys, *user_keys]
+        keys = [lane_key(LANE_API_HEAVY), lane_key(LANE_ES2_KNN), *tier_keys, *task_keys, *user_keys,
+                *fhir_keys]
         counts = dict(zip(keys, RedisLanes.count(keys)))
     except Exception as ex:
         status_['redis'] = f'{ex.__class__.__name__}: {ex}'[:300]
@@ -583,5 +678,8 @@ def get_status(config=None):
         'tiers': {tier: {'in_flight': counts[lane_key(LANE_TIER, tier)], 'limit': config['tiers'][tier]}
                   for tier in TIERS},
         'users': {suffix(key): {'in_flight': counts[key]} for key in user_keys if counts[key]},
+        'fhir': {'mode': config['fhir']['mode'],
+                 'tasks': {suffix(key): {'in_flight': counts[key], 'limit': config['fhir']['per_task']}
+                           for key in fhir_keys if counts[key]}},
     })
     return status_
