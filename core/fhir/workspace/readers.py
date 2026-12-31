@@ -33,9 +33,10 @@ from core.fhir.stored import StoredCodeSystemProvider, with_names
 from core.sources.models import Source
 from core.sources.reserved_codes import code_spaces, locate as locate_reserved
 
+READ_AT_ONCE = 1000  # the stored members one query reads, between two looks at the deadline
+
 # A member as the FHIR layer reads it: its code system, version and code (as core.fhir.workspace.MemberRow gives
 # them), the provider of its source version, its concept there (the provider's handle), and its MemberRow
-READ_AT_ONCE = 1000  # the stored members one query reads, between two looks at the deadline
 Member = namedtuple('Member', 'system version code provider concept row')
 
 

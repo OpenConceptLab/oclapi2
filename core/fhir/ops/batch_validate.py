@@ -82,7 +82,7 @@ def batch(parameters, resolver, code_system):
         raise outcomes.TooCostlyError(
             f'The batch has {len(entries)} validations; at most {settings.FHIR_TX_BATCH_LIMIT} are processed.',
             tx_issue_type='too-costly')
-    deadline = deadline_in(settings.FHIR_TX_TIME_LIMIT_MS)  # counting the resources counts too
+    deadline = deadline_in(settings.FHIR_TX_TIME_LIMIT_MS, time.monotonic())  # counting the resources counts too
     if not check_batch_resources(parameters, entries, deadline):
         too_late = outcomes.outcome_for_exception(outcomes.TooCostlyError(TOO_LATE, tx_issue_type='too-costly'))[1]
         return {'validations': [{'outcome': too_late} for _ in entries]}

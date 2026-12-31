@@ -18,7 +18,7 @@ from django.db import connection
 from django.test import RequestFactory, TransactionTestCase, override_settings
 
 from core.capacity.config import (
-    get_defaults, validate, merge, diff, resolve, save_config, get_config, clear_cache, _cache)
+    get_defaults, refusing_nothing, validate, merge, diff, resolve, save_config, get_config, clear_cache, _cache)
 from core.capacity.constants import (
     HEADERS, HEADER_DECISION, HEADER_LIMIT, HEADER_IN_FLIGHT, HEADER_TIER, HEADER_TIER_LIMIT, HEADER_TIER_IN_FLIGHT,
     HEADER_SUGGESTED_CONCURRENCY, ENDPOINT_MATCH, ENDPOINT_RERANK, DECISION_ADMITTED, DECISION_SHADOW_REFUSED,
@@ -53,13 +53,6 @@ def make_user(group=None, tier=None, **kwargs):
     if tier:
         user.groups.add(get_tier_group(tier))
     return user
-
-
-def unconfirmed_defaults():
-    """The defaults as used when the stored config can't be read: nothing is refused"""
-    defaults = get_defaults()
-    defaults['fhir']['mode'] = 'shadow'
-    return defaults
 
 
 class CapacityTestMixin:
@@ -174,7 +167,7 @@ class CapacityConfigTest(OCLTestCase):
         self.assertEqual(resolve(None), get_defaults())
         self.assertEqual(resolve({'es2_knn': 5, 'retired_setting': 1})['es2_knn'], 5)
         with self.assertLogs('oclapi', level='ERROR'):
-            self.assertEqual(resolve({'es2_knn': -1}), unconfirmed_defaults())
+            self.assertEqual(resolve({'es2_knn': -1}), refusing_nothing(get_defaults()))
 
     def test_save_config_adds_a_version_with_its_history(self):
         user = UserProfileFactory()
@@ -239,7 +232,7 @@ class CapacityConfigTest(OCLTestCase):
     def test_get_config_keeps_the_last_known_config_when_the_database_fails(self):
         with patch('core.capacity.config.get_current', side_effect=Exception('db down')):
             with self.assertLogs('oclapi', level='WARNING'):
-                self.assertEqual(get_config(), unconfirmed_defaults())
+                self.assertEqual(get_config(), refusing_nothing(get_defaults()))
 
         save_config({'es2_knn': 1, 'mode': 'enforce'})
         get_config()
@@ -1203,5 +1196,5 @@ class CapacityConfigReadTimeoutTest(TransactionTestCase):
             clear_cache()
 
         self.assertLess(elapsed, 2)
-        self.assertEqual(config, unconfirmed_defaults())
+        self.assertEqual(config, refusing_nothing(get_defaults()))
         self.assertEqual(get_config(), get_defaults())  # and the connection still works

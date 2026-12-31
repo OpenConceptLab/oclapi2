@@ -1,6 +1,6 @@
 """Only a few heavy FHIR requests run at once on an API task (core.fhir.load), whoever sends them."""
 import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import redis
 from django.contrib.auth.models import AnonymousUser
@@ -33,7 +33,7 @@ class FhirLoadTestMixin(CapacityTestMixin):
 
 def heavy():
     """An operation that runs until its time limit, as core.fhir's do"""
-    deadline = load.deadline_in(100)
+    deadline = load.deadline_in(100, time.monotonic())
     while time.monotonic() < deadline:
         time.sleep(0.005)
     raise outcomes.TooCostlyError()
@@ -62,10 +62,12 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
             self.assertEqual(load.within_capacity(self.request(), lambda: 'answered'), 'answered')
         self.assertEqual(self.lines(), [])
 
-    def test_its_own_error_within_the_quick_time_is_its_answer(self):
+    def test_its_own_error_is_its_answer(self):
+        """However late: only too costly may be the quick time's doing"""
         self.fill()
 
         def invalid():
+            time.sleep(0.045)
             raise outcomes.InvalidError()
         with self.assertRaises(outcomes.InvalidError):
             load.within_capacity(self.request(), invalid)
@@ -146,7 +148,7 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
         with self.assertRaises(outcomes.BusyError):
             load.within_capacity(self.request(), late)
 
-    def test_an_error_the_time_may_have_caused_is_not_its_answer(self):
+    def test_too_costly_the_time_may_have_caused_is_not_its_answer(self):
         self.fill()
 
         def index_timed_out():
@@ -173,6 +175,14 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
         self.assertIsInstance(self.run_heavy(AnonymousUser())[0], outcomes.BusyError)
         self.assertEqual(load.within_capacity(self.request(AnonymousUser()), lambda: 'answered'), 'answered')
 
+    def test_with_no_quick_time_none_runs_without_a_slot(self):
+        self.fill()
+        self.configure(fhir={'quick_ms': 0})
+        answer = Mock()
+        with self.assertRaises(outcomes.BusyError):
+            load.within_capacity(self.request(), answer)
+        answer.assert_not_called()
+
     def test_staff_and_tiers_change_nothing(self):
         self.fill()
         self.user.is_staff = True
@@ -190,13 +200,6 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
         self.fill()
         with patch.object(RedisLanes, 'run_script', side_effect=redis.ConnectionError('down')):
             self.assertIsInstance(self.run_heavy()[0], outcomes.TooCostlyError)
-
-    def test_every_time_limit_ends_at_the_quick_deadline(self):
-        now = time.monotonic()
-        with load.by_deadline(now + 1):
-            self.assertEqual(load.deadline_in(5000, now), now + 1)
-            self.assertEqual(load.deadline_in(500, now), now + 0.5)
-        self.assertEqual(load.deadline_in(5000, now), now + 5)
 
 
 @override_settings(CAPACITY_TASK_ID='task-a')
@@ -225,3 +228,23 @@ class FhirLoadViewsTest(FhirLoadTestMixin, OCLAPITestCase):
                 self.assertEqual(response.status_code, 429)
                 self.assertEqual(response.headers['Retry-After'], '5')
                 self.assertEqual(response.json()['resourceType'], 'OperationOutcome')
+
+    def test_a_batch_cut_short_is_not_an_answer(self):
+        """In the quick time it answers what it had no time for as too costly, and with a slot all of it"""
+        entry = {'name': 'validation', 'resource': {'resourceType': 'Parameters', 'parameter': [
+            {'name': 'url', 'valueUri': 'http://x.org/cs'}, {'name': 'code', 'valueCode': 'a'}]}}
+        gates, codes = self.fill(), []
+
+        def slow(*_):
+            time.sleep(0.03)
+            codes.append(1)
+            if len(codes) == 2:
+                gates[0].release()
+            return {'parameters': []}
+        with patch('core.fhir.ops.batch_validate.validate_code_system', slow):
+            response = self.client.post(
+                '/fhir/CodeSystem/$batch-validate-code', {'resourceType': 'Parameters', 'parameter': [entry] * 4},
+                format='json', HTTP_AUTHORIZATION=f'Token {self.user.get_token()}')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(codes), 2 + 4)
+        self.assertNotIn('too-costly', response.content.decode())

@@ -10,11 +10,10 @@ the API keeps workers free (OpenConceptLab/ocl_online#1009). It depends on load 
 - Until then, when no slot is free: that caller's requests are answered so at once, and of the others' only one at a
   time gets its quick run on that task. So however many heavy ones come, a worker stays free for the rest of the API.
 
-within_capacity() bounds the quick run by a deadline (by_deadline) that every time limit of FHIR's reads
+within_capacity() bounds the quick run by a deadline (DEADLINE) that every time limit of FHIR's reads
 (deadline_in): a limit ends when it would, or at that deadline if it's earlier.
 """
 import time
-from contextlib import contextmanager
 from contextvars import ContextVar
 
 from core.capacity.limiter import FhirGate
@@ -23,43 +22,39 @@ from core.fhir import outcomes
 DEADLINE = ContextVar('fhir_deadline', default=None)  # a time.monotonic(), None for no other than each limit's own
 
 
-def deadline_in(milliseconds, start=None):
-    """The deadline (a time.monotonic()) of a time limit that starts now, or at `start`."""
-    own = (time.monotonic() if start is None else start) + milliseconds / 1000
-    bound = DEADLINE.get()
+def deadline_in(milliseconds, start):
+    """The deadline (a time.monotonic()) of a time limit that starts at `start`."""
+    own, bound = start + milliseconds / 1000, DEADLINE.get()
     return own if bound is None else min(own, bound)
 
 
-@contextmanager
-def by_deadline(deadline):
-    token = DEADLINE.set(deadline)
-    try:
-        yield
-    finally:
-        DEADLINE.reset(token)
+def is_too_costly(error):
+    return error.outcome()['issue'][0]['code'] == 'too-costly'
 
 
 def quick_answer(answer, milliseconds):
     """
     (whether answer() was done within the time, its answer). An answer that came later may be missing what there was
-    no time for (a batch's last validations), so it isn't one; nor is an error in the last fifth of the time, which the
-    time may have caused: a search index gets a little less than what's left (core.fhir.mapping_index).
+    no time for (a batch's last validations), so it isn't one; nor is too costly in the last fifth of the time: a
+    search index gets a little less than what's left (core.fhir.mapping_index). Any other error is the answer.
     """
     started = time.monotonic()
+    token = DEADLINE.set(started + milliseconds / 1000)
     try:
-        with by_deadline(started + milliseconds / 1000):
-            result = answer()
-    except outcomes.FhirError:
-        if time.monotonic() < started + 0.8 * milliseconds / 1000:
+        result = answer()
+    except outcomes.FhirError as error:
+        if time.monotonic() < started + 0.8 * milliseconds / 1000 or not is_too_costly(error):
             raise
         return False, None
+    finally:
+        DEADLINE.reset(token)
     return time.monotonic() < started + milliseconds / 1000, result
 
 
 def within_capacity(request, answer):
     """answer(), which only reads, as the FHIR lane lets it run: it may be called twice."""
     gate = FhirGate(request).acquire()
-    tried = gate.refused and gate.may_try()
+    tried = gate.refused and gate.quick_ms > 0 and gate.may_try()
     if tried:
         try:
             done, result = quick_answer(answer, gate.quick_ms)

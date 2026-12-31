@@ -95,7 +95,13 @@ def takes(parameters, resolver, resource_type, targets, inline=None):
         return True  # nothing named: the engine says what's missing, as the IG words it
     if urls & {canonical(resource.get('url')) for resource in top_level(parameters, resource_type)}:
         return True  # (its versions are the engine's to resolve: it hands back to the stored path when they pick one)
-    return any(not ocl_stores(resolver, resource_type, url) for url in urls)
+    deadline = deadline_from(time.monotonic(), limits()['time_limit_ms'])
+    for url in urls:
+        if time.monotonic() > deadline:
+            raise outcomes.TooCostlyError(messages.text('too_slow'), tx_issue_type='too-costly')
+        if not ocl_stores(resolver, resource_type, url):
+            return True
+    return False
 
 
 SUPPLEMENTS_ON_STORED = ("Code system supplements aren't supported yet for content OCL stores: send the request "

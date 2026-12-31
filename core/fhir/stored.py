@@ -64,7 +64,7 @@ class StoredCodeSystemProvider(api.CodeSystemProvider):  # pylint: disable=too-m
 
     def __init__(self, version, resolver=None, url=None, deadline=None):
         self.repository_version, self.resolver, self.url = version, resolver, url
-        own = deadline_in(settings.FHIR_TX_TIME_LIMIT_MS)
+        own = deadline_in(settings.FHIR_TX_TIME_LIMIT_MS, time.monotonic())
         self.deadline = own if deadline is None else min(own, deadline)
 
     def timed(self, concepts):

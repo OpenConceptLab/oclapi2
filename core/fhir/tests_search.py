@@ -25,6 +25,7 @@ from core.common.constants import ACCESS_TYPE_NONE, HEAD
 from core.common.tests import OCLTestCase
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, ConceptDescriptionFactory
 from core.fhir import resolve as fhir_resolve, search as fhir_search
+from core.fhir.load import quick_answer
 from core.fhir.outcomes import TX_ISSUE_TYPE_SYSTEM, TooCostlyError
 from core.fhir.resolve import FhirResolver
 from core.mappings.tests.factories import MappingFactory
@@ -1286,6 +1287,15 @@ class SearchTimeoutTest(TransactionTestCase):
         with connection.cursor() as cursor:  # the timeout ended with the search
             cursor.execute('SHOW statement_timeout')
             self.assertEqual(cursor.fetchone()[0], '0')
+
+    def test_a_deadline_set_for_the_request_cuts_the_timeout_short(self):
+        """A request without a slot of FHIR's lane (core.fhir.load) has half a second, whatever its own limit"""
+        def slow():
+            with connection.cursor() as cursor:
+                cursor.execute('SELECT pg_sleep(1)')
+        done, _ = quick_answer(lambda: fhir_search.within_search_timeout(slow), 50)
+        self.assertFalse(done)
+        self.assertEqual(fhir_search.within_search_timeout(lambda: 'answered'), 'answered')
 
     def test_the_timeout_bounds_the_search_as_a_whole(self):
         """Each query may take only the time the search has left, so queries that fit alone can still add up past it."""
