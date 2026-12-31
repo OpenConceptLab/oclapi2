@@ -41,6 +41,7 @@ from urllib.parse import quote_plus
 
 from django.db.models import Case, Exists, OuterRef, Q, Subquery, Value, When
 from django.db.models.functions import Coalesce
+from django.db.models.lookups import IsNull
 
 from core.collections.models import Collection, ConceptMembership, Expansion
 from core.common.constants import HEAD
@@ -60,7 +61,6 @@ from core.url_registry.models import URLRegistry
 REPO_TYPES = {'CodeSystem': Source, 'ConceptMap': Source, 'ValueSet': Collection}
 REPO_PATHS = REPOSITORY_KINDS
 PUBLIC_ACCESS = BaseModel.PUBLIC_ACCESS_VALUES  # what public_can_view reads as public, as stored
-ROWS_CHECKED = 1000  # the most rows of an expansion that FhirResolver.shown_members has checked one by one
 # a HEAD served_repositories reads: what the resolver's pick and a CodeSystem's identifier depend on
 ServedHead = namedtuple(
     'ServedHead', 'id mnemonic organization_id user_id canonical_url uri organization_uri user_uri')
@@ -412,24 +412,14 @@ class FhirResolver:
             Exists(held.filter(Exists(shown.filter(id=OuterRef('source_id'))))) |
             ~Exists(held.filter(source__is_active=True)))
 
-    def shown_members(self, expansion_id):
+    def shown_members(self, shown):
         """
-        shown_concepts, for statements over a whole expansion's concepts. Row by row, in one process, it takes the
-        largest ones past the time an answer has, so in an expansion of more than ROWS_CHECKED rows the same rows are
-        found with joins, which run in parallel: their code system is shown, and they aren't among the expansion's rows
-        that active versions hold and none of them is shown. In a smaller one that is no faster, and Postgres nests the
-        joins without end where it has recorded the tables as empty (a test's are, once autovacuum passes: its rows are
-        in an open transaction).
+        shown_concepts, for statements over a whole expansion's concepts: `shown` are the ids of the active versions
+        the base shows the caller (viewable_rows), read once rather than checked again for each concept. Each concept's
+        links are looked up by their index (first_held), however many concepts Postgres takes a table to hold.
         """
-        if Expansion.concepts.through.objects.filter(
-                expansion_id=expansion_id)[:ROWS_CHECKED + 1].count() <= ROWS_CHECKED:
-            return self.shown_concepts()
-        shown = self.viewable_rows(Source).filter(is_active=True)
-        held = Source.concepts.through.objects.filter(concept_id=OuterRef('id'))
-        hidden = Concept.objects.filter(
-            Exists(held.filter(source__is_active=True)),
-            ~Exists(held.filter(Exists(shown.filter(id=OuterRef('source_id'))))), expansion_set=expansion_id)
-        return Exists(shown.filter(id=OuterRef('parent_id'))) & ~Exists(hidden.filter(id=OuterRef('id')))
+        return Q(parent_id__in=shown) & (
+            Q(IsNull(first_held(source_id__in=shown), False)) | Q(IsNull(first_held(source__is_active=True), True)))
 
     def selected_shown(self, concept, expansion):
         """
@@ -563,6 +553,16 @@ class FhirResolver:
             if identifier:
                 served.append((identifier, held(url, head) if identifier == url else rows))
         return served
+
+
+def first_held(newest=False, **links):
+    """
+    The id of a version (the newest, or any) that holds the concept `id` by a link meeting `links`, as a condition on a
+    concept row; null without one. A subquery of one row can't become a join, which Postgres may choose to read all
+    links for: it misjudges how many versions hold a concept (OpenConceptLab/ocl_issues#3184).
+    """
+    held = Concept.sources.through.objects.filter(concept_id=OuterRef('id'), **links)
+    return Subquery((held.order_by('-source_id') if newest else held).values('source_id')[:1])
 
 
 def path_version(url):
