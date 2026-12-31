@@ -21,10 +21,13 @@ version the request names. core.fhir.adapters.r4 writes the answer as R4 Paramet
   not-found, a code it doesn't hold a 404 (tx-issue-type invalid-code).
 - Cost: a fixed number of queries whatever the size of the code system: resolution, the concept, its names, and as
   asked for, its descriptions, and its parents and children ($cascade's step, a probe and two queries each; more than
-  FHIR_LOOKUP_RELATED_LIMIT of either is too costly, a 422), the properties within FHIR_SEARCH_TIMEOUT_MS.
+  FHIR_LOOKUP_RELATED_LIMIT of either is too costly, a 422), all within FHIR_TX_TIME_LIMIT_MS.
 - A type-level request that carries terminology resources (tx-resource) is the request-scoped engine's
   (core.fhir.engine.lookup), which hands back to this path a code system OCL stores that it has no provider for.
 """
+import time
+
+from django.conf import settings
 from rest_framework import status
 
 from core.common.fhir_helpers import language_key
@@ -70,7 +73,8 @@ def lookup(parameters, resolver, instance_id=None):
     engine.refuse_supplements_on_stored(parameters)
     return within_search_timeout(
         lambda: stored_lookup(parameters, resolver, instance_id),
-        PROPERTIES_TOO_COSTLY if parameters.texts('property') else LOOKUP_TOO_COSTLY)
+        PROPERTIES_TOO_COSTLY if parameters.texts('property') else LOOKUP_TOO_COSTLY,
+        deadline=engine.deadline_from(time.monotonic(), settings.FHIR_TX_TIME_LIMIT_MS))
 
 
 def stored_lookup(parameters, resolver, instance_id):  # pylint: disable=too-many-locals

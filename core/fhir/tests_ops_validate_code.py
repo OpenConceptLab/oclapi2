@@ -648,7 +648,7 @@ class ValidateCodeWithRegistryTest(ValidateCodeCases, OCLTestCase):
 
 
 class StoredCodeTimeoutTest(OCLAPITransactionTestCase):
-    """The statements of a stored $lookup and $validate-code are bounded as a search's are (422 too-costly)."""
+    """A stored $lookup's and $validate-code's statements are bounded as those on carried content are (422)."""
 
     def setUp(self):
         super().setUp()
@@ -674,7 +674,7 @@ class StoredCodeTimeoutTest(OCLAPITransactionTestCase):
         return [(response.status_code, response.json()['issue'][0]['details']['text']) for response in responses]
 
     def test_a_cancelled_statement_is_too_costly(self):
-        with override_settings(FHIR_SEARCH_TIMEOUT_MS=50):
+        with override_settings(FHIR_TX_TIME_LIMIT_MS=50):
             self.assertEqual(
                 self.statuses(lookup=True), [(422, VALIDATION_TOO_COSTLY)] * 2 + [(422, LOOKUP_TOO_COSTLY)])
 

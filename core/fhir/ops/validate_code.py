@@ -29,7 +29,7 @@ valid, with what OCL knows about it. core.fhir.adapters.r4 writes the answer as 
   for each); at the instance level, or while FHIR_WORKSPACE_TOGGLE is off, it's refused. Every other request is
   answered here, as before.
 - Cost: a fixed number of queries whatever the size of the code system or value set, in at most
-  FHIR_SEARCH_TIMEOUT_MS of database time (and by its batch's deadline).
+  FHIR_TX_TIME_LIMIT_MS, as for carried content (and by its batch's deadline): the first after a deploy reads from disk.
 """
 import time
 
@@ -185,10 +185,10 @@ def value_set_taken(parameters, resolver):
 
 
 def in_time(validate, parameters, resolver, instance_id):
-    """The stored path's answer, within the time a stored operation has, and its batch's."""
+    """The stored path's answer, within the time an operation on carried content has, and its batch's."""
     return within_search_timeout(
         lambda: validate(parameters, resolver, instance_id), VALIDATION_TOO_COSTLY,
-        deadline=engine.deadline_from(time.monotonic(), settings.FHIR_SEARCH_TIMEOUT_MS))
+        deadline=engine.deadline_from(time.monotonic(), settings.FHIR_TX_TIME_LIMIT_MS))
 
 
 def validate_code_system(parameters, resolver, instance_id=None):
