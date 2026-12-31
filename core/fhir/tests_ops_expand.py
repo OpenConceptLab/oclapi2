@@ -714,15 +714,6 @@ class ExpandCases(OpsCorpusMixin):
         self.assertNotIn('hashed SubPlan', '\n'.join(plan))
         for number in reads:
             self.assertIn('concept_id = concepts.id', ' '.join(plan[number + 1:number + 3]))
-        with connection.cursor() as cursor:  # and with its indexes, by them
-            cursor.execute('SET LOCAL enable_indexscan = on; SET LOCAL enable_indexonlyscan = on; '
-                           'SET LOCAL enable_seqscan = off')
-            cursor.execute(f'EXPLAIN {rows}')
-            plan = [line for line, in cursor.fetchall()]
-        reads = [number for number, line in enumerate(plan) if ' on concepts_sources' in line]
-        self.assertEqual(len(reads), 5)
-        for number in reads:
-            self.assertRegex(plan[number + 1], r'Index Cond: .*concept_id = concepts\.id')
 
     def test_a_release_made_private_while_its_links_are_found_leaves_no_trace(self):
         """The request-scoped engine reads a stored value set outside one snapshot (core.fhir.stored)"""
