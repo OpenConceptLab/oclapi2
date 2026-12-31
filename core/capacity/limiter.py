@@ -648,7 +648,7 @@ class FhirGate(CapacityGate):
             pipeline = RedisLanes.get_client().pipeline()
             pipeline.zremrangebyscore(self.waiting_key, '-inf', time.time())
             pipeline.zadd(self.waiting_key, {str(self.request.user.id): time.time() + seconds})
-            pipeline.expire(self.waiting_key, seconds)
+            pipeline.expire(self.waiting_key, 3600)  # (longer than any one caller's time)
             pipeline.execute()
         self.ask_redis(keep)
 

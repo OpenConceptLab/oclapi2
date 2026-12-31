@@ -200,6 +200,7 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
         gate = FhirGate(self.request(first))
         until = self.redis.zscore(gate.waiting_key, first.id)
         self.assertTrue(15 < until - time.time() <= 20)
+        self.assertGreater(self.redis.ttl(gate.waiting_key), 300)  # whatever the wait of the one refused last
         self.run_heavy(later)
         self.assertEqual(self.redis.zscore(gate.waiting_key, first.id), until)
         self.redis.zadd(gate.waiting_key, {first.id: time.time() - 1})
