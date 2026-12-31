@@ -9,6 +9,7 @@ TRANSLATION_TOO_COSTLY = ('The translation would take too long to answer. Narrow
 CODE_SYSTEMS_TOO_COSTLY = 'The list of code systems would take too long to answer.'
 LOOKUP_TOO_COSTLY = ('The properties asked for would take too long to answer. Ask for fewer, or without parent and '
                      'child.')
+VALIDATION_TOO_COSTLY = 'The code would take too long to validate.'
 SUBSUMPTION_TOO_COSTLY = ('The subsumption test would take too long to answer: the codes have more ancestors than '
                           'this server walks.')
 

@@ -8,21 +8,26 @@ caller isn't shown answers as missing; a fixed number of queries; a CodeableConc
 request-scoped engine. OpenConceptLab/ocl_online#451, OpenConceptLab/ocl_online#452.
 """
 import re
+import time
+from unittest.mock import patch
 
 from django.db import connection
+from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 
 from core.collections.models import Collection, ConceptMembership, Expansion
 from core.collections.tests.factories import ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE
-from core.common.tests import OCLTestCase
+from core.common.tests import OCLAPITransactionTestCase, OCLTestCase
 from core.concepts.tests.factories import ConceptFactory
+from core.fhir.engine.operations import BATCH_DEADLINE
 from core.fhir.outcomes import MESSAGE_ID_EXTENSION
 from core.fhir.tests_ops_lookup import (
     OpsCorpusMixin, name, CIEL, ICD10, HIV, REST, UNKNOWN, FEVERS, SHARED)
 from core.fhir.tests_search import source, collection
 from core.orgs.tests.factories import OrganizationFactory
 from core.url_registry.factories import GlobalURLRegistryFactory
+from core.url_registry.tests_resolution import set_registry_toggle
 
 DRAFT_ONLY = 'http://example.org/fhir/CodeSystem/head-only'
 GONE = 'http://example.org/fhir/CodeSystem/gone'
@@ -638,3 +643,37 @@ class ValidateCodeWithoutRegistryTest(ValidateCodeCases, OCLTestCase):
 
 class ValidateCodeWithRegistryTest(ValidateCodeCases, OCLTestCase):
     registry = True
+
+
+class StoredCodeTimeoutTest(OCLAPITransactionTestCase):
+    """The statements of a stored $lookup and $validate-code are bounded as a search's are (422 too-costly)."""
+
+    def setUp(self):
+        super().setUp()
+        set_registry_toggle(False)
+        org = OrganizationFactory(mnemonic='CIEL')
+        source(org, 'CIEL', canonical_url=CIEL)
+        source(org, 'CIEL', 'v1', released=True, canonical_url=CIEL)
+
+    def statuses(self):
+        def slow(*_):
+            with connection.cursor() as cursor:
+                cursor.execute('SELECT pg_sleep(1)')
+
+        with patch('core.fhir.ops.lookup.find_concept', slow), \
+                patch('core.fhir.ops.validate_code.find_concept', slow), \
+                patch('core.fhir.ops.validate_code.member', slow), \
+                patch('core.fhir.ops.validate_code.value_set_version'):
+            responses = [
+                self.client.get('/fhir/CodeSystem/$lookup', {'system': CIEL, 'code': '1'}),
+                self.client.get('/fhir/CodeSystem/$validate-code', {'url': CIEL, 'code': '1'}),
+                self.client.get('/orgs/CIEL/ValueSet/any/$validate-code', {'system': CIEL, 'code': '1'})]
+        return [(response.status_code, response.json()['issue'][0]['code']) for response in responses]
+
+    def test_a_cancelled_statement_is_too_costly(self):
+        with override_settings(FHIR_SEARCH_TIMEOUT_MS=50):
+            self.assertEqual(self.statuses(), [(422, 'too-costly')] * 3)
+
+        token = BATCH_DEADLINE.set(time.monotonic() + 0.05)  # a validation in a batch ends by the batch's deadline
+        self.addCleanup(BATCH_DEADLINE.reset, token)
+        self.assertEqual(self.statuses()[1:], [(422, 'too-costly')] * 2)

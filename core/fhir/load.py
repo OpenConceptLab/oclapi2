@@ -9,6 +9,7 @@ the API keeps workers free (OpenConceptLab/ocl_online#1009). It depends on load 
   full time; else it's a 429 that says when to try again (outcomes.BusyError).
 - Until then, when no slot is free: that caller's requests are answered so at once, and of the others' only one at a
   time gets its quick run on that task. So however many heavy ones come, a worker stays free for the rest of the API.
+- A caller may have every slot, but one less while another waits for one (FhirGate.get_lanes).
 
 within_capacity() bounds the quick run by a deadline (DEADLINE) that every time limit of FHIR's reads
 (deadline_in): a limit ends when it would, or at that deadline if it's earlier.

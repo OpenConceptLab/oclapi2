@@ -35,7 +35,7 @@ DEFAULTS = {
     'fhir': {  # FHIR's operations and searches (core.fhir.load), whoever sends them; the settings above aren't theirs
         'mode': MODE_ENFORCE,
         'per_task': 2,  # on each API task: half its workers
-        'quick_ms': 500,  # how long one may run when they're all taken
+        'quick_ms': 2000,  # how long one may run when they're all taken: an ordinary one takes 0.5 to 2 s
     },
     'lease_seconds': 60,  # a call's lease expires this long after its last renewal, so a dead worker's frees
     'renew_seconds': 20,

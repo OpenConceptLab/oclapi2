@@ -114,7 +114,7 @@ class CapacityConfigTest(OCLTestCase):
         self.assertEqual(defaults['tiers'], {'staff': 4, 'core': 4, 'early_access': 3, 'preview': 2})
         self.assertEqual(defaults['per_user'], {'staff': 4, 'core': 3, 'early_access': 2, 'preview': 1})
         self.assertEqual(defaults['reserve_single_row'], 1)
-        self.assertEqual(defaults['fhir'], {'mode': 'enforce', 'per_task': 2, 'quick_ms': 500})
+        self.assertEqual(defaults['fhir'], {'mode': 'enforce', 'per_task': 2, 'quick_ms': 2000})
 
     def test_default_mode_comes_from_settings(self):
         with override_settings(CAPACITY_LIMIT_MODE='off'):
@@ -784,6 +784,7 @@ class CapacityGateTest(CapacityTestMixin, OCLTestCase):
             'in_flight': 2, 'limit': 3, 'task_in_flight': 2, 'task_limit': 2, 'es2_knn_in_flight': 2,
             'es2_knn_limit': 3, 'tier_in_flight': 2, 'tier_limit': 2, 'user_in_flight': 2, 'user_limit': 1,
             'fhir_task_in_flight': None, 'fhir_task_limit': None,
+            'fhir_user_in_flight': None, 'fhir_user_limit': None,
             'suggested': 1, 'retry_after': 5, 'lease_lost': None, 'error': None, 'task': get_task_id(),
             'request_source': 'automatch', 'algorithm_id': 'ocl-semantic', 'automatch_run_id': '77',
         })

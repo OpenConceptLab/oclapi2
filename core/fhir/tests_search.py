@@ -1289,7 +1289,7 @@ class SearchTimeoutTest(TransactionTestCase):
             self.assertEqual(cursor.fetchone()[0], '0')
 
     def test_a_deadline_set_for_the_request_cuts_the_timeout_short(self):
-        """A request without a slot of FHIR's lane (core.fhir.load) has half a second, whatever its own limit"""
+        """A request without a slot of FHIR's lane (core.fhir.load) has `quick_ms`, whatever its own limit"""
         def timeout():
             with connection.cursor() as cursor:
                 cursor.execute("SELECT setting::int FROM pg_settings WHERE name = 'statement_timeout'")

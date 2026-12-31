@@ -28,8 +28,12 @@ valid, with what OCL knows about it. core.fhir.adapters.r4 writes the answer as 
   several codings is the engine's too, at the type level, by the IG's rules for one (which coding decides, the issues
   for each); at the instance level, or while FHIR_WORKSPACE_TOGGLE is off, it's refused. Every other request is
   answered here, as before.
-- Cost: a fixed number of queries whatever the size of the code system or value set.
+- Cost: a fixed number of queries whatever the size of the code system or value set, in at most
+  FHIR_SEARCH_TIMEOUT_MS of database time (and by its batch's deadline).
 """
+import time
+
+from django.conf import settings
 from django.db.models import Case, Exists, IntegerField, OuterRef, Q, Value, When
 from rest_framework import status
 
@@ -39,6 +43,7 @@ from core.common.constants import HEAD
 from core.common.fhir_helpers import to_ocl_path
 from core.concepts.models import Concept
 from core.fhir import outcomes
+from core.fhir.constants import VALIDATION_TOO_COSTLY
 from core.fhir.engine import messages, operations as engine, validate as engine_validate
 from core.fhir.engine.context import StoredRepository
 from core.fhir.engine.designations import INACTIVE as INACTIVE_STATUSES, designation_status
@@ -47,6 +52,7 @@ from core.fhir.ops.concepts import (
     listed_entry, mismatch, system_of)
 from core.fhir.ops.lookup import code_system_version
 from core.fhir.resolve import UnresolvedError
+from core.fhir.search import within_search_timeout
 from core.sources.models import Source
 
 UNKNOWN_CODE_SYSTEM = 'x-caused-by-unknown-system'  # how CodeSystem $validate-code names an unknown system
@@ -178,6 +184,13 @@ def value_set_taken(parameters, resolver):
     return engine.takes(parameters, resolver, 'CodeSystem', engine.coding_systems(parameters))
 
 
+def in_time(validate, parameters, resolver, instance_id):
+    """The stored path's answer, within the time a stored operation has, and its batch's."""
+    return within_search_timeout(
+        lambda: validate(parameters, resolver, instance_id), VALIDATION_TOO_COSTLY,
+        deadline=engine.deadline_from(time.monotonic(), settings.FHIR_SEARCH_TIMEOUT_MS))
+
+
 def validate_code_system(parameters, resolver, instance_id=None):
     """Validate a code in its system; resolve the system before requiring a code."""
     targets = [parameters.get('url')] if parameters.get('url') else engine.coding_systems(parameters)
@@ -189,6 +202,10 @@ def validate_code_system(parameters, resolver, instance_id=None):
             return engine_answer
         parameters = engine.for_stored_path(parameters, engine_answer, 'version')
     engine.refuse_supplements_on_stored(parameters)
+    return in_time(validate_in_stored_code_system, parameters, resolver, instance_id)
+
+
+def validate_in_stored_code_system(parameters, resolver, instance_id):
     coding = coded_input(parameters, 'url', 'version')
     # the code system validated against: the instance, else url and version, else the coding's
     target = coding._replace(
@@ -328,6 +345,10 @@ def validate_value_set(parameters, resolver, instance_id=None):
             return engine_answer
         parameters = engine.for_stored_path(parameters, engine_answer, 'valueSetVersion')
     engine.refuse_supplements_on_stored(parameters)
+    return in_time(validate_in_stored_value_set, parameters, resolver, instance_id)
+
+
+def validate_in_stored_value_set(parameters, resolver, instance_id):
     coding = coded_input(parameters, 'system', 'systemVersion')
     coding.require('code', 'A code to validate is required.')
     coding.require('system', 'system is required with a code: the code system the code is from.')

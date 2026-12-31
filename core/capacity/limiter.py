@@ -35,8 +35,8 @@ from rest_framework.response import Response
 from core.capacity.config import get_config
 from core.capacity.constants import (
     TIERS, DEFAULT_TIER, MODE_OFF, MODE_ENFORCE, ENFORCE_FOR_ALL, CAPACITY_AWARE_METADATA_KEY, TIER_STAFF,
-    LANE_API_HEAVY, LANE_API_HEAVY_TASK, LANE_ES2_KNN, LANE_TIER, LANE_USER, LANE_FHIR_TASK, FHIR_WAIT,
-    FHIR_BUSY, FHIR_TURN,
+    LANE_API_HEAVY, LANE_API_HEAVY_TASK, LANE_ES2_KNN, LANE_TIER, LANE_USER, LANE_FHIR_TASK, LANE_FHIR_USER, FHIR_WAIT,
+    FHIR_BUSY, FHIR_TURN, FHIR_WAITING,
     DECISION_ADMITTED, DECISION_SHADOW_REFUSED, DECISION_REFUSED, DECISION_UNAVAILABLE, ENDPOINT_MATCH,
     HEADER_DECISION, HEADER_LIMIT, HEADER_IN_FLIGHT, HEADER_TIER, HEADER_TIER_LIMIT, HEADER_TIER_IN_FLIGHT,
     HEADER_SUGGESTED_CONCURRENCY, CAPACITY_EXCEEDED_ERROR_CODE, LOG_EVENT, REDIS_KEY_PREFIX)
@@ -538,6 +538,7 @@ class CapacityGate:
             **lane_fields(LANE_TIER, 'tier_'),
             **lane_fields(LANE_USER, 'user_'),
             **lane_fields(LANE_FHIR_TASK, 'fhir_task_'),
+            **lane_fields(LANE_FHIR_USER, 'fhir_user_'),
             'suggested': self.get_suggested_concurrency(),
             'retry_after': self.retry_after,
             'held_ms': int((self.released_at - self.started_at) * 1000) if self.holding else None,
@@ -580,6 +581,11 @@ class FhirGate(CapacityGate):
         return lane_key(FHIR_BUSY, get_task_id())
 
     @property
+    def waiting_key(self):
+        """The callers this task told to wait lately"""
+        return lane_key(FHIR_WAITING, get_task_id())
+
+    @property
     def turn_key(self):
         """Held by the one request that runs without a slot on this task while it's busy"""
         return lane_key(FHIR_TURN, get_task_id())
@@ -591,7 +597,14 @@ class FhirGate(CapacityGate):
         return self.mode == MODE_ENFORCE
 
     def get_lanes(self):
-        return [(LANE_FHIR_TASK, lane_key(LANE_FHIR_TASK, get_task_id()), self.config['fhir']['per_task'])]
+        """The task's slots, and this caller's: all of them, but one less while another caller waits for one. So no
+        one keeps the others out, and one who's alone isn't held back. Those not signed in count as one caller."""
+        per_task, caller = self.config['fhir']['per_task'], str(self.request.user.id)
+        waiting = self.ask_redis(lambda: RedisLanes.get_client().smembers(self.waiting_key), ())
+        others = {member.decode() if isinstance(member, bytes) else member for member in waiting} - {caller}
+        return [(LANE_FHIR_TASK, lane_key(LANE_FHIR_TASK, get_task_id()), per_task),
+                (LANE_FHIR_USER, lane_key(LANE_FHIR_USER, get_task_id(), caller),
+                 max(per_task - 1, 1) if others else per_task)]
 
     def get_suggested_concurrency(self):
         return None
@@ -607,7 +620,7 @@ class FhirGate(CapacityGate):
                 return False
             if client.exists(self.busy_key, self.turn_key):  # (a turn can outlast the busy time)
                 # (a turn outlasts any quick run, and ends by itself if its worker dies)
-                self.has_turn = bool(client.set(self.turn_key, self.token, px=10 * self.quick_ms + 1, nx=True))
+                self.has_turn = bool(client.set(self.turn_key, self.token, px=3 * self.quick_ms + 1, nx=True))
                 return self.has_turn
             return True
         return self.ask_redis(ask, True)
@@ -624,6 +637,8 @@ class FhirGate(CapacityGate):
             if self.wait_key:
                 client.set(self.wait_key, 1, ex=self.retry_after, nx=True)
             client.set(self.busy_key, 1, ex=self.retry_after)
+            client.sadd(self.waiting_key, str(self.request.user.id))
+            client.expire(self.waiting_key, 2 * self.retry_after + 10)  # (until a long one ends, and it's back)
         self.ask_redis(tell)
 
     def ask_redis(self, operation, default=None):

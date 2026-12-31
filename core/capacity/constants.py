@@ -25,7 +25,9 @@ LANE_ES2_KNN = 'es2_knn'  # semantic $match calls, which run kNN searches in Ela
 LANE_TIER = 'tier'  # the calls of every user in this tier
 LANE_USER = 'user'  # this user's calls
 LANE_FHIR_TASK = 'fhir_task'  # FHIR operations and searches on this API task; no other lane counts them
-LANES = (LANE_API_HEAVY, LANE_API_HEAVY_TASK, LANE_ES2_KNN, LANE_TIER, LANE_USER, LANE_FHIR_TASK)
+LANE_FHIR_USER = 'fhir_user'  # those of one caller
+LANES = (LANE_API_HEAVY, LANE_API_HEAVY_TASK, LANE_ES2_KNN, LANE_TIER, LANE_USER, LANE_FHIR_TASK,
+         LANE_FHIR_USER)
 
 DECISION_ADMITTED = 'admitted'
 DECISION_SHADOW_REFUSED = 'shadow-refused'  # a lane was full; enforce mode would have refused it
@@ -57,6 +59,7 @@ REDIS_KEY_PREFIX = 'ocl:capacity'
 # Keys beside the FHIR lane (core.capacity.limiter.FhirGate)
 FHIR_WAIT = 'fhir_wait'  # a caller told to wait
 FHIR_BUSY = 'fhir_busy'  # an API task that told one to
+FHIR_WAITING = 'fhir_waiting'  # the callers it told to, for whom it keeps a slot
 FHIR_TURN = 'fhir_turn'  # the request running without a slot on a busy task
 
 SOURCE_API = 'api'

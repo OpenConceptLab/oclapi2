@@ -60,7 +60,7 @@ def designations_asked(concept, wanted):
     return [item for item in designations(concept) if language_key(item['language']) in languages]
 
 
-def lookup(parameters, resolver, instance_id=None):  # pylint: disable=too-many-locals
+def lookup(parameters, resolver, instance_id=None):
     """$lookup for the resolver's base and caller, optionally on an instance; the engine's for a request that carries
     terminology resources, unless it hands the request back."""
     if not instance_id and engine.takes(parameters, resolver, 'CodeSystem', engine.coding_systems(parameters)):
@@ -68,6 +68,10 @@ def lookup(parameters, resolver, instance_id=None):  # pylint: disable=too-many-
         if not isinstance(engine_answer, StoredRepository):
             return engine_answer
     engine.refuse_supplements_on_stored(parameters)
+    return within_search_timeout(lambda: stored_lookup(parameters, resolver, instance_id), LOOKUP_TOO_COSTLY)
+
+
+def stored_lookup(parameters, resolver, instance_id):  # pylint: disable=too-many-locals
     coding = coded_input(parameters, 'system', 'version')
     target = coding._replace(version=parameters.text('version') or coding.version)
     code = coding.require('code', '$lookup needs the code to look up.')
@@ -94,9 +98,8 @@ def lookup(parameters, resolver, instance_id=None):  # pylint: disable=too-many-
 
     if wanted is None:
         properties = [{'code': 'inactive', 'valueBoolean': bool(concept.retired)}]
-    else:  # within the database time an operation may take, as the hierarchy is read
-        properties = within_search_timeout(lambda: property_values(
-            concept, version, None if ALL_PROPERTIES in wanted else wanted, related), LOOKUP_TOO_COSTLY)
+    else:
+        properties = property_values(concept, version, None if ALL_PROPERTIES in wanted else wanted, related)
     return {
         'name': version.name, 'version': version.version,
         'display': display_of(concept, language) or fhir_code(concept.mnemonic),

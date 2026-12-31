@@ -177,6 +177,28 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
         self.assertIsInstance(self.run_heavy(AnonymousUser())[0], outcomes.BusyError)
         self.assertEqual(load.within_capacity(self.request(AnonymousUser()), lambda: 'answered'), 'answered')
 
+    def test_one_caller_does_not_keep_every_slot_while_another_waits(self):
+        def acquire(user):
+            self.gates.append(FhirGate(self.request(user)).acquire())
+            return self.gates[-1]
+        another, held = UserProfileFactory(), [acquire(self.user), acquire(self.user)]
+        self.assertFalse(held[0].refused or held[1].refused)  # alone, it may have them all
+        self.assertIsInstance(self.run_heavy(another)[0], outcomes.BusyError)
+        held[0].release()
+        refused = acquire(self.user)
+        self.assertEqual((refused.refused, refused.scope), (True, 'fhir_user'))
+        self.assertFalse(acquire(another).refused)
+        held[1].release()
+        self.assertFalse(acquire(self.user).refused)  # its one
+
+    def test_callers_who_are_not_signed_in_count_as_one_for_the_slots(self):
+        held = [FhirGate(self.request(AnonymousUser())).acquire() for _ in range(2)]
+        self.gates += held
+        self.run_heavy()
+        held[0].release()
+        self.assertTrue(FhirGate(self.request(AnonymousUser())).acquire().refused)
+        self.assertEqual(load.within_capacity(self.request(), lambda: 'answered'), 'answered')
+
     def test_with_no_quick_time_none_runs_without_a_slot(self):
         self.fill()
         self.configure(fhir={'quick_ms': 0})
