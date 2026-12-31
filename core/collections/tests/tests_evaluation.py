@@ -723,7 +723,7 @@ class OwnerEvaluatesReferencesTest(OCLTestCase):
                 self.reference(collection, self.other, valueset=[value_set.uri], created_by=self.other_member)
                 self.assertEqual(self.build(collection)[0], members)
 
-    @patch('core.collections.models.batch_index_resources')
+    @patch('core.common.models.batch_index_resources')
     @patch('core.common.tasks.export_collection')
     def test_a_release_auto_expanded_evaluates_its_references_as_its_owner_not_head_s_saved_results(self, *_):
         """A release copies HEAD's references with what each found when it was evaluated as its creator, but its
@@ -996,7 +996,7 @@ class CodeReferenceBatchTest(OCLTestCase):
         with transaction.atomic(), (nullcontext() if batched else one_at_a_time), \
                 patch.object(Expansion, 'index_resources') as index_resources, \
                 patch.object(Expansion, 'full_index_resources'), \
-                patch('core.collections.models.batch_index_resources') as index_excluded:
+                patch('core.common.models.batch_index_resources') as index_excluded:
             expansion = Expansion.objects.get(id=self.expansion.id)
             expansion.parameters = parameters or {}
             references = list(self.collection.references.order_by('id'))
@@ -1074,12 +1074,13 @@ class CodeReferenceBatchTest(OCLTestCase):
 
     @override_settings(TEST_MODE=False)
     def test_an_indexed_build_queues_what_its_code_exclusions_removed(self):
-        with patch('core.collections.models.batch_index_resources') as task, \
+        with patch('core.common.models.batch_index_resources') as task, \
                 patch.object(Expansion, 'index_resources'), patch.object(Expansion, 'full_index_resources'):
             task.apply_async.side_effect = lambda args, **kwargs: json.dumps(args)  # as Celery sends it
-            Expansion.objects.get(id=self.expansion.id).add_references(
-                list(self.collection.references.order_by('id')), index=True, is_adding_all=True,
-                force_reevaluate=True)
+            with self.captureOnCommitCallbacks(execute=True):
+                Expansion.objects.get(id=self.expansion.id).add_references(
+                    list(self.collection.references.order_by('id')), index=True, is_adding_all=True,
+                    force_reevaluate=True)
         queued = [call.args[0] for call in task.apply_async.call_args_list]
         self.assertIn('concept', [resource for resource, _ in queued])
         self.assertTrue(all(isinstance(filters['id__in'], list) for _, filters in queued))

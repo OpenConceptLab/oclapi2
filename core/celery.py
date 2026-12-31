@@ -41,6 +41,10 @@ app.conf.CELERYBEAT_SCHEDULE = {
         'task': 'core.common.tasks.expire_stale_auto_match_runs',
         'schedule': timedelta(hours=1),
     },
+    'redrive-failed-index-tasks': {
+        'task': 'core.common.tasks.redrive_failed_index_tasks',
+        'schedule': timedelta(minutes=15),
+    },
     'rerun-indexing-job': {
         'task': 'core.common.tasks.rerun_indexing_job',
         'schedule': timedelta(minutes=15),

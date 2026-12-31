@@ -494,7 +494,7 @@ class RemovalTest(EditsTestMixin, OCLTestCase):
 
     @patch('core.collections.models.Expansion.is_health_on', Mock(return_value=False))
     @patch('core.collections.models.Collection.update_children_counts', Mock())
-    @patch('core.collections.models.batch_index_resources', Mock())
+    @patch('core.common.models.batch_index_resources', Mock())
     @patch('core.collections.models.readd_references_to_expansion_on_references_removal')
     def test_its_task(self, readd):
         """It's given what they selected, whether or not versions are kept apart, and runs after the commit"""

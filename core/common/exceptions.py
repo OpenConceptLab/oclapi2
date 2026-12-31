@@ -87,12 +87,14 @@ class BatchIndexingError(Exception):
     """
     Raised once a batched ES indexing run has attempted every batch and one or more failed (ocl_online#241).
     `summary` holds the run's counts; `rejected` is True if ES was still refusing writes (429 / read-only index)
-    after the retries, when falling back to a heavier reindex would only fail the same way.
+    after the retries, when falling back to a heavier reindex would only fail the same way. `transient` is True if
+    every failed batch failed for a reason that can pass (BatchIndexRun.is_transient), so the run is worth retrying.
     """
-    def __init__(self, message, summary=None, rejected=False):
+    def __init__(self, message, summary=None, rejected=False, transient=False):
         super().__init__(message)
         self.summary = summary
         self.rejected = rejected
+        self.transient = transient
 
 
 class UnpaginatedListLimitReached(APIException):

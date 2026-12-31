@@ -29,9 +29,9 @@ def propagate_owner_status(sender, instance=None, created=False, update_fields=N
         updated_collections += instance.collection_set.exclude(
             is_active=instance.is_active).update(is_active=instance.is_active)
 
+        # indexed once committed, as committed
         if updated_sources:
-            from core.sources.documents import SourceDocument
-            instance.batch_index(instance.source_set, SourceDocument, True)
+            instance.queue_index_resources('source', {'id__in': list(instance.source_set.values_list('id', flat=True))})
         if updated_collections:
-            from core.collections.documents import CollectionDocument
-            instance.batch_index(instance.collection_set, CollectionDocument, True)
+            instance.queue_index_resources(
+                'collection', {'id__in': list(instance.collection_set.values_list('id', flat=True))})
