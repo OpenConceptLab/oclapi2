@@ -2842,20 +2842,21 @@ class CollectionReference(models.Model):
         has them (core.sources.supplements.merge).
         """
         operator, value = filter_def['op'], filter_def['value']
-        selected = database_filters.DatabaseFilter(prop, operator, value, self, version, declared=declared).apply(
-            queryset)
+
+        def select(also=None):
+            return database_filters.DatabaseFilter(
+                prop, operator, value, self, version, declared=declared, also=also).apply(queryset)
         if not uses:
-            return selected
+            return select()
         excluding = operator == database_filters.OP_NOT_IN or (
             operator == database_filters.OP_EXISTS and value == 'false')
+        met = (operator, value)  # what a supplement's value meets for the concept to be selected, or left out
         if operator == database_filters.OP_NOT_IN:
-            operator = database_filters.OP_IN
+            met = (database_filters.OP_IN, value)
         elif excluding:
-            value = 'true'
-        by_code = self.supplemented_codes(prop, operator, value, uses, database_filters.codes_ignore_case(version))
-        if excluding:
-            return selected.exclude(by_code)
-        return queryset.filter(models.Q(id__in=selected.values('id')) | by_code)
+            met = (operator, 'true')
+        by_code = self.supplemented_codes(prop, *met, uses, database_filters.codes_ignore_case(version))
+        return select().exclude(by_code) if excluding else select(also=by_code)
 
     def supplemented_codes(self, prop, operator, value, uses, ignore_case):  # pylint: disable=too-many-arguments
         """A Q for the concepts whose code a supplement in use (`uses`) gives a value that meets the filter entry:

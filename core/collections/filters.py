@@ -197,11 +197,15 @@ class DatabaseFilter:
     One filter entry on concepts. apply(queryset) narrows the queryset to the concepts it selects. `version` is the
     repo version the reference is evaluated in: hierarchy filters walk it, and its source says whether codes are
     case-sensitive. `declared`: the property is one the source declares, read as Concept.properties reads it, even
-    when OCL has a field of that name.
+    when OCL has a field of that name. `also`: a Q for concepts that =, in, exists true or regex on an extras value
+    selects as well, tested with the entry on each row: as an alternative to a subquery, PostgreSQL would read every
+    concept for it.
     """
 
-    def __init__(self, prop, op, value, reference, version, declared=False):  # pylint: disable=too-many-arguments
+    # pylint: disable-next=too-many-arguments
+    def __init__(self, prop, op, value, reference, version, declared=False, also=None):
         self.prop, self.op, self.value = prop, op, value
+        self.also = Q(pk__in=[]) if also is None else also
         self.reference, self.version = reference, version
         # extras.<key>, or a property the source declares: the extras key it's read from, and a field to fall back on
         self.extras_key = self.fallback_field = None
@@ -223,8 +227,8 @@ class DatabaseFilter:
             return self.apply_hierarchy(queryset)
         if self.op == OP_REGEX:
             matches = compile_regex(self.value).fullmatch
-            return queryset.filter(id__in=[
-                concept_id for concept_id, texts in self.read_texts(queryset) if any(map(matches, texts))])
+            return queryset.filter(Q(id__in=[
+                concept_id for concept_id, texts in self.read_texts(queryset) if any(map(matches, texts))]) | self.also)
         if self.prop == DISPLAY and self.extras_key is None:
             return self.apply_display(queryset)
         return self.apply_match(queryset)
@@ -273,7 +277,7 @@ class DatabaseFilter:
             own = Q(pk__in=[])  # no value of its own
         if self.op == OP_NOT_IN or (self.op == OP_EXISTS and self.value == 'false'):
             return queryset.filter((~no_key & ~selected) | (no_key & ~own))
-        return queryset.filter(selected | (no_key & own))
+        return queryset.filter(selected | (no_key & own) | self.also)
 
     def key_criterion(self):
         """A Q for the concepts whose extras, an object, have the key (in Postgres a list's strings have it too)"""
