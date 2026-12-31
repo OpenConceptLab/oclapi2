@@ -3,6 +3,7 @@ import time
 from unittest.mock import patch
 
 import redis
+from django.contrib.auth.models import AnonymousUser
 from django.test import RequestFactory, override_settings
 
 from core.capacity.limiter import FhirGate, RedisLanes
@@ -52,7 +53,8 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
         self.assertIsInstance(error, outcomes.TooCostlyError)
         self.assertGreaterEqual(seconds, 0.1)
         self.assertEqual(self.lines(), [])  # no log line for one that found a slot
-        self.assertFalse(FhirGate(self.request()).acquire().refused)  # it gave its slot back
+        self.fill(1)
+        self.assertFalse(self.gates[-1].refused)  # it gave its slot back
 
     def test_a_quick_one_is_answered_with_every_slot_taken(self):
         self.fill()
@@ -119,6 +121,7 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
         self.assertEqual(load.within_capacity(self.request(), lambda: 'answered'), 'answered')
 
     def test_a_heavy_one_runs_again_when_a_slot_came_free(self):
+        """And its caller isn't told to wait"""
         gates, runs = self.fill(), []
 
         def answer():
@@ -130,6 +133,8 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
         self.assertEqual(load.within_capacity(self.request(), answer), 'answered')
         self.assertIsNotNone(runs[0])
         self.assertIsNone(runs[1])
+        self.fill(1)
+        self.assertEqual(load.within_capacity(self.request(), lambda: 'answered'), 'answered')
 
     def test_an_answer_after_the_quick_time_is_not_taken(self):
         """A batch answers the validations it had time for, and the rest as too costly"""
@@ -140,6 +145,33 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
             return 'a part'
         with self.assertRaises(outcomes.BusyError):
             load.within_capacity(self.request(), late)
+
+    def test_an_error_the_time_may_have_caused_is_not_its_answer(self):
+        self.fill()
+
+        def index_timed_out():
+            time.sleep(0.045)
+            raise outcomes.TooCostlyError()
+        with self.assertRaises(outcomes.BusyError):
+            load.within_capacity(self.request(), index_timed_out)
+
+    def test_a_turn_is_given_back_by_the_one_that_holds_it(self):
+        self.fill()
+        self.run_heavy(UserProfileFactory())
+        first, second, third = (FhirGate(self.request(UserProfileFactory())).acquire() for _ in range(3))
+        self.assertTrue(first.may_try())
+        self.assertFalse(second.may_try())
+        self.redis.delete(first.turn_key)  # it ran out
+        self.assertTrue(second.may_try())
+        first.end_try()
+        self.assertFalse(third.may_try())
+        second.end_try()
+        self.assertTrue(third.may_try())
+
+    def test_callers_who_are_not_signed_in_do_not_share_a_wait(self):
+        self.fill()
+        self.assertIsInstance(self.run_heavy(AnonymousUser())[0], outcomes.BusyError)
+        self.assertEqual(load.within_capacity(self.request(AnonymousUser()), lambda: 'answered'), 'answered')
 
     def test_staff_and_tiers_change_nothing(self):
         self.fill()
@@ -169,11 +201,25 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
 
 @override_settings(CAPACITY_TASK_ID='task-a')
 class FhirLoadViewsTest(FhirLoadTestMixin, OCLAPITestCase):
+    def test_a_second_run_has_its_own_resolver(self):
+        gates, resolvers = self.fill(), []
+
+        def search(view):
+            resolvers.append(view.get_fhir_resolver())
+            if len(resolvers) == 1:
+                gates[0].release()
+                heavy()
+            return {}
+        with patch('core.fhir.mixins.search_bundle', search):
+            self.client.get('/fhir/CodeSystem/', HTTP_AUTHORIZATION=f'Token {self.user.get_token()}')
+        self.assertEqual(len({id(resolver) for resolver in resolvers}), 2)
+
     def test_an_operation_and_a_search_answer_an_outcome_and_when_to_try_again(self):
         self.fill()
         for path, runs in (('/fhir/ValueSet/$expand?url=http://x.org/vs', 'core.value_sets.views.ValueSetExpandView'
                                                                          '.get_fhir_parameters'),
-                           ('/fhir/CodeSystem/', 'core.fhir.mixins.search_bundle')):
+                           ('/fhir/CodeSystem/', 'core.fhir.mixins.search_bundle'),
+                           ('/fhir/metadata?mode=terminology', 'core.fhir.capabilities.code_systems')):
             with self.subTest(path=path), patch(runs, side_effect=lambda *_: heavy()):
                 response = self.client.get(path, HTTP_AUTHORIZATION=f'Token {UserProfileFactory().get_token()}')
                 self.assertEqual(response.status_code, 429)

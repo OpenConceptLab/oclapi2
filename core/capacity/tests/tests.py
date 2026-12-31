@@ -174,7 +174,7 @@ class CapacityConfigTest(OCLTestCase):
         self.assertEqual(resolve(None), get_defaults())
         self.assertEqual(resolve({'es2_knn': 5, 'retired_setting': 1})['es2_knn'], 5)
         with self.assertLogs('oclapi', level='ERROR'):
-            self.assertEqual(resolve({'es2_knn': -1}), get_defaults())
+            self.assertEqual(resolve({'es2_knn': -1}), unconfirmed_defaults())
 
     def test_save_config_adds_a_version_with_its_history(self):
         user = UserProfileFactory()

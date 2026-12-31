@@ -40,34 +40,38 @@ def by_deadline(deadline):
 
 
 def quick_answer(answer, milliseconds):
-    """(whether answer() was done within the time, its answer). An answer that came later may be missing what there was
-    no time for (a batch's last validations), so it isn't one."""
-    deadline = time.monotonic() + milliseconds / 1000
+    """
+    (whether answer() was done within the time, its answer). An answer that came later may be missing what there was
+    no time for (a batch's last validations), so it isn't one; nor is an error in the last fifth of the time, which the
+    time may have caused: a search index gets a little less than what's left (core.fhir.mapping_index).
+    """
+    started = time.monotonic()
     try:
-        with by_deadline(deadline):
+        with by_deadline(started + milliseconds / 1000):
             result = answer()
     except outcomes.FhirError:
-        if time.monotonic() < deadline:
+        if time.monotonic() < started + 0.8 * milliseconds / 1000:
             raise
         return False, None
-    return time.monotonic() < deadline, result
+    return time.monotonic() < started + milliseconds / 1000, result
 
 
 def within_capacity(request, answer):
     """answer(), which only reads, as the FHIR lane lets it run: it may be called twice."""
     gate = FhirGate(request).acquire()
-    if gate.refused and gate.may_try():
-        failed = False
+    tried = gate.refused and gate.may_try()
+    if tried:
         try:
             done, result = quick_answer(answer, gate.quick_ms)
-            if done:
-                return result
-            failed = True
         finally:
-            gate.end_try(failed)
+            gate.end_try()
+        if done:
+            return result
         gate = FhirGate(request).acquire()
     try:
         if gate.refused:
+            if tried:
+                gate.tell_to_wait()
             raise outcomes.BusyError(gate.retry_after)
         return answer()
     finally:

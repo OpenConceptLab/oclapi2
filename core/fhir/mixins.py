@@ -49,6 +49,14 @@ class FhirViewMixin:
             self._fhir_resolver = FhirResolver(self.kwargs, self.request.user)
         return self._fhir_resolver
 
+    def within_capacity(self, answer):
+        """answer() as FHIR's lane of the capacity limit lets it run (core.fhir.load), each run with its own resolver:
+        a second one doesn't trust what the first read about its caller's access."""
+        def run():
+            self.__dict__.pop('_fhir_resolver', None)
+            return answer()
+        return within_capacity(self.request, run)
+
     def get_fhir_parameters(self):
         return FhirParameters.from_request(self.request)
 
@@ -64,7 +72,7 @@ class FhirOperationView(FhirViewMixin, APIView):
     instance = None
 
     def get(self, request, *args, **kwargs):  # pylint: disable=unused-argument
-        return Response(within_capacity(request, lambda: self.adapter(self.operation(  # pylint: disable=not-callable
+        return Response(self.within_capacity(lambda: self.adapter(self.operation(  # pylint: disable=not-callable
             self.get_fhir_parameters(), self.get_fhir_resolver(), kwargs.get(self.instance)))))
 
     post = get
@@ -84,8 +92,7 @@ class FhirSearchMixin(FhirRepositoryViewMixin):
 
     def get(self, request, *args, **kwargs):  # pylint: disable=unused-argument
         """The searchset Bundle, in at most FHIR_SEARCH_TIMEOUT_MS of database time."""
-        return Response(within_capacity(
-            request, lambda: within_search_timeout(lambda: search_bundle(self))))
+        return Response(self.within_capacity(lambda: within_search_timeout(lambda: search_bundle(self))))
 
     head = get
 

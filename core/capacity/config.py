@@ -130,6 +130,14 @@ def validate(config):
     return config
 
 
+def refusing_nothing(config):
+    """A config that couldn't be confirmed, with enforce as shadow"""
+    for limit in (config, config['fhir']):
+        if limit['mode'] == MODE_ENFORCE:
+            limit['mode'] = MODE_SHADOW
+    return config
+
+
 def resolve(stored):
     """The config a stored version puts in force: the defaults, overlaid with what it sets."""
     config = merge(get_defaults(), stored, known_only=True)
@@ -137,7 +145,7 @@ def resolve(stored):
         return validate(config)
     except ValidationError as ex:
         logger.error('Capacity config is invalid (%s); using the defaults', '; '.join(ex.messages))
-        return get_defaults()
+        return refusing_nothing(get_defaults())
 
 
 def get_current():
@@ -176,11 +184,7 @@ def get_config():
             # Keep the last good config (or the defaults) rather than fail the request, but never refuse on a
             # config that couldn't be confirmed: enforce falls back to shadow until a read succeeds.
             logger.warning('Capacity config could not be read (%s); using the last known config', ex)
-            config = copy.deepcopy(_cache['config'] or get_defaults())
-            if config['mode'] == MODE_ENFORCE:
-                config['mode'] = MODE_SHADOW
-            if config['fhir']['mode'] == MODE_ENFORCE:
-                config['fhir']['mode'] = MODE_SHADOW
+            config = refusing_nothing(copy.deepcopy(_cache['config'] or get_defaults()))
         _cache['config'] = config
         _cache['expires_at'] = now + settings.CAPACITY_CONFIG_CACHE_SECONDS
     return config

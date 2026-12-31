@@ -17,7 +17,8 @@ class CapabilityStatementView(FhirViewMixin, APIView):
 
     def get(self, request, *args, **kwargs):  # pylint: disable=unused-argument
         if request.query_params.get('mode') == 'terminology':
-            return Response(r4.terminology_capabilities(capabilities.terminology_capabilities(request, self.kwargs)))
+            return Response(self.within_capacity(lambda: r4.terminology_capabilities(
+                capabilities.terminology_capabilities(request, self.kwargs))))
         return Response(r4.capability_statement(capabilities.capability_statement(request, self.kwargs)))
 
 

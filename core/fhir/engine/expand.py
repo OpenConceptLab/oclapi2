@@ -434,6 +434,7 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
         """
         found, ambiguous = {}, set()
         for row in rows:
+            self.context.check_time()
             key = (row.system, row.version, row.code)
             if key not in found:
                 candidates = [part for definition in self.definition.reachable() for part in definition.includes
@@ -486,6 +487,7 @@ class Expansion:  # pylint: disable=too-many-instance-attributes
         by the value set's own include it's from (or that imports the value set it's from), then as that include lists
         codes, else in its code system's order (the order its rows were loaded or stored in).
         """
+        self.context.check_time()
         includes = self.definition.includes
         if part is None:
             position = len(includes)

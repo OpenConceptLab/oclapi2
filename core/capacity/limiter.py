@@ -98,6 +98,12 @@ end
 return held
 """
 
+# KEYS: a turn. ARGV: token. Gives the turn back if this token still holds it.
+RELEASE_TURN_SCRIPT = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+return 0
+"""
+
 # KEYS: lanes. Returns each lane's count of unexpired leases.
 COUNT_SCRIPT = _NOW_MS + """
 local counts = {}
@@ -565,8 +571,8 @@ class FhirGate(CapacityGate):
 
     @property
     def wait_key(self):
-        """Set while this caller is told to wait"""
-        return lane_key(FHIR_WAIT, self.request.user.id)
+        """Set while this caller is told to wait. None for one who isn't signed in: it can't be told from others"""
+        return lane_key(FHIR_WAIT, self.request.user.id) if self.request.user.id else None
 
     @property
     def busy_key(self):
@@ -597,26 +603,28 @@ class FhirGate(CapacityGate):
         """
         def ask():
             client = RedisLanes.get_client()
-            if client.exists(self.wait_key):
+            if self.wait_key and client.exists(self.wait_key):
                 return False
             if client.exists(self.busy_key):
-                self.has_turn = bool(client.set(self.turn_key, self.token, px=2 * self.quick_ms + 1, nx=True))
+                # (a turn outlasts any quick run, and ends by itself if its worker dies)
+                self.has_turn = bool(client.set(self.turn_key, self.token, px=10 * self.quick_ms + 1, nx=True))
                 return self.has_turn
             return True
         return self.ask_redis(ask, True)
 
-    def end_try(self, failed):
-        """After its quick run: gives its turn back. One that wasn't done starts its caller's wait, and the task is
-        busy for as long; a wait that has started isn't made longer."""
+    def end_try(self):
+        if self.has_turn:
+            self.ask_redis(lambda: RedisLanes.run_script(RELEASE_TURN_SCRIPT, [self.turn_key], [self.token]))
+
+    def tell_to_wait(self):
+        """Its quick run wasn't done, and no slot is free: its caller's wait starts (one that has started isn't made
+        longer), and the task is busy for as long"""
         def tell():
             client = RedisLanes.get_client()
-            if self.has_turn:
-                client.delete(self.turn_key)
-            if failed:
+            if self.wait_key:
                 client.set(self.wait_key, 1, ex=self.retry_after, nx=True)
-                client.set(self.busy_key, 1, ex=self.retry_after)
-        if self.has_turn or failed:
-            self.ask_redis(tell)
+            client.set(self.busy_key, 1, ex=self.retry_after)
+        self.ask_redis(tell)
 
     def ask_redis(self, operation, default=None):
         try:
