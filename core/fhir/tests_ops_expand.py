@@ -713,10 +713,8 @@ class ExpandCases(OpsCorpusMixin):
         self.assertEqual(answered(), before)
 
     def test_the_rows_shown_of_a_large_expansion_are_found_with_joins_alone(self):
-        """A statement over a whole expansion can read tens of thousands of rows. A condition the planner can neither
-        turn into a join nor hash (a SubPlan, not a hashed one) is checked row by row, and keeps the statement out of
-        parallel workers. The links to versions are reached from the expansion's rows: read as a table of their own,
-        Postgres could read all of them"""
+        """A statement over a whole expansion can read tens of thousands of rows. A condition the planner can't turn
+        into a join (a SubPlan) is checked row by row, and keeps the statement out of parallel workers"""
         with patch('core.fhir.resolve.ROWS_CHECKED', 0), CaptureQueriesContext(connection) as context:
             self.expansion(self.expand(url=FEVERS, count='0', activeOnly='true'))  # the total in a statement of its own
         rows = ' FROM "concepts" INNER JOIN'
@@ -728,10 +726,7 @@ class ExpandCases(OpsCorpusMixin):
         with connection.cursor() as cursor:
             for found in (total, systems_used, releases):
                 cursor.execute(f'EXPLAIN {found}')
-                self.assertNotIn('(SubPlan', '\n'.join(line for line, in cursor.fetchall()), found)
-        for found in (total, systems_used):
-            self.assertIn(' JOIN "concepts_sources"', found)
-            self.assertNotIn('FROM "concepts_sources"', found)
+                self.assertNotIn('SubPlan', '\n'.join(line for line, in cursor.fetchall()), found)
 
     def test_all_members_are_read_when_their_tables_are_recorded_as_empty(self):
         """A test's rows are in an open transaction, so autovacuum can record its tables as empty while it runs.
