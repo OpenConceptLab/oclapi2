@@ -390,7 +390,8 @@ class ExpandCases(OpsCorpusMixin):
 
     def sent(self, requests):
         """{(method, path, params, caller): (status, bytes, statements run, ids and numbers normalised)}, for each of
-        requests' (method, path, params, callers)."""
+        requests' (method, path, params, callers). A list of version ids is normalised whatever its length, as its ids
+        are only of versions the caller is shown (version_ids)."""
         answers = {}
         for method, path, params, callers in requests:
             for who, user in callers:
@@ -403,8 +404,17 @@ class ExpandCases(OpsCorpusMixin):
                             content_type='application/fhir+json')
                 answers[(method, path, json.dumps(params), who)] = (
                     response.status_code, response.content,
-                    [re.sub(r'\b\d+\b', 'N', query['sql']) for query in context.captured_queries])
+                    [re.sub(r'(source_id|parent_id)" IN \([-N, ]+\)', r'\1" IN (N)',
+                            re.sub(r'\b\d+\b', 'N', query['sql'])) for query in context.captured_queries])
         return answers
+
+    def version_ids(self, user=None, **params):
+        """The ids of code system versions that $expand's statements list for the caller"""
+        with CaptureQueriesContext(connection) as context:
+            self.expand(url=FEVERS, user=user, **params)
+        return {int(number) for query in context.captured_queries
+                for _, listed in re.findall(r'(source_id|parent_id)" IN \(([-\d, ]+)\)', query['sql'])
+                for number in listed.split(',')} - {-1}
 
     def assert_same_when_missing(self, hidden, missing, bytes_only=lambda key: False):
         """The two worlds' answers are alike in status and bytes, and in the statements run, except for the requests
@@ -555,6 +565,18 @@ class ExpandCases(OpsCorpusMixin):
                 self.assert_same_when_missing(select(listed + selected), select(listed))
         with self.subTest(selected='the only row'):
             self.assert_same_when_missing(select([(own, hidden)]), select([]))
+
+    def test_no_statement_names_a_version_the_caller_is_not_shown(self):
+        """Nor one of a code system the expansion has nothing of"""
+        hidden = source(
+            self.ciel_org, 'CIEL', 'v3', released=True, canonical_url=CIEL, public_access=ACCESS_TYPE_NONE)
+        self.infectious.sources.add(hidden)
+        self.fevers_v1.expansion.concepts.set([self.infectious, self.private_code])
+        self.fevers_v1.expansion.explicit_source_versions.set([hidden, self.hiv_v1])
+        public = {self.ciel.id, self.ciel_v1.id, self.ciel_v2.id}
+        for user in (None, self.outsider, self.moh_member, self.admin):
+            for params in ({}, {'activeOnly': 'true', 'filter': 'infect'}):
+                self.assertEqual(self.version_ids(user, **params), public, (user, params))
 
     def test_a_deleted_row_a_live_release_holds_changes_no_answer_and_no_statement(self):
         """Its links are read with the expansion's (Expander.rows), and passed over: the expansion answers

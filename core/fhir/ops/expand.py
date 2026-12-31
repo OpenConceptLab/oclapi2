@@ -391,13 +391,21 @@ class Expander:
 
     @cached_property
     def shown_versions(self):
-        """{id: its release ({version, url}), or None when it isn't a live one} of each active version of a code system
-        the caller is shown. Read once, so no other statement works out what they're shown for each member"""
+        """{id: its release ({version, url}), or None when it isn't a live one} of each active version the caller is
+        shown of the code systems the expansion's concepts are of: only those hold them. Read once, so no other
+        statement works out what they're shown for each member"""
+        parents = Concept.objects.filter(expansion_set=self.expansion.id, is_active=True).values('parent_id').distinct()
+        # an array, which Postgres reads once, whatever it expects of the expansion
+        of_members = Func(F('id'), Subquery(parents), template='%(expressions)s)', arg_joiner=' = ANY (ARRAY',
+                          output_field=BooleanField())
+        shown = self.resolver.viewable_rows(Source).filter(Exists(Source.objects.filter(
+            of_members, mnemonic=OuterRef('mnemonic')).filter(
+            Q(organization_id=OuterRef('organization_id')) | Q(user_id=OuterRef('user_id')))), is_active=True)
         # never empty (no id is -1), so the statements that take them keep their shape
         return {-1: None} | {
             version_id: {'version': version, 'url': url} if released and not retired and version != HEAD else None
-            for version_id, released, retired, version, url in self.resolver.viewable_rows(Source).filter(
-                is_active=True).order_by('id').values_list('id', 'released', 'retired', 'version', 'canonical_url')}
+            for version_id, released, retired, version, url in shown.order_by('id').values_list(
+                'id', 'released', 'retired', 'version', 'canonical_url')}
 
     def shown_rows(self):
         """The expansion's concepts the caller is shown: not deleted, of a code system they are shown, in a version of
