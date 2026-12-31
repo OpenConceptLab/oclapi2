@@ -1444,7 +1444,7 @@ class MemberVersions:
         """
         if reference.resource_version:
             # what it selected decides: those concept versions, in every version (but its own, versionsMatch false)
-            selection = [(version, concepts) for version, concepts in selection if concepts.exists()]
+            selection = [(version, concepts) for version, concepts in selection if concepts.count()]
             if not selection:
                 return False
             doomed = reduce(or_, (
@@ -4754,7 +4754,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 if found_mappings:
                     _mappings = Mapping.ids_in(*found_mappings)
                 if resolve_by_resource_version and ref.is_resource_versioned and not ref.unapplied_valuesets and \
-                        not ref.is_narrowed_away and not (_mappings if ref.is_mapping else _concepts).exists():
+                        not ref.is_narrowed_away and not (_mappings if ref.is_mapping else _concepts).count():
                     # no version of its source found: its own system entry says so, and health counts only that
                     unresolved_repo_versions.append(
                         ref.to_unresolved_resource_version(repository_not_found=not ref_system_versions))
@@ -5014,15 +5014,16 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
 
     def __include_resources(self, rel, resources, is_concept_queryset):
         resources_updated = False
-        if resources.exists():
-            resources_updated = self.apply_parameters(resources, is_concept_queryset)
+        if resources.count():  # (not exists(), as in MemberVersions.include)
+            resources_updated = self.apply_parameters(resources, is_concept_queryset).only(
+                'id', 'versioned_object_id')  # all that add() and add_references read of each
             rel.add(*resources_updated)
         return resources_updated
 
     @staticmethod
     def __exclude_resources(ref, rel, resources, klass):
         resources_updated = False
-        if resources.exists():
+        if resources.count():
             if ref.resource_version:
                 resources_updated = resources
                 rel.remove(*resources)

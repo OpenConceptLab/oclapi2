@@ -30,6 +30,7 @@ from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
+from core.mappings.tests.factories import MappingFactory
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
@@ -638,6 +639,24 @@ class ReadsTest(MemberVersionsTestMixin, OCLTestCase):
                 result, statements = self.include(concepts, kept)
                 self.assertEqual(result, expected)
                 self.assertEqual([sql for sql in statements if 'FROM "concepts"' in sql and 'LIMIT 1' in sql], [])
+
+    def test_what_a_reference_selected_in_several_versions(self):
+        """Without the rules too, whether a reference selected anything is counted, never asked with LIMIT 1. What it
+        adds is read in one query, not one a mapping"""
+        mapping = MappingFactory(parent=self.source, from_concept=self.heads['code1'], to_concept=self.heads['code2'])
+        mapping.sources.add(self.v1, self.v2)
+        self.reference()
+        self.reference(reference_type='mappings')
+        self.reference(code='code3', include=False)
+        with CaptureQueriesContext(connection) as queries:
+            self.build(OFF, **{'system-version': f'{CODE_SYSTEM}|1.0.0,{CODE_SYSTEM}|2.0.0'})
+        self.assertEqual(self.concepts(), {self.rows['code1'].id, self.code2_v2.id, self.rows['code4'].id})
+        joined = [query['sql'] for query in queries.captured_queries if 'UNION ALL' in query['sql']]
+        self.assertTrue(joined)
+        self.assertEqual([sql for sql in joined if 'LIMIT 1' in sql], [])
+        self.assertEqual(self.expansion.mappings.count(), 1)
+        self.assertEqual([query['sql'] for query in queries.captured_queries if re.search(
+            r'FROM "(concepts|mappings)" WHERE "\1"\."id" = \d+', query['sql'])], [])
 
     def test_where_members_are_is_read_from_the_members(self):
         """The versions that hold an import's members, and those that hold the members of an expansion built without
