@@ -1427,11 +1427,10 @@ class MemberVersions:
         in that version: the concepts it added (a queryset), or False when it selected nothing"""
         included, found = set(), False
         for version, concepts in selection:
-            ids = set(apply_parameters(concepts, True).values_list('id', flat=True))
-            # not exists(): for its LIMIT 1, PostgreSQL can walk every concept's id up to the first one selected
-            if not ids and not concepts.count():
+            if not concepts.count():  # exists() has a LIMIT 1, for which PostgreSQL can walk every concept's id
                 continue
             found = True
+            ids = set(apply_parameters(concepts, True).values_list('id', flat=True))
             if ids:
                 self.expansion.concepts.add(*ids)
                 self.write(version, ids)

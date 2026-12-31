@@ -14,7 +14,7 @@ from django.db.migrations import AddField, RunSQL
 from django.db.migrations.executor import MigrationExecutor
 from django.db.models.sql import Query
 from django.test.utils import CaptureQueriesContext
-from mock import patch
+from mock import Mock, patch
 from rest_framework.test import APIClient
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, VERSION_EXPANSION_LATEST
@@ -614,15 +614,16 @@ class MoreValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
 
 class ReadsTest(MemberVersionsTestMixin, OCLTestCase):
     """Statements about a few concepts start from those concepts, however many OCL holds"""
-    LINKS_TABLE = Concept.sources.through._meta.db_table  # pylint: disable=protected-access
 
     def include(self, selected, kept):
         """MemberVersions.include() of `selected` (concepts in 1.0.0) of which the parameters keep `kept`: what it
         returns, and the statements it ran"""
         member_versions = MemberVersions(self.expansion, ON, [], from_scratch=True)
+        apply_parameters = Mock(side_effect=lambda concepts, _: concepts.filter(id__in=kept))
         with CaptureQueriesContext(connection) as queries:
-            result = member_versions.include([(self.v1, selected)], lambda concepts, _: concepts.filter(id__in=kept))
+            result = member_versions.include([(self.v1, selected)], apply_parameters)
             result = result if result is False else set(result.values_list('id', flat=True))
+        self.assertEqual(apply_parameters.called, result is not False)  # to nothing, a malformed one never mattered
         return result, [query['sql'] for query in queries.captured_queries]
 
     def test_what_an_include_selected(self):
@@ -638,35 +639,28 @@ class ReadsTest(MemberVersionsTestMixin, OCLTestCase):
                 self.assertEqual(result, expected)
                 self.assertEqual([sql for sql in statements if 'FROM "concepts"' in sql and 'LIMIT 1' in sql], [])
 
-    def links_read(self, statement):
-        """How a statement reads the links between concepts and source versions, when PostgreSQL may use an index:
-        [(the kind of read, whether an index finds the links wanted)]"""
-        with connection.cursor() as cursor:
-            cursor.execute(
-                'SET LOCAL enable_seqscan = off; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off')
-            cursor.execute(f'EXPLAIN (FORMAT JSON) {statement}')
-            plans, found = [cursor.fetchone()[0][0]['Plan']], []
-        while plans:
-            plan = plans.pop()
-            plans += plan.get('Plans', [])
-            if plan.get('Relation Name') == self.LINKS_TABLE:
-                found.append((plan['Node Type'], 'Index Cond' in plan or 'Recheck Cond' in plan))
-        return found
+    def test_ids_in_keeps_an_order_that_decides_the_rows(self):
+        rows = Concept.objects.filter(versioned_object_id=self.heads['code2'].id)
+        others = Concept.objects.filter(id=self.rows['code1'].id).values('id')
+        latest = rows.order_by('versioned_object_id', '-id').distinct('versioned_object_id')
+        for ids in (rows.order_by('-id').values('id')[:1], latest.values('id')):
+            self.assertEqual(set(Concept.ids_in(ids)), {self.code2_v2})
+            self.assertEqual(set(Concept.ids_in(others, ids)), {self.code2_v2, self.rows['code1']})
 
     def test_where_members_are_is_read_from_the_members(self):
         """The versions that hold an import's members, and those that hold the members of an expansion built without
-        the rules: no statement reads every link"""
+        the rules: no statement tests a link, or a version, against one list or another (an OR of IN subqueries), which
+        PostgreSQL can answer only by reading every link"""
         collection = self.value_set({'version': '1.0.0'}, evaluation=OFF)
         collection.expansion.concepts.add(self.code2_v2, self.rows['code4'])
         imported = ImportedValueSet(MemberVersions(self.expansion, ON, []), collection, collection.expansion)
         with CaptureQueriesContext(connection) as queries:
             self.assertEqual({version.version for version in imported.versions}, {'1.0.0', 'HEAD'})
             collection.expansion.get_legacy_memberships()
-        read = [(sql, self.links_read(sql)) for sql in [query['sql'] for query in queries.captured_queries]
-                if self.LINKS_TABLE in sql]
-        self.assertTrue(any(links for _, links in read))
-        self.assertEqual([sql for sql, links in read if not all(is_found for _, is_found in links)], [])
-
+        statements = [query['sql'] for query in queries.captured_queries]
+        self.assertTrue([sql for sql in statements if 'FROM "concepts_sources"' in sql])
+        self.assertEqual([sql for sql in statements if re.search(
+            r'"(concepts_sources"\."concept_id|sources"\."id)" IN \(SELECT .* OR .*"\1" IN \(SELECT', sql)], [])
 
     def test_an_import_held_in_many_releases(self):
         """A member no version its expansion recorded holds is one of each live release that does. Twice the releases
