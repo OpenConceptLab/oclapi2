@@ -41,3 +41,8 @@ class ToggleTest(OCLTestCase):
         toggle = Toggle.objects.get(name='EXPANSION_MARKS_TOGGLE')  # as core/fixtures/toggles.json has it
         envs = ('dev', 'qa', 'demo', 'staging', 'who_staging', 'production')
         self.assertEqual([env for env in envs if getattr(toggle, env)], ['dev', 'qa', 'staging', 'production'])
+
+    def test_fhir_workspace_toggle_is_on_in_production(self):
+        toggle = Toggle.objects.get(name='FHIR_WORKSPACE_TOGGLE')  # as core/fixtures/toggles.json has it
+        envs = ('dev', 'qa', 'demo', 'staging', 'who_staging', 'production')
+        self.assertEqual([env for env in envs if getattr(toggle, env)], ['dev', 'qa', 'staging', 'production'])
