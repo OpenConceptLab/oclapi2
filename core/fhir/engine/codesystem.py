@@ -59,7 +59,7 @@ class InMemoryCodeSystem(api.CodeSystemProvider):  # pylint: disable=too-many-pu
     def __init__(self, resource):
         self.resource, self.data = resource, resource.data
         self.declared = {item['code']: item for item in self.data.get('property') or []}
-        self.nodes, self.by_code = [], {}
+        self.nodes, self.by_code, self.standing_for = [], {}, {}
         self.read(self.data.get('concept') or [], None)
         self.by_folded = {code.casefold(): node for code, node in reversed(self.by_code.items())}
         self.link_by_properties()
@@ -87,11 +87,11 @@ class InMemoryCodeSystem(api.CodeSystemProvider):  # pylint: disable=too-many-pu
 
     def codes_meaning(self, standard):
         """The property codes standing for a standard property: its own code (unless declared as something else),
-        and every code declared with its uri."""
-        found = [code for code in self.declared if self.meaning(code) == standard]
-        if standard not in self.declared:
-            found.append(standard)
-        return found
+        and every code declared with its uri. Found once: each concept asks."""
+        if standard not in self.standing_for:
+            found = [code for code in self.declared if self.meaning(code) == standard]
+            self.standing_for[standard] = found if standard in self.declared else [*found, standard]
+        return self.standing_for[standard]
 
     def values(self, node, standard):
         codes = self.codes_meaning(standard)

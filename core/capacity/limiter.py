@@ -605,7 +605,7 @@ class FhirGate(CapacityGate):
             client = RedisLanes.get_client()
             if self.wait_key and client.exists(self.wait_key):
                 return False
-            if client.exists(self.busy_key):
+            if client.exists(self.busy_key, self.turn_key):  # (a turn can outlast the busy time)
                 # (a turn outlasts any quick run, and ends by itself if its worker dies)
                 self.has_turn = bool(client.set(self.turn_key, self.token, px=10 * self.quick_ms + 1, nx=True))
                 return self.has_turn

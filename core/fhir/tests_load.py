@@ -167,6 +167,8 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
         self.assertTrue(second.may_try())
         first.end_try()
         self.assertFalse(third.may_try())
+        self.redis.delete(second.busy_key)
+        self.assertFalse(third.may_try())  # no longer busy, but one still runs
         second.end_try()
         self.assertTrue(third.may_try())
 

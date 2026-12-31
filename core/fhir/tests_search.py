@@ -1290,12 +1290,15 @@ class SearchTimeoutTest(TransactionTestCase):
 
     def test_a_deadline_set_for_the_request_cuts_the_timeout_short(self):
         """A request without a slot of FHIR's lane (core.fhir.load) has half a second, whatever its own limit"""
-        def slow():
+        def timeout():
             with connection.cursor() as cursor:
-                cursor.execute('SELECT pg_sleep(1)')
-        done, _ = quick_answer(lambda: fhir_search.within_search_timeout(slow), 50)
-        self.assertFalse(done)
-        self.assertEqual(fhir_search.within_search_timeout(lambda: 'answered'), 'answered')
+                cursor.execute("SELECT setting::int FROM pg_settings WHERE name = 'statement_timeout'")
+                return cursor.fetchone()[0]
+        with override_settings(FHIR_SEARCH_TIMEOUT_MS=30000):
+            done, milliseconds = quick_answer(lambda: fhir_search.within_search_timeout(timeout), 5000)
+            self.assertTrue(done)
+            self.assertTrue(0 < milliseconds <= 5000, milliseconds)
+            self.assertGreater(fhir_search.within_search_timeout(timeout), 5000)
 
     def test_the_timeout_bounds_the_search_as_a_whole(self):
         """Each query may take only the time the search has left, so queries that fit alone can still add up past it."""
