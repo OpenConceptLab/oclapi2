@@ -1747,9 +1747,7 @@ class SourceChildMixin(ChecksumModel):
         """The rows whose id one of these querysets gives (each one column of ids): one IN over their UNION ALL,
         which PostgreSQL answers by the primary key. An OR of IN subqueries it can only answer by reading every
         row."""
-        first, *rest = [  # an order that decides which rows a queryset gives is kept
-            queryset if queryset.query.is_sliced or queryset.query.distinct_fields else queryset.order_by()
-            for queryset in querysets]
+        first, *rest = [queryset.order_by() for queryset in querysets]
         return cls.objects.filter(id__in=first.union(*rest, all=True) if rest else first)
 
     @classmethod

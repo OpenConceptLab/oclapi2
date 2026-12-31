@@ -1680,10 +1680,8 @@ class ImportedValueSet:
         at_head, elsewhere = Expansion.get_unrecorded_placements(members, self.recorded_ids)
         recorded = Concept.sources.through.objects.filter(
             source_id__in=self.recorded_ids, concept_id__in=members.values('id'))
-        return list(Source.objects.filter(id__in={  # one query each: for an OR of them, every link would be read
-            *recorded.values_list('source_id', flat=True).distinct(),
-            *at_head.values_list('parent_id', flat=True).distinct(),
-            *elsewhere.values_list('source_id', flat=True).distinct()}).order_by('id'))
+        return list(Source.objects.filter(id__in=recorded.values('source_id').union(  # (an OR would read every link)
+            at_head.values('parent_id'), elsewhere.values('source_id'), all=True)).order_by('id'))
 
     def members_at(self, version):
         """Its concept members in `version` (legacy_memberships' versions for an expansion built without the rules)"""

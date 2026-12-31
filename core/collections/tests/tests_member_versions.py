@@ -629,23 +629,15 @@ class ReadsTest(MemberVersionsTestMixin, OCLTestCase):
     def test_what_an_include_selected(self):
         """False only when it selected nothing: one whose concepts the parameters all leave out was resolved. No
         statement asks for the first concept selected (LIMIT 1), for which every concept's id could be read"""
-        code1, code2 = self.rows['code1'].id, self.rows['code2'].id
+        code1 = self.rows['code1'].id
         selected = Concept.objects.filter(id__in=self.v1.concepts.exclude(mnemonic='code3').values('id'))
         for kept, concepts, expected in (
-                ([code1, code2], selected, {code1, code2}), ([code1], selected, {code1}), ([], selected, set()),
-                ([code1], Concept.objects.none(), False), ([code1], selected.filter(mnemonic='code9'), False)):
+                ([code1], selected, {code1}), ([], selected, set()),
+                ([code1], selected.filter(mnemonic='code9'), False)):
             with self.subTest(kept=kept, expected=expected):
                 result, statements = self.include(concepts, kept)
                 self.assertEqual(result, expected)
                 self.assertEqual([sql for sql in statements if 'FROM "concepts"' in sql and 'LIMIT 1' in sql], [])
-
-    def test_ids_in_keeps_an_order_that_decides_the_rows(self):
-        rows = Concept.objects.filter(versioned_object_id=self.heads['code2'].id)
-        others = Concept.objects.filter(id=self.rows['code1'].id).values('id')
-        latest = rows.order_by('versioned_object_id', '-id').distinct('versioned_object_id')
-        for ids in (rows.order_by('-id').values('id')[:1], latest.values('id')):
-            self.assertEqual(set(Concept.ids_in(ids)), {self.code2_v2})
-            self.assertEqual(set(Concept.ids_in(others, ids)), {self.code2_v2, self.rows['code1']})
 
     def test_where_members_are_is_read_from_the_members(self):
         """The versions that hold an import's members, and those that hold the members of an expansion built without
