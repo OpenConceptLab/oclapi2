@@ -643,10 +643,14 @@ class ReadsTest(MemberVersionsTestMixin, OCLTestCase):
     def test_what_a_reference_selected_in_several_versions(self):
         """Without the rules too, whether a reference selected anything is counted, never asked with LIMIT 1. What it
         adds is read in one query, not one a mapping"""
-        mapping = MappingFactory(parent=self.source, from_concept=self.heads['code1'], to_concept=self.heads['code2'])
-        mapping.sources.add(self.v1, self.v2)
+        kept, excluded = (
+            MappingFactory(parent=self.source, from_concept=self.heads['code1'], to_concept=self.heads[code])
+            for code in ('code2', 'code4'))
+        for mapping in (kept, excluded):
+            mapping.sources.add(self.v1, self.v2)
         self.reference()
         self.reference(reference_type='mappings')
+        self.reference(reference_type='mappings', code=excluded.mnemonic, include=False)
         self.reference(code='code3', include=False)
         with CaptureQueriesContext(connection) as queries:
             self.build(OFF, **{'system-version': f'{CODE_SYSTEM}|1.0.0,{CODE_SYSTEM}|2.0.0'})
@@ -654,7 +658,7 @@ class ReadsTest(MemberVersionsTestMixin, OCLTestCase):
         joined = [query['sql'] for query in queries.captured_queries if 'UNION ALL' in query['sql']]
         self.assertTrue(joined)
         self.assertEqual([sql for sql in joined if 'LIMIT 1' in sql], [])
-        self.assertEqual(self.expansion.mappings.count(), 1)
+        self.assertEqual(list(self.expansion.mappings.values_list('id', flat=True)), [kept.id])
         self.assertEqual([query['sql'] for query in queries.captured_queries if re.search(
             r'FROM "(concepts|mappings)" WHERE "\1"\."id" = \d+', query['sql'])], [])
 
