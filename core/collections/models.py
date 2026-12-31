@@ -1427,10 +1427,11 @@ class MemberVersions:
         in that version: the concepts it added (a queryset), or False when it selected nothing"""
         included, found = set(), False
         for version, concepts in selection:
-            if not concepts.exists():
+            ids = set(apply_parameters(concepts, True).values_list('id', flat=True))
+            # not exists(): for its LIMIT 1, PostgreSQL can walk every concept's id up to the first one selected
+            if not ids and not concepts.count():
                 continue
             found = True
-            ids = set(apply_parameters(concepts, True).values_list('id', flat=True))
             if ids:
                 self.expansion.concepts.add(*ids)
                 self.write(version, ids)
@@ -1678,10 +1679,12 @@ class ImportedValueSet:
             return list(Source.objects.filter(id__in=self.membership_ids('source_version_id')).order_by('id'))
         members = self.expansion.concepts
         at_head, elsewhere = Expansion.get_unrecorded_placements(members, self.recorded_ids)
-        return list(Source.objects.filter(
-            models.Q(id__in=self.recorded_ids, concepts__in=members.values('id')) |
-            models.Q(id__in=at_head.values('parent_id')) |
-            models.Q(id__in=elsewhere.values('source_id'))).distinct().order_by('id'))
+        recorded = Concept.sources.through.objects.filter(
+            source_id__in=self.recorded_ids, concept_id__in=members.values('id'))
+        return list(Source.objects.filter(id__in={  # one query each: for an OR of them, every link would be read
+            *recorded.values_list('source_id', flat=True).distinct(),
+            *at_head.values_list('parent_id', flat=True).distinct(),
+            *elsewhere.values_list('source_id', flat=True).distinct()}).order_by('id'))
 
     def members_at(self, version):
         """Its concept members in `version` (legacy_memberships' versions for an expansion built without the rules)"""
@@ -4733,10 +4736,11 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 # members in
                 member_versions = kept.import_versions(ref) if kept.on and is_valueset_only and \
                     not ref.is_mapping else None
+                found_concepts, found_mappings = [], []  # joined once: nested a version at a time, their SQL explodes
                 for _system_version in ([None] if is_valueset_only else ref_system_versions) \
                         if member_versions is None else member_versions:
                     if ref.is_mapping:
-                        _mappings = _mappings.union(ref.get_mappings(_system_version))
+                        found_mappings.append(ref.get_mappings(_system_version).values('id'))
                     else:
                         if member_versions is None:
                             __concepts, __mappings = ref.get_concepts(_system_version)
@@ -4746,11 +4750,12 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                             ref._member_version = None  # pylint: disable=protected-access
                         if kept.on:
                             selection.append((_system_version, kept.wanted(__concepts, __mappings)[0]))
-                        _concepts = Concept.objects.filter(
-                            id__in=_concepts.union(__concepts).values_list('id', flat=True)
-                        )
-                        _mappings = _mappings.union(__mappings)
-                    _mappings = Mapping.objects.filter(id__in=_mappings.values_list('id', flat=True))
+                        found_concepts.append(__concepts.values('id'))
+                        found_mappings.append(__mappings.values('id'))
+                if found_concepts:
+                    _concepts = Concept.ids_in(*found_concepts)
+                if found_mappings:
+                    _mappings = Mapping.ids_in(*found_mappings)
                 if resolve_by_resource_version and ref.is_resource_versioned and not ref.unapplied_valuesets and \
                         not ref.is_narrowed_away and not (_mappings if ref.is_mapping else _concepts).exists():
                     # no version of its source found: its own system entry says so, and health counts only that
@@ -6798,11 +6803,10 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
         unrecorded = members.exclude(sources__id__in=recorded_ids) if recorded_ids else members
         at_head = Exists(links.filter(concept_id=OuterRef('id'), source_id=OuterRef('parent_id'))) | ~Exists(
             active.filter(concept_id=OuterRef('id')))
-        elsewhere = unrecorded.exclude(at_head)
-        in_live = Exists(active.filter(live, concept_id=OuterRef('id')))
+        in_live = Exists(active.filter(live, concept_id=OuterRef('concept_id')))
+        # from the members to their links: an OR of two lists of members would be tested on every link there is
         return unrecorded.filter(at_head), active.filter(
-            models.Q(live, concept_id__in=elsewhere.filter(in_live).values('id')) |
-            models.Q(concept_id__in=elsewhere.exclude(in_live).values('id')))
+            live | ~in_live, concept_id__in=unrecorded.exclude(at_head).values('id'))
 
 
 class EvaluatedImport:

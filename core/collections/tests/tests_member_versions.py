@@ -12,6 +12,7 @@ import re
 from django.db import connection
 from django.db.migrations import AddField, RunSQL
 from django.db.migrations.executor import MigrationExecutor
+from django.db.models.sql import Query
 from django.test.utils import CaptureQueriesContext
 from mock import patch
 from rest_framework.test import APIClient
@@ -609,6 +610,82 @@ class MoreValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
         self.build(ON)
         self.assertIn({'concept': self.heads['code4'].uri, 'version': '3.0.0'},
                       Expansion.compare(expansion, self.expansion)['concept_versions']['removed'])
+
+
+class ReadsTest(MemberVersionsTestMixin, OCLTestCase):
+    """Statements about a few concepts start from those concepts, however many OCL holds"""
+    LINKS_TABLE = Concept.sources.through._meta.db_table  # pylint: disable=protected-access
+
+    def include(self, selected, kept):
+        """MemberVersions.include() of `selected` (concepts in 1.0.0) of which the parameters keep `kept`: what it
+        returns, and the statements it ran"""
+        member_versions = MemberVersions(self.expansion, ON, [], from_scratch=True)
+        with CaptureQueriesContext(connection) as queries:
+            result = member_versions.include([(self.v1, selected)], lambda concepts, _: concepts.filter(id__in=kept))
+            result = result if result is False else set(result.values_list('id', flat=True))
+        return result, [query['sql'] for query in queries.captured_queries]
+
+    def test_what_an_include_selected(self):
+        """False only when it selected nothing: one whose concepts the parameters all leave out was resolved. No
+        statement asks for the first concept selected (LIMIT 1), for which every concept's id could be read"""
+        code1, code2 = self.rows['code1'].id, self.rows['code2'].id
+        selected = Concept.objects.filter(id__in=self.v1.concepts.exclude(mnemonic='code3').values('id'))
+        for kept, concepts, expected in (
+                ([code1, code2], selected, {code1, code2}), ([code1], selected, {code1}), ([], selected, set()),
+                ([code1], Concept.objects.none(), False), ([code1], selected.filter(mnemonic='code9'), False)):
+            with self.subTest(kept=kept, expected=expected):
+                result, statements = self.include(concepts, kept)
+                self.assertEqual(result, expected)
+                self.assertEqual([sql for sql in statements if 'FROM "concepts"' in sql and 'LIMIT 1' in sql], [])
+
+    def links_read(self, statement):
+        """How a statement reads the links between concepts and source versions, when PostgreSQL may use an index:
+        [(the kind of read, whether an index finds the links wanted)]"""
+        with connection.cursor() as cursor:
+            cursor.execute(
+                'SET LOCAL enable_seqscan = off; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off')
+            cursor.execute(f'EXPLAIN (FORMAT JSON) {statement}')
+            plans, found = [cursor.fetchone()[0][0]['Plan']], []
+        while plans:
+            plan = plans.pop()
+            plans += plan.get('Plans', [])
+            if plan.get('Relation Name') == self.LINKS_TABLE:
+                found.append((plan['Node Type'], 'Index Cond' in plan or 'Recheck Cond' in plan))
+        return found
+
+    def test_where_members_are_is_read_from_the_members(self):
+        """The versions that hold an import's members, and those that hold the members of an expansion built without
+        the rules: no statement reads every link"""
+        collection = self.value_set({'version': '1.0.0'}, evaluation=OFF)
+        collection.expansion.concepts.add(self.code2_v2, self.rows['code4'])
+        imported = ImportedValueSet(MemberVersions(self.expansion, ON, []), collection, collection.expansion)
+        with CaptureQueriesContext(connection) as queries:
+            self.assertEqual({version.version for version in imported.versions}, {'1.0.0', 'HEAD'})
+            collection.expansion.get_legacy_memberships()
+        read = [(sql, self.links_read(sql)) for sql in [query['sql'] for query in queries.captured_queries]
+                if self.LINKS_TABLE in sql]
+        self.assertTrue(any(links for _, links in read))
+        self.assertEqual([sql for sql, links in read if not all(is_found for _, is_found in links)], [])
+
+
+    def test_an_import_held_in_many_releases(self):
+        """A member no version its expansion recorded holds is one of each live release that does. Twice the releases
+        take about twice the work: their results are joined once, not nested in each other a release at a time"""
+        row = ConceptFactory(parent=self.source, mnemonic='code1', version='r', versioned_object=self.heads['code1'])
+        row.sources.clear()
+        collection = self.value_set({'code': 'code2'}, evaluation=OFF)
+        collection.expansion.concepts.add(row)
+        self.reference(system=None, valueset=[VALUE_SET])
+        copies, held = [], set()
+        for count in (5, 10):
+            while len(held) < count:
+                version = f'9.{len(held)}.0'
+                self.release(version, row)
+                held.add(('code1', version))
+            with patch.object(Query, 'clone', autospec=True, side_effect=Query.clone) as clone:
+                self.assertTrue(held <= self.members(ON))
+            copies.append(clone.call_count)
+        self.assertLess(copies[1], 3 * copies[0])
 
 
 class UnrecordedImportTest(MemberVersionsTestMixin, OCLTestCase):
