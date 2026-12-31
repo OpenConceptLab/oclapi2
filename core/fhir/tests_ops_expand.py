@@ -567,16 +567,19 @@ class ExpandCases(OpsCorpusMixin):
             self.assert_same_when_missing(select([(own, hidden)]), select([]))
 
     def test_no_statement_names_a_version_the_caller_is_not_shown(self):
-        """Nor one of a code system the expansion has nothing of"""
+        """Nor of a code system the expansion has nothing of. An owner's base shows members what's private to them"""
         hidden = source(
             self.ciel_org, 'CIEL', 'v3', released=True, canonical_url=CIEL, public_access=ACCESS_TYPE_NONE)
         self.infectious.sources.add(hidden)
         self.fevers_v1.expansion.concepts.set([self.infectious, self.private_code])
         self.fevers_v1.expansion.explicit_source_versions.set([hidden, self.hiv_v1])
         public = {self.ciel.id, self.ciel_v1.id, self.ciel_v2.id}
-        for user in (None, self.outsider, self.moh_member, self.admin):
+        moh = {self.hiv.id, self.hiv_v1.id}
+        for user, own in (
+                (None, set()), (self.outsider, set()), (self.moh_member, moh), (self.admin, moh | {hidden.id})):
             for params in ({}, {'activeOnly': 'true', 'filter': 'infect'}):
                 self.assertEqual(self.version_ids(user, **params), public, (user, params))
+                self.assertEqual(self.version_ids(user, base='/orgs/Acme', **params), public | own, (user, params))
 
     def test_a_deleted_row_a_live_release_holds_changes_no_answer_and_no_statement(self):
         """Its links are read with the expansion's (Expander.rows), and passed over: the expansion answers
