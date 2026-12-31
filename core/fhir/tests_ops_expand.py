@@ -29,7 +29,7 @@ from core.common.tests import OCLTestCase, OCLAPITransactionTestCase
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory
 from core.fhir.engine.operations import timed_answer
-from core.fhir.ops.expand import Expander
+from core.fhir.ops.expand import Expander, Row
 from core.fhir.outcomes import MESSAGE_ID_EXTENSION, TX_ISSUE_TYPE_SYSTEM
 from core.fhir.resolve import FhirResolver
 from core.fhir.search import within_search_timeout
@@ -714,6 +714,34 @@ class ExpandCases(OpsCorpusMixin):
         self.assertNotIn('hashed SubPlan', '\n'.join(plan))
         for number in reads:
             self.assertIn('concept_id = concepts.id', ' '.join(plan[number + 1:number + 3]))
+        with connection.cursor() as cursor:  # and with its indexes, by them
+            cursor.execute('SET LOCAL enable_indexscan = on; SET LOCAL enable_indexonlyscan = on; '
+                           'SET LOCAL enable_seqscan = off')
+            cursor.execute(f'EXPLAIN {rows}')
+            plan = [line for line, in cursor.fetchall()]
+        reads = [number for number, line in enumerate(plan) if ' on concepts_sources' in line]
+        self.assertEqual(len(reads), 5)
+        for number in reads:
+            self.assertRegex(plan[number + 1], r'Index Cond: .*concept_id = concepts\.id')
+
+    def test_a_release_made_private_while_its_links_are_found_leaves_no_trace(self):
+        """The request-scoped engine reads a stored value set outside one snapshot (core.fhir.stored)"""
+        root = ConceptFactory(parent=self.ciel, mnemonic='late', sources=[self.ciel])
+        ConceptFactory(parent=self.ciel, mnemonic='late', version='late-2', versioned_object=root,
+                       sources=[self.ciel_v2])
+        expander, changed = Expander.__new__(Expander), []
+        expander.expansion, expander.resolver = self.fevers_v1.expansion, FhirResolver()
+        member = Row(root.id, root.id, self.ciel.id)
+        self.assertEqual(expander.releases([member])[root.id]['version'], 'v2')
+
+        def made_private_first(execute, sql, *args):
+            if 'FROM "concepts_sources"' in sql and not changed:
+                changed.append(sql)
+                Source.objects.filter(id=self.ciel_v2.id).update(public_access=ACCESS_TYPE_NONE)
+            return execute(sql, *args)
+        with connection.execute_wrapper(made_private_first):
+            self.assertEqual(expander.releases([member]), {root.id: None})
+        self.assertTrue(changed)
 
     def test_all_members_are_read_when_their_tables_are_recorded_as_empty(self):
         """A test's rows are in an open transaction, so autovacuum can record its tables as empty while it runs. All
