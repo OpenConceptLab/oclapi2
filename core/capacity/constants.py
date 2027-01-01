@@ -54,6 +54,10 @@ CAPACITY_EXCEEDED_ERROR_CODE = 'capacity_exceeded'
 # The "event" of the JSON log lines, which CloudWatch metric filters match on.
 LOG_EVENT = 'ocl_capacity'
 CONFIG_LOG_EVENT = 'ocl_capacity_config'
+QUICK_RUN_LOG_EVENT = 'ocl_fhir_quick_run'  # a FHIR request that ran without a slot (core.fhir.load), and how it ended:
+QUICK_RUN_ANSWERED = 'answered'
+QUICK_RUN_FOUND_SLOT = 'found-slot'  # not done in time, and runs again with one
+QUICK_RUN_REFUSED = 'refused'  # not done in time, and none was free
 
 REDIS_KEY_PREFIX = 'ocl:capacity'
 # Keys beside the FHIR lane (core.capacity.limiter.FhirGate)

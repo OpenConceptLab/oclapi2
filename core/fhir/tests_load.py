@@ -6,7 +6,7 @@ import redis
 from django.contrib.auth.models import AnonymousUser
 from django.test import RequestFactory, override_settings
 
-from core.capacity.limiter import FhirGate, RedisLanes
+from core.capacity.limiter import FhirGate, RedisLanes, get_task_id
 from core.capacity.tests.tests import CapacityTestMixin
 from core.common.tests import OCLAPITestCase
 from core.fhir import load, outcomes
@@ -40,6 +40,9 @@ def heavy():
 
 
 class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
+    def quick_runs(self):
+        return [line for line in self.lines() if line['event'] == 'ocl_fhir_quick_run']
+
     def run_heavy(self, user=None):
         """How a heavy request ends, and after how long"""
         started = time.monotonic()
@@ -60,7 +63,43 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
         self.fill()
         for _ in range(5):
             self.assertEqual(load.within_capacity(self.request(), lambda: 'answered'), 'answered')
-        self.assertEqual(self.lines(), [])
+        self.assertEqual([line['result'] for line in self.quick_runs()], ['answered'] * 5)
+        self.assertEqual(self.lines(), self.quick_runs())
+
+    def test_each_quick_run_writes_how_it_ended_and_its_time(self):
+        gates = self.fill()
+        self.run_heavy()
+        line, = self.quick_runs()
+        self.assertTrue(50 <= line.pop('ms') < 100)
+        self.assertEqual(line, {
+            'event': 'ocl_fhir_quick_run', 'result': 'refused', 'endpoint': 'fhir $expand', 'quick_ms': 50,
+            'per_task': 2, 'task': get_task_id()})
+        self.run_heavy()  # told to wait: no quick run
+
+        def invalid():
+            raise outcomes.InvalidError()
+
+        def frees_a_slot():
+            gates[0].release()
+            heavy()
+        for answer, error in ((invalid, outcomes.InvalidError), (frees_a_slot, outcomes.TooCostlyError)):
+            with self.assertRaises(error):
+                load.within_capacity(self.request(UserProfileFactory()), answer)
+        self.assertEqual([line['result'] for line in self.quick_runs()], ['refused', 'answered', 'found-slot'])
+
+    def test_a_quick_run_is_at_most_half_of_either_time_limit(self):
+        self.configure(fhir={'quick_ms': 100000})
+        gate = FhirGate(self.request()).acquire()
+        self.gates.append(gate)
+        for search, operation, expected in ((5000, 10000, 2500), (5000, 3000, 1500), (0, 10000, 0), (5000, -1, 0)):
+            with self.subTest(search=search, operation=operation), override_settings(
+                    FHIR_SEARCH_TIMEOUT_MS=search, FHIR_TX_TIME_LIMIT_MS=operation):
+                self.assertEqual(gate.quick_ms, expected)
+
+    def test_with_no_slots_at_all_the_quick_ones_are_answered(self):
+        self.configure(fhir={'per_task': 0})
+        self.assertEqual(load.within_capacity(self.request(), lambda: 'answered'), 'answered')
+        self.assertIsInstance(self.run_heavy()[0], outcomes.BusyError)
 
     def test_its_own_error_is_its_answer(self):
         """However late: only too costly may be the quick time's doing"""
@@ -81,7 +120,7 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
         self.assertEqual((status, headers), (429, {'Retry-After': '5'}))
         self.assertEqual(outcome['issue'][0]['code'], 'throttled')
         self.assertIn('try again in 5 seconds', outcome['issue'][0]['details']['text'])
-        line, = self.lines()
+        line, = [line for line in self.lines() if line not in self.quick_runs()]
         self.assertEqual(
             {key: line[key] for key in ('decision', 'endpoint', 'tier', 'fhir_task_in_flight', 'fhir_task_limit')},
             {'decision': 'refused', 'endpoint': 'fhir $expand', 'tier': None, 'fhir_task_in_flight': 2,
@@ -99,7 +138,7 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
         self.assertEqual(load.within_capacity(self.request(), lambda: 'answered'), 'answered')
 
     def test_while_a_task_is_busy_one_at_a_time_runs_without_a_slot(self):
-        """However many callers there are, so a worker stays free"""
+        """However many callers there are. Until it is, nothing limits them"""
         self.fill()
 
         def another():

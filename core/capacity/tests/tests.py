@@ -122,6 +122,17 @@ class CapacityConfigTest(OCLTestCase):
         with override_settings(CAPACITY_LIMIT_MODE='loud'):
             self.assertEqual(get_defaults()['mode'], 'shadow')
 
+    def test_fhir_s_default_mode_is_a_setting_of_its_own(self):
+        """Enforce when it's unset, whatever the heavy calls' mode is, and until staff change it"""
+        for mode, fhir_mode, expected in (
+                ('off', 'enforce', 'enforce'), ('enforce', 'off', 'off'), ('off', 'shadow', 'shadow'),
+                ('off', 'loud', 'enforce')):
+            with self.subTest(mode=mode, fhir_mode=fhir_mode), override_settings(
+                    CAPACITY_LIMIT_MODE=mode, CAPACITY_FHIR_LIMIT_MODE=fhir_mode):
+                self.assertEqual((get_defaults()['mode'], get_defaults()['fhir']['mode']), (mode, expected))
+                self.assertEqual(resolve({'fhir': {'mode': 'shadow'}})['fhir']['mode'], 'shadow')
+        self.assertEqual(settings.CAPACITY_FHIR_LIMIT_MODE, 'enforce')
+
     def test_validate_rejects_bad_configs(self):
         cases = [
             ({'bogus': 1}, 'Unknown setting "bogus".'),

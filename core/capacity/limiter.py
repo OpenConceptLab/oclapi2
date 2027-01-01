@@ -39,7 +39,7 @@ from core.capacity.constants import (
     FHIR_BUSY, FHIR_TURN, FHIR_WAITING,
     DECISION_ADMITTED, DECISION_SHADOW_REFUSED, DECISION_REFUSED, DECISION_UNAVAILABLE, ENDPOINT_MATCH,
     HEADER_DECISION, HEADER_LIMIT, HEADER_IN_FLIGHT, HEADER_TIER, HEADER_TIER_LIMIT, HEADER_TIER_IN_FLIGHT,
-    HEADER_SUGGESTED_CONCURRENCY, CAPACITY_EXCEEDED_ERROR_CODE, LOG_EVENT, REDIS_KEY_PREFIX)
+    HEADER_SUGGESTED_CONCURRENCY, CAPACITY_EXCEEDED_ERROR_CODE, LOG_EVENT, QUICK_RUN_LOG_EVENT, REDIS_KEY_PREFIX)
 from core.capacity.logs import emit
 from core.capacity.threads import RedisThread
 from core.common.utils import get_event_metadata
@@ -568,7 +568,9 @@ class FhirGate(CapacityGate):
 
     @property
     def quick_ms(self):
-        return self.config['fhir']['quick_ms']
+        """At most half of a search's and of an operation's time, so a quick run is never the full one"""
+        limit = min(settings.FHIR_SEARCH_TIMEOUT_MS, settings.FHIR_TX_TIME_LIMIT_MS)
+        return max(min(self.config['fhir']['quick_ms'], limit // 2), 0)
 
     @property
     def wait_key(self):
@@ -662,6 +664,11 @@ class FhirGate(CapacityGate):
     def log(self):
         if self.full or self.error:  # not a line for every FHIR request
             super().log()
+
+    def log_quick_run(self, result, milliseconds):
+        """How a run without a slot ended, and after how long: what `quick_ms` and `per_task` are tuned by"""
+        emit({'event': QUICK_RUN_LOG_EVENT, 'result': result, 'endpoint': self.endpoint, 'ms': milliseconds,
+              'quick_ms': self.quick_ms, 'per_task': self.config['fhir']['per_task'], 'task': get_task_id()})
 
 
 class CapacityLimitMixin:

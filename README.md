@@ -65,6 +65,8 @@ Semantic `$match` calls (kNN search and/or the in-request rerank) and `$rerank` 
 
 The mode and all the numbers are runtime settings, changed by staff with `GET`/`PATCH`/`PUT /capacity/config/` or `python manage.py capacity show|set|reset|history|status`. Each change is kept in `/capacity/config/history/`, and every API process picks it up within `CAPACITY_CONFIG_CACHE_SECONDS` (10). `CAPACITY_LIMIT_MODE` sets the mode until staff first change it. If Redis can't be reached, calls go ahead uncounted.
 
+FHIR's operations and searches have a limit of their own, by load alone and the same for every caller (`fhir` in the same settings; how it works is in `core/fhir/load.py`). It starts in `enforce`: `CAPACITY_FHIR_LIMIT_MODE` sets its mode until staff first change it, and `CAPACITY_LIMIT_MODE` doesn't.
+
 ### Run Checks
 (use the `docker exec` command in a service started with `docker compose up -d`)
 1. Pylint (pep8):

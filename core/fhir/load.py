@@ -1,6 +1,8 @@
 """
-How FHIR's operations and searches share the server: only a few heavy ones run at once on each API task, so the rest of
-the API keeps workers free (OpenConceptLab/ocl_online#1009). It depends on load only, and is the same for every caller.
+How FHIR's operations and searches share the server: only a few heavy ones run at once on each API task, so they leave
+workers to the rest of the API (OpenConceptLab/ocl_online#1009). It depends on load only, and is the same for every
+caller. It counts only them: not a read of one resource, and not a heavy `$match`, whose own lanes don't count these
+either, so the two can fill a task together.
 
 - A request takes one of its task's slots (the FHIR lane of the capacity limiter, core.capacity.limiter.FhirGate) and
   runs with its full time limit.
@@ -8,8 +10,10 @@ the API keeps workers free (OpenConceptLab/ocl_online#1009). It depends on load 
   most: most are answered well within it. One that isn't takes a slot, if one is free by then, and runs again with its
   full time; else it's a 429 that says when to try again (outcomes.BusyError).
 - Until then, when no slot is free: that caller's requests are answered so at once, and of the others' only one at a
-  time gets its quick run on that task. So however many heavy ones come, a worker stays free for the rest of the API.
+  time gets its quick run on that task. Before a task's first such answer nothing limits the quick runs: for `quick_ms`,
+  every worker can be in one.
 - A caller may have every slot, but one less while another waits for one (FhirGate.get_lanes).
+- So `per_task` counts slots, not workers: a quick run has a worker and no slot, and so has an answer being written.
 
 within_capacity() bounds the quick run by a deadline (DEADLINE) that every time limit of FHIR's reads
 (deadline_in): a limit ends when it would, or at that deadline if it's earlier.
@@ -17,6 +21,7 @@ within_capacity() bounds the quick run by a deadline (DEADLINE) that every time 
 import time
 from contextvars import ContextVar
 
+from core.capacity.constants import QUICK_RUN_ANSWERED, QUICK_RUN_FOUND_SLOT, QUICK_RUN_REFUSED
 from core.capacity.limiter import FhirGate
 from core.fhir import outcomes
 
@@ -57,13 +62,18 @@ def within_capacity(request, answer):
     gate = FhirGate(request).acquire()
     tried = gate.refused and gate.quick_ms > 0 and gate.may_try()
     if tried:
+        started, done = time.monotonic(), True  # (an error it raises is its answer)
         try:
             done, result = quick_answer(answer, gate.quick_ms)
         finally:
+            milliseconds = int((time.monotonic() - started) * 1000)
             gate.end_try()
+            if done:
+                gate.log_quick_run(QUICK_RUN_ANSWERED, milliseconds)
         if done:
             return result
         gate = FhirGate(request).acquire()
+        gate.log_quick_run(QUICK_RUN_REFUSED if gate.refused else QUICK_RUN_FOUND_SLOT, milliseconds)
     try:
         if gate.refused:
             if tried:

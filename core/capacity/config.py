@@ -33,9 +33,11 @@ DEFAULTS = {
     'tiers': {TIER_STAFF: 4, TIER_CORE: 4, TIER_EARLY_ACCESS: 3, TIER_PREVIEW: 2},  # ceilings, not reservations
     'per_user': {TIER_STAFF: 4, TIER_CORE: 3, TIER_EARLY_ACCESS: 2, TIER_PREVIEW: 1},
     'fhir': {  # FHIR's operations and searches (core.fhir.load), whoever sends them; the settings above aren't theirs
-        'mode': MODE_ENFORCE,
-        'per_task': 2,  # on each API task: half its workers
-        'quick_ms': 2000,  # how long one may run when they're all taken: an ordinary one takes 0.5 to 2 s
+        'mode': MODE_ENFORCE,  # the boot default comes from settings.CAPACITY_FHIR_LIMIT_MODE
+        'per_task': 2,  # on each API task: half its workers; 0 leaves only the quick runs
+        # how long one may run when they're all taken: an ordinary one takes 0.5 to 2 s. At most half of FHIR's own
+        # time limits, whatever is set here (core.capacity.limiter.FhirGate.quick_ms); 0 for no quick runs
+        'quick_ms': 2000,
     },
     'lease_seconds': 60,  # a call's lease expires this long after its last renewal, so a dead worker's frees
     'renew_seconds': 20,
@@ -59,6 +61,9 @@ def get_defaults():
     mode = getattr(settings, 'CAPACITY_LIMIT_MODE', None)
     if mode in MODES:
         defaults['mode'] = mode
+    fhir_mode = getattr(settings, 'CAPACITY_FHIR_LIMIT_MODE', None)
+    if fhir_mode in MODES:
+        defaults['fhir']['mode'] = fhir_mode
     return defaults
 
 
