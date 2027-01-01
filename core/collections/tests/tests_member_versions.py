@@ -12,8 +12,9 @@ import re
 from django.db import connection
 from django.db.migrations import AddField, RunSQL
 from django.db.migrations.executor import MigrationExecutor
+from django.db.models.sql import Query
 from django.test.utils import CaptureQueriesContext
-from mock import patch
+from mock import Mock, patch
 from rest_framework.test import APIClient
 
 from core.collections.constants import EXPANSION_FHIR_RULES_TOGGLE, VERSION_EXPANSION_LATEST
@@ -29,6 +30,7 @@ from core.common.constants import ACCESS_TYPE_NONE
 from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory
+from core.mappings.tests.factories import MappingFactory
 from core.orgs.tests.factories import OrganizationFactory
 from core.sources.models import Source
 from core.sources.tests.factories import OrganizationSourceFactory
@@ -609,6 +611,95 @@ class MoreValueSetsTest(MemberVersionsTestMixin, OCLTestCase):
         self.build(ON)
         self.assertIn({'concept': self.heads['code4'].uri, 'version': '3.0.0'},
                       Expansion.compare(expansion, self.expansion)['concept_versions']['removed'])
+
+
+class ReadsTest(MemberVersionsTestMixin, OCLTestCase):
+    """Statements about a few concepts start from those concepts, however many OCL holds"""
+
+    def include(self, selected, kept):
+        """MemberVersions.include() of `selected` (concepts in 1.0.0) of which the parameters keep `kept`: what it
+        returns, and the statements it ran"""
+        member_versions = MemberVersions(self.expansion, ON, [], from_scratch=True)
+        apply_parameters = Mock(side_effect=lambda concepts, _: concepts.filter(id__in=kept))
+        with CaptureQueriesContext(connection) as queries:
+            result = member_versions.include([(self.v1, selected)], apply_parameters)
+            result = result if result is False else set(result.values_list('id', flat=True))
+        self.assertEqual(apply_parameters.called, result is not False)  # to nothing, a malformed one never mattered
+        return result, [query['sql'] for query in queries.captured_queries]
+
+    def test_what_an_include_selected(self):
+        """False only when it selected nothing: one whose concepts the parameters all leave out was resolved. No
+        statement asks for the first concept selected (LIMIT 1), for which every concept's id could be read"""
+        code1 = self.rows['code1'].id
+        selected = Concept.objects.filter(id__in=self.v1.concepts.exclude(mnemonic='code3').values('id'))
+        for kept, concepts, expected in (
+                ([code1], selected, {code1}), ([], selected, set()),
+                ([code1], selected.filter(mnemonic='code9'), False)):
+            with self.subTest(kept=kept, expected=expected):
+                result, statements = self.include(concepts, kept)
+                self.assertEqual(result, expected)
+                self.assertEqual([sql for sql in statements if 'FROM "concepts"' in sql and 'LIMIT 1' in sql], [])
+
+    def test_what_a_reference_selected_in_several_versions(self):
+        """Without the rules too, whether a reference selected anything is counted, never asked with LIMIT 1. What it
+        adds is read in one query, not one a mapping, and only the ids are read of what an exclusion takes away"""
+        kept, excluded = (
+            MappingFactory(parent=self.source, from_concept=self.heads['code1'], to_concept=self.heads[code])
+            for code in ('code2', 'code4'))
+        for mapping in (kept, excluded):
+            mapping.sources.add(self.v1, self.v2)
+        self.reference()
+        self.reference(reference_type='mappings')
+        self.reference(reference_type='mappings', code=excluded.mnemonic, include=False)
+        self.reference(code='code3', include=False)
+        with CaptureQueriesContext(connection) as queries:
+            self.build(OFF, **{'system-version': f'{CODE_SYSTEM}|1.0.0,{CODE_SYSTEM}|2.0.0'})
+        self.assertEqual(self.concepts(), {self.rows['code1'].id, self.code2_v2.id, self.rows['code4'].id})
+        joined = [query['sql'] for query in queries.captured_queries if 'UNION ALL' in query['sql']]
+        self.assertTrue(joined)
+        self.assertEqual([sql for sql in joined if 'LIMIT 1' in sql], [])
+        self.assertEqual(list(self.expansion.mappings.values_list('id', flat=True)), [kept.id])
+        self.assertEqual([query['sql'] for query in queries.captured_queries if re.search(
+            r'FROM "(concepts|mappings)" WHERE "\1"\."id" = \d+', query['sql'])], [])
+        taken = [sql for sql in (query['sql'] for query in queries.captured_queries) if re.search(
+            r'FROM "(concepts|mappings)" WHERE "\1"\."versioned_object_id" IN \(SELECT', sql)]
+        self.assertEqual(len(taken), 2)  # the concept's and the mapping's
+        self.assertEqual([sql for sql in taken if not re.match(
+            r'SELECT "(concepts|mappings)"\."id"( AS "id")? FROM', sql)], [])
+
+    def test_where_members_are_is_read_from_the_members(self):
+        """The versions that hold an import's members, and those that hold the members of an expansion built without
+        the rules: no statement tests a link, or a version, against one list or another (an OR of IN subqueries), which
+        PostgreSQL can answer only by reading every link"""
+        collection = self.value_set({'version': '1.0.0'}, evaluation=OFF)
+        collection.expansion.concepts.add(self.code2_v2, self.rows['code4'])
+        imported = ImportedValueSet(MemberVersions(self.expansion, ON, []), collection, collection.expansion)
+        with CaptureQueriesContext(connection) as queries:
+            self.assertEqual({version.version for version in imported.versions}, {'1.0.0', 'HEAD'})
+            collection.expansion.get_legacy_memberships()
+        statements = [query['sql'] for query in queries.captured_queries]
+        self.assertTrue([sql for sql in statements if 'FROM "concepts_sources"' in sql])
+        self.assertEqual([sql for sql in statements if re.search(
+            r'"(concepts_sources"\."concept_id|sources"\."id)" IN \(SELECT .* OR .*"\1" IN \(SELECT', sql)], [])
+
+    def test_an_import_held_in_many_releases(self):
+        """A member no version its expansion recorded holds is one of each live release that does. Twice the releases
+        take about twice the work: their results are joined once, not nested in each other a release at a time"""
+        row = ConceptFactory(parent=self.source, mnemonic='code1', version='r', versioned_object=self.heads['code1'])
+        row.sources.clear()
+        collection = self.value_set({'code': 'code2'}, evaluation=OFF)
+        collection.expansion.concepts.add(row)
+        self.reference(system=None, valueset=[VALUE_SET])
+        copies, held = [], set()
+        for count in (5, 10):
+            while len(held) < count:
+                version = f'9.{len(held)}.0'
+                self.release(version, row)
+                held.add(('code1', version))
+            with patch.object(Query, 'clone', autospec=True, side_effect=Query.clone) as clone:
+                self.assertTrue(held <= self.members(ON))
+            copies.append(clone.call_count)
+        self.assertLess(copies[1], 3 * copies[0])
 
 
 class UnrecordedImportTest(MemberVersionsTestMixin, OCLTestCase):

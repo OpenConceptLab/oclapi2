@@ -1743,6 +1743,14 @@ class SourceChildMixin(ChecksumModel):
         return errors
 
     @classmethod
+    def ids_in(cls, *querysets):
+        """The rows whose id one of these querysets gives (each one column of ids): one IN over their UNION ALL,
+        which PostgreSQL answers by the primary key. An OR of IN subqueries it can only answer by reading every
+        row."""
+        first, *rest = [queryset.order_by() for queryset in querysets]
+        return cls.objects.filter(id__in=first.union(*rest, all=True) if rest else first)
+
+    @classmethod
     def ids_of(cls, resources, roots):
         """The ids of the concepts or mappings (a queryset) whose versioned object is one of these. Many are compared
         here: sent with the queries of each reference a build evaluates, they took minutes"""
