@@ -653,7 +653,8 @@ class FhirGate(CapacityGate):
         self.ask_redis(tell)
 
     def keep_a_slot(self):
-        """For this caller, refused: no other has every slot until a long request has ended and this one is back"""
+        """For this caller, refused: no other has every slot until a long request has ended and this one is back (but
+        with one slot in all: get_lanes)"""
         def keep():
             seconds = 2 * self.retry_after + 10
             pipeline = RedisLanes.get_client().pipeline()

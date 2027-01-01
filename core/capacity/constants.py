@@ -64,7 +64,7 @@ REDIS_KEY_PREFIX = 'ocl:capacity'
 # Keys beside the FHIR lane (core.capacity.limiter.FhirGate)
 FHIR_WAIT = 'fhir_wait'  # a caller told to wait
 FHIR_BUSY = 'fhir_busy'  # an API task that told one to
-FHIR_WAITING = 'fhir_waiting'  # the callers it told to, for whom it keeps a slot
+FHIR_WAITING = 'fhir_waiting'  # the callers it told to, for whom it keeps a slot if it has two or more
 FHIR_TURN = 'fhir_turn'  # the request running without a slot on a busy task
 
 SOURCE_API = 'api'

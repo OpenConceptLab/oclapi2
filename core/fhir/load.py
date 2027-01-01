@@ -12,7 +12,8 @@ either, so the two can fill a task together.
 - Until then, when no slot is free: that caller's requests are answered so at once, and of the others' only one at a
   time gets its quick run on that task. Before a task's first such answer nothing limits the quick runs: for `quick_ms`,
   every worker can be in one.
-- A caller may have every slot, but one less while another waits for one (FhirGate.get_lanes).
+- A caller may have every slot, but one less while another waits for one (FhirGate.get_lanes). With one slot in all,
+  the default, there's none to keep for who waits: it goes to whoever asks first once it's free.
 - So `per_task` counts slots, not workers: a quick run has a worker and no slot, and so has an answer being written.
 
 within_capacity() bounds the quick run by a deadline (DEADLINE) that every time limit of FHIR's reads
