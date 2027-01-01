@@ -39,6 +39,7 @@ def heavy():
     raise outcomes.TooCostlyError()
 
 
+@override_settings(FHIR_SEARCH_TIMEOUT_MS=5000, FHIR_TX_TIME_LIMIT_MS=10000)  # a quick run is at most half of either
 class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
     def quick_runs(self):
         return [line for line in self.lines() if line['event'] == 'ocl_fhir_quick_run']
@@ -315,7 +316,7 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
             self.assertIsInstance(self.run_heavy()[0], outcomes.TooCostlyError)
 
 
-@override_settings(CAPACITY_TASK_ID='task-a')
+@override_settings(CAPACITY_TASK_ID='task-a', FHIR_SEARCH_TIMEOUT_MS=5000, FHIR_TX_TIME_LIMIT_MS=10000)
 class FhirLoadViewsTest(FhirLoadTestMixin, OCLAPITestCase):
     def test_a_second_run_has_its_own_resolver(self):
         gates, resolvers = self.fill(), []
