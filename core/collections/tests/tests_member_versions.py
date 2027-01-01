@@ -642,7 +642,7 @@ class ReadsTest(MemberVersionsTestMixin, OCLTestCase):
 
     def test_what_a_reference_selected_in_several_versions(self):
         """Without the rules too, whether a reference selected anything is counted, never asked with LIMIT 1. What it
-        adds is read in one query, not one a mapping"""
+        adds is read in one query, not one a mapping, and only the ids are read of what an exclusion takes away"""
         kept, excluded = (
             MappingFactory(parent=self.source, from_concept=self.heads['code1'], to_concept=self.heads[code])
             for code in ('code2', 'code4'))
@@ -661,6 +661,11 @@ class ReadsTest(MemberVersionsTestMixin, OCLTestCase):
         self.assertEqual(list(self.expansion.mappings.values_list('id', flat=True)), [kept.id])
         self.assertEqual([query['sql'] for query in queries.captured_queries if re.search(
             r'FROM "(concepts|mappings)" WHERE "\1"\."id" = \d+', query['sql'])], [])
+        taken = [sql for sql in (query['sql'] for query in queries.captured_queries) if re.search(
+            r'FROM "(concepts|mappings)" WHERE "\1"\."versioned_object_id" IN \(SELECT', sql)]
+        self.assertEqual(len(taken), 2)  # the concept's and the mapping's
+        self.assertEqual([sql for sql in taken if not re.match(
+            r'SELECT "(concepts|mappings)"\."id"( AS "id")? FROM', sql)], [])
 
     def test_where_members_are_is_read_from_the_members(self):
         """The versions that hold an import's members, and those that hold the members of an expansion built without

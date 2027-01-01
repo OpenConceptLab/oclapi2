@@ -5029,7 +5029,7 @@ class Expansion(VersionCompareMixin, BaseResourceModel):
                 rel.remove(*resources)
             else:
                 resources_updated = klass.objects.filter(
-                    versioned_object_id__in=resources.values_list('versioned_object_id', flat=True))
+                    versioned_object_id__in=resources.values_list('versioned_object_id', flat=True)).only('id')
                 rel.remove(*resources_updated)
         return resources_updated
 
