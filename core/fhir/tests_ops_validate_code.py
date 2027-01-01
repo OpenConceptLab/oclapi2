@@ -8,21 +8,28 @@ caller isn't shown answers as missing; a fixed number of queries; a CodeableConc
 request-scoped engine. OpenConceptLab/ocl_online#451, OpenConceptLab/ocl_online#452.
 """
 import re
+import time
+from unittest.mock import patch
 
 from django.db import connection
+from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 
 from core.collections.models import Collection, ConceptMembership, Expansion
 from core.collections.tests.factories import ExpansionFactory
 from core.common.constants import ACCESS_TYPE_NONE
-from core.common.tests import OCLTestCase
+from core.common.tests import OCLAPITransactionTestCase, OCLTestCase
 from core.concepts.tests.factories import ConceptFactory
-from core.fhir.outcomes import MESSAGE_ID_EXTENSION
+from core.fhir.constants import LOOKUP_TOO_COSTLY, VALIDATION_TOO_COSTLY
+from core.fhir.engine.operations import BATCH_DEADLINE, takes
+from core.fhir.outcomes import MESSAGE_ID_EXTENSION, TooCostlyError
+from core.fhir.parameters import FhirParameters
 from core.fhir.tests_ops_lookup import (
     OpsCorpusMixin, name, CIEL, ICD10, HIV, REST, UNKNOWN, FEVERS, SHARED)
 from core.fhir.tests_search import source, collection
 from core.orgs.tests.factories import OrganizationFactory
 from core.url_registry.factories import GlobalURLRegistryFactory
+from core.url_registry.tests_resolution import set_registry_toggle
 
 DRAFT_ONLY = 'http://example.org/fhir/CodeSystem/head-only'
 GONE = 'http://example.org/fhir/CodeSystem/gone'
@@ -638,3 +645,52 @@ class ValidateCodeWithoutRegistryTest(ValidateCodeCases, OCLTestCase):
 
 class ValidateCodeWithRegistryTest(ValidateCodeCases, OCLTestCase):
     registry = True
+
+
+class StoredCodeTimeoutTest(OCLAPITransactionTestCase):
+    """A stored $lookup's and $validate-code's statements are bounded as those on carried content are (422)."""
+
+    def setUp(self):
+        super().setUp()
+        set_registry_toggle(False)
+        org = OrganizationFactory(mnemonic='CIEL')
+        source(org, 'CIEL', canonical_url=CIEL)
+        source(org, 'CIEL', 'v1', released=True, canonical_url=CIEL)
+
+    def statuses(self, lookup=False):
+        def slow(*_):
+            with connection.cursor() as cursor:
+                cursor.execute('SELECT pg_sleep(1)')
+
+        with patch('core.fhir.ops.lookup.find_concept', slow), \
+                patch('core.fhir.ops.validate_code.find_concept', slow), \
+                patch('core.fhir.ops.validate_code.member', slow), \
+                patch('core.fhir.ops.validate_code.value_set_version'):
+            responses = [
+                self.client.get('/fhir/CodeSystem/$validate-code', {'url': CIEL, 'code': '1'}),
+                self.client.get('/orgs/CIEL/ValueSet/any/$validate-code', {'system': CIEL, 'code': '1'})]
+            if lookup:
+                responses.append(self.client.get('/fhir/CodeSystem/$lookup', {'system': CIEL, 'code': '1'}))
+        return [(response.status_code, response.json()['issue'][0]['details']['text']) for response in responses]
+
+    def test_a_cancelled_statement_is_too_costly(self):
+        with override_settings(FHIR_TX_TIME_LIMIT_MS=50):
+            self.assertEqual(
+                self.statuses(lookup=True), [(422, VALIDATION_TOO_COSTLY)] * 2 + [(422, LOOKUP_TOO_COSTLY)])
+
+        started = time.monotonic()  # a validation in a batch ends by the batch's deadline
+        token = BATCH_DEADLINE.set(started + 0.5)
+        self.addCleanup(BATCH_DEADLINE.reset, token)
+        self.assertEqual(self.statuses(), [(422, VALIDATION_TOO_COSTLY)] * 2)
+        self.assertTrue(0.5 <= time.monotonic() - started < 1)  # the first one's statement was cancelled
+
+
+class StoredTargetTimeoutTest(OCLAPITransactionTestCase):
+    def test_finding_what_ocl_stores_is_in_the_time_too(self):
+        def slow(*_):
+            with connection.cursor() as cursor:
+                cursor.execute('SELECT pg_sleep(1)')
+        parameters = FhirParameters([('tx-resource', {'resourceType': 'CodeSystem', 'url': 'http://x.org/other'})])
+        with patch('core.fhir.engine.operations.ocl_stores', slow), override_settings(FHIR_TX_TIME_LIMIT_MS=50):
+            with self.assertRaises(TooCostlyError):
+                takes(parameters, None, 'CodeSystem', [CIEL])

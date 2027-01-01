@@ -1,8 +1,8 @@
 """
 The capacity limit on heavy calls (OpenConceptLab/ocl_online#275): semantic `$match` (kNN searches and/or the
-in-request rerank) and `$rerank`. It caps how many run at once across all users, to protect the API workers and
-Elasticsearch. It isn't a quota: it charges nothing, and a call it refuses (in enforce mode only) is asked to retry
-shortly.
+in-request rerank) and `$rerank`; and, in a lane of their own, FHIR's operations and searches (FhirGate). It caps how
+many run at once across all users, to protect the API workers and Elasticsearch. It isn't a quota: it charges nothing,
+and a call it refuses (in enforce mode only) is asked to retry shortly.
 
 Each lane is a Redis sorted set of leases: member = a random token per call, score = the lease's expiry in ms by
 Redis's own clock, so the API tasks' clocks don't matter. A call takes a lease in every lane that applies to it, in
@@ -35,10 +35,12 @@ from rest_framework.response import Response
 from core.capacity.config import get_config
 from core.capacity.constants import (
     TIERS, DEFAULT_TIER, MODE_OFF, MODE_ENFORCE, ENFORCE_FOR_ALL, CAPACITY_AWARE_METADATA_KEY, TIER_STAFF,
-    LANE_API_HEAVY, LANE_API_HEAVY_TASK, LANE_ES2_KNN, LANE_TIER, LANE_USER,
+    LANE_API_HEAVY, LANE_API_HEAVY_TASK, LANE_ES2_KNN, LANE_TIER, LANE_USER, LANE_FHIR_TASK, LANE_FHIR_USER, FHIR_WAIT,
+    FHIR_BUSY, FHIR_TURN, FHIR_WAITING,
     DECISION_ADMITTED, DECISION_SHADOW_REFUSED, DECISION_REFUSED, DECISION_UNAVAILABLE, ENDPOINT_MATCH,
     HEADER_DECISION, HEADER_LIMIT, HEADER_IN_FLIGHT, HEADER_TIER, HEADER_TIER_LIMIT, HEADER_TIER_IN_FLIGHT,
-    HEADER_SUGGESTED_CONCURRENCY, CAPACITY_EXCEEDED_ERROR_CODE, LOG_EVENT, REDIS_KEY_PREFIX)
+    HEADER_SUGGESTED_CONCURRENCY, CAPACITY_EXCEEDED_ERROR_CODE, LOG_EVENT, QUICK_RUN_LOG_EVENT, QUICK_RUN_FOUND_SLOT,
+    QUICK_RUN_REFUSED, QUICK_RUN_UNCOUNTED, REDIS_KEY_PREFIX)
 from core.capacity.logs import emit
 from core.capacity.threads import RedisThread
 from core.common.utils import get_event_metadata
@@ -95,6 +97,12 @@ if held == #KEYS then
   end
 end
 return held
+"""
+
+# KEYS: a turn. ARGV: token. Gives the turn back if this token still holds it.
+RELEASE_TURN_SCRIPT = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+return 0
 """
 
 # KEYS: lanes. Returns each lane's count of unexpired leases.
@@ -328,6 +336,10 @@ class CapacityGate:
         self.released_at = None
 
     @property
+    def mode(self):
+        return self.config['mode']
+
+    @property
     def refused(self):
         return self.decision == DECISION_REFUSED
 
@@ -357,10 +369,10 @@ class CapacityGate:
         self.started_at = time.monotonic()
         try:
             self.config = get_config()
-            if self.config['mode'] == MODE_OFF:
+            if self.mode == MODE_OFF:
                 return self
             self.queue_ms = get_queue_ms(self.request)
-            self.tier = get_tier(self.request.user)
+            self.tier = self.read_tier()
             self.lanes = self.get_lanes()
             self.enforced = self.is_enforced()
             if not RedisLanes.is_available():
@@ -386,6 +398,9 @@ class CapacityGate:
                 self.decision, self.retry_after = DECISION_UNAVAILABLE, None
         return self
 
+    def read_tier(self):
+        return get_tier(self.request.user)
+
     def get_lanes(self):
         config = self.config
         cluster = config['api_heavy']['cluster']
@@ -402,7 +417,7 @@ class CapacityGate:
         return lanes
 
     def is_enforced(self):
-        if self.config['mode'] != MODE_ENFORCE:
+        if self.mode != MODE_ENFORCE:
             return False
         if self.config['enforce_for'] == ENFORCE_FOR_ALL:
             return True
@@ -507,7 +522,7 @@ class CapacityGate:
         emit({
             'event': LOG_EVENT,
             'decision': self.decision,
-            'mode': self.config['mode'],
+            'mode': self.mode,
             'enforced': self.enforced,
             'endpoint': self.endpoint,
             'semantic': self.semantic,
@@ -523,6 +538,8 @@ class CapacityGate:
             **lane_fields(LANE_ES2_KNN, 'es2_knn_'),
             **lane_fields(LANE_TIER, 'tier_'),
             **lane_fields(LANE_USER, 'user_'),
+            **lane_fields(LANE_FHIR_TASK, 'fhir_task_'),
+            **lane_fields(LANE_FHIR_USER, 'fhir_user_'),
             'suggested': self.get_suggested_concurrency(),
             'retry_after': self.retry_after,
             'held_ms': int((self.released_at - self.started_at) * 1000) if self.holding else None,
@@ -535,6 +552,137 @@ class CapacityGate:
             'automatch_run_id': str(metadata.get('automatch_run_id') or '')[:20] or None,
             'cid': get_cid(),
         })
+
+
+class FhirGate(CapacityGate):
+    """
+    Admission for one FHIR operation or search (core.fhir.load.within_capacity): a slot of its API task's FHIR lane.
+    By load only: the lane, its limit and its mode (`fhir` in the config) are the same for every caller.
+    """
+    def __init__(self, request):
+        super().__init__(request, endpoint=f'fhir {request.path.rstrip("/").rsplit("/", 1)[-1]}'[:60])
+        self.has_turn = False
+
+    @property
+    def mode(self):
+        return self.config['fhir']['mode']
+
+    @property
+    def quick_ms(self):
+        """At most half of a search's and of an operation's time, so a quick run is never the full one"""
+        limit = min(settings.FHIR_SEARCH_TIMEOUT_MS, settings.FHIR_TX_TIME_LIMIT_MS)
+        return max(min(self.config['fhir']['quick_ms'], limit // 2), 0)
+
+    @property
+    def wait_key(self):
+        """Set while this caller is told to wait. None for one who isn't signed in: it can't be told from others"""
+        return lane_key(FHIR_WAIT, self.request.user.id) if self.request.user.id else None
+
+    @property
+    def busy_key(self):
+        """Set while anyone was told to wait by this task"""
+        return lane_key(FHIR_BUSY, get_task_id())
+
+    @property
+    def waiting_key(self):
+        """The callers this task refused lately, each until its own time"""
+        return lane_key(FHIR_WAITING, get_task_id())
+
+    @property
+    def turn_key(self):
+        """Held by the one request that runs without a slot on this task while it's busy"""
+        return lane_key(FHIR_TURN, get_task_id())
+
+    def read_tier(self):
+        return None
+
+    def is_enforced(self):
+        return self.mode == MODE_ENFORCE
+
+    def get_lanes(self):
+        """The task's slots, and this caller's: all of them, but one less while another caller waits for one. So no
+        one keeps the others out, and one who's alone isn't held back (with one slot in all, there's none to keep).
+        Those not signed in count as one caller."""
+        per_task, caller = self.config['fhir']['per_task'], str(self.request.user.id)
+        waiting = self.ask_redis(
+            lambda: RedisLanes.get_client().zrangebyscore(self.waiting_key, time.time(), '+inf'), ())
+        others = {member.decode() if isinstance(member, bytes) else member for member in waiting} - {caller}
+        return [(LANE_FHIR_TASK, lane_key(LANE_FHIR_TASK, get_task_id()), per_task),
+                (LANE_FHIR_USER, lane_key(LANE_FHIR_USER, get_task_id(), caller),
+                 max(per_task - 1, 1) if others else per_task)]
+
+    def get_suggested_concurrency(self):
+        return None
+
+    def may_try(self):
+        """
+        Whether a request that found no slot may run for `quick_ms`: not one whose caller was told to wait; and while
+        the task is busy, one at a time, so that quick runs take one worker at most. True if Redis can't say.
+        end_try() follows.
+        """
+        def ask():
+            client = RedisLanes.get_client()
+            if self.wait_key and client.exists(self.wait_key):
+                return False
+            if client.exists(self.busy_key, self.turn_key):  # (a turn can outlast the busy time)
+                # (a turn outlasts any quick run, and ends by itself if its worker dies)
+                self.has_turn = bool(client.set(self.turn_key, self.token, px=3 * self.quick_ms + 1, nx=True))
+                return self.has_turn
+            return True
+        return self.ask_redis(ask, True)
+
+    def end_try(self):
+        if self.has_turn:
+            self.ask_redis(lambda: RedisLanes.run_script(RELEASE_TURN_SCRIPT, [self.turn_key], [self.token]))
+
+    @property
+    def quick_run_result(self):
+        """How the quick run before this gate ended, when it wasn't done in time"""
+        if self.refused:
+            return QUICK_RUN_REFUSED
+        return QUICK_RUN_FOUND_SLOT if self.holding else QUICK_RUN_UNCOUNTED
+
+    def tell_to_wait(self):
+        """Its quick run wasn't done, and no slot is free: its caller's wait starts (one that has started isn't made
+        longer), and the task is busy for as long"""
+        def tell():
+            client = RedisLanes.get_client()
+            if self.wait_key:
+                client.set(self.wait_key, 1, ex=self.retry_after, nx=True)
+            client.set(self.busy_key, 1, ex=self.retry_after)
+        self.ask_redis(tell)
+
+    def keep_a_slot(self):
+        """For this caller, refused: no other has every slot until a long request has ended and this one is back (but
+        with one slot in all: get_lanes)"""
+        def keep():
+            seconds = 2 * self.retry_after + 10
+            pipeline = RedisLanes.get_client().pipeline()
+            pipeline.zremrangebyscore(self.waiting_key, '-inf', time.time())
+            pipeline.zadd(self.waiting_key, {str(self.request.user.id): time.time() + seconds})
+            pipeline.expire(self.waiting_key, 3600)  # (longer than any one caller's time)
+            pipeline.execute()
+        self.ask_redis(keep)
+
+    def ask_redis(self, operation, default=None):
+        try:
+            return RedisLanes.call(operation) if RedisLanes.is_available() else default
+        except Exception as ex:
+            self.record_error(ex)
+            return default
+
+    def log(self):
+        if self.full or self.error:  # not a line for every FHIR request
+            super().log()
+
+    def log_quick_run(self, result, milliseconds):
+        """How this request's run without a slot ended, and after how long: what `quick_ms` and `per_task` are tuned
+        by. Never fails the request"""
+        try:
+            emit({'event': QUICK_RUN_LOG_EVENT, 'result': result, 'endpoint': self.endpoint, 'ms': milliseconds,
+                  'quick_ms': self.quick_ms, 'per_task': self.config['fhir']['per_task'], 'task': get_task_id()})
+        except Exception:  # as in release
+            pass
 
 
 class CapacityLimitMixin:
@@ -563,8 +711,10 @@ def get_status(config=None):
     try:
         task_keys = RedisLanes.find_keys(LANE_API_HEAVY_TASK)
         user_keys = RedisLanes.find_keys(LANE_USER)
+        fhir_keys = RedisLanes.find_keys(LANE_FHIR_TASK)
         tier_keys = [lane_key(LANE_TIER, tier) for tier in TIERS]
-        keys = [lane_key(LANE_API_HEAVY), lane_key(LANE_ES2_KNN), *tier_keys, *task_keys, *user_keys]
+        keys = [lane_key(LANE_API_HEAVY), lane_key(LANE_ES2_KNN), *tier_keys, *task_keys, *user_keys,
+                *fhir_keys]
         counts = dict(zip(keys, RedisLanes.count(keys)))
     except Exception as ex:
         status_['redis'] = f'{ex.__class__.__name__}: {ex}'[:300]
@@ -583,5 +733,8 @@ def get_status(config=None):
         'tiers': {tier: {'in_flight': counts[lane_key(LANE_TIER, tier)], 'limit': config['tiers'][tier]}
                   for tier in TIERS},
         'users': {suffix(key): {'in_flight': counts[key]} for key in user_keys if counts[key]},
+        'fhir': {'mode': config['fhir']['mode'],
+                 'tasks': {suffix(key): {'in_flight': counts[key], 'limit': config['fhir']['per_task']}
+                           for key in fhir_keys if counts[key]}},
     })
     return status_

@@ -22,14 +22,18 @@ Each source version has one provider a request: readers_of(workspace) is the wor
     for member in readers.members(workspace.member_entries(expansion)):
         member.provider.display(member.concept)
 """
+import time
 from collections import namedtuple
 
 from core.concepts.models import Concept
+from core.fhir.engine import messages
 from core.fhir.engine.codesystem import InMemoryCodeSystem
 from core.fhir.engine.supplemented import ReservedConcept, SupplementedCodeSystem, refuse_on_stored
 from core.fhir.stored import StoredCodeSystemProvider, with_names
 from core.sources.models import Source
 from core.sources.reserved_codes import code_spaces, locate as locate_reserved
+
+READ_AT_ONCE = 1000  # the stored members one query reads, between two looks at the deadline
 
 # A member as the FHIR layer reads it: its code system, version and code (as core.fhir.workspace.MemberRow gives
 # them), the provider of its source version, its concept there (the provider's handle), and its MemberRow
@@ -62,6 +66,11 @@ class Readers:
             self.versions[source_version_id] = version
             self.providers[source_version_id] = self.supplemented(provider, version)
         return self.providers[source_version_id]
+
+    def check_time(self):
+        """Past the request's deadline, the request is too costly: the database's time limit stops only its queries."""
+        if self.deadline is not None and time.monotonic() > self.deadline:
+            raise messages.issue('error', 'too-costly', 'too-costly', 'too_slow')
 
     def versions_of(self, providers):
         """The source versions of these providers (made here)"""
@@ -131,12 +140,16 @@ class Readers:
         """A Member for each MemberRow whose concept its provider finds, in order. A code in a reserved code space that
         no concept defines (a MemberRow with `reserved`) is its provider's ReservedConcept, when it presents them."""
         stored = [row for row in rows if not row.carried and row.reserved is None]
-        concepts = {concept.id: concept for concept in with_names(Concept.objects.filter(
-            id__in={row.concept_id for row in stored}))} if stored else {}
+        ids, concepts = sorted({row.concept_id for row in stored}), {}
+        for start in range(0, len(ids), READ_AT_ONCE):
+            self.check_time()
+            concepts.update((concept.id, concept) for concept in with_names(
+                Concept.objects.filter(id__in=ids[start:start + READ_AT_ONCE])))
         versions = {version.id: version for version in Source.objects.filter(
             id__in={row.source_version_id for row in stored} - set(self.providers))} if stored else {}
         found = []
         for row in rows:
+            self.check_time()
             provider = self.provider(row.source_version_id, row.system, versions.get(row.source_version_id))
             if row.reserved is not None:  # as the value set answered for has it (its supplements), not an import
                 concept = (provider.reserved(row.code) or ReservedConcept(row.reserved)) if isinstance(

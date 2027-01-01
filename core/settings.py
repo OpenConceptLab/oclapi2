@@ -856,6 +856,8 @@ if not LM_DISABLED and not NO_LM:
 # Capacity limit on heavy calls (semantic $match, $rerank): OpenConceptLab/ocl_online#275. The mode and numbers
 # are runtime config (core.capacity.config); CAPACITY_LIMIT_MODE is only the default until staff change it.
 CAPACITY_LIMIT_MODE = os.environ.get('CAPACITY_LIMIT_MODE', 'shadow')
+# The same for FHIR's operations and searches, which have a limit of their own (core.fhir.load)
+CAPACITY_FHIR_LIMIT_MODE = os.environ.get('CAPACITY_FHIR_LIMIT_MODE', 'enforce')
 CAPACITY_CONFIG_CACHE_SECONDS = int(os.environ.get('CAPACITY_CONFIG_CACHE_SECONDS', 10))
 CAPACITY_CONFIG_READ_TIMEOUT_MS = int(os.environ.get('CAPACITY_CONFIG_READ_TIMEOUT_MS', 500))
 CAPACITY_REDIS_TIMEOUT_SECONDS = float(os.environ.get('CAPACITY_REDIS_TIMEOUT_SECONDS', 0.5))

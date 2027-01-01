@@ -6,6 +6,7 @@ from rest_framework.views import APIView
 
 from core.common.throttling import FhirMinuteThrottle
 from core.fhir import outcomes
+from core.fhir.load import within_capacity
 from core.fhir.negotiation import FhirContentNegotiation, FhirVersioning, PARSER_CLASSES, RENDERER_CLASSES
 from core.fhir.parameters import FhirParameters
 from core.fhir.resolve import FhirResolver
@@ -48,6 +49,14 @@ class FhirViewMixin:
             self._fhir_resolver = FhirResolver(self.kwargs, self.request.user)
         return self._fhir_resolver
 
+    def within_capacity(self, answer):
+        """answer() as FHIR's lane of the capacity limit lets it run (core.fhir.load), each run with its own resolver:
+        a second one doesn't trust what the first read about its caller's access."""
+        def run():
+            self.__dict__.pop('_fhir_resolver', None)
+            return answer()
+        return within_capacity(self.request, run)
+
     def get_fhir_parameters(self):
         return FhirParameters.from_request(self.request)
 
@@ -63,9 +72,8 @@ class FhirOperationView(FhirViewMixin, APIView):
     instance = None
 
     def get(self, request, *args, **kwargs):  # pylint: disable=unused-argument
-        answer = self.operation(  # pylint: disable=not-callable
-            self.get_fhir_parameters(), self.get_fhir_resolver(), kwargs.get(self.instance))
-        return Response(self.adapter(answer))  # pylint: disable=not-callable
+        return Response(self.within_capacity(lambda: self.adapter(self.operation(  # pylint: disable=not-callable
+            self.get_fhir_parameters(), self.get_fhir_resolver(), kwargs.get(self.instance)))))
 
     post = get
 
@@ -84,7 +92,7 @@ class FhirSearchMixin(FhirRepositoryViewMixin):
 
     def get(self, request, *args, **kwargs):  # pylint: disable=unused-argument
         """The searchset Bundle, in at most FHIR_SEARCH_TIMEOUT_MS of database time."""
-        return Response(within_search_timeout(lambda: search_bundle(self)))
+        return Response(self.within_capacity(lambda: within_search_timeout(lambda: search_bundle(self))))
 
     head = get
 

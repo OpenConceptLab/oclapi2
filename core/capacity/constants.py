@@ -24,7 +24,10 @@ LANE_API_HEAVY_TASK = 'api_heavy_task'  # every heavy call on this API task
 LANE_ES2_KNN = 'es2_knn'  # semantic $match calls, which run kNN searches in Elasticsearch
 LANE_TIER = 'tier'  # the calls of every user in this tier
 LANE_USER = 'user'  # this user's calls
-LANES = (LANE_API_HEAVY, LANE_API_HEAVY_TASK, LANE_ES2_KNN, LANE_TIER, LANE_USER)
+LANE_FHIR_TASK = 'fhir_task'  # FHIR operations and searches on this API task; no other lane counts them
+LANE_FHIR_USER = 'fhir_user'  # those of one caller
+LANES = (LANE_API_HEAVY, LANE_API_HEAVY_TASK, LANE_ES2_KNN, LANE_TIER, LANE_USER, LANE_FHIR_TASK,
+         LANE_FHIR_USER)
 
 DECISION_ADMITTED = 'admitted'
 DECISION_SHADOW_REFUSED = 'shadow-refused'  # a lane was full; enforce mode would have refused it
@@ -51,8 +54,18 @@ CAPACITY_EXCEEDED_ERROR_CODE = 'capacity_exceeded'
 # The "event" of the JSON log lines, which CloudWatch metric filters match on.
 LOG_EVENT = 'ocl_capacity'
 CONFIG_LOG_EVENT = 'ocl_capacity_config'
+QUICK_RUN_LOG_EVENT = 'ocl_fhir_quick_run'  # a FHIR request that ran without a slot (core.fhir.load), and how it ended:
+QUICK_RUN_ANSWERED = 'answered'
+QUICK_RUN_FOUND_SLOT = 'found-slot'  # not done in time, and runs again with one
+QUICK_RUN_REFUSED = 'refused'  # not done in time, and none was free
+QUICK_RUN_UNCOUNTED = 'uncounted'  # not done in time, and runs again with none counted (Redis is down, or it's off)
 
 REDIS_KEY_PREFIX = 'ocl:capacity'
+# Keys beside the FHIR lane (core.capacity.limiter.FhirGate)
+FHIR_WAIT = 'fhir_wait'  # a caller told to wait
+FHIR_BUSY = 'fhir_busy'  # an API task that told one to
+FHIR_WAITING = 'fhir_waiting'  # the callers it told to, for whom it keeps a slot if it has two or more
+FHIR_TURN = 'fhir_turn'  # the request running without a slot on a busy task
 
 SOURCE_API = 'api'
 SOURCE_COMMAND = 'command'

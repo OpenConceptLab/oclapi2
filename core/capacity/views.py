@@ -33,9 +33,9 @@ def version_data(row):
 
 class CapacityConfigView(APIView):
     """
-    The capacity limit on heavy calls (semantic $match, $rerank), for staff. GET returns the config in force, PATCH
-    merges changes into it, and PUT replaces it (anything left out takes its default). A change applies across the
-    API within CAPACITY_CONFIG_CACHE_SECONDS, with no deploy or restart, and is kept in the history.
+    The capacity limit on heavy calls (semantic $match, $rerank) and FHIR requests, for staff. GET returns the config in
+    force, PATCH merges changes into it, and PUT replaces it (anything left out takes its default). A change applies
+    across the API within CAPACITY_CONFIG_CACHE_SECONDS, with no deploy or restart, and is kept in the history.
     """
     permission_classes = (IsAdminUser,)
 

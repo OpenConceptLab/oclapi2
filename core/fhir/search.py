@@ -53,6 +53,7 @@ from core.common.utils import one_snapshot, split_canonical, to_int
 from core.concepts.models import Concept
 from core.fhir import mapping_index, outcomes
 from core.fhir.constants import CONTROL_PARAMETERS, SEARCH_TOO_COSTLY
+from core.fhir.load import deadline_in
 from core.fhir.parameters import FhirParameters
 from core.fhir.resolve import (
     PUBLIC_ACCESS, REPO_TYPES, repository_rows, with_repository_access)
@@ -349,7 +350,7 @@ class Search:
         self.namespace = resolver.namespace
         self.found = {}  # (lookup, canonical URL): what look_up found for it
         # for what isn't a query: the mappings index
-        self.deadline = time.monotonic() + settings.FHIR_SEARCH_TIMEOUT_MS / 1000
+        self.deadline = deadline_in(settings.FHIR_SEARCH_TIMEOUT_MS, time.monotonic())
 
     def criteria(self, query):
         """
@@ -597,7 +598,7 @@ def within_search_timeout(  # pylint: disable=too-many-arguments
     if connection.vendor != 'postgresql' or connection.in_atomic_block:
         return build()
     if deadline is None:
-        deadline = time.monotonic() + settings.FHIR_SEARCH_TIMEOUT_MS / 1000
+        deadline = deadline_in(settings.FHIR_SEARCH_TIMEOUT_MS, time.monotonic())
 
     def within_time_left(execute, sql, params, many, context):
         wrapper = context['connection']

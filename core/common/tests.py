@@ -39,6 +39,8 @@ from requests.auth import HTTPBasicAuth
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APITestCase, APITransactionTestCase
 
+from core.capacity import config as capacity_config
+from core.capacity.constants import MODE_OFF
 from core.collections.models import CollectionReference, Expansion
 from core.collections.tests.factories import ExpansionFactory, OrganizationCollectionFactory, \
     UserCollectionFactory
@@ -167,6 +169,14 @@ class RefusingDummyCache(RefusingWrites, DummyCache):
 
 
 class BaseTestCase(SetupTestEnvironment):
+    @staticmethod
+    def leave_fhir_unlimited():
+        """The capacity limit's defaults, as read, with FHIR's lane off: test processes that share a Redis would share
+        its slots, and no test's queries include reading them. A test of the limit clears this (clear_cache)."""
+        config = capacity_config.get_defaults()
+        config['fhir']['mode'] = MODE_OFF
+        capacity_config._cache.update(config=config, expires_at=float('inf'))  # pylint: disable=protected-access
+
     @staticmethod
     def patch_concept_es_mapping_for_ci():
         """
@@ -352,6 +362,7 @@ class OCLAPITransactionTestCase(APITransactionTestCase, BaseTestCase):
     def setUp(self):
         super().setUp()
         Mapping.reset_map_type_relationships({})  # none, as read: query counts don't hang on an earlier test's read
+        self.leave_fhir_unlimited()
 
 
 class OCLAPITestCase(APITestCase, BaseTestCase):
@@ -372,6 +383,7 @@ class OCLAPITestCase(APITestCase, BaseTestCase):
         self.maxDiff = None
         set_current_user(lambda self: None)  # an earlier test's request leaves its user on the thread
         Mapping.reset_map_type_relationships({})  # none, as read: query counts don't hang on an earlier test's read
+        self.leave_fhir_unlimited()
 
 
 class OCLTestCase(TestCase, BaseTestCase):
@@ -397,6 +409,7 @@ class OCLTestCase(TestCase, BaseTestCase):
         self.maxDiff = None
         set_current_user(lambda self: None)  # an earlier test's request leaves its user on the thread
         Mapping.reset_map_type_relationships({})  # none, as read: query counts don't hang on an earlier test's read
+        self.leave_fhir_unlimited()
 
 
 class IdentifierSerializerTest(OCLTestCase):

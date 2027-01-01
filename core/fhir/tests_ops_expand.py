@@ -653,7 +653,8 @@ class ExpandCases(OpsCorpusMixin):
                 for version, count in selected.items() for row in rows[:count]])
             with self.subTest(selected=label), transaction.atomic(), connection.cursor() as cursor:
                 self.record_statistics(cursor)
-                cursor.execute("SET LOCAL statement_timeout = '3s'")
+                # (rows earlier tests left behind slow a statement forty-fold here, to seconds; it took minutes)
+                cursor.execute("SET LOCAL statement_timeout = '10s'")
                 found = [self.expansion(self.expand(url=FEVERS, **params)) for params in (
                     {'count': '0'}, {'count': '3', 'offset': '900'}, {'count': '0', 'activeOnly': 'true'})]
                 self.assertEqual([expansion['total'] for expansion in found], [total, total, active])

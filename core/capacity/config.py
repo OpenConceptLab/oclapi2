@@ -32,6 +32,13 @@ DEFAULTS = {
     'reserve_single_row': 1,  # cluster slots only single-row $match calls may use, so interactive calls don't wait
     'tiers': {TIER_STAFF: 4, TIER_CORE: 4, TIER_EARLY_ACCESS: 3, TIER_PREVIEW: 2},  # ceilings, not reservations
     'per_user': {TIER_STAFF: 4, TIER_CORE: 3, TIER_EARLY_ACCESS: 2, TIER_PREVIEW: 1},
+    'fhir': {  # FHIR's operations and searches (core.fhir.load), whoever sends them; the settings above aren't theirs
+        'mode': MODE_ENFORCE,  # the boot default comes from settings.CAPACITY_FHIR_LIMIT_MODE
+        'per_task': 1,  # on each API task; 0 leaves only the quick runs
+        # how long one may run when they're all taken: an ordinary one takes 0.5 to 2 s. At most half of FHIR's own
+        # time limits, whatever is set here (core.capacity.limiter.FhirGate.quick_ms); 0 for no quick runs
+        'quick_ms': 2000,
+    },
     'lease_seconds': 60,  # a call's lease expires this long after its last renewal, so a dead worker's frees
     'renew_seconds': 20,
     'max_hold_seconds': 900,  # stop renewing after this, in case a call never finishes
@@ -54,6 +61,9 @@ def get_defaults():
     mode = getattr(settings, 'CAPACITY_LIMIT_MODE', None)
     if mode in MODES:
         defaults['mode'] = mode
+    fhir_mode = getattr(settings, 'CAPACITY_FHIR_LIMIT_MODE', None)
+    if fhir_mode in MODES:
+        defaults['fhir']['mode'] = fhir_mode
     return defaults
 
 
@@ -125,6 +135,14 @@ def validate(config):
     return config
 
 
+def refusing_nothing(config):
+    """A config that couldn't be confirmed, with enforce as shadow"""
+    for limit in (config, config['fhir']):
+        if limit['mode'] == MODE_ENFORCE:
+            limit['mode'] = MODE_SHADOW
+    return config
+
+
 def resolve(stored):
     """The config a stored version puts in force: the defaults, overlaid with what it sets."""
     config = merge(get_defaults(), stored, known_only=True)
@@ -132,7 +150,7 @@ def resolve(stored):
         return validate(config)
     except ValidationError as ex:
         logger.error('Capacity config is invalid (%s); using the defaults', '; '.join(ex.messages))
-        return get_defaults()
+        return refusing_nothing(get_defaults())
 
 
 def get_current():
@@ -171,9 +189,7 @@ def get_config():
             # Keep the last good config (or the defaults) rather than fail the request, but never refuse on a
             # config that couldn't be confirmed: enforce falls back to shadow until a read succeeds.
             logger.warning('Capacity config could not be read (%s); using the last known config', ex)
-            config = copy.deepcopy(_cache['config'] or get_defaults())
-            if config['mode'] == MODE_ENFORCE:
-                config['mode'] = MODE_SHADOW
+            config = refusing_nothing(copy.deepcopy(_cache['config'] or get_defaults()))
         _cache['config'] = config
         _cache['expires_at'] = now + settings.CAPACITY_CONFIG_CACHE_SECONDS
     return config

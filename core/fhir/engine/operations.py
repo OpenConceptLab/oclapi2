@@ -24,6 +24,7 @@ from core.fhir.engine.context import (
 from core.fhir.engine.outcome import Issue
 from core.fhir.engine.params import ParameterError, TxParameters
 from core.fhir.engine.resources import RequestResources, ResourceError, TooManyResources, is_absolute_url
+from core.fhir.load import deadline_in
 from core.fhir.parameters import FhirParameters
 from core.fhir.resolve import UnresolvedError
 from core.fhir.search import within_search_timeout
@@ -94,7 +95,10 @@ def takes(parameters, resolver, resource_type, targets, inline=None):
         return True  # nothing named: the engine says what's missing, as the IG words it
     if urls & {canonical(resource.get('url')) for resource in top_level(parameters, resource_type)}:
         return True  # (its versions are the engine's to resolve: it hands back to the stored path when they pick one)
-    return any(not ocl_stores(resolver, resource_type, url) for url in urls)
+    deadline = deadline_from(time.monotonic(), limits()['time_limit_ms'])
+    return within_search_timeout(
+        lambda: any(not ocl_stores(resolver, resource_type, url) for url in urls), messages.text('too_slow'),
+        deadline=deadline)
 
 
 SUPPLEMENTS_ON_STORED = ("Code system supplements aren't supported yet for content OCL stores: send the request "
@@ -183,7 +187,7 @@ BATCH_STORED = ContextVar('fhir_tx_batch_stored', default=None)
 
 def deadline_from(start, time_limit_ms):
     """A request's deadline: its time limit from when it started, and never past its batch's."""
-    own = start + time_limit_ms / 1000
+    own = deadline_in(time_limit_ms, start)
     batch = BATCH_DEADLINE.get()
     return own if batch is None else min(own, batch)
 

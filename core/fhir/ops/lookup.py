@@ -21,16 +21,19 @@ version the request names. core.fhir.adapters.r4 writes the answer as R4 Paramet
   not-found, a code it doesn't hold a 404 (tx-issue-type invalid-code).
 - Cost: a fixed number of queries whatever the size of the code system: resolution, the concept, its names, and as
   asked for, its descriptions, and its parents and children ($cascade's step, a probe and two queries each; more than
-  FHIR_LOOKUP_RELATED_LIMIT of either is too costly, a 422), the properties within FHIR_SEARCH_TIMEOUT_MS.
+  FHIR_LOOKUP_RELATED_LIMIT of either is too costly, a 422), all within FHIR_TX_TIME_LIMIT_MS.
 - A type-level request that carries terminology resources (tx-resource) is the request-scoped engine's
   (core.fhir.engine.lookup), which hands back to this path a code system OCL stores that it has no provider for.
 """
+import time
+
+from django.conf import settings
 from rest_framework import status
 
 from core.common.fhir_helpers import language_key
 
 from core.fhir import outcomes
-from core.fhir.constants import LOOKUP_TOO_COSTLY
+from core.fhir.constants import LOOKUP_TOO_COSTLY, PROPERTIES_TOO_COSTLY
 from core.fhir.engine import lookup as engine_lookup, operations as engine
 from core.fhir.engine.context import StoredRepository
 from core.fhir.hierarchy import related
@@ -60,7 +63,7 @@ def designations_asked(concept, wanted):
     return [item for item in designations(concept) if language_key(item['language']) in languages]
 
 
-def lookup(parameters, resolver, instance_id=None):  # pylint: disable=too-many-locals
+def lookup(parameters, resolver, instance_id=None):
     """$lookup for the resolver's base and caller, optionally on an instance; the engine's for a request that carries
     terminology resources, unless it hands the request back."""
     if not instance_id and engine.takes(parameters, resolver, 'CodeSystem', engine.coding_systems(parameters)):
@@ -68,6 +71,13 @@ def lookup(parameters, resolver, instance_id=None):  # pylint: disable=too-many-
         if not isinstance(engine_answer, StoredRepository):
             return engine_answer
     engine.refuse_supplements_on_stored(parameters)
+    return within_search_timeout(
+        lambda: stored_lookup(parameters, resolver, instance_id),
+        PROPERTIES_TOO_COSTLY if parameters.texts('property') else LOOKUP_TOO_COSTLY,
+        deadline=engine.deadline_from(time.monotonic(), settings.FHIR_TX_TIME_LIMIT_MS))
+
+
+def stored_lookup(parameters, resolver, instance_id):  # pylint: disable=too-many-locals
     coding = coded_input(parameters, 'system', 'version')
     target = coding._replace(version=parameters.text('version') or coding.version)
     code = coding.require('code', '$lookup needs the code to look up.')
@@ -94,9 +104,8 @@ def lookup(parameters, resolver, instance_id=None):  # pylint: disable=too-many-
 
     if wanted is None:
         properties = [{'code': 'inactive', 'valueBoolean': bool(concept.retired)}]
-    else:  # within the database time an operation may take, as the hierarchy is read
-        properties = within_search_timeout(lambda: property_values(
-            concept, version, None if ALL_PROPERTIES in wanted else wanted, related), LOOKUP_TOO_COSTLY)
+    else:
+        properties = property_values(concept, version, None if ALL_PROPERTIES in wanted else wanted, related)
     return {
         'name': version.name, 'version': version.version,
         'display': display_of(concept, language) or fhir_code(concept.mnemonic),
