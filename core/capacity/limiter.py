@@ -617,7 +617,8 @@ class FhirGate(CapacityGate):
     def may_try(self):
         """
         Whether a request that found no slot may run for `quick_ms`: not one whose caller was told to wait; and while
-        the task is busy, one at a time, so that a worker stays free. True if Redis can't say. end_try() follows.
+        the task is busy, one at a time, so that quick runs take one worker at most. True if Redis can't say.
+        end_try() follows.
         """
         def ask():
             client = RedisLanes.get_client()

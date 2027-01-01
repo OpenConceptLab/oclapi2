@@ -34,7 +34,7 @@ DEFAULTS = {
     'per_user': {TIER_STAFF: 4, TIER_CORE: 3, TIER_EARLY_ACCESS: 2, TIER_PREVIEW: 1},
     'fhir': {  # FHIR's operations and searches (core.fhir.load), whoever sends them; the settings above aren't theirs
         'mode': MODE_ENFORCE,  # the boot default comes from settings.CAPACITY_FHIR_LIMIT_MODE
-        'per_task': 2,  # on each API task: half its workers; 0 leaves only the quick runs
+        'per_task': 1,  # on each API task; 0 leaves only the quick runs
         # how long one may run when they're all taken: an ordinary one takes 0.5 to 2 s. At most half of FHIR's own
         # time limits, whatever is set here (core.capacity.limiter.FhirGate.quick_ms); 0 for no quick runs
         'quick_ms': 2000,

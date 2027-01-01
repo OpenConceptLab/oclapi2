@@ -17,7 +17,7 @@ class FhirLoadTestMixin(CapacityTestMixin):
     def setUp(self):
         super().setUp()
         self.user = UserProfileFactory()
-        self.configure(fhir={'mode': 'enforce', 'quick_ms': 50})
+        self.configure(fhir={'mode': 'enforce', 'per_task': 2, 'quick_ms': 50})
 
     def request(self, user=None):
         request = RequestFactory().get('/fhir/ValueSet/$expand')
@@ -59,6 +59,13 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
         self.assertEqual(self.lines(), [])  # no log line for one that found a slot
         self.fill(1)
         self.assertFalse(self.gates[-1].refused)  # it gave its slot back
+
+    def test_with_one_slot_a_second_heavy_one_waits_until_it_is_free(self):
+        self.configure(fhir={'per_task': 1})
+        gate, = self.fill(1)
+        self.assertIsInstance(self.run_heavy()[0], outcomes.BusyError)
+        gate.release()
+        self.assertFalse(self.fill(1)[0].refused)
 
     def test_a_quick_one_is_answered_with_every_slot_taken(self):
         self.fill()

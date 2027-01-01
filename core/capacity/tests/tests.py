@@ -115,7 +115,7 @@ class CapacityConfigTest(OCLTestCase):
         self.assertEqual(defaults['tiers'], {'staff': 4, 'core': 4, 'early_access': 3, 'preview': 2})
         self.assertEqual(defaults['per_user'], {'staff': 4, 'core': 3, 'early_access': 2, 'preview': 1})
         self.assertEqual(defaults['reserve_single_row'], 1)
-        self.assertEqual(defaults['fhir'], {'mode': 'enforce', 'per_task': 2, 'quick_ms': 2000})
+        self.assertEqual(defaults['fhir'], {'mode': 'enforce', 'per_task': 1, 'quick_ms': 2000})
 
     def test_default_mode_comes_from_settings(self):
         with override_settings(CAPACITY_LIMIT_MODE='off'):
@@ -826,7 +826,7 @@ class CapacityGateTest(CapacityTestMixin, OCLTestCase):
         self.assertEqual(state['tiers']['preview'], {'in_flight': 1, 'limit': 2})
         self.assertEqual(state['tiers']['core'], {'in_flight': 1, 'limit': 4})
         self.assertEqual(state['users'][str(gate.request.user.id)], {'in_flight': 1})
-        self.assertEqual(state['fhir'], {'mode': 'enforce', 'tasks': {'task-a': {'in_flight': 1, 'limit': 2}}})
+        self.assertEqual(state['fhir'], {'mode': 'enforce', 'tasks': {'task-a': {'in_flight': 1, 'limit': 1}}})
 
         with patch.object(RedisLanes, 'find_keys', side_effect=redis.ConnectionError('down')):
             self.assertEqual(get_status()['redis'], 'ConnectionError: down')
