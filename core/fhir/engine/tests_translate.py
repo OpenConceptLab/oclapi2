@@ -6,12 +6,14 @@ written from its CC0 test resources.
 import copy
 from unittest.mock import patch
 
+from django.db import connection
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 
 from core.common.tests import OCLTestCase
 from core.concept_maps.constants import MAP_TYPE_EXTENSION
 from core.fhir import outcomes
-from core.fhir.engine import translate
+from core.fhir.engine import messages, translate
 from core.fhir.engine.ig_fixtures import (
     concept_map_full, concept_map_novs, concept_map_othermap, concept_map_othermap2, translate_source,
     translate_source_vs, translate_target, translate_target_vs, engine_context)
@@ -508,6 +510,44 @@ class SizeTest(OCLTestCase):
             self.assertEqual(len(named(run(scoped, defined(5)), 'match')), 5)
         self.assertEqual((memberships.call_count, resolved.call_count), once)
         self.assertEqual([call.args[2] for call in resolved.call_args_list].count(TARGET), 1)
+
+    def test_the_listed_target_codes_are_looked_up_together(self):
+        """One read of the target code system's rows, however many matches: and each code it doesn't define is said, in
+        the matches' order"""
+        def carried(count):
+            resources = self.wide(count)
+            for index, target in enumerate(resources[2]['group'][0]['element'][0]['target']):
+                target['code'] = f'code{index}' if index % 2 else f'wide-{index}'
+            return resources
+
+        def asked(count):
+            with CaptureQueriesContext(connection) as context:
+                answer = run(self.INPUTS, carried(count))
+            self.assertEqual([error['valueString'] for error in named(answer, 'error')], [
+                messages.text('translate_target_code_invalid', code=f'wide-{index}', system=TARGET)
+                for index in range(0, count, 2)])
+            return len(context.captured_queries)
+        self.assertEqual(asked(2), asked(6))
+
+    def test_a_target_code_system_named_with_its_version_and_without_is_read_once(self):
+        resources = self.wide(1)
+        versioned = copy.deepcopy(resources[2]['group'][0])
+        versioned['target'] = f"{TARGET}|{resources[1]['version']}"
+        versioned['element'][0]['target'][0]['code'] = 'other'
+        resources[2]['group'].append(versioned)
+        with patch.object(translate, 'defined_codes', wraps=translate.defined_codes) as looked_up:
+            answer = run(self.INPUTS, resources)
+        self.assertEqual([parts(match)['concept']['code'] for match in named(answer, 'match')], ['wide-0', 'other'])
+        self.assertEqual(len(named(answer, 'error')), 2)
+        self.assertEqual(looked_up.call_count, 1)
+
+    def test_a_target_code_in_another_case_is_defined_where_case_doesnt_matter(self):
+        for case_sensitive, errors in ((True, 1), (False, 0)):
+            resources = self.wide(1)
+            resources[1]['caseSensitive'] = case_sensitive
+            resources[2]['group'][0]['element'][0]['target'][0]['code'] = 'CODE1'
+            with self.subTest(case_sensitive=case_sensitive):
+                self.assertEqual(len(named(run(self.INPUTS, resources), 'error')), errors)
 
 
 class UnmatchedTest(OCLTestCase):

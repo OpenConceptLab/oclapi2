@@ -48,7 +48,7 @@ from core.concept_maps.constants import (
 from core.fhir import outcomes
 from core.fhir.engine import messages
 from core.fhir.engine.context import StoredRepository
-from core.fhir.engine.definition import code_system_resolution, located
+from core.fhir.engine.definition import code_system_resolution, defined_codes
 from core.fhir.engine.expand import refuse_supplements
 from core.fhir.workspace.membership import membership_of
 from core.fhir.workspace.requests import request_workspace
@@ -101,10 +101,9 @@ def extension_value(element, url):
                  for key, value in ext.items() if key in ('valueCode', 'valueString')), None)
 
 
-
 def map_type_of(target):
     """A carried target's OCL map type, as a ConceptMap write reads it: the valueString of its one map-type extension,
-    else None (one with another value[x], or two of them, gives none)"""
+    else None (one with another value[x], or two of them, gives none)."""
     extensions = target.get('extension')
     carried = [ext for ext in extensions if isinstance(ext, dict) and ext.get('url') == MAP_TYPE_EXTENSION] if \
         isinstance(extensions, list) else []
@@ -291,7 +290,8 @@ class Translation:  # pylint: disable=too-many-instance-attributes
 
     def __init__(self, context, request):
         self.context, self.request = context, request
-        self.matches, self.errors, self.used_maps, self.seen, self.matchers = [], [], [], set(), {}
+        self.matches, self.used_maps, self.seen, self.matchers = [], [], set(), {}
+        self.listed = []  # the (system, resolution, code) of each listed match's target, checked together (errors)
         # what many matches ask about, worked out once: the scopes' value sets, and the target code systems
         self.scopes, self.targets = {}, {}
         self.made = {}  # each match add() made, by its key, with the map it came from (None past the cap)
@@ -456,7 +456,7 @@ class Translation:  # pylint: disable=too-many-instance-attributes
         self.made[key] = (origin.canonical, match)
         if match is None:
             return
-        note = self.check_target(system, resolution, target.code)
+        note = self.target_note(system, resolution, target.code)
         if note:
             match['part'].append(note)
         self.with_map_type(match, target.map_type)
@@ -477,22 +477,34 @@ class Translation:  # pylint: disable=too-many-instance-attributes
             self.targets[(system, version)] = resolution
         return self.targets[(system, version)]
 
-    def check_target(self, system, resolution, code):
-        """A note part when the target's code system is unknown; an error parameter when it doesn't define the code."""
-        provider = resolution.provider
-        if resolution.row is not None and provider is None:  # OCL stores it: the stored path's to check, not this one's
+    def target_note(self, system, resolution, code):
+        """A note part when the target's code system is unknown; the code of one that can be read is checked later, with
+        the others (errors)."""
+        if resolution.provider is not None:
+            self.listed.append((system, resolution, code))
             return None
-        if provider is None:
-            return {'name': 'note',
-                    'valueString': messages.text('translate_target_system_unknown', system=system, code=code)}
-        if provider.content_mode() == 'complete' and located(self.context.workspace, resolution, code) is None:
-            self.errors.append({'name': 'error', 'valueString': messages.text(
-                'translate_target_code_invalid', code=code, system=system)})
-        return None
+        if resolution.row is not None:  # OCL stores it: the stored path's to check, not this one's
+            return None
+        return {'name': 'note',
+                'valueString': messages.text('translate_target_system_unknown', system=system, code=code)}
+
+    def errors(self):
+        """An error parameter for each listed target code its code system, a complete one, doesn't define: the codes of
+        each code system are looked up together."""
+        codes = {}  # each source version (it may be named with its version and without): its resolution and codes
+        for _, resolution, code in self.listed:
+            if resolution.provider.content_mode() == 'complete':
+                codes.setdefault(resolution.source_version.id, (resolution, []))[1].append(code)
+        defined = {key: defined_codes(self.context.workspace, *asked) for key, asked in codes.items()}
+        return [{'name': 'error', 'valueString': messages.text('translate_target_code_invalid', code=code,
+                                                               system=system)}
+                for system, resolution, code in self.listed
+                if code not in defined.get(resolution.source_version.id, [code])]
 
     def answer(self, views):
         with suppress(EnoughMatches):
             self.translate_all(views)
+        errors = self.errors()
         self.context.check_time()
         answer = [{'name': 'result', 'valueBoolean': self.result}]
         if self.more:
@@ -502,7 +514,7 @@ class Translation:  # pylint: disable=too-many-instance-attributes
             answer.append({'name': 'message', 'valueString': self.no_match_message()})
         answer += self.matches
         answer += [{'name': 'used-conceptmap', 'valueUri': canonical} for canonical in self.used_maps]
-        answer += self.errors
+        answer += errors
         return answer
 
     def translate_all(self, views):

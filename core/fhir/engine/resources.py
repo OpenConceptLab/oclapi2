@@ -16,6 +16,7 @@ Reading the terminology resources a request carries: each tx-resource, and an in
 """
 import re
 
+from core.fhir.constants import RESOURCE_INPUTS
 from core.fhir.engine import versions
 
 X = 'http://hl7.org/fhir/5.0/StructureDefinition/extension-'
@@ -27,7 +28,6 @@ EXT_COMPOSE_PROPERTY = X + 'ValueSet.compose.property'
 EXT_FILTER_OP = X + 'ValueSet.compose.include.filter.op'
 ADDITIONAL_USE_EXTENSIONS = frozenset((X + 'ValueSet.compose.include.concept.designation.additionalUse',
                                        X + 'CodeSystem.concept.designation.additionalUse'))
-RESOURCE_INPUTS = ('tx-resource', 'valueSet', 'codeSystem')
 INLINE_TYPES = {'valueSet': 'ValueSet', 'codeSystem': 'CodeSystem'}  # what each inline input holds
 CHECK_EVERY = 1000  # values read between checks of the request's time
 MAX_DEPTH = 99  # concept lists nested deeper than this are refused (a protection, not a FHIR rule)

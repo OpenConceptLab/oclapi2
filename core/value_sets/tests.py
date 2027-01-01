@@ -944,6 +944,10 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
                 ('compose.include: a compose includes at least one', {'include': None, 'inactive': False}),
                 ('compose.include[0]: it names a code system (system) or value sets', {'include': [{}]}),
                 ('compose.include[0]: it names a code system (system) or value sets', {'include': [{'valueSet': []}]}),
+                ('compose.exclude[0]: it names a code system (system) or value sets', {
+                    'include': include, 'exclude': [{}]}),
+                ('compose.exclude[1]: it names a code system (system) or value sets', {
+                    'include': include, 'exclude': [*include, {'valueSet': []}]}),
                 ('compose.inactive: it must be a boolean', {'include': include, 'inactive': 'false'}),
                 ('compose.inactive: it must be a boolean', {'include': include, 'inactive': 'yes'}),
         ):
@@ -1217,6 +1221,85 @@ class ValueSetComposeWriteTest(OCLAPITestCase):
         self.assertEqual(response.data['compose']['include'], [{'system': system, 'version': '2', 'concept': [
             {'code': 'A'}]}])
         self.assertEqual(self.members(self.head()), {'A'})
+
+    def set_autoexpand_head(self, autoexpand_head):
+        """Of each of its versions: an update takes it from the version it reads"""
+        Collection.objects.filter(user=self.user, mnemonic='vs').update(autoexpand_head=autoexpand_head)
+
+    def references(self, version='HEAD'):
+        return sorted(Collection.objects.get(user=self.user, mnemonic='vs', version=version).references.values_list(
+            'code', 'include', 'expression'), key=str)
+
+    def test_an_update_can_exclude_a_code_head_includes_and_keeps_both_as_submitted(self):
+        """The include and the exclude say the same address (OpenConceptLab/ocl_issues#3169): the exclude is added
+        beside the include, and takes the code out"""
+        system = self.source.canonical_url
+        listed = [{'system': system, 'version': '1', 'concept': [{'code': code}]} for code in ('A', 'R')]
+        address = f'{system}|1/concepts/A/'
+        for autoexpand_head in (True, False):
+            with self.subTest(autoexpand_head=autoexpand_head):
+                Collection.objects.filter(user=self.user, mnemonic='vs').delete()
+                self.assertEqual(self.write({'include': listed}).status_code, 201)
+                self.set_autoexpand_head(autoexpand_head)
+
+                response = self.update({'include': listed, 'exclude': listed[:1]})
+
+                self.assertEqual(response.status_code, 200, response.data)
+                for version in ('HEAD', '2'):
+                    self.assertEqual(self.references(version), [
+                        ('A', False, address), ('A', True, address), ('R', True, f'{system}|1/concepts/R/')], version)
+                self.assertEqual(response.data['compose']['exclude'], listed[:1])
+                self.assertEqual(self.members(Collection.objects.get(
+                    user=self.user, mnemonic='vs', version='2')), {'R'})
+
+                before = list(self.head().references.order_by('id').values_list('id', flat=True))
+                response = self.update({'include': listed, 'exclude': listed[:1]}, version='3')
+
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertEqual(list(self.head().references.order_by('id').values_list('id', flat=True)), before)
+                self.assertEqual(self.references('3'), self.references('2'))
+
+    def test_sending_the_same_compose_again_adds_nothing(self):
+        system = self.source.canonical_url
+        compose = {'include': [{'system': system}, {'system': system, 'version': '1', 'concept': [{'code': 'R'}]}],
+                   'exclude': [{'system': system, 'version': '1', 'concept': [{'code': 'A'}]}]}
+        for autoexpand_head in (True, False):
+            with self.subTest(autoexpand_head=autoexpand_head):
+                Collection.objects.filter(user=self.user, mnemonic='vs').delete()
+                self.assertEqual(self.write(compose).status_code, 201)
+                self.set_autoexpand_head(autoexpand_head)
+                before = list(self.head().references.order_by('id').values_list('id', flat=True))
+
+                response = self.update(compose)
+
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertEqual(list(self.head().references.order_by('id').values_list('id', flat=True)), before)
+                self.assertEqual(self.references('2'), self.references())
+                self.assertEqual(len(before), 3)
+
+    def test_an_inclusion_added_through_the_api_is_kept_by_an_update_that_lists_it(self):
+        """As the reference it was added as, and once"""
+        system = self.source.canonical_url
+        for autoexpand_head in (True, False):
+            with self.subTest(autoexpand_head=autoexpand_head):
+                Collection.objects.filter(user=self.user, mnemonic='vs').delete()
+                self.assertEqual(self.write({'include': [
+                    {'system': system, 'version': '1', 'concept': [{'code': 'R'}]}]}).status_code, 201)
+                self.set_autoexpand_head(autoexpand_head)
+                added = self.client.put(
+                    f'/users/{self.user.mnemonic}/collections/vs/references/', {
+                        'data': {'system': system, 'version': '1', 'code': 'A'}},
+                    HTTP_AUTHORIZATION='Token ' + self.user.get_token(), format='json')
+                self.assertEqual(added.status_code, 200, added.data)
+                before = dict(self.head().references.values_list('code', 'id'))
+                self.assertEqual(set(before), {'A', 'R'})
+
+                response = self.update({'include': [
+                    {'system': system, 'version': '1', 'concept': [{'code': 'R'}, {'code': 'A'}]}]})
+
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertEqual(sorted(self.head().references.values_list('code', 'id')), sorted(before.items()))
+                self.assertEqual([code for code, _, _ in self.references('2')], ['A', 'R'])
 
     def test_two_includes_that_share_an_expression_are_both_kept(self):
         """All of a code system, and what of it a value set holds: both include, and both say the code system"""

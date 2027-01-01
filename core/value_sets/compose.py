@@ -32,7 +32,8 @@ def compose_errors(compose):
     FHIR makes it; a modifier extension, which changes what an element means and which OCL doesn't know (on the
     compose, an include or exclude, a listed code, its designations or a filter); a filter with no value; codes or
     filters with no code system (FHIR R4's vsd-2: what they select from is undefined); codes and filters together
-    (vsd-3); no include (FHIR R4 makes compose.include 1..*); an inactive that isn't a boolean.
+    (vsd-3); no include (FHIR R4 makes compose.include 1..*); an include or exclude that names neither a code system
+    nor a value set (vsd-1); an inactive that isn't a boolean.
     """
     return [problem.message for problem in compose_problems(compose)]
 
@@ -53,9 +54,9 @@ def compose_problems(compose):
 
 
 def own_problems(compose):
-    """The compose's own: an inactive that isn't a boolean; no include (none, null or empty), or an include that names
-    neither a code system nor a value set (FHIR R4's vsd-1), which would select nothing. A ValueSet write's only: a
-    carried value set's definition is checked item by item (item_problems)"""
+    """The compose's own: an inactive that isn't a boolean; no include (none, null or empty), or an include or exclude
+    that names neither a code system nor a value set (FHIR R4's vsd-1), which would select nothing. A ValueSet write's
+    only: a carried value set's definition is checked item by item (item_problems)"""
     problems = []
     if 'inactive' in compose and not isinstance(compose['inactive'], bool):
         problems.append(Problem(SHAPE, 'compose.inactive', 'compose.inactive: it must be a boolean.', {}))
@@ -63,11 +64,13 @@ def own_problems(compose):
     if not includes:
         problems.append(Problem(
             SHAPE, 'compose.include', 'compose.include: a compose includes at least one code system or value set.', {}))
-    for index, item in enumerate(includes if isinstance(includes, list) else []):
-        if isinstance(item, dict) and not item.get('system') and not item.get('valueSet'):
-            path = f'compose.include[{index}]'
-            problems.append(Problem(
-                SHAPE, path, f'{path}: it names a code system (system) or value sets (valueSet).', {}))
+    for element in ('include', 'exclude'):
+        items = compose.get(element)
+        for index, item in enumerate(items if isinstance(items, list) else []):
+            if isinstance(item, dict) and not item.get('system') and not item.get('valueSet'):
+                path = f'compose.{element}[{index}]'
+                problems.append(Problem(
+                    SHAPE, path, f'{path}: it names a code system (system) or value sets (valueSet).', {}))
     return problems
 
 

@@ -129,10 +129,26 @@ def find_concept(version, code):
     The code system version's concept with the code, retired or not (a deleted one, is_active false, is gone), with its
     repository and names; else None.
     """
+    return version_concepts(version).filter(code_q('mnemonic', code)).select_related('parent').prefetch_related(
+        'names').order_by('id').first()
+
+
+def version_concepts(version):
+    """The code system version's concepts, retired ones included, deleted ones (is_active false) not."""
     concepts = version.concepts_set.filter(id=F('versioned_object_id')) if version.is_head else \
         Concept.objects.filter(sources=version)
-    return concepts.filter(code_q('mnemonic', code), is_active=True).select_related('parent').prefetch_related(
-        'names').order_by('id').first()
+    return concepts.filter(is_active=True)
+
+
+def held_codes(version, codes):
+    """Those of these codes locate_concept finds a concept for, in one query."""
+    forms = {}  # each code: the forms it may be stored in
+    for code in {code for code in codes if isinstance(code, str) and code}:
+        spellings = [code, code.upper(), code.lower()] if version.case_sensitive is False else [code]
+        forms[code] = {form for spelling in spellings for form in stored_codes(spelling)}
+    held = set(version_concepts(version).filter(mnemonic__in=set().union(*forms.values())).values_list(
+        'mnemonic', flat=True)) if forms else set()
+    return {code for code, stored in forms.items() if stored & held}
 
 
 def locate_concept(version, code):

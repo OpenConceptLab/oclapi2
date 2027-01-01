@@ -27,7 +27,7 @@ from pydash import get
 
 from core.common.fhir_helpers import language_key
 from core.concepts.models import in_order
-from core.fhir.ops.concepts import fhir_code
+from core.fhir.ops.concepts import display_of, fhir_code
 
 CONCEPT_PROPERTIES = 'http://hl7.org/fhir/concept-properties'
 # the standard properties OCL records itself, with their types
@@ -151,19 +151,21 @@ def recorded_value(concept, meaning, code=None):
     return stored or 'active'
 
 
-def hierarchy_values(code, concepts):
-    """A parent or child property's values: each related concept's code, with its display as the description."""
-    return [{'code': code, 'valueCode': fhir_code(related.mnemonic), 'description': related.display_name}
+def hierarchy_values(code, concepts, language=None):
+    """A parent or child property's values: each related concept's code, with its display (in the language asked for,
+    when it has a name in it) as the description."""
+    return [{'code': code, 'valueCode': fhir_code(related.mnemonic), 'description': display_of(related, language)}
             for related in concepts]
 
 
-def property_values(concept, version, codes=None, related=None):
+def property_values(concept, version, codes=None, related=None, language=None):
     """
     The concept's values of the properties its code system version declares (declarations), in their order: all, or
     those whose code is in `codes`. A standard property's value is what OCL records: inactive and status, and with
     `related` (core.fhir.hierarchy.related, for a concept and a relation) its parents and children, under their
     standard codes when no declaration has those codes; without `related`, inactive and status only when they aren't
-    false and active, and no parents or children, as a CodeSystem read lists them.
+    false and active, and no parents or children, as a CodeSystem read lists them. `language` is the one their
+    displays are asked for in.
     """
     declared = declarations(version)
     values, meanings, own = [], set(), {item.get('code') for item in version.properties or []}
@@ -174,7 +176,8 @@ def property_values(concept, version, codes=None, related=None):
         meaning = standard_meaning(declaration)
         meanings.add(meaning)
         if meaning in RELATIONS:
-            values += hierarchy_values(code, related(concept, version, RELATIONS[meaning])) if related else []
+            values += hierarchy_values(
+                code, related(concept, version, RELATIONS[meaning]), language) if related else []
         elif meaning:
             value = recorded_value(concept, meaning, code if code in own else None)
             if related or value not in (False, 'active'):
@@ -184,7 +187,7 @@ def property_values(concept, version, codes=None, related=None):
     claimed = {declaration.get('code') for declaration in declared}
     for meaning, relation in RELATIONS.items() if related else ():
         if meaning not in meanings and meaning not in claimed and (codes is None or meaning in codes):
-            values += hierarchy_values(meaning, related(concept, version, relation))
+            values += hierarchy_values(meaning, related(concept, version, relation), language)
     return values
 
 

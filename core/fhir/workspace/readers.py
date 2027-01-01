@@ -127,6 +127,19 @@ class Readers:
                 found = Readers.locate(version, provider.code(concept))
         return found
 
+    @staticmethod
+    def held_carried(version, provider, codes):
+        """Those of these codes locate_carried finds a row for, in one query."""
+        spelled = {}  # each code: as written and, in one that isn't case-sensitive, as the resource spells it
+        for code in {code for code in codes if isinstance(code, str) and code and '\x00' not in code}:
+            concept = provider.locate(code)
+            if concept is not None:
+                spelled[code] = {code, provider.code(concept)}
+        held = set(Concept.objects.filter(
+            sources=version, is_active=True, mnemonic__in=set().union(*spelled.values())).values_list(
+                'mnemonic', flat=True)) if spelled else set()
+        return {code for code, spellings in spelled.items() if spellings & held}
+
     def members(self, rows):
         """A Member for each MemberRow whose concept its provider finds, in order. A code in a reserved code space that
         no concept defines (a MemberRow with `reserved`) is its provider's ReservedConcept, when it presents them."""

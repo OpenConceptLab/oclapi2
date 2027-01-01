@@ -22,6 +22,7 @@ from core.common.tests import OCLTestCase
 from core.concepts.models import Concept
 from core.concepts.tests.factories import ConceptFactory, ConceptNameFactory, ConceptDescriptionFactory
 from core.fhir.hierarchy import ancestors, related
+from core.fhir.ops.concepts import held_codes, locate_concept
 from core.fhir.properties import CONCEPT_PROPERTIES
 from core.fhir.tests_ops_lookup import OpsCorpusMixin
 from core.fhir.tests_search import source
@@ -242,6 +243,28 @@ class LookupPropertyTest(HierarchyCorpusMixin, OCLTestCase):
         concept.descriptions.exclude(locale='fr').delete()
         self.assertEqual(definition(displayLanguage='de'), 'Mon deuxième code')  # any, past the preferred ones
 
+    def test_a_parent_s_or_child_s_description_is_in_the_display_language_when_it_has_a_name_in_it(self):
+        ConceptNameFactory(concept=self.v2_rows['code2a'], name='Affichage 2a', locale='fr')
+        ConceptNameFactory(concept=self.v2_rows['root'], name='Ancienne racine', locale='fr', retired=True)
+        ConceptNameFactory(concept=self.v2_rows['root'], name='Racine', locale='fr')
+
+        def described(**params):
+            return {code: description for _, code, description in properties_of(
+                self.lookup(code='code2', property=['parent', 'child'], **params))}
+        own = described()
+        self.assertEqual((own['root'], own['code2a'], own['code2b']), ('Display root', 'Display code2a',
+                                                                       'Display code2b'))
+        self.assertEqual(described(displayLanguage='fr'), {**own, 'root': 'Racine', 'code2a': 'Affichage 2a'})
+        self.assertEqual(described(displayLanguage='FR'), described(displayLanguage='fr'))
+        self.assertEqual(described(displayLanguage='de'), own)
+
+    def test_the_display_language_costs_no_query(self):
+        def queries(**params):
+            with CaptureQueriesContext(connection) as context:
+                self.lookup(code='code2', property='child', **params)
+            return len(context.captured_queries)
+        self.assertEqual(queries(displayLanguage='fr'), queries())
+
     def test_a_status_the_source_declares_and_stores(self):
         self.v2.properties = PROPERTIES[:1] + [{'code': 'status', 'type': 'code'}]
         self.v2.save()
@@ -283,6 +306,26 @@ class LookupPropertyTest(HierarchyCorpusMixin, OCLTestCase):
         self.assertEqual(dict(shown)['code2a'], 'Display code2a')
         self.assertNotIn('Old 2a', [name.name for row in found for name in row.names.all()])
         self.assertTrue({'extras', 'comment'} <= found[0].get_deferred_fields())
+
+
+class HeldCodesTest(HierarchyCorpusMixin, OCLTestCase):
+    def test_the_codes_found_together_are_those_found_one_by_one(self):
+        """At HEAD and in a release; a code stored percent-encoded, a retired one, a deleted one; case ignored only
+        where the code system says so"""
+        release(self.v2, [head_concept(self.simple, 'A%26B')], {})
+        Concept.objects.filter(mnemonic='code3').update(is_active=False)
+        codes = ['code2', 'CODE2', 'A&B', 'a&b', 'A%26B', 'retired', 'code3', 'code2aI', 'nope', '', None]
+        for version in (self.simple, self.v2):
+            for case_sensitive in (True, False, None):
+                version.case_sensitive = case_sensitive
+                with self.subTest(version=version.version, case_sensitive=case_sensitive):
+                    with self.assertNumQueries(1):
+                        found = held_codes(version, codes)
+                    self.assertEqual(found, {code for code in codes if code and locate_concept(version, code)})
+                    self.assertEqual('a&b' in found, case_sensitive is False)
+                    self.assertTrue({'code2', 'A&B', 'retired'} <= found)
+        with self.assertNumQueries(0):
+            self.assertEqual(held_codes(self.v2, []), set())
 
 
 class SubsumesTest(HierarchyCorpusMixin, OCLTestCase):
