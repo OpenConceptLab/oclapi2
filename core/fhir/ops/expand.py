@@ -414,9 +414,9 @@ class Expander:
             self.resolver.shown_members(list(self.shown_versions)), expansion_set=self.expansion.id, is_active=True)
 
     def members(self):
-        """The expansion's concepts that are its members for the caller, for a look at some of them: where it keeps
-        versions apart, what selected each is checked row by row. The whole of it is read with `entries`"""
-        rows = self.shown_rows()
+        """The expansion's concepts that are its members for the caller, for a look at some of them: each looked at is
+        checked by itself, without reading the others. The whole of it is read with `rows` and `entries`"""
+        rows = Concept.objects.filter(self.resolver.shown_concepts(), expansion_set=self.expansion.id, is_active=True)
         return rows.filter(self.resolver.selected_shown(OuterRef('id'), self.expansion.id)) if \
             self.expansion.versions_apart else rows
 

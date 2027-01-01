@@ -559,7 +559,7 @@ def first_held(newest=False, **links):
     """
     The id of a version (the newest, or any) that holds the concept `id` by a link meeting `links`, as a condition on a
     concept row; null without one. A subquery of one row can't become a join, which Postgres may choose to read all
-    links for: it misjudges how many versions hold a concept (OpenConceptLab/ocl_issues#3184).
+    links for: it misjudges how many versions hold a concept.
     """
     held = Concept.sources.through.objects.filter(concept_id=OuterRef('id'), **links)
     return Subquery((held.order_by('-source_id') if newest else held).values('source_id')[:1])

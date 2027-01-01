@@ -687,9 +687,10 @@ class ExpandCases(OpsCorpusMixin):
                 self.assertIn('Older display', str(self.expansion(self.expand(url=FEVERS))['contains']))
 
     def test_an_expansion_s_shown_rows_are_those_shown_one_by_one(self):
-        """FhirResolver.shown_members, over a whole expansion, keeps the rows shown_concepts keeps, for each caller at
-        each base, whichever versions hold a row: HEAD, a release they're shown, one they aren't, a deleted one, any of
-        them together, or none; and whether or not the row itself is deleted"""
+        """FhirResolver.shown_members, over a whole expansion, keeps the rows shown_concepts keeps, whether given every
+        version or only those of its concepts' code systems (Expander.shown_versions), for each caller at each base,
+        whichever versions hold a row: HEAD, a release they're shown, one they aren't, a deleted one, any of them
+        together, or none; and whether or not the row itself is deleted"""
         hidden = source(self.ciel_org, 'CIEL', 'v3', released=True, canonical_url=CIEL, public_access=ACCESS_TYPE_NONE)
         deleted = source(self.ciel_org, 'CIEL', 'v4', released=True, canonical_url=CIEL, is_active=False)
         expansion, rows = self.fevers_v1.expansion, {}
@@ -700,14 +701,19 @@ class ExpandCases(OpsCorpusMixin):
             row.sources.set(rows[row.id])
         expansion.concepts.add(*rows)
 
-        def kept(resolver, at_once=True):
-            shown = resolver.viewable_rows(Source).filter(is_active=True).values_list('id', flat=True)
-            condition = resolver.shown_members(list(shown)) if at_once else resolver.shown_concepts()
+        def kept(resolver, versions=None):
+            condition = resolver.shown_members(list(versions)) if versions is not None else resolver.shown_concepts()
             return set(Concept.objects.filter(condition, expansion_set=expansion.id).values_list('id', flat=True))
         for kwargs, user in product(({}, {'org': 'Acme'}), (None, self.outsider, self.moh_member, self.admin)):
             with self.subTest(base=kwargs, user=user):
                 resolver = FhirResolver(kwargs, user)
-                self.assertEqual(kept(resolver), kept(resolver, at_once=False))
+                expander = Expander.__new__(Expander)
+                expander.expansion, expander.resolver = expansion, resolver
+                for versions in (resolver.viewable_rows(Source).filter(is_active=True).values_list('id', flat=True),
+                                 expander.shown_versions):
+                    self.assertEqual(kept(resolver, versions), kept(resolver))
+                self.assertEqual(
+                    set(expander.members().values_list('id', flat=True)), {row.id for row in expander.rows})
         left_out = set(rows) - kept(FhirResolver())
         self.assertCountEqual([rows[row] for row in left_out], 2 * [[hidden], [hidden, deleted]])
 
