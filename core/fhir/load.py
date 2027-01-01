@@ -21,7 +21,7 @@ within_capacity() bounds the quick run by a deadline (DEADLINE) that every time 
 import time
 from contextvars import ContextVar
 
-from core.capacity.constants import QUICK_RUN_ANSWERED, QUICK_RUN_FOUND_SLOT, QUICK_RUN_REFUSED
+from core.capacity.constants import QUICK_RUN_ANSWERED
 from core.capacity.limiter import FhirGate
 from core.fhir import outcomes
 
@@ -72,8 +72,8 @@ def within_capacity(request, answer):
                 gate.log_quick_run(QUICK_RUN_ANSWERED, milliseconds)
         if done:
             return result
-        gate = FhirGate(request).acquire()
-        gate.log_quick_run(QUICK_RUN_REFUSED if gate.refused else QUICK_RUN_FOUND_SLOT, milliseconds)
+        first, gate = gate, FhirGate(request).acquire()
+        first.log_quick_run(gate.quick_run_result, milliseconds)  # with the limits it ran under
     try:
         if gate.refused:
             if tried:

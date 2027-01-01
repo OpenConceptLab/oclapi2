@@ -39,7 +39,8 @@ from core.capacity.constants import (
     FHIR_BUSY, FHIR_TURN, FHIR_WAITING,
     DECISION_ADMITTED, DECISION_SHADOW_REFUSED, DECISION_REFUSED, DECISION_UNAVAILABLE, ENDPOINT_MATCH,
     HEADER_DECISION, HEADER_LIMIT, HEADER_IN_FLIGHT, HEADER_TIER, HEADER_TIER_LIMIT, HEADER_TIER_IN_FLIGHT,
-    HEADER_SUGGESTED_CONCURRENCY, CAPACITY_EXCEEDED_ERROR_CODE, LOG_EVENT, QUICK_RUN_LOG_EVENT, REDIS_KEY_PREFIX)
+    HEADER_SUGGESTED_CONCURRENCY, CAPACITY_EXCEEDED_ERROR_CODE, LOG_EVENT, QUICK_RUN_LOG_EVENT, QUICK_RUN_FOUND_SLOT,
+    QUICK_RUN_REFUSED, QUICK_RUN_UNCOUNTED, REDIS_KEY_PREFIX)
 from core.capacity.logs import emit
 from core.capacity.threads import RedisThread
 from core.common.utils import get_event_metadata
@@ -633,6 +634,13 @@ class FhirGate(CapacityGate):
         if self.has_turn:
             self.ask_redis(lambda: RedisLanes.run_script(RELEASE_TURN_SCRIPT, [self.turn_key], [self.token]))
 
+    @property
+    def quick_run_result(self):
+        """How the quick run before this gate ended, when it wasn't done in time"""
+        if self.refused:
+            return QUICK_RUN_REFUSED
+        return QUICK_RUN_FOUND_SLOT if self.holding else QUICK_RUN_UNCOUNTED
+
     def tell_to_wait(self):
         """Its quick run wasn't done, and no slot is free: its caller's wait starts (one that has started isn't made
         longer), and the task is busy for as long"""
@@ -666,9 +674,13 @@ class FhirGate(CapacityGate):
             super().log()
 
     def log_quick_run(self, result, milliseconds):
-        """How a run without a slot ended, and after how long: what `quick_ms` and `per_task` are tuned by"""
-        emit({'event': QUICK_RUN_LOG_EVENT, 'result': result, 'endpoint': self.endpoint, 'ms': milliseconds,
-              'quick_ms': self.quick_ms, 'per_task': self.config['fhir']['per_task'], 'task': get_task_id()})
+        """How this request's run without a slot ended, and after how long: what `quick_ms` and `per_task` are tuned
+        by. Never fails the request"""
+        try:
+            emit({'event': QUICK_RUN_LOG_EVENT, 'result': result, 'endpoint': self.endpoint, 'ms': milliseconds,
+                  'quick_ms': self.quick_ms, 'per_task': self.config['fhir']['per_task'], 'task': get_task_id()})
+        except Exception:  # as in release
+            pass
 
 
 class CapacityLimitMixin:

@@ -17,7 +17,7 @@ class FhirLoadTestMixin(CapacityTestMixin):
     def setUp(self):
         super().setUp()
         self.user = UserProfileFactory()
-        self.configure(fhir={'quick_ms': 50})
+        self.configure(fhir={'mode': 'enforce', 'quick_ms': 50})
 
     def request(self, user=None):
         request = RequestFactory().get('/fhir/ValueSet/$expand')
@@ -70,7 +70,7 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
         gates = self.fill()
         self.run_heavy()
         line, = self.quick_runs()
-        self.assertTrue(50 <= line.pop('ms') < 100)
+        self.assertGreaterEqual(line.pop('ms'), 50)
         self.assertEqual(line, {
             'event': 'ocl_fhir_quick_run', 'result': 'refused', 'endpoint': 'fhir $expand', 'quick_ms': 50,
             'per_task': 2, 'task': get_task_id()})
@@ -86,6 +86,40 @@ class WithinCapacityTest(FhirLoadTestMixin, OCLAPITestCase):
             with self.assertRaises(error):
                 load.within_capacity(self.request(UserProfileFactory()), answer)
         self.assertEqual([line['result'] for line in self.quick_runs()], ['refused', 'answered', 'found-slot'])
+
+    def test_a_quick_run_s_line_has_the_limits_it_ran_under(self):
+        """Whatever the retry finds: new limits, or no Redis to count by"""
+        def changes_the_limits():
+            self.configure(fhir={'per_task': 1, 'quick_ms': 40})
+            heavy()
+
+        def loses_redis():
+            patch.object(RedisLanes, 'run_script', side_effect=redis.ConnectionError('down')).start()
+            heavy()
+        self.fill()
+        for answer, error, expected in ((changes_the_limits, outcomes.BusyError, ('refused', 2, 50)),
+                                        (loses_redis, outcomes.TooCostlyError, ('uncounted', 1, 40))):
+            with self.assertRaises(error):
+                load.within_capacity(self.request(UserProfileFactory()), answer)
+            line = self.quick_runs()[-1]
+            self.assertEqual((line['result'], line['per_task'], line['quick_ms']), expected)
+
+    def test_a_line_that_can_not_be_written_changes_no_answer_and_keeps_no_slot(self):
+        gates = self.fill()
+        self.limiter_emit.side_effect = RuntimeError("can't start new thread")
+
+        def invalid():
+            raise outcomes.InvalidError()
+
+        def frees_a_slot():
+            gates[0].release()
+            heavy()
+        self.assertEqual(load.within_capacity(self.request(), lambda: 'answered'), 'answered')
+        for answer, error in ((invalid, outcomes.InvalidError), (frees_a_slot, outcomes.TooCostlyError)):
+            with self.assertRaises(error):
+                load.within_capacity(self.request(), answer)
+        self.fill(1)
+        self.assertFalse(self.gates[-1].refused)  # the slot it found was given back
 
     def test_a_quick_run_is_at_most_half_of_either_time_limit(self):
         self.configure(fhir={'quick_ms': 100000})

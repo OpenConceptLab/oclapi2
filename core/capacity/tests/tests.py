@@ -105,6 +105,7 @@ class CapacityConfigTest(OCLTestCase):
         clear_cache()
         super().tearDown()
 
+    @override_settings(CAPACITY_LIMIT_MODE='shadow', CAPACITY_FHIR_LIMIT_MODE='enforce')
     def test_defaults_are_the_starting_numbers(self):
         defaults = validate(get_defaults())
 
@@ -131,7 +132,7 @@ class CapacityConfigTest(OCLTestCase):
                     CAPACITY_LIMIT_MODE=mode, CAPACITY_FHIR_LIMIT_MODE=fhir_mode):
                 self.assertEqual((get_defaults()['mode'], get_defaults()['fhir']['mode']), (mode, expected))
                 self.assertEqual(resolve({'fhir': {'mode': 'shadow'}})['fhir']['mode'], 'shadow')
-        self.assertEqual(settings.CAPACITY_FHIR_LIMIT_MODE, 'enforce')
+        self.assertEqual(settings.CAPACITY_FHIR_LIMIT_MODE, os.environ.get('CAPACITY_FHIR_LIMIT_MODE', 'enforce'))
 
     def test_validate_rejects_bad_configs(self):
         cases = [

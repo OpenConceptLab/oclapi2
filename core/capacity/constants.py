@@ -58,6 +58,7 @@ QUICK_RUN_LOG_EVENT = 'ocl_fhir_quick_run'  # a FHIR request that ran without a 
 QUICK_RUN_ANSWERED = 'answered'
 QUICK_RUN_FOUND_SLOT = 'found-slot'  # not done in time, and runs again with one
 QUICK_RUN_REFUSED = 'refused'  # not done in time, and none was free
+QUICK_RUN_UNCOUNTED = 'uncounted'  # not done in time, and runs again with none counted (Redis is down, or it's off)
 
 REDIS_KEY_PREFIX = 'ocl:capacity'
 # Keys beside the FHIR lane (core.capacity.limiter.FhirGate)
