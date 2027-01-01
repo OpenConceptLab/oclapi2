@@ -5,7 +5,7 @@ stored code system, and CodeSystem $validate-code of a codeableConcept with seve
 OpenConceptLab/ocl_online#452.
 """
 import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from django.test import override_settings
 from django.utils import timezone
@@ -19,6 +19,7 @@ from core.fhir.engine.outcome import Issue
 from core.fhir.engine.params import TxParameters
 from core.fhir.engine.resources import RequestResources
 from core.fhir.parameters import FhirParameters
+from core.fhir.ops.expand import Expander
 from core.fhir.resolve import FhirResolver
 from core.fhir.stored import StoredCodeSystemProvider, StoredValueSet, release_of, stored_code_system_provider
 from core.fhir.tests_ops_hierarchy import HierarchyCorpusMixin, OTHER, PRIVATE, PROPERTIES, SIMPLE, release
@@ -406,6 +407,10 @@ class StoredValueSetTest(HierarchyCorpusMixin, OCLTestCase):
                          (STORED_VS, 'v1', {'status': 'active', 'standards_status': None, 'experimental': False}))
         self.assertEqual(stored.systems_for_code('code2'), [SIMPLE])
         self.assertEqual(stored.systems_for_code('code1'), [])
+        with patch.object(Expander, 'shown_versions', property(Mock(side_effect=AssertionError))):  # no look reads
+            self.assertEqual(stored.systems_for_code('code2'), [SIMPLE])  # every member's code system
+            self.assertTrue(stored.holds_system(SIMPLE))
+            self.assertFalse(stored.holds_system(OTHER))
         (provider, concept, _), = stored.members(SIMPLE, 'code2a')
         self.assertEqual((provider.code(concept), provider.version(), provider.display(concept)),
                          ('code2a', 'v2', 'Display code2a'))
